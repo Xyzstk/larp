@@ -4036,8 +4036,8 @@ impl State {
     /// point into). A program that does not translate has no bindings to
     /// list; these say which memory it would have read and written.
     #[cfg(feature = "diagnostics")]
-    fn list_dropped_roots(&self, groups: Option<[u32; 3]>) {
-        crate::capture::op(0, || {
+    fn list_dropped_roots(&self, list: &HostList, groups: Option<[u32; 3]>) {
+        crate::capture::op(list as *const _ as usize, || {
             use std::fmt::Write;
             let mut text = dropped_root_heading(groups);
             for (slot, root) in self.compute.iter().enumerate() {
@@ -4208,7 +4208,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
-                self.list_dropped_roots(Some([x, y, z]));
+                self.list_dropped_roots(list, Some([x, y, z]));
             }
             return;
         };
@@ -6790,7 +6790,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
-                if kind == DISPATCH { self.list_dropped_roots(None); }
+                if kind == DISPATCH {
+                    self.list_dropped_roots(list, None);
+                }
             }
             return false;
         }
@@ -6813,7 +6815,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
-                if kind == DISPATCH { self.list_dropped_roots(None); }
+                if kind == DISPATCH {
+                    self.list_dropped_roots(list, None);
+                }
             }
             return false;
         };
@@ -8003,12 +8007,46 @@ mod hud_scissors_reuse_tests {
 
 #[cfg(any(test, feature = "diagnostics"))]
 fn dropped_root_heading(groups: Option<[u32; 3]>) -> String {
-    groups.map_or_else(|| "  its roots (indirect):".to_owned(),
-                |[x, y, z]| format!("  its roots ({x}x{y}x{z}):"))
+    groups.map_or_else(
+        || "  its roots (indirect):".to_owned(),
+        |[x, y, z]| format!("  its roots ({x}x{y}x{z}):"),
+    )
 }
 
 #[test]
 fn indirect_root_heading_does_not_invent_a_grid() {
     assert_eq!(dropped_root_heading(None), "  its roots (indirect):");
-    assert_eq!(dropped_root_heading(Some([2, 0, 1])), "  its roots (2x0x1):");
+    assert_eq!(
+        dropped_root_heading(Some([2, 0, 1])),
+        "  its roots (2x0x1):"
+    );
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+#[ignore = "set LARP_CAPTURE to a fresh directory and LARP_CAPTURE_FRAMES=1; run in isolation"]
+fn indirect_compute_drop_records_the_list_and_its_roots() {
+    let folder = crate::capture::folder().expect("set LARP_CAPTURE");
+    let path = folder.join("frame-1-ops.txt");
+    assert!(!path.exists(), "use a fresh capture directory");
+    let list = crate::host::host()
+        .expect("D3D12 device")
+        .new_list()
+        .unwrap();
+    let mut state = State::default();
+    state.compute = vec![Root::Table(0x1234), Root::Constants(vec![0xbeef])];
+    // No pipeline set: neither command can run. Only dispatch uses compute roots.
+    assert!(!state.execute_indirect(&list, (0, 16, 1), 0, None));
+    assert!(!state.execute_indirect(&list, (2, 12, 1), 0, None));
+    let capture = std::fs::read_to_string(path).unwrap();
+    let roots: Vec<_> = capture
+        .lines()
+        .filter(|line| line.contains("its roots"))
+        .collect();
+    assert_eq!(roots.len(), 1, "{capture}");
+    assert!(roots[0].contains("its roots (indirect): 0=table 0x1234 1=constants [beef]"));
+    assert!(
+        roots[0].contains(&format!("{:#x}", &list as *const _ as usize)),
+        "{capture}"
+    );
 }
