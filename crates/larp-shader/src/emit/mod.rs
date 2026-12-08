@@ -849,7 +849,7 @@ fn widen_with(
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && host_uses_wave32()) => {}
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        crate::native::StageIo::Cs(cs) if partial_single_wave(cs.threads) => {}
         _ => return Err(NOT),
     }
     let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
@@ -1223,4 +1223,15 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+fn partial_single_wave(shape: [u32; 3]) -> bool {
+    (33..=64).contains(&shape.iter().product::<u32>())
+}
+
+#[test]
+fn partial_single_wave_widening_domain() {
+    for (shape, allowed) in [([32, 1, 1], false), ([33, 1, 1], true), ([8, 6, 1], true), ([64, 1, 1], true), ([65, 1, 1], false)] {
+        assert_eq!(partial_single_wave(shape), allowed);
+    }
 }
