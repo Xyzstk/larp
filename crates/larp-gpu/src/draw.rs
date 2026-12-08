@@ -4036,11 +4036,10 @@ impl State {
     /// point into). A program that does not translate has no bindings to
     /// list; these say which memory it would have read and written.
     #[cfg(feature = "diagnostics")]
-    fn list_dropped_roots(&self, groups: [u32; 3]) {
+    fn list_dropped_roots(&self, groups: Option<[u32; 3]>) {
         crate::capture::op(0, || {
             use std::fmt::Write;
-            let [x, y, z] = groups;
-            let mut text = format!("  its roots ({x}x{y}x{z}):");
+            let mut text = dropped_root_heading(groups);
             for (slot, root) in self.compute.iter().enumerate() {
                 match root {
                     Root::None => {}
@@ -4209,7 +4208,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
-                self.list_dropped_roots([x, y, z]);
+                self.list_dropped_roots(Some([x, y, z]));
             }
             return;
         };
@@ -6789,7 +6788,10 @@ impl State {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            {
+                crate::pipeline::note_drop(self.pipeline as This);
+                if kind == DISPATCH { self.list_dropped_roots(None); }
+            }
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
@@ -6809,7 +6811,10 @@ impl State {
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            {
+                crate::pipeline::note_drop(self.pipeline as This);
+                if kind == DISPATCH { self.list_dropped_roots(None); }
+            }
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
@@ -7994,4 +7999,16 @@ mod hud_scissors_reuse_tests {
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
     }
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+fn dropped_root_heading(groups: Option<[u32; 3]>) -> String {
+    groups.map_or_else(|| "  its roots (indirect):".to_owned(),
+                |[x, y, z]| format!("  its roots ({x}x{y}x{z}):"))
+}
+
+#[test]
+fn indirect_root_heading_does_not_invent_a_grid() {
+    assert_eq!(dropped_root_heading(None), "  its roots (indirect):");
+    assert_eq!(dropped_root_heading(Some([2, 0, 1])), "  its roots (2x0x1):");
 }
