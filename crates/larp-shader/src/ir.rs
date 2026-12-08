@@ -1253,6 +1253,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
         let mut stack = vec![first];
+        let mut crosses_loop = false;
+        let mut crosses_barrier = false;
         while let Some(x) = stack.pop() {
             if x == target || inside[x] {
                 continue;
@@ -1261,10 +1263,19 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 return None; // a loop back to the branch
             }
             inside[x] = true;
+            crosses_barrier |= p.blocks[x].insts.iter().any(|inst| inst.name() == "s_barrier");
             match p.blocks[x].exit {
                 Exit::End | Exit::Indirect => return None,
-                exit => stack.extend(exit.successors()),
+                exit => {
+                    for next in exit.successors() {
+                        crosses_loop |= next != target && next <= x;
+                        stack.push(next);
+                    }
+                }
             }
+        }
+        if crosses_loop && !crosses_barrier {
+            return None;
         }
         // entered only through the branch
         for x in (0..n).filter(|&x| inside[x]) {
@@ -2155,4 +2166,15 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
         Operand::Const(_) | Operand::Literal(_) | Operand::Attr { .. } => {}
     }
     Ok(())
+}
+
+#[test]
+fn an_empty_wave_does_not_enter_an_unbounded_loop() {
+    let words: [u32; 8] = [0xBE94_0306, 0x7D88_0000, 0xBE8C_246A, 0xBF88_0002,
+        0xBF80_0000, 0xBF85_FFFE, 0xBEFE_040C, 0xBF81_0000];
+    let code = words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    let program = build(&code, true, 64).unwrap();
+    for deep in [false, true] {
+        assert!(without_skips(&program, deep).is_none());
+    }
 }
