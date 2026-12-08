@@ -4688,19 +4688,42 @@ struct PieceRun {
     at: u32,
 }
 
-fn plan_pieces(runs: &mut Vec<PieceRun>, floor: usize, owner: usize, first: u32, pieces: u32,
-    next: &mut u32, capacity: u64) -> Option<u32> {
+#[cfg(test)]
+#[path = "host/compare_landing_tests.rs"]
+mod compare_landing_tests;
+
+fn plan_pieces(
+    runs: &mut Vec<PieceRun>,
+    floor: usize,
+    owner: usize,
+    first: u32,
+    pieces: u32,
+    next: &mut u32,
+    capacity: u64,
+) -> Option<u32> {
     let end = first + pieces;
-    if runs.len() > floor && let Some(last) = runs.last_mut() && first <= last.first + last.pieces {
+    if runs.len() > floor
+        && let Some(last) = runs.last_mut()
+        && first <= last.first + last.pieces
+    {
         let extra = end.saturating_sub(last.first + last.pieces);
-        if u64::from(*next) + u64::from(extra) > capacity { return None; }
+        if u64::from(*next) + u64::from(extra) > capacity {
+            return None;
+        }
         last.pieces += extra;
         *next += extra;
         return Some(last.at + (first - last.first));
     }
-    if u64::from(*next) + u64::from(pieces) > capacity { return None; }
+    if u64::from(*next) + u64::from(pieces) > capacity {
+        return None;
+    }
     let at = *next;
-    runs.push(PieceRun { owner, first, pieces, at });
+    runs.push(PieceRun {
+        owner,
+        first,
+        pieces,
+        at,
+    });
     *next += pieces;
     Some(at)
 }
@@ -4716,7 +4739,12 @@ fn disjoint_declarations_share_flags_only_for_the_same_buffers_pieces() {
     assert_eq!(plan_pieces(&mut runs, 2, 4, 6, 2, &mut next, 12), None);
     assert_eq!(plan_pieces(&mut runs, 2, 5, 6, 1, &mut next, 12), Some(11));
     assert_eq!(next, 12);
-    assert_eq!(runs.iter().map(|r| (r.owner, r.first, r.pieces)).collect::<Vec<_>>(), [(0,1,3),(2,6,1),(3,6,1)]);
+    assert_eq!(
+        runs.iter()
+            .map(|r| (r.owner, r.first, r.pieces))
+            .collect::<Vec<_>>(),
+        [(0, 1, 3), (2, 6, 1), (3, 6, 1)]
+    );
 }
 
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
