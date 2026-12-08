@@ -4680,6 +4680,45 @@ struct CardPlan {
     inflight_landed: u32,
 }
 
+/// One compare (and optional in-flight fetch) for consecutive pieces of one buffer.
+struct PieceRun {
+    owner: usize,
+    first: u32,
+    pieces: u32,
+    at: u32,
+}
+
+fn plan_pieces(runs: &mut Vec<PieceRun>, floor: usize, owner: usize, first: u32, pieces: u32,
+    next: &mut u32, capacity: u64) -> Option<u32> {
+    let end = first + pieces;
+    if runs.len() > floor && let Some(last) = runs.last_mut() && first <= last.first + last.pieces {
+        let extra = end.saturating_sub(last.first + last.pieces);
+        if u64::from(*next) + u64::from(extra) > capacity { return None; }
+        last.pieces += extra;
+        *next += extra;
+        return Some(last.at + (first - last.first));
+    }
+    if u64::from(*next) + u64::from(pieces) > capacity { return None; }
+    let at = *next;
+    runs.push(PieceRun { owner, first, pieces, at });
+    *next += pieces;
+    Some(at)
+}
+
+#[test]
+fn disjoint_declarations_share_flags_only_for_the_same_buffers_pieces() {
+    let mut runs = Vec::new();
+    let mut next = 7;
+    assert_eq!(plan_pieces(&mut runs, 0, 0, 1, 2, &mut next, 12), Some(7));
+    assert_eq!(plan_pieces(&mut runs, 0, 1, 2, 2, &mut next, 12), Some(8));
+    assert_eq!(plan_pieces(&mut runs, 0, 2, 6, 1, &mut next, 12), Some(10));
+    assert_eq!(plan_pieces(&mut runs, 2, 3, 6, 1, &mut next, 12), Some(11));
+    assert_eq!(plan_pieces(&mut runs, 2, 4, 6, 2, &mut next, 12), None);
+    assert_eq!(plan_pieces(&mut runs, 2, 5, 6, 1, &mut next, 12), Some(11));
+    assert_eq!(next, 12);
+    assert_eq!(runs.iter().map(|r| (r.owner, r.first, r.pieces)).collect::<Vec<_>>(), [(0,1,3),(2,6,1),(3,6,1)]);
+}
+
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
 /// steps' counts (`crate::safecopy::steps_line`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -9168,7 +9207,9 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
+        let mut compares = Vec::new();
         for (shadow, ranges) in &declared {
+            let floor = compares.len();
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -9183,21 +9224,19 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let result = twin.then(|| plan_pieces(&mut compares, floor, plan.ranges.len(),
+                    span.first, span.pieces, &mut at, work.differs.2 / 4)).flatten();
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
-                    at,
-                    compared,
+                    at: result.unwrap_or(0),
+                    compared: result.is_some(),
                 });
-                if compared {
-                    at += span.pieces;
-                }
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        if !compares.is_empty() {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -9223,16 +9262,17 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    for run in &compares {
+                        let r = &plan.ranges[run.owner];
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
                         };
                         let store = flown;
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
+                        let constants = [run.first, r.span.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces, 1, 1);
+                        list.Dispatch(run.pieces, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
@@ -9254,14 +9294,15 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
                         let mut every = true;
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                        for run in &compares {
+                            let r = &plan.ranges[run.owner];
                             let Some((_, Some(_), size)) = r.shadow.card_sides() else {
                                 every = false;
                                 continue;
                             };
-                            let groups = r.span.pieces.clamp(1, 65535);
+                            let groups = run.pieces.clamp(1, 65535);
                             let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                [run.first, r.span.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
