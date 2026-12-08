@@ -69,6 +69,7 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    persistent_initializer: bool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -93,6 +94,7 @@ impl Pending {
     ) -> Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
         Pending {
+            persistent_initializer: matches!(shaders.as_slice(), [shader] if shader.stage == "compute" && initializes_mappings(&shader.container)),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -114,6 +116,7 @@ impl Pending {
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
         Pending {
+            persistent_initializer: false,
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -642,6 +645,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if p.persistent_initializer {
+            wait_for(p, frame);
+            return p.made.get()?.as_ref();
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -684,6 +691,17 @@ enum BudgetedWait {
     SkipQuadVariant,
     Wait(Duration),
     DefaultPath,
+}
+
+fn initializes_mappings(container: &[u8]) -> bool {
+    const ENTRY: &[u8] = b"CS_ComputeBlendshapeMappings";
+    container.windows(ENTRY.len()).any(|window| window == ENTRY)
+}
+
+#[test]
+fn only_the_persistent_mapping_producer_bypasses_the_budget() {
+    assert!(initializes_mappings(b"\0CS_ComputeBlendshapeMappings_1234_Wrapped\0"));
+    assert!(!initializes_mappings(b"\0CS_ComputeSkinning_1234_Wrapped\0"));
 }
 
 /// A quad mask variant that is not lasting is never waited for unless
