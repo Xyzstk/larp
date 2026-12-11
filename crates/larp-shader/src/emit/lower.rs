@@ -3434,6 +3434,19 @@ pub(super) fn escaping_execz_branches(program: &Program, structured: &Structured
     branches
 }
 
+/// Each recognized scalar join has a single-block arm that falls through to its
+/// join. A barrier in that arm could be missed by another guest wave. With a
+/// loop or indirect exit we also cannot exclude a later visit to a barrier
+/// (including one in a loop header); leave such barrier programs out of this path.
+pub(super) fn unsafe_scalar_widening(p: &Program, wide: &HashSet<usize>) -> bool {
+    let barrier = |b: &crate::ir::Block| b.insts.iter().any(|i| i.name() == "s_barrier");
+    p.blocks.iter().any(barrier) && (wide.iter().any(|&b| {
+        !matches!(p.blocks[b].exit, Exit::Branch { not_taken, .. } if !barrier(&p.blocks[not_taken]))
+    }) || p.blocks.iter().enumerate().any(|(b, block)| {
+        block.exit == Exit::Indirect || block.exit.successors().iter().any(|&next| next <= b)
+    }))
+}
+
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
 /// host waves must meet, [`take_needs`]): the ones to take wave-wide
 /// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one

@@ -530,14 +530,19 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
     ir::with_gone(by_hash::stripped_gone(c), || {
-        let (rejoined, structured, tracked, raised);
-        let (p, st, io, res) = if native.stage == HwStage::Cs && let Some(program) = ir::reconverge_entry_barrier(p) {
-            rejoined = program;
-            structured = structure::structure(&rejoined)?;
-            tracked = resource::track(&rejoined, &native.layout, native.stage, Some(&structured))?;
-            raised = io::raise(&rejoined, native)?;
-            (&rejoined, &structured, &raised, &tracked)
-        } else { (p, st, io, res) };
+        let rewritten = (native.stage == HwStage::Cs)
+            .then(|| ir::reconverge_entry_barrier(p))
+            .flatten()
+            .and_then(|program| {
+                let structured = structure::structure(&program).ok()?;
+                let tracked = resource::track(&program, &native.layout, native.stage, Some(&structured)).ok()?;
+                let raised = io::raise(&program, native).ok()?;
+                Some((program, structured, raised, tracked))
+            });
+        let (p, st, io, res) = match rewritten.as_ref() {
+            Some((program, structured, raised, tracked)) => (program, structured, raised, tracked),
+            None => (p, st, io, res),
+        };
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
@@ -569,6 +574,11 @@ fn emit_forms(
     if let crate::native::StageIo::Cs(compute) = native.io {
         let wide = lower::escaping_execz_branches(p, st);
         if !wide.is_empty() {
+            if compute.threads.iter().product::<u32>() > (if native.wave64 { 64 } else { 32 })
+                && lower::unsafe_scalar_widening(p, &wide)
+            {
+                return Err(ShaderError::Unsupported { offset: 0, what: "a wave-wide EXECZ branch can bypass a group barrier" });
+            }
             if native.wave64 && host_uses_wave32() && compute.threads.iter().product::<u32>() > 64
                 && wide.iter().any(|&block| block != 0)
                 && lower::branch_regions(st, true).is_none_or(|regions| regions.iter().any(|(_, region)| wide.iter().any(|&block| region[block]))) {
