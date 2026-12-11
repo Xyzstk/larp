@@ -1415,6 +1415,32 @@ mod gpu {
     }
 
     #[test]
+    fn entry_barrier_then_scalar_join_is_not_a_loop() {
+        // The first EXECZ guards only a barrier. Its appended meeting block jumps
+        // back in storage order, not in control flow. The second guards an SGPR.
+        let words = [v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(1),
+            S_BARRIER, s_or_exec64(20), s_mov_b32(16, 129), v_cmp_eq_v0(32),
+            s_and_saveexec_vcc64(20), s_cbranch_execz(1), s_mov_b32(16, 130),
+            s_or_exec64(20), vop1(1, 0, 16)];
+        let code = words.iter().copied().chain([S_ENDPGM]).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let p = ir::build(&code, true, 8).unwrap();
+        let mut rewritten = ir::reconverge_entry_barrier(&p).unwrap();
+        let st = structure::structure(&rewritten).unwrap();
+        let wide = lower::escaping_execz_branches(&rewritten, &st);
+        assert_eq!(wide.len(), 1);
+        assert!(!lower::unsafe_scalar_widening(&rewritten, &wide));
+        // A real back edge to the entry must still fail closed.
+        let end = rewritten.blocks.iter_mut().find(|b| b.exit == ir::Exit::End).unwrap();
+        end.exit = ir::Exit::Jump(0);
+        assert!(lower::unsafe_scalar_widening(&rewritten, &wide));
+        for wave32 in [true, false] {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            build_cs_with(&words, false, [128, 1, 1], true, true);
+            lower::TEST_HOST_WAVE32.set(was);
+        }
+    }
+
+    #[test]
     fn non_entry_scalar_join_cannot_widen_over_a_group_barrier() {
         // The first (scalar) branch puts the EXECZ in a non-entry block. The
         // scalar is live at the join; only the fallthrough arm has the barrier.

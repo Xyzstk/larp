@@ -3440,11 +3440,19 @@ pub(super) fn escaping_execz_branches(program: &Program, structured: &Structured
 /// (including one in a loop header); leave such barrier programs out of this path.
 pub(super) fn unsafe_scalar_widening(p: &Program, wide: &HashSet<usize>) -> bool {
     let barrier = |b: &crate::ir::Block| b.insts.iter().any(|i| i.name() == "s_barrier");
-    p.blocks.iter().any(barrier) && (wide.iter().any(|&b| {
+    if !p.blocks.iter().any(barrier) { return false; }
+    if wide.iter().any(|&b| {
         !matches!(p.blocks[b].exit, Exit::Branch { not_taken, .. } if !barrier(&p.blocks[not_taken]))
-    }) || p.blocks.iter().enumerate().any(|(b, block)| {
-        block.exit == Exit::Indirect || block.exit.successors().iter().any(|&next| next <= b)
-    }))
+    }) || p.blocks.iter().any(|block| block.exit == Exit::Indirect) { return true; }
+
+    // Rewrites may append blocks. Reverse postorder, unlike storage order, is
+    // topological on an acyclic CFG: an edge to an already visited block is a cycle.
+    let mut seen = vec![false; p.blocks.len()];
+    for b in crate::ir::reverse_postorder(&p.blocks) {
+        seen[b] = true;
+        if p.blocks[b].exit.successors().iter().any(|&next| seen[next]) { return true; }
+    }
+    false
 }
 
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
