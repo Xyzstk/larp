@@ -791,6 +791,7 @@ impl Feed {
                 self.u64(2);
                 self.u8(n);
             }
+            Reg::ModeIeee => self.u64(3),
         }
     }
 

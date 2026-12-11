@@ -912,16 +912,47 @@ class AnalyzeTests(unittest.TestCase):
                 code, report, _, paths = self.run_case(**kwargs)
                 validator.validate(json.loads(paths["report"].read_text(encoding="utf-8")))
 
+    def test_windows_gpu_without_nvidia_smi(self):
+        from unittest import mock
+        gpu = {"Name": "AMD Radeon RX 7800 XT", "DriverVersion": "32.0.32029.2010"}
+        result = mock.Mock(returncode=0, stdout="CPU\n" + json.dumps([gpu]))
+        with mock.patch.object(analyze.sys, "platform", "win32"), \
+                mock.patch.object(analyze.subprocess, "run", side_effect=[OSError(), result]) as run:
+            _, detected_gpu, detected_driver = analyze._host_hardware()
+        self.assertEqual((detected_gpu, detected_driver), (gpu["Name"], gpu["DriverVersion"]))
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("Win32_VideoController", run.call_args.args[0][-1])
+
+    def test_windows_gpu_ambiguous_or_malformed(self):
+        from unittest import mock
+        cards = [{"Name": "Integrated"}, {"Name": "Discrete"}]
+        for data in (json.dumps(cards), "[]", "invalid"):
+            result = mock.Mock(returncode=0, stdout="CPU\n" + data)
+            with self.subTest(data=data), mock.patch.object(analyze.sys, "platform", "win32"), \
+                    mock.patch.object(analyze.subprocess, "run", side_effect=[OSError(), result]):
+                self.assertEqual(analyze._host_hardware(), ("CPU", None, None))
+        invalid = [{"Name": "GPU", "DriverVersion": "bad"}]
+        self.assertEqual(analyze._single_cim_gpu(invalid), ("GPU", None))
+
+    def test_nvidia_smi_skips_video_controller_query(self):
+        from unittest import mock
+        smi = mock.Mock(returncode=0, stdout="NVIDIA GPU, 555.12\n")
+        cpu = mock.Mock(returncode=0, stdout="CPU\n")
+        with mock.patch.object(analyze.sys, "platform", "win32"), \
+                mock.patch.object(analyze.subprocess, "run", side_effect=[smi, cpu]) as run:
+            self.assertEqual(analyze._host_hardware(), ("CPU", "NVIDIA GPU", "555.12"))
+        self.assertNotIn("Win32_VideoController", run.call_args.args[0][-1])
+
     def test_cpu_name_reads_cim(self):
         from unittest import mock
         result = mock.Mock(returncode=0, stdout="AMD Ryzen 7 5800X 8-Core Processor\n")
         with mock.patch.object(analyze.subprocess, "run", return_value=result):
-            self.assertEqual(analyze._cpu_name(), "AMD Ryzen 7 5800X 8-Core Processor")
+            self.assertEqual(analyze._host_hardware()[0], "AMD Ryzen 7 5800X 8-Core Processor")
 
     def test_cpu_name_falls_back_on_error(self):
         from unittest import mock
         with mock.patch.object(analyze.subprocess, "run", side_effect=OSError("no powershell")):
-            self.assertEqual(analyze._cpu_name(), analyze.platform.processor() or None)
+            self.assertEqual(analyze._host_hardware()[0], analyze.platform.processor() or None)
 
     # -- schema ---------------------------------------------------------------------
 

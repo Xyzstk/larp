@@ -63,6 +63,14 @@ impl Instruction {
     }
 }
 
+/// The bits selected by a SOPK hardware-register operand for HW_REG_MODE.
+pub(crate) fn mode_bits(imm: u16) -> Option<std::ops::Range<u16>> {
+    let first = imm >> 6 & 31;
+    (imm & 63 == 1).then_some(first..first + (imm >> 11) + 1)
+}
+
+pub(crate) const MODE_IEEE: u16 = 9;
+
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     walk_code(code, |_, _| false)
