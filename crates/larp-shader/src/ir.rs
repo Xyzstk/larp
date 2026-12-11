@@ -1084,6 +1084,9 @@ pub(crate) fn reconverge_entry_barrier(program: &Program) -> Option<Program> {
     let Exit::Branch { taken, not_taken } = entry.exit else { return None };
     let guard = entry.insts.last()?;
     if guard.name() != "s_cbranch_execz" || !entry.preds.is_empty() { return None; }
+    // Moving the barrier does not make an SCC selected by different edges a
+    // per-thread value. Keep the original join for the wave-wide safety check.
+    if program.blocks[taken].phis.iter().any(|phi| phi.reg == Reg::Scc) { return None; }
     let mut barriers = program.blocks.iter().enumerate().flat_map(|(block, code)| {
         code.insts.iter().enumerate().filter(|(_, inst)| inst.name() == "s_barrier").map(move |(index, _)| (block, index))
     });
