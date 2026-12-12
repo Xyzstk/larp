@@ -174,7 +174,7 @@ fn run_writes(
     let runs: Vec<_> = lists.iter().collect();
     let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
-    commands.push(Some(behind));
+    commands.push(Some(behind.list));
     gpu_finished(host, queue, &commands);
     after_gpu();
     lists.last().unwrap().land_readbacks_for_test();
@@ -248,7 +248,7 @@ fn compare_full_object(
     gpu_finished(
         host,
         queue,
-        &[Some(list.list.cast().unwrap()), Some(behind)],
+        &[Some(list.list.cast().unwrap()), Some(behind.list)],
     );
     list.land_readbacks_for_test();
     // SAFETY: as above, now after delivery, through the same guest pointer.
@@ -527,6 +527,14 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         }
     }
 
+    // The writer can starve the readers, so an Equal while it runs is not
+    // guaranteed. It has stopped with the hash of the bytes it left
+    // published, so every compare from here on is uncontested and must be
+    // Equal: wait, bounded, for one before stopping the readers.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while equal_count.load(Relaxed) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     done.store(true, Ordering::Release);
     for r in readers {
         r.join().unwrap();
@@ -539,5 +547,9 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         equal_count.load(Relaxed),
         not_judged_count.load(Relaxed)
     );
-    assert!(equal_count.load(Relaxed) > 0);
+    assert!(
+        equal_count.load(Relaxed) > 0,
+        "readers must judge an uncontested compare Equal (not_judged={})",
+        not_judged_count.load(Relaxed)
+    );
 }
