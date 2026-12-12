@@ -205,9 +205,11 @@ pub(crate) fn texture(
 
 #[cfg(test)]
 fn small_candidate(desc: &D3D12_RESOURCE_DESC) -> bool {
+    // SAFETY: matches the C shim signature and the Windows resource descriptor ABI.
     unsafe extern "C" {
         fn larp_d3d12ma_small_candidate(desc: &D3D12_RESOURCE_DESC) -> i32;
     }
+    // SAFETY: desc points to an initialized descriptor for the duration of the call.
     unsafe { larp_d3d12ma_small_candidate(desc) != 0 }
 }
 
@@ -281,17 +283,22 @@ fn eligible_array_is_actually_placed_on_small_alignment() {
         },
         ..Default::default()
     };
+    // SAFETY: live device and initialized resource description.
     let default = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
     let made = texture(host, &desc, D3D12_RESOURCE_STATE_COMMON).unwrap();
+    // SAFETY: made owns a live resource reference.
     let actual = unsafe { made.GetDesc() };
     assert_eq!(actual.DepthOrArraySize, 33);
     assert_eq!(actual.Alignment, 4096);
+    // SAFETY: actual was returned by the live device resource.
     let placed = unsafe { host.device.GetResourceAllocationInfo(0, &[actual]) };
     assert!(placed.SizeInBytes < default.SizeInBytes);
     eprintln!(
         "actual array: {} -> {} bytes",
         default.SizeInBytes, placed.SizeInBytes
     );
+}
+
 /// Whether the title's texture objects that would be committed are placed
 /// in the pools' heaps instead ([`title_piece`]): `LARP_TITLE_TEXTURES_IN_HEAPS`
 /// (opt-in, [`larp_core::switch::on`]), and only under Wine, where
