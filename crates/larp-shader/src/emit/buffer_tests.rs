@@ -4346,14 +4346,23 @@ pub(super) mod gpu {
                 "v_mbcnt(-1) (wave64={wave64}) must not emit countbits (unaryBits.i32): {ops:?}"
             );
         }
-        // Live RTX 5080 hardware execution check (WaveSize(32) compute shaders):
-        // lane 0 has 0 bits below it -> v_mbcnt_lo(-1, 5) == 5, v_mbcnt_hi(-1, 7) == 7.
+        // Live hardware execution check (WaveSize(32) compute shaders): lane 0 has 0 bits below
+        // it -> v_mbcnt_lo(-1, 5) == 5, v_mbcnt_hi(-1, 7) == 7. Every lane stores to the same
+        // word, so the lo check runs lane 0 alone: with 32 lanes the word holds whichever lane
+        // stored last, lane 0's on the RTX 5080 this was written on, lane 31's (36) on an
+        // RX 9060 XT. The hi count is 7 in every lane of a wave of 32.
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Ok(host) = device(false) {
             let lo_body = [0xD765_0000u32, 193 | ((128 + 5) << 9)];
-            let lo_shader = build_cs_with(&lo_body, false, [32, 1, 1], false, false);
+            let (lo_shader, lo_ops) = super::super::shader::recording(|| {
+                build_cs_with(&lo_body, false, [1, 1, 1], false, false)
+            });
+            assert!(
+                lo_ops.iter().any(|op| op == "waveGetLaneIndex"),
+                "single-thread v_mbcnt_lo must retain the lane-index operation: {lo_ops:?}"
+            );
             let got = run(&host, &lo_shader, &[[0, 0, 0, 0]], None).expect("hardware mbcnt_lo");
             assert_eq!(got[0], 5, "hardware v_mbcnt_lo(-1, 5) on lane 0 must be 5");
 
