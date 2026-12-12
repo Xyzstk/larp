@@ -2667,17 +2667,17 @@ fn signed(v: i64) -> u64 {
 /// The bitstream: little-endian 32-bit words filled from bit 0.
 #[derive(Default)]
 struct Writer {
-    words: Vec<u32>,
+    bytes: Vec<u8>,
     cur: u64,
     bits: u32,
-    /// Per open block: abbreviation width, index of its length word.
+    /// Per open block: abbreviation width, byte offset after its length word.
     stack: Vec<(u32, usize)>,
 }
 
 impl Writer {
     fn with_capacity(words: usize) -> Self {
         Self {
-            words: Vec::with_capacity(words),
+            bytes: Vec::with_capacity(words * 4),
             cur: 0,
             bits: 0,
             stack: Vec::with_capacity(4),
@@ -2695,7 +2695,7 @@ impl Writer {
         self.cur |= v << self.bits;
         self.bits += width;
         if self.bits >= 32 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur >>= 32;
             self.bits -= 32;
         }
@@ -2717,7 +2717,7 @@ impl Writer {
 
     fn align(&mut self) {
         if self.bits > 0 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur = 0;
             self.bits = 0;
         }
@@ -2734,15 +2734,16 @@ impl Writer {
         self.vbr(id, 8);
         self.vbr(u64::from(width), 4);
         self.align();
-        self.words.push(0);
-        self.stack.push((width, self.words.len()));
+        self.bytes.extend_from_slice(&0u32.to_le_bytes());
+        self.stack.push((width, self.bytes.len()));
     }
 
     fn exit(&mut self) {
         self.emit(0, self.width()); // END_BLOCK
         self.align();
         let (_, start) = self.stack.pop().expect("open block");
-        self.words[start - 1] = (self.words.len() - start) as u32;
+        let words = ((self.bytes.len() - start) / 4) as u32;
+        self.bytes[start - 4..start].copy_from_slice(&words.to_le_bytes());
     }
 
     /// An unabbreviated record.
@@ -2771,11 +2772,7 @@ impl Writer {
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        let mut out = Vec::with_capacity(self.words.len() * 4);
-        for &w in &self.words {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
-        out
+        self.bytes
     }
 }
 
@@ -2784,7 +2781,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writer_record_bytes_and_finish_match_reference() {
+    fn writer_record_bytes_matches_record() {
         let payloads: &[(&[u64], &[u8])] = &[
             (&[], b""),
             (&[], b"dxil-ms-dx"),
@@ -2808,10 +2805,33 @@ mod tests {
             ops.extend(bytes.iter().map(|&b| u64::from(b)));
             w_ref.record(6, &ops);
             w_ref.exit();
-            w_ref.align();
-            let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(got, expected);
+            assert_eq!(got, w_ref.finish());
         }
+    }
+
+    #[test]
+    fn writer_preserves_nested_block_lengths_and_tail_padding() {
+        let mut writer = Writer::default();
+        writer.bytes(b"BC\xc0\xde");
+        writer.enter(8, 3);
+        writer.record(2, &[0, 31, 32, u64::MAX]);
+        writer.enter(12, 4);
+        writer.record_bytes(6, &[7], b"dx.op");
+        writer.exit();
+        writer.record(4, &[17, 63, 64]);
+        writer.exit();
+        writer.emit(5, 3);
+
+        assert_eq!(
+            writer.finish(),
+            [
+                0x42, 0x43, 0xc0, 0xde, 0x21, 0x0c, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00,
+                0x13, 0x08, 0xe0, 0x03, 0x83, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0x27, 0x0c, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x63,
+                0x18, 0x07, 0x39, 0xe0, 0x83, 0x1b, 0xbc, 0x03, 0x3c, 0x00, 0x00, 0x23,
+                0x86, 0xe8, 0x0f, 0x40, 0x01, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+            ],
+        );
     }
 
     #[test]
@@ -3150,6 +3170,11 @@ mod pixel_discard_tests {
 
 #[cfg(test)]
 impl Module {
+    #[cfg(windows)]
+    pub(crate) fn blocks_and_phis(&self) -> (usize, usize) {
+        (self.blocks.len(), self.blocks.iter().map(|b| b.phis.len()).sum())
+    }
+
     /// The instructions of the blocks reached from the entry, one per line,
     /// with results numbered in order and constants and functions written
     /// out: two modules that compute the same thing the same way list the

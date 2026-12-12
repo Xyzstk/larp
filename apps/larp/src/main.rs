@@ -425,9 +425,7 @@ fn main() -> Result<()> {
             // shutdown begins: a normal window close must not force Safe
             // Mode on the next launch.
             if let Some(marker) = &marker {
-                marker.arm();
-                let marker = marker.clone();
-                larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(move || marker.clear()));
+                marker.arm_for_run();
             }
             let result = run::run(
                 &exe,

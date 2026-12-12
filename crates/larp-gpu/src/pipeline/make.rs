@@ -3886,12 +3886,19 @@ fn lost(slot: usize) {
 /// Workers [`lost`] replaces in one run before the run is ended.
 const MAX_GUARD_REPLACEMENTS: u64 = 4;
 
+static PRELOAD_EXIT: OnceLock<fn()> = OnceLock::new();
+
+/// Register the runner's orderly shutdown before starting preload workers.
+pub fn on_preload_exit(hook: fn()) {
+    let _ = PRELOAD_EXIT.set(hook);
+}
+
 /// `LARP_PRELOAD=1` (off unless set): the run only makes the pipelines the
 /// list of earlier runs names, then leaves before any input, once the
 /// list and the blobs are on disk; the next start finds them all and its
 /// hold at the menu is short. `LARP_PRELOAD_FLUSH_S` (default 120): how long
 /// it waits at most for the blob writer before leaving.
-fn preload_done(made: u64) {
+pub fn preload_done(made: u64) -> ! {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
     let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
@@ -3901,6 +3908,10 @@ fn preload_done(made: u64) {
     }
     let not_written = super::blobs::queued_writes();
     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    // This exit skips the runner's cleanup after run() returns.
+    if let Some(hook) = PRELOAD_EXIT.get() {
+        hook();
+    }
     std::process::exit(0);
 }
 
@@ -4434,6 +4445,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            blake3: [0; 32],
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -4466,6 +4478,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            blake3: [0; 32],
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

@@ -867,6 +867,16 @@ pub(super) mod gpu {
                     1 if slot == super::super::SLOT_STRIDES => {
                         list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
                     }
+                    1 if slot == super::super::SLOT_MEMORY => {
+                        // Map guest page zero to the target UAV in slot 1, byte zero.
+                        let pages = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut data = std::ptr::null_mut();
+                        pages.Map(0, None, Some(&mut data)).map_err(|e| e.to_string())?;
+                        data.cast::<[u32; 2]>().write([1, 0]);
+                        pages.Unmap(0, None);
+                        list.SetComputeRootShaderResourceView(param, pages.GetGPUVirtualAddress());
+                        scratch.push(pages);
+                    }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
                         let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -882,6 +892,7 @@ pub(super) mod gpu {
                     ud[u.index as usize] = match (u.root, u.slot) {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                        (RootType::Other(crate::emit::USER_MEMORY_BASE), 0) => 0,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
@@ -3367,6 +3378,57 @@ pub(super) mod gpu {
             inst_emits, 3,
             "LDS-broadcast M1 must keep Phase-A emitIndices pre-init (Phase A + BB_oob + BB_real): {inst_ops:?}"
         );
+    }
+
+    #[test]
+    fn global_float_atomic_batch_preserves_bits_and_shrinks_cfg() {
+        // v[1:2] = page zero, v3 = initial bits, v4 = operand. Alternate
+        // min/max with one repeated address to exercise source ordering.
+        let build = |separate: bool, wave64: bool| {
+            let mut body = Vec::new();
+            for off in [4, 8, 12, 16] {
+                body.extend(buffer_store_dword(3, 8, off));
+            }
+            body.push(sopp(10, 0)); // s_barrier
+            for (op, off, src) in [(63, 4, 4), (64, 8, 4), (63, 12, 4), (64, 16, 4), (64, 12, 3)] {
+                if separate {
+                    body.push(vop1(0x001, 4, sgpr(3))); // reload v4 between operations
+                }
+                body.extend([(0x37 << 26) | (op << 18) | (2 << 14) | off, (125 << 16) | (src << 8) | 1]);
+            }
+            let mut counts = (0, 0);
+            let (shader, ops) = super::super::shader::recording(|| {
+                build_cs_full(&body, false, [1, 1, 1], wave64, false, None, (|_| {}, |l| counts = l.blocks_and_phis))
+            });
+            let sites = ops.iter().filter(|op| *op == "atomicCompareExchange.i32").count();
+            assert_eq!(sites, if separate { 5 } else { 1 });
+            (shader, counts)
+        };
+        // Compare raw output words to the scalar DXIL operations on the
+        // same backend, including both NaN payloads and signed-zero ties.
+        let values = [0, 0x80000000, 0x40400000, 0xc0000000, 0x7f800000,
+                      0xff800000, 1, 0x80000001, 0x7fc01234, 0xff801234];
+        let cases: Vec<_> = values.into_iter()
+            .flat_map(|a| values.into_iter().map(move |b| [0, 0, a, b]))
+            .collect();
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for wave64 in [false, true] {
+            let (single, before) = build(true, wave64);
+            let (batch, after) = build(false, wave64);
+            assert!(after.0 < before.0 && after.1 < before.1, "{before:?} -> {after:?}");
+
+            run_on_capable_backends(device, |label, host| {
+                let expected = run_and_read(host, &single, &cases, None, 5)?;
+                let actual = run_and_read(host, &batch, &cases, None, 5)?;
+                for ((case, a), b) in cases.iter().zip(expected.chunks_exact(5)).zip(actual.chunks_exact(5)) {
+                    assert_eq!(&a[1..], &b[1..], "{label} {case:x?}");
+                    if case[2..] == [0x40400000, 0xc0000000] {
+                        assert_eq!(&b[1..], &[case[3], case[2], case[2], case[2]]);
+                    }
+                }
+                Ok(())
+            }).unwrap();
+        }
     }
 
     #[test]

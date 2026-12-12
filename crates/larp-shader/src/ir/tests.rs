@@ -431,3 +431,19 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
 }
+
+#[test]
+fn effects_dedups_reads_with_regset_preserving_first_seen_order() {
+    let inst = Instruction {
+        offset: 0,
+        encoding: gfx10::Encoding::Vop2,
+        opcode: 3, // v_add_f32 v0, v0, v0
+        words: gfx10::Words::from([0x0600_0100]),
+    };
+    let inst = inst_of(inst, false, 8).unwrap().unwrap();
+    assert_eq!(
+        inst.reads,
+        vec![(Reg::V(0), NONE), (Reg::S(EXEC), NONE)]
+    );
+    assert_eq!(inst.writes, vec![(Reg::V(0), NONE)]);
+}

@@ -96,7 +96,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
-        include_str!("emit/tail_tests.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
@@ -139,6 +138,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/host.rs"),
         include_str!("emit/partial_wave_tests.rs"),
         include_str!("emit/rect.rs"),
+        include_str!("emit/tail_tests.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),
     ]
