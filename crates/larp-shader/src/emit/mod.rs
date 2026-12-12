@@ -915,8 +915,10 @@ fn emit_forms(
         let mut wide = lower::escaping_execz_branches(p, st);
         wide.extend(st.wide.iter().copied());
         if !wide.is_empty() {
+            // A branch inherited from st.wide need not have the single-block
+            // arm of a scalar join. Check its entire region as in widen_with.
             if compute.threads.iter().product::<u32>() > (if native.wave64 { 64 } else { 32 })
-                && lower::unsafe_scalar_widening(p, &wide)
+                && (barrier_in_wide(p, st, &wide) || lower::unsafe_scalar_widening(p, &wide))
             {
                 return Err(ShaderError::Unsupported { offset: 0, what: "a wave-wide EXECZ branch can bypass a group barrier" });
             }
@@ -2718,6 +2720,42 @@ mod widen_tests {
                                 result.err(),
                             );
                         }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn seeded_wide_skip_cannot_bypass_a_nested_barrier() {
+        for host_wave32 in [false, true] {
+            with_host_wave32(host_wave32, || {
+                for nested in [false, true] {
+                    // Two guest waves. Only wave zero enters the outer EXECZ arm.
+                    // Its first block contains the inner scalar branch, not the barrier.
+                    let mut body = vec![
+                        0x7d84_0080, // v_cmp_eq_u32 vcc_lo, 0, v0
+                        0xbe94_3c6a, // s_and_saveexec_b32 s20, vcc_lo
+                        0xbf88_0003, // s_cbranch_execz to the restore
+                        0xbf06_8000, // s_cmp_eq_u32 s0, 0
+                        0xbf84_0001, // s_cbranch_scc0 to the restore
+                        if nested { S_BARRIER } else { s_mov_b32(22, 129) },
+                        0x887e_147e, // s_or_b32 exec_lo, exec_lo, s20
+                    ];
+                    if !nested {
+                        body.push(S_BARRIER); // positive control: after reconvergence
+                    }
+                    let b = build_fixture(&body, 64, false);
+                    let st = structure::structure_wide(&b.p, &[0].into_iter().collect()).unwrap();
+                    assert!(st.wide.contains(&0));
+                    assert!(super::lower::escaping_execz_branches(&b.p, &st).is_empty());
+                    let c = empty_container();
+                    let result = super::emit_forms(&c, super::by_hash::hash(&c), &b.native, &b.p, &st, &b.io, &b.res);
+                    if nested {
+                        assert!(matches!(result, Err(ShaderError::Unsupported { what, .. }) if what.contains("group barrier")),
+                            "host_wave32={host_wave32}: expected nested barrier refusal, got {:?}", result.map(|_| "translated"));
+                    } else {
+                        validate_dxil(&result.expect("a barrier after the join is safe").dxil);
                     }
                 }
             });
