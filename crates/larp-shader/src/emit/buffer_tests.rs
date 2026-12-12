@@ -1,4 +1,4 @@
-//! Typed buffer accesses as the console's buffer unit makes them, after
+﻿//! Typed buffer accesses as the console's buffer unit makes them, after
 //! cool_fox 9a6c829d6 (whose `valu_tests` these follow):
 //!
 //! - Normalized buffer codes load as the float nearest their quotient
@@ -665,11 +665,7 @@ pub(super) mod gpu {
     /// shifts (t253) and every other root view the translation declares
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
-<<<<<<< HEAD
-    fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
-=======
-    pub(in crate::emit) fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
->>>>>>> upstream/main
+    pub(in crate::emit) fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
         run_and_read(host, shader, cases, typed, 1)
     }
 
@@ -6206,3 +6202,4 @@ pub(super) mod gpu {
         );
     }
 }
+
