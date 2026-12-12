@@ -314,7 +314,7 @@ pub(super) mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, (|_| {}, |_| {}))
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, None, (|_| {}, |_| {}))
     }
 
     /// [`build_cs`] with assertion hooks on tracked [`resource::Resources`]
@@ -325,7 +325,7 @@ pub(super) mod gpu {
         check_res: impl FnOnce(&resource::Resources),
         check_lowered: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, (check_res, check_lowered))
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, None, (check_res, check_lowered))
     }
 
     /// Validates `dxil` where a validator loads; a validator named by `LARP_DXIL` that
@@ -349,7 +349,7 @@ pub(super) mod gpu {
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, (|_| {}, |_| {}))
+        build_cs_full(body, heap, test_cs_io(threads), wave64, emitted, None, (|_| {}, |_| {}))
     }
 
     fn build_cs_with_table_entry(
@@ -358,13 +358,19 @@ pub(super) mod gpu {
         extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_view, (|_| {}, check))
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, extra_view, (|_| {}, check))
+    }
+
+    // A barrier can order global memory without using LDS. Only fixtures
+    // accessing shared memory should request it in COMPUTE_PGM_RSRC2.
+    fn test_cs_io(threads: [u32; 3]) -> ComputeIo {
+        ComputeIo { rsrc2: 5 << 1, threads } // user SGPRs s0..s4
     }
 
     fn build_cs_full(
         body: &[u32],
         heap: bool,
-        threads: [u32; 3],
+        compute: ComputeIo,
         wave64: bool,
         emitted: bool,
         extra_view: Option<(u32, ResourceType)>,
@@ -411,10 +417,7 @@ pub(super) mod gpu {
                 user_data: 4,
                 slot: 1,
             }],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1 | u32::from(body.contains(&S_BARRIER)) << 15, // 5 user SGPRs: s0..s4
-                threads,
-            }),
+            io: StageIo::Cs(compute),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         if let Some((table_offset_dwords, kind)) = extra_view {
@@ -430,8 +433,8 @@ pub(super) mod gpu {
                 slot: 2,
             });
             native.io = StageIo::Cs(ComputeIo {
-                rsrc2: 8 << 1, // 8 user SGPRs: s0..s7
-                threads,
+                rsrc2: (compute.rsrc2 & !(0x1f << 1)) | (8 << 1), // user SGPRs s0..s7
+                ..compute
             });
         }
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -1235,7 +1238,7 @@ pub(super) mod gpu {
             body.push(s_mov_b32(23, 0x80));
             let op: u32 = if lz { 0x27 } else { 0x24 };
             body.extend([0x3C << 26 | op << 18 | 0x108, 1 | 3 << 16 | 5 << 21]);
-            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, (|_| {}, |_| {}));
+            let shader = build_cs_full(&body, true, test_cs_io([1, 1, 1]), false, true, None, (|_| {}, |_| {}));
 
             let width = (80 >> mip) as u32;
             let w = width as f32;
@@ -1858,7 +1861,9 @@ pub(super) mod gpu {
                 let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
                 store[0] |= 1 << 12;
                 body.extend(store);
-                let shader = build_cs_with(&body, false, [128,1,1], true, true);
+                let mut compute = test_cs_io([128, 1, 1]);
+                compute.rsrc2 |= 1 << 15; // 128 LDS dwords for the cross-wave exchange
+                let shader = build_cs_full(&body, false, compute, true, true, None, (|_| {}, |_| {}));
                 let result = run_words(&host, &shader, [0;4], 129).unwrap();
                 for lane in 0..128 { assert_eq!(result[lane+1], (lane ^ 64) as u32, "{adapter} {width} lane {lane}"); }
                 eprintln!("EXECZ scalar and group barrier readbacks passed: {adapter}, wave{width} target");
@@ -3502,7 +3507,7 @@ pub(super) mod gpu {
             }
             let mut counts = (0, 0);
             let (shader, ops) = super::super::shader::recording(|| {
-                build_cs_full(&body, false, [1, 1, 1], wave64, false, None, (|_| {}, |l| counts = l.blocks_and_phis))
+                build_cs_full(&body, false, test_cs_io([1, 1, 1]), wave64, false, None, (|_| {}, |l| counts = l.blocks_and_phis))
             });
             let sites = ops.iter().filter(|op| *op == "atomicCompareExchange.i32").count();
             assert_eq!(sites, if separate { 5 } else { 1 });
