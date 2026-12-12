@@ -1,7 +1,7 @@
 //! Host pipelines are made by workers, from the start on: every pipeline
 //! the list of an earlier run names ([`listed`], `super::created`) and
-//! every one the title creates is queued at once, and the title is kept at
-//! its menu until the queue is empty ([`holding_input`]), with the count
+//! every one the title creates is queued at once. With the render-phase
+//! barrier installed the menu can take input during warmup, with the count
 //! across the top of the picture ([`progress`]). Translating a shader and
 //! the host driver's compile take from milliseconds to seconds each, and
 //! the title draws with any of its 84,000 pipelines with no word before:
@@ -2002,7 +2002,7 @@ fn note_hold_ended() {
 
 /// Called when the detour of the title's render-phase build is placed.
 pub(crate) fn render_phases_hooked() {
-    PHASES_HOOKED.store(true, Ordering::Relaxed);
+    PHASES_HOOKED.store(true, Ordering::Release);
 }
 
 /// Whether a creation now falls in the world's load: the render-phase
@@ -2090,6 +2090,12 @@ fn listed() {
             peak_working_mib = peak_working >> 20,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        // Finish submitting the list before a button can take the title
+        // to the barrier. Its wait still covers every outstanding compile.
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        if INPUT.give_early(PHASES_HOOKED.load(Ordering::Acquire), preload) {
+            tracing::info!(waiting = WAITING.load(Ordering::Relaxed), "pipelines: the title gets its input during warmup");
+        }
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
@@ -2130,43 +2136,48 @@ static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title is kept at its menu ([`holding_input`]).
+/// Startup worker burst, independent of whether the menu takes input.
 static HOLD: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title gets no input yet: from its first creation of a
-/// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
-/// with the listed pipelines queued. The title's menu shows and its world
-/// does not start; the menu's own first batch is created within 4 s of
-/// the first creation (58,003 graphics pipelines), far
-/// faster than the workers make it, so a queue that long empty has no
-/// more coming before a button is pressed. Held once: the pipelines the title creates
-/// later (the second batch of a first run, with no list; tens in play)
-/// are made beside the title.
-pub fn holding_input() -> bool {
+fn warming_up() -> bool {
     HOLD.load(Ordering::Relaxed)
+}
+
+/// The script clock starts at the first input release, once per process.
+struct MenuInput(OnceLock<Instant>);
+
+impl MenuInput {
+    fn blocked(&self, warming: bool) -> bool {
+        warming && self.0.get().is_none()
+    }
+
+    fn give_early(&self, hooked: bool, preload: bool) -> bool {
+        hooked && !preload && self.release()
+    }
+
+    fn release(&self) -> bool {
+        self.0.set(Instant::now()).is_ok()
+    }
+}
+
+static INPUT: MenuInput = MenuInput(OnceLock::new());
+
+pub fn holding_input() -> bool {
+    INPUT.blocked(warming_up())
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
-/// When the menu's hold ended ([`holding_input`]); unset until then. Set
-/// once and never cleared: the title is held once a process.
-static INPUT_GIVEN: OnceLock<Instant> = OnceLock::new();
-
-/// Ends the menu's hold: opens the world-load window ([`note_hold_ended`]),
-/// gives the title its input, and only then publishes the moment
-/// ([`input_given_at`]), so whoever sees the moment also sees the hold over.
-fn end_hold() {
+/// End the worker burst and release input if it was still held.
+fn end_hold() -> bool {
     note_hold_ended();
     HOLD.store(false, Ordering::Relaxed);
-    let _ = INPUT_GIVEN.set(Instant::now());
+    INPUT.release()
 }
 
-/// When the title got its input: the end of the menu's hold
-/// ([`holding_input`]), however long the pipelines took. `None` while the
-/// hold has not ended, or not begun; it begins at the title's first
-/// creation of a pipeline. Once `Some`, [`holding_input`] reads `false`.
+/// Once `Some`, [`holding_input`] reads `false` even during the worker burst.
 pub fn input_given_at() -> Option<Instant> {
-    INPUT_GIVEN.get().copied()
+    INPUT.0.get().copied()
 }
 
 /// The title's render phases are built ([`wait_until_all_made`] returned):
@@ -2405,7 +2416,7 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    end_hold();
+                    let released = end_hold();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -2427,7 +2438,8 @@ fn progress() {
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
-                        "pipelines: every queued one is made, the title gets its input"
+                        "pipelines: every queued one is made, {}",
+                        if released { "the title gets its input" } else { "startup warmup complete" }
                     );
                     if quad_prewarm() {
                         tracing::info!(
@@ -2799,8 +2811,7 @@ fn resolve_asked_workers(env: Option<&str>, setting: Option<&str>, logical: usiz
 /// How many workers make pipelines: three quarters of the logical
 /// processors, 2 to 24. A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
-/// made while the title stands at its menu ([`holding_input`]), where it
-/// has little to do itself. On a 32-thread PC (16 cores) the
+/// made during startup ([`warming_up`]). On a 32-thread PC (16 cores) the
 /// driver's compiles run side by side, at a cost each: the 176 compute
 /// pipelines over 0.2 s that one run made one or two at a time took 344 s
 /// there, 427 s with eight in flight (1.24 times as long each)
@@ -2893,10 +2904,8 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
-/// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
+/// One startup worker per logical processor, up to 24 and to what
+/// the memory lets ([`memory_cap`]).
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
@@ -2938,8 +2947,8 @@ fn workers() -> bool {
     })
 }
 
-/// Whether the workers run at normal priority while the title is held at
-/// its menu ([`holding_input`]), and below normal only from then on.
+/// Whether workers run at normal priority during startup ([`warming_up`])
+/// and below normal only from then on.
 /// `LARP_PIPELINE_HOLD_PRIORITY=normal|below`.
 fn raise_in_hold() -> bool {
     static RAISE: OnceLock<bool> = OnceLock::new();
@@ -3216,7 +3225,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
         let mut raised: Option<bool> = None;
         loop {
             if let Some((i, steady)) = hold_role
-                && leaves(i, steady, holding_input())
+                && leaves(i, steady, warming_up())
             {
                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -3233,7 +3242,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             // while it is held at its menu, where it has little to do
             // ([`raise_in_hold`]); not over a raise a waiter made meanwhile
             // ([`set_own_priority`]).
-            let want = raised_now(holding_input(), raise_in_hold());
+            let want = raised_now(warming_up(), raise_in_hold());
             raised = set_own_priority(lock, mark, raised, want, |normal| {
                 set_own_thread_priority(normal);
             });
@@ -4006,6 +4015,35 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_input_requires_the_phase_barrier_and_an_interactive_run() {
+        for (hooked, preload) in [(false, false), (false, true), (true, true)] {
+            let input = MenuInput(OnceLock::new());
+            assert!(!input.blocked(false));
+            assert!(input.blocked(true));
+            assert!(!input.give_early(hooked, preload));
+            assert!(input.blocked(true));
+            assert!(input.release());
+            assert!(!input.blocked(false));
+        }
+    }
+
+    #[test]
+    fn early_menu_input_keeps_burst_workers_and_the_first_script_epoch() {
+        let input = MenuInput(OnceLock::new());
+        let warming = true;
+        assert!(input.blocked(warming));
+        assert!(input.give_early(true, false));
+        let first = *input.0.get().unwrap();
+        assert!(!input.blocked(warming));
+        assert!(!leaves(8, 8, warming));
+        assert!(raised_now(warming, true));
+        assert!(!input.release());
+        assert_eq!(input.0.get(), Some(&first));
+        assert!(!input.blocked(false));
+        assert!(leaves(8, 8, false));
+    }
 
     #[test]
     fn a_paused_guard_is_sampled_with_every_retention_setting_off() {

@@ -96,7 +96,7 @@ jobs:
             }
 
             const notes = [];
-            if (touchesShader) notes.push('- **Cache impact:** changes the shader translator, replacement shaders, or `crates/larp-gpu/src/shader_cache.rs`. Classify as **PARTIAL or FULL** for milestone batching.');
+            if (touchesShader) notes.push('- **Cache impact:** changes the shader translator, replacement shaders, or `crates/larp-gpu/src/shader_cache.rs`. Classify as **PARTIAL or FULL** (see `docs/releases.md`).');
             else if (filesComplete) notes.push('- **Cache impact:** `NONE` (no shader translator, replacement shader, or GPU shader cache files changed).');
             else notes.push('- **Cache impact:** the changed-file list is incomplete. Please classify the cache impact manually.');
             if (touchesBlobs) notes.push('- **Review gate:** modifies `pipeline/blobs*` — requires admin review to preserve PR #376 scoping.');

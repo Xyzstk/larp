@@ -21,8 +21,7 @@
 **/build.rs @gamingwithhomie @larpcity/release-managers
 /crates/larp-gpu/src/pipeline/blobs.rs @gamingwithhomie @larpcity/release-managers
 
-# Shader & replacement-shader changes (Cache: PARTIAL/FULL) — require admin or shader reviewer sign-off
-# so cache-invalidating PRs are batched into the planned Cache: FULL milestone.
+# Shader & replacement-shader changes (Cache: PARTIAL/FULL) — require admin or shader reviewer sign-off.
 /crates/larp-shader/ @gamingwithhomie @larpcity/shader-reviewers @vanya890 @owsware @aptenstudio @SteamEngineAmur
 /shaders/ @gamingwithhomie @larpcity/shader-reviewers @vanya890 @owsware @aptenstudio
 
