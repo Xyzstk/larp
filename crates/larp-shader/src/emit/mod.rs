@@ -832,7 +832,8 @@ fn emit_forms(
         }
     }
     // A wave-local loop trip count cannot be used to rendezvous the whole group.
-    // Keep each guest wave on one host wave when the pair rewriter accepts it.
+    // A false positive selects a different exact form only if the pair rewriter accepts it;
+    // otherwise translation continues with the original path.
     if native.wave64 && host_uses_wave32() && by_hash::rule(c).is_none()
         && matches!(native.io, crate::native::StageIo::Cs(cs) if {
             let threads = cs.threads.iter().product::<u32>();

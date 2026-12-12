@@ -90,9 +90,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
-        include_str!("emit/host.rs"),
-        include_str!("emit/independent_loop_tests.rs"),
-        include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
@@ -139,6 +136,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/independent_loop_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/partial_wave_tests.rs"),
         include_str!("emit/rect.rs"),
