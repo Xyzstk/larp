@@ -534,7 +534,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 /// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
-/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
+/// `bitcode/pairs.rs` for explicit pairs and unlisted loops on wave64 CS targeting wave32,
 /// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
 /// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
@@ -841,7 +841,13 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
-    if host_wave32 && rule_of(h) == Some(Rule::LanePairs) && facts.pairs_target {
+    // For unlisted programs the independent-loop selector runs on the IR. A warm
+    // hit has only the stored facts: include the pair rewriter for the superset
+    // with backward branches, including the wave32 retry on dual-width hosts.
+    if host_wave32 && facts.pairs_target && match rule_of(h) {
+        Some(rule) => rule == Rule::LanePairs,
+        None => facts.backward_branch,
+    } {
         push_tag!(14);
         f.bytes(scoped_pairs);
         any = true;
@@ -969,6 +975,32 @@ mod tests {
         )
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn independent_loop_pairs_survive_warm_lookup() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0338;
+        assert!(rule_of(UNLISTED).is_none());
+        let looping = super::super::independent_loop_tests::independently_looping_waves(128);
+        let mut straight = cs_program(true, [128, 1, 1]);
+        straight.code = 0xbf81_0000u32.to_le_bytes().to_vec();
+        for (program, expect_pairs) in [(&looping, true), (&straight, false)] {
+            let code = Some((program.code.len() as u32, code_key(&program.code)));
+            let facts = ProgramFacts::from_bits(ProgramFacts::of(Some(program)).bits()).unwrap();
+            for wave32 in [true, false] {
+                let mut tags = Vec::new();
+                let cold = rules_digest(UNLISTED, Some(program), Rules::default(), wave32, Some(&mut tags));
+                assert_eq!(tags.contains(&14), wave32 && expect_pairs, "{tags:?}");
+                let old = super::super::lower::TEST_HOST_WAVE32.replace(Some(wave32));
+                let warm = cached_rules_digest(UNLISTED, code, facts, Rules::default(), false);
+                let retry = cached_rules_digest(UNLISTED, code, facts, Rules::default(), true);
+                let cold_retry = host_rules_digest(UNLISTED, Some(program), Rules::default(), true);
+                super::super::lower::TEST_HOST_WAVE32.set(old);
+                assert_eq!(cold, warm);
+                assert_eq!(cold_retry, retry);
+            }
+        }
+    }
+
     #[test]
     fn program_facts_round_trip_through_their_bits() {
         for bits in 0..1u8 << 5 {
@@ -1018,7 +1050,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 7);
+        assert_eq!(aux.len(), 8);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1149,7 +1181,7 @@ mod tests {
         let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
         const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0004;
 
-        // Tag 14: Rule::LanePairs only on wave64 CS targeting wave32 host.
+        // Tag 14: explicit LanePairs rules still apply without a loop.
         let h_pairs = WHOLE
             .iter()
             .find(|(_, r)| *r == Rule::LanePairs)

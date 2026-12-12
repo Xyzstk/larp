@@ -50,7 +50,7 @@ fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
     }
 }
 
-fn independently_looping_waves(threads: u32) -> NativeProgram {
+pub(super) fn independently_looping_waves(threads: u32) -> NativeProgram {
     let mut words = vec![
         0x340A_0082, // v_lshlrev_b32 v5, 2, v0: output address
         0x2C0C_0086, // v_lshrrev_b32 v6, 6, v0: console wave id
@@ -90,7 +90,7 @@ fn independent_wave_loops_use_exact_wave32_pairs() {
     for threads in [128, 256] {
         let native = independently_looping_waves(threads);
         let program = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
-        let shader = translate_built(&container, &native, &program).unwrap();
+        let shader = translate_built_hashed(&container, by_hash::hash(&container), &native, &program).unwrap();
         let psv = Container::parse(&shader.dxil)
             .unwrap()
             .part(FourCC::PSV0)
@@ -137,7 +137,7 @@ fn independent_loops_match_the_guest_lane_values() {
                 let native = independently_looping_waves(threads);
                 let program = ir::build(&native.code, true, native.vgprs).unwrap();
                 let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
-                let result = translate_built(&container, &native, &program);
+                let result = translate_built_hashed(&container, by_hash::hash(&container), &native, &program);
                 lower::TEST_HOST_WAVE32.set(previous);
                 let mut shader = result.unwrap();
                 validator.validate(&mut shader.dxil).unwrap();
