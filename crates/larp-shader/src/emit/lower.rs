@@ -60,6 +60,8 @@ enum Val {
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
+    pub(super) blocks_and_phis: (usize, usize),
+    #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
     /// For tests: each user-data `cbufferLoadLegacy` of the lowered IR, before clean-up, as
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
@@ -3782,7 +3784,7 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         name,
                         "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
                     ) || name.starts_with("v_dot");
-                    let mut ops = v.src.clone();
+                    let mut ops = v.src.to_vec();
                     if reads_dst && let Some(dst) = v.dst {
                         ops.push(dst);
                     }
@@ -4112,9 +4114,9 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             _ => None,
         };
         let ops: Vec<Operand> = match &inst.fields {
-            Fields::Valu(v) => v.src.clone(),
+            Fields::Valu(v) => v.src.to_vec(),
             Fields::Sop { dst, src, .. } => {
-                let mut o = src.clone();
+                let mut o = src.to_vec();
                 if matches!(name, "s_addk_i32" | "s_mulk_i32") {
                     o.extend(dst.iter().copied());
                 }
@@ -4123,7 +4125,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             Fields::Buffer { data, .. } if name.contains("_atomic_") || name.contains("_store_") => {
                 data.iter().copied().collect()
             }
-            Fields::Ds { data, .. } if name == "ds_add_rtn_u32" && lds_counter => data.clone(),
+            Fields::Ds { data, .. } if name == "ds_add_rtn_u32" && lds_counter => data.to_vec(),
             _ => Vec::new(),
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
@@ -6709,7 +6711,10 @@ impl<'a> Lower<'a> {
                     self.emit_mesh_alloc(&plan)
                         .map_err(|w| unsupported(offset, w))?;
                 }
-                self.inst(b, i)?;
+                let run = self.float_atomic_run(b, i);
+                self.inst(b, i, run)?;
+                // Grouped atomics have no register writes or mode changes.
+                i += run - 1;
                 self.float_mode = self.float_mode.after(&p.blocks[b].insts[i]);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
@@ -6780,11 +6785,15 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(all(test, windows))]
+        let blocks_and_phis = self.s.m.blocks_and_phis();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
         };
         Ok(Lowered {
+            #[cfg(all(test, windows))]
+            blocks_and_phis,
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
             #[cfg(test)]
@@ -7502,6 +7511,142 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Small runs of independent, non-returning operations can share a
+    /// directory lookup and CAS body. Never cross an instruction, EXEC
+    /// change or a per-instruction fence. Bound the operand select chains.
+    fn float_atomic_run(&self, b: usize, i: usize) -> usize {
+        let insts = &self.x.p.blocks[b].insts;
+        if !matches!(insts[i].name(), "global_atomic_fmin" | "global_atomic_fmax")
+            || self.x.native.stage != HwStage::Cs
+            || (crate::spill::is_spilled(self.x.native) && bvh_fences_enabled())
+        {
+            return 1;
+        }
+        let mut n = 0;
+        for inst in insts[i..].iter().take(6) {
+            let Fields::Flat {
+                dst: None,
+                addr: Some(Operand::Vector { .. }),
+                data: Some(Operand::Vector { .. }),
+                saddr: None | Some(Operand::Scalar { code: NULL, .. }),
+                lds: false,
+                cache,
+                ..
+            } = &inst.fields else { break };
+            let site = (b, i + n);
+            if cache.glc || !inst.writes.is_empty()
+                || !matches!(inst.name(), "global_atomic_fmin" | "global_atomic_fmax")
+                || self.x.st.guards[b][i + n] != self.x.st.guards[b][i]
+                || !self.scalar.get(&site).is_some_and(|a| a.param == MEMORY)
+                || self.made_of.evals.contains(&site)
+                || self.sections.get(&b).is_some_and(|s| s.contains_key(&(i + n)))
+            {
+                break;
+            }
+            n += 1;
+        }
+        if n >= 3 { n } else { 1 }
+    }
+
+    fn float_atomic_batch(&mut self, b: usize, i: usize, n: usize) -> Result<(), Why> {
+        let mut args = Vec::with_capacity(n);
+        for inst in &self.x.p.blocks[b].insts[i..i + n] {
+            let Fields::Flat { addr: Some(addr), data: Some(data), offset, .. } = &inst.fields else {
+                unreachable!()
+            };
+            let base = self.vgprs(inst, addr, 2)?;
+            let (lo, hi) = self.address_plus(base[0], base[1], i32::from(*offset));
+            let value = self.vgprs(inst, data, 1)?[0];
+            args.push([lo, hi, value, self.s.m.bool(inst.name() == "global_atomic_fmin")]);
+        }
+        let guard = self.guard(b, i)?;
+        let at = self.begin_guarded(guard);
+        let pre = self.cur;
+        let head = self.s.m.new_block();
+        self.s.m.terminate(pre, Term::Br(head));
+        self.cur = head;
+        let index = self.s.m.phi(head, self.s.t.i32);
+        let mut selected = args[0];
+        for (j, arg) in args.iter().enumerate().skip(1) {
+            let slot = self.s.m.i32(j as u32);
+            let take = self.s.m.cmp(head, pred::EQ, index, slot);
+            for (dst, &src) in selected.iter_mut().zip(arg) {
+                *dst = self.s.m.select(head, take, src, *dst);
+            }
+        }
+        // Recompute the page and fault report on every iteration, even
+        // when neighbouring addresses happen to share the same page.
+        let [lo, hi, value, minimum] = selected;
+        let (h, byte) = self.memory(lo, hi, None);
+        self.float_atomic_cas(h, byte, value, minimum);
+        let tail = self.cur;
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let count = self.s.m.i32(n as u32);
+        let next = self.s.m.bin(tail, Bin::Add, index, one);
+        self.s.m.set_phi(index, vec![(zero, pre), (next, tail)]);
+        let more = self.s.m.cmp(tail, pred::IULT, next, count);
+        self.cur = self.s.m.new_block();
+        self.s.m.terminate(tail, Term::CondBr(more, head, self.cur));
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    fn float_atomic_cas(&mut self, h: V, byte: V, v: V, minimum: V) -> V {
+        // A float minimum or maximum has no atomic operation on
+        // the host: the dword is exchanged for the smaller (larger)
+        // of itself and the value until no other thread got in
+        // between. Each failed pass means another one's succeeded;
+        // the limit only keeps a broken card from hanging.
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let head = self.cur;
+        let first = self.s.raw_buffer_load_i32(head, h, byte, 1, 4, false);
+        let first = self.s.m.extract(head, first, 0);
+        let (pass, done) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::Br(pass));
+        self.cur = pass;
+        let seen = self.s.m.phi(pass, i32t);
+        let n = self.s.m.phi(pass, i32t);
+        let (f32t, fv) = (self.s.t.f32, self.as_float(v));
+        let fseen = self.as_float(seen);
+        // `dx.op.binary`: FMax 35, FMin 36.
+        let fixed = self.s.m.int_value(minimum);
+        let mut pick = |opcode| {
+            let f = self.s.op(pass, "binary.f32", Attr::ReadNone, f32t, opcode, &[fseen, fv]);
+            self.as_int(f)
+        };
+        let wanted = match fixed {
+            Some(0) => pick(35),
+            Some(_) => pick(36),
+            None => {
+                let min = pick(36);
+                let max = pick(35);
+                self.s.m.select(pass, minimum, min, max)
+            }
+        };
+        let found = self.s.op(
+            pass,
+            "atomicCompareExchange.i32",
+            Attr::NoUnwind,
+            i32t,
+            79,
+            &[h, byte, iu, iu, seen, wanted],
+        );
+        let one = self.s.m.i32(1);
+        let n1 = self.s.m.bin(pass, Bin::Add, n, one);
+        let lost = self.s.m.cmp(pass, pred::NE, found, seen);
+        let limit = self.s.m.i32(1 << 16);
+        let more = self.s.m.cmp(pass, pred::IULT, n1, limit);
+        let again = self.s.m.bin(pass, Bin::And, lost, more);
+        self.s.m.terminate(pass, Term::CondBr(again, pass, done));
+        let zero = self.s.m.i32(0);
+        self.s.m.set_phi(seen, vec![(first, head), (found, pass)]);
+        self.s.m.set_phi(n, vec![(zero, head), (n1, pass)]);
+        self.cur = done;
+        found
+    }
+
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
     /// memory by address (`resource::MEMORY`): the address is the VGPR
     /// pair, each lane its own.
@@ -7620,47 +7765,8 @@ impl<'a> Lower<'a> {
                 )
             }
             None => {
-                // A float minimum or maximum has no atomic operation on
-                // the host: the dword is exchanged for the smaller (larger)
-                // of itself and the value until no other thread got in
-                // between. Each failed pass means another one's succeeded;
-                // the limit only keeps a broken card from hanging.
-                let head = self.cur;
-                let first = self.s.raw_buffer_load_i32(head, h, byte, 1, 4, false);
-                let first = self.s.m.extract(head, first, 0);
-                let (pass, done) = (self.s.m.new_block(), self.s.m.new_block());
-                self.s.m.terminate(head, Term::Br(pass));
-                self.cur = pass;
-                let seen = self.s.m.phi(pass, i32t);
-                let n = self.s.m.phi(pass, i32t);
-                let (f32t, fv) = (self.s.t.f32, self.as_float(v));
-                let fseen = self.as_float(seen);
-                // `dx.op.binary`: FMax 35, FMin 36.
-                let pick = if op == "fmin" { 36 } else { 35 };
-                let wanted = self
-                    .s
-                    .op(pass, "binary.f32", Attr::ReadNone, f32t, pick, &[fseen, fv]);
-                let wanted = self.as_int(wanted);
-                let found = self.s.op(
-                    pass,
-                    "atomicCompareExchange.i32",
-                    Attr::NoUnwind,
-                    i32t,
-                    79,
-                    &[h, byte, iu, iu, seen, wanted],
-                );
-                let one = self.s.m.i32(1);
-                let n1 = self.s.m.bin(pass, Bin::Add, n, one);
-                let lost = self.s.m.cmp(pass, pred::NE, found, seen);
-                let limit = self.s.m.i32(1 << 16);
-                let more = self.s.m.cmp(pass, pred::IULT, n1, limit);
-                let again = self.s.m.bin(pass, Bin::And, lost, more);
-                self.s.m.terminate(pass, Term::CondBr(again, pass, done));
-                let zero = self.s.m.i32(0);
-                self.s.m.set_phi(seen, vec![(first, head), (found, pass)]);
-                self.s.m.set_phi(n, vec![(zero, head), (n1, pass)]);
-                self.cur = done;
-                found
+                let minimum = self.s.m.bool(op == "fmin");
+                self.float_atomic_cas(h, byte, v, minimum)
             }
         };
         let was = self.end_guarded(at, &[(was, old)])[0];
@@ -11142,7 +11248,7 @@ impl<'a> Lower<'a> {
     // ---- instructions ----
     // ---- instructions ----
 
-    fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+    fn inst(&mut self, b: usize, i: usize, run: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         self.cur_inst = i;
@@ -11292,6 +11398,7 @@ impl<'a> Lower<'a> {
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
             Fields::Ds { .. } => self.ds(inst, b, i),
+            Fields::Flat { .. } if run > 1 => self.float_atomic_batch(b, i, run),
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };

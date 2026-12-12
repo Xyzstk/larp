@@ -19,9 +19,19 @@ section 4 first; this guide covers the review after it.
 
 ## Reporting findings
 
-- Label each finding **blocker** (wrong behaviour, data loss, a crash, a
-  broken invariant or hard rule), **should** (a rule broken or a real risk,
-  fix before merge) or **nit** (style or wording; optional).
+- Label each finding by two questions, reachability first, then impact.
+  **Reachable** means a supported input or setting, or a plausible next
+  change, gets there; **unreachable** means none does today (a shape no
+  program has), and the finding names the trigger that would.
+  - **blocker**: reachable, with wrong behaviour, data loss, a crash, or a
+    broken invariant or hard rule.
+  - **should**: a rule broken, or reachable with a harmful effect; fix
+    before merge.
+  - **nit**: style or wording, or reachable with an effect that is harmless
+    or undoes itself; say the mechanism that makes it harmless. Optional.
+  - **latent**: unreachable today, whatever its impact; a follow-up note with
+    its trigger, and a suggested fix when that fix is small. It never holds
+    the PR.
 - Tie each finding to a concrete failure (the input or state, then the wrong
   result) or to a rule by name (from AGENTS.md or `docs/agents/`). A finding
   with neither is a nit at most.
@@ -33,14 +43,29 @@ section 4 first; this guide covers the review after it.
   a separate list, labelled pre-existing.
 - End with what you did not check (a platform, a path, hardware runs).
 - Verdict (AGENTS.md section 4): any blocker or should is `REQUEST-CHANGES`;
-  only nits is `APPROVE`, or `COMMENT` while a needed runtime or hardware
-  check hasn't run. Pre-existing problems alone never block.
+  only latent findings and nits is `APPROVE`, or `COMMENT` while a needed
+  runtime or hardware check hasn't run. Pre-existing problems alone never
+  block.
 
 Accepted: "should: `batch.rs:114` clears `buf`, then line 120 reads
 `buf.len()`, so an empty batch reports the previous batch's size. Read the
 length before the clear."
 
 Rejected: "This might cause issues on some systems; consider more testing."
+
+Accepted: "nit: `helper.py:51` a TERM landing between `Popen` and the
+assignment leaves the child running, but the child is the launcher's
+watchdog (`while kill -0 <launcher pid>; do sleep 1; done`), which exits
+within a second of the launcher, so the effect undoes itself. Blocking the
+signals across the spawn would close it."
+
+Accepted: "latent: `mod.rs:836` a one-wave program whose lane pairs are
+refused falls back to the split form, which can hang on 32-lane hosts. No
+program in the title has that shape today; the trigger is a loop-barrier
+program that writes memory outside its group." (with an `APPROVE`)
+
+Rejected: `REQUEST-CHANGES` for a fallback path that no program in the title
+reaches, without naming an input that would reach it.
 
 ## Checklist
 
@@ -127,3 +152,28 @@ Jobs triggered by `workflow_run` or `pull_request_target` run with the base
 repository's permissions. They must never check out PR code or read artifacts
 from a PR's run; reading the PR's metadata through the API (files, labels,
 line counts) is safe.
+
+## Re-reviewing resolved change requests
+
+A new `COMMENT` review does **not** clear an earlier `CHANGES_REQUESTED` review from the same reviewer. This procedure supplements [AGENTS.md §4](../../AGENTS.md#4-reviewing-pull-requests-humans--review-agents); it does not waive required runtime evidence or grant anyone repository permissions.
+
+### Who can do what
+
+- **Any reviewer:** re-review the exact head, account for their previous findings, and post the remaining gate. Outside contributors should supply the review ID, fixed head and resolution summary when requesting maintainer action; they need not have triage access to do useful review work.
+- **A reviewer with dismissal permission, or an authorized maintainer:** dismiss a resolved review, subject to the repository's review-dismissal restrictions. Do not assume that posting a review grants permission to dismiss it.
+- **Someone with triage access or higher:** synchronize labels. Other contributors should request the label transition rather than attempt it or claim it occurred.
+
+### Distinguish the remaining gate
+
+Use `REQUEST-CHANGES` (`CHANGES_REQUESTED` on GitHub) for unresolved author-actionable findings, including evidence the author must supply. Use `COMMENT`, not `APPROVE`, for maintainer-policy or external hardware/soak holds with no outstanding author action. Name that remaining gate explicitly.
+
+### Retire only a verified, resolved review
+
+1. Read all reviews and comments and re-review the **exact current head SHA**. Map every blocking finding from your earlier review to a verified fix or an outstanding item. If any remains unresolved, keep that change request active and state what remains.
+2. If all your blocking findings are fixed, identify your earlier review by reviewer, review ID and reviewed commit. Immediately before dismissal, re-fetch the head and reviews; if the head changed, re-review it first. A newer `COMMENT` alone is never evidence that the earlier findings are resolved.
+3. With the necessary permission, dismiss **only your own resolved** `CHANGES_REQUESTED` review, recording the fixed head and resolved findings in the reason. Otherwise, ask a maintainer to dismiss that exact review with that reason; do not silently treat it as cleared. A maintainer acting on that request must verify the resolution first, not dismiss unrelated reviewers' decisions to make the aggregate state green.
+4. Submit a fresh `COMMENT` review on the verified head naming the remaining external gate, not `APPROVE` while required evidence is missing. Re-fetch the reviews to verify the dismissal and the new review. If dismissal is still awaiting a maintainer, say so; the new comment does not supersede it. Another active change request still blocks the PR.
+
+### Synchronize labels without clearing other gates
+
+After verifying an updated head **and** an author re-request for review, a triager may move `pr:author-action` to `pr:review` only if no other author action remains. Keep outstanding hardware/evidence or maintainer holds visible (`needs-evidence`, `pr:maintainer` as applicable). If you cannot change labels, request the transition from a maintainer. A label change is not an approval and must not hide another reviewer's unresolved gate.

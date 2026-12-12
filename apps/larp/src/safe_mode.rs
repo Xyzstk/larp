@@ -228,7 +228,7 @@ impl CrashMarker {
     /// same folder, synced, then renamed over the marker. A partial write
     /// is therefore never at the marker's path; a stale temporary file is
     /// never read.
-    pub fn arm(&self) {
+    fn arm(&self) {
         let Some(text) = marker_text(&self.exe) else {
             tracing::warn!(
                 "safe mode: crash marker not written: the executable path cannot be stored"
@@ -241,6 +241,16 @@ impl CrashMarker {
                 self.path.display()
             );
         }
+    }
+
+    /// Both orderly title shutdown and preload completion bypass the return from run().
+    pub fn arm_for_run(&self) {
+        use larp_hle::modules::lifecycle;
+
+        self.arm();
+        let marker = self.clone();
+        lifecycle::on_orderly_shutdown(Box::new(move || marker.clear()));
+        larp_gpu::pipeline::on_preload_exit(lifecycle::run_orderly_shutdown_hooks);
     }
 
     /// Removes the marker: after a clean return from `run`, and again when
@@ -678,6 +688,40 @@ mod tests {
             !marker.take_previous(),
             "nothing is left to ask for safe mode"
         );
+    }
+
+    #[test]
+    fn preload_exit_only_clears_the_marker_on_success() {
+        // Run the real process exit in a child, with its own shutdown hooks.
+        let exe = std::env::current_exe().unwrap();
+        if let Some(cache) = std::env::var_os("TEST_PRELOAD_MARKER_DIR") {
+            let cache = PathBuf::from(cache);
+            let marker = CrashMarker::new(&cache, &exe).unwrap();
+            marker.arm_for_run();
+            assert!(marker.path.exists());
+            if cache.ends_with("interrupted") {
+                std::process::exit(17);
+            }
+            larp_gpu::pipeline::preload_done(0);
+        }
+
+        let dir = Scratch::new("preload");
+        for (case, code) in [("interrupted", 17), ("complete", 0)] {
+            let cache = dir.path().join(case);
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "safe_mode::tests::preload_exit_only_clears_the_marker_on_success",
+                ])
+                .env("TEST_PRELOAD_MARKER_DIR", &cache)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(code));
+            assert!(cache.is_dir(), "the child armed the marker");
+            let next = CrashMarker::new(&cache, &exe).unwrap();
+            assert_eq!(next.path.exists(), code != 0);
+            assert_eq!(next.take_previous(), code != 0);
+        }
     }
 
     #[test]
