@@ -269,7 +269,10 @@ fn small_alignment_checks_volume_depth_tile_padding_and_format() {
 fn eligible_array_is_actually_placed_on_small_alignment() {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
-    let host = crate::host::host().unwrap();
+    let Some(host) = crate::host::host() else {
+        eprintln!("skipping array placement: no usable D3D12 device");
+        return;
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: 32,
@@ -285,6 +288,18 @@ fn eligible_array_is_actually_placed_on_small_alignment() {
     };
     // SAFETY: live device and initialized resource description.
     let default = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+    // Query the device independently of the allocator. The default placement
+    // is a valid fallback if small alignment is unavailable or saves nothing.
+    let small = D3D12_RESOURCE_DESC { Alignment: 4096, ..desc };
+    // SAFETY: same live device and descriptor, with an explicit alignment request.
+    let requested = unsafe { host.device.GetResourceAllocationInfo(0, &[small]) };
+    if default.SizeInBytes == u64::MAX || requested.Alignment != small.Alignment
+        || requested.SizeInBytes >= default.SizeInBytes
+    {
+        eprintln!("skipping array placement: no smaller 4 KiB allocation (default {}, requested {}, alignment {})",
+            default.SizeInBytes, requested.SizeInBytes, requested.Alignment);
+        return;
+    }
     let made = texture(host, &desc, D3D12_RESOURCE_STATE_COMMON).unwrap();
     // SAFETY: made owns a live resource reference.
     let actual = unsafe { made.GetDesc() };
@@ -292,6 +307,7 @@ fn eligible_array_is_actually_placed_on_small_alignment() {
     assert_eq!(actual.Alignment, 4096);
     // SAFETY: actual was returned by the live device resource.
     let placed = unsafe { host.device.GetResourceAllocationInfo(0, &[actual]) };
+    assert_eq!(placed.SizeInBytes, requested.SizeInBytes);
     assert!(placed.SizeInBytes < default.SizeInBytes);
     eprintln!(
         "actual array: {} -> {} bytes",
