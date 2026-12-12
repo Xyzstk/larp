@@ -64,6 +64,9 @@ jobs:
           "
           fi
 
+      - name: Test Linux release ZIP permission helper
+        run: python3 tools/release/test_fix_linux_zip_permissions.py
+
       - name: Block committed binaries and archives in PRs
         if: github.event_name == 'pull_request'
         run: |

@@ -111,7 +111,7 @@ fn normalized_quotients_are_nearest_for_every_code() {
 }
 
 #[cfg(windows)]
-mod gpu {
+pub(super) mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -432,7 +432,7 @@ mod gpu {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
             let mut device: Option<ID3D12Device> = None;
             if warp {
-                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                let adapter = Host::warp_adapter(&factory)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
@@ -533,7 +533,7 @@ mod gpu {
         run_and_read(host, shader, cases, typed, 1)
     }
 
-    fn wave_hosts(width: u32) -> Vec<(String, Host)> {
+    pub(in crate::emit) fn wave_hosts(width: u32) -> Vec<(String, Host)> {
         let mut hosts = Vec::new();
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).unwrap();
@@ -554,7 +554,7 @@ mod gpu {
         hosts
     }
 
-    fn run_words(host: &Host, shader: &HostShader, case: [u32; 4], words: usize) -> Result<Vec<u32>, String> {
+    pub(in crate::emit) fn run_words(host: &Host, shader: &HostShader, case: [u32; 4], words: usize) -> Result<Vec<u32>, String> {
         run_and_read(host, shader, &[case], None, words)
     }
 
@@ -1426,8 +1426,10 @@ mod gpu {
                 for ((_, b_res), (backend, f_res)) in base.iter().zip(fast.iter()) {
                     for (&[a, ..], (&g0, &g1)) in single_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
                         if f32::from_bits(a).is_nan() {
-                            if (lo_bits & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0 && *backend == "warp" {
-                                assert_eq!(g1 & 0x7FFF_FFFF, 0, "warp med3 {label} NaN input {a:#010x}: got {g1:#010x}");
+                            if (c1 & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0 {
+                                // The clamp ends in FMin(-0.0, +0.0), whose zero sign DXIL leaves open:
+                                // WARP and hardware (RX 6950 XT: +0.0) may return either.
+                                assert_eq!(g1 & 0x7FFF_FFFF, 0, "{backend} med3 {label} NaN input {a:#010x}: got {g1:#010x}");
                             } else {
                                 // For med3(NaN, lo, hi), clamp yields lo (the non-NaN minimum), matching RDNA2.
                                 assert_eq!(
@@ -2350,6 +2352,44 @@ mod gpu {
             }
         }
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
+    }
+
+    /// `v_cvt_f16_f32` (to nearest even) through the emitter, on the hardware adapter and
+    /// WARP: the conversion-free lowering (`lower.rs` `f16_bits_rne`) gives the bits of its
+    /// CPU model (which `rne_tests` holds to the bit path) for every f16 tie and its
+    /// neighbours over a stride of halves, both signs, the denormal, overflow and FTZ
+    /// edges, infinity and NaN payloads.
+    #[test]
+    fn f16_narrowing_to_nearest_even_matches_its_model_on_the_gpu() {
+        let mut inputs = vec![
+            0x0000_0000, 0x0000_0001, 0x007F_FFFF, 0x0080_0000, 0x3300_0000, 0x3300_0001,
+            0x3380_0000, 0x387F_E000, 0x387F_F000, 0x3880_0000, 0x3F80_0000, 0x477F_E000,
+            0x477F_EFFF, 0x477F_F000, 0x4780_0000, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001,
+            0x7FC0_0000, 0x7FBF_E000, 0x7FFF_FFFF, 0x7FA0_2000,
+        ];
+        for h in (0u32..0x7C00).step_by(37).chain([0x3FF, 0x400, 0x7BFF]) {
+            // The f32 value of half h and the tie above it, with their f32 neighbours.
+            let v = if h < 0x400 {
+                (h as f32 * 2f32.powi(-24)).to_bits()
+            } else {
+                (h & 0x3FF | 0x400) << 13 & 0x7F_FFFF | ((h >> 10) + 112) << 23
+            };
+            let tie = ((f32::from_bits(v) as f64 + 2f64.powi(((h >> 10).max(1) as i32) - 26)) as f32).to_bits();
+            for b in [v, tie] {
+                inputs.extend([b.wrapping_sub(1), b, b + 1]);
+            }
+        }
+        let inputs: Vec<u32> = inputs.iter().flat_map(|&x| [x, x | 0x8000_0000]).collect();
+        let cases: Vec<[u32; 4]> = inputs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        let shader = build_valu_cs(&[vop1(0x0A, 0, vgpr(1))]);
+        let mut wrong = Vec::new();
+        run_cases(&shader, &cases, |label, [x, ..], got| {
+            let want = crate::emit::lower::f16_bits_rne_model(x, false);
+            if got & 0xFFFF != want && wrong.len() < 20 {
+                wrong.push(format!("{label}: {x:#010x} -> {:#06x}, want {want:#06x}", got & 0xFFFF));
+            }
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Reference CPU model of the console's f32 -> f16 conversion (RTZ or RTNE),

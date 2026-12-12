@@ -241,6 +241,14 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIsNotNone(report)
         self.assertIn("csv_unreadable", report["flags"])
 
+    def test_cut_off_csv_still_writes_a_report(self):
+        # A writer killed mid-field can leave a quoted field beyond csv's size limit.
+        csv_text = support.make_csv([16.7] * 10) + '"' + ("x" * 200_000)
+        code, report, _, _ = self.run_case(csv_text=csv_text)
+        self.assertEqual(code, 2)
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertIn("csv_malformed", report["flags"])
+
     def test_gpu_is_the_adapter_larp_ran_on(self):
         line = ("2026-12-06T12:00:01.000000Z \x1b[32m INFO\x1b[0m \x1b[2mlarp_gpu::host\x1b[0m\x1b[2m:\x1b[0m host device: "
                 "selected high-performance adapter \x1b[3madapter\x1b[0m\x1b[2m=\x1b[0mAMD Radeon RX 7600 "

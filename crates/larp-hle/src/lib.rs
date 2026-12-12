@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+mod achievements;
 pub mod firstperson;
 pub mod fov;
 mod host;
@@ -42,6 +43,7 @@ pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;
 pub mod memcheck;
+pub mod scriptevents;
 pub mod settings;
 pub mod weather;
 pub mod spatial_fallback;
@@ -63,7 +65,9 @@ pub use larp_gpu::slfg;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
+pub use larp_gpu::on_wine;
 pub use larp_gpu::reflex;
+pub use larp_gpu::antilag;
 pub use larp_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;

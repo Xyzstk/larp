@@ -24,6 +24,8 @@ mod run;
 mod shader;
 mod startup_report;
 mod subrender;
+#[cfg(windows)]
+mod tdr_cmd;
 mod translate;
 mod ziplogs;
 
@@ -188,6 +190,19 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
     },
+    /// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
+    /// frames are not reset as a hung GPU. Setting needs Administrator and a
+    /// restart of Windows.
+    #[cfg(windows)]
+    Tdr {
+        /// Seconds the GPU may take before Windows resets it (5 to 60). Only
+        /// raises: a value already at or above it is kept.
+        #[arg(long, value_name = "SECONDS")]
+        delay: Option<u32>,
+        /// Delete both values, back to Windows' defaults.
+        #[arg(long, conflicts_with = "delay")]
+        reset: bool,
+    },
     /// Inspect or configure NVIDIA's driver profile for larp: shader heap
     /// (`0x001ABC0F`), isolated DXCache directory (`0x00199FFF`), and shader
     /// disk-cache size cap (`0x00AC8497`).
@@ -348,6 +363,8 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         Command::StartupReport { log } => startup_report::run(log),
+        #[cfg(windows)]
+        Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         #[cfg(windows)]
         Command::NvProfile {
             mb,

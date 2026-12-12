@@ -62,6 +62,7 @@ mod fsrfg;
 mod mvfg;
 pub mod capture;
 pub mod console;
+pub mod antilag;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -130,7 +131,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
-mod tdr;
+pub mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
@@ -145,9 +146,10 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, erase_background, is_title_window,
-    on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
-    presentation_hwnd, set_borderless, window_destroyed,
+    WindowMessageHandler, alt_enter, device_removed, dispatch_presenter_message, erase_background,
+    is_title_window, log_removal_context, on_alt_enter, on_every_report, on_failure,
+    on_frame_thread, on_presenter_message, on_report, on_wine, presentation_hwnd, set_borderless,
+    window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
@@ -217,5 +219,15 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+#[cfg(windows)]
+pub fn host_is_uma() -> bool {
+    host::is_uma_if_ready()
+}
+
+#[cfg(not(windows))]
+pub fn host_is_uma() -> bool {
+    false
+}
 
 pub mod hud_layout;

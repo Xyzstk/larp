@@ -205,6 +205,18 @@ pub fn run(
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
+    if build.is_some_and(|build| build.blake3 == larp_game::KNOWN_BUILDS[0].blake3) {
+        // The one script-event hook, before any module registers a receiver:
+        // the pause menu's entry and Exit Game (#613) share it.
+        // SAFETY: the recognized title image is mapped and has not started yet.
+        let events = unsafe { larp_hle::scriptevents::install(&image) };
+        if let Err(why) = install_pause_after_dispatcher(events, || {
+            // SAFETY: the recognized title image is mapped and has not started yet.
+            unsafe { larp_hle::settings::pause::install(&image) }
+        }) {
+            tracing::warn!(why, "pause menu: installation skipped");
+        }
+    }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
@@ -420,6 +432,23 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
             false
         }
     }
+}
+
+fn install_pause_after_dispatcher(
+    dispatcher: Result<(), &'static str>,
+    install_pause: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    dispatcher.and_then(|()| install_pause())
+}
+
+#[cfg(test)]
+#[test]
+fn pause_hooks_are_not_installed_without_the_dispatcher() {
+    assert_eq!(
+        install_pause_after_dispatcher(Err("slot write failed"), || panic!("pause hooks ran")),
+        Err("slot write failed"),
+    );
+    assert_eq!(install_pause_after_dispatcher(Ok(()), || Ok(())), Ok(()));
 }
 
 /// The pipeline worker count `preload_threads` in settings.ini asks for:

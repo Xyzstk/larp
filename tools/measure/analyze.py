@@ -1072,6 +1072,8 @@ def _run(argv: list[str]) -> int:
     if csv_path.is_file():
         try:
             csv_error, intervals, times = parse_csv_text(read_text(csv_path))
+        except csv.Error:
+            csv_error = "csv_malformed"
         except OSError:
             csv_error = "csv_unreadable"
         if len(times) >= 2:

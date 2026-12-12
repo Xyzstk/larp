@@ -142,6 +142,12 @@ impl Title {
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
     }
+
+    /// The achievement progress the title reported (`crate::achievements`):
+    /// beside the settings.
+    pub fn achievements_file(&self) -> PathBuf {
+        self.storage.with_file_name(crate::achievements::FILE)
+    }
 }
 
 #[cfg(test)]
