@@ -20,6 +20,17 @@ if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
 set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
 if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
 set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
+if exist "%LARP_GAME_EXE%" goto :larp_dir_ok
+rem A hand-made game-dir.txt is written in the system code page, not UTF-8: re-read it there.
+for /f "tokens=3" %%a in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage" /v ACP 2^>nul') do set "LARP_ANSI_CP=%%a"
+set "LARP_GAME_DIR="
+if defined LARP_ANSI_CP chcp %LARP_ANSI_CP% >nul
+set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
+if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
+set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
+if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
+set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
+:larp_dir_ok
 
 if not exist "%LARP_GAME_EXE%" (
     echo ERROR: game_scarlett_master.exe not found at:
