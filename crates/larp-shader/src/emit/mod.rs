@@ -862,7 +862,15 @@ fn emit_hashed(
             .then(|| ir::reconverge_entry_barrier(p))
             .flatten()
             .and_then(|program| {
-                let structured = structure::structure(&program).ok()?;
+                // Splitting a scalar assignment and its use at the barrier hides
+                // the original join. Test the same EXEC wave-wide on both sides
+                // of the meeting, which every thread reaches unconditionally.
+                let structured = if lower::escaping_execz_branches(p, st).contains(&0) {
+                    let ir::Exit::Branch { taken: meeting, .. } = program.blocks[0].exit else { return None };
+                    structure::structure_wide(&program, &[0, meeting].into_iter().collect()).ok()?
+                } else {
+                    structure::structure(&program).ok()?
+                };
                 let tracked = resource::track(&program, &native.layout, native.stage, Some(&structured)).ok()?;
                 let raised = io::raise(&program, native).ok()?;
                 Some((program, structured, raised, tracked))
@@ -901,7 +909,8 @@ fn emit_forms(
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering_of(hash));
     if let crate::native::StageIo::Cs(compute) = native.io {
-        let wide = lower::escaping_execz_branches(p, st);
+        let mut wide = lower::escaping_execz_branches(p, st);
+        wide.extend(st.wide.iter().copied());
         if !wide.is_empty() {
             if compute.threads.iter().product::<u32>() > (if native.wave64 { 64 } else { 32 })
                 && lower::unsafe_scalar_widening(p, &wide)

@@ -1817,6 +1817,20 @@ pub(super) mod gpu {
     }
 
     #[test]
+    fn single_guard_scalar_and_barrier_preserve_both_wave_decisions() {
+        let body = [
+            s_mov_b32(16, 129), v_cmp_eq_v0(32), s_and_saveexec_vcc64(20), s_cbranch_execz(2),
+            s_mov_b32(16, 130), S_BARRIER, s_or_exec64(20), vop1(1, 0, 16),
+        ];
+        // Both the original guard and the retest after the unconditional
+        // meeting must be wide. Neither is an independent scalar join now.
+        for host_wave32 in [true, false] {
+            let (_, widened) = translated(&body, 128, true, host_wave32);
+            assert_eq!(widened, 2, "host_wave32={host_wave32}");
+        }
+    }
+
+    #[test]
     fn execz_scalar_and_group_barrier_readback() {
         let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for width in [32, 64] {
@@ -1827,16 +1841,17 @@ pub(super) mod gpu {
             }
             let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
             for (adapter, host) in hosts {
-                for selected in [0, 32, 64, 255] {
+                for (selected, barrier) in [0, 32, 64, 255].into_iter().flat_map(|lane| [(lane, false), (lane, true)]) {
                     let compare = if selected == 255 { 0x7d84_00c1 } else { v_cmp_eq_v0(selected) };
-                    let mut words = vec![s_mov_b32(16, 129), compare, s_and_saveexec_vcc64(20), s_cbranch_execz(1),
-                        s_mov_b32(16, 130), s_or_exec64(20), vop1(1, 5, 16), 0x340c_0082];
+                    let mut words = vec![s_mov_b32(16, 129), compare, s_and_saveexec_vcc64(20), s_cbranch_execz(1 + u32::from(barrier)), s_mov_b32(16, 130)];
+                    if barrier { words.push(S_BARRIER); }
+                    words.extend([s_or_exec64(20), vop1(1, 5, 16), 0x340c_0082]);
                     let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
                     store[0] |= 1 << 12;
                     words.extend(store);
                     let shader = build_cs_with(&words, false, [128, 1, 1], true, true);
                     let result = run_words(&host, &shader, [0; 4], 129).unwrap();
-                    for lane in 0..128 { assert_eq!(result[lane+1], if lane as u32 / 64 == selected / 64 {2} else {1}, "{adapter} {width} selected {selected} lane {lane}"); }
+                    for lane in 0..128 { assert_eq!(result[lane+1], if lane as u32 / 64 == selected / 64 {2} else {1}, "{adapter} {width} selected {selected} barrier {barrier} lane {lane}"); }
                 }
                 let mut body = vec![0x340c_0082, 0x3a0e_00c0, 0x340e_0e82, 0xd834_0000, 0x0000_0006, 0x360a_0081, 0x7d84_0a80,
                     s_and_saveexec_vcc64(20), s_cbranch_execz(1), S_BARRIER, s_or_exec64(20), 0xd8d8_0000, 0x0500_0007, 0xbf8c_c07f];
