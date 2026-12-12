@@ -8,7 +8,8 @@
 //! exception too), is reported from the unhandled-exception filter
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
-//! often states the reason. Panics of ours go to the crash log too.
+//! often states the reason, and a memory dump is written beside the log
+//! (`crash_dump`). Panics of ours go to the crash log too.
 
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
@@ -35,7 +36,12 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
+/// Also makes the thread that writes a crash's memory dump next to it
+/// ([`crate::crash_dump::prepare`]).
 pub fn log_crashes_to(file: std::path::PathBuf) {
+    if let Some(folder) = file.parent() {
+        crate::crash_dump::prepare(folder);
+    }
     if LOG.set(file).is_ok() {
         std::panic::set_hook(Box::new(|info| {
             let name = std::thread::current().name().unwrap_or("?").to_owned();
@@ -442,6 +448,23 @@ fn stacks_at_kill() -> bool {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    // SAFETY: as above.
+    unsafe { dump(info) };
+}
+
+/// Writes a memory dump next to the crash log (`LARP_CRASH_DUMP`, see
+/// [`crate::crash_dump`]) and says where, on the console and in the log.
+///
+/// # Safety
+/// See [`report_unhandled`].
+unsafe fn dump(info: *const EXCEPTION_POINTERS) {
+    // SAFETY: forwarded from the caller.
+    let line = match unsafe { crate::crash_dump::write(info) } {
+        Ok((path, size)) => format!("larp: memory dump written: {} ({} MB)", path.display(), size >> 20),
+        Err(why) => format!("larp: no memory dump: {why}"),
+    };
+    eprintln!("{line}");
+    append_to_log(&line);
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),

@@ -82,6 +82,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Verify against the exact PR head SHA** and real source lines — never guess line numbers or spec rules.
 - **Review beyond the hunk:** read the changed functions' callers and the code around them; duplicate logic, a second reader of the same setting, and interactions with untouched code only show there.
 - **Be concrete and concise:** Cite `file:line`, explain the exact bug/spec rule, and use `COMMENT` (not `APPROVE`) if runtime/hardware checks are still needed.
+- **Retire resolved change requests explicitly:** A newer `COMMENT` does not clear an earlier `CHANGES_REQUESTED`. Follow the [re-review procedure](docs/agents/reviewing.md#re-reviewing-resolved-change-requests).
 - **Fork CI safety:** Never click "Approve and run" on a fork PR modifying `.github/workflows/`, `**/.cargo/`, `.cargo/config.toml`, `**/build.rs`, `**/Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or launcher/shell scripts without inspecting every changed line first; approve only runs for a PR's current head (`docs/agents/reviewing.md`).
 - **Review findings meet the PR's history:** a reviewer may lack context the author has; answer a finding with the reason rather than changing course silently, in a new comment rather than an edit, so other agents see it.
 - **Re-review the delta:** after a full first round, later rounds review what changed since the last reviewed commit.

@@ -74,7 +74,7 @@ fn partial_wave_sizes_validate_without_changing_group_dimensions() {
         let io = io::raise(&program, &native).unwrap();
         let res = resource::track(&program, &native.layout, native.stage, Some(&st)).unwrap();
         let (mut shader, width) =
-            emit_program(&container, &native, &program, &st, &io, &res).unwrap();
+            emit_program(&container, by_hash::hash(&container), &native, &program, &st, &io, &res).unwrap();
         assert_eq!(width, Some(32));
         let psv = Container::parse(&shader.dxil)
             .unwrap()
@@ -121,7 +121,7 @@ fn partial_wave_covers_a_6_by_6_group_without_writing_past_it() {
     let container = Container::parse(&bytes).unwrap();
     let program = ir::build(&native.code, true, native.vgprs).unwrap();
     let previous = lower::TEST_HOST_WAVE32.replace(Some(true));
-    let result = translate_built(&container, &native, &program);
+    let result = translate_built_hashed(&container, by_hash::hash(&container), &native, &program);
     lower::TEST_HOST_WAVE32.set(previous);
     let mut shader = result.unwrap();
     let mut validator =

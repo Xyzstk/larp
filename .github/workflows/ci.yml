@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [main, amd-test, linux-test, release/**, arc/**]
   pull_request:
-    branches: [main, amd-test, linux-test]
+    branches: [main, amd-test, linux-test, release/**, arc/**]
   merge_group:
     branches: [main]
 
@@ -66,6 +66,11 @@ jobs:
       - name: Test Linux release ZIP permission helper
         run: python3 tools/release/test_fix_linux_zip_permissions.py
 
+      - name: Check Markdown for XML-forbidden characters
+        run: |
+          (cd tools/markdown-xml && python3 -m unittest)
+          python3 tools/markdown-xml/check_markdown_xml.py
+
       - name: Block committed binaries and archives in PRs
         if: github.event_name == 'pull_request'
         run: |
@@ -118,6 +123,9 @@ jobs:
 
       - name: Test PR guardrail cache classification
         run: node --test .github/tests/pr-guardrails-cache.test.cjs
+
+      - name: Test Radicle clone deadline and retries
+        run: bash .github/tests/radicle-clone-deadline.test.sh
 
   # Shellcheck and the test suites of the Linux scripts. The tests run the
   # scripts against stand-ins (Steam, Proton, Nix, xset, D-Bus): no GPU, game
@@ -240,6 +248,7 @@ jobs:
   wine-tests:
     name: Wine Tests (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
