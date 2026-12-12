@@ -179,26 +179,8 @@ uint candidate_decision(uint _6495, uint _6598, uint _6677, float _6434, float _
         precise float _6797 = _6789 + _6791;
         float4 _6801 = heap_tex2d_nu(min(min(((asuint(asfloat(heap_srv_raw(_6709).Load<uint>(shifted(_6709, (min((_6701 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_55, float2(_6796, _6797), 0.0f);
         uint _6804 = asuint(_6801.x);
-        uint _6808 = _6804 & 2147483647u;
-        uint _6809 = _6808 - 939524096u;
-        uint _6815 = ((_6809 + 4095u) + ((_6809 >> 13u) & 1u)) >> 13u;
-        uint _6821 = _6808 >> 23u;
-        uint _6823 = 126u - _6821;
-        uint _6826 = (_6823 > 31u) ? 31u : _6823;
-        uint _6832 = (_6821 == 0u) ? 0u : ((_6808 & 8388607u) | 8388608u);
-        uint _6833 = _6832 >> _6826;
-        uint _6834 = _6826 - 1u;
         uint _6857 = asuint(_6801.y);
-        uint _6860 = _6857 & 2147483647u;
-        uint _6861 = _6860 - 939524096u;
-        uint _6866 = ((_6861 + 4095u) + ((_6861 >> 13u) & 1u)) >> 13u;
-        uint _6871 = _6860 >> 23u;
-        uint _6872 = 126u - _6871;
-        uint _6874 = (_6872 > 31u) ? 31u : _6872;
-        uint _6878 = (_6871 == 0u) ? 0u : ((_6860 & 8388607u) | 8388608u);
-        uint _6879 = _6878 >> _6874;
-        uint _6880 = _6874 - 1u;
-        uint _6903 = (((((_6808 > 2139095040u) ? (((_6808 >> 13u) & 1023u) | 32256u) : ((_6808 < 947912704u) ? (_6833 + (((_6832 >> _6834) & 1u) & (uint((_6832 & ((1u << _6834) - 1u)) != 0u) | (_6833 & 1u)))) : ((_6808 == 2139095040u) ? 31744u : ((_6815 >= 31744u) ? 31744u : _6815)))) | ((_6804 >> 16u) & 32768u)) | ((((_6860 > 2139095040u) ? (((_6860 >> 13u) & 1023u) | 32256u) : ((_6860 < 947912704u) ? (_6879 + (((_6878 >> _6880) & 1u) & (uint((_6878 & ((1u << _6880) - 1u)) != 0u) | (_6879 & 1u)))) : ((_6860 == 2139095040u) ? 31744u : ((_6866 >= 31744u) ? 31744u : _6866)))) | ((_6857 >> 16u) & 32768u)) << 16u)) >> 16u) & 65535u;
+        uint _6903 = ((uint(asuint16(float16_t(asfloat(_6804)))) | (uint(asuint16(float16_t(asfloat(_6857)))) << 16u)) >> 16u) & 65535u;
         _6911 = (_6437 && (_6438 && (_6440 && (spvUnpackHalf2x16(_6903).x >= asfloat(heap_srv_raw(_6686).Load<uint>(shifted(_6686, (min(((_6637 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
     }
     return _6911;
@@ -623,9 +605,9 @@ void comp_main()
                     float rq1_t = 20.0f;
                     if (!any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                     {
-                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rq1;
+                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
                         RayDesc rq1_ray = { rq1_origin, 0.0f, rq1_direction, 20.0f };
-                        rq1.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE, 0x10u, rq1_ray);
+                        rq1.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0x10u, rq1_ray);
                         while (rq1.Proceed())
                         {
                         }
@@ -782,16 +764,16 @@ void comp_main()
                         // the query (below); _7137 (v32, the t max) the committed t, else its value at E.
                         float3 rq2_origin = float3(_3971, _3968, _3965);
                         float3 rq2_direction = float3(_716, _625, _628);
-                        float rq2_tmin = _3933;
+                        float rq2_tmin = (_3933 > 0.0f || isnan(_3933)) ? _3933 : 0.0f; // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
                         float rq2_tmax = 4096.0f - _3933;
                         bool rq2_hit = false;
                         float rq2_t = 0.0f;
                         if ((rq2_tmin < rq2_tmax) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                         {
                             uint rq2_count = 0u;
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
+                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
                             RayDesc rq2_ray = { rq2_origin, rq2_tmin, rq2_direction, rq2_tmax };
-                            rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
+                            rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq2_ray);
                             while (rq2.Proceed())
                             {
                                 // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
@@ -929,16 +911,16 @@ void comp_main()
                                 // value at E.
                                 float3 rq3_origin = float3(_3971, _3968, _3965);
                                 float3 rq3_direction = float3(_716, _625, _628);
-                                float rq3_tmin = _3972;
+                                float rq3_tmin = (_3972 > 0.0f || isnan(_3972)) ? _3972 : 0.0f; // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
                                 float rq3_tmax = asfloat(_7388);
                                 bool rq3_hit = false;
                                 float rq3_t = 0.0f;
                                 if ((rq3_tmin < rq3_tmax) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                 {
                                     uint rq3_count = 0u;
-                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq3;
+                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
                                     RayDesc rq3_ray = { rq3_origin, rq3_tmin, rq3_direction, rq3_tmax };
-                                    rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq3_ray);
+                                    rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq3_ray);
                                     while (rq3.Proceed())
                                     {
                                         // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
@@ -1391,16 +1373,16 @@ void comp_main()
                                         // else its value at E.
                                         float3 rq4_origin = float3(_11148, _11146, _11144);
                                         float3 rq4_direction = float3(_716, _625, _628);
-                                        float rq4_tmin = _11117;
+                                        float rq4_tmin = (_11117 > 0.0f || isnan(_11117)) ? _11117 : 0.0f; // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
                                         float rq4_tmax = 4096.0f - _11117;
                                         bool rq4_hit = false;
                                         float rq4_t = 0.0f;
                                         if ((rq4_tmin < rq4_tmax) && !any(isnan(rq4_origin)) && !any(isnan(rq4_direction)))
                                         {
                                             uint rq4_count = 0u;
-                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq4;
+                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq4;
                                             RayDesc rq4_ray = { rq4_origin, rq4_tmin, rq4_direction, rq4_tmax };
-                                            rq4.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq4_ray);
+                                            rq4.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq4_ray);
                                             while (rq4.Proceed())
                                             {
                                                 // The walk's stop: it counts its passes (v30) and ends the lane with nothing committed when
@@ -1538,16 +1520,16 @@ void comp_main()
                                                 // position's t after X.
                                                 float3 rq5_origin = float3(_11148, _11146, _11144);
                                                 float3 rq5_direction = float3(_716, _625, _628);
-                                                float rq5_tmin = _11149;
+                                                float rq5_tmin = (_11149 > 0.0f || isnan(_11149)) ? _11149 : 0.0f; // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
                                                 float rq5_tmax = asfloat(_14545);
                                                 bool rq5_hit = false;
                                                 float rq5_t = 0.0f;
                                                 if ((rq5_tmin < rq5_tmax) && !any(isnan(rq5_origin)) && !any(isnan(rq5_direction)))
                                                 {
                                                     uint rq5_count = 0u;
-                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq5;
+                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq5;
                                                     RayDesc rq5_ray = { rq5_origin, rq5_tmin, rq5_direction, rq5_tmax };
-                                                    rq5.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq5_ray);
+                                                    rq5.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq5_ray);
                                                     while (rq5.Proceed())
                                                     {
                                                         // The walk's stop: it counts its passes (v30) and ends the lane with nothing committed when
