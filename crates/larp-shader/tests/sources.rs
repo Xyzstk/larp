@@ -314,3 +314,43 @@ fn only_modules_declared_for_tests_are_left_out() {
     let tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
     assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
 }
+
+#[test]
+fn manifest_sources_covers_every_non_test_and_data_file_once() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+    let manifest = larp_shader::manifest_sources();
+    let mut expected = 0;
+    let mut missing = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap();
+        let name = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let listed = manifest.iter().any(|s| *s == text);
+        if AUX.contains(&name.as_str()) && name != "emit/rect.rs" {
+            assert!(
+                !listed,
+                "{name}: auxiliary file should not be in `manifest_sources`"
+            );
+        } else {
+            expected += 1;
+            if !listed {
+                missing.push(name);
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "sources missing from `larp_shader::manifest_sources`: {missing:?}"
+    );
+    assert_eq!(
+        expected,
+        manifest.len(),
+        "`larp_shader::manifest_sources` holds an entry twice"
+    );
+}

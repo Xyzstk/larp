@@ -86,13 +86,16 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::Interface;
@@ -123,6 +126,14 @@ const PICTURE_REST: D3D12_RESOURCE_STATES =
 /// The state our copies of the planes over the picture are in between the
 /// lists that use them: the one they are drawn from.
 const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+/// Resting state of the separate UI target registered with AMD's proxy swap
+/// chain (`ffx::STATE_PIXEL_COMPUTE_READ`, matching AMD's FidelityFX SDK
+/// sample so `uiResourceCopyList` and our command list agree on both 3.1.x
+/// and 4.0.x providers).
+const PROXY_UI_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+);
 
 /// Evaluations that fail in a row before a generator is given up for the
 /// run.
@@ -1684,6 +1695,9 @@ struct Presenting {
     event: HANDLE,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
+    /// Window-sized premultiplied-alpha UI target registered with AMD's proxy
+    /// swap chain (`PROXY_UI_REST` between uses) when separate UI planes are present.
+    proxy_ui: Option<(ID3D12Resource, [u32; 2], i32)>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -2023,6 +2037,7 @@ impl Presenting {
             event,
             lists: Vec::new(),
             pictures: None,
+            proxy_ui: None,
             feature: None,
             refused: None,
             retiring: Vec::new(),
@@ -2133,9 +2148,10 @@ impl Presenting {
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
-    /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    /// list of ours, with the planes over it, then presented. Returns `true`
+    /// when `Present()` ran.
+    fn show(&mut self, host: &Host, shown: Shown) -> bool {
+        let Some(pictures) = self.pictures.clone() else { return false };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -2145,7 +2161,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return false };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -2198,6 +2214,134 @@ impl Presenting {
                 self.meter.shown(shown, 0, Instant::now());
             }
         }
+        ran
+    }
+
+    fn proxy_ui_for(&mut self, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+        if let Some((tex, s, f)) = self.proxy_ui.as_ref() && *s == size && *f == format.0 {
+            return Some(tex.clone());
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: u64::from(size[0]), Height: size[1],
+            DepthOrArraySize: 1, MipLevels: 1, Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+        };
+        let tex = texture(&desc, PROXY_UI_REST)?;
+        if let Some((old, _, _)) = self.proxy_ui.replace((tex.clone(), size, format.0)) {
+            self.retire(Box::new(old));
+        }
+        Some(tex)
+    }
+
+    /// Presents `Shown::Kept` through AMD's proxy swap chain, compositing separate
+    /// overlay planes (+ F9/F10 overlay) via `RegisterUiResource` when enabled.
+    ///
+    /// Returns [`ProxyShow::Failed`] without calling `Present()` whenever no
+    /// presentation ran (`pictures` missing, `GetBuffer` failure, command-list
+    /// `run` failure, blended `show()` failure) or when recording an overlay
+    /// plane into `ui_tex` fails, so the caller disables the proxy and lets the
+    /// host's manual composition path present the complete frame.
+    fn show_proxy(&mut self, host: &Host, proxy: &mut crate::fsrfg::Proxy) -> ProxyShow {
+        let Some(pictures) = self.pictures.clone() else { return ProxyShow::Failed };
+        let (size, format) = self.window;
+        let whole = [pictures.made_for.0, pictures.made_for.1] == size
+            && !crate::planes::exposure_active()
+            && crate::planes::aspect_viewport(size).is_none();
+        struct LiveProxyShow<'a> {
+            presenting: &'a mut Presenting,
+            host: &'a Host,
+            proxy: &'a mut crate::fsrfg::Proxy,
+            pictures: Arc<Pictures>,
+            size: [u32; 2],
+            format: DXGI_FORMAT,
+            whole: bool,
+            ui_tex: Option<ID3D12Resource>,
+        }
+        impl ProxyShowOps for LiveProxyShow<'_> {
+            type BackBuffer = ID3D12Resource;
+
+            fn has_pictures(&self) -> bool {
+                true
+            }
+
+            fn register_separate_ui(&mut self) -> bool {
+                let ui_tex = (!self.pictures.over.is_empty() && crate::fsrfg::proxy_ui_enabled() && self.whole)
+                    .then(|| self.presenting.proxy_ui_for(self.size, self.format))
+                    .flatten()
+                    .filter(|t| self.proxy.register_ui(Some(t)));
+                self.ui_tex = ui_tex;
+                self.ui_tex.is_some()
+            }
+
+            fn clear_ui(&mut self) {
+                self.proxy.register_ui(None);
+            }
+
+            fn show_blended(&mut self) -> bool {
+                self.presenting.show(self.host, Shown::Kept)
+            }
+
+            fn get_buffer(&mut self) -> Option<ID3D12Resource> {
+                // SAFETY: our proxy swap chain (`GetBuffer` initializes replacement back buffers).
+                unsafe {
+                    let idx = self.presenting.swap_chain.GetCurrentBackBufferIndex();
+                    self.presenting.swap_chain.GetBuffer::<ID3D12Resource>(idx).ok()
+                }
+            }
+
+            fn run_separate(&mut self, back: ID3D12Resource) -> Option<bool> {
+                let ui_tex = self.ui_tex.as_ref()?.clone();
+                let (size, format) = (self.size, self.format);
+                let (mut panel, mut drew_ui) = (None, true);
+                let host = self.host;
+                let pictures = &self.pictures;
+                let ran = self.presenting.run(host, CARD_SHOWN, |list, _| unsafe {
+                    // SAFETY: open host list, live textures in their documented resting states.
+                    list.ResourceBarrier(&[
+                        transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                        transition(&ui_tex, PROXY_UI_REST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    ]);
+                    list.CopyResource(&back, &pictures.kept);
+                    list.ResourceBarrier(&[transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                    )]);
+                    for (i, (plane, viewed)) in pictures.over.iter().enumerate() {
+                        if !crate::planes::record(host, list, &ui_tex, size, format, plane, *viewed, i > 0) {
+                            drew_ui = false;
+                            break;
+                        }
+                    }
+                    let mut ui_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    if drew_ui && crate::overlay::shown() {
+                        list.ResourceBarrier(&[transition(&ui_tex, ui_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        ui_state = D3D12_RESOURCE_STATE_COPY_DEST;
+                        panel = crate::overlay::record(host, list, &ui_tex, format, size[0], size[1]);
+                    }
+                    list.ResourceBarrier(&[transition(&ui_tex, ui_state, PROXY_UI_REST)]);
+                });
+                if let Some(panel) = panel {
+                    self.presenting.retire(Box::new(panel));
+                }
+                ran.then_some(drew_ui)
+            }
+
+            fn present(&mut self) {
+                self.presenting.present(self.host);
+            }
+        }
+        drive_proxy_show(&mut LiveProxyShow {
+            presenting: self,
+            host,
+            proxy,
+            pictures,
+            size,
+            format,
+            whole,
+            ui_tex: None,
+        })
     }
 
     fn present(&self, host: &Host) {
@@ -2306,6 +2450,87 @@ impl Presenting {
             self.retire(Box::new(old));
         }
         Some(made)
+    }
+}
+
+/// Outcome of [`Presenting::show_proxy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProxyShow {
+    /// Proxy `Present()` ran; `ui_separate` tells whether separate overlay
+    /// planes were composited via `RegisterUiResource` (`true`) or blended
+    /// onto the back buffer (`false`).
+    Presented { ui_separate: bool },
+    /// No `Present()` ran (missing `pictures`, `GetBuffer` failure, command
+    /// list `run` failure, blended `show()` failure, or failed overlay plane
+    /// recording); caller must disable the proxy and fall back to manual
+    /// presentation so the title frame and overlays are not dropped.
+    Failed,
+}
+
+trait ProxyShowOps {
+    type BackBuffer;
+    fn has_pictures(&self) -> bool;
+    fn register_separate_ui(&mut self) -> bool;
+    fn clear_ui(&mut self);
+    fn show_blended(&mut self) -> bool;
+    fn get_buffer(&mut self) -> Option<Self::BackBuffer>;
+    /// Records and submits the copy + separate UI passes. Returns `None` if the
+    /// command list did not run, `Some(false)` if an overlay plane failed to
+    /// record, or `Some(true)` if all overlay planes recorded cleanly.
+    fn run_separate(&mut self, back: Self::BackBuffer) -> Option<bool>;
+    fn present(&mut self);
+}
+
+fn drive_proxy_show<O: ProxyShowOps>(ops: &mut O) -> ProxyShow {
+    if !ops.has_pictures() {
+        return ProxyShow::Failed;
+    }
+    if !ops.register_separate_ui() {
+        ops.clear_ui();
+        return if ops.show_blended() {
+            ProxyShow::Presented { ui_separate: false }
+        } else {
+            ProxyShow::Failed
+        };
+    }
+    let Some(back) = ops.get_buffer() else {
+        ops.clear_ui();
+        return ProxyShow::Failed;
+    };
+    match ops.run_separate(back) {
+        Some(true) => {
+            ops.present();
+            ProxyShow::Presented { ui_separate: true }
+        }
+        Some(false) | None => {
+            // Pre-present `run` failure or failed overlay plane recording:
+            // never call `present()` with a UI-less frame; unregister UI and
+            // let the caller disable the proxy and fall back to manual
+            // composition.
+            ops.clear_ui();
+            ProxyShow::Failed
+        }
+    }
+}
+
+/// Applies the caller's post-[`Presenting::show_proxy`] contract: returns
+/// `true` only when the proxy presented the frame, or runs `on_failed` and
+/// returns `false` so the host presents manually.
+fn finish_proxy_show<S>(
+    outcome: ProxyShow,
+    state: &mut S,
+    on_presented: impl FnOnce(&mut S, bool),
+    on_failed: impl FnOnce(&mut S),
+) -> bool {
+    match outcome {
+        ProxyShow::Presented { ui_separate } => {
+            on_presented(state, ui_separate);
+            true
+        }
+        ProxyShow::Failed => {
+            on_failed(state);
+            false
+        }
     }
 }
 
@@ -2841,6 +3066,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    mut proxy: Option<&mut crate::fsrfg::Proxy>,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
@@ -2849,14 +3075,22 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
-    if target.1 == 0 && generated_each() == 0 {
-        // Off, and nothing of ours is left.
-        return false;
+    if target.1 == 0 {
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain.as_raw());
+        }
+        if generated_each() == 0 {
+            // Off, and nothing of ours is left.
+            return false;
+        }
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain.as_raw());
+        }
         return false;
     }
     let generator = target.0;
@@ -2921,6 +3155,28 @@ pub(crate) fn present(
         }
     }
     let failed = &FAILED[generator.index()];
+    let use_proxy = proxy.is_some()
+        && generator == Generator::Fsr
+        && each == 1
+        && format == DXGI_FORMAT_R8G8B8A8_UNORM
+        && window == size
+        && !crate::planes::exposure_active()
+        && crate::planes::aspect_viewport(window).is_none();
+    if let Some(proxy) = proxy.as_deref_mut().filter(|_| !use_proxy) {
+        if generator == Generator::Fsr {
+            static LOGGED_FALLBACK: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_FALLBACK.swap(true, Relaxed) {
+                tracing::info!(
+                    window = format_args!("{}x{}", window[0], window[1]),
+                    size = format_args!("{}x{}", size[0], size[1]),
+                    format = format.0,
+                    over_planes = over.len(),
+                    "FSR proxy: using manual pacer for this frame state (said once)"
+                );
+            }
+        }
+        proxy.disable(p.swap_chain.as_raw());
+    }
     let picture = (size[0], size[1], format.0);
     let wanted = Made {
         generator,
@@ -2936,7 +3192,8 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let generated_count = if use_proxy { 0 } else { each as usize };
+    let Some(pictures) = p.pictures_for(size, format, generated_count, over) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -2946,18 +3203,47 @@ pub(crate) fn present(
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
-    let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    let mut feature = if use_proxy { None } else { p.feature.clone().filter(|f| f.made_for == wanted) };
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let mut eval_invalid_param = false;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy)
+        && proxy.needs_generator(size, inputs.render, format, wanted.flags)
+    {
+        // Drain any in-flight `PREPARE_V2` command list before replacing the generator context.
+        p.wait();
+        match proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain) {
+            Ok(Some((provider, memory))) => {
+                FEATURES[generator.index()].fetch_add(1, Relaxed);
+                *held(&FSR_RUNS) = Some(provider.clone());
+                tracing::info!(
+                    picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                    render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
+                    flags = format_args!("{:#x}", wanted.flags), version = %provider,
+                    card_memory_mb = memory / (1 << 20), "FSR frame generation (proxy): context made"
+                );
+            }
+            Ok(None) => {}
+            Err(why) => {
+                tracing::error!(
+                    picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                    render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
+                    flags = format_args!("{:#x}", wanted.flags),
+                    "FSR frame generation (proxy): {why}; the title's frames are presented as they are"
+                );
+                p.refused = Some(wanted);
+                return aside(p, failed);
+            }
+        }
+    }
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
-    let hudless = if over.is_empty() { hudless } else { None };
+    let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
     let ran = p.run(host, CARD_KEPT, |list, zones| {
-        if feature.is_none() {
+        if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
@@ -2981,6 +3267,19 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
+            if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
+                list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+                zones.mark(list, Generator::Fsr.card_name());
+                let [right, up, forward, position] = view.axes();
+                let frame = crate::fsrfg::Frame {
+                    swap_chain, depth: &inputs.copies.depth, vectors: &inputs.copies.vectors,
+                    picture: &pictures.kept, output: None, size, format, render: inputs.render,
+                    jitter: inputs.jitter, vectors_scale: inputs.vectors_scale, planes: inputs.planes,
+                    fov: inputs.fov, frame_ms, reset, position, up, right, forward, hudless: None,
+                };
+                failure = proxy.prepare(list, &frame, wanted.flags).err();
+                return;
+            }
             list.ResourceBarrier(&[transition(
                 &pictures.kept,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -3042,7 +3341,7 @@ pub(crate) fn present(
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: bare.unwrap_or(&pictures.kept),
-                            output: &pictures.generated[0],
+                            output: Some(&pictures.generated[0]),
                             size,
                             format,
                             render: inputs.render,
@@ -3115,6 +3414,9 @@ pub(crate) fn present(
         None => {}
     }
     if !ran {
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain);
+        }
         // Nothing of ours ran: the caller's copy shows the frame.
         give_up(
             generator,
@@ -3123,7 +3425,10 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     }
-    if feature.is_none() || failure.is_some() {
+    if (!use_proxy && feature.is_none()) || failure.is_some() {
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain);
+        }
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
             if eval_invalid_param {
@@ -3157,6 +3462,45 @@ pub(crate) fn present(
         p.show(host, Shown::Kept);
         return true;
     }
+    if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
+        let outcome = p.show_proxy(host, proxy);
+        return finish_proxy_show(
+            outcome,
+            p,
+            |p, ui_separate| {
+                p.failures = 0;
+                p.anew = false;
+                p.earlier = Some(view);
+                RESETS.fetch_add(u64::from(reset), Relaxed);
+                crate::host::frames_generated();
+                log_fsr_status(true, over.len(), ui_separate, &p.swap_chain);
+            },
+            |p| {
+                proxy.disable(swap_chain);
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        "FSR frame generation (proxy): present failed; disabling proxy and falling back to manual presentation (said once; counted)"
+                    );
+                }
+                p.failures += 1;
+                if gives_up(p.failures) {
+                    give_up(
+                        generator,
+                        format_args!("{}", failures_in_a_row("proxy present failed")),
+                        || {
+                            to_try(
+                                generator,
+                                crate::dlss::model_folder().is_some(),
+                                dlssg_version,
+                            )
+                        },
+                    );
+                }
+                aside(p, failed);
+            },
+        );
+    }
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
@@ -3176,6 +3520,9 @@ pub(crate) fn present(
         } else {
             MIDFRAME_TARGET.store(0, Release);
         }
+    }
+    if generator == Generator::Fsr {
+        log_fsr_status(false, over.len(), false, &p.swap_chain);
     }
     // The steps start when the card has made that picture (`pacer`), if
     // one was presented.
@@ -3683,6 +4030,52 @@ fn pacer() {
                 }
             }
         };
+    }
+}
+
+/// Logs a 10 s FSR frame-generation heartbeat without clearing `diagnostics` counters.
+fn log_fsr_status(proxy: bool, over_planes: usize, ui_separate: bool, swap_chain: &IDXGISwapChain3) {
+    // `(at, proxy, title, generated, presented, dxgi_presents, late, dropped, no_inputs, no_camera, failed)`.
+    static LAST: Mutex<Option<(Instant, bool, [u64; 8], Option<u32>)>> = Mutex::new(None);
+    let mut slot = held(&LAST);
+    let now = Instant::now();
+    if slot.as_ref().is_some_and(|s| s.1 == proxy && now.duration_since(s.0) < Duration::from_secs(10)) {
+        return;
+    }
+    let idx = Generator::Fsr.index();
+    let (proxy_gen, proxy_fail) = crate::fsrfg::proxy_stats();
+    let cur = [
+        TITLE_FRAMES.load(Relaxed),
+        if proxy { proxy_gen } else { GENERATED[idx].load(Relaxed) },
+        PRESENTED.load(Relaxed),
+        LATE.load(Relaxed),
+        DROPPED.load(Relaxed),
+        NO_INPUTS.load(Relaxed),
+        NO_CAMERA.load(Relaxed),
+        FAILED[idx].load(Relaxed).saturating_add(proxy_fail),
+    ];
+    // SAFETY: live swap chain under the presenter lock.
+    let dxgi = unsafe { swap_chain.GetLastPresentCount() }.ok();
+    if let Some((t0, was_proxy, prev, prev_dxgi)) = slot.replace((now, proxy, cur, dxgi))
+        && was_proxy == proxy
+    {
+        let secs = now.duration_since(t0).as_secs_f64();
+        if secs <= 0.5 {
+            return;
+        }
+        let d = |i: usize| cur[i].saturating_sub(prev[i]);
+        let pres_d = match (proxy, dxgi, prev_dxgi) {
+            (true, Some(c), Some(p)) if c.wrapping_sub(p) <= i32::MAX as u32 => u64::from(c.wrapping_sub(p)),
+            _ => d(2),
+        };
+        tracing::info!(
+            mode = if proxy { "proxy" } else { "pacer" }, over_planes, ui_separate,
+            title_fps = format_args!("{:.1}", d(0) as f64 / secs),
+            generated_fps = format_args!("{:.1}", d(1) as f64 / secs),
+            presented_fps = format_args!("{:.1}", pres_d as f64 / secs),
+            late = d(3), dropped = d(4), no_inputs = d(5), no_camera = d(6), failed = d(7),
+            "FSR frame generation: running"
+        );
     }
 }
 
@@ -4459,5 +4852,143 @@ mod midframe_tests {
             !midframe_decide(None, Some(16)),
             "unset with 16 queues: the default, off"
         );
+    }
+}
+
+#[cfg(test)]
+mod proxy_show_tests {
+    use super::{ProxyShow, ProxyShowOps, drive_proxy_show, finish_proxy_show};
+
+    struct FakeOps {
+        has_pictures: bool,
+        separate_ui_ok: bool,
+        blended_ok: bool,
+        back_buffer_ok: bool,
+        run_result: Option<bool>,
+        ui_cleared: usize,
+        blended_called: usize,
+        presented: usize,
+    }
+
+    impl FakeOps {
+        fn new() -> Self {
+            Self {
+                has_pictures: true,
+                separate_ui_ok: true,
+                blended_ok: true,
+                back_buffer_ok: true,
+                run_result: Some(true),
+                ui_cleared: 0,
+                blended_called: 0,
+                presented: 0,
+            }
+        }
+    }
+
+    impl ProxyShowOps for FakeOps {
+        type BackBuffer = ();
+        fn has_pictures(&self) -> bool { self.has_pictures }
+        fn register_separate_ui(&mut self) -> bool { self.separate_ui_ok }
+        fn clear_ui(&mut self) { self.ui_cleared += 1; }
+        fn show_blended(&mut self) -> bool {
+            self.blended_called += 1;
+            self.blended_ok
+        }
+        fn get_buffer(&mut self) -> Option<()> { self.back_buffer_ok.then_some(()) }
+        fn run_separate(&mut self, (): ()) -> Option<bool> { self.run_result }
+        fn present(&mut self) { self.presented += 1; }
+    }
+
+    fn run_with_caller(ops: &mut FakeOps) -> (ProxyShow, bool, Option<bool>, bool) {
+        let outcome = drive_proxy_show(ops);
+        let mut state: (Option<bool>, bool) = (None, false);
+        let handled = finish_proxy_show(
+            outcome,
+            &mut state,
+            |s, ui_sep| s.0 = Some(ui_sep),
+            |s| s.1 = true,
+        );
+        (outcome, handled, state.0, state.1)
+    }
+
+    #[test]
+    fn separate_ui_success_presents_and_reports_ui_separate_true() {
+        let mut ops = FakeOps::new();
+        let (outcome, handled, ui_sep, fell_back) = run_with_caller(&mut ops);
+        assert_eq!(outcome, ProxyShow::Presented { ui_separate: true });
+        assert!(handled);
+        assert_eq!(ui_sep, Some(true));
+        assert!(!fell_back);
+        assert_eq!((ops.presented, ops.ui_cleared, ops.blended_called), (1, 0, 0));
+    }
+
+    #[test]
+    fn missing_pictures_fails_and_falls_back() {
+        let mut ops = FakeOps::new();
+        ops.has_pictures = false;
+        let (outcome, handled, ui_sep, fell_back) = run_with_caller(&mut ops);
+        assert_eq!(outcome, ProxyShow::Failed);
+        assert!(!handled);
+        assert_eq!(ui_sep, None);
+        assert!(fell_back);
+        assert_eq!(ops.presented, 0);
+    }
+
+    #[test]
+    fn blended_fallback_distinguishes_presented_from_failed() {
+        let mut ok_ops = FakeOps::new();
+        ok_ops.separate_ui_ok = false;
+        let (outcome, handled, ui_sep, fell_back) = run_with_caller(&mut ok_ops);
+        assert_eq!(outcome, ProxyShow::Presented { ui_separate: false });
+        assert!(handled);
+        assert_eq!(ui_sep, Some(false));
+        assert!(!fell_back);
+        assert_eq!((ok_ops.ui_cleared, ok_ops.blended_called), (1, 1));
+
+        let mut fail_ops = FakeOps::new();
+        fail_ops.separate_ui_ok = false;
+        fail_ops.blended_ok = false;
+        let (outcome, handled, ui_sep, fell_back) = run_with_caller(&mut fail_ops);
+        assert_eq!(outcome, ProxyShow::Failed);
+        assert!(!handled);
+        assert_eq!(ui_sep, None);
+        assert!(fell_back);
+        assert_eq!((fail_ops.ui_cleared, fail_ops.blended_called), (1, 1));
+    }
+
+    #[test]
+    fn get_buffer_failure_clears_ui_skips_present_and_falls_back() {
+        let mut ops = FakeOps::new();
+        ops.back_buffer_ok = false;
+        let (outcome, handled, ui_sep, fell_back) = run_with_caller(&mut ops);
+        assert_eq!(outcome, ProxyShow::Failed);
+        assert!(!handled);
+        assert_eq!(ui_sep, None);
+        assert!(fell_back);
+        assert_eq!((ops.ui_cleared, ops.presented, ops.blended_called), (1, 0, 0));
+    }
+
+    #[test]
+    fn run_failure_clears_ui_skips_present_and_falls_back() {
+        let mut ops = FakeOps::new();
+        ops.run_result = None;
+        let (outcome, handled, ui_sep, fell_back) = run_with_caller(&mut ops);
+        assert_eq!(outcome, ProxyShow::Failed);
+        assert!(!handled);
+        assert_eq!(ui_sep, None);
+        assert!(fell_back);
+        assert_eq!((ops.ui_cleared, ops.presented, ops.blended_called), (1, 0, 0));
+    }
+
+    #[test]
+    fn failed_overlay_plane_does_not_present_ui_less_frame_and_falls_back() {
+        let mut ops = FakeOps::new();
+        ops.run_result = Some(false);
+        let (outcome, handled, ui_sep, fell_back) = run_with_caller(&mut ops);
+        assert_eq!(outcome, ProxyShow::Failed);
+        assert!(!handled);
+        assert_eq!(ui_sep, None);
+        assert!(fell_back);
+        assert_eq!((ops.ui_cleared, ops.presented, ops.blended_called), (1, 0, 0));
     }
 }
