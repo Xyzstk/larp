@@ -5559,7 +5559,7 @@ struct CardRange {
     /// As declared (title addresses), for the statistics.
     declared: (usize, usize),
     span: crate::shadow::CardSpan,
-    /// Its first piece's dword in the compare's results.
+    /// Its first piece's dword in the compare's results; unused when `compared` is false.
     at: u32,
     /// Whether the card compares it; else every piece is fetched.
     compared: bool,
@@ -5590,6 +5590,7 @@ struct CardPlan {
 /// One compare (and optional in-flight fetch) for consecutive pieces of one buffer.
 struct PieceRun {
     owner: usize,
+    skew: u32,
     first: u32,
     pieces: u32,
     at: u32,
@@ -5603,6 +5604,7 @@ fn plan_pieces(
     runs: &mut Vec<PieceRun>,
     floor: usize,
     owner: usize,
+    skew: u32,
     first: u32,
     pieces: u32,
     next: &mut u32,
@@ -5611,6 +5613,7 @@ fn plan_pieces(
     let end = first + pieces;
     if runs.len() > floor
         && let Some(last) = runs.last_mut()
+        && last.skew == skew
         && first <= last.first + last.pieces
     {
         let extra = end.saturating_sub(last.first + last.pieces);
@@ -5627,6 +5630,7 @@ fn plan_pieces(
     let at = *next;
     runs.push(PieceRun {
         owner,
+        skew,
         first,
         pieces,
         at,
@@ -5635,16 +5639,17 @@ fn plan_pieces(
     Some(at)
 }
 
+#[cfg(test)]
 #[test]
 fn disjoint_declarations_share_flags_only_for_the_same_buffers_pieces() {
     let mut runs = Vec::new();
     let mut next = 7;
-    assert_eq!(plan_pieces(&mut runs, 0, 0, 1, 2, &mut next, 12), Some(7));
-    assert_eq!(plan_pieces(&mut runs, 0, 1, 2, 2, &mut next, 12), Some(8));
-    assert_eq!(plan_pieces(&mut runs, 0, 2, 6, 1, &mut next, 12), Some(10));
-    assert_eq!(plan_pieces(&mut runs, 2, 3, 6, 1, &mut next, 12), Some(11));
-    assert_eq!(plan_pieces(&mut runs, 2, 4, 6, 2, &mut next, 12), None);
-    assert_eq!(plan_pieces(&mut runs, 2, 5, 6, 1, &mut next, 12), Some(11));
+    assert_eq!(plan_pieces(&mut runs, 0, 0, 0, 1, 2, &mut next, 12), Some(7));
+    assert_eq!(plan_pieces(&mut runs, 0, 1, 0, 2, 2, &mut next, 12), Some(8));
+    assert_eq!(plan_pieces(&mut runs, 0, 2, 0, 6, 1, &mut next, 12), Some(10));
+    assert_eq!(plan_pieces(&mut runs, 2, 3, 0, 6, 1, &mut next, 12), Some(11));
+    assert_eq!(plan_pieces(&mut runs, 2, 4, 0, 6, 2, &mut next, 12), None);
+    assert_eq!(plan_pieces(&mut runs, 2, 5, 0, 6, 1, &mut next, 12), Some(11));
     assert_eq!(next, 12);
     assert_eq!(
         runs.iter()
@@ -5652,6 +5657,18 @@ fn disjoint_declarations_share_flags_only_for_the_same_buffers_pieces() {
             .collect::<Vec<_>>(),
         [(0, 1, 3), (2, 6, 1), (3, 6, 1)]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn different_skews_never_share_compare_flags() {
+    for first in [1, 2] { // overlapping and adjacent pieces
+        let mut runs = Vec::new();
+        let mut next = 0;
+        assert_eq!(plan_pieces(&mut runs, 0, 0, 4, 1, 1, &mut next, 2), Some(0));
+        assert_eq!(plan_pieces(&mut runs, 0, 1, 12, first, 1, &mut next, 2), Some(1));
+        assert_eq!(runs.iter().map(|r| (r.owner, r.skew)).collect::<Vec<_>>(), [(0, 4), (1, 12)]);
+    }
 }
 
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
@@ -10414,7 +10431,7 @@ impl Host {
                     continue;
                 };
                 let result = twin.then(|| plan_pieces(&mut compares, floor, plan.ranges.len(),
-                    span.first, span.pieces, &mut at, work.differs.2 / 4)).flatten();
+                    span.skew, span.first, span.pieces, &mut at, work.differs.2 / 4)).flatten();
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
@@ -10457,7 +10474,7 @@ impl Host {
                             continue;
                         };
                         let store = flown;
-                        let constants = [run.first, r.span.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
+                        let constants = [run.first, run.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
@@ -10491,7 +10508,7 @@ impl Host {
                             };
                             let groups = run.pieces.clamp(1, 65535);
                             let constants =
-                                [run.first, r.span.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                [run.first, run.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
