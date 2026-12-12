@@ -14,7 +14,7 @@ To run the game, you need **two things**:
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
 > Running `larp.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Larp\` folder to update without losing saves or caches.
+> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install. For an existing installation, follow the [UPDATE steps](releases.md#updating-without-recompiling-shaders) to replace the shipped shaders and keep your saves and caches.
 
 Expected `Larp\` folder layout:
 ```text

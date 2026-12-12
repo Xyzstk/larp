@@ -20,8 +20,11 @@ from sample_memory import (
     PDH_COUNTER_PATHS,
     PDH_CSTATUS_VALID_DATA,
     PDH_FMT_COUNTERVALUE,
+    PROCESS_MEMORY_COUNTERS_EX,
+    PROCESS_MEMORY_COUNTERS_EX2,
     WindowsSampler,
     capture,
+    read_process_memory_counters,
     summarize,
 )
 
@@ -32,6 +35,7 @@ class SummarizeTests(unittest.TestCase):
             {
                 "process_working_set_bytes": 100 * 1024 * 1024,
                 "process_private_bytes": 120 * 1024 * 1024,
+                "process_private_working_set_bytes": 80 * 1024 * 1024,
                 "physical_available_bytes": 8 * 1024 * 1024 * 1024,
                 "commit_used_bytes": 20 * 1024 * 1024 * 1024,
                 "commit_headroom_bytes": 12 * 1024 * 1024 * 1024,
@@ -44,6 +48,7 @@ class SummarizeTests(unittest.TestCase):
             {
                 "process_working_set_bytes": 150 * 1024 * 1024,
                 "process_private_bytes": 180 * 1024 * 1024,
+                "process_private_working_set_bytes": 130 * 1024 * 1024,
                 "physical_available_bytes": 6 * 1024 * 1024 * 1024,
                 "commit_used_bytes": 24 * 1024 * 1024 * 1024,
                 "commit_headroom_bytes": 8 * 1024 * 1024 * 1024,
@@ -60,6 +65,7 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(result["samples"], 2)
         self.assertEqual(result["peak_process_working_set_mib"], 150.0)
         self.assertEqual(result["peak_process_private_mib"], 180.0)
+        self.assertEqual(result["peak_process_private_working_set_mib"], 130.0)
         self.assertEqual(result["peak_system_commit_mib"], 24576.0)
         self.assertEqual(result["min_commit_headroom_mib"], 8192.0)
         self.assertEqual(result["min_physical_available_mib"], 6144.0)
@@ -87,6 +93,7 @@ class SummarizeTests(unittest.TestCase):
                 {
                     "process_working_set_bytes": 10 * 1024 * 1024,
                     "process_private_bytes": 12 * 1024 * 1024,
+                    "process_private_working_set_bytes": None,
                     "physical_available_bytes": 2 * 1024 * 1024 * 1024,
                     "commit_used_bytes": 3 * 1024 * 1024 * 1024,
                     "commit_headroom_bytes": 4 * 1024 * 1024 * 1024,
@@ -99,6 +106,7 @@ class SummarizeTests(unittest.TestCase):
             ]
         )
 
+        self.assertIsNone(result["peak_process_private_working_set_mib"])
         self.assertIsNone(result["peak_pages_input_per_sec"])
         self.assertIsNone(result["peak_page_reads_per_sec"])
         self.assertIsNone(result["peak_disk_read_mib_per_sec"])
@@ -172,6 +180,7 @@ class SummarizeTests(unittest.TestCase):
             "process_working_set_bytes": 20 * 1024 * 1024,
             "process_peak_working_set_bytes": 21 * 1024 * 1024,
             "process_private_bytes": 18 * 1024 * 1024,
+            "process_private_working_set_bytes": 16 * 1024 * 1024,
             "process_page_faults": 10,
             "physical_total_bytes": 16 * 1024 * 1024 * 1024,
             "physical_available_bytes": 4 * 1024 * 1024 * 1024,
@@ -218,6 +227,47 @@ class SummarizeTests(unittest.TestCase):
             )
             self.assertEqual(saved_summary["metrics"], summary["metrics"])
             self.assertEqual(summary["metrics"]["peak_process_private_mib"], 18.0)
+            self.assertEqual(
+                summary["metrics"]["peak_process_private_working_set_mib"], 16.0
+            )
+
+
+class ProcessMemoryCountersTests(unittest.TestCase):
+    def test_ex2_reports_private_working_set_without_scanning_pages(self):
+        class FakePsapi:
+            def GetProcessMemoryInfo(self, _process, counters_ptr, _size):
+                counters = counters_ptr._obj
+                if type(counters) is PROCESS_MEMORY_COUNTERS_EX2:
+                    counters.WorkingSetSize = 200 * 1024 * 1024
+                    counters.PrivateUsage = 300 * 1024 * 1024
+                    counters.PrivateWorkingSetSize = 120 * 1024 * 1024
+                    counters.SharedCommitUsage = 40 * 1024 * 1024
+                    return 1
+                return 0
+
+        counters = read_process_memory_counters(FakePsapi(), 1, 123)
+        self.assertEqual(counters.WorkingSetSize, 200 * 1024 * 1024)
+        self.assertEqual(counters.PrivateUsage, 300 * 1024 * 1024)
+        self.assertEqual(counters.PrivateWorkingSetSize, 120 * 1024 * 1024)
+
+    def test_ex2_shared_commit_field_uses_ulong64_type(self):
+        self.assertIs(
+            PROCESS_MEMORY_COUNTERS_EX2._fields_[-1][1], ctypes.c_ulonglong
+        )
+
+    def test_older_windows_falls_back_and_keeps_private_working_set_null(self):
+        class FakePsapi:
+            def GetProcessMemoryInfo(self, _process, counters_ptr, _size):
+                counters = counters_ptr._obj
+                if type(counters) is PROCESS_MEMORY_COUNTERS_EX2:
+                    return 0
+                counters.WorkingSetSize = 80 * 1024 * 1024
+                counters.PrivateUsage = 100 * 1024 * 1024
+                return 1
+
+        counters = read_process_memory_counters(FakePsapi(), 1, 123)
+        self.assertIs(type(counters), PROCESS_MEMORY_COUNTERS_EX)
+        self.assertIsNone(getattr(counters, "PrivateWorkingSetSize", None))
 
 
 if __name__ == "__main__":

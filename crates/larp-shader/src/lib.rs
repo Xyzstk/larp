@@ -6,6 +6,20 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
+/// `eprintln!` for this crate without the standard one's panic when the
+/// write fails (a closed pipe, a full disk): this crate runs in the
+/// title's process, where that panic ends the game. As `larp_core::out`,
+/// which this crate does not depend on. Defined before the modules.
+/// (Tests keep the standard one, whose lines the test harness captures.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($line)*);
+    }};
+}
+
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
@@ -116,12 +130,14 @@ pub fn scoped_sources() -> &'static [&'static str] {
 
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
-/// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, and
+/// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, the
+/// translations of `emit/partial_wave_tests.rs`, and
 /// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/partial_wave_tests.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),

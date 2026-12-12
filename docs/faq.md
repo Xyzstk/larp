@@ -117,3 +117,12 @@ On `v1.1.12`, one RTX 5070 Ti user (driver 621.47) kept extra pipelines resident
 ### 15. Why does `larp.exe` connect to the internet (an Akamai address) with frame generation on?
 - That connection is the NVIDIA Streamline runtime's, not LarpCity's: larp has no HTTP client, update check, or telemetry of its own, and the title's own imports cannot reach out either (audited on [#4540](https://github.com/larpcity/larp/issues/4540) against the v1.3.0 source behind that report). With frame generation active, Streamline runs inside `larp.exe`, so its traffic shows the `larp.exe` process name and an Akamai CDN address; the reporter on #4540 confirmed it was Streamline, and their runs without frame generation made no connection.
 - To stop it: turn frame generation off in `F10 → Picture`, or block outbound traffic for `larp.exe` in Windows Firewall. Note the second can break frame generation itself — Streamline is a vendor runtime inside the process, and larp does not intercept its network stack to filter it selectively.
+
+---
+
+### 16. Why do textures stay low-detail/blurry for a while after loading?
+The title's streamer upgrades only a limited number of texture detail levels per frame; the title's own default is **5**. The setting is **F10 → Picture → Texture upgrades a frame** (`texture_upgrades_a_frame` in `settings.ini`).
+
+In one matched live test (v1.3.0, RTX 3090, 3440×1440, Series X, same street view and camera), the foliage and facades at the default stayed coarse until about **35–45 s** after gameplay began; with **40** the same view was sharp by about **20 s**. So a higher value can shorten the low-detail phase, but how much depends on the scene and how many textures are pending, and moving into a new area starts the newly seen assets coarse again.
+
+Cautions: higher values use more card memory and GPU time. The frame-rate cost was not cleanly measured here (run-to-run scene and order differences), so treat it as "small but real", not free. On a smaller card, try **10** and watch the VRAM row in F9 rather than raising it blind; if the pager is already near its budget, a higher value can push streaming into eviction. This is the title's per-frame cap, not `stream_budget`; if VRAM is full, lower `stream_budget` or **Texture Detail** instead. If detail is low only while pipelines are still compiling at launch, that is the one-time pipeline warm-up, not this setting. If it returns after leaving and re-entering an area, that is a retention issue, not the per-frame cap.

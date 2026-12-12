@@ -4,12 +4,14 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`out`]: console lines that do not panic when they cannot be written.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
 //! * [`wine`]: whether the process runs under Wine.
 
 pub mod config;
 pub mod i18n;
 pub mod logging;
+pub mod out;
 pub mod pad;
 pub mod policy;
 pub mod runinfo;

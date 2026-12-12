@@ -2,8 +2,9 @@
 """Sample Windows process and system memory pressure during a larp run.
 
 The CSV is intended to be captured beside a tools/measure PresentMon run.
-It records process private/working-set bytes, system commit and physical-memory
-headroom, process page faults, hard-page-in rate, and disk read latency. It
+It records process private bytes, total and private working-set bytes,
+system commit and physical-memory headroom, process page faults,
+hard-page-in rate, and disk read latency. It
 never starts or controls the target process.
 
 Windows 10+; Python 3.10+; standard library only.
@@ -29,6 +30,7 @@ CSV_FIELDS = (
     "process_working_set_bytes",
     "process_peak_working_set_bytes",
     "process_private_bytes",
+    "process_private_working_set_bytes",
     "process_page_faults",
     "physical_total_bytes",
     "physical_available_bytes",
@@ -85,6 +87,15 @@ class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
     ]
 
 
+class PROCESS_MEMORY_COUNTERS_EX2(PROCESS_MEMORY_COUNTERS_EX):
+    """Extended process counters; private working set requires a recent Windows update."""
+
+    _fields_ = [
+        ("PrivateWorkingSetSize", ctypes.c_size_t),
+        ("SharedCommitUsage", ctypes.c_ulonglong),
+    ]
+
+
 class PERFORMANCE_INFORMATION(ctypes.Structure):
     _fields_ = [
         ("cb", wintypes.DWORD),
@@ -118,7 +129,21 @@ class PDH_FMT_COUNTERVALUE(ctypes.Structure):
     _fields_ = [("CStatus", wintypes.DWORD), ("Value", _PDH_VALUE)]
 
 
-def _mib(value: float | None) -> float | None:
+def read_process_memory_counters(psapi, process, pid: int):
+    """Prefer EX2 private-working-set counters; fall back on older Windows."""
+    extended = PROCESS_MEMORY_COUNTERS_EX2()
+    extended.cb = ctypes.sizeof(extended)
+    if psapi.GetProcessMemoryInfo(process, ctypes.byref(extended), extended.cb):
+        return extended
+
+    legacy = PROCESS_MEMORY_COUNTERS_EX()
+    legacy.cb = ctypes.sizeof(legacy)
+    if psapi.GetProcessMemoryInfo(process, ctypes.byref(legacy), legacy.cb):
+        return legacy
+    raise ctypes.WinError(ctypes.get_last_error(), f"GetProcessMemoryInfo({pid}) failed")
+
+
+def _mib(value: int | float | None) -> float | None:
     return round(value / (1024 * 1024), 2) if value is not None else None
 
 
@@ -161,6 +186,9 @@ def summarize(rows: list[dict]) -> dict:
         "samples": len(rows),
         "peak_process_working_set_mib": _mib(peak("process_working_set_bytes")),
         "peak_process_private_mib": _mib(peak("process_private_bytes")),
+        "peak_process_private_working_set_mib": _mib(
+            peak("process_private_working_set_bytes")
+        ),
         "peak_system_commit_mib": _mib(peak("commit_used_bytes")),
         "min_commit_headroom_mib": _mib(floor("commit_headroom_bytes")),
         "min_physical_available_mib": _mib(floor("physical_available_bytes")),
@@ -192,9 +220,7 @@ class WindowsSampler:
         self.kernel32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
         self.kernel32.GlobalMemoryStatusEx.restype = wintypes.BOOL
         self.psapi.GetProcessMemoryInfo.argtypes = [
-            wintypes.HANDLE,
-            ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX),
-            wintypes.DWORD,
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD
         ]
         self.psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
         self.psapi.GetPerformanceInfo.argtypes = [
@@ -323,14 +349,7 @@ class WindowsSampler:
         if not self.psapi.GetPerformanceInfo(ctypes.byref(performance), performance.cb):
             raise ctypes.WinError(ctypes.get_last_error(), "GetPerformanceInfo failed")
 
-        process = PROCESS_MEMORY_COUNTERS_EX()
-        process.cb = ctypes.sizeof(process)
-        if not self.psapi.GetProcessMemoryInfo(
-            self.process, ctypes.byref(process), process.cb
-        ):
-            raise ctypes.WinError(
-                ctypes.get_last_error(), f"GetProcessMemoryInfo({self.pid}) failed"
-            )
+        process = read_process_memory_counters(self.psapi, self.process, self.pid)
 
         page_size = int(performance.PageSize)
         commit_used = int(performance.CommitTotal) * page_size
@@ -345,6 +364,9 @@ class WindowsSampler:
             "process_working_set_bytes": int(process.WorkingSetSize),
             "process_peak_working_set_bytes": int(process.PeakWorkingSetSize),
             "process_private_bytes": private_bytes,
+            "process_private_working_set_bytes": getattr(
+                process, "PrivateWorkingSetSize", None
+            ),
             "process_page_faults": int(process.PageFaultCount),
             "physical_total_bytes": int(performance.PhysicalTotal) * page_size,
             "physical_available_bytes": physical_available,

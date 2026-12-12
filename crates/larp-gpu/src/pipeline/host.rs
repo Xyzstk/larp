@@ -1588,7 +1588,7 @@ pub(crate) fn hoist_user_data(
 /// the win. Never enabled when `!is_amd`.
 fn constants_first(is_amd: bool) -> bool {
     static DISABLED: OnceLock<bool> = OnceLock::new();
-    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_CONSTANTS_FIRST").is_some_and(|v| v == "0"))
+    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_CONSTANTS_FIRST").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "0")))
 }
 
 /// On AMD (`is_amd()`), set `D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS`
@@ -1597,7 +1597,7 @@ fn constants_first(is_amd: bool) -> bool {
 /// once RX 9070 XT A/B confirms the win. Never enabled when `!is_amd`.
 fn deny_unused_stages(is_amd: bool) -> bool {
     static DISABLED: OnceLock<bool> = OnceLock::new();
-    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_DENY_UNUSED").is_some_and(|v| v == "0"))
+    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_DENY_UNUSED").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "0")))
 }
 
 /// Root dwords one AMD graphics stage can take before the driver spills the
