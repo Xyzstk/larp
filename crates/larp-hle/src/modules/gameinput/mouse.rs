@@ -163,6 +163,10 @@ const DEFAULT_WALK_SCALE: f32 = 0.4;
 /// the mouse wheel while the radial wheel is open steps panels (LB / RB)
 /// instead of sending D-pad Left / Right (#5304).
 static WHEEL_RADIAL_PANELS: AtomicBool = AtomicBool::new(false);
+/// `soft_trigger_scale` in `controls.ini`: trigger strength while the
+/// `soft_trigger` modifier key is held (e.g. for partial-trigger minigames like #5553).
+static SOFT_TRIGGER_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+const DEFAULT_SOFT_TRIGGER_SCALE: f32 = 0.45;
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -510,6 +514,13 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "none",
     },
     ControlMeta {
+        key: "soft_trigger",
+        aliases: &["softtrigger"],
+        label: "Soft Trigger (hold)",
+        about: "Hold to scale LT/RT to soft_trigger_scale (0.45 by default) for partial-trigger minigames. Unbound unless set here or in controls.ini.",
+        default_text: "none",
+    },
+    ControlMeta {
         key: "horn",
         aliases: &[],
         label: "Horn (in vehicle)",
@@ -694,6 +705,9 @@ struct Bindings {
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
     /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
     walk_vks: Vec<u8>,
+    /// Held: scales active LT/RT to `soft_trigger_scale` for partial-trigger
+    /// minigames (#5553). None unless `soft_trigger` in `controls.ini` names keys.
+    soft_trigger_vks: Vec<u8>,
     /// Held while driving (`keyboard_driving`): sounds the horn (presses LS). None by default.
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
@@ -1212,6 +1226,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         right_stick_left: key_for("right_stick_left", b'J'),
         right_stick_right: key_for("right_stick_right", b'L'),
         walk_vks: walk_keys(custom),
+        soft_trigger_vks: optional_keys("soft_trigger"),
         horn_vks: optional_keys("horn"),
         radio_vks: optional_keys("radio_wheel"),
         headlights_vks: optional_keys("headlights"),
@@ -1321,6 +1336,15 @@ fn save_atomic(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()
     result
 }
 
+fn parse_soft_trigger_scale(entries: &HashMap<String, String>) -> f32 {
+    entries
+        .get("soft_trigger_scale")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_SOFT_TRIGGER_SCALE)
+        .clamp(0.05, 0.95)
+}
+
 fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
@@ -1330,6 +1354,7 @@ fn sync_atomics(s: &LiveStore) {
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
     crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
+    SOFT_TRIGGER_SCALE_BITS.store(parse_soft_trigger_scale(&s.entries).to_bits(), Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
 }
@@ -2307,6 +2332,7 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
             || cfg.walk_vks.contains(&vk)
+            || cfg.soft_trigger_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
             || cfg.left_trigger_vk == vk
@@ -3609,6 +3635,7 @@ fn eval_buttons(
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
             || cfg.walk_vks.contains(&vk)
+            || cfg.soft_trigger_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
             || [
@@ -3781,6 +3808,7 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
         }
     }
     free.walk_vks.clear();
+    free.soft_trigger_vks.clear();
     eval_buttons(&free, keys, mb_free, false, false, direct_active)
 }
 
@@ -3925,6 +3953,28 @@ fn wheel_scroll_buttons(wheel: i32, wheel_open: bool, radial_panels: bool) -> u3
     }
 }
 
+/// Scales active left/right triggers while the `soft_trigger` modifier is held
+/// so keyboard/mouse players can hold partial trigger deflection in precision
+/// minigames such as vault cracking (#5553).
+///
+/// Note on ADS sensitivity: [`is_armed_aiming`] requires `left_trigger > 0.5`,
+/// so holding `soft_trigger` with `soft_trigger_scale <= 0.5` (including the
+/// `0.45` default) uses ordinary unscaled look sensitivity, while scales
+/// `> 0.5` keep `ads_sensitivity` active.
+fn apply_soft_trigger(held: bool, scale: f32, left_trigger: &mut f32, right_trigger: &mut f32) {
+    if !held {
+        return;
+    }
+    let s = scale.clamp(0.05, 0.95);
+    *left_trigger *= s;
+    *right_trigger *= s;
+}
+
+/// Whether the player is actively aiming an equipped weapon on foot (`LT > 0.5`).
+fn is_armed_aiming(on_foot: bool, wheel_open: bool, unarmed: Option<bool>, left_trigger: f32) -> bool {
+    on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -3982,6 +4032,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+    if !driving && !flying && any_bound_vk_held(keys, mb, &cfg.soft_trigger_vks) {
+        let scale = match SOFT_TRIGGER_SCALE_BITS.load(Ordering::Relaxed) {
+            0 => DEFAULT_SOFT_TRIGGER_SCALE,
+            bits => f32::from_bits(bits),
+        };
+        apply_soft_trigger(true, scale, &mut left_trigger, &mut right_trigger);
+    }
     let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
     let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
     if driving {
@@ -4037,7 +4094,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let unarmed = if weapon_extras && on_foot { crate::vehicle::is_unarmed() } else { None };
     apply_lmb_melee(on_foot, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
     ARMED_AIMING.store(
-        on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5,
+        is_armed_aiming(on_foot, wheel_open, unarmed, left_trigger),
         Ordering::Relaxed,
     );
 
@@ -4908,6 +4965,7 @@ mod tests {
             right_stick_left: vec![b'J'],
             right_stick_right: vec![b'L'],
             walk_vks: Vec::new(),
+            soft_trigger_vks: Vec::new(),
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
@@ -6881,5 +6939,47 @@ mod tests {
         assert_eq!(wheel_scroll_buttons(-1, false, true), RIGHT);
         assert_eq!(wheel_scroll_buttons(1, true, true), LEFT_SHOULDER);
         assert_eq!(wheel_scroll_buttons(-1, true, true), RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn soft_trigger_modifier_scales_active_triggers_and_parses_config() {
+        let mut lt = 1.0_f32;
+        let mut rt = 1.0_f32;
+        apply_soft_trigger(false, 0.45, &mut lt, &mut rt);
+        assert_eq!((lt, rt), (1.0, 1.0));
+        assert!(is_armed_aiming(true, false, Some(false), lt));
+
+        apply_soft_trigger(true, 0.45, &mut lt, &mut rt);
+        assert!((lt - 0.45).abs() < 1e-6);
+        assert!((rt - 0.45).abs() < 1e-6);
+        // Scale <= 0.5 stays below the 0.5 ADS threshold (ordinary look sensitivity).
+        assert!(!is_armed_aiming(true, false, Some(false), lt));
+
+        // Scale > 0.5 keeps ADS sensitivity active.
+        let (mut lt_hi, mut rt_hi) = (1.0_f32, 0.0_f32);
+        apply_soft_trigger(true, 0.60, &mut lt_hi, &mut rt_hi);
+        assert!(is_armed_aiming(true, false, Some(false), lt_hi));
+
+        let mut zero_lt = 0.0_f32;
+        let mut one_rt = 1.0_f32;
+        apply_soft_trigger(true, 0.01, &mut zero_lt, &mut one_rt);
+        assert_eq!(zero_lt, 0.0);
+        assert!((one_rt - 0.05).abs() < 1e-6);
+
+        // Exposed in F10 -> Controls catalog, unbound by default.
+        assert!(
+            CONTROLS.iter().any(|m| m.key == "soft_trigger" && m.default_text == "none"),
+            "soft_trigger must have a ControlMeta row"
+        );
+
+        let map = parse_ini_text("soft_trigger = V, MOUSE5\nsoft_trigger_scale = 0.65\n");
+        let cfg = build_bindings(&map);
+        assert_eq!(cfg.soft_trigger_vks, vec![b'V', 0x06]);
+        assert!((parse_soft_trigger_scale(&map) - 0.65).abs() < 1e-6);
+        // Claiming MOUSE5 prevents MB_X2 from also firing RIGHT_SHOULDER (RB).
+        assert_eq!(eval_buttons(&cfg, &[], MB_X2, false, false, false) & RIGHT_SHOULDER, 0);
+
+        let off = build_bindings(&parse_ini_text("soft_trigger = none\n"));
+        assert!(off.soft_trigger_vks.is_empty());
     }
 }

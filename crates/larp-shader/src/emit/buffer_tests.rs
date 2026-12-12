@@ -92,6 +92,110 @@ fn nearest(a: u32, d: u32) -> u32 {
     best
 }
 
+/// Runs a GPU test on the hardware adapter and WARP, skipping a backend whose
+/// device cannot be opened or does not report SM 6.6.
+///
+/// Only opening the device may skip: once a backend has yielded a host,
+/// `execute` must run its assertions. An error from it (pipeline creation,
+/// dispatch, validation) is returned with the backend's name, and the caller
+/// panics on it as it does on an assertion.
+pub(super) fn run_on_capable_backends<H>(
+    mut open: impl FnMut(bool) -> Result<H, String>,
+    mut execute: impl FnMut(&str, &H) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut ran = false;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let host = match open(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                continue;
+            }
+        };
+        execute(label, &host).map_err(|e| format!("{label}: {e}"))?;
+        ran = true;
+    }
+    if !ran {
+        eprintln!("no SM 6.6 device; skipped");
+    }
+    Ok(())
+}
+
+/// An unsupported backend is skipped, a capable backend runs its assertions,
+/// and a capable backend's execution or validation error is still a failure.
+#[test]
+fn unsupported_backends_skip_but_capable_backend_failures_do_not() {
+    run_on_capable_backends(
+        |_| Err::<(), _>("SM 0x65 only".to_owned()),
+        |_, ()| unreachable!("no backend opened"),
+    )
+    .expect("two unsupported backends skip cleanly");
+
+    let mut executed = 0;
+    run_on_capable_backends(
+        |warp| {
+            if warp {
+                Err("SM 0x62 only".to_owned())
+            } else {
+                Ok(())
+            }
+        },
+        |label, ()| {
+            assert_eq!(label, "hardware");
+            executed += 1;
+            Ok(())
+        },
+    )
+    .expect("the supported backend runs");
+    assert_eq!(executed, 1);
+
+    // The flag picks the backend: only WARP opens, and only WARP runs.
+    let mut warp_runs = 0;
+    run_on_capable_backends(
+        |warp| {
+            if warp {
+                Ok(())
+            } else {
+                Err("SM 0x65 only".to_owned())
+            }
+        },
+        |label, ()| {
+            assert_eq!(label, "warp");
+            warp_runs += 1;
+            Ok(())
+        },
+    )
+    .expect("the supported backend runs");
+    assert_eq!(warp_runs, 1);
+
+    let failed = run_on_capable_backends(
+        |_| Ok::<(), String>(()),
+        |_, ()| Err("pipeline creation failed".to_owned()),
+    );
+    assert_eq!(
+        failed,
+        Err("hardware: pipeline creation failed".to_owned()),
+        "a capable backend's failure must not become a skip"
+    );
+
+    // The first backend passing does not hide a failure on the second.
+    let late = run_on_capable_backends(
+        |_| Ok::<(), String>(()),
+        |label, ()| {
+            if label == "warp" {
+                Err("validation failed".to_owned())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(
+        late,
+        Err("warp: validation failed".to_owned()),
+        "a failure on the second backend must not be hidden by the first passing"
+    );
+}
+
 /// Every code of every width from 2 to 16 gives the nearest float by the
 /// method `norm_quotient` takes for its width, and by `exact_norm` for any.
 #[test]
@@ -120,6 +224,7 @@ pub(super) mod gpu {
 
     use super::super::host::Host;
     use super::super::{HostShader, lower, validator};
+    use super::run_on_capable_backends;
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
     use crate::{io, ir, resource, structure};
 
@@ -802,22 +907,14 @@ pub(super) mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut ran = 0;
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
-                Ok(host) => host,
-                Err(e) => {
-                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
-                    continue;
-                }
-            };
-            let got = run(&host, shader, cases, typed).unwrap_or_else(|e| panic!("{label}: {e}"));
+        run_on_capable_backends(device, |label, host| {
+            let got = run(host, shader, cases, typed)?;
             for (case, got) in cases.iter().zip(got) {
                 check(label, *case, got);
             }
-            ran += 1;
-        }
-        assert!(ran > 0, "no SM 6.6 device");
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// Codes of the normalized formats sampled below: every code of up to
