@@ -261,9 +261,24 @@ struct Frame {
     extra: [usize; 4],
     water_ready: bool,
     past_46: bool,
+    dil: Option<u8>,
+    rt1_ready: bool,
+    rt4_ready: bool,
+    a1_done: bool,
+    a2_done: bool,
 }
 
 impl Frame {
+    fn ready_to_hoist(&self, part: Part) -> bool {
+        match part {
+            Part::A2 => self.a1_done || (self.rt1_ready && self.dil.is_some()),
+            Part::C => self.rt1_ready || self.a1_done,
+            Part::B => self.past_46 && (self.rt4_ready || self.a2_done),
+            Part::WaterB => self.water_ready,
+            _ => true,
+        }
+    }
+
     fn part(&self, addr: usize) -> Part {
         match addr {
             0 => Part::Whole,
@@ -629,7 +644,7 @@ static EXTRA: LazyLock<Mutex<[Extra; 4]>> = LazyLock::new(Default::default);
 static EXTRA_ADDRESSES: OnceLock<[usize; 4]> = OnceLock::new();
 
 thread_local! {
-    static PART: Cell<Part> = const { Cell::new(Part::Whole) };
+    static ACTIVE: Cell<Active> = const { Cell::new(Active { part: Part::Whole, generation: 0, dil: None }) };
     static PROMOTED: Cell<(bool, u64)> = const { Cell::new((false, 0)) };
 }
 
@@ -640,6 +655,7 @@ fn state() -> MutexGuard<'static, State> {
 fn reset_frame(frame: Frame, report: bool) {
     {
         state().reset_frame(frame);
+        READY.notify_all();
     }
     if report && let Some(stats) = TELEMETRY.poll_report() {
         tracing::info!(
@@ -663,24 +679,78 @@ fn is_extra(addr: usize) -> bool {
         .is_some_and(|records| records.contains(&addr))
 }
 
-fn signal(producer: Part) {
-    let mut s = state();
-    match producer {
-        Part::A2 => s.frame.past_46 = true,
-        Part::WaterA => s.frame.water_ready = true,
-        _ => return,
-    }
-    READY.notify_all();
+#[derive(Clone, Copy)]
+struct Active {
+    part: Part,
+    generation: u64,
+    dil: Option<u8>,
 }
 
-fn wait_for(producer: Part) {
-    let mut s = state();
-    while match producer {
-        Part::A2 => !s.frame.past_46,
-        Part::WaterA => !s.frame.water_ready,
-        _ => false,
-    } {
-        s = READY.wait(s).unwrap_or_else(|e| e.into_inner());
+impl Active {
+    fn publish(self, update: impl FnOnce(&mut Frame)) {
+        let mut s = state();
+        if self.generation == s.generation {
+            update(&mut s.frame);
+            READY.notify_all();
+        }
+    }
+
+    fn rt_complete(self, index: u32) {
+        match (self.part, index) {
+            (Part::A1, 1) => self.publish(|f| f.rt1_ready = true),
+            (Part::A2, 4) => self.publish(|f| f.rt4_ready = true),
+            _ => {}
+        }
+    }
+
+    fn wait(self, ready: impl Fn(&Frame) -> bool) -> Option<u8> {
+        let mut s = state();
+        while self.generation == s.generation && !ready(&s.frame) {
+            s = READY.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        if self.generation == s.generation && s.frame.rt1_ready {
+            s.frame.dil
+        } else {
+            None
+        }
+    }
+
+    // split_blocked keeps each producer ahead of its consumers in the queue.
+    // Wait before entering the title so no consumer holds a title resource.
+    fn enter(mut self) -> Exit {
+        match self.part {
+            Part::A2 => {
+                self.dil = self.wait(|f| f.a1_done || (f.rt1_ready && f.dil.is_some()));
+            }
+            Part::C => {
+                self.wait(|f| f.rt1_ready || f.a1_done);
+            }
+            Part::B => {
+                self.wait(|f| f.rt4_ready || f.a2_done);
+            }
+            Part::WaterA => self.publish(|f| f.water_ready = true),
+            Part::WaterB => {
+                self.wait(|f| f.water_ready);
+            }
+            _ => {}
+        }
+        Exit(ACTIVE.replace(self))
+    }
+}
+
+struct Exit(Active);
+
+impl Drop for Exit {
+    fn drop(&mut self) {
+        let current = ACTIVE.replace(self.0);
+        match current.part {
+            Part::A1 => current.publish(|f| f.a1_done = true),
+            Part::A2 => current.publish(|f| {
+                f.a2_done = true;
+                f.past_46 = true;
+            }),
+            _ => {}
+        }
     }
 }
 
@@ -763,10 +833,7 @@ impl State {
             part,
             reserved_left: budget.reserved_left,
             go_flag: budget.go_flag,
-            ready: addr != 0
-                && dependency_ready
-                && (part != Part::B || self.frame.past_46)
-                && (part != Part::WaterB || self.frame.water_ready),
+            ready: addr != 0 && dependency_ready && self.frame.ready_to_hoist(part),
         }
     }
 

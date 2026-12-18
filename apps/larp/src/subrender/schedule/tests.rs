@@ -44,7 +44,14 @@ const HEALTHY: Headroom = Headroom {
 #[test]
 fn five_worker_pressure_windows() {
     for (unreserved, expected) in [(4, 0), (5, 16), (6, 60)] {
-        assert_eq!(Headroom { unreserved, ..HEALTHY }.lookahead(5), expected);
+        assert_eq!(
+            Headroom {
+                unreserved,
+                ..HEALTHY
+            }
+            .lookahead(5),
+            expected
+        );
     }
 }
 
@@ -171,6 +178,47 @@ fn split_rejects_bad_rings_serial_flags_wrong_entries_and_dependent_lighting() {
         assert_eq!((ring.count, ring.write), (count, write));
         assert_eq!(entries, before);
     }
+}
+
+#[test]
+fn split_jobs_require_their_inputs_before_hoisting() {
+    let mut s = State::default();
+    s.frame.extra = [2, 3, 4, 12];
+    let ready = |s: &State, dependency| {
+        [2, 4, 3, 12].map(|task| {
+            s.job(
+                task,
+                task,
+                phase(task),
+                BASE,
+                TaskBudget {
+                    reserved_left: 1,
+                    go_flag: false,
+                },
+                dependency,
+            )
+            .ready
+        })
+    };
+    // A2, C, B, WaterB
+    assert_eq!(ready(&s, true), [false; 4]);
+    s.frame.dil = Some(0);
+    s.frame.rt4_ready = true;
+    assert_eq!(ready(&s, true), [false; 4]);
+    s.frame.dil = None;
+    s.frame.rt1_ready = true;
+    s.frame.past_46 = true;
+    assert_eq!(ready(&s, true), [false, true, true, false]);
+    s.frame.dil = Some(0);
+    s.frame.rt4_ready = false;
+    s.frame.water_ready = true;
+    assert_eq!(ready(&s, true), [true, true, false, true]);
+    s.frame.rt1_ready = false;
+    s.frame.dil = None;
+    s.frame.a1_done = true;
+    s.frame.a2_done = true;
+    assert_eq!(ready(&s, true), [true; 4]);
+    assert_eq!(ready(&s, false), [false; 4]);
 }
 
 #[test]
@@ -447,7 +495,8 @@ fn check_split_order(workers: usize) {
     assert!(!state.reorder(&mut ring, workers, false, HEALTHY, job).0);
     assert_eq!(wave(&ring), [51, 12, 13]);
 
-    // Signal past_46 -> now B (7500us) becomes ready and late pick() hoists B ahead of 51 and C.
+    // Once RT4 is locked, passing marker 46 makes B eligible for a late pop.
+    state.frame.rt4_ready = true;
     state.frame.past_46 = true;
     assert!(state.reorder(&mut ring, workers, false, HEALTHY, job).0);
     assert_eq!(wave(&ring), [12, 51, 13]);
@@ -1251,8 +1300,7 @@ fn run_retail_sim(
             let ready = if policy == SimPolicy::PreFix {
                 t.part != Part::WaterB || s.frame.water_ready
             } else {
-                (t.part != Part::B || s.frame.past_46)
-                    && (t.part != Part::WaterB || s.frame.water_ready)
+                s.frame.ready_to_hoist(t.part)
             };
             Job {
                 task: ptr,
@@ -1402,7 +1450,9 @@ fn run_retail_sim(
             for w in &mut slots {
                 let Some(idx) = w.0 else { continue };
                 let part = tasks[idx].part;
-                if (part == Part::B && !state.frame.past_46)
+                // FIFO can still pop a consumer before its producer exits.
+                if (matches!(part, Part::A2 | Part::C) && !state.frame.a1_done)
+                    || (part == Part::B && !state.frame.past_46)
                     || (part == Part::WaterB && !state.frame.water_ready)
                 {
                     continue;
@@ -1430,6 +1480,9 @@ fn run_retail_sim(
                 }
                 if tasks[idx].used == tasks[idx].need_pages {
                     tasks[idx].retired = true;
+                    // Model the latest release of each wait, at producer exit.
+                    state.frame.a1_done |= part == Part::A1;
+                    state.frame.a2_done |= part == Part::A2;
                     state.frame.past_46 |= part == Part::A2;
                     state.frame.water_ready |= part == Part::WaterA;
                     let budgeted_used = tasks[idx].used - tasks[idx].bypass_pages;
@@ -1503,7 +1556,7 @@ fn run_retail_sim(
 
 #[test]
 fn retail_simulator_completes_80_20_waves_and_kills_pre_fix_with_bit25_bypass() {
-    for workers in [5, 8] {
+    for workers in 5..=8 {
         check_retail_waves(workers);
     }
 }
@@ -1539,10 +1592,17 @@ fn check_retail_waves(workers: usize) {
         .map(|i| (2, Part::Whole, if i % 2 == 0 { 9_000 } else { 150 }))
         .collect();
 
-    for (label, wave) in [("splits", &wave_splits), ("whole_only", &wave_whole)] {
-        let broken = run_retail_sim(workers, 32, SimPolicy::PreFix, &[&[(0, wave)]], false, 118);
-        // The original 32-page deadlock needs the wider eight-worker batch.
-        assert_eq!(broken.completed, workers == 5, "PreFix {label} with {workers} workers");
+    if matches!(workers, 5 | 8) {
+        for (label, wave) in [("splits", &wave_splits), ("whole_only", &wave_whole)] {
+            let broken =
+                run_retail_sim(workers, 32, SimPolicy::PreFix, &[&[(0, wave)]], false, 118);
+            // The original 32-page deadlock needs the wider eight-worker batch.
+            assert_eq!(
+                broken.completed,
+                workers == 5,
+                "PreFix {label} with {workers} workers"
+            );
+        }
     }
 
     for page_count in [32u32, 64, 128] {
@@ -1567,7 +1627,6 @@ fn check_retail_waves(workers: usize) {
                 && cur.saw_completed_go_flag_before_release
         );
     }
-
     let overflow_wave: Vec<(u8, Part, u32)> = (0..24)
         .map(|i| {
             (
@@ -1577,7 +1636,14 @@ fn check_retail_waves(workers: usize) {
             )
         })
         .collect();
-    let zero_unres = run_retail_sim(workers, 32, SimPolicy::Current, &[&[(0, &overflow_wave)]], true, 120);
+    let zero_unres = run_retail_sim(
+        workers,
+        32,
+        SimPolicy::Current,
+        &[&[(0, &overflow_wave)]],
+        true,
+        120,
+    );
     assert!(zero_unres.completed, "{:?}", zero_unres.deadlock_msg);
     assert_eq!(
         (zero_unres.hoist_count, zero_unres.min_unreserved_budget),
@@ -1594,7 +1660,14 @@ fn check_retail_waves(workers: usize) {
             _ => (2, Part::Whole, 200),
         })
         .collect();
-    let drained = run_retail_sim(workers, 32, SimPolicy::Current, &[&[(0, &drain_wave)]], false, 115);
+    let drained = run_retail_sim(
+        workers,
+        32,
+        SimPolicy::Current,
+        &[&[(0, &drain_wave)]],
+        false,
+        115,
+    );
     assert!(drained.completed, "{:?}", drained.deadlock_msg);
     assert_eq!(drained.min_unreserved_budget, 0);
     assert!(
@@ -1604,4 +1677,114 @@ fn check_retail_waves(workers: usize) {
         drained.saw_zero_unreserved,
         drained.saw_go_flag_bypass
     );
+}
+
+// Only these tests use the hook's process-wide state.
+pub(super) static LIGHT_TEST: Mutex<()> = Mutex::new(());
+
+fn light_part(part: Part) -> Active {
+    Active {
+        part,
+        generation: state().generation,
+        dil: None,
+    }
+}
+
+#[test]
+fn light_generation_rejects_late_publication_and_drop() {
+    let _serial = LIGHT_TEST.lock().unwrap();
+    reset_frame(Frame::default(), false);
+    let a1 = light_part(Part::A1);
+    let a2 = light_part(Part::A2);
+    let exit = a1.enter();
+    a1.rt_complete(1);
+    a1.publish(|f| f.dil = Some(1));
+    a2.rt_complete(4);
+    assert_eq!(a2.wait(|_| true), Some(1));
+    assert!(state().frame.rt4_ready);
+    reset_frame(Frame::default(), false);
+    a1.rt_complete(1);
+    a1.publish(|f| f.dil = Some(1));
+    a2.rt_complete(4);
+    drop(exit);
+    let s = state();
+    assert_eq!(s.frame.dil, None);
+    assert!(!s.frame.rt1_ready && !s.frame.rt4_ready && !s.frame.a1_done);
+}
+
+#[test]
+fn light_workers_publish_before_exit_and_release_on_early_return() {
+    use Part::*;
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Duration;
+    let _serial = LIGHT_TEST.lock().unwrap();
+    for workers in 5..=8 {
+        for early in [None, Some(A1), Some(A2)] {
+            reset_frame(Frame::default(), false);
+            let start = Arc::new(Barrier::new(workers));
+            let (send, receive) = mpsc::channel();
+            let (resume_a1, after_c) = mpsc::channel();
+            let (resume_a2, after_b) = mpsc::channel();
+            let mut threads = Vec::new();
+            for (part, resume) in [
+                (A1, Some(after_c)),
+                (A2, Some(after_b)),
+                (B, None),
+                (C, None),
+            ]
+            .into_iter()
+            .chain((4..workers).map(|_| (Whole, None)))
+            {
+                let start = start.clone();
+                let send = send.clone();
+                threads.push(std::thread::spawn(move || {
+                    let active = light_part(part);
+                    start.wait();
+                    let _exit = active.enter();
+                    {
+                        let f = &state().frame;
+                        match part {
+                            A2 => {
+                                assert!(f.a1_done || f.rt1_ready);
+                                assert_eq!(ACTIVE.get().dil, (early != Some(A1)).then_some(1));
+                            }
+                            C => assert!(f.a1_done || f.rt1_ready),
+                            B => assert!(f.a2_done || f.rt4_ready),
+                            _ => {}
+                        }
+                    }
+                    if early == Some(part) || (part == A2 && early == Some(A1)) {
+                        return;
+                    }
+                    match part {
+                        A1 => active.rt_complete(1),
+                        A2 => active.rt_complete(4),
+                        _ => {
+                            send.send(part).unwrap();
+                            return;
+                        }
+                    }
+                    resume
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                    if part == A1 {
+                        active.publish(|f| f.dil = Some(1));
+                    }
+                }));
+            }
+            for _ in 0..workers - 2 {
+                match receive.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    C if early != Some(A1) => resume_a1.send(()).unwrap(),
+                    B if early.is_none() => resume_a2.send(()).unwrap(),
+                    _ => {}
+                }
+            }
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert!(state().frame.past_46);
+        }
+    }
+    reset_frame(Frame::default(), false);
 }

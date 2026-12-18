@@ -1,14 +1,19 @@
 //! Retail call sites, split boundaries and the per-worker bindings skipped by a split.
 
 use super::*;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
+static WARNED_MISSING_DIL: AtomicBool = AtomicBool::new(false);
 static FREE: AtomicUsize = AtomicUsize::new(0);
 
 const PAGE_COUNT: usize = 0x075D_F1C8;
 const UNRESERVED_BUDGET: usize = 0x09C3_D7EC;
 
 const MARKER: usize = 0x0036_9A50;
+const LIGHT_TRANSITIONS: usize = 0x0202_D630;
+const LIGHT_GROUP_TRANSITIONS: usize = 0x054E_DD40;
+const LIGHT_END: usize = 0x015B_6D84;
+const DIL_CALL: usize = 0x04FD_8550;
 const DEPTH: usize = 0x050C_CB70;
 const LOCK_RT: usize = 0x052D_22E0;
 const LOCK: usize = 0x04E9_B640;
@@ -18,6 +23,7 @@ const HISTORY: usize = 0x0329_8510;
 
 unsafe extern "C" {
     fn larp_light_begin();
+    fn larp_light_dil();
     fn larp_light_depth();
     fn larp_light_49();
     fn larp_light_lock();
@@ -34,8 +40,21 @@ fn calls(
         (0x043C_3B41, LOCK, batch_lock as *const ()),
         (0x043C_42AC, LOCK, pop_lock as *const ()),
         (0x043C_430F, EXEC, execute as *const ()),
+        (
+            0x015B_4B3F,
+            LIGHT_TRANSITIONS,
+            light_transitions as *const (),
+        ),
+        (
+            0x015B_4B44,
+            LIGHT_GROUP_TRANSITIONS,
+            light_group_transitions as *const (),
+        ),
         (0x015B_4B71, MARKER, larp_light_begin as *const ()),
+        (0x015B_4CE2, LOCK_RT, first_rt as *const ()),
+        (0x015B_4E0F, DIL_CALL, larp_light_dil as *const ()),
         (0x015B_5120, DEPTH, larp_light_depth as *const ()),
+        (0x015B_5787, LOCK_RT, first_rt as *const ()),
         (0x015B_58AE, MARKER, past_46 as *const ()),
         (0x015B_5C66, MARKER, larp_light_49 as *const ()),
         (0x015B_6207, HISTORY, history as *const ()),
@@ -174,9 +193,41 @@ unsafe fn bind_part(base: usize, part: Part, object: usize) {
     }
 }
 
+// A1 records both sweeps. Later parts transition resources on first use
+// so a repeated sweep cannot bring unused aliases back into the list.
+fn run_light_transitions(part: Part) -> bool {
+    !matches!(part, Part::A2 | Part::B | Part::C)
+}
+
+extern "C" fn light_transitions() {
+    if run_light_transitions(ACTIVE.get().part) {
+        // SAFETY: place verifies the E8 rel32 call target in the supported retail build; binary analysis confirms a zero-argument, void routine.
+        let original: extern "C" fn() = unsafe { std::mem::transmute(image() + LIGHT_TRANSITIONS) };
+        original();
+    }
+}
+
+extern "C" fn light_group_transitions() {
+    if run_light_transitions(ACTIVE.get().part) {
+        // SAFETY: place verifies the E8 rel32 call target in the supported retail build; binary analysis confirms a zero-argument, void routine.
+        let original: extern "C" fn() =
+            unsafe { std::mem::transmute(image() + LIGHT_GROUP_TRANSITIONS) };
+        original();
+    }
+}
+
+extern "system" fn first_rt(ctx: usize, index: u32) -> u64 {
+    // SAFETY: both verified calls pass the context in rcx and index in edx.
+    let original: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(image() + LOCK_RT) };
+    let result = original(ctx, index);
+    ACTIVE.get().rt_complete(index);
+    result
+}
+
 extern "system" fn past_46(ctx: usize, id: u32) -> u64 {
-    if PART.get() == Part::A2 {
-        signal(Part::A2);
+    if ACTIVE.get().part == Part::A2 {
+        ACTIVE.get().publish(|f| f.past_46 = true);
     }
     // SAFETY: the verified marker call forwards its original arguments.
     let marker: extern "system" fn(usize, u32) -> u64 =
@@ -185,8 +236,8 @@ extern "system" fn past_46(ctx: usize, id: u32) -> u64 {
 }
 
 extern "system" fn history(a: usize, b: usize, c: usize, d: usize) -> u64 {
-    if PART.get() == Part::B {
-        wait_for(Part::A2);
+    if ACTIVE.get().part == Part::B {
+        ACTIVE.get().wait(|f| f.past_46);
     }
     // SAFETY: this is the original history call with all four register arguments.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
@@ -202,6 +253,7 @@ enum Boundary {
     LockRt,
     WaterBegin,
     Marker6d,
+    Dil,
 }
 
 fn redirect(boundary: Boundary, part: Part) -> Option<usize> {
@@ -210,27 +262,64 @@ fn redirect(boundary: Boundary, part: Part) -> Option<usize> {
         (LightBegin, Part::A2) => Some(0x015B_5120),
         (LightBegin, Part::B) => Some(0x015B_5C3C),
         (LightBegin, Part::C) => Some(0x015B_63AB),
-        (Depth, Part::A1) | (Marker49, Part::A2) | (LockRt, Part::B) => Some(0x015B_6D84),
+        (Depth, Part::A1) | (Marker49, Part::A2) | (LockRt, Part::B) => Some(LIGHT_END),
         (WaterBegin, Part::WaterB) => Some(0x0125_90B2),
         (Marker6d, Part::WaterA) => Some(0x0125_9375),
         _ => None,
     }
 }
 
-extern "C" fn route(site: usize, object: usize) -> usize {
+fn light_rdi(active: Active, object: usize) -> Option<usize> {
+    match active.part {
+        Part::A2 => active.dil.map(|dil| (object & !0xff) | usize::from(dil)),
+        _ => Some(object),
+    }
+}
+
+extern "C" fn route(site: usize, object: usize, saved_rdi: &mut usize) -> usize {
     let boundary = match site {
         0 => Boundary::LightBegin,
         1 => Boundary::Depth,
         2 => Boundary::Marker49,
         3 => Boundary::LockRt,
         4 => Boundary::WaterBegin,
-        _ => Boundary::Marker6d,
+        5 => Boundary::Marker6d,
+        6 => Boundary::Dil,
+        _ => return 0,
     };
-    let part = PART.get();
+    let active = ACTIVE.get();
+    let part = active.part;
+    if boundary == Boundary::Dil {
+        // A1 has finalized dil and still needs the original call's result.
+        if part == Part::A1 {
+            active.publish(|f| f.dil = Some(object as u8));
+        }
+        return 0;
+    }
     let Some(target) = redirect(boundary, part) else {
         return 0;
     };
     let base = image();
+    if boundary == Boundary::Depth {
+        let mut s = state();
+        if active.generation == s.generation && s.frame.dil.is_none() {
+            s.frame.dil = Some(object as u8);
+            READY.notify_all();
+        }
+    }
+    if boundary == Boundary::LightBegin {
+        // Without a valid A2 predicate, retire via the same
+        // epilogue as A1, leaving C as the sole remaining RT1 user.
+        let Some(rdi) = light_rdi(active, *saved_rdi) else {
+            if !WARNED_MISSING_DIL.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "lighting: predicate was not published before A2, skipping A2 for this frame. Report repeated lighting issues (said once)"
+                );
+            }
+            return base + LIGHT_END;
+        };
+        *saved_rdi = rdi;
+    }
     if matches!(boundary, Boundary::LightBegin | Boundary::WaterBegin) {
         // SAFETY: the prologue installed this worker's state and the thunk passes rdi.
         unsafe { bind_part(base, part, object) };
@@ -238,9 +327,11 @@ extern "C" fn route(site: usize, object: usize) -> usize {
     base + target
 }
 
-// All six calls use at most rcx and rdx. Preserve them across route, with
+// All seven calls use at most rcx and rdx. dil_call takes only ecx.
+// Preserve both registers across route, with
 // Win64 shadow space and alignment. A redirect discards just the return
-// address of the replaced call. Lighting's skipped prefix also set rdi.
+// address of the replaced call. The private slot above shadow space carries
+// rbx for B/C and the same value with A1's dil for A2.
 std::arch::global_asm!(
     r#"
     .macro phase_call name, site, target
@@ -251,7 +342,10 @@ std::arch::global_asm!(
     sub rsp, 0x28
     mov ecx, \site
     mov rdx, rdi
+    lea r8, [rsp + 0x20]
+    mov [r8], rbx
     call {route}
+    mov r10, [rsp + 0x20]
     add rsp, 0x28
     pop rdx
     pop rcx
@@ -264,17 +358,19 @@ std::arch::global_asm!(
     add rsp, 8
     .if \site == 0
     mov rdi, rbx
+    mov dil, r10b
     .endif
     jmp rax
     .endm
     phase_call larp_light_begin, 0, {marker}
+    phase_call larp_light_dil, 6, {dil_call}
     phase_call larp_light_depth, 1, {depth}
     phase_call larp_light_49, 2, {marker}
     phase_call larp_light_lock, 3, {lock_rt}
     phase_call larp_water_begin, 4, {marker}
     phase_call larp_water_6d, 5, {marker}
     "#,
-    route = sym route, image = sym IMAGE, marker = const MARKER, depth = const DEPTH, lock_rt = const LOCK_RT,
+    route = sym route, image = sym IMAGE, marker = const MARKER, dil_call = const DIL_CALL, depth = const DEPTH, lock_rt = const LOCK_RT,
 );
 
 // Both rings store the last consumed index, not the next one to consume.
@@ -489,29 +585,28 @@ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
     } else {
         unsafe { (task as *const usize).read() }
     };
-    let part = state().frame.part(addr);
+    let active = {
+        let s = state();
+        Active {
+            part: s.frame.part(addr),
+            generation: s.generation,
+            dil: None,
+        }
+    };
+    let part = active.part;
     let slot = (addr != 0).then(|| {
         // SAFETY: capture before exec, which can return the phase to the pool.
         let phase = unsafe { (addr as *const Phase).read() };
         estimate(part, phase, base).slot
     });
-    match part {
-        Part::WaterA => signal(Part::WaterA),
-        Part::WaterB => wait_for(Part::WaterA),
-        _ => {}
-    }
-    let previous = PART.replace(part);
+    let exit = active.enter();
     // SAFETY: original worker call at the verified site, with its three arguments.
     let exec: extern "system" fn(usize, usize, usize) -> u64 =
         unsafe { std::mem::transmute(base + EXEC) };
     let start = std::time::Instant::now();
     let result = exec(task, ctx, async_ctx);
     let elapsed = start.elapsed().as_micros();
-    PART.set(previous);
-    // An early return before marker 0x47 must also release B.
-    if part == Part::A2 {
-        signal(Part::A2);
-    }
+    drop(exit);
     let (promoted, gen_id) = PROMOTED.replace((false, 0));
     let mut s = state();
     if let Some(slot) = slot {
@@ -526,6 +621,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dil_publishes_only_for_a1_and_depth_keeps_the_first_value() {
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        reset_frame(Frame::default(), false);
+        let generation = state().generation;
+        let active = |part| Active {
+            part,
+            generation,
+            dil: None,
+        };
+        {
+            let _exit = active(Part::Whole).enter();
+            assert_eq!(route(6, 0xab01, &mut 0), 0);
+            assert_eq!(state().frame.dil, None);
+        }
+        {
+            let _exit = active(Part::A1).enter();
+            assert_eq!(route(6, 0xab00, &mut 0), 0);
+            assert_eq!(state().frame.dil, Some(0));
+            assert_eq!(route(1, 0xab01, &mut 0), image() + LIGHT_END);
+            assert_eq!(state().frame.dil, Some(0));
+        }
+        reset_frame(Frame::default(), false);
+    }
+
+    #[test]
+    fn missing_predicate_retires_a2_without_binding() {
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        reset_frame(
+            Frame {
+                a1_done: true,
+                rt1_ready: true,
+                ..Frame::default()
+            },
+            false,
+        );
+        let generation = state().generation;
+        {
+            let _exit = Active {
+                part: Part::A2,
+                generation,
+                dil: None,
+            }
+            .enter();
+            let mut saved = 0xab01;
+            assert_eq!(route(0, 0, &mut saved), image() + LIGHT_END);
+            assert_eq!(saved, 0xab01);
+        }
+        reset_frame(Frame::default(), false);
+    }
+
+    #[test]
+    fn depth_captures_only_the_low_byte() {
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        for dil in [0, 1] {
+            reset_frame(Frame::default(), false);
+            let generation = state().generation;
+            let _exit = Active {
+                part: Part::A1,
+                generation,
+                dil: None,
+            }
+            .enter();
+            assert_eq!(route(1, 0xab00 | dil, &mut 0), image() + LIGHT_END);
+            assert_eq!(state().frame.dil, Some(dil as u8));
+        }
+        reset_frame(Frame::default(), false);
+    }
+
+    #[test]
+    fn light_redirect_preserves_the_predicate_and_c_object() {
+        for object in [0x1200, 0x12ab] {
+            for dil in [0, 1] {
+                let mut active = Active {
+                    part: Part::A2,
+                    generation: 1,
+                    dil: Some(dil),
+                };
+                assert_eq!(light_rdi(active, object), Some(0x1200 + usize::from(dil)));
+                active.dil = None;
+                assert_eq!(light_rdi(active, object), None);
+                active.part = Part::C;
+                assert_eq!(light_rdi(active, object), Some(object));
+            }
+        }
+    }
+
+    #[test]
+    fn only_later_light_parts_skip_bulk_transitions() {
+        use Part::*;
+        for part in [Whole, A1, WaterA, WaterB] {
+            assert!(run_light_transitions(part), "{part:?}");
+        }
+        for part in [A2, B, C] {
+            assert!(!run_light_transitions(part), "{part:?}");
+        }
+    }
+
+    #[test]
     fn retail_call_displacements_and_partial_failure() {
         // Original rel32 operands for the retail runner, worker and two phase bodies.
         let expected = [
@@ -533,8 +726,13 @@ mod tests {
             (0x043C_3B41, 0x00AD_7AFA),
             (0x043C_42AC, 0x00AD_738F),
             (0x043C_430F, 0x0000_005C),
+            (0x015B_4B3F, 0x00A7_8AEC),
+            (0x015B_4B44, 0x03F3_91F7),
             (0x015B_4B71, 0xFEDB_4EDA),
+            (0x015B_4CE2, 0x03D1_D5F9),
+            (0x015B_4E0F, 0x03A2_373C),
             (0x015B_5120, 0x03B1_7A4B),
+            (0x015B_5787, 0x03D1_CB54),
             (0x015B_58AE, 0xFEDB_419D),
             (0x015B_5C66, 0xFEDB_3DE5),
             (0x015B_6207, 0x01CE_2304),
