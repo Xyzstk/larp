@@ -35,6 +35,7 @@ use crate::vehicle::Seat;
 
 #[cfg(windows)]
 mod pad_cursor;
+mod vodka_ini;
 
 #[cfg(windows)]
 pub(crate) use pad_cursor::{on_controller_gesture, on_settings_opened};
@@ -1258,6 +1259,37 @@ fn first_controls(candidates: &[PathBuf]) -> (Option<(PathBuf, String)>, Vec<Str
     (None, tried)
 }
 
+/// Where a VODKA `bindings.ini` is looked for when no `controls.ini` is:
+/// `LARP_BINDINGS_INI` if set, then beside each place a `controls.ini` was
+/// looked for, in the same order.
+fn vodka_candidates(controls: &[PathBuf], explicit: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = explicit.into_iter().collect();
+    for c in controls {
+        out.push(c.with_file_name("bindings.ini"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(place_key(p)));
+    out
+}
+
+/// The first readable VODKA `bindings.ini` for these `controls.ini` places;
+/// none at all with `LARP_BINDINGS_INI=0` ([`vodka_import_off`]).
+fn first_vodka_bindings(controls: &[PathBuf]) -> Option<(PathBuf, String)> {
+    let explicit = larp_core::config::env_path("LARP_BINDINGS_INI");
+    if explicit.as_deref().is_some_and(vodka_import_off) {
+        return None;
+    }
+    first_controls(&vodka_candidates(controls, explicit)).0
+}
+
+/// Whether `LARP_BINDINGS_INI` turns the VODKA import off (`0`, `off`,
+/// `false` or `no`, in any case) rather than naming a file.
+fn vodka_import_off(value: &Path) -> bool {
+    value
+        .to_str()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 fn controls_candidates(mut searched: Vec<PathBuf>, settings: &std::path::Path) -> Vec<PathBuf> {
     if let Some(dir) = settings.parent().filter(|d| !d.as_os_str().is_empty()) {
         searched.push(dir.join("controls.ini"));
@@ -1681,7 +1713,23 @@ fn store() -> &'static Mutex<LiveStore> {
             );
             loaded_path = Some(path);
         }
-        if loaded_path.is_none() {
+        if loaded_path.is_none()
+            && let Some((path, text)) = first_vodka_bindings(&candidates)
+        {
+            // A VODKA `bindings.ini` and no `controls.ini`: its keys, in this
+            // file's names. Saved (from F10) as `controls.ini`, never back.
+            let (translated, notes) = vodka_ini::translate(&text, |part| parse_vk(part).is_some());
+            custom = parse_ini_text(&translated);
+            raw_text = translated;
+            tracing::info!(
+                path = %path.display(),
+                entries = custom.len(),
+                "read a VODKA bindings.ini (no controls.ini found); F10 changes save a controls.ini"
+            );
+            for note in &notes {
+                tracing::info!(note = note.as_str(), "VODKA bindings.ini: line left out");
+            }
+        } else if loaded_path.is_none() {
             tracing::warn!(
                 searched = %tried.join("; "),
                 "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your Larp folder (next to options.ini), or set LARP_CONTROLS_INI to its full path"
@@ -5534,6 +5582,36 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A VODKA file is looked for where `controls.ini` was, after the one
+    /// `LARP_BINDINGS_INI` names, each folder once.
+    #[test]
+    fn vodka_bindings_are_looked_for_beside_each_controls_place() {
+        let controls = vec![
+            PathBuf::from(r"C:\Larp\controls.ini"),
+            PathBuf::from(r"C:\Larp\bin\controls.ini"),
+            PathBuf::from(r"c:/larp/controls.ini"),
+        ];
+        let got = vodka_candidates(&controls, Some(PathBuf::from(r"D:\mine.ini")));
+        assert_eq!(
+            got,
+            vec![
+                PathBuf::from(r"D:\mine.ini"),
+                PathBuf::from(r"C:\Larp\bindings.ini"),
+                PathBuf::from(r"C:\Larp\bin\bindings.ini"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_vodka_import_turns_off_by_a_switch_word_only() {
+        for off in ["0", "off", "OFF", "false", "No"] {
+            assert!(vodka_import_off(Path::new(off)), "{off}");
+        }
+        for file in [r"D:\mine.ini", "bindings.ini", "1", "on"] {
+            assert!(!vodka_import_off(Path::new(file)), "{file}");
+        }
+    }
 
     #[test]
     #[cfg(windows)]

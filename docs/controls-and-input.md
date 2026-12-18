@@ -102,6 +102,23 @@ A held key moves a trigger all the way in 0.8 s. **`F11`** again turns them off 
 
 F10 saves `controls.ini` as UTF-8. It reads UTF-16 files with a byte order mark and converts them to UTF-8 on the first save. Editing a setting or binding preserves an existing UTF-8 byte order mark. **Reset defaults** in the classic menu writes a fresh UTF-8 file without one.
 
+### Bringing a VODKA `bindings.ini` across
+With no `controls.ini` found, LarpCity reads a VODKA `bindings.ini` from the same places (or the file `LARP_BINDINGS_INI` names; `LARP_BINDINGS_INI=0` turns this off). Each line is translated to the name used here; the file is never written. Change anything in F10 and a `controls.ini` is saved, which from then on is read instead. `play.log` says `read a VODKA bindings.ini` and lists each line left out.
+
+| VODKA name | Read here as |
+|---|---|
+| `MoveUp` / `MoveDown` / `MoveLeft` / `MoveRight` | `move_up` / `move_down` / `move_left` / `move_right` |
+| `A` `B` `X` `Y` `LB` `RB` `LS` `RS` | `sprint` `reload` `jump` `enter_vehicle` `weapon_wheel` `cover` `crouch` `look_behind` (the same pad buttons) |
+| `RT` / `LT` | `shoot_key` / `aim_key` |
+| `Menu`, `View`, `DpadUp` ... `DpadRight` | `menu`, `view`, `dpad_up` ... `dpad_right` |
+| `LookUp` / `LookDown` / `LookLeft` / `LookRight` | `right_stick_up` / `_down` / `_left` / `_right` |
+| `NativeAim`, `AimSensitivity`, `InvertY` | `native_aim`, `aim_sensitivity`, `invert_y` (`native_aim` and `aim_sensitivity` are written as they are, and take effect only in a build that has those direct-camera options) |
+| `KeyboardDriving`, `VehicleAutoCenter`, `Horn`, `Handbrake`, `Headlights` | the same names in lower case with underscores |
+| `AircraftYawLeft` / `Right`, `AircraftPitchForward` / `Back`, `AircraftGear` | `flight_yaw_left` / `_right`, `flight_pitch_down` / `_up`, `flight_gear` |
+| `Focus`, `RightStickMouse`, `Enabled` | `focus`, `right_stick_mouse`, `enabled` |
+
+Left out, with a log line each: `Sensitivity` (VODKA's stick speed, on another scale than `sensitivity` here), `MenuMouse`, `Prompts` (use F10 or `LARP_PROMPTS`), `AutoPadLayout`, `Sprint` and `SprintMode` (VODKA's auto-sprint; under `LARP_CONTROLS=direct` a double tap of the sprint key latches sprint), and the native actions (`NativeActions`, `WheelWeaponSwitch`, `QuickThrow`, `SwitchShoulder`, `Dive`, `VehicleAim`; `LARP_CONTROLS=direct` binds the game's own actions by name), plus `WheelUp` / `WheelDown` as keys. The translated layout is a `profile = custom` one: keys VODKA's file does not name keep this build's defaults (`Enter` confirm, `Backspace` back, `P` pause, `M` map).
+
 ### Showing PC Key-Cap Button Prompts In-Game
 With `LARP_PROMPTS=auto` (the default) and `LARP_CONTROLS=auto`, prompts follow the last device you used: key caps after a key, a mouse click or a deliberate mouse movement; PlayStation symbols after a DualSense/DS4; Xbox prompts after another pad. Prompts already on screen (doors, vehicle and quick-time prompts) switch as soon as you change device. With `LARP_CONTROLS=mnk` or `pad`, `auto` is chosen once at start (key caps for `mnk` or when no controller is connected). To force key caps always, set in `Larp\user.ps1` (copy `user.example.ps1` to make it; updates keep it, while they replace `bin\launch.ps1`):
 ```powershell
