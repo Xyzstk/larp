@@ -434,13 +434,7 @@ unsafe fn task_budget(task: usize) -> TaskBudget {
 /// (`+0x09C3_BA30`, `+0x09C3_BE48`) and live task entries up to the first sentinel.
 unsafe fn reorder(batch: bool, stale: (bool, u64)) -> (bool, u64) {
     let base = image();
-    let Some(live) = super::super::LIVE.get() else {
-        if stale.0 {
-            state().finish_promoted(stale.0, stale.1);
-        }
-        return (false, 0);
-    };
-    let workers = super::super::BUILT + live.added.len();
+    let workers = WORKERS.load(Ordering::Relaxed);
     // SAFETY: the retail queue lock protects these indices and the live
     // task pointers up to the first sentinel. A nonzero dependency points
     // to the title's aligned semaphore, published by its signalling thread,

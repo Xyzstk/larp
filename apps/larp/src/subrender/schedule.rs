@@ -32,11 +32,14 @@ pub(super) fn requested(hash: &str, run: usize) -> bool {
     supported(hash, run) && enabled(std::env::var_os(SWITCH).as_deref())
 }
 
-// The title starts after installation. Only the image address itself is
-// shared here, including with the aligned x64 load in the call thunks.
+// The title starts after installation. The aligned x64 load in the call
+// thunks reads IMAGE. Neither value changes once the title starts.
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn activate(base: usize) {
+static WORKERS: AtomicUsize = AtomicUsize::new(super::BUILT);
+
+pub(super) fn activate(base: usize, workers: usize) {
+    WORKERS.store(workers, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
     tracing::info!("recording threads: dynamic scheduling and lighting/water splits enabled");
 }

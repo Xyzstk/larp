@@ -1,9 +1,6 @@
-//! The host's two queues. The title has one graphics queue and four
-//! compute queues, ordered against each other only by its own fences (its
-//! value waits and bottom-of-pipe writes, and its queue fences). Its
-//! graphics queue's submissions run on host queue [`GRAPHICS`], those of
-//! its compute queues on [`COMPUTE`], one host queue for the four, in the
-//! order they are submitted.
+//! The title's four compute queues share the [`COMPUTE`] host queue by default.
+//! Set `LARP_ONE_QUEUE=1` to run their submissions on [`GRAPHICS`] in submission
+//! order with graphics. The title orders its queues by its own fences.
 //!
 //! The copies into buffers in the card's memory that a title event says
 //! are final and that no list still to run depends on as they were (the
@@ -69,7 +66,7 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAN
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
 pub(crate) const GRAPHICS: usize = 0;
-/// The host queue of the title's compute queues.
+/// The separate host queue for compute submissions when routing is split.
 pub(crate) const COMPUTE: usize = 1;
 
 /// The type of host queue [`COMPUTE`]. A second direct queue takes the
@@ -84,25 +81,33 @@ pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
 pub(crate) fn for_kind(kind: u32) -> usize {
-    if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
+    for_kind_with(kind, one())
 }
 
-/// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
-/// the graphics host queue too, in the order they are submitted, to tell
-/// whether a fault needs the two queues.
-fn parse_one_queue(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim() == "1")
+fn for_kind_with(kind: u32, one_queue: bool) -> usize {
+    if kind == 2 && !one_queue { COMPUTE } else { GRAPHICS }
+}
+
+const ONE_QUEUE: &str = "LARP_ONE_QUEUE";
+
+fn parse_one_queue(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in(ONE_QUEUE, value).unwrap_or(false)
 }
 
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());
-        if on {
-            tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
-        }
-        on
-    })
+    *ON.get_or_init(|| parse_one_queue(std::env::var_os(ONE_QUEUE).as_deref()))
+}
+
+/// Report the selected submission route when the host creates its queues.
+pub(crate) fn log_routing() {
+    if one() {
+        tracing::info!("host queues: graphics and compute share the graphics queue (LARP_ONE_QUEUE opt-in)");
+    } else if COMPUTE_TYPE == D3D12_COMMAND_LIST_TYPE_DIRECT {
+        tracing::info!("host queues: compute uses a second DIRECT queue");
+    } else {
+        tracing::info!("host queues: compute uses a separate queue");
+    }
 }
 
 /// The other host queue.
@@ -457,14 +462,30 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::*;
 
     #[test]
-    fn one_queue_flag_trims_environment_whitespace() {
-        assert!(parse_one_queue(Some("1")));
-        assert!(parse_one_queue(Some(" 1 \r\n")));
-        assert!(!parse_one_queue(None));
-        assert!(!parse_one_queue(Some("0 ")));
-        assert!(!parse_one_queue(Some("true")));
+    fn one_queue_defaults_to_off() {
+        for value in [None, Some(" "), Some("invalid")] {
+            assert!(!parse_one_queue(value.map(std::ffi::OsStr::new)));
+        }
+    }
+
+    #[test]
+    fn one_queue_accepts_explicit_switch_words() {
+        for value in ["0", " 0 ", "off", "False", "no"] {
+            assert!(!parse_one_queue(Some(value.as_ref())));
+        }
+        for value in ["1", " 1 \r\n", "on", "True", "yes"] {
+            assert!(parse_one_queue(Some(value.as_ref())));
+        }
+    }
+
+    #[test]
+    fn only_compute_submissions_move_to_the_second_queue() {
+        assert_eq!(for_kind_with(0, true), GRAPHICS);
+        assert_eq!(for_kind_with(2, true), GRAPHICS);
+        assert_eq!(for_kind_with(0, false), GRAPHICS);
+        assert_eq!(for_kind_with(2, false), COMPUTE);
     }
 }

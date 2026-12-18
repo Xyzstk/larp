@@ -1,5 +1,6 @@
-//! More recording threads than the title's build has: eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! Recording threads default to the build maximum. `LARP_SUBRENDER_WORKERS=auto`
+//! opts into topology-based sizing.
+//! Scheduling also works with the original five threads.
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -35,7 +36,7 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
+//! With added threads async compute is turned off by the title's own switch: each recording
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
 //! two each are eleven).
@@ -720,19 +721,47 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
-    };
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
+fn asked(most: usize, text: Option<&str>, fast: impl FnOnce() -> Option<usize>) -> usize {
+    let Some(text) = text.map(str::trim) else { return most };
+    if text.eq_ignore_ascii_case("auto") {
+        return match fast() {
+            Some(0..=6) => BUILT,
+            Some(n) => n.min(most),
+            None => most,
+        };
+    }
+    match text.parse::<usize>() {
+        Ok(n) if (BUILT..=most).contains(&n) => n,
         _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
-            None
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is invalid. Use {BUILT} to {most} or auto. Keeping {BUILT} threads");
+            BUILT
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Plan {
+    threads: usize,
+    scheduled: bool,
+    disable_async: bool,
+}
+
+impl Plan {
+    fn new(threads: usize, scheduled: bool, async_compute: Option<bool>) -> Self {
+        Self { threads, scheduled, disable_async: threads > BUILT || async_compute == Some(false) }
+    }
+
+    // On the built-in runner the only optional writes are the scheduler
+    // detours and the verified async switch. Expansion needs both the
+    // runner detour (to initialize added workers) and async disabled.
+    fn finish(self, runner: impl FnOnce() -> Result<(), String>, disable: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if self.scheduled || self.threads > BUILT {
+            runner()?;
+        }
+        if self.disable_async {
+            disable()?;
+        }
+        Ok(())
     }
 }
 
@@ -747,11 +776,33 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
         return Ok(());
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return Ok(()) };
+    let most = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8);
+    let text = std::env::var("LARP_SUBRENDER_WORKERS").ok();
+    let threads = asked(most, text.as_deref(), larp_hle::modules::placement::fast_core_count);
+    let scheduled = schedule::requested(blake3_hex, s.run_phases);
+    let async_compute = larp_core::switch::asked("LARP_ASYNC_COMPUTE");
+    let plan = Plan::new(threads, scheduled, async_compute);
+    // A missing TLS index or failed expansion leaves the built-in runner intact. Only apply the
+    // explicit async override, without installing callbacks or publishing LIVE.
+    let fallback = || {
+        place(base, s, Plan::new(BUILT, false, async_compute), None).map_err(incomplete_installation)
+    };
+    if threads == BUILT {
+        if scheduled && larp_loader::title_tls_index().is_none() {
+            tracing::warn!("recording threads: title TLS index unknown; continuing without the scheduler");
+            return fallback();
+        }
+        place(base, s, plan, None).map_err(incomplete_installation)?;
+        if scheduled {
+            schedule::activate(base, threads);
+        }
+        tracing::info!("recording threads: {threads}; async compute {}", if plan.disable_async { "off" } else { "unchanged" });
+        return Ok(());
+    }
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
-        return Ok(());
+        return fallback();
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
@@ -769,7 +820,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
         Err(e @ larp_loader::MoveError::Protect(_)) => return Err(incomplete_installation(e)),
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
-            return Ok(());
+            return fallback();
         }
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
@@ -782,10 +833,15 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
         }
     }
 
-    let scheduled = schedule::requested(blake3_hex, s.run_phases);
-    install(&LIVE, live, |live| place(live, tls, scheduled))?;
+    install(&LIVE, live, |live| place(base, s, plan, Some((live, tls))))?;
     if scheduled {
-        schedule::activate(base);
+        schedule::activate(base, threads);
+    }
+    if async_compute == Some(true) {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| tracing::warn!(
+            "recording threads: LARP_ASYNC_COMPUTE=1 ignored at {threads} workers; async compute stays off above {BUILT} workers due to the 12-context limit. Set LARP_SUBRENDER_WORKERS={BUILT} to keep native async compute (said once)"
+        ));
     }
     let replayed = s.replay.len();
     tracing::info!(
@@ -795,7 +851,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
 }
 
 fn incomplete_installation(error: impl std::fmt::Display) -> String {
-    format!("recording threads: {error}. Installation incomplete. Restart with LARP_SUBRENDER_WORKERS={BUILT}.")
+    format!("recording threads: {error}. Installation incomplete. Restart with LARP_SUBRENDER_WORKERS={BUILT}, LARP_REA_SCHED=0 and LARP_ASYNC_COMPUTE unset.")
 }
 
 // Nothing runs the title during placement. Publish the callback state only
@@ -822,10 +878,8 @@ fn place_viewports(
 }
 
 /// Steps 3 to 5, the count last. Individual patches cannot undo earlier ones.
-fn place(live: &Live, tls: u32, scheduled: bool) -> Result<(), String> {
-    let s = live.table;
-    let base = live.base;
-    let threads = BUILT + live.added.len();
+fn place(base: usize, s: &Subrender, plan: Plan, expansion: Option<(&Live, u32)>) -> Result<(), String> {
+    let threads = plan.threads;
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -850,6 +904,22 @@ fn place(live: &Live, tls: u32, scheduled: bool) -> Result<(), String> {
         let at = new.len() - last.len();
         new[at..].copy_from_slice(last);
         new
+    };
+
+    let place_runner = || {
+        let runner = if plan.scheduled {
+            schedule::place(base, detour)?;
+            schedule::run as *const ()
+        } else {
+            run_phases as *const ()
+        };
+        detour("frame_run_render_phases", s.run_phases, runner as usize, &RUN_PHASES)
+    };
+    let disable_async = || {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))
+    };
+    let Some((live, tls)) = expansion else {
+        return plan.finish(place_runner, disable_async);
     };
 
     // 3. The setters.
@@ -929,14 +999,7 @@ fn place(live: &Live, tls: u32, scheduled: bool) -> Result<(), String> {
     unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
-    let runner = if scheduled {
-        schedule::place(base, detour)?;
-        schedule::run as *const ()
-    } else {
-        run_phases as *const ()
-    };
-    detour("frame_run_render_phases", s.run_phases, runner as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    plan.finish(place_runner, disable_async)?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(())
 }
@@ -944,6 +1007,64 @@ fn place(live: &Live, tls: u32, scheduled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_auto_reads_topology() {
+        let unexpected = || -> Option<usize> { panic!("only auto should query topology") };
+        assert_eq!(asked(8, None, unexpected), 8);
+        assert_eq!(asked(7, None, unexpected), 7);
+        for n in 5..=8 {
+            assert_eq!(asked(8, Some(&format!(" {n} ")), unexpected), n);
+        }
+        for invalid in ["", "invalid", "4", "9"] {
+            assert_eq!(asked(8, Some(invalid), unexpected), 5);
+        }
+        assert_eq!(asked(7, Some("8"), unexpected), 5);
+    }
+
+    #[test]
+    fn auto_caps_fast_cores_at_the_build_maximum() {
+        for text in ["auto", "AUTO", " Auto "] {
+            for (fast, expected) in [(0, 5), (4, 5), (6, 5), (7, 7), (8, 8), (16, 8)] {
+                assert_eq!(asked(8, Some(text), || Some(fast)), expected);
+            }
+            assert_eq!(asked(7, Some(text), || Some(16)), 7);
+            assert_eq!(asked(8, Some(text), || None), 8);
+        }
+    }
+
+    #[test]
+    fn stock_scheduler_needs_no_extended_tables_and_preserves_native_async() {
+        for (scheduled, request, expected) in [
+            (true, None, (Some(5), false)),
+            (true, Some(true), (Some(5), false)),
+            (true, Some(false), (Some(5), true)),
+            (false, Some(false), (None, true)),
+            (false, None, (None, false)),
+            (false, Some(true), (None, false)),
+        ] {
+            let plan = Plan::new(asked(8, Some("5"), || Some(16)), scheduled, request);
+            let mut runner = None;
+            let mut disabled = false;
+            plan.finish(
+                || { runner = Some(plan.threads); Ok(()) },
+                || { disabled = true; Ok(()) },
+            ).unwrap();
+            assert_eq!((runner, disabled), expected);
+        }
+    }
+
+    #[test]
+    fn expansion_disables_explicit_async_even_without_the_scheduler() {
+        for scheduled in [false, true] {
+            for workers in 6..=8 {
+                let plan = Plan::new(workers, scheduled, Some(true));
+                let mut disabled = false;
+                plan.finish(|| Ok(()), || { disabled = true; Ok(()) }).unwrap();
+                assert!(disabled, "{workers} workers, scheduled={scheduled}");
+            }
+        }
+    }
 
     fn subrender_table() -> &'static Subrender {
         larp_game::KNOWN_BUILDS

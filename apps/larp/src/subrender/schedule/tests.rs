@@ -41,6 +41,13 @@ const HEALTHY: Headroom = Headroom {
     unreserved: 100,
 };
 
+#[test]
+fn five_worker_pressure_windows() {
+    for (unreserved, expected) in [(4, 0), (5, 16), (6, 60)] {
+        assert_eq!(Headroom { unreserved, ..HEALTHY }.lookahead(5), expected);
+    }
+}
+
 fn jobs(weights: &[u32]) -> Vec<Job> {
     weights
         .iter()
@@ -353,6 +360,12 @@ fn batch_hoist_tracks_promoted_and_preserves_two_fifo_workers_across_late_pops()
 
 #[test]
 fn second_batch_caps_hoists_by_in_flight_promoted_workers() {
+    // Two promotions already in flight leave one slot at W5, four at W8.
+    check_batch_cap(5, 1);
+    check_batch_cap(8, 4);
+}
+
+fn check_batch_cap(workers: usize, expected: usize) {
     let mut state = State::default();
     state.promoted = 2;
     let mut entries = [0; CAP];
@@ -371,13 +384,17 @@ fn second_batch_caps_hoists_by_in_flight_promoted_workers() {
         go_flag: false,
         ready: true,
     };
-    state.reorder(&mut ring, 8, true, HEALTHY, job);
-    // 8 workers -> max 6 promoted total -> at most 6 - 2 = 4 additional hoisted.
-    assert_eq!(state.hoisted_len, 4);
+    state.reorder(&mut ring, workers, true, HEALTHY, job);
+    assert_eq!(state.hoisted_len, expected);
 }
 
 #[test]
 fn split_tails_preserve_head_order_and_b_blocks_until_past_46() {
+    check_split_order(5);
+    check_split_order(8);
+}
+
+fn check_split_order(workers: usize) {
     let mut state = State::default();
     state.frame.lighting = 10;
     state.frame.extra = [11, 12, 13, 21];
@@ -410,7 +427,7 @@ fn split_tails_preserve_head_order_and_b_blocks_until_past_46() {
             .collect::<Vec<_>>()
     };
 
-    state.reorder(&mut ring, 8, true, HEALTHY, job);
+    state.reorder(&mut ring, workers, true, HEALTHY, job);
     let ordered = wave(&ring);
     let pos = |t: usize| ordered.iter().position(|&x| x == t).unwrap();
     assert!(pos(10) < pos(11), "A1 must precede A2: {ordered:?}");
@@ -426,13 +443,13 @@ fn split_tails_preserve_head_order_and_b_blocks_until_past_46() {
     ring.read = 0;
     ring.count = 3;
     ring.write = 3;
-    state.pops = 8;
-    assert!(!state.reorder(&mut ring, 8, false, HEALTHY, job).0);
+    state.pops = workers;
+    assert!(!state.reorder(&mut ring, workers, false, HEALTHY, job).0);
     assert_eq!(wave(&ring), [51, 12, 13]);
 
     // Signal past_46 -> now B (7500us) becomes ready and late pick() hoists B ahead of 51 and C.
     state.frame.past_46 = true;
-    assert!(state.reorder(&mut ring, 8, false, HEALTHY, job).0);
+    assert!(state.reorder(&mut ring, workers, false, HEALTHY, job).0);
     assert_eq!(wave(&ring), [12, 51, 13]);
 
     // WaterB stays gated on water_ready=false, then hoists once water_ready=true.
@@ -441,11 +458,11 @@ fn split_tails_preserve_head_order_and_b_blocks_until_past_46() {
     ring.count = 2;
     ring.write = 2;
     state.frame.water_ready = false;
-    assert!(!state.reorder(&mut ring, 8, false, HEALTHY, job).0);
+    assert!(!state.reorder(&mut ring, workers, false, HEALTHY, job).0);
     assert_eq!(wave(&ring), [51, 21]);
 
     state.frame.water_ready = true;
-    assert!(state.reorder(&mut ring, 8, false, HEALTHY, job).0);
+    assert!(state.reorder(&mut ring, workers, false, HEALTHY, job).0);
     assert_eq!(wave(&ring), [21, 51]);
 }
 
@@ -1188,13 +1205,13 @@ fn pass_down_pages(
 }
 
 fn run_retail_sim(
+    workers: usize,
     page_count: u32,
     policy: SimPolicy,
     waves: &[&[(usize, &[(u8, Part, u32)])]],
     zero_unreserved_mode: bool,
     initial_read: usize,
 ) -> SimOutcome {
-    const WORKERS: usize = 8;
     const SLOT_BASE: usize = 0x1000;
     const SLOT_STRIDE: usize = 0x30;
     let max_usable = page_count.checked_sub(4).expect("page_count >= 4");
@@ -1225,7 +1242,7 @@ fn run_retail_sim(
         let mut surplus = 0u32;
         let mut tasks = Vec::<RetailTask>::new();
         let mut slot_to_idx = [usize::MAX; CAP];
-        let mut workers = [(None::<usize>, false, 0u64); WORKERS];
+        let mut slots = vec![(None::<usize>, false, 0u64); workers];
         let (mut next_release_idx, mut next_batch_idx, mut wave_done) = (0usize, 0usize, false);
 
         let build_job = |s: &State, slice: &[RetailTask], slot_map: &[usize; CAP], ptr: usize| {
@@ -1291,12 +1308,13 @@ fn run_retail_sim(
                 };
                 if policy == SimPolicy::Current {
                     let before = state.hoisted_len;
-                    state.reorder(&mut ring, WORKERS, true, headroom, |s, ptr| {
+                    state.reorder(&mut ring, workers, true, headroom, |s, ptr| {
                         build_job(s, &tasks, &slot_to_idx, ptr)
                     });
+                    assert!(state.promoted + state.hoisted_len <= workers - 2);
                     hoist_count += state.hoisted_len.saturating_sub(before);
                 } else if policy == SimPolicy::PreFix {
-                    pre_fix_reorder(&mut state, &mut ring, WORKERS, true, |s, ptr| {
+                    pre_fix_reorder(&mut state, &mut ring, workers, true, |s, ptr| {
                         build_job(s, &tasks, &slot_to_idx, ptr)
                     });
                 }
@@ -1345,7 +1363,7 @@ fn run_retail_sim(
                 break;
             }
 
-            for w in &mut workers {
+            for w in &mut slots {
                 if w.0.is_some() || ring.count == 0 {
                     continue;
                 }
@@ -1358,16 +1376,17 @@ fn run_retail_sim(
                     SimPolicy::Current => {
                         let was_hoisted = state.hoisted[..state.hoisted_len]
                             .contains(&ring.entries[ring.slot(0)]);
-                        let res = state.reorder(&mut ring, WORKERS, false, headroom, |s, ptr| {
+                        let res = state.reorder(&mut ring, workers, false, headroom, |s, ptr| {
                             build_job(s, &tasks, &slot_to_idx, ptr)
                         });
+                        assert!(state.promoted + state.hoisted_len <= workers - 2);
                         if !was_hoisted && res.0 {
                             hoist_count += 1;
                         }
                         res
                     }
                     SimPolicy::PreFix => {
-                        pre_fix_reorder(&mut state, &mut ring, WORKERS, false, |s, ptr| {
+                        pre_fix_reorder(&mut state, &mut ring, workers, false, |s, ptr| {
                             build_job(s, &tasks, &slot_to_idx, ptr)
                         })
                     }
@@ -1380,7 +1399,7 @@ fn run_retail_sim(
             }
 
             let (mut progress, mut blocked_pool) = (false, 0usize);
-            for w in &mut workers {
+            for w in &mut slots {
                 let Some(idx) = w.0 else { continue };
                 let part = tasks[idx].part;
                 if (part == Part::B && !state.frame.past_46)
@@ -1456,7 +1475,7 @@ fn run_retail_sim(
                     saw_wrapped_ring,
                     saw_zero_unreserved,
                     deadlock_msg: Some(format!(
-                        "wave={wave_idx} tick={tick} blocked_pool={blocked_pool} unreserved={unreserved_budget} next_release={next_release_idx} ring={}",
+                        "workers={workers} wave={wave_idx} tick={tick} blocked_pool={blocked_pool} unreserved={unreserved_budget} next_release={next_release_idx} ring={}",
                         ring.count
                     )),
                 };
@@ -1484,6 +1503,12 @@ fn run_retail_sim(
 
 #[test]
 fn retail_simulator_completes_80_20_waves_and_kills_pre_fix_with_bit25_bypass() {
+    for workers in [5, 8] {
+        check_retail_waves(workers);
+    }
+}
+
+fn check_retail_waves(workers: usize) {
     let mut wave_splits = Vec::with_capacity(48);
     for i in 0..48 {
         match i {
@@ -1515,11 +1540,9 @@ fn retail_simulator_completes_80_20_waves_and_kills_pre_fix_with_bit25_bypass() 
         .collect();
 
     for (label, wave) in [("splits", &wave_splits), ("whole_only", &wave_whole)] {
-        let broken = run_retail_sim(32, SimPolicy::PreFix, &[&[(0, wave)]], false, 118);
-        assert!(
-            !broken.completed,
-            "PreFix unexpectedly completed on 32-page {label}"
-        );
+        let broken = run_retail_sim(workers, 32, SimPolicy::PreFix, &[&[(0, wave)]], false, 118);
+        // The original 32-page deadlock needs the wider eight-worker batch.
+        assert_eq!(broken.completed, workers == 5, "PreFix {label} with {workers} workers");
     }
 
     for page_count in [32u32, 64, 128] {
@@ -1527,10 +1550,10 @@ fn retail_simulator_completes_80_20_waves_and_kills_pre_fix_with_bit25_bypass() 
             &[(0, &wave_splits), (1, &overlap_tail)],
             &[(0, &wave_whole)],
         ];
-        let fifo = run_retail_sim(page_count, SimPolicy::PureFifo, &waves, false, 118);
+        let fifo = run_retail_sim(workers, page_count, SimPolicy::PureFifo, &waves, false, 118);
         assert!(fifo.completed, "{:?}", fifo.deadlock_msg);
 
-        let cur = run_retail_sim(page_count, SimPolicy::Current, &waves, false, 118);
+        let cur = run_retail_sim(workers, page_count, SimPolicy::Current, &waves, false, 118);
         assert!(cur.completed, "{:?}", cur.deadlock_msg);
         assert_eq!(cur.released_count, cur.total_tasks);
         assert_eq!(cur.unreserved_budget, cur.expected_final_budget);
@@ -1554,7 +1577,7 @@ fn retail_simulator_completes_80_20_waves_and_kills_pre_fix_with_bit25_bypass() 
             )
         })
         .collect();
-    let zero_unres = run_retail_sim(32, SimPolicy::Current, &[&[(0, &overflow_wave)]], true, 120);
+    let zero_unres = run_retail_sim(workers, 32, SimPolicy::Current, &[&[(0, &overflow_wave)]], true, 120);
     assert!(zero_unres.completed, "{:?}", zero_unres.deadlock_msg);
     assert_eq!(
         (zero_unres.hoist_count, zero_unres.min_unreserved_budget),
@@ -1571,7 +1594,7 @@ fn retail_simulator_completes_80_20_waves_and_kills_pre_fix_with_bit25_bypass() 
             _ => (2, Part::Whole, 200),
         })
         .collect();
-    let drained = run_retail_sim(32, SimPolicy::Current, &[&[(0, &drain_wave)]], false, 115);
+    let drained = run_retail_sim(workers, 32, SimPolicy::Current, &[&[(0, &drain_wave)]], false, 115);
     assert!(drained.completed, "{:?}", drained.deadlock_msg);
     assert_eq!(drained.min_unreserved_budget, 0);
     assert!(

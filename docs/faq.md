@@ -103,7 +103,7 @@ On foot, `controls.ini` bindings are independent, not context-sensitive override
 ---
 
 ### 13. Can I change the title's recording-thread count?
-On builds with a supported recording-thread hook, `LARP_SUBRENDER_WORKERS` can request 6–8 recording threads. Leave it unset to use the highest supported count, or set it to `5` to keep the title's built-in count. Values outside the supported range are ignored; unsupported title builds stay at five threads.
+On supported builds, larp uses the highest supported recording thread count (up to eight) by default. Set `LARP_SUBRENDER_WORKERS=auto` to use five threads for up to six available fast physical cores, seven for seven and eight otherwise, capped by the build. Unknown topology keeps the build maximum. You can also set a supported count directly. Five keeps the original arrays and allows native async compute. Unsupported builds stay at five threads.
 
 ---
 

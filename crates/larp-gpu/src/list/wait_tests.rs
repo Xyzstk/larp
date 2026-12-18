@@ -319,6 +319,61 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 #[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
 fn wait32_mask_on_guest_queues() {
     let _guard = WaitTestGuard::enter();
+    // Routing is cached process-wide. The gate must hold the real compute
+    // queue while graphics submits, even when the parent shares one queue.
+    if for_kind(COMPUTE_KIND) != COMPUTE {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut reader) = pipe {
+                    let _ = reader.read_to_end(&mut buf);
+                }
+                buf
+            })
+        }
+
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .env("LARP_ONE_QUEUE", "0")
+            .args(["--exact", "list::wait_tests::wait32_mask_on_guest_queues", "--ignored", "--nocapture"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the two-queue wait test");
+        let out_reader = drain(child.stdout.take());
+        let err_reader = drain(child.stderr.take());
+        let timeout = Duration::from_secs(30);
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll the two-queue wait test") {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let stdout_bytes = out_reader.join().unwrap_or_default();
+        let stderr_bytes = err_reader.join().unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        match status {
+            Some(status) => {
+                println!("{stdout}");
+                assert!(
+                    status.success() && stdout.contains("test result: ok. 1 passed;"),
+                    "{stdout}\n{stderr}"
+                );
+            }
+            None => panic!("two-queue wait test subprocess timed out after 30s:\n{stdout}\n{stderr}"),
+        }
+        return;
+    }
     let Some(host) = host() else {
         println!("skipping: no D3D12 device with enhanced barriers");
         return;
@@ -328,7 +383,7 @@ fn wait32_mask_on_guest_queues() {
     assert_eq!(
         for_kind(COMPUTE_KIND),
         COMPUTE,
-        "test requires separate host queues"
+        "test requires separate host queues (set LARP_ONE_QUEUE=0)"
     );
     let consumer = queue(DIRECT);
 
