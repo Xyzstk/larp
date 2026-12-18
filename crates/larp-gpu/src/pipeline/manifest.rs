@@ -254,6 +254,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Whether the driver's sleep runs before a game tick (`reflex`
     // `sleep_enabled`): when the CPU starts a frame, read nowhere else.
     "LARP_REFLEX_SLEEP",
+    "LARP_REFLEX_MIN_QUEUE",
     // Where a generated picture is inserted for 2x frame generation (`dlssfg`
     // `midframe_on`): when the GPU work of the next frame is split on the
     // single graphics queue. Present timing only; no pipeline's description
@@ -1664,7 +1665,7 @@ mod tests {
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 
-    /// Switching the sleep before a game tick off keeps the warm manifest. Its
+    /// Changing either Reflex sleep option keeps the warm manifest. Their
     /// neighbours by name are not left out with it, and neither is a switch a
     /// description is made from.
     #[test]
@@ -1677,7 +1678,13 @@ mod tests {
         };
         let unset = with(None);
         let bytes = encode(&unset, vec![(name(1), [4u8; SCOPE], name(2))]);
-        for (key, value) in [("LARP_REFLEX_SLEEP", "0"), ("LARP_REFLEX_SLEEP", "1"), ("Larp_Reflex_Sleep", "off")] {
+        for (key, value) in [
+            ("LARP_REFLEX_SLEEP", "0"),
+            ("LARP_REFLEX_SLEEP", "1"),
+            ("Larp_Reflex_Sleep", "off"),
+            ("LARP_REFLEX_MIN_QUEUE", "0"),
+            ("LARP_REFLEX_MIN_QUEUE", "1"),
+        ] {
             let set = with(Some((key, value)));
             assert_eq!(set, unset, "{key}={value} changed the identity");
             let entries = decode(&bytes, &set).unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));

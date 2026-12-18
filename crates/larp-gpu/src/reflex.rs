@@ -267,7 +267,7 @@ fn give() {
                 boost: u8::from(boost),
                 minimum_interval_us: 0,
                 use_markers: 1,
-                use_min_queue_time: 0,
+                use_min_queue_time: u8::from(min_queue_enabled()),
                 reserved: [0; 30],
             };
             // SAFETY: the host device and a structure of the version it
@@ -284,6 +284,7 @@ fn give() {
             } else if on {
                 tracing::info!(
                     boost,
+                    min_queue = !api.streamline && min_queue_enabled(),
                     "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
                 );
                 true
@@ -574,6 +575,15 @@ fn mark(frame: u64, kind: Kind) {
     if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
         REFUSED.fetch_add(1, Relaxed);
     }
+}
+
+fn min_queue_requested(read: impl FnOnce(&str) -> Option<bool>) -> bool {
+    read("LARP_REFLEX_MIN_QUEUE").unwrap_or(false)
+}
+
+fn min_queue_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| min_queue_requested(larp_core::switch::asked))
 }
 
 fn parse_sleep_enabled(value: Option<&str>) -> bool {
@@ -2253,6 +2263,20 @@ mod tests {
         }
         start_submission(&state, &mark);
         assert_eq!(events.take(), [(54, Kind::SubmitStart)]);
+    }
+
+    #[test]
+    fn reflex_min_queue_defaults_off_and_honors_switch_words() {
+        let enabled = |value: Option<&str>| {
+            min_queue_requested(|name| larp_core::switch::asked_in(name, value.map(std::ffi::OsStr::new)))
+        };
+        assert!(!enabled(None));
+        for value in ["", "0", "off", " false ", "NO", "invalid"] {
+            assert!(!enabled(Some(value)), "{value:?}");
+        }
+        for value in ["1", "on", " TRUE ", "yes"] {
+            assert!(enabled(Some(value)), "{value:?}");
+        }
     }
 
     #[test]
