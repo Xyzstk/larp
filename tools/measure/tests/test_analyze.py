@@ -77,6 +77,17 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(len(intervals), 10)
         self.assertEqual(len(times), 11)
 
+    def test_presentmon_stream_keeps_first_nonblank_header_and_na_timestamp(self):
+        text = ', \t,\nTimeInSeconds,MsBetweenPresents\n1.0,NA\n\n1.02,20\n , \n'
+        self.assertEqual(analyze.parse_csv_text(text), (None, [20.0], [1.0, 1.02]))
+
+    def test_presentmon_malformed_tail_takes_precedence_after_early_rejection(self):
+        oversized = "x" * (analyze.csv.field_size_limit() + 1)
+        for prefix in ("wrong_header\n", "MsBetweenPresents\nwrong_value\n"):
+            with self.subTest(prefix=prefix):
+                with self.assertRaises(analyze.csv.Error):
+                    analyze.parse_csv_text(prefix + oversized + "\n")
+
     def test_metrics_computed_from_csv_when_summary_lacks_them(self):
         summary = support.make_summary(measure_sec=2, seconds=2.2533)
         for key in ("fps", "median_ms", "p95_ms", "p99_ms", "max_ms",

@@ -397,11 +397,19 @@ def parse_csv_text(text: str):
     default) or ``TimeInMs`` (older); when none is usable the caller falls
     back to the sum of the frame gaps.
     """
-    rows = list(csv.reader(io.StringIO(text)))
-    rows = [row for row in rows if any(cell.strip() for cell in row)]
-    if not rows:
+    reader = csv.reader(io.StringIO(text))
+    result = _parse_csv_rows(row for row in reader if any(cell.strip() for cell in row))
+    # Preserve malformed-CSV precedence even if the data already failed a check.
+    for _ in reader:
+        pass
+    return result
+
+
+def _parse_csv_rows(rows):
+    first = next(rows, None)
+    if first is None:
         return "empty", [], []
-    header = [head.strip().lower() for head in rows[0]]
+    header = [head.strip().lower() for head in first]
     interval_cols = [index for index, name in enumerate(header) if name == "msbetweenpresents"]
     if not interval_cols:
         return "missing_msbetweenpresents", [], []
@@ -424,7 +432,7 @@ def parse_csv_text(text: str):
     intervals: list[float] = []
     times: list[float] = []
     times_ok = True
-    for row in rows[1:]:
+    for row in rows:
         stamp = None
         if time_col is not None and times_ok and time_col < len(row):
             stamp = _finite_float(row[time_col])
