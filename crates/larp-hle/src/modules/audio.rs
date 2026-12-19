@@ -178,11 +178,13 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
-    let mut heap = lock(&HEAP);
     let fit = Layout::from_size_align(size.max(1), align.max(16))
         .ok()
         .and_then(|layout| {
-            let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+            let apu = lock(&HEAP).take(
+                u32::try_from(layout.size()).ok()?,
+                u32::try_from(align).ok()?,
+            )?;
             Some((layout, apu))
         });
     let Some((layout, apu)) = fit else {
@@ -191,22 +193,29 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
-        heap.give_back(apu, apu + layout.size() as u32);
+        lock(&HEAP).give_back(apu, apu + layout.size() as u32);
         return Err(HeapRefusal::HostAllocator {
             len_bytes: layout.size(),
         });
     }
     let locked = lock_audio_pages(ptr, layout.size());
+    let backing = Arc::new(Backing {
+        ptr,
+        layout,
+        locked,
+    });
+    let mut heap = lock(&HEAP);
     heap.blocks.insert(
         ptr as usize,
         Block {
             size,
             apu,
-            backing: Arc::new(Backing { ptr, layout, locked }),
+            backing,
             non_cached,
         },
     );
     heap.by_apu.insert(apu, ptr as usize);
+    drop(heap);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -242,53 +251,156 @@ fn audio_lock() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_AUDIO_LOCK"))
 }
 
-/// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
-static AUDIO_LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(any(windows, test))]
 const AUDIO_LOCK_CAP: usize = 1 << 30;
+// Keep extra working-set headroom while audio pages are locked so normal
+// process growth does not crowd out VirtualLock.
+#[cfg(any(windows, test))]
+const AUDIO_LOCK_HEADROOM: usize = 64 << 20;
 
-/// Holds a newly allocated APU heap block in the working set; false if the
-/// switch is off, the cap is full, or Windows refused.
+// Serialize the process-wide quota read/modify/write independently of
+// HEAP. The decoder only needs HEAP and never waits on these host calls.
+#[cfg(windows)]
+static AUDIO_LOCKED: Mutex<AudioQuota> = Mutex::new(AudioQuota {
+    held: 0,
+    peak: 0,
+    baseline: None,
+});
+
+#[cfg(any(windows, test))]
+struct AudioQuota {
+    held: usize,
+    // Largest reservation covered by a successful resize since the last full release.
+    peak: usize,
+    baseline: Option<(usize, usize)>,
+}
+
+#[cfg(any(windows, test))]
+impl AudioQuota {
+    fn reserve(&mut self, size: usize) -> bool {
+        if size > AUDIO_LOCK_CAP - self.held {
+            return false;
+        }
+        self.held += size;
+        true
+    }
+
+    fn needs_growth(&self) -> bool {
+        self.baseline.is_none() || self.held > self.peak
+    }
+
+    fn limits(&self) -> Option<(usize, usize)> {
+        let (base_min, base_max) = self.baseline?;
+        let target = self.peak.max(self.held);
+        let extra = if target == 0 {
+            0
+        } else {
+            target.checked_add(AUDIO_LOCK_HEADROOM)?
+        };
+        let min = base_min.checked_add(extra)?;
+        let max = base_max.max(base_min).checked_add(extra)?;
+        Some((min, max))
+    }
+
+    #[cfg(windows)]
+    fn resize(&mut self, growing: bool) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
+        };
+        // SAFETY: pseudo-handle for this process, never closed.
+        let process = unsafe { GetCurrentProcess() };
+        if self.baseline.is_none() {
+            if self.held == 0 {
+                return;
+            }
+            let (mut min, mut max) = (0, 0);
+            // SAFETY: two writable outputs and our own process.
+            if unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } == 0 {
+                return;
+            }
+            self.baseline = Some((min, max));
+        }
+        if let Some((min, max)) = self.limits() {
+            // SAFETY: the saved process quota plus at most AUDIO_LOCK_CAP + AUDIO_LOCK_HEADROOM.
+            let ok = unsafe { SetProcessWorkingSetSize(process, min, max) } != 0;
+            // Keep the baseline on failure so a retry cannot compound it.
+            if ok {
+                self.peak = self.held;
+                if self.held == 0 {
+                    self.baseline = None;
+                }
+            } else if growing {
+                let error = std::io::Error::last_os_error();
+                static RESIZE_REFUSED: std::sync::Once = std::sync::Once::new();
+                RESIZE_REFUSED.call_once(|| {
+                    tracing::warn!(
+                        min_bytes = min,
+                        max_bytes = max,
+                        held_bytes = self.held,
+                        %error,
+                        "audio: SetProcessWorkingSetSize refused to grow working-set quota (said once)"
+                    );
+                });
+            }
+        }
+    }
+
+    // Returns whether the process working-set limits need restoring.
+    fn release(&mut self, size: usize) -> bool {
+        self.held -= size;
+        if self.held != 0 {
+            return false;
+        }
+        self.peak = 0;
+        true
+    }
+}
+
+#[cfg(windows)]
+fn release_audio_quota(size: usize) {
+    let mut quota = lock(&AUDIO_LOCKED);
+    if quota.release(size) {
+        quota.resize(false);
+    }
+}
+
 fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
     if !audio_lock() || size == 0 {
         return false;
     }
-    let held = AUDIO_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
-    if held.saturating_add(size) > AUDIO_LOCK_CAP {
-        tracing::warn!(size, held, "audio heap block not locked: 1 GiB cap");
-        return false;
-    }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Memory::VirtualLock;
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
-        };
-        // Grow the working-set quota so VirtualLock can keep these pages.
-        let process = unsafe { GetCurrentProcess() };
-        let (mut min, mut max) = (0usize, 0usize);
-        // SAFETY: this process, and two outputs for its working-set quota.
-        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
-        if got {
-            let need = size.saturating_mul(2).max(64 << 20);
-            let min = min.saturating_add(need);
-            let max = max.max(min).saturating_add(need);
-            // SAFETY: this process; the sizes are the current quota plus the block.
-            unsafe { SetProcessWorkingSetSize(process, min, max) };
+        let mut quota = lock(&AUDIO_LOCKED);
+        if !quota.reserve(size) {
+            static CAP: std::sync::Once = std::sync::Once::new();
+            CAP.call_once(|| {
+                tracing::warn!("audio: locked memory reached the 1 GiB limit (said once)")
+            });
+            return false;
         }
-        // SAFETY: a heap block we just allocated, of `size` bytes.
-        let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
-        if ok {
-            AUDIO_LOCKED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-            if size >= 1 << 20 {
+        if quota.needs_growth() {
+            quota.resize(true);
+        }
+        drop(quota);
+        // SAFETY: heap_alloc owns the new allocation of size bytes.
+        if unsafe { windows_sys::Win32::System::Memory::VirtualLock(ptr.cast(), size) } == 0 {
+            release_audio_quota(size);
+            static REFUSED: std::sync::Once = std::sync::Once::new();
+            REFUSED.call_once(|| {
+                tracing::warn!("audio: Windows refused to lock audio memory (said once)")
+            });
+            return false;
+        }
+        if size >= (1 << 20) {
+            static LOCKED: std::sync::Once = std::sync::Once::new();
+            LOCKED.call_once(|| {
                 tracing::info!(
-                    mb = size >> 20,
-                    "audio heap kept in the working set (LARP_AUDIO_LOCK)"
-                );
-            }
-        } else {
-            tracing::warn!(size, "VirtualLock of an audio heap block was refused");
+                    size_bytes = size,
+                    "LARP_AUDIO_LOCK: audio heap kept in the working set"
+                )
+            });
         }
-        ok
+        true
     }
     #[cfg(not(windows))]
     {
@@ -300,10 +412,9 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
 fn unlock_audio_pages(ptr: *mut u8, size: usize) {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Memory::VirtualUnlock;
-        // SAFETY: a block `lock_audio_pages` held with VirtualLock.
-        unsafe { VirtualUnlock(ptr.cast(), size) };
-        AUDIO_LOCKED.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the last Backing owner releases a successfully locked block.
+        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(ptr.cast(), size) };
+        release_audio_quota(size);
     }
     #[cfg(not(windows))]
     {
@@ -2282,8 +2393,13 @@ impl State {
 #[repr(C)]
 pub struct Acp {
     vtable: &'static AcpMethods,
+    // Order connect, submit and disconnect without blocking message readers.
+    commands: Mutex<()>,
     state: Mutex<State>,
 }
+
+// Only the interface pointer is visible to the title. The rest is private.
+const _: () = assert!(std::mem::offset_of!(Acp, vtable) == 0);
 
 /// Past the methods we know: a newer title's.
 extern "system" fn beyond<const SLOT: usize>(_: *mut Acp) -> HRESULT {
@@ -2326,16 +2442,23 @@ static ACP_METHODS: AcpMethods = AcpMethods {
     ],
 };
 
+fn commands(this: *mut Acp) -> MutexGuard<'static, ()> {
+    // Lock order: commands before state or XMA. Readers take only state.
+    // SAFETY: like state(), this object is live until the title releases it.
+    lock(unsafe { &(*this).commands })
+}
+
 fn state(this: *mut Acp) -> MutexGuard<'static, State> {
     // SAFETY: title code calls methods on the object `AcpHalCreate` made,
     // which lives until `release`.
     lock(unsafe { &(*this).state })
 }
 
-extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRESULT {
-    if commands == 0 {
+extern "system" fn connect(this: *mut Acp, command_count: u32, messages: u32) -> HRESULT {
+    if command_count == 0 {
         return E_INVALIDARG;
     }
+    let _commands = commands(this);
     let mut state = state(this);
     state.connected = true;
     state.capacity = messages as usize;
@@ -2343,6 +2466,7 @@ extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRES
 }
 
 extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
+    let _commands = commands(this);
     let mut state = state(this);
     if !state.connected {
         return E_FAIL;
@@ -2381,6 +2505,10 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
+    let _commands = commands(this);
+    if !state(this).connected {
+        return E_FAIL;
+    }
     static SEEN: AtomicU64 = AtomicU64::new(0);
     if command < 64 {
         let bit = 1u64 << command;
@@ -2391,14 +2519,13 @@ extern "system" fn submit(
     if command == ADVANCE_XMA_READ {
         sound_thread_seen();
     }
-    let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
         (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
     };
     match command {
-        REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
-        UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
+        REGISTER_MESSAGES => state(this).mask |= word(0).unwrap_or(0),
+        UNREGISTER_MESSAGES => state(this).mask &= !word(0).unwrap_or(0),
         LOAD_FLOWGRAPH => {
             let flowgraph = word(1).unwrap_or(0);
             if should_report_flowgraph(&mut lock(&SEEN_FLOWGRAPHS), flowgraph) {
@@ -2407,7 +2534,7 @@ extern "system" fn submit(
                     "audio flowgraph acknowledged without processing (SHAPE graph execution is not emulated)"
                 );
             }
-            state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+            state(this).post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
         }
         _ if xma_command(command, word) => {}
         // shortcut: context updates and the other SHAPE units' commands are
@@ -2416,6 +2543,7 @@ extern "system" fn submit(
         _ => {}
     }
     if id != 0 {
+        let mut state = state(this);
         let mut done = [0u8; 16];
         done[..4].copy_from_slice(&command.to_le_bytes());
         done[4..12].copy_from_slice(&id.to_le_bytes());
@@ -2452,6 +2580,7 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     }
     let acp = Box::new(Acp {
         vtable: &ACP_METHODS,
+        commands: Mutex::new(()),
         state: Mutex::new(State {
             connected: false,
             mask: 0,
@@ -3679,6 +3808,74 @@ mod tests {
         assert!(should_report_flowgraph(&mut seen, 0x1234));
         assert!(!should_report_flowgraph(&mut seen, 0x1234));
         assert!(should_report_flowgraph(&mut seen, 0x5678));
+    }
+
+    #[test]
+    fn locked_heap_budget_is_reusable_and_cannot_compound() {
+        let mut quota = AudioQuota {
+            held: 0,
+            peak: 0,
+            baseline: Some((1024, 4096)),
+        };
+        assert!(quota.reserve(AUDIO_LOCK_CAP));
+        assert!(!quota.reserve(1));
+        assert_eq!(
+            quota.limits(),
+            Some((
+                1024 + AUDIO_LOCK_CAP + AUDIO_LOCK_HEADROOM,
+                4096 + AUDIO_LOCK_CAP + AUDIO_LOCK_HEADROOM,
+            ))
+        );
+        assert!(quota.release(AUDIO_LOCK_CAP));
+        assert_eq!(quota.limits(), Some((1024, 4096)));
+        assert!(quota.reserve(512));
+        assert_eq!(
+            quota.limits(),
+            Some((1536 + AUDIO_LOCK_HEADROOM, 4608 + AUDIO_LOCK_HEADROOM))
+        );
+    }
+
+    #[test]
+    fn locked_heap_reuses_peak_until_the_last_release() {
+        let mut quota = AudioQuota {
+            held: 4096,
+            peak: 4096,
+            baseline: Some((1024, 8192)),
+        };
+        let limits = quota.limits();
+        assert!(!quota.release(3072));
+        assert_eq!((quota.held, quota.peak), (1024, 4096));
+        assert_eq!(quota.limits(), limits);
+        assert!(quota.reserve(2048));
+        assert!(!quota.needs_growth());
+        assert!(quota.reserve(1024));
+        assert!(!quota.needs_growth());
+        assert!(quota.reserve(1));
+        assert!(quota.needs_growth());
+        // A failed growth and lock must leave the previous peak usable.
+        assert!(!quota.release(1));
+        assert!(!quota.needs_growth());
+        assert!(quota.release(4096));
+        assert_eq!((quota.held, quota.peak), (0, 0));
+        assert_eq!(quota.limits(), Some((1024, 8192)));
+        assert!(quota.reserve(1024));
+        assert!(quota.needs_growth());
+    }
+
+    #[test]
+    fn disconnected_commands_do_not_register_or_post_messages() {
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        let mask = COMMAND_COMPLETED;
+        let register = || submit(acp, REGISTER_MESSAGES, 1, 0, (&raw const mask).cast(), 0);
+        assert_eq!(register(), E_FAIL);
+        assert_eq!(state(acp).mask, 0);
+        assert_eq!(connect(acp, 1, 2), S_OK);
+        assert_eq!(register(), S_OK);
+        assert_eq!(disconnect(acp), S_OK);
+        assert_eq!(register(), E_FAIL);
+        assert_eq!(message_count(acp), 1);
+        release(acp);
     }
 
     #[test]

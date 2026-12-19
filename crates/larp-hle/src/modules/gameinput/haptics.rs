@@ -195,6 +195,11 @@ impl Ring {
         }
     }
 
+    #[cfg(windows)]
+    fn take_dropped(&mut self) -> u64 {
+        std::mem::take(&mut self.dropped) + CONTENDED_DROPS.swap(0, Ordering::Relaxed)
+    }
+
     fn clear(&mut self) {
         self.start = 0;
         self.len = 0;
@@ -202,6 +207,8 @@ impl Ring {
 }
 
 static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
+// Stereo frames lost by the mixer while the player holds the ring lock.
+static CONTENDED_DROPS: AtomicU64 = AtomicU64::new(0);
 
 fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -275,8 +282,16 @@ impl Capture {
     }
 
     fn push(self, left: &[f32], right: &[f32]) {
-        // A suspend and resume can both finish while the mixer waits.
-        if let Some(ring) = lock().as_mut()
+        // Losing a haptic frame is preferable to stalling the audio mixer.
+        let mut state = match RING_STATE.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                CONTENDED_DROPS.fetch_add(left.len().min(right.len()) as u64, Ordering::Relaxed);
+                return;
+            }
+        };
+        if let Some(ring) = state.as_mut()
             && Self::current() == Some(self)
         {
             ring.push(left, right);
@@ -529,6 +544,7 @@ pub(super) fn reset_for_test() {
     DESCRIBED.store(false, Ordering::Release);
     let mut ring = lock();
     *ring = None;
+    CONTENDED_DROPS.store(0, Ordering::Relaxed);
     CAPTURE_GENERATION.store(0, Ordering::Relaxed);
 }
 
@@ -842,6 +858,8 @@ mod player {
                     continue;
                 }
                 let want = (target - padding) as usize;
+                let report =
+                    LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
                 let (got, stats) = {
                     let mut guard = lock();
                     let Some(ring) = guard.as_mut() else {
@@ -849,12 +867,13 @@ mod player {
                     };
                     ring.trim(BACKLOG);
                     let got = ring.pop_into(&mut frames[..want]);
-                    let stats = (ring.frames, ring.dropped, ring.peak);
-                    if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
-                        ring.frames = 0;
-                        ring.dropped = 0;
-                        ring.peak = 0.0;
-                    }
+                    let stats = report.then(|| {
+                        (
+                            std::mem::take(&mut ring.frames),
+                            ring.take_dropped(),
+                            std::mem::take(&mut ring.peak),
+                        )
+                    });
                     (got, stats)
                 };
                 // Nothing to play: let the endpoint run dry (it plays silence)
@@ -877,12 +896,12 @@ mod player {
                 } else if padding == 0 {
                     starved += 1;
                 }
-                if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
+                if let Some((mixer_frames, dropped, peak)) = stats {
                     let secs = logged.elapsed().as_secs_f32();
                     tracing::info!(
-                        mixer_frames_per_s = stats.0 as f32 / secs,
-                        dropped = stats.1,
-                        peak_db = 20.0 * stats.2.max(1e-9).log10(),
+                        mixer_frames_per_s = mixer_frames as f32 / secs,
+                        dropped,
+                        peak_db = 20.0 * peak.max(1e-9).log10(),
                         played_per_s = played as f32 / secs,
                         starved,
                         "haptics: levels"
@@ -1232,6 +1251,17 @@ mod tests {
         assert!(set_live_mode("auto"));
         on_playstation_connected();
         delayed.push(&[1.0], &[2.0]);
+        {
+            let mut busy = lock();
+            Capture::current()
+                .expect("capture resumed")
+                .push(&[5.0; 3], &[6.0; 2]);
+            assert_eq!(CONTENDED_DROPS.load(Ordering::Relaxed), 2);
+            let ring = busy.as_mut().expect("capture has a ring");
+            ring.dropped = 3;
+            assert_eq!(ring.take_dropped(), 5);
+            assert_eq!(ring.take_dropped(), 0);
+        }
         Capture::current()
             .expect("capture resumed")
             .push(&[3.0], &[4.0]);
