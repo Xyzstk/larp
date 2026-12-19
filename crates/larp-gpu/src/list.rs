@@ -1167,6 +1167,20 @@ pub(crate) fn cut_list(this: This) -> bool {
 /// the order those run in.
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
+// Linear lookup wins for small wait-cut batches; index only large ones.
+const SEEN_INDEX_THRESHOLD: usize = 128;
+
+fn seen_index<T>(
+    seen: &[(This, T)],
+    by_list: Option<&std::collections::HashMap<This, usize>>,
+    this: This,
+) -> Option<usize> {
+    match by_list {
+        Some(by_list) => by_list.get(&this).copied(),
+        None => seen.iter().position(|(t, _)| *t == this),
+    }
+}
+
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a closed host list for its next reset, as
 /// [`detach`] does. What comes back is in the order the queue runs it: a
@@ -1182,11 +1196,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
     let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+    let mut seen_by_list = (lists.len() >= SEEN_INDEX_THRESHOLD)
+        .then(|| std::collections::HashMap::with_capacity(lists.len()));
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
+        if let Some(index) = seen_index(&seen, seen_by_list.as_ref(), this) {
+            let (_, at) = &seen[index];
             match at {
                 Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
                 _ => {
@@ -1250,6 +1267,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             places.push(place);
         }
         seen.push((this, single.then(|| (parts.len() - 1, places))));
+        if let Some(by_list) = &mut seen_by_list {
+            by_list.insert(this, seen.len() - 1);
+        }
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -1398,6 +1418,85 @@ mod take_in_order_tests {
         });
         assert_eq!(taken, [2, 1]);
         assert_eq!(order, [0, 1, 1]);
+    }
+}
+
+#[cfg(test)]
+mod seen_index_tests {
+    use super::{This, seen_index};
+    use std::{collections::HashMap, hint::black_box, time::Instant};
+
+    fn list(n: usize) -> This {
+        (n * 0x1000) as This
+    }
+
+    #[test]
+    fn linear_and_indexed_paths_find_the_same_first_occurrence() {
+        let seen = [(list(1), ()), (list(2), ()), (list(3), ())];
+        let indexed = HashMap::from([(list(1), 0), (list(2), 1), (list(3), 2)]);
+        for this in [list(1), list(2), list(4)] {
+            assert_eq!(
+                seen_index(&seen, None, this),
+                seen_index(&seen, Some(&indexed), this)
+            );
+        }
+    }
+
+    /// Run with `cargo test --release --locked --offline -p larp-gpu --lib list::seen_index_tests::benchmark_seen_index -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "microbenchmark: compares linear duplicate lookup with an indexed lookup"]
+    fn benchmark_seen_index() {
+        fn linear(lists: &[This]) -> usize {
+            let mut seen = Vec::new();
+            for &this in lists {
+                if seen_index(&seen, None, this).is_none() {
+                    seen.push((this, ()));
+                }
+            }
+            black_box(seen.len())
+        }
+
+        fn indexed(lists: &[This]) -> usize {
+            let mut seen = Vec::new();
+            let mut by_list = HashMap::with_capacity(lists.len());
+            for &this in lists {
+                if seen_index(&seen, Some(&by_list), this).is_none() {
+                    let index = seen.len();
+                    seen.push((this, ()));
+                    by_list.insert(this, index);
+                }
+            }
+            black_box(seen.len())
+        }
+
+        fn measure(mut run: impl FnMut(), rounds: usize) -> f64 {
+            for _ in 0..100 {
+                run();
+            }
+            let start = Instant::now();
+            for _ in 0..rounds {
+                run();
+            }
+            start.elapsed().as_secs_f64() * 1_000.0
+        }
+
+        println!("lists,shape,linear_ms,indexed_ms,rounds");
+        for count in [64usize, 128, 256, 512] {
+            for duplicates in [false, true] {
+                let mut lists: Vec<_> = (1..=count).map(list).collect();
+                if duplicates {
+                    lists.extend((1..=count).step_by(2).map(list));
+                }
+                let rounds = (2_000_000 / lists.len()).clamp(2_000, 100_000);
+                let linear_ms = measure(|| { black_box(linear(black_box(&lists))); }, rounds);
+                let indexed_ms = measure(|| { black_box(indexed(black_box(&lists))); }, rounds);
+                println!(
+                    "{},{},{linear_ms:.3},{indexed_ms:.3},{rounds}",
+                    lists.len(),
+                    if duplicates { "duplicates" } else { "unique" }
+                );
+            }
+        }
     }
 }
 
