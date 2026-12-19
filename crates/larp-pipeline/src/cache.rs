@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result};
 
@@ -102,16 +102,65 @@ enum DiskRead<T> {
     Corrupt,
 }
 
+const GENERATION_SLOTS: usize = 32;
+
+/// Per-root write generation counters shared by all handles targeting the same
+/// canonical cache directory.
+#[derive(Debug)]
+struct Generations([AtomicU64; GENERATION_SLOTS]);
+
+impl Generations {
+    fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; GENERATION_SLOTS])
+    }
+}
+
+type GenerationMap = HashMap<PathBuf, Weak<Generations>>;
+
+fn generations_registry() -> &'static Mutex<GenerationMap> {
+    static GENERATIONS: OnceLock<Mutex<GenerationMap>> = OnceLock::new();
+    GENERATIONS.get_or_init(Mutex::default)
+}
+
+fn generations_for(root: &Path) -> Arc<Generations> {
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut registry = generations_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    registry.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let gens = Arc::new(Generations::new());
+    registry.insert(key, Arc::downgrade(&gens));
+    gens
+}
+
 #[derive(Debug, Default)]
 struct Pending {
     entries: HashMap<PathBuf, Arc<[u8]>>,
     bytes: usize,
 }
 
+fn generation_slot(path: &Path) -> usize {
+    let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+    let first = name.first().copied().unwrap_or_default();
+    let second = name.get(1).copied().unwrap_or_default();
+    // Spread hex ASCII filenames across all 32 slots (masking one byte hits only 16).
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        other => other,
+    };
+    usize::from(nibble(first).wrapping_shl(1) ^ nibble(second)) & (GENERATION_SLOTS - 1)
+}
+
 #[derive(Debug)]
 struct CacheInner {
     root: PathBuf,
     pending: Arc<Mutex<Pending>>,
+    generations: Arc<Generations>,
     writer: OnceLock<Option<SyncSender<WriteJob>>>,
     /// Entries converted but never handed to the writer. Relaxed: a statistic.
     dropped_writes: AtomicU64,
@@ -125,9 +174,11 @@ struct CacheInner {
 
 impl CacheInner {
     fn new(root: PathBuf) -> Self {
+        let generations = generations_for(&root);
         Self {
             root,
             pending: Arc::default(),
+            generations,
             writer: OnceLock::new(),
             dropped_writes: AtomicU64::new(0),
             warned_drop: AtomicBool::new(false),
@@ -273,17 +324,20 @@ impl Cache {
         convert: impl FnOnce() -> Result<(T, Vec<u8>)>,
     ) -> Result<(T, bool)> {
         let path = self.path_for(key);
-        let try_pending = || -> Option<T> {
-            let arc = self
-                .inner
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entries.get(&path)
-                .cloned()?;
-            decode(&arc)
+        let slot = generation_slot(&path);
+        let try_pending = || {
+            let (entry, generation) = {
+                let pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = pending.entries.get(&path).cloned();
+                // Acquire: pairs with the Release fetch_add in `spawn_writer`,
+                // ensuring a bumped generation observes the completed disk write.
+                let generation = self.inner.generations.0[slot].load(Ordering::Acquire);
+                (entry, generation)
+            };
+            (entry.and_then(|arc| decode(&arc)), generation)
         };
         let read_disk = || -> DiskRead<T> {
+            let _looking = larp_tracy::zone!("cache: look up");
             match std::fs::read(&path) {
                 Ok(mut bytes) => {
                     if verify_trailer(&mut bytes) == Integrity::Corrupt {
@@ -298,26 +352,29 @@ impl Cache {
                 Err(_) => DiskRead::Unusable,
             }
         };
-        {
-            let _looking = larp_tracy::zone!("cache: look up");
-            if let Some(value) = try_pending() {
-                tracing::trace!(key = %key.0.to_hex(), "cache: pending hit");
-                return Ok((value, true));
-            }
-            if let DiskRead::Hit(value) = read_disk() {
-                tracing::trace!(key = %key.0.to_hex(), "cache: hit");
-                return Ok((value, true));
-            }
-        }
-        // Skip the registry on hits; coalesce only concurrent misses for this path.
-        let flight = Flight::new(&path);
-        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(value) = try_pending() {
+        let (pending, before) = try_pending();
+        if let Some(value) = pending {
+            tracing::trace!(key = %key.0.to_hex(), "cache: pending hit");
             return Ok((value, true));
         }
-        // Count a corrupt entry here, under the flight lock, so one damaged file
-        // read by both look-ups (and by callers waiting on this flight) counts once.
-        let replace = match read_disk() {
+        let first = read_disk();
+        if let DiskRead::Hit(value) = first {
+            tracing::trace!(key = %key.0.to_hex(), "cache: hit");
+            return Ok((value, true));
+        }
+
+        // Keep disk hits out of the registry. A racing converter either
+        // left a pending entry on this handle or a writer for the same
+        // canonical root finished and advanced the shared generation, even
+        // if its flight already ended.
+        let flight = Flight::new(&path);
+        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (pending, after) = try_pending();
+        if let Some(value) = pending {
+            return Ok((value, true));
+        }
+        let current = if before == after { first } else { read_disk() };
+        let replace = match current {
             DiskRead::Hit(value) => return Ok((value, true)),
             DiskRead::Missing => false,
             DiskRead::Unusable => true,
@@ -434,6 +491,7 @@ impl Cache {
 fn spawn_writer(inner: &CacheInner) -> Option<SyncSender<WriteJob>> {
     let (sender, rx) = sync_channel(WRITER_QUEUE_CAP);
     let pending = inner.pending.clone();
+    let generations = inner.generations.clone();
     let spawned = std::thread::Builder::new().name("larp-pipeline-cache".into()).spawn(move || {
         for job in rx {
             match job {
@@ -443,6 +501,9 @@ fn spawn_writer(inner: &CacheInner) -> Option<SyncSender<WriteJob>> {
                     }
                     let mut state = pending.lock().unwrap_or_else(|e| e.into_inner());
                     state.entries.remove(&path);
+                    // Release: pairs with the Acquire load in `try_pending`, publishing
+                    // the completed disk write to any handle for this canonical root.
+                    generations.0[generation_slot(&path)].fetch_add(1, Ordering::Release);
                     state.bytes -= bytes.len();
                 }
                 WriteJob::Flush(done) => { let _ = done.send(()); }
@@ -952,6 +1013,88 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, bytes).unwrap();
         Cache { inner: Arc::new(CacheInner::new(dir.0.inner.root.clone())) }
+    }
+
+    #[test]
+    fn generation_slot_spreads_hex_prefixes_across_all_slots() {
+        let mut counts = [0usize; GENERATION_SLOTS];
+        for b in 0u8..=u8::MAX {
+            let name = format!("{b:02x}");
+            counts[generation_slot(Path::new(&name))] += 1;
+        }
+        assert!(counts.iter().all(|&c| c == 256 / GENERATION_SLOTS), "counts: {counts:?}");
+    }
+
+    #[test]
+    fn a_completed_write_between_lookup_and_flight_is_seen() {
+        let dir = TestDir::new();
+        let key = CacheKey::new(&KeyHelper, b"publication");
+        let cache = seeded(&dir, &key, b"obsolete");
+        let result = cache.get_or_insert_with(&key, |bytes| {
+            if bytes == b"obsolete" {
+                cache.enqueue_write(cache.path_for(&key), b"published".to_vec(), true);
+                cache.wait_for_writes_for_test();
+                None
+            } else {
+                utf8(bytes)
+            }
+        }, || panic!("write already completed")).unwrap();
+        assert_eq!(result, ("published".to_owned(), true));
+    }
+
+    #[test]
+    fn a_completed_write_from_another_handle_is_seen() {
+        let dir = TestDir::new();
+        let root = &dir.0.inner.root;
+        let key = CacheKey::new(&KeyHelper, b"cross-handle-publication");
+        let _ = seeded(&dir, &key, b"obsolete");
+        let handle_a = Cache::open(root).unwrap();
+        let handle_b = Cache::open(root).unwrap();
+        let b_calls = AtomicUsize::new(0);
+        let result = handle_a
+            .get_or_insert_with(
+                &key,
+                |bytes| {
+                    if bytes == b"obsolete" {
+                        let (written, hit) = handle_b
+                            .get_or_insert_with(
+                                &key,
+                                |b| (b != b"obsolete").then(|| utf8(b)).flatten(),
+                                || {
+                                    b_calls.fetch_add(1, Ordering::Relaxed);
+                                    Ok(("published".to_owned(), b"published".to_vec()))
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!((written.as_str(), hit), ("published", false));
+                        handle_b.wait_for_writes_for_test();
+                        None
+                    } else {
+                        utf8(bytes)
+                    }
+                },
+                || panic!("handle B already wrote and flushed"),
+            )
+            .unwrap();
+        assert_eq!(b_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(result, ("published".to_owned(), true));
+    }
+
+    #[test]
+    fn an_unusable_entry_is_decoded_once_before_replacement() {
+        let dir = TestDir::new();
+        let key = CacheKey::new(&KeyHelper, b"stale");
+        let cache = seeded(&dir, &key, b"obsolete");
+        let decodes = AtomicUsize::new(0);
+        let result = cache.get_or_insert_with(&key, |bytes| {
+            assert_eq!(bytes, b"obsolete");
+            decodes.fetch_add(1, Ordering::Relaxed);
+            None
+        }, || Ok((42, b"fresh".to_vec()))).unwrap();
+        assert_eq!(result, (42, false));
+        assert_eq!(decodes.into_inner(), 1);
+        cache.wait_for_writes_for_test();
+        assert_eq!(lookup(&cache, &key, "wrong", &AtomicUsize::new(0)), ("fresh".into(), true));
     }
 
     #[test]

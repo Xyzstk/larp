@@ -7320,7 +7320,7 @@ struct PlanePass {
     gpu: u64,
     step: u32,
     slots: std::sync::Arc<PlaneSlotPool>,
-    made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
+    made: PlanePipelines,
 }
 
 /// The pass's root signature and pipeline for one kind of twin and one
@@ -7354,7 +7354,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 slots: std::sync::Arc::new(PlaneSlotPool::new(PLANE_VIEWS)),
-                made: Mutex::default(),
+                made: PlanePipelines::default(),
             })
         }
     })
@@ -7409,15 +7409,36 @@ pub(crate) fn compile(
     Ok(bytes.to_vec())
 }
 
+type PlaneSlot = std::sync::Arc<OnceLock<Option<PlanePipeline>>>;
+
+#[derive(Default)]
+struct PlanePipelines(Mutex<Vec<(bool, i32, PlaneSlot)>>);
+
+impl PlanePipelines {
+    fn get(&self, steps: bool, format: i32, make: impl FnOnce() -> Option<PlanePipeline>) -> Option<PlanePipeline> {
+        let slot = {
+            let mut made = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, _, slot)) = made.iter().find(|m| (m.0, m.1) == (steps, format)) {
+                if let Some(result) = slot.get() {
+                    return result.clone();
+                }
+                slot.clone()
+            } else {
+                let slot = std::sync::Arc::new(OnceLock::new());
+                made.push((steps, format, slot.clone()));
+                slot
+            }
+        };
+        // Initialization, including a cached failure, only blocks this key.
+        slot.get_or_init(make).clone()
+    }
+}
+
 impl PlanePass {
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
     /// or of floats and the depth format `format`.
     fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
-            return pipeline.clone();
-        }
-        let pipeline = match Self::make(steps, format) {
+        self.made.get(steps, format.0, || match Self::make(steps, format) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(
@@ -7428,9 +7449,7 @@ impl PlanePass {
                 );
                 None
             }
-        };
-        made.push((steps, format.0, pipeline.clone()));
-        pipeline
+        })
     }
 
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
@@ -7712,6 +7731,21 @@ mod plane_pass_slot_pool_tests {
 
     use super::execute_own_retirement_tests::StateGuard;
     use super::*;
+
+    #[test]
+    fn plane_compilation_releases_the_cache_and_remembers_failures_per_key() {
+        let pipelines = PlanePipelines::default();
+        for (steps, format) in [(true, 1), (false, 1), (true, 2)] {
+            let mut compiled = false;
+            assert!(pipelines.get(steps, format, || {
+                assert!(pipelines.0.try_lock().is_ok(), "shared cache held during compilation");
+                compiled = true;
+                None
+            }).is_none());
+            assert!(compiled);
+            assert!(pipelines.get(steps, format, || panic!("retried failed key")).is_none());
+        }
+    }
 
     struct MockOverflowHeap {
         slots: u32,
