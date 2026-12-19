@@ -83,31 +83,29 @@ def summarize(samples):
     if not samples:
         raise ValueError("No matching host memory samples")
 
-    def peak(field):
-        values = [sample[field] for sample in samples if sample.get(field) is not None]
-        return round(max(values), 2) if values else None
-
-    def minimum(field):
-        values = [sample[field] for sample in samples if sample.get(field) is not None]
-        return round(min(values), 2) if values else None
-
-    return {
+    minimum_fields = {"available_physical_mb", "commit_headroom_mb"}
+    result = {
         "start": samples[0]["utc"],
         "end": samples[-1]["utc"],
         "samples": len(samples),
-        "peak_private_commit_mb": peak("private_commit_mb"),
-        "peak_working_set_mb": peak("working_set_mb"),
-        "minimum_available_physical_mb": minimum("available_physical_mb"),
-        "minimum_commit_headroom_mb": minimum("commit_headroom_mb"),
-        "peak_host_copies_mb": peak("host_copies_mb"),
-        "peak_snapshot_buffers_mb": peak("snapshot_buffers_mb"),
-        "peak_host_textures_mb": peak("host_textures_mb"),
-        "peak_upload_buffers_mb": peak("upload_buffers_mb"),
-        "peak_shared_buffers_mb": peak("shared_buffers_mb"),
-        "peak_card_buffers_mb": peak("card_buffers_mb"),
-        "coverage": {field: sum(sample.get(field) is not None for sample in samples)
-                     for field in FIELDS},
     }
+    coverage = {}
+    for field in FIELDS:
+        find_minimum = field in minimum_fields
+        extreme = None
+        count = 0
+        for sample in samples:
+            value = sample.get(field)
+            if value is None:
+                continue
+            count += 1
+            if extreme is None or (value < extreme if find_minimum else value > extreme):
+                extreme = value
+        prefix = "minimum" if find_minimum else "peak"
+        result[f"{prefix}_{field}"] = round(extreme, 2) if extreme is not None else None
+        coverage[field] = count
+    result["coverage"] = coverage
+    return result
 
 
 def main(argv=None):
