@@ -293,6 +293,14 @@ def interrupt(_signal, _frame):
     raise KeyboardInterrupt
 
 
+def binary_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as binary:
+        for chunk in iter(lambda: binary.read(256 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("config", "baseline", "candidate", "output"):
@@ -305,7 +313,7 @@ def main():
     try:
         command, scenes = load_config(args.config.resolve())
         binaries = {arm: getattr(args, arm).resolve(strict=True) for arm in ("baseline", "candidate")}
-        hashes = {arm: hashlib.sha256(path.read_bytes()).hexdigest() for arm, path in binaries.items()}
+        hashes = {arm: binary_sha256(path) for arm, path in binaries.items()}
         return int(benchmark(command, scenes, binaries, hashes, args.output.resolve(), args.blocks))
     except (OSError, ValueError, KeyError, TypeError, re.error, subprocess.TimeoutExpired) as exc:
         parser.error(str(exc))

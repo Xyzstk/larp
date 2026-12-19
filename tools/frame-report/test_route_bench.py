@@ -301,6 +301,20 @@ class CaptureTests(unittest.TestCase):
 
 
 class RouteTests(unittest.TestCase):
+    def test_binary_sha256_reads_every_chunk_and_the_final_partial_chunk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executable = Path(tmp) / "build"
+            executable.write_bytes(b"")
+            self.assertEqual(
+                route_bench.binary_sha256(executable),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            )
+            executable.write_bytes(b"a" * 1_000_000)
+            self.assertEqual(
+                route_bench.binary_sha256(executable),
+                "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+            )
+
     def test_rejects_duplicate_and_backward_presentation_timestamps(self):
         start = frame_report.timestamp("2026-01-01T00:00:00Z")
         end = start + timedelta(seconds=20)
