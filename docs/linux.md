@@ -73,6 +73,8 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
    Full output is written to `play.log` inside your data directory and streamed to the terminal (`--no-tail` disables streaming; `--dry-run` skips `--execute`).
 
+   The Linux launcher also reads the package's `options.ini`: `frame_rate` (15, 20, 25, 30, 40 or 60) sets the frame cap and `stream_budget` (MB from 1 to 1048576, as `2000`, or `default`) becomes `--stream-budget`; `LARP_FRAME_RATE` and your own `--stream-budget` win over the file.
+
 ---
 
 ## Persistent Configuration (`~/.config/larp/linux.env`)
@@ -98,7 +100,7 @@ Once configured, you can start the game simply with:
 
 `linux/run.sh` automatically exposes non-standard directories (and any resolved symlink targets, such as external DLSS DLLs) to Proton's `steamrt4` container via `PRESSURE_VESSEL_FILESYSTEMS_RW`.
 
-`options.ini` in the package folder is read only by the Windows launchers (`series-x.cmd` / `series-s.cmd`, through `bin\launch.ps1`); `linux/run.sh` does not read it, so its `stream_budget` and `frame_rate` have no effect on Linux. Set the streaming budget in `F10` → **Memory** → **Memory budgets** → **Streaming budget** (a tab of the new menu look: `F10` → Picture → **Menu style** → new), or pass it to `larp.exe` after `--`, as `./linux/run.sh -- --stream-budget 3000`; either takes effect at the next start. The frame rate is `LARP_FRAME_RATE` in `linux.env` (default `60`).
+`options.ini` in the package folder is read by the Windows launchers (`series-x.cmd` / `series-s.cmd`, through `bin\launch.ps1`) and by `linux/run.sh`, which applies its `frame_rate` and `stream_budget` as above. The file's `stream_budget` becomes `--stream-budget` and so wins over the **Streaming budget** row in `F10` → **Memory** → **Memory budgets** (a tab of the new menu look: `F10` → Picture → **Menu style** → new); `--stream-budget` after `--`, as in `./linux/run.sh -- --stream-budget 3000`, overrides both, and the F10 row applies only when neither names a budget. The frame rate can also be set as `LARP_FRAME_RATE` in `linux.env` (default `60`), which likewise wins over the file.
 
 The [environment-variable reference](environment-variables.md) lists accepted values. Use `LARP_RESOLUTION=720p` for 1280×720 output, quote values with spaces such as `LARP_UPSCALER_SCALE="ultra performance"`, use `LARP_FRAME_GENERATION=off` to disable generated frames, and use `LARP_TEXTURE_DETAIL=2` for two levels down. `--print-env` shows what the launcher passes. Check the startup settings summary and the warning for rejected overrides in `play.log` to see what the application used.
 

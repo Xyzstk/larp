@@ -431,6 +431,69 @@ larp_find_fsr4_proton() {
   return 1
 }
 
+# Does a `larp run` command line already set the stream budget? Clap takes the
+# flag in both forms: `--stream-budget 3000` and `--stream-budget=3000`, and it
+# rejects the flag twice, so the launcher's own budget has to step aside for
+# either one. Past `--` the arguments belong to the title, not to larp, so the
+# scan stops there.
+larp_has_stream_budget() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --) return 1 ;;
+      --stream-budget | --stream-budget=*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# A key from the package's options.ini: `key = value` lines, `;` or `#` starts a
+# comment, keys and values in any case, and a key named twice takes its last
+# value -- the rules bin\launch.ps1 reads the file by, which trims each line,
+# splits it at the first `=` and lowercases both halves. Skipping sections is a
+# deliberate difference from it, and the two do not behave the same way:
+# launch.ps1 has no section tracking, so a `[menu]` header is just a line with
+# no `=`, and the packaged script throws on such a line ("not an option"), which
+# ends the launch. This reader reads only the keys above the first header and
+# passes a line with no `=` over, so a key pasted from a settings export's
+# `[menu]` block is not taken as this file's option and the launch goes on.
+# Prints nothing when the file or the key is not there. Spaces
+# around the `=` are not part of the value; spaces inside one are, as in
+# launch.ps1, so `stream_budget = 2 500` is not read as 2500 -- the caller who
+# reads the value warns about it and keeps the default, where launch.ps1
+# refuses the launch outright.
+larp_options_ini() {
+  local repo_root="$1" key="${2,,}" line key_part value="" found="" in_section="" n=0
+  [[ -f "$repo_root/options.ini" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    # Notepad and PowerShell 5.1 save a UTF-8 file with a byte-order mark on the
+    # first line. It is not a space, so on line 1 it would hide the first key's
+    # name and let a leading `[section]` header look like ordinary text.
+    if [[ "$n" -eq 1 ]]; then
+      line="${line#$'\xef\xbb\xbf'}"
+    fi
+    line="${line%%[;#]*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    if [[ "$line" == "["*"]" ]]; then
+      in_section=1
+      continue
+    fi
+    [[ -z "$in_section" ]] || continue
+    [[ "$line" == *=* ]] || continue
+    key_part="${line%%=*}"
+    key_part="${key_part%"${key_part##*[![:space:]]}"}"
+    if [[ "${key_part,,}" == "$key" ]]; then
+      value="${line#*=}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      found=1
+    fi
+  done < "$repo_root/options.ini"
+  [[ -z "$found" ]] || printf '%s\n' "$value"
+}
+
 # Whether the Proton directory $1 is skipped on RADV ($2 = 1 when RADV is in
 # use): when it is, its folder name is recorded in the caller's seen_skipped
 # and skipped_radv for the closing note. Only called from larp_find_proton,
