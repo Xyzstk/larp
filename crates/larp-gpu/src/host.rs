@@ -11487,6 +11487,10 @@ struct PieceRun {
 #[path = "host/compare_landing_tests.rs"]
 mod compare_landing_tests;
 
+#[cfg(test)]
+#[path = "host/card_before_tests.rs"]
+mod card_before_tests;
+
 fn plan_pieces(
     runs: &mut Vec<PieceRun>,
     floor: usize,
@@ -13302,6 +13306,15 @@ pub(crate) fn copy_late() -> bool {
 /// to the card while only copies in the card's memory were.
 pub(crate) fn refresh_late() -> bool {
     late()
+}
+
+#[inline]
+fn copy_resources_disjoint_from_dirty(
+    mut dirty: impl Iterator<Item = usize>,
+    source: usize,
+    destination: usize,
+) -> bool {
+    dirty.all(|resource| resource != source && resource != destination)
 }
 
 /// A copy between host copies on the card, ahead of a submission's lists:
@@ -16620,6 +16633,23 @@ impl Host {
                 }
             }
         }
+        // A dirty-buffer update and a copy between other buffers can share one
+        // command list. Keep the old list boundary whenever either endpoint
+        // aliases a dirty buffer: its implicit COPY state must decay before the
+        // compute pass transitions that buffer to NON_PIXEL_SHADER_RESOURCE.
+        let merge_copies = !dirty.is_empty()
+            && !copies.is_empty()
+            && copies.iter().all(|c| {
+                copy_resources_disjoint_from_dirty(
+                    dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize),
+                    Arc::as_ptr(&c.src) as usize,
+                    Arc::as_ptr(&c.dst) as usize,
+                )
+            });
+        #[cfg(feature = "diagnostics")]
+        if !dirty.is_empty() && !copies.is_empty() && !merge_copies {
+            crate::shadow::CARD_COPY_MERGE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        }
         // The sends below behind the compute flights in the air, and
         // marked for the compute queue's lists ([`Host::sends_signal`]).
         if !dirty.is_empty() || !copies.is_empty() {
@@ -16661,7 +16691,7 @@ impl Host {
                         list.Reset(allocator, None)
                     })?;
                     crate::cardzones::layer(list, true, "layer: card copies brought up to date");
-                    let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
+                    let copy_dirty_ranges = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
@@ -16674,7 +16704,7 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        copies(shadow, staging, ranges);
+                        copy_dirty_ranges(shadow, staging, ranges);
                         if before.is_some() && !ranges.is_empty() {
                             barriers.push(transition(
                                 &shadow.buffer,
@@ -16717,6 +16747,11 @@ impl Host {
                             list.Dispatch(run.pieces, 1, 1);
                         }
                     }
+                    if merge_copies {
+                        for c in &copies {
+                            list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
+                        }
+                    }
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
@@ -16731,13 +16766,13 @@ impl Host {
             }
             used.push((false, sync));
         }
-        // Behind the send-up, in a list of their own (every buffer starts
-        // it in the common state and is in one state there: a copy's
-        // source, or its destination): the copies between host copies,
-        // behind the flights' shader writes (the graphics queue's by its
+        // If they could not be merged above, keep these copies in a list of their own.
+        // Each buffer starts in COMMON and is in one state there: a copy's
+        // source or its destination.
+        // Run them behind the flights' shader writes (the graphics queue's by its
         // order, the compute queue's by the wait above), ahead of the
         // submission's lists.
-        if !copies.is_empty() {
+        if !copies.is_empty() && !merge_copies {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for copies between host copies on the card"));
             };
@@ -24407,6 +24442,11 @@ impl Meter {
             self.intervals_line();
             presents_ahead_line();
             reaper_line();
+            #[cfg(feature = "diagnostics")]
+            tracing::debug!(
+                "card-before copy coalescing alias fallbacks since the last line: {}",
+                crate::shadow::CARD_COPY_MERGE_FALLBACKS.swap(0, Ordering::Relaxed),
+            );
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]

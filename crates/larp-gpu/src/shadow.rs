@@ -393,6 +393,10 @@ thread_local! {
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Card-before copy coalescing fallbacks since the last periodic report.
+#[cfg(feature = "diagnostics")]
+pub(crate) static CARD_COPY_MERGE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {
