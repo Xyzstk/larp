@@ -98,7 +98,7 @@ def _starts_new_line(line):
     stripped = line.lstrip()
     if not stripped:
         return True
-    if _NEW_LINE_RE.match(line) or _NEW_LINE_RE.match(stripped):
+    if _NEW_LINE_RE.match(stripped):
         return True
     if stripped.startswith(("card's time by what ran", "card memory, the system's count:", "gpu            ")):
         return True
@@ -196,7 +196,7 @@ def _join_needs_space(logical, previous, physical):
 
 
 def _joins(logical, previous, physical):
-    return bool(physical.strip() and not _starts_new_line(physical) and _relevant(logical)
+    return bool(not _starts_new_line(physical) and _relevant(logical)
                 and (len(previous) >= 79 or _incomplete(logical)
                      or (logical.rstrip().endswith(" indirect executions") and physical.lstrip().startswith(";"))
                      or any(fragment in physical for fragment in _CONTINUATION_FRAGMENTS)))
@@ -214,7 +214,9 @@ def _logical_lines(lines):
     start = 1
     previous = ""
     for lineno, raw in enumerate(lines, 1):
-        line = _ANSI_RE.sub("", raw.rstrip("\r\n"))
+        line = raw.rstrip("\r\n")
+        if "\x1b" in line:
+            line = _ANSI_RE.sub("", line)
         if logical is None:
             logical, start = line, lineno
         elif _joins(logical, previous, line):
