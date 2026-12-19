@@ -2328,8 +2328,9 @@ impl HostHeap {
 
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
-    /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    /// it is a buffer view at all. A heap-pass pick already handles this
+    /// slot, so it can update the metadata without naming it again.
+    fn note_buffer(&self, index: u32, view: Option<&View>, name_change: bool) {
         if self.sampler {
             return;
         }
@@ -2378,11 +2379,8 @@ impl HostHeap {
             }
             buffers.remove(&index)
         };
-        if was {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
+        if was && name_change {
+            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
         }
     }
 
@@ -2954,11 +2952,11 @@ impl HostHeap {
                 );
                 self.make_null(index);
                 self.buffer_users.publish(&mut installed, index, None, fresh, None);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, pick.is_none());
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, pick.is_none());
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -3015,7 +3013,7 @@ impl HostHeap {
             // A rebind changes neither membership nor stride. Reporting it
             // as a title write would bypass stale-slot deferral next pass.
             if !backing {
-                self.note_buffer(index, Some(&view));
+                self.note_buffer(index, Some(&view), pick.is_none());
             }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
@@ -3349,7 +3347,7 @@ impl HostHeap {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             debug_assert_eq!(self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed), prev_made);
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), true);
             match (&kept, making) {
                 (None, _) => {
                     self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
@@ -3520,7 +3518,7 @@ impl HostHeap {
                 self.keep(index, None);
             }
             self.buffer_users.publish(&mut installed, index, None, None, None);
-            self.note_buffer(index, None);
+            self.note_buffer(index, None, true);
             crate::texevents::not_shown(handle);
         }
     }
@@ -8207,6 +8205,23 @@ mod tests {
         View::Placed(false, resource, desc)
     }
 
+    #[test]
+    fn heap_pass_pick_does_not_name_the_slot_it_just_resolved() {
+        let Some(s) = Streamed::new() else { return };
+        for index in [0, 1] {
+            s.write(index, streamed_buffer_view(), true);
+            s.make(index, By::Write);
+            assert_eq!(s.heap.buffer_changes(), [index], "title write must name the slot");
+        }
+
+        assert!(s.make(0, By::Draw));
+        assert_eq!(s.heap.buffer_changes(), [0], "ordinary table bind must still name the slot");
+        let (view, _) = BufferPass(&s.heap).pick_buffer(1, s.slot(1));
+        assert!(view.is_some(), "heap pass must resolve the buffer view");
+        assert!(s.heap.is_buffer_bit(1), "heap pass must preserve buffer metadata");
+        assert!(s.heap.buffer_changes().is_empty(), "the heap pass already handled slot 1");
+    }
+
     /// A buffer view slot the title freed keeps its place among the buffer
     /// slots until it goes back to the pool: the worker makes no texture there
     /// before that, whatever its record names.
@@ -8215,7 +8230,7 @@ mod tests {
         let Some(mut s) = Streamed::new() else { return };
         let (hosted, at) = streamed(true);
         let handle = s.handle(&hosted);
-        s.heap.note_buffer(0, Some(&streamed_buffer_view()));
+        s.heap.note_buffer(0, Some(&streamed_buffer_view()), true);
         s.heap.buffer_slot_freeing(0);
         let key = s.write(0, streamed_view(handle), true);
         assert!(!s.make(0, By::Ahead));
@@ -8257,7 +8272,7 @@ mod tests {
             users.publish(&mut slot, 0, Some(copy.clone()), Some(&mut batch), Some((0x1000, 8)));
             slot.refused.insert(0, (retry_view().key, Arc::downgrade(&copy)));
         }
-        s.heap.note_buffer(0, Some(&streamed_buffer_view()));
+        s.heap.note_buffer(0, Some(&streamed_buffer_view()), true);
         users.queue(0, retry_view(), &AtomicBool::new(false));
         assert_eq!(s.heap.buffer_changes(), [0]);
 
