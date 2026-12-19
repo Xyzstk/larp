@@ -79,9 +79,7 @@ struct Memory {
     free: Vec<CopyNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
-    /// Per host view heap (by address): the first slot of its run, the
-    /// hand-out whose view each slot shows (0: the null view), and
-    /// `handed` when the run was last brought up to date.
+    /// Each heap tracks its own pending directory writes until its next dispatch.
     heaps: HashMap<usize, HeapRun>,
     /// The frame the faults were last read in.
     frame: u64,
@@ -121,8 +119,55 @@ impl Numbered {
 
 struct HeapRun {
     base: u32,
-    shown: Vec<u64>,
+    slots: DirectorySlots,
     handed: u64,
+}
+
+const SLOT_BITS: usize = u64::BITS as usize;
+const SLOT_WORDS: usize = (COPIES as usize).div_ceil(SLOT_BITS);
+
+#[derive(Default)]
+struct DirectorySlots {
+    pending: [u64; SLOT_WORDS],
+    bound: [u64; SLOT_WORDS],
+}
+
+impl DirectorySlots {
+    fn new<T>(copies: &[Option<T>]) -> Self {
+        let mut slots = Self::default();
+        for (n, copy) in copies.iter().enumerate() {
+            if copy.is_some() {
+                slots.changed(n);
+            }
+        }
+        slots
+    }
+
+    fn changed(&mut self, n: usize) {
+        self.pending[n / SLOT_BITS] |= 1 << (n % SLOT_BITS);
+    }
+
+    // A heap can miss several hand-outs. Publish only the final occupant,
+    // in slot order, and never clear a slot that this heap never bound.
+    fn sync<T>(&mut self, copies: &[Option<T>], mut write: impl FnMut(usize, Option<&T>)) {
+        for (word, bits) in self.pending.iter_mut().enumerate() {
+            while *bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let mask = 1u64 << bit;
+                let n = word * SLOT_BITS + bit;
+                let copy = copies[n].as_ref();
+                if copy.is_some() || self.bound[word] & mask != 0 {
+                    write(n, copy);
+                    if copy.is_some() {
+                        self.bound[word] |= mask;
+                    } else {
+                        self.bound[word] &= !mask;
+                    }
+                }
+                *bits &= *bits - 1;
+            }
+        }
+    }
 }
 
 /// A number is given back only if nothing named its copy for this many
@@ -430,6 +475,9 @@ impl Memory {
                     pages,
                     section,
                 });
+                for run in self.heaps.values_mut() {
+                    run.slots.changed(n);
+                }
                 n
             }
         };
@@ -535,6 +583,9 @@ impl Memory {
     /// [`Memory::give_back`], with the copy that had the number.
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
         let c = self.copies.get_mut(n).and_then(Option::take)?;
+        for run in self.heaps.values_mut() {
+            run.slots.changed(n);
+        }
         let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
         for page in c.pages.iter() {
             if self.copy_number(u64::from(page)) == number {
@@ -783,29 +834,21 @@ pub(crate) fn ready(
         // Held for the heap's life: not given back with a list's slots.
         let base = heap.dynamic(COPIES + 1)?;
         heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        let slots = DirectorySlots::new(&m.copies);
+        m.heaps.insert(key, HeapRun { base, slots, handed: 0 });
     }
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;
     if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
-        run.shown.resize(copies.len(), 0);
-        for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
-                continue;
+        // Each changed slot now shows its latest occupant or the null view.
+        run.slots.sync(copies, |n, copy| match copy {
+            Some(c) => {
+                let (_, len) = c.span();
+                let at = c.section.map_or(0, |s| s.0);
+                heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
             }
-            match c {
-                Some(c) => {
-                    let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
-                }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
-            }
-            run.shown[n] = id;
-        }
+            None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+        });
         run.handed = handed;
     }
     let base = run.base;
@@ -880,6 +923,70 @@ pub(crate) fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_slots_match_full_scan_across_independent_heaps() {
+        let mut copies = vec![None; COPIES as usize];
+        copies[63] = Some(1);
+        let mut heaps = [DirectorySlots::new(&copies), DirectorySlots::new(&copies)];
+        let mut shown = [vec![None; copies.len()], vec![None; copies.len()]];
+        for step in 2..2048 {
+            let n = [0, 63, 64, copies.len() - 1, step * 53 % copies.len()][step % 5];
+            copies[n] = (step % 3 != 0).then_some(step);
+            for (i, heap) in heaps.iter_mut().enumerate() {
+                heap.changed(n);
+                if i == 1 && step % 17 != 0 && step != 2047 {
+                    continue;
+                }
+                let mut writes = Vec::new();
+                heap.sync(&copies, |n, c| writes.push((n, c.copied())));
+                let expected: Vec<_> = copies.iter().copied().enumerate()
+                    .filter(|&(n, c)| shown[i][n] != c).collect();
+                assert_eq!(writes, expected, "heap {i}, step {step}");
+                shown[i].copy_from_slice(&copies);
+                heap.sync(&copies, |_, _| panic!("unchanged slot"));
+            }
+        }
+    }
+
+    /// cargo test --release -p larp-gpu --lib directory_slots_throughput -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn directory_slots_throughput() {
+        use std::hint::black_box;
+        for size in [16, 256, COPIES as usize] {
+            for sparse in [false, true, true, false] {
+                let mut copies = vec![Some(1u64); size];
+                let mut shown = vec![1u64; size];
+                let mut slots = DirectorySlots::new(&copies);
+                slots.sync(&copies, |_, _| {});
+                let start = std::time::Instant::now();
+                let mut writes = 0;
+                for step in 0..50_000 {
+                    let n = step % size;
+                    copies[n] = Some(step as u64 + 2);
+                    if sparse {
+                        slots.changed(n);
+                        slots.sync(black_box(&copies), |i, value| {
+                            black_box((i, value));
+                            writes += 1;
+                        });
+                    } else {
+                        for (i, c) in black_box(&copies).iter().enumerate() {
+                            let id = c.unwrap_or(0);
+                            if shown[i] != id {
+                                black_box((i, c.as_ref()));
+                                shown[i] = id;
+                                writes += 1;
+                            }
+                        }
+                    }
+                }
+                println!("{size} slots sparse={sparse} {:?}", start.elapsed());
+                assert_eq!(writes, 50_000);
+            }
+        }
+    }
 
     #[test]
     fn directory_offsets_fit_or_stay_unmapped() {
