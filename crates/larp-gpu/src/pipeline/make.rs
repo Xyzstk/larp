@@ -4317,7 +4317,7 @@ fn workers() -> bool {
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
         let plan = affinity::plan(while_held);
-        for index in 0..while_held {
+        for _ in 0..while_held {
             // Assign contiguous steady indices `0..started` so a partial
             // startup cannot leave only temporary (`index >= steady`) workers
             // that all retire when warmup ends.
@@ -4325,7 +4325,7 @@ fn workers() -> bool {
                 index: started,
                 steady,
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                mask: plan.get(index).copied(),
+                mask: plan.get(started).copied(),
             })) {
                 started += 1;
             }

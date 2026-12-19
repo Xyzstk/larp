@@ -102,8 +102,19 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe {
+        let wait = unsafe {
             larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
+        let woken = match wait {
+            Ok(woken) => woken,
+            Err(code) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| tracing::warn!(
+                    win32_error = code,
+                    "hook: WaitOnAddress failed, using the original fence wait (said once)"
+                ));
+                return fallback();
+            }
         };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {

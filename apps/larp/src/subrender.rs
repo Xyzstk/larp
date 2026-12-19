@@ -596,6 +596,19 @@ fn built(first: usize, k: usize) {
 static VIEWPORTS_CREATE: AtomicUsize = AtomicUsize::new(0);
 static VIEWPORTS_REFRESH: AtomicUsize = AtomicUsize::new(0);
 
+// Consecutive workers share one viewport entry. Retry that entry if the
+// allocator failed on the preceding worker, as the original loop did.
+fn refresh_slots(added: &[u8], mut refresh: impl FnMut(usize) -> bool) {
+    let mut previous = None;
+    for &index in added {
+        let slot = usize::from(index) + 1;
+        if previous != Some(slot) {
+            refresh(slot);
+        }
+        previous = refresh(slot + 1).then_some(slot + 1);
+    }
+}
+
 /// The added threads' viewports of the table of seven: allocated if the
 /// build's last is and they are not, and its bytes.
 fn slot_viewports() {
@@ -610,20 +623,18 @@ fn slot_viewports() {
             return;
         }
         let allocate: extern "system" fn(usize) -> usize = std::mem::transmute(live.base + v.allocate);
-        for &index in live.added {
-            // A thread's slot, and the one after it.
-            for entry in [index as usize + 1, index as usize + 2] {
-                let mut viewport = table.add(entry).read();
+        refresh_slots(live.added, |entry| {
+            let mut viewport = table.add(entry).read();
+            if viewport == 0 {
+                viewport = allocate(v.size);
                 if viewport == 0 {
-                    viewport = allocate(v.size);
-                    if viewport == 0 {
-                        continue;
-                    }
+                    return false;
                 }
-                std::ptr::copy_nonoverlapping(last as *const u8, viewport as *mut u8, v.size);
-                table.add(entry).write(viewport);
             }
-        }
+            std::ptr::copy_nonoverlapping(last as *const u8, viewport as *mut u8, v.size);
+            table.add(entry).write(viewport);
+            true
+        });
     }
 }
 
@@ -1007,6 +1018,18 @@ fn place(base: usize, s: &Subrender, plan: Plan, expansion: Option<(&Live, u32)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_refresh_visits_each_slot_once_and_retries_failed_allocations() {
+        for (fail, expected) in [(None, &[22, 23, 24, 25][..]), (Some(23), &[22, 23, 23, 24, 25][..])] {
+            let mut seen = Vec::new();
+            refresh_slots(&[21, 22, 23], |slot| {
+                seen.push(slot);
+                Some(slot) != fail || seen.len() == 3
+            });
+            assert_eq!(seen, expected);
+        }
+    }
 
     #[test]
     fn only_auto_reads_topology() {
