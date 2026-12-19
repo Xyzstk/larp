@@ -4484,12 +4484,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     let found = if crate::resource::addressed(resource) {
         crate::resource::textures_at(address)
     } else {
-        vec![crate::resource::AtAddress {
-            resource,
-            placed: false,
-            desc,
-            host: crate::resource::host_copy_made(resource),
-        }]
+        vec![crate::resource::AtAddress::unpinned(resource, false, desc, crate::resource::host_copy_made(resource))]
     };
     if feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
         add(UNMAP_NO_HOST, 1);
@@ -4596,7 +4591,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         add(LOCK_NO_HOST, 1);
         return;
     };
-    let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
+    let t = crate::resource::AtAddress::unpinned(resource, false, desc, Some(host));
     feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
 }
 
@@ -4620,12 +4615,8 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
     };
     let kind = crate::resource::creation(resource);
     add(OBJECT_MADE + kind.index(), 1);
-    let t = crate::resource::AtAddress {
-        resource,
-        placed: kind == crate::resource::Creation::PlacedView,
-        desc,
-        host: Some(host.clone()),
-    };
+    let placed = kind == crate::resource::Creation::PlacedView;
+    let t = crate::resource::AtAddress::unpinned(resource, placed, desc, Some(host.clone()));
     feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from);
 }
 
