@@ -273,7 +273,7 @@ impl AutoCenterMode {
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 /// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
-/// `smooth_steering` / `LARP_SMOOTH_STEERING` (off by default): progressive
+/// `smooth_steering` / `LARP_SMOOTH_STEERING` (on by default in Classic PC): progressive
 /// exponential steering ramp on `left_x` while driving (`Seat::Driver`),
 /// lifted past the title's stick dead zone (`DRAG_DEAD_ZONE`).
 /// Stores `0` when disabled, or `f32::to_bits(ramp_ms)` when enabled.
@@ -1802,10 +1802,10 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("flight_mouse")
             .map(|v| switch_on("controls.ini (flight_mouse)", v))
             .unwrap_or_else(|| larp_core::switch::on("LARP_FLIGHT_MOUSE"));
-        let wheel_radial_panels = custom
-            .get("wheel_radial_panels")
-            .map(|v| switch_on("controls.ini (wheel_radial_panels)", v))
-            .unwrap_or_else(|| larp_core::switch::on("LARP_WHEEL_RADIAL_PANELS"));
+        let wheel_radial_panels = radial_panels_enabled(
+            custom.get("wheel_radial_panels").map(String::as_str),
+            std::env::var_os("LARP_WHEEL_RADIAL_PANELS").as_deref(),
+        );
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1818,18 +1818,13 @@ fn store() -> &'static Mutex<LiveStore> {
         // switch reader above is for env vars.
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
-        let smooth_steering_ms = custom
-            .get("smooth_steering")
-            .and_then(|v| parse_smooth_steering_ms(v))
-            .or_else(|| {
-                if custom.contains_key("smooth_steering") {
-                    None
-                } else {
-                    std::env::var("LARP_SMOOTH_STEERING")
-                        .ok()
-                        .and_then(|v| parse_smooth_steering_ms(&v))
-                }
-            });
+        let steering_env = std::env::var("LARP_SMOOTH_STEERING").ok();
+        let smooth_steering_ms = resolve_steering_for_profile(
+            profile,
+            &mut custom,
+            &mut raw_text,
+            steering_env.as_deref(),
+        );
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
         WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
@@ -4811,6 +4806,39 @@ fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
     }
 }
 
+fn radial_panels_enabled(ini: Option<&str>, env: Option<&std::ffi::OsStr>) -> bool {
+    ini.map(|v| switch_on("controls.ini (wheel_radial_panels)", v))
+        .or_else(|| env.map(|v| larp_core::switch::value_on("LARP_WHEEL_RADIAL_PANELS", Some(v))))
+        .unwrap_or(false)
+}
+
+fn steering_for_profile(profile: Profile, ini: Option<&str>, env: Option<&str>) -> Option<f32> {
+    match ini.or(env) {
+        Some(raw) => parse_smooth_steering_ms(raw),
+        None => (profile == Profile::Classic).then_some(DEFAULT_STEERING_RAMP_MS),
+    }
+}
+
+/// Like keyboard_driving, save the resolved preset default before a later rebind makes the profile Custom.
+fn resolve_steering_for_profile(
+    profile: Profile,
+    entries: &mut HashMap<String, String>,
+    raw_text: &mut String,
+    env: Option<&str>,
+) -> Option<f32> {
+    let has_ini = entries.contains_key("smooth_steering");
+    let value = steering_for_profile(
+        profile,
+        entries.get("smooth_steering").map(String::as_str),
+        env,
+    );
+    if !has_ini && env.is_none() && value.is_some() {
+        entries.insert("smooth_steering".to_owned(), "1".to_owned());
+        *raw_text = upsert_ini_key(raw_text, "smooth_steering", &[], "1");
+    }
+    value
+}
+
 fn smooth_steering_ms() -> Option<f32> {
     match SMOOTH_STEERING_MS_BITS.load(Ordering::Acquire) {
         0 => None,
@@ -5270,6 +5298,16 @@ fn wheel_scroll_buttons(wheel: i32, wheel_open: bool, radial_panels: bool) -> u3
     }
 }
 
+#[inline]
+fn wheel_scroll_output(
+    buttons: u32,
+    wheel: i32,
+    wheel_open: bool,
+    radial_panels: bool,
+) -> u32 {
+    buttons | wheel_scroll_buttons(wheel, wheel_open, radial_panels)
+}
+
 /// Scales active left/right triggers while the `soft_trigger` modifier is held
 /// so keyboard/mouse players can hold partial trigger deflection in precision
 /// minigames such as vault cracking (#5553).
@@ -5369,7 +5407,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = wheel_press();
-    buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
+    buttons = wheel_scroll_output(
+        buttons,
+        wheel,
+        wheel_open,
+        WHEEL_RADIAL_PANELS.load(Ordering::Relaxed),
+    );
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
@@ -9477,7 +9520,7 @@ mod tests {
 
     #[test]
     fn wheel_scroll_steps_radial_panels_when_enabled_and_wheel_open() {
-        // Default off: always D-pad Left / Right regardless of wheel_open.
+        // Explicit off: always D-pad Left / Right regardless of wheel_open.
         assert_eq!(wheel_scroll_buttons(1, false, false), LEFT);
         assert_eq!(wheel_scroll_buttons(-1, false, false), RIGHT);
         assert_eq!(wheel_scroll_buttons(1, true, false), LEFT);
@@ -9489,6 +9532,109 @@ mod tests {
         assert_eq!(wheel_scroll_buttons(-1, false, true), RIGHT);
         assert_eq!(wheel_scroll_buttons(1, true, true), LEFT_SHOULDER);
         assert_eq!(wheel_scroll_buttons(-1, true, true), RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn classic_steering_is_progressive_unless_the_player_overrides_it() {
+        assert_eq!(steering_for_profile(Profile::Classic, None, None), Some(120.0));
+        assert_eq!(steering_for_profile(Profile::Modern, None, None), None);
+        assert_eq!(steering_for_profile(Profile::Custom, None, None), None);
+        assert_eq!(steering_for_profile(Profile::Classic, None, Some("off")), None);
+        assert_eq!(steering_for_profile(Profile::Classic, Some("0"), Some("on")), None);
+        assert_eq!(steering_for_profile(Profile::Custom, Some("160"), None), Some(160.0));
+    }
+
+    #[test]
+    fn classic_steering_default_survives_custom_rebind() {
+        let mut raw_text = "profile = classic\n".to_owned();
+        let mut entries = parse_ini_text(&raw_text);
+        let value =
+            resolve_steering_for_profile(Profile::Classic, &mut entries, &mut raw_text, None);
+        assert_eq!(value, Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(
+            entries.get("smooth_steering").map(String::as_str),
+            Some("1")
+        );
+        apply_profile_to(&mut raw_text, &mut entries, Profile::Custom);
+        let reloaded = parse_ini_text(&raw_text);
+        assert_eq!(
+            reloaded.get("profile").map(String::as_str),
+            Some("custom")
+        );
+        assert_eq!(
+            reloaded.get("smooth_steering").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            steering_for_profile(
+                Profile::Custom,
+                reloaded.get("smooth_steering").map(String::as_str),
+                None,
+            ),
+            Some(DEFAULT_STEERING_RAMP_MS),
+        );
+        let mut env_text = "profile = classic\n".to_owned();
+        let mut env_entries = parse_ini_text(&env_text);
+        resolve_steering_for_profile(
+            Profile::Classic,
+            &mut env_entries,
+            &mut env_text,
+            Some("off"),
+        );
+        assert!(!env_entries.contains_key("smooth_steering"));
+        let mut explicit_text = "profile = classic\nsmooth_steering = 0\n".to_owned();
+        let mut explicit_entries = parse_ini_text(&explicit_text);
+        resolve_steering_for_profile(
+            Profile::Classic,
+            &mut explicit_entries,
+            &mut explicit_text,
+            None,
+        );
+        assert_eq!(
+            explicit_entries.get("smooth_steering").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn radial_panel_scrolling_is_opt_in_and_preserves_default_dpad() {
+        use std::ffi::OsStr;
+
+        let enabled = radial_panels_enabled(None, None);
+        assert!(!enabled);
+
+        // Tab keeps LB held while the wheel is open. Both scroll directions
+        // must still produce distinct D-pad edges with the default mapping.
+        let compose = |notch: i32, inverted: bool, open: bool| {
+            let base = if open { LEFT_SHOULDER } else { 0 };
+            let direction = if inverted { -notch } else { notch };
+            wheel_scroll_output(base, direction, open, enabled)
+        };
+        assert_eq!(compose(1, false, true), LEFT_SHOULDER | LEFT);
+        assert_eq!(compose(-1, false, true), LEFT_SHOULDER | RIGHT);
+        assert_eq!(compose(1, true, true), LEFT_SHOULDER | RIGHT);
+        assert_eq!(compose(-1, true, true), LEFT_SHOULDER | LEFT);
+        assert_eq!(
+            [
+                compose(1, false, true),
+                compose(0, false, true),
+                compose(1, false, true),
+            ],
+            [LEFT_SHOULDER | LEFT, LEFT_SHOULDER, LEFT_SHOULDER | LEFT]
+        );
+
+        // Outside the wheel, scrolling remains ordinary D-pad input.
+        assert_eq!(compose(1, false, false), LEFT);
+        assert_eq!(compose(-1, false, false), RIGHT);
+
+        // Shoulder scrolling remains available only through explicit opt-in.
+        let opt_in = radial_panels_enabled(None, Some(OsStr::new("yes")));
+        assert!(opt_in);
+        assert_eq!(wheel_scroll_buttons(1, true, opt_in), LEFT_SHOULDER);
+        assert_eq!(wheel_scroll_buttons(-1, true, opt_in), RIGHT_SHOULDER);
+        assert!(!radial_panels_enabled(None, Some(OsStr::new("off"))));
+        assert!(radial_panels_enabled(Some("1"), Some(OsStr::new("off"))));
+        assert!(!radial_panels_enabled(Some("0"), Some(OsStr::new("1"))));
     }
 
     #[test]
