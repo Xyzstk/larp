@@ -222,31 +222,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
-    let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: index as u32,
-        },
-    };
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     let buffer = &through.buffer;
-    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(buffer) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: *row,
-        },
-    };
-    let (common, read, written) = (
-        D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_COPY_SOURCE,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-    );
     // The timing run's slowest programs: what this copy moves.
     #[cfg(feature = "diagnostics")]
     if crate::host::timing_run()
@@ -280,6 +259,37 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
+    record_alias_copy(list, &through, from, to);
+    list.alias_refreshed(&to_copy, &from_copy, write_epoch);
+    list.keep(buffer);
+    true
+}
+
+fn record_alias_copy(list: &HostList, through: &Through, from: &ID3D12Resource, to: &ID3D12Resource) {
+    let buffer = &through.buffer;
+    let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: index as u32,
+        },
+    };
+    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: *row,
+        },
+    };
+    let (common, read, written) = (
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    // Raw list calls bypass the deferred RT barrier drain.
+    crate::barriers::flush(list);
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
@@ -298,9 +308,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
-    list.alias_refreshed(&to_copy, &from_copy, write_epoch);
-    list.keep(buffer);
-    true
 }
 
 #[cfg(test)]
@@ -308,6 +315,40 @@ mod alias_layout_tests {
     use super::{alias_parts, through_fits};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn alias_flushes_pending_rt_before_buffer_transitions() {
+        use crate::host::pix_test_support::{MockListPixOp::*, mock_host_list, mock_resource};
+        use windows::core::Interface;
+
+        let (mut list, log) = mock_host_list();
+        list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        let through = super::Through {
+            buffer: mock_resource(),
+            written: Default::default(),
+            read: Default::default(),
+            // The mock records barriers but has no CopyTextureRegion slot.
+            parts: Vec::new(),
+        };
+        let buffer = through.buffer.as_raw() as usize;
+        let common = D3D12_RESOURCE_STATE_COMMON.0;
+        let dest = D3D12_RESOURCE_STATE_COPY_DEST.0;
+        let source = D3D12_RESOURCE_STATE_COPY_SOURCE.0;
+        crate::barriers::begin_rt(&list, false, [(1, 5)].into_iter());
+        let start = log.ops.lock().unwrap().len();
+        super::record_alias_copy(&list, &through, &mock_resource(), &mock_resource());
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        assert!(matches!(ops.get(start), Some(Global(_))), "{ops:?}");
+        assert_eq!(
+            &ops[start + 1..],
+            &[
+                Transition(buffer, common, dest),
+                Transition(buffer, dest, source),
+                Transition(buffer, source, common),
+            ]
+        );
+    }
 
     fn texture(
         format: DXGI_FORMAT,
