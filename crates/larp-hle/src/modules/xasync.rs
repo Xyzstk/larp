@@ -10,8 +10,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -33,6 +32,7 @@ pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
 pub const E_ILLEGAL_METHOD_CALL: HRESULT = 0x8000_000E_u32 as i32;
+const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 const WORK: u32 = 0;
@@ -477,7 +477,7 @@ impl Port {
 }
 
 enum PoolWork {
-    /// A task submitted directly to a `ThreadPool` port, or a canceled delayed task.
+    /// A task submitted directly to a `ThreadPool` port.
     Task(ScheduledTask),
     /// A due delayed delivery whose execution runs title code (`Immediate` port or monitors).
     Delayed(DelayedDelivery),
@@ -489,66 +489,123 @@ enum PoolWork {
     },
 }
 
-/// The thread pool behind thread-pool ports and offloaded delayed deliveries:
-/// idle workers are reused, and a new one starts whenever more items wait than
-/// workers idle, so a callback that blocks on another never starves it. Workers
-/// stay for reuse.
+// Limit speculative starts while workers are available. At zero availability,
+// push_with and work may exceed this limit to unblock synchronous callbacks.
+// Idle workers retire after IDLE_TIMEOUT, leaving at least one worker.
+const MAX_WORKERS: usize = 32;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct PoolState {
+    queue: VecDeque<PoolWork>,
+    workers: usize,
+    // Includes threads started but not yet inside work().
+    available: usize,
+}
+
 struct Pool {
-    /// Queued work items and the number of idle workers.
-    state: Mutex<(VecDeque<PoolWork>, usize)>,
+    state: Mutex<PoolState>,
     ready: Condvar,
 }
 
-static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
-    ready: Condvar::new(),
-};
+static POOL: Pool = Pool::new();
 
 impl Pool {
-    fn wake_or_spawn(&'static self, need_worker: bool) {
-        if need_worker {
-            if let Err(err) = std::thread::Builder::new()
-                .name("xasync-worker".into())
-                .spawn(move || {
-                    larp_tracy::thread_name("xasync: worker");
-                    super::placement::title_thread();
-                    self.work()
-                })
-            {
-                panic!("xasync: failed to start pool worker thread: {err}");
-            }
-        } else {
-            self.ready.notify_one();
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                workers: 0,
+                available: 0,
+            }),
+            ready: Condvar::new(),
         }
     }
 
-    fn enqueue(&'static self, work: PoolWork) {
+    fn spawn(&'static self) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name("xasync-worker".into())
+            .spawn(move || {
+                larp_tracy::thread_name("xasync: worker");
+                super::placement::title_thread();
+                self.work()
+            })
+            .map(drop)
+    }
+
+    fn start_worker(state: &mut PoolState, spawn: impl FnOnce() -> std::io::Result<()>) {
+        match spawn() {
+            Ok(()) => {
+                state.workers += 1;
+                state.available += 1;
+            }
+            Err(err) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| tracing::warn!("xasync: worker start failed ({err}), check available memory (said once)"));
+            }
+        }
+    }
+
+    // Check initial worker availability before accepting a delayed delivery.
+    // The timer cannot return a failure to the submitter once it is due.
+    fn ensure_worker(&'static self) -> Result<(), HRESULT> {
         let mut state = lock(&self.state);
-        state.0.push_back(work);
-        let need_worker = state.0.len() > state.1;
+        if state.workers == 0 {
+            Self::start_worker(&mut state, || self.spawn());
+        }
+        (state.workers != 0).then_some(()).ok_or(E_OUTOFMEMORY)
+    }
+
+    fn push(&'static self, work: PoolWork) -> Result<(), PoolWork> {
+        self.push_with(work, || self.spawn())
+    }
+
+    fn push_with(
+        &self,
+        work: PoolWork,
+        spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), PoolWork> {
+        let mut state = lock(&self.state);
+        if matches!(&work, PoolWork::Task(task) if task.is_canceled()) {
+            return Err(work);
+        }
+        // Publish the first worker and the work together. No producer can
+        // succeed on the strength of a spawn that subsequently fails.
+        // When all workers are busy, a callback may be waiting for this work.
+        let can_grow = state.workers < MAX_WORKERS || state.available == 0;
+        if state.queue.len() >= state.available && can_grow {
+            Self::start_worker(&mut state, spawn);
+            if state.workers == 0 {
+                return Err(work);
+            }
+        }
+        state.queue.push_back(work);
         drop(state);
-        self.wake_or_spawn(need_worker);
+        self.ready.notify_one();
+        Ok(())
     }
 
     fn submit(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
-        let mut state = lock(&self.state);
-        if task.is_canceled() {
-            return Err(task);
+        match self.push(PoolWork::Task(task)) {
+            Err(PoolWork::Task(task)) => Err(task),
+            _ => Ok(()),
         }
-        state.0.push_back(PoolWork::Task(task));
-        let need_worker = state.0.len() > state.1;
-        drop(state);
-        self.wake_or_spawn(need_worker);
-        Ok(())
+    }
+
+    // Delivery is best effort if the last worker unwinds after ensure_worker()
+    // and the OS refuses a replacement. Never run callbacks on the timer thread.
+    fn enqueue(&'static self, work: PoolWork) {
+        if self.push(work).is_err() {
+            tracing::error!("xasync: lost worker for an accepted delivery, check available memory");
+        }
     }
 
     fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
         let mut removed = Vec::new();
         {
             let mut state = lock(&self.state);
-            let len = state.0.len();
+            let len = state.queue.len();
             for _ in 0..len {
-                if let Some(item) = state.0.pop_front() {
+                if let Some(item) = state.queue.pop_front() {
                     let matches = match &item {
                         PoolWork::Task(task) => task.belongs_to(accounting),
                         PoolWork::Delayed(delivery) => delivery.scheduled.belongs_to(accounting),
@@ -557,7 +614,7 @@ impl Pool {
                     if matches {
                         removed.push(item);
                     } else {
-                        state.0.push_back(item);
+                        state.queue.push_back(item);
                     }
                 }
             }
@@ -573,30 +630,65 @@ impl Pool {
             .collect()
     }
 
-    fn work(&self) {
+    fn run(item: PoolWork) {
+        match item {
+            PoolWork::Task(task) => {
+                let canceled = task.is_canceled();
+                task.run(canceled);
+            }
+            PoolWork::Delayed(delivery) => deliver_delayed_on_worker(delivery),
+            PoolWork::Monitors {
+                queue,
+                port,
+                monitors,
+            } => queue.invoke_monitors(port, monitors),
+        }
+    }
+
+    fn worker_unwound(state: &mut PoolState, spawn: impl FnOnce() -> std::io::Result<()>) {
+        state.workers -= 1;
+        if state.available == 0 && !state.queue.is_empty() {
+            Self::start_worker(state, spawn);
+        }
+    }
+
+    fn work(&'static self) {
+        struct Busy(&'static Pool);
+        impl Drop for Busy {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let mut state = lock(&self.0.state);
+                    Pool::worker_unwound(&mut state, || self.0.spawn());
+                }
+            }
+        }
         let mut state = lock(&self.state);
         loop {
-            while state.0.is_empty() {
-                state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
-            }
-            let item = state.0.pop_front();
-            drop(state);
-            match item {
-                Some(PoolWork::Task(task)) => {
-                    let canceled = task.is_canceled();
-                    task.run(canceled);
+            while state.queue.is_empty() {
+                let (guard, timeout) = self
+                    .ready
+                    .wait_timeout(state, IDLE_TIMEOUT)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                if timeout.timed_out() && state.workers > 1 && state.queue.is_empty() {
+                    state.workers -= 1;
+                    state.available -= 1;
+                    return;
                 }
-                Some(PoolWork::Delayed(delivery)) => deliver_delayed_on_worker(delivery),
-                Some(PoolWork::Monitors {
-                    queue,
-                    port,
-                    monitors,
-                }) => queue.invoke_monitors(port, monitors),
-                None => {}
             }
+            state.available -= 1;
+            let item = state.queue.pop_front().expect("queue checked under lock");
+            // The last available worker may block on an already queued callback.
+            // Allow overflow here too, without waiting for another submission.
+            if state.available == 0 && !state.queue.is_empty() {
+                Self::start_worker(&mut state, || self.spawn());
+            }
+            drop(state);
+            let busy = Busy(self);
+            Self::run(item);
+            drop(busy);
             state = lock(&self.state);
+            state.available += 1;
         }
     }
 }
@@ -617,31 +709,7 @@ fn deadline_after(now: Instant, delay: Duration) -> Instant {
     })
 }
 
-struct TimerEntry<T> {
-    deadline: Instant,
-    seq: u64,
-    item: T,
-}
-
-impl<T> PartialEq for TimerEntry<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline && self.seq == other.seq
-    }
-}
-
-impl<T> Eq for TimerEntry<T> {}
-
-impl<T> PartialOrd for TimerEntry<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T> Ord for TimerEntry<T> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.deadline, self.seq).cmp(&(other.deadline, other.seq))
-    }
-}
+type TimerKey = (Instant, u64);
 
 enum ScheduleError<T> {
     Closed(T),
@@ -649,7 +717,8 @@ enum ScheduleError<T> {
 }
 
 struct TimerState<T> {
-    heap: BinaryHeap<Reverse<TimerEntry<T>>>,
+    deadlines: BTreeMap<TimerKey, (usize, T)>,
+    by_queue: BTreeMap<usize, BTreeSet<TimerKey>>,
     next_seq: u64,
     worker_running: bool,
     #[cfg(test)]
@@ -665,7 +734,8 @@ struct TimerState<T> {
 impl<T> TimerState<T> {
     const fn new() -> Self {
         Self {
-            heap: BinaryHeap::new(),
+            deadlines: BTreeMap::new(),
+            by_queue: BTreeMap::new(),
             next_seq: 0,
             worker_running: false,
             #[cfg(test)]
@@ -739,24 +809,30 @@ impl<T: Send + 'static> TimerHandle<T> {
             if state.shutdown {
                 break;
             }
-            let Some(Reverse(top)) = state.heap.peek() else {
+            let Some((&(deadline, _), _)) = state.deadlines.first_key_value() else {
                 state = timer.ready.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
-            match top.deadline.checked_duration_since(Instant::now()) {
+            match deadline.checked_duration_since(Instant::now()) {
                 None | Some(Duration::ZERO) => {
-                    let Reverse(entry) = state.heap.pop().expect("peeked above");
+                    let (key, (owner, item)) = state.deadlines.pop_first().expect("peeked above");
+                    if let Some(keys) = state.by_queue.get_mut(&owner) {
+                        keys.remove(&key);
+                        if keys.is_empty() {
+                            state.by_queue.remove(&owner);
+                        }
+                    }
                     // Drop the queue lock before dispatching so callbacks or
                     // downstream queues can re-entrantly schedule or terminate
                     // without deadlocking.
                     drop(state);
-                    (timer.dispatch)(entry.item);
+                    (timer.dispatch)(item);
                     state = lock(&timer.state);
                 }
                 Some(remaining) => {
                     #[cfg(test)]
-                    for Reverse(entry) in state.heap.iter() {
-                        (timer.on_wait)(&entry.item);
+                    for (_, item) in state.deadlines.values() {
+                        (timer.on_wait)(item);
                     }
                     let (guard, _) = timer
                         .ready
@@ -781,7 +857,7 @@ impl<T: Send + 'static> Drop for WorkerExit<T> {
             #[cfg(not(test))]
             let stopped = false;
 
-            if !stopped && !state.heap.is_empty() {
+            if !stopped && !state.deadlines.is_empty() {
                 // Keep `worker_running` reserved across the spawn outside the lock
                 // so concurrent submissions do not spawn a duplicate timer thread.
                 state.worker_running = true;
@@ -843,6 +919,7 @@ impl<T> DelayTimer<T> {
         &self,
         deadline: Instant,
         item: T,
+        owner: usize,
         is_open: impl FnOnce(&T) -> bool,
         spawn_worker: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<()>>,
     ) -> Result<(), ScheduleError<T>> {
@@ -869,14 +946,11 @@ impl<T> DelayTimer<T> {
                 }
             }
         }
-        let prev_earliest = state.heap.peek().map(|Reverse(e)| e.deadline);
-        let seq = state.next_seq;
+        let prev_earliest = state.deadlines.first_key_value().map(|(key, _)| key.0);
+        let key = (deadline, state.next_seq);
         state.next_seq = state.next_seq.wrapping_add(1);
-        state.heap.push(Reverse(TimerEntry {
-            deadline,
-            seq,
-            item,
-        }));
+        state.deadlines.insert(key, (owner, item));
+        state.by_queue.entry(owner).or_default().insert(key);
         let should_wake = prev_earliest.is_none_or(|earliest| deadline < earliest);
         drop(state);
         if should_wake {
@@ -889,12 +963,13 @@ impl<T> DelayTimer<T> {
         &'static self,
         deadline: Instant,
         item: T,
+        owner: usize,
         is_open: impl FnOnce(&T) -> bool,
     ) -> Result<(), ScheduleError<T>>
     where
         T: Send + 'static,
     {
-        self.schedule_inner(deadline, item, is_open, move || {
+        self.schedule_inner(deadline, item, owner, is_open, move || {
             TimerHandle::Static(self).spawn_worker()
         })
     }
@@ -909,7 +984,7 @@ impl<T> DelayTimer<T> {
         T: Send + 'static,
     {
         let worker = Arc::clone(self);
-        self.schedule_inner(deadline, item, |_| true, move || {
+        self.schedule_inner(deadline, item, 0, |_| true, move || {
             TimerHandle::Arc(worker).spawn_worker()
         })
     }
@@ -942,31 +1017,19 @@ impl<T> DelayTimer<T> {
         }
     }
 
-    /// Removes and returns every pending item matching `pred` in `(deadline, seq)` order.
-    fn drain_matching(&self, mut pred: impl FnMut(&T) -> bool) -> Vec<T> {
+    /// Only touch deadlines owned by this queue, in deadline/FIFO order.
+    fn drain_for(&self, owner: usize) -> Vec<T> {
         let mut state = lock(&self.state);
-        if state.heap.is_empty() {
+        let Some(keys) = state.by_queue.remove(&owner) else {
             return Vec::new();
-        }
-        let old = std::mem::take(&mut state.heap);
-        let mut removed = Vec::new();
-        let mut kept = Vec::new();
-        for Reverse(entry) in old.into_vec() {
-            if pred(&entry.item) {
-                removed.push(entry);
-            } else {
-                kept.push(Reverse(entry));
-            }
-        }
-        state.heap = BinaryHeap::from(kept);
-        let any_removed = !removed.is_empty();
-        // Release `state` before waking the timer thread or dropping/sorting items.
+        };
+        let removed = keys
+            .into_iter()
+            .filter_map(|key| state.deadlines.remove(&key).map(|(_, item)| item))
+            .collect();
         drop(state);
-        if any_removed {
-            self.ready.notify_one();
-        }
-        removed.sort_unstable_by_key(|e| (e.deadline, e.seq));
-        removed.into_iter().map(|e| e.item).collect()
+        self.ready.notify_one();
+        removed
     }
 }
 
@@ -1016,7 +1079,11 @@ fn deliver_delayed(delivery: DelayedDelivery) {
                 });
             }
         }
-        Err(scheduled) => POOL.enqueue(PoolWork::Task(scheduled)),
+        Err(scheduled) => POOL.enqueue(PoolWork::Delayed(DelayedDelivery {
+            queue,
+            port,
+            scheduled,
+        })),
     }
 }
 
@@ -1084,17 +1151,27 @@ impl Queue {
         let scheduled = ScheduledTask { task, work };
         if delay_ms == 0 {
             if let Err(scheduled) = self.deliver(port, scheduled) {
-                drop(scheduled);
-                return E_ABORT;
+                return if scheduled.is_canceled() {
+                    E_ABORT
+                } else {
+                    E_OUTOFMEMORY
+                };
             }
         } else {
+            if let Err(hr) = POOL.ensure_worker() {
+                return hr;
+            }
             let deadline = deadline_after(Instant::now(), Duration::from_millis(delay_ms.into()));
             let delivery = DelayedDelivery {
                 queue: Arc::clone(self),
                 port,
                 scheduled,
             };
-            match DELAY_TIMER.schedule_static(deadline, delivery, |d| !d.scheduled.is_canceled()) {
+            // ScheduledTask retains the accounting token until removal.
+            let owner = Arc::as_ptr(&self.accounting) as usize;
+            match DELAY_TIMER
+                .schedule_static(deadline, delivery, owner, |d| !d.scheduled.is_canceled())
+            {
                 Ok(()) => {}
                 Err(ScheduleError::Closed(delivery)) => {
                     drop(delivery);
@@ -1109,7 +1186,7 @@ impl Queue {
         S_OK
     }
 
-    /// Delivers `task` unless the queue was terminated; returns `Err(task)` if terminated.
+    /// Returns the task if terminated or no worker could start.
     fn deliver(self: &Arc<Self>, port: u32, task: ScheduledTask) -> Result<(), ScheduledTask> {
         self.ports[port as usize].submit(task)?;
         // Copied out: a monitor may unregister itself.
@@ -1131,7 +1208,7 @@ impl Queue {
         // Drain delayed entries before ports and `POOL` so an entry already
         // popped by the timer worker and delivered during this call is still
         // caught in its destination port or `POOL`.
-        let delayed = DELAY_TIMER.drain_matching(|d| d.scheduled.belongs_to(&self.accounting));
+        let delayed = DELAY_TIMER.drain_for(Arc::as_ptr(&self.accounting) as usize);
         pending.extend(delayed.into_iter().map(|d| d.scheduled));
         for port in &self.ports {
             pending.extend(port.drain_for(&self.accounting));
@@ -2295,6 +2372,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unwinding_worker_is_replaced_when_remaining_workers_are_busy() {
+        let mut state = PoolState {
+            workers: 2,
+            available: 0,
+            queue: VecDeque::from([PoolWork::Monitors {
+                queue: Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]),
+                port: WORK,
+                monitors: Vec::new(),
+            }]),
+        };
+        Pool::worker_unwound(&mut state, || Ok(()));
+        assert_eq!((state.workers, state.available), (2, 1));
+        assert_eq!(state.queue.len(), 1);
+    }
+
+    #[test]
+    fn worker_reservations_bound_bursts_and_survive_spawn_failure() {
+        let pool = Pool::new();
+        let queue = Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]);
+        let work = || PoolWork::Monitors {
+            queue: queue.clone(),
+            port: WORK,
+            monitors: Vec::new(),
+        };
+        let fail = || Err(std::io::Error::other("no thread"));
+        assert!(pool.push_with(work(), fail).is_err());
+        assert!(lock(&pool.state).queue.is_empty());
+        assert!(pool.push_with(work(), || Ok(())).is_ok());
+        assert!(pool.push_with(work(), fail).is_ok());
+        for _ in 1..MAX_WORKERS {
+            assert!(pool.push_with(work(), || Ok(())).is_ok());
+        }
+        assert!(pool.push_with(work(), || panic!("worker cap")).is_ok());
+        {
+            let mut state = lock(&pool.state);
+            assert_eq!(state.workers, MAX_WORKERS);
+            assert_eq!(state.available, MAX_WORKERS);
+            assert_eq!(state.queue.len(), MAX_WORKERS + 2);
+            // Simulate every reserved worker taking a callback and blocking.
+            state.queue.drain(..MAX_WORKERS);
+            state.available = 0;
+        }
+        assert!(pool.push_with(work(), || Ok(())).is_ok());
+        let state = lock(&pool.state);
+        assert_eq!((state.workers, state.available), (MAX_WORKERS + 1, 1));
+    }
+
+    #[test]
+    fn timer_drain_keeps_other_owners_and_orders_equal_deadlines() {
+        let timer = DelayTimer::new(|_: u8| {}, |_| {});
+        lock(&timer.state).worker_running = true;
+        let now = Instant::now();
+        for (owner, item) in [(1, 3), (2, 2), (1, 1)] {
+            assert!(
+                timer
+                    .schedule_inner(now, item, owner, |_| true, || panic!("already running"))
+                    .is_ok()
+            );
+        }
+        assert_eq!(timer.drain_for(1), [3, 1]);
+        assert_eq!(timer.drain_for(2), [2]);
+        assert!(lock(&timer.state).deadlines.is_empty());
     }
 
     /// Returns once a thread's `XTaskQueueTerminate` has marked `handle`
@@ -4428,7 +4570,7 @@ mod tests {
         let now = Instant::now();
 
         // Hold worker 1 inside dispatch while queueing both the panicking item and
-        // a pending item so the heap is non-empty when the panic unwinds `WorkerExit`.
+        // a pending item so the timer is non-empty when the panic unwinds `WorkerExit`.
         assert!(
             timer
                 .schedule_arc(
