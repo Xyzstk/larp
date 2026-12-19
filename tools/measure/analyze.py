@@ -535,8 +535,8 @@ def _rejoin_wrapped_lines(text: str) -> list[str]:
     logical: list[str] = []
     previous = ""
     for physical in text.splitlines():
-        if (logical and physical.strip() and not _NEW_LOG_LINE_RE.match(physical)
-                and _is_gpu_or_adapter_line(logical[-1])
+        if (logical and _is_gpu_or_adapter_line(logical[-1]) and physical.strip()
+                and not _NEW_LOG_LINE_RE.match(physical)
                 and (len(previous) >= 79
                      or not _gpu_or_adapter_complete(logical[-1])
                      or any(marker in physical for marker in _CARD_CONTINUATION_MARKERS))):
