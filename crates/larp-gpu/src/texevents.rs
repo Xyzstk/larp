@@ -4238,11 +4238,46 @@ struct Objects {
     fed: crate::host::FastMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
     open: crate::host::FastMap<usize, Open>,
-    /// Each video player's set at its last write-back.
-    last_set: crate::host::FastMap<usize, u32>,
+    /// Monotonic insertion sequence for the diagnostics-only video-set cache.
+    last_set_sequence: u64,
+    /// Diagnostic-only cache used to avoid counting the same video set repeatedly.
+    last_set: crate::host::FastMap<usize, VideoSet>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: crate::host::FastMap<usize, Seen>,
+}
+
+
+const MAX_VIDEO_SETS: usize = 64;
+
+struct VideoSet {
+    set: Option<u32>,
+    sequence: u64,
+}
+
+impl Objects {
+    /// Tracks the most recent set for the diagnostics-only VIDEO_SAME_SET counter.
+    fn record_video_set(&mut self, player: usize, set: u32) -> bool {
+        self.last_set_sequence = self.last_set_sequence.wrapping_add(1);
+        let sequence = self.last_set_sequence;
+        let entry = self
+            .last_set
+            .entry(player)
+            .or_insert(VideoSet { set: None, sequence });
+        let same = entry.set == Some(set);
+        entry.set = Some(set);
+        entry.sequence = sequence;
+        if self.last_set.len() > MAX_VIDEO_SETS
+            && let Some(oldest) = self
+                .last_set
+                .iter()
+                .min_by_key(|(_, video)| video.sequence)
+                .map(|(&key, _)| key)
+        {
+            self.last_set.remove(&oldest);
+        }
+        same
+    }
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
@@ -4857,7 +4892,7 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
-    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
+    if with_objects(|o| o.record_video_set(player, set)) {
         add(VIDEO_SAME_SET, 1);
     }
     for &(plane, at) in planes {
@@ -7911,5 +7946,26 @@ mod upload_ahead_tests {
             q.active.take()
         };
         drop(active);
+    }
+}
+
+#[cfg(test)]
+mod video_set_cache_tests {
+    use super::{MAX_VIDEO_SETS, Objects};
+
+    #[test]
+    fn video_set_cache_is_bounded_and_evicts_the_least_recent_player() {
+        let mut objects = Objects::default();
+        for player in 0..MAX_VIDEO_SETS {
+            assert!(!objects.record_video_set(player, 1));
+        }
+        assert_eq!(objects.last_set.len(), MAX_VIDEO_SETS);
+        assert!(objects.record_video_set(0, 1));
+
+        assert!(!objects.record_video_set(MAX_VIDEO_SETS, 1));
+        assert_eq!(objects.last_set.len(), MAX_VIDEO_SETS);
+        assert!(objects.last_set.contains_key(&0));
+        assert!(!objects.last_set.contains_key(&1));
+        assert!(objects.last_set.contains_key(&MAX_VIDEO_SETS));
     }
 }
