@@ -11,7 +11,6 @@ import argparse
 import csv
 import json
 import math
-import statistics
 from pathlib import Path
 
 from frame_report import timestamp
@@ -116,9 +115,8 @@ def load_samples(path: Path) -> list[dict]:
     return samples
 
 
-def percentile(values: list[float], fraction: float) -> float:
-    """Linearly interpolate a percentile without adding a dependency."""
-    ordered = sorted(values)
+def percentile(ordered: list[float], fraction: float) -> float:
+    """Linearly interpolate a percentile of sorted values."""
     position = (len(ordered) - 1) * fraction
     lower = int(position)
     upper = min(lower + 1, len(ordered) - 1)
@@ -136,17 +134,21 @@ def summarize(samples: list[dict]) -> dict:
         coverage[field] = len(values)
         if not values:
             metrics[field] = None
-        elif field in ("available_physical_mb", "commit_headroom_mb"):
+            continue
+        values.sort()
+        middle = len(values) // 2
+        median = values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
+        if field in ("available_physical_mb", "commit_headroom_mb"):
             metrics[field] = {
-                "median": round(statistics.median(values), 2),
+                "median": round(median, 2),
                 "p05": round(percentile(values, 0.05), 2),
-                "min": round(min(values), 2),
+                "min": round(values[0], 2),
             }
         else:
             metrics[field] = {
-                "median": round(statistics.median(values), 2),
+                "median": round(median, 2),
                 "p95": round(percentile(values, 0.95), 2),
-                "max": round(max(values), 2),
+                "max": round(values[-1], 2),
             }
     return {
         "start": first.isoformat().replace("+00:00", "Z"),
