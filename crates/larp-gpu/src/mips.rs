@@ -1231,11 +1231,20 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: Vec<(usize, usize)> =
-        landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
+    // If even the rightmost candidate ends before the new range,
+    // no interval touches it and there is nothing to extract.
+    if landed.range(..=to).next_back().is_none_or(|(_, &end)| end < from) {
+        landed.insert(from, to);
+        return (to - from, false);
+    }
+    // Only the immediate predecessor can reach the left boundary.
+    let first = landed
+        .range(..from)
+        .next_back()
+        .filter(|&(_, &e)| e >= from)
+        .map_or(from, |(&s, _)| s);
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
-    for (s, e) in joined {
-        landed.remove(&s);
+    for (s, e) in landed.extract_if(first..=to, |_, _| true) {
         twice |= s < to && e > from;
         before += e - s;
         start = start.min(s);
@@ -1243,6 +1252,19 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
     }
     landed.insert(start, end);
     (end - start - before, twice)
+}
+
+#[test]
+fn cover_inserts_sparse_ranges_and_merges_exact_touch() {
+    let mut landed = BTreeMap::from([(0, 4), (16, 20)]);
+    assert_eq!(cover(&mut landed, 8, 12), (4, false));
+    assert_eq!(landed, BTreeMap::from([(0, 4), (8, 12), (16, 20)]));
+    assert_eq!(cover(&mut landed, 4, 8), (4, false));
+    assert_eq!(landed, BTreeMap::from([(0, 12), (16, 20)]));
+    assert_eq!(cover(&mut landed, 11, 17), (4, true));
+    assert_eq!(landed, BTreeMap::from([(0, 20)]));
+    assert_eq!(cover(&mut landed, 20, 24), (4, false));
+    assert_eq!(landed, BTreeMap::from([(0, 24)]));
 }
 
 /// A storage request into `into` ended, `ok` or failed (`larp_hle`
