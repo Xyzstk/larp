@@ -122,7 +122,18 @@ fn is_identity_manifest_name(name: &str) -> bool {
         && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn touch_modified(path: &Path) {
+fn touch_modified(dir: &Path, path: &Path) {
+    // Recency matters only relative to the other identities. A fixed
+    // time threshold could evict a just-used entry during rapid switches.
+    let Ok(ours) = std::fs::metadata(path).and_then(|m| m.modified()) else { return };
+    let Ok(mut entries) = std::fs::read_dir(dir) else { return };
+    if !entries.any(|entry| {
+        entry.ok().and_then(|e| other_identity_manifest_meta(&e, path.file_name()))
+            .and_then(|meta| meta.modified().ok())
+            .is_some_and(|other| other >= ours)
+    }) {
+        return;
+    }
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_modified(std::time::SystemTime::now());
     }
@@ -156,7 +167,7 @@ fn load_from_dir(dir: &Path, identity: &[u8; IDENTITY]) -> DiskManifest {
     match std::fs::read(&path) {
         Ok(bytes) => match decode_full(&bytes, identity) {
             Some((entries, facts)) => {
-                touch_modified(&path);
+                touch_modified(dir, &path);
                 DiskManifest { entries, facts, source: DiskSource::Identity }
             }
             None => empty_disk(DiskSource::Stale),
@@ -955,7 +966,7 @@ fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; SCOPE], [u8; 1
 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -981,7 +992,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
-fn hex16(text: &str) -> Option<[u8; 16]> {
+pub(super) fn hex16(text: &str) -> Option<[u8; 16]> {
     let digits = text.as_bytes();
     if digits.len() != 32 {
         return None;
@@ -2227,6 +2238,12 @@ mod tests {
         set_mtime(&id_1, base + std::time::Duration::from_secs(10));
         set_mtime(&id_2, base + std::time::Duration::from_secs(20));
         set_mtime(&id_3, base + std::time::Duration::from_secs(30));
+
+        // Reusing the newest identity cannot change the pruning order.
+        let newest = identity_path(&dir, &id_3);
+        let before = std::fs::metadata(&newest).unwrap().modified().unwrap();
+        assert_eq!(load_from_dir(&dir, &id_3).source, DiskSource::Identity);
+        assert_eq!(std::fs::metadata(&newest).unwrap().modified().unwrap(), before);
 
         // Loading id_1 refreshes its mtime so id_2 becomes the oldest.
         let bytes_1_before = std::fs::read(identity_path(&dir, &id_1)).unwrap();

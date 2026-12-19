@@ -388,6 +388,111 @@ fn cached_oom_on_a_healthy_device_retries_without_the_blob() {
 }
 
 #[test]
+fn verified_saves_exclude_other_savers_but_allow_warmup_during_publish() {
+    let scratch = Scratch::new();
+    let store = Arc::new(disk(&scratch.0, A));
+    let dir = store.entries.as_deref().unwrap();
+    write(dir, PSO, BLOB_A, false);
+    assert!(store.on_disk(PSO));
+
+    const SECOND: &str = "99999999999999999999999999999999";
+    write(dir, SECOND, BLOB_B, false);
+    let (ready, updated) = channel();
+    let (done, saved) = channel();
+    let other = store.clone();
+    store.save_verified_with(|path, bytes| {
+        std::thread::spawn(move || {
+            assert!(matches!(other.save_lock.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            assert!(other.on_disk(SECOND));
+            ready.send(()).unwrap();
+            done.send(other.save_verified()).unwrap();
+        });
+        updated.recv_timeout(HANG_GUARD).unwrap();
+        super::super::manifest::write_whole(path, bytes)
+    }).unwrap();
+    saved.recv_timeout(HANG_GUARD).unwrap().unwrap();
+    let latest = Verified::load(dir);
+    assert_eq!(latest.entries.len(), 2);
+    assert!(latest.entries.contains_key(&[0x99; 16]));
+}
+
+#[test]
+fn verified_index_preserves_the_last_readable_snapshot_on_overflow() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.as_deref().unwrap();
+    // 16 MiB holds 524,288 32-byte blocks, including the final digest.
+    const LIMIT: u128 = 524_287;
+    let index = store.verified.get_or_init(|| Mutex::new(Verified {
+        entries: (0..LIMIT).map(|key| (key.to_le_bytes(), [7; 16])).collect(),
+        dirty: true,
+    }));
+    store.save_verified().unwrap();
+    let path = dir.join(VERIFIED_FILE);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 16 << 20);
+    assert_eq!(Verified::load(dir).entries.len(), LIMIT as usize);
+
+    {
+        let mut verified = index.lock().unwrap();
+        verified.entries.insert(LIMIT.to_le_bytes(), [8; 16]);
+        verified.dirty = true;
+    }
+    store.save_verified().unwrap();
+    assert_eq!(fs::metadata(path).unwrap().len(), 16 << 20);
+    let saved = Verified::load(dir);
+    assert_eq!(saved.entries.len(), LIMIT as usize);
+    assert!(!saved.entries.contains_key(&LIMIT.to_le_bytes()));
+}
+
+#[test]
+fn verified_index_rebuilds_after_checksum_damage() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.as_deref().unwrap();
+    write(dir, PSO, BLOB_A, false);
+    assert!(store.on_disk(PSO));
+    store.save_verified().unwrap();
+    let path = dir.join(VERIFIED_FILE);
+    let original = fs::read(&path).unwrap();
+    let mut broken = original.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(&path, broken).unwrap();
+
+    let rebuilding = disk(&scratch.0, A);
+    assert!(rebuilding.on_disk(PSO));
+    assert!(rebuilding.verified.get().unwrap().lock().unwrap().dirty);
+    rebuilding.save_verified().unwrap();
+    assert_eq!(fs::read(path).unwrap(), original);
+    let reopened = disk(&scratch.0, A);
+    assert!(reopened.on_disk(PSO));
+    assert!(!reopened.verified.get().unwrap().lock().unwrap().dirty);
+}
+
+#[test]
+fn warm_verification_index_is_scoped_and_torn_data_is_ignored() {
+    let scratch = Scratch::new();
+    let a = disk(&scratch.0, A);
+    let b = disk(&scratch.0, WindowsIdentity { driver: 20, ..A });
+    let dir = a.entries.as_deref().unwrap();
+    write(dir, PSO, BLOB_A, false);
+    assert!(a.on_disk(PSO));
+    a.save_verified().unwrap();
+    assert_eq!(Verified::load(dir).entries.len(), 1);
+    assert!(Verified::load(b.entries.as_deref().unwrap()).entries.is_empty());
+    assert!(!b.on_disk(PSO));
+    let reopened = disk(&scratch.0, A);
+    assert!(reopened.on_disk(PSO));
+    assert!(!reopened.verified.get().unwrap().lock().unwrap().dirty);
+    fs::write(dir.join(VERIFIED_FILE), b"torn").unwrap();
+    assert!(Verified::load(dir).entries.is_empty());
+    let reopened = disk(&scratch.0, A);
+    assert!(reopened.on_disk(PSO));
+    assert!(reopened.verified.get().unwrap().lock().unwrap().dirty);
+    fs::write(entry(&reopened), b"damaged entry with a different length and no valid header").unwrap();
+    assert!(!reopened.on_disk(PSO));
+}
+
+#[test]
 fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     let scratch = Scratch::new();
     let driver = Driver::default();
@@ -405,10 +510,10 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     broken[HEADER] ^= 1;
     fs::write(&path, broken).unwrap();
     assert!(
-        a.on_disk(PSO),
-        "prewarm stat still sees a file of the expected size"
+        !a.on_disk(PSO),
+        "warmup must reject same-length damage before the first draw"
     );
-    driver.request(&a, BLOB_A, false);
+    assert!(!driver.request(&a, BLOB_A, true));
     driver.assert_calls(&[Call::Compiled]); // The failed checksum stopped the driver call.
     await_persistence(&a, BLOB_A);
     drop(a);

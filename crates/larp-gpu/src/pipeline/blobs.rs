@@ -121,6 +121,11 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    // Warmup hints belong to this exact store. Driver loads always verify
+    // the bytes again, regardless of the index.
+    verified: OnceLock<Mutex<Verified>>,
+    // Lock order: save_lock, then verified. Only savers take save_lock.
+    save_lock: Mutex<()>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -209,16 +214,134 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self {
+            entries,
+            verified: OnceLock::new(),
+            save_lock: Mutex::new(()),
+            pending: Arc::default(),
+            retained: Mutex::default(),
+            retained_cap,
+        }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+        let Some(dir) = &self.entries else { return false };
+        let path = path_of(dir, name);
+        let Ok(meta) = path.metadata() else { return false };
+        if !meta.is_file() || meta.len() <= HEADER as u64 {
+            return false;
+        }
+        let stamp = verified_stamp(name, &meta);
+        let index = self.verified.get_or_init(|| Mutex::new(Verified::load(dir)));
+        if let Some((key, stamp)) = stamp
+            && index.lock().unwrap_or_else(|e| e.into_inner()).entries.get(&key) == Some(&stamp)
+        {
+            return true;
+        }
+
+        // Warm workers verify an unconfirmed file without materializing a
+        // second copy of the blob or holding the store lock across I/O.
+        let Ok(file) = std::fs::File::open(path) else { return false };
+        let Ok(opened) = file.metadata() else { return false };
+        if opened.len() <= HEADER as u64 || !verified_file(file, opened.len()) {
+            return false;
+        }
+        if let Some((key, stamp)) = verified_stamp(name, &opened) {
+            let mut verified = index.lock().unwrap_or_else(|e| e.into_inner());
+            verified.entries.insert(key, stamp);
+            verified.dirty = true;
+        }
+        true
+    }
+
+    fn save_verified(&self) -> std::io::Result<()> {
+        self.save_verified_with(super::manifest::write_whole)
+    }
+
+    fn save_verified_with(
+        &self,
+        write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let (Some(dir), Some(index)) = (&self.entries, self.verified.get()) else { return Ok(()) };
+        // The writer and preload_done can race. Serialize from snapshot to
+        // rename so an older snapshot cannot replace a newer one.
+        let _save = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = {
+            let mut verified = index.lock().unwrap_or_else(|e| e.into_inner());
+            if !verified.dirty {
+                return Ok(());
+            }
+            verified.dirty = false;
+            let count = verified.entries.len();
+            if count > Verified::MAX_RECORDS {
+                drop(verified);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!(
+                    entries = count, max_entries = Verified::MAX_RECORDS,
+                    "pipeline blobs: verification index too large to save, unlisted blobs will be checked again (said once)"
+                ));
+                return Ok(());
+            }
+            verified.entries.iter().map(|(&key, &stamp)| (key, stamp)).collect::<Vec<_>>()
+        };
+        entries.sort_unstable();
+        let mut bytes = Vec::new();
+        for (key, stamp) in entries {
+            bytes.extend_from_slice(&key);
+            bytes.extend_from_slice(&stamp);
+        }
+        bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+        write(&dir.join(VERIFIED_FILE), &bytes).inspect_err(|_| {
+            index.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
         })
+    }
+}
+
+// One optional index per scoped directory. A missing or torn index
+// merely causes the warm workers to verify files again.
+const VERIFIED_FILE: &str = "verified-blobs-v1.bin";
+type Stamp = [u8; 16];
+
+fn verified_stamp(name: &str, meta: &std::fs::Metadata) -> Option<([u8; 16], Stamp)> {
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let nanos = u64::try_from(modified.as_nanos()).ok()?;
+    let mut stamp = [0; 16];
+    stamp[..8].copy_from_slice(&meta.len().to_le_bytes());
+    stamp[8..].copy_from_slice(&nanos.to_le_bytes());
+    Some((super::manifest::hex16(name)?, stamp))
+}
+
+#[derive(Default)]
+struct Verified {
+    entries: HashMap<[u8; 16], Stamp>,
+    dirty: bool,
+}
+
+impl Verified {
+    const RECORD: usize = 16 + size_of::<Stamp>();
+    const MAX_BYTES: usize = 16 << 20;
+    const MAX_RECORDS: usize = (Self::MAX_BYTES - blake3::OUT_LEN) / Self::RECORD;
+
+    fn load(dir: &Path) -> Self {
+        let path = dir.join(VERIFIED_FILE);
+        if !path.metadata().is_ok_and(|m| m.is_file() && m.len() <= Self::MAX_BYTES as u64) {
+            return Self::default();
+        }
+        let Ok(bytes) = std::fs::read(path) else { return Self::default() };
+        let Some(len) = bytes.len().checked_sub(blake3::OUT_LEN) else { return Self::default() };
+        let (records, digest) = bytes.split_at(len);
+        if !len.is_multiple_of(Self::RECORD) || blake3::hash(records).as_bytes() != digest {
+            return Self::default();
+        }
+        let mut index = Self::default();
+        for record in records.chunks_exact(Self::RECORD) {
+            let (key, stamp) = record.split_at(16);
+            index.entries.insert(key.try_into().expect("16-byte key"), stamp.try_into().expect("fixed record"));
+        }
+        index
     }
 }
 
@@ -355,6 +478,12 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    if let Some(store) = store()
+        && let Err(error) = store.save_verified()
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(%error, "pipeline blobs: verification index not saved, entries will be checked again (said once)"));
+    }
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -575,10 +704,24 @@ const WRITE_BUF_MAX: usize = 4 << 20;
 const WRITE_BUF_TRIM_TO: usize = 1 << 20;
 
 fn header(blob: &[u8]) -> [u8; HEADER] {
+    digest_header(blob.len() as u64, blake3::hash(blob))
+}
+
+fn verified_file(mut file: std::fs::File, len: u64) -> bool {
+    use std::io::Read;
+    let mut stored = [0; HEADER];
+    let mut hash = blake3::Hasher::new();
+    file.read_exact(&mut stored).is_ok()
+        && hash.update_reader(file).is_ok()
+        && hash.count() == len - HEADER as u64
+        && stored == digest_header(hash.count(), hash.finalize())
+}
+
+fn digest_header(len: u64, hash: blake3::Hash) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
     header[..8].copy_from_slice(TAG);
-    header[8..16].copy_from_slice(&(blob.len() as u64).to_le_bytes());
-    header[16..].copy_from_slice(&blake3::hash(blob).as_bytes()[..16]);
+    header[8..16].copy_from_slice(&len.to_le_bytes());
+    header[16..].copy_from_slice(&hash.as_bytes()[..16]);
     header
 }
 
@@ -688,10 +831,7 @@ fn read(store: &Store, name: &str) -> Found {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
-            let whole = bytes.len() > HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
+            let whole = bytes.len() > HEADER && bytes[..HEADER] == header(&bytes[HEADER..]);
             if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
         }
     };
