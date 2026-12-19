@@ -162,33 +162,36 @@ def _metric_columns(fieldnames: list[str]) -> dict[str, str]:
     return found
 
 
+def _pdh_records(reader, fieldnames):
+    for line_number, values in enumerate(reader, start=2):
+        if not values or not any(value.strip() for value in values):
+            continue
+        if len(values) != len(fieldnames):
+            raise ValueError(
+                f"PDH CSV row {line_number} has {len(values)} fields; expected {len(fieldnames)}"
+            )
+        yield line_number, values[0], dict(zip(fieldnames[1:], values[1:]))
+
+
 def load_memory_samples(
     path: Path, assume_timezone: timezone | None = None
 ) -> list[dict]:
     """Read sample_memory.py, ordinary timestamped, or standard PDH CSV data."""
     text = read_text(path)
     pdh = text.lstrip("\ufeff").startswith('"(PDH-CSV')
-    records: list[tuple[str, dict, timezone | None]] = []
+    zone = assume_timezone
     if pdh:
-        rows = list(csv.reader(io.StringIO(text)))
-        if not rows or len(rows[0]) < 2:
+        reader = csv.reader(io.StringIO(text))
+        header = next(reader, ())
+        if len(header) < 2:
             raise ValueError("PDH CSV has no counter header")
-        header = rows[0]
         fieldnames = ["timestamp", *header[1:]]
-        zone = assume_timezone
         if zone is None:
             # PDH stores Windows TIME_ZONE_INFORMATION.Bias (UTC minus local).
             match = re.search(r"\((-?\d{1,4})\)\s*$", header[0])
             if match:
                 zone = timezone(timedelta(minutes=-int(match.group(1))))
-        for line_number, values in enumerate(rows[1:], start=2):
-            if not values or not any(value.strip() for value in values):
-                continue
-            if len(values) != len(fieldnames):
-                raise ValueError(
-                    f"PDH CSV row {line_number} has {len(values)} fields; expected {len(fieldnames)}"
-                )
-            records.append((values[0], dict(zip(fieldnames[1:], values[1:])), zone))
+        records = _pdh_records(reader, fieldnames)
     else:
         reader = csv.DictReader(io.StringIO(text))
         if not reader.fieldnames:
@@ -206,10 +209,10 @@ def load_memory_samples(
         )
         if timestamp_column is None:
             raise ValueError("memory CSV needs timestamp_utc, timestamp, datetime, or time")
-        records = [
-            (row.get(timestamp_column, ""), row, assume_timezone)
-            for row in reader
-        ]
+        records = (
+            (line_number, row.get(timestamp_column, ""), row)
+            for line_number, row in enumerate(reader, start=2)
+        )
 
     metric_columns = _metric_columns(fieldnames)
     if not metric_columns:
@@ -221,7 +224,7 @@ def load_memory_samples(
         raise ValueError("memory CSV has no recognized memory counters")
     counter_names = {name: _counter_leaf(name) for name in fieldnames}
     samples: list[dict] = []
-    for line_number, (raw_timestamp, row, zone) in enumerate(records, start=2):
+    for line_number, raw_timestamp, row in records:
         if not raw_timestamp:
             continue
         timestamp = parse_timestamp(raw_timestamp, zone)

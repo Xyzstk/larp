@@ -62,6 +62,18 @@ class MemoryCorrelationTests(unittest.TestCase):
         self.assertEqual(rows[0]["process_private_working_set_bytes"], 524288)
         self.assertEqual(rows[0]["commit_used_bytes"], 8388608)
 
+    def test_pdh_invalid_value_keeps_its_row_number_after_blank_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "perfmon.csv"
+            path.write_text(
+                '"(PDH-CSV 4.0) (UTC)(0)","Memory\\Committed Bytes"\n'
+                '\n'
+                '"12/07/2026 22:00:00","bad"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "CSV row 3"):
+                MODULE.load_memory_samples(path)
+
     def test_correlator_uses_nearest_sample_and_rejects_stale_matches(self):
         base = MODULE.parse_timestamp("2026-12-07T19:00:00Z")
         samples = [
