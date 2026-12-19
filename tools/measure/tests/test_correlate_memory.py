@@ -138,6 +138,18 @@ class MemoryCorrelationTests(unittest.TestCase):
         self.assertIsNone(summary["peak_process_private_mib"])
         self.assertIsNone(summary["peak_pages_input_per_sec"])
 
+    def test_summary_extrema_ignore_nonfinite_and_use_fault_endpoints(self):
+        rows = [
+            {"commit_used_bytes": 4 * (1 << 20), "process_page_faults": 15},
+            {"commit_used_bytes": float("inf"), "process_page_faults": 90},
+            {"commit_used_bytes": float("nan"), "process_page_faults": float("nan")},
+            {"commit_used_bytes": 2 * (1 << 20), "process_page_faults": 22},
+        ]
+        summary = MODULE.summarize(rows)
+        self.assertEqual(summary["peak_system_commit_mib"], 4.0)
+        self.assertEqual(summary["process_page_faults_delta"], 7)
+        self.assertIsNone(MODULE.summarize(rows[:1])["process_page_faults_delta"])
+
     def test_report_is_json_serializable_and_includes_window(self):
         timestamp = MODULE.parse_timestamp("2026-12-07T19:00:00Z")
         report = MODULE.correlate(

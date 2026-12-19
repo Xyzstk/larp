@@ -348,22 +348,26 @@ def _mib(value: float | None) -> float | None:
 
 def summarize(samples: list[dict]) -> dict:
     """Summarize only counters that were actually available."""
-    def values(key: str) -> list[float]:
-        return [
-            float(sample[key])
-            for sample in samples
-            if isinstance(sample.get(key), (int, float)) and math.isfinite(sample[key])
-        ]
+    def values(key: str):
+        for sample in samples:
+            value = sample.get(key)
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                yield float(value)
 
     def peak_mib(key: str) -> float | None:
-        found = values(key)
-        return _mib(max(found)) if found else None
+        return _mib(max(values(key), default=None))
 
     def floor_mib(key: str) -> float | None:
-        found = values(key)
-        return _mib(min(found)) if found else None
+        return _mib(min(values(key), default=None))
 
     faults = values("process_page_faults")
+    first_faults = next(faults, None)
+    last_faults = None
+    for last_faults in faults:
+        pass
+    fault_delta = (
+        int(last_faults - first_faults) if first_faults is not None and last_faults is not None else None
+    )
     return {
         "peak_process_private_mib": peak_mib("process_private_bytes"),
         "peak_process_working_set_mib": peak_mib("process_working_set_bytes"),
@@ -376,7 +380,7 @@ def summarize(samples: list[dict]) -> dict:
         "peak_pagefile_usage_percent": max(values("pagefile_usage_percent"), default=None),
         "peak_disk_read_mib_per_sec": _mib(max(values("disk_read_bytes_per_sec"), default=None)),
         "peak_disk_read_latency_ms": max(values("disk_read_latency_ms"), default=None),
-        "process_page_faults_delta": int(faults[-1] - faults[0]) if len(faults) >= 2 else None,
+        "process_page_faults_delta": fault_delta,
     }
 
 
