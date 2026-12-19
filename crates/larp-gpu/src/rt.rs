@@ -4037,8 +4037,10 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         // SAFETY: a live buffer.
         (unsafe { o.GetGPUVirtualAddress() }, 0u64)
     });
+    // The call's one global UAV barrier ahead of its passes ([`PassWait`]).
+    let mut pass_wait = PassWait::default();
     if jobs.iter().any(|j| j.cached.is_none() && !j.decodes.is_empty()) {
-        crate::barriers::flush(l);
+        pass_wait.before_pass(l);
         ready.decode.bind(l);
         passes = true;
     }
@@ -4057,7 +4059,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     }
     if let Some((base, at)) = call.as_mut() {
         if jobs.iter().any(|j| !j.positions.is_empty()) {
-            crate::barriers::flush(l);
+            pass_wait.before_pass(l);
             ready.positions.bind(l);
             passes = true;
         }
@@ -4135,6 +4137,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             record_instance_pre_barrier(
                 l,
+                &mut pass_wait,
                 tables.iter().map(|(_, t)| t.array),
                 array.at,
                 &ready.copies.pool,
@@ -4274,7 +4277,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                             map().as_mut().and_then(|m| gone(m, job.dest));
                             continue 'jobs;
                         };
-                        crate::barriers::flush(l);
+                        pass_wait.before_pass(l);
                         ready.decode.bind(l);
                         // SAFETY: out is a live UAV buffer sized for every decode in this job.
                         let mut output = (unsafe { out.GetGPUVirtualAddress() }, 0);
@@ -5334,17 +5337,61 @@ fn record_structure_copy_after_with_wine(
     }
 }
 
+/// The global UAV barrier ahead of the layer's own compute passes in one [`record_jobs`] call:
+/// the index and position decoders and the instance pass.
+///
+/// These passes read what the title wrote just before its build call: index and vertex buffers
+/// (skinned or deformed geometry) and the top levels' instance descriptions (`source`). The
+/// title orders those writes with its own barriers, passed through with its syncs
+/// (`crate::barriers`), and they name BUILD_RAYTRACING_ACCELERATION_STRUCTURE as what follows,
+/// while the passes are COMPUTE_SHADING dispatches recorded at the build call. No one host
+/// resource stands for a title buffer, so a barrier naming the layer's buffers (the decode page,
+/// the instance pool and counts) does not order those writes either. AMD drivers honour the
+/// scoped syncs strictly, and a pass can then read geometry or instances still being written:
+/// device-hung errors in the builds that take them on AMD point here. A UAV barrier of no one
+/// resource orders every earlier unordered access write ahead of the passes.
+///
+/// One a call, before the first dispatch of whichever pass runs first, and none when no pass
+/// runs. Later passes of the same call need no other: no title write comes between them.
+#[derive(Default)]
+struct PassWait {
+    recorded: bool,
+}
+
+impl PassWait {
+    /// Records the barrier before a pass's first dispatch unless this call already has it;
+    /// whether it recorded it now.
+    fn before_pass(&mut self, l: &HostList) -> bool {
+        // A deferred ray-tracing post barrier (`LARP_D3D12_DEFERRED_RT_BARRIERS`) goes first,
+        // as before any of the layer's dispatches.
+        crate::barriers::flush(l);
+        if std::mem::replace(&mut self.recorded, true) {
+            return false;
+        }
+        l.noted_barrier();
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        true
+    }
+}
+
 fn record_instance_pre_barrier(
     l: &HostList,
+    pass_wait: &mut PassWait,
     previous: impl DoubleEndedIterator<Item = u64> + ExactSizeIterator,
     array: u64,
     pool: &ID3D12Resource,
     counts: &ID3D12Resource,
 ) {
+    // The first instance dispatch of a call with no decode pass: the global barrier also
+    // orders the earlier writes of the pool and counts.
+    if pass_wait.before_pass(l) {
+        return;
+    }
     match RtBarrierMode::for_list(l) {
         RtBarrierMode::Legacy => {
-            // The array and counts may be written again in place: order writes into
-            // `ready.copies.pool` and `ready.counts` without a global UAV barrier.
+            // The array and counts may be written again in place: order the call's earlier
+            // dispatches' writes into `ready.copies.pool` and `ready.counts`.
             // SAFETY: an open list and live process-lifetime pool and counts buffers.
             unsafe {
                 l.list.ResourceBarrier(&[uav_barrier_for(pool), uav_barrier_for(counts)]);
@@ -8926,6 +8973,91 @@ mod rt_barrier_mode_tests {
         assert_eq!(ops[4], MockListPixOp::Close);
     }
 
+    /// A [`super::PassWait`] that a decode pass of the call has already used.
+    fn decoded() -> super::PassWait {
+        super::PassWait { recorded: true }
+    }
+
+    #[test]
+    fn passes_of_a_call_share_one_global_uav_barrier_in_both_modes() {
+        for deferred in [false, true] {
+            let pool = mock_resource();
+            let counts = mock_resource();
+            let (pool_ptr, counts_ptr) = (pool.as_raw() as usize, counts.as_raw() as usize);
+
+            // Decoders, positions, then two instance dispatches: one global barrier ahead
+            // of the decoders, nothing more for the positions, and the instance pass's own
+            // waits after it.
+            let (mut list, log) = mock_host_list();
+            list.pending_barriers = crate::barriers::Pending::with_deferred(deferred);
+            let mut wait = super::PassWait::default();
+            assert!(wait.before_pass(&list));
+            assert!(!wait.before_pass(&list));
+            for (i, at) in [100u64, 200].into_iter().enumerate() {
+                record_instance_pre_barrier(&list, &mut wait, [100u64, 200][..i].iter().copied(), at, &pool, &counts);
+            }
+            list.close();
+            log.assert_no_failures();
+            let ops = log.ops.lock().unwrap();
+            assert_eq!(ops[0], MockListPixOp::UavBarrier(0), "deferred {deferred}: {ops:?}");
+            assert_eq!(ops.iter().filter(|op| **op == MockListPixOp::UavBarrier(0)).count(), 1);
+            if deferred {
+                // The first instance dispatch starts a group: its compute wait.
+                assert!(matches!(ops[1], MockListPixOp::Global(_)), "{ops:?}");
+                assert_eq!(ops[2..], [MockListPixOp::Close]);
+            } else {
+                assert_eq!(ops[1..], [
+                    MockListPixOp::UavBarrier(pool_ptr),
+                    MockListPixOp::UavBarrier(counts_ptr),
+                    MockListPixOp::UavBarrier(pool_ptr),
+                    MockListPixOp::UavBarrier(counts_ptr),
+                    MockListPixOp::Close,
+                ]);
+            }
+            drop(ops);
+
+            // Instances alone: the global barrier ahead of the first dispatch stands for
+            // its pool and counts barrier.
+            let (mut list, log) = mock_host_list();
+            list.pending_barriers = crate::barriers::Pending::with_deferred(deferred);
+            let mut wait = super::PassWait::default();
+            for (i, at) in [100u64, 200].into_iter().enumerate() {
+                record_instance_pre_barrier(&list, &mut wait, [100u64, 200][..i].iter().copied(), at, &pool, &counts);
+            }
+            list.close();
+            log.assert_no_failures();
+            let ops = log.ops.lock().unwrap();
+            let expected: &[MockListPixOp] = if deferred {
+                &[MockListPixOp::UavBarrier(0), MockListPixOp::Close]
+            } else {
+                &[
+                    MockListPixOp::UavBarrier(0),
+                    MockListPixOp::UavBarrier(pool_ptr),
+                    MockListPixOp::UavBarrier(counts_ptr),
+                    MockListPixOp::Close,
+                ]
+            };
+            assert_eq!(ops.as_slice(), expected, "deferred {deferred}");
+        }
+    }
+
+    #[test]
+    fn pass_wait_follows_a_pending_deferred_rt_barrier() {
+        let (mut list, log) = mock_host_list();
+        list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        crate::barriers::begin_rt(&list, false, [(0x1000, 0x2000)].into_iter());
+        assert!(super::PassWait::default().before_pass(&list));
+        list.close();
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        // rt_before, the batch's post barrier drained, then the pass's barrier.
+        assert_eq!(ops.len(), 4, "{ops:?}");
+        assert!(matches!(ops[0], MockListPixOp::Global(_)));
+        assert!(matches!(ops[1], MockListPixOp::Global(_)));
+        assert_ne!(ops[0], ops[1]);
+        assert_eq!(ops[2..], [MockListPixOp::UavBarrier(0), MockListPixOp::Close]);
+    }
+
     #[test]
     fn instance_array_barriers_off_emits_pool_and_counts_uav_every_dispatch_and_on_batches_instance_wait() {
         let pool = mock_resource();
@@ -8937,7 +9069,7 @@ mod rt_barrier_mode_tests {
         let (off_list, off_log) = mock_host_list();
         let arrays = [100u64, 200, 100];
         for (i, &at) in arrays.iter().enumerate() {
-            record_instance_pre_barrier(&off_list, arrays[..i].iter().copied(), at, &pool, &counts);
+            record_instance_pre_barrier(&off_list, &mut decoded(), arrays[..i].iter().copied(), at, &pool, &counts);
         }
         off_list.close();
         off_log.assert_no_failures();
@@ -8962,7 +9094,7 @@ mod rt_barrier_mode_tests {
         seq.push(5); // repeats an array in the first 64-array group
         seq.push(999); // crosses the 64-array group boundary (previous.len() == 65 -> wait after next reset)
         for (i, &at) in seq.iter().enumerate() {
-            record_instance_pre_barrier(&on_list, seq[..i].iter().copied(), at, &pool, &counts);
+            record_instance_pre_barrier(&on_list, &mut decoded(), seq[..i].iter().copied(), at, &pool, &counts);
         }
         on_list.close();
         on_log.assert_no_failures();
@@ -8984,6 +9116,7 @@ mod rt_barrier_mode_tests {
         for (i, &at) in seq_repeat.iter().enumerate() {
             record_instance_pre_barrier(
                 &on_repeat_list,
+                &mut decoded(),
                 seq_repeat[..i].iter().copied(),
                 at,
                 &pool,
