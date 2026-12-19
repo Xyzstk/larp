@@ -5,9 +5,11 @@
 //! not start, the pads come from XInput (`super::host`). The keyboard is
 //! read as with XInput (`host::keys`).
 //!
-//! One thread owns SDL. It starts it, then every [`TICK`] updates the pads,
-//! opens those that came and closes those that went, writes each slot's
-//! state into a snapshot, and applies the motor speeds the title asked for.
+//! One thread owns SDL. It starts it, then every [`TICK`] updates open pad
+//! states and writes snapshots. It enumerates the device list on the first
+//! tick at least [`PLUG_SCAN`] (8 ms) after the last successful scan. A
+//! disconnected open handle forces an early scan.
+//! It also applies the motor speeds the title asked for.
 //! [`Sdl::pad`] reads the snapshot and never calls SDL. Pads take the lowest
 //! free slot in the order SDL lists them (the order they connected); a slot
 //! is free again when its pad goes. A pad beyond the slots gets one when
@@ -43,6 +45,12 @@ use super::{
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
 const TICK: Duration = Duration::from_millis(1);
+/// Refresh the SDL device list at 125 Hz, not on every 1 ms state sample.
+const PLUG_SCAN: Duration = Duration::from_millis(8);
+
+fn plug_scan_due(last: Option<Instant>, now: Instant, disconnected: impl FnOnce() -> bool) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= PLUG_SCAN) || disconnected()
+}
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -459,6 +467,8 @@ struct Thread<'a> {
     /// Per slot, the changes of its state seen, a pad coming counting as
     /// one: it only rises, whichever pad is in the slot.
     changes: [u32; PADS],
+    /// Last successful enumeration of SDL's device list.
+    last_plug_scan: Option<Instant>,
     /// Pads SDL did not open, tried again with a growing wait while it lists them.
     refused: Refused,
     /// SDL refused a rumble (said once).
@@ -480,6 +490,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         shared,
         pads: [const { None }; PADS],
         changes: [0; PADS],
+        last_plug_scan: None,
         refused: Refused::default(),
         rumble_refused: false,
     };
@@ -497,18 +508,29 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
 
 impl Thread<'_> {
     fn tick(&mut self) {
+        self.tick_with_clock(Instant::now);
+    }
+
+    fn tick_with_clock(&mut self, now: impl Fn() -> Instant) {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
+        if plug_scan_due(self.last_plug_scan, now(), || {
+            self.pads.iter().flatten().any(|pad| {
+                // SAFETY: this SDL thread owns each open handle until plug() closes it.
+                unsafe { !(self.api.gamepad_connected)(pad.gamepad) }
+            })
+        }) {
+            self.last_plug_scan = self.plug().then(now);
+        }
         self.read();
         self.rumble();
     }
 
     /// Closes the pads that went, opens those that came.
-    fn plug(&mut self) {
+    fn plug(&mut self) -> bool {
         let Some(listed) = self.api.gamepads() else {
-            return;
+            return false;
         };
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
@@ -531,7 +553,7 @@ impl Thread<'_> {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
-                return;
+                return true;
             };
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
@@ -577,6 +599,7 @@ impl Thread<'_> {
                 changes: self.changes[slot],
             });
         }
+        true
     }
 
     /// The open pads' states into the snapshot.
@@ -672,6 +695,40 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plug_scan_starts_immediately_then_waits_eight_ms() {
+        let start = Instant::now();
+        assert!(plug_scan_due(None, start, || false));
+        assert!(!plug_scan_due(
+            Some(start),
+            start + Duration::from_millis(7),
+            || false
+        ));
+        assert!(plug_scan_due(Some(start), start + PLUG_SCAN, || false));
+    }
+
+    #[test]
+    fn disconnected_pad_forces_scan_before_interval() {
+        let start = Instant::now();
+        assert!(plug_scan_due(Some(start), start + TICK, || true));
+        assert!(!plug_scan_due(Some(start), start + TICK, || false));
+    }
+
+    #[test]
+    fn plug_scan_rate_is_bounded_to_125_per_second() {
+        let start = Instant::now();
+        let mut last = None;
+        let mut scans = 0;
+        for ms in 0..1000 {
+            let now = start + Duration::from_millis(ms);
+            if plug_scan_due(last, now, || false) {
+                last = Some(now);
+                scans += 1;
+            }
+        }
+        assert_eq!(scans, 125);
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {
@@ -786,6 +843,7 @@ mod tests {
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
             api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
+            last_plug_scan: None,
             refused: Refused::default(), rumble_refused: false,
         };
         CONNECTED.with_borrow_mut(|v| *v = vec![21]);
@@ -793,10 +851,12 @@ mod tests {
         assert!(lock(&shared.pads)[0].is_none(), "the first open failed");
         // Keep this deterministic if a slow runner delays the next tick past 500ms.
         thread.refused.0[0].1.at = Instant::now() + Duration::from_secs(60);
+        thread.last_plug_scan = None;
         thread.tick();
         assert_eq!(OPENS.get(), 1, "not tried again before its wait is over");
         // The wait is over.
         thread.refused.0[0].1.at = Instant::now();
+        thread.last_plug_scan = None;
         thread.tick();
         assert_eq!(OPENS.get(), 2);
         assert!(lock(&shared.pads)[0].is_some(), "the pad is opened on the later try");
@@ -821,8 +881,10 @@ mod tests {
         thread_local! {
             static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
             static LEFT_X: Cell<i16> = const { Cell::new(0) };
+            static SCANS: Cell<usize> = const { Cell::new(0) };
         }
         unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
+            SCANS.set(SCANS.get() + 1);
             CONNECTED.with_borrow_mut(|ids| {
                 // SAFETY: the wrapper passes valid space for the count.
                 unsafe { *count = ids.len() as c_int };
@@ -866,19 +928,26 @@ mod tests {
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
             api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
+            last_plug_scan: None,
             refused: Refused::default(), rumble_refused: false,
         };
         let connect = |ids: &[u32]| CONNECTED.with_borrow_mut(|v| *v = ids.to_vec());
+        let start = Instant::now();
         connect(&[20, 21]); // Switch Pro alongside Xbox
-        thread.tick();
+        thread.tick_with_clock(|| start);
+        assert_eq!(SCANS.get(), 1);
+        thread.tick_with_clock(|| start + TICK);
+        assert_eq!(SCANS.get(), 1, "connected pads don't force enumeration");
         let first = *lock(&shared.pads);
         assert_eq!(first[0].unwrap().input, LastInput::NintendoPad);
         assert_eq!(first[1].unwrap().input, LastInput::Pad);
         assert_eq!(first[0].unwrap().state.buttons, A, "south keeps its positional binding");
         connect(&[21]);
-        thread.tick();
+        thread.tick_with_clock(|| start + TICK * 2);
+        assert_eq!(SCANS.get(), 2, "disconnect forces a scan before the interval");
         assert!(lock(&shared.pads)[0].is_none());
         connect(&[23, 21]); // combined Joy-Con pair reuses the vacant slot
+        thread.last_plug_scan = None;
         thread.tick();
         let paired = *lock(&shared.pads);
         assert_eq!(paired[0].unwrap().input, LastInput::NintendoPad);
@@ -891,9 +960,11 @@ mod tests {
         assert_eq!(moved.input, LastInput::NintendoPad);
         assert!(moved.changes > paired[0].unwrap().changes);
         connect(&[21]);
+        thread.last_plug_scan = None;
         thread.tick();
         assert!(lock(&shared.pads)[0].is_none());
         connect(&[22]); // unknown replacement must not inherit Nintendo prompts
+        thread.last_plug_scan = None;
         thread.tick();
         assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
         assert!(lock(&shared.pads)[1].is_none());
