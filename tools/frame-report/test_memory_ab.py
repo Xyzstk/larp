@@ -162,13 +162,30 @@ class MemoryABTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "finite and non-negative"):
             memory_ab.load_samples(non_finite)
 
+    def test_cli_rejects_empty_second_capture_without_writing_json(self):
+        write_capture(self.after, [])
+        output = self.root / "no-comparison.json"
+        command = [sys.executable, str(Path(memory_ab.__file__)),
+                   str(self.before), str(self.after), "--json", str(output)]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(f"{self.after}: no memory samples", result.stderr)
+        self.assertFalse(output.exists())
+
     def test_cli_writes_json_and_refuses_overwrite(self):
         output = self.root / "comparison.json"
         command = [sys.executable, str(Path(memory_ab.__file__)),
                    str(self.before), str(self.after), "--json", str(output)]
         first = subprocess.run(command, check=True, capture_output=True, text=True)
         self.assertIn("Delta = after - before", first.stdout)
-        self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["before"]["samples"], 3)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["before"]["samples"], 3)
+        self.assertEqual(report["before"]["metrics"]["available_physical_mb"],
+                         {"median": 800.0, "p05": 620.0, "min": 600.0})
+        self.assertEqual(report["after"]["metrics"]["private_commit_mb"],
+                         {"median": 160.0, "p95": 232.0, "max": 240.0})
+        self.assertEqual(report["before"]["coverage"]["page_reads_per_sec"], 3)
+        self.assertIsNone(report["before"]["metrics"]["swap_in_kib_per_sec"])
         second = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(second.returncode, 2)
         self.assertIn("File exists", second.stderr)
