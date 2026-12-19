@@ -1944,7 +1944,9 @@ fn unguarded(at: usize, len: usize) {
     // Other bytes now, with their own protection.
     #[cfg(feature = "diagnostics")]
     if crate::writers::observing() {
-        OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).retain(|block, _| !range.contains(block));
+        OBSERVED.lock().unwrap_or_else(|e| e.into_inner())
+            .extract_if(range.clone(), |_, _| true)
+            .for_each(drop);
     }
     let mut g = guards();
     // Single-block fast path (common for `XMemMapPhysicalPagesScatter`
@@ -1979,26 +1981,14 @@ fn unguarded(at: usize, len: usize) {
         return;
     }
     if !g.absent.is_empty() {
-        let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
-        for block in absent {
-            g.absent.remove(&block);
-        }
+        g.absent.extract_if(range.clone(), |_| true).for_each(drop);
     }
     if !g.views.is_empty() {
-        let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
-        for block in views {
-            g.views.remove(&block);
-        }
+        g.views.extract_if(range.clone(), |_| true).for_each(drop);
     }
     if !g.hot.is_empty() || !g.guarded_at.is_empty() {
-        let gone: Vec<usize> = g.hot.range(range.clone()).map(|(&b, _)| b).collect();
-        for block in gone {
-            g.hot.remove(&block);
-        }
-        let gone: Vec<usize> = g.guarded_at.range(range.clone()).map(|(&b, _)| b).collect();
-        for block in gone {
-            g.guarded_at.remove(&block);
-        }
+        g.hot.extract_if(range.clone(), |_, _| true).for_each(drop);
+        g.guarded_at.extract_if(range.clone(), |_, _| true).for_each(drop);
     }
     if !g.protected.is_empty() {
         let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
@@ -2013,13 +2003,13 @@ fn unguarded(at: usize, len: usize) {
     }
     // Aliases mapped anew here are read-write and show other bytes now.
     if !g.alias.is_empty() {
-        let aliases: Vec<usize> = g.alias.range(range).map(|(&a, _)| a).collect();
-        for a in aliases {
-            for block in g.alias.remove(&a).unwrap_or_default() {
-                if let Some(set) = g.alias_of.get_mut(&block) {
+        let Guards { alias, alias_of, .. } = &mut *g;
+        for (a, blocks) in alias.extract_if(range, |_, _| true) {
+            for block in blocks {
+                if let Some(set) = alias_of.get_mut(&block) {
                     set.remove(&a);
                     if set.is_empty() {
-                        g.alias_of.remove(&block);
+                        alias_of.remove(&block);
                     }
                 }
             }
@@ -2150,14 +2140,14 @@ fn unobserve(start: usize, end: usize) -> bool {
         return false;
     }
     let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
-    let blocks: Vec<(usize, u32)> = observed.range(start / BLOCK..end.div_ceil(BLOCK)).map(|(&b, &p)| (b, p)).collect();
-    for &(block, protection) in &blocks {
-        observed.remove(&block);
+    let mut restored = false;
+    for (block, protection) in observed.extract_if(start / BLOCK..end.div_ceil(BLOCK), |_, _| true) {
+        restored = true;
         let mut old = 0;
         // SAFETY: title memory; only its protection changes.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, protection, &mut old) };
     }
-    !blocks.is_empty()
+    restored
 }
 
 /// Diagnostics: guard faults taken per block since the start.

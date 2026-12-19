@@ -229,21 +229,25 @@ impl Views {
     }
 
     fn add_span(&mut self, at: usize, len: usize) -> bool {
+        Self::merge_span(&mut self.spans, at, len)
+    }
+
+    fn merge_span(spans: &mut BTreeMap<usize, usize>, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len);
         if len == 0 || end <= at { return false; }
         let (mut new_start, mut new_end) = (at, end);
-        if let Some((&ps, &pe)) = self.spans.range(..=at).next_back() {
+        if let Some((&ps, &pe)) = spans.range(..=at).next_back() {
             if pe >= end { return false; }
             if pe >= at {
-                self.spans.remove(&ps);
+                spans.remove(&ps);
                 new_start = ps;
             }
         }
-        while let Some((&ns, &ne)) = self.spans.range(new_start..=new_end).next() {
-            self.spans.remove(&ns);
+        while let Some((&ns, &ne)) = spans.range(new_start..=new_end).next() {
+            spans.remove(&ns);
             new_end = new_end.max(ne);
         }
-        self.spans.insert(new_start, new_end);
+        spans.insert(new_start, new_end);
         true
     }
 
@@ -258,9 +262,10 @@ impl Views {
             self.add_span(vb, vlen);
         }
         let after = r_start.saturating_add(1);
-        if after < r_end && self.views.range(after..r_end).next().is_some() {
-            let rest: Vec<(usize, usize)> = self.views.range(after..r_end).map(|(&b, &(n, ..))| (b, n)).collect();
-            for (vb, vlen) in rest { self.add_span(vb, vlen); }
+        if after < r_end {
+            for (&vb, &(vlen, ..)) in self.views.range(after..r_end) {
+                Self::merge_span(&mut self.spans, vb, vlen);
+            }
         }
         true
     }
