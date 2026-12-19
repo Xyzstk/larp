@@ -13,12 +13,12 @@ from pathlib import Path
 NS_PER_MS = 1_000_000
 
 
-def percentile(values, percent, count=None):
-    """Nearest rank, with absent zone samples implicitly zero."""
-    count = len(values) if count is None else count
+def percentile(sorted_values, percent, count=None):
+    """Nearest rank from sorted samples, with absent zone samples implicitly zero."""
+    count = len(sorted_values) if count is None else count
     rank = (percent * count + 99) // 100
-    index = rank - 1 - (count - len(values))
-    return sorted(values)[index] if index >= 0 else 0
+    index = rank - 1 - (count - len(sorted_values))
+    return sorted_values[index] if index >= 0 else 0
 
 
 @dataclass
@@ -205,8 +205,9 @@ def overview(trace):
         if extras:
             print(" ".join(extras))
     if trace.times:
-        ranks = " ".join(f"P{p}={percentile(trace.times, p):.3f}" for p in (50, 95, 99))
-        print(f"frame ms (n={len(trace.times)}) {ranks} max={max(trace.times):.3f}")
+        times = sorted(trace.times)
+        ranks = " ".join(f"P{p}={percentile(times, p):.3f}" for p in (50, 95, 99))
+        print(f"frame ms (n={len(times)}) {ranks} max={times[-1]:.3f}")
     else:
         print("frame ms unavailable")
 
@@ -220,7 +221,7 @@ def report(trace, top):
         keys = [key for key in trace.totals if key[0] == kind and (key[1] is not None) == lanes]
         for key in sorted(keys, key=lambda k: sort_key(trace, k))[:top]:
             row = trace.totals[key]
-            p95 = percentile(trace.samples[key], 95, trace.seen) / NS_PER_MS
+            p95 = percentile(sorted(trace.samples[key]), 95, trace.seen) / NS_PER_MS
             print(f"{trace.mean(key):10.4f} {row.total_ns / NS_PER_MS / trace.frames:11.4f} "
                   f"{row.calls / trace.frames:10.2f} {row.max_ns / NS_PER_MS:10.4f} "
                   f"{p95:12.4f}  {label(key, trace.thread_names)}")
