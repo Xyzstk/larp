@@ -209,11 +209,23 @@ pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f
     if count < 100 {
         return None;
     }
-    let mut samples: Vec<_> = times.collect();
     let one = count.div_ceil(100);
     let tenth = count.div_ceil(1000);
     let descending = |a: &f32, b: &f32| b.total_cmp(a);
-    samples.select_nth_unstable_by(one - 1, descending);
+    // A discarded sample already has at least one percent of the full
+    // window ahead of it. Later batches cannot bring it back into the tail.
+    let batch = count.div_ceil(8);
+    let mut samples = Vec::with_capacity(batch + one);
+    let mut remaining = times;
+    samples.extend(remaining.by_ref().take(batch));
+    loop {
+        let cutoff = *samples.select_nth_unstable_by(one - 1, descending).1;
+        samples.truncate(one);
+        samples.extend(remaining.by_ref().filter(|v| v.total_cmp(&cutoff).is_gt()).take(batch));
+        if samples.len() == one {
+            break;
+        }
+    }
     let tail = &mut samples[..one];
     tail.sort_unstable_by(descending);
     Some([tail.iter().sum::<f32>() / one as f32, tail[..tenth].iter().sum::<f32>() / tenth as f32, tail[0]])
@@ -222,7 +234,7 @@ pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f
 #[cfg(test)]
 #[test]
 fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
-    for n in [0usize, 99, 100, 101, 200, 999, 1000, 1001, 3600] {
+    for n in [0usize, 99, 100, 101, 200, 999, 1000, 1001, 3600, 14400, 14401] {
         let mut times: Vec<_> = (0..n).map(|i| (i * 37 % 53 + 5) as f32).collect();
         let got = frame_lows(times.iter().copied());
         if n < 100 {
@@ -232,6 +244,44 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
         times.sort_by(|a, b| b.total_cmp(a));
         let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
         assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_lows_include_late_hitches_across_multiple_batches() {
+    // At 1000 frames the ten slowest are 991 through 1000.
+    assert_eq!(frame_lows((1..=1000u16).map(f32::from)), Some([995.5, 1000.0, 1000.0]));
+}
+
+/// Run with cargo test --release -p larp-gpu --lib frame_lows_throughput -- --ignored --nocapture
+#[cfg(test)]
+#[test]
+#[ignore]
+fn frame_lows_throughput() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    for n in [3600usize, 14400, 36000] {
+        let times: Vec<_> = (0..n).map(|i| (i * 719 % 1013) as f32).collect();
+        let full = |input: &[f32]| {
+            let mut v = input.to_vec();
+            let one = n.div_ceil(100);
+            let tenth = n.div_ceil(1000);
+            let descending = |a: &f32, b: &f32| b.total_cmp(a);
+            v.select_nth_unstable_by(one - 1, descending);
+            v[..one].sort_unstable_by(descending);
+            [v[..one].iter().sum::<f32>() / one as f32, v[..tenth].iter().sum::<f32>() / tenth as f32, v[0]]
+        };
+        assert_eq!(frame_lows(times.iter().copied()), Some(full(&times)));
+        for bounded in [false, true, false, true] {
+            let start = Instant::now();
+            for _ in 0..2000 {
+                let input = black_box(&times);
+                black_box(if bounded { frame_lows(input.iter().copied()) } else { Some(full(input)) });
+            }
+            println!("{n} samples, bounded={bounded}, 2000 runs in {:?}", start.elapsed());
+        }
     }
 }
 
@@ -590,9 +640,13 @@ mod sampler {
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
-            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
-            sorted.sort_by(f32::total_cmp);
-            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let mut samples: Vec<f32> = self.times.iter().copied().collect();
+            let middle = samples.len() / 2;
+            let median = if samples.is_empty() {
+                0.0
+            } else {
+                *samples.select_nth_unstable_by(middle, f32::total_cmp).1
+            };
             let top = longest.max(1000.0 / 30.0);
             let bars = self
                 .times
