@@ -21,30 +21,30 @@ import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
-def _is_safe_member_name(name: str) -> bool:
-    """Return whether a ZIP member name is a safe relative archive path."""
-    if not name or "\x00" in name or "\\" in name:
-        return False
+def _classify_members(
+    entries: list[zipfile.ZipInfo],
+) -> tuple[list[str], list[zipfile.ZipInfo]]:
+    """Partition unsafe names and safe Linux shell scripts in archive order."""
+    unsafe: list[str] = []
+    scripts: list[zipfile.ZipInfo] = []
+    for item in entries:
+        name = item.filename
+        if not name or "\x00" in name or "\\" in name:
+            unsafe.append(name)
+            continue
 
-    posix_path = PurePosixPath(name)
-    windows_path = PureWindowsPath(name)
-    return (
-        not posix_path.is_absolute()
-        and not windows_path.is_absolute()
-        and not windows_path.drive
-        and ".." not in posix_path.parts
-    )
-
-
-def _unsafe_member_names(items: list[zipfile.ZipInfo]) -> list[str]:
-    return [item.filename for item in items if not _is_safe_member_name(item.filename)]
-
-
-def _is_linux_shell_script(name: str) -> bool:
-    if not _is_safe_member_name(name):
-        return False
-    path = PurePosixPath(name)
-    return not name.endswith("/") and path.suffix == ".sh" and "linux" in path.parts
+        posix_path = PurePosixPath(name)
+        windows_path = PureWindowsPath(name)
+        if (
+            posix_path.is_absolute()
+            or windows_path.is_absolute()
+            or windows_path.drive
+            or ".." in posix_path.parts
+        ):
+            unsafe.append(name)
+        elif not name.endswith("/") and posix_path.suffix == ".sh" and "linux" in posix_path.parts:
+            scripts.append(item)
+    return unsafe, scripts
 
 
 def check_archive(archive: Path) -> list[str]:
@@ -52,14 +52,12 @@ def check_archive(archive: Path) -> list[str]:
     problems: list[str] = []
     with zipfile.ZipFile(archive) as source:
         entries = source.infolist()
-        unsafe = _unsafe_member_names(entries)
+        unsafe, scripts = _classify_members(entries)
         if unsafe:
             return [
                 f"{name}: unsafe ZIP member path; refusing to process"
                 for name in unsafe
             ]
-
-        scripts = [item for item in entries if _is_linux_shell_script(item.filename)]
         if not scripts:
             return ["no linux/*.sh entries found; is this a Linux release ZIP?"]
 
@@ -84,14 +82,12 @@ def fix_archive(archive: Path) -> int:
     try:
         with zipfile.ZipFile(archive) as source:
             entries = source.infolist()
-            unsafe = _unsafe_member_names(entries)
+            unsafe, scripts = _classify_members(entries)
             if unsafe:
                 raise ValueError(
                     "refusing to rewrite archive with unsafe ZIP member paths: "
                     + ", ".join(unsafe)
                 )
-
-            scripts = [item for item in entries if _is_linux_shell_script(item.filename)]
             if not scripts:
                 raise ValueError("no linux/*.sh entries found; refusing to rewrite the archive")
 
@@ -126,11 +122,12 @@ def fix_archive(archive: Path) -> int:
             descriptor = -1
             temporary = Path(temporary_name)
 
+            script_names = {item.filename for item in scripts}
             with zipfile.ZipFile(temporary, "w") as destination:
                 destination.comment = source.comment
                 for item in entries:
                     updated = copy.copy(item)
-                    if _is_linux_shell_script(item.filename):
+                    if item.filename in script_names:
                         updated.create_system = 3
                         dos_attributes = item.external_attr & 0xFFFF
                         updated.external_attr = (stat.S_IFREG | 0o755) << 16 | dos_attributes
