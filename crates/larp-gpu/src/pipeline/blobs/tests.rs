@@ -902,3 +902,67 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
     assert!(!driver.request(&after_replace_timeout, BLOB_A, false));
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
 }
+
+#[test]
+fn writer_recreates_a_parent_removed_after_it_was_cached() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("entries");
+    assert!(write_entry(&dir, PSO, BLOB_A, false).unwrap());
+
+    let path = path_of(&dir, PSO);
+    let parent = path.parent().unwrap().to_path_buf();
+    assert!(parent.is_dir());
+    fs::remove_dir_all(&parent).unwrap();
+
+    // The cache hit is stale now; File::create must invalidate it, recreate
+    // the parent, and retry instead of losing this pipeline blob.
+    assert!(write_entry(&dir, PSO, BLOB_B, false).unwrap());
+    let expected = [header(BLOB_B).as_slice(), BLOB_B].concat();
+    assert_eq!(fs::read(&path).unwrap(), expected);
+    forget_parent_dir(&parent);
+}
+
+#[test]
+fn trim_write_buf_caps_retained_capacity_after_large_blob() {
+    let mut small = Vec::with_capacity(64 * 1024);
+    small.extend_from_slice(BLOB_A);
+    let small_cap = small.capacity();
+    trim_write_buf(&mut small);
+    assert!(small.is_empty());
+    assert_eq!(small.capacity(), small_cap);
+
+    let mut buf = Vec::new();
+    let large = vec![0x5Au8; WRITE_BUF_MAX + 1024];
+    buf.reserve(HEADER + large.len());
+    buf.extend_from_slice(&header(&large));
+    buf.extend_from_slice(&large);
+    assert!(buf.capacity() > WRITE_BUF_MAX);
+
+    trim_write_buf(&mut buf);
+    assert!(buf.is_empty());
+    assert!(
+        buf.capacity() <= WRITE_BUF_TRIM_TO,
+        "retained capacity {} exceeded 1 MiB cap",
+        buf.capacity()
+    );
+}
+#[test]
+fn reserve_write_buf_caps_geometric_growth_at_retention_limit() {
+    let mut buf = Vec::new();
+    let medium = 3 * 1024 * 1024 + HEADER;
+    let writes = [medium, WRITE_BUF_MAX, medium, WRITE_BUF_MAX, medium, WRITE_BUF_MAX];
+    let mut capacities = Vec::with_capacity(writes.len());
+
+    for required in writes {
+        buf.clear();
+        reserve_write_buf(&mut buf, required);
+        buf.resize(required, 0);
+        capacities.push(buf.capacity());
+        trim_write_buf(&mut buf);
+    }
+
+    assert!(capacities[0] >= medium);
+    assert_eq!(capacities[1], WRITE_BUF_MAX);
+    assert!(capacities[2..].iter().all(|&capacity| capacity == WRITE_BUF_MAX));
+    assert_eq!(buf.capacity(), WRITE_BUF_MAX);
+}

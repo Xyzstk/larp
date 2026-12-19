@@ -37,6 +37,10 @@
 //!   blobs still queued and the queue's own, each held for a lookup, an insert
 //!   or a removal and never over a disk call. What the queue holds when the
 //!   process is killed is lost and compiled again by the next run.
+//! - The writer caches the two-digit prefix directories (at most 256 per
+//!   store root) and invalidates a cached path if file creation reports
+//!   `NotFound`. Small and medium blobs use a reusable per-writer buffer;
+//!   payloads whose header+blob would exceed 4 MiB bypass it to avoid a copy.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
 //!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
 //!   also for a blob it finds damaged) or of another description
@@ -52,12 +56,12 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 #[cfg(test)]
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -524,10 +528,51 @@ fn path_of(dir: &Path, name: &str) -> PathBuf {
     dir.join(&name[..split]).join(&name[split..])
 }
 
+/// The two-hex-digit path prefix gives each store at most 256 parent
+/// directories. Cache those successful creations instead of asking the
+/// filesystem to re-check the same directories for every blob write; cap
+/// the process-wide cache so multiple store roots cannot grow it indefinitely.
+const CREATED_DIRS_MAX: usize = 4096;
+
+fn created_dirs() -> &'static RwLock<HashSet<PathBuf>> {
+    static CREATED: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
+    CREATED.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
+    let dirs = created_dirs();
+    if dirs
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(parent)
+    {
+        return Ok(());
+    }
+    std::fs::create_dir_all(parent)?;
+    let mut dirs = dirs.write().unwrap_or_else(|error| error.into_inner());
+    if dirs.len() >= CREATED_DIRS_MAX {
+        dirs.clear();
+    }
+    dirs.insert(parent.to_path_buf());
+    Ok(())
+}
+
+fn forget_parent_dir(parent: &Path) {
+    created_dirs()
+        .write()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(parent);
+}
+
 /// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
 /// the first 16 bytes of its blake3 hash; the blob follows.
 const TAG: &[u8; 8] = b"VICBLOB1";
 const HEADER: usize = 8 + 8 + 16;
+
+/// Reuse small/medium blob buffers per writer thread without retaining a
+/// single unusually large allocation forever.
+const WRITE_BUF_MAX: usize = 4 << 20;
+const WRITE_BUF_TRIM_TO: usize = 1 << 20;
 
 fn header(blob: &[u8]) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
@@ -548,6 +593,8 @@ thread_local! {
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Reused header+blob storage for this thread's disk writes.
+    static WRITE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The name on disk of the pipeline [`pipeline`] was last asked for on this
@@ -1706,6 +1753,60 @@ fn send_created() -> bool {
     writers().is_some_and(WriterQueue::push_created)
 }
 
+fn reserve_write_buf(buf: &mut Vec<u8>, required: usize) {
+    if buf.capacity() < required {
+        // Keep geometric growth for ordinary writes, but cap it at the
+        // retention limit so alternating near-limit blobs do not grow past
+        // 4 MiB and then get shrunk back to 1 MiB after every write.
+        let geometric = buf.capacity().saturating_mul(2).max(required);
+        let target = geometric.min(WRITE_BUF_MAX).max(required);
+        buf.reserve_exact(target.saturating_sub(buf.len()));
+    }
+}
+
+fn trim_write_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > WRITE_BUF_MAX {
+        buf.shrink_to(WRITE_BUF_TRIM_TO);
+    }
+}
+
+/// Writes the header and blob together for common sizes. Very large blobs
+/// bypass the reusable buffer to avoid an extra full-size copy.
+fn write_blob(file: &mut std::fs::File, _tmp: &Path, blob: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let header = header(blob);
+    if blob.len() > WRITE_BUF_MAX - HEADER {
+        file.write_all(&header)?;
+        #[cfg(test)]
+        pause_mid_write(_tmp);
+        return file.write_all(blob);
+    }
+
+    WRITE_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        reserve_write_buf(&mut buf, HEADER + blob.len());
+        buf.extend_from_slice(&header);
+        buf.extend_from_slice(blob);
+
+        // Keep the crash-recovery test's precise header-only interruption
+        // point; production writes the same contiguous bytes in one call.
+        #[cfg(test)]
+        let written = (|| {
+            file.write_all(&buf[..HEADER])?;
+            pause_mid_write(_tmp);
+            file.write_all(&buf[HEADER..])
+        })();
+        #[cfg(not(test))]
+        let written = file.write_all(buf.as_slice());
+
+        trim_write_buf(&mut buf);
+        written
+    })
+}
+
 /// Writes `blob` to `dir` under `name` via a temporary file and rename,
 /// returning `Ok(true)` if written, `Ok(false)` if already present and
 /// `!replace`, or the underlying I/O error after removing any temporary file.
@@ -1715,21 +1816,31 @@ fn write_entry(dir: &Path, name: &str, blob: &[u8], replace: bool) -> std::io::R
         return Ok(false);
     }
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&header(blob))?;
-            #[cfg(test)]
-            pause_mid_write(&tmp);
-            file.write_all(blob)?;
-            #[cfg(test)]
-            pause_before_publish(&tmp);
-            Ok(())
-        })
-        .and_then(|()| std::fs::rename(&tmp, &path));
+    let parent = path.parent();
+    let written = (|| {
+        if let Some(parent) = parent {
+            ensure_parent_dir(parent)?;
+        }
+        let mut file = match std::fs::File::create(&tmp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = parent {
+                    // A directory may have been removed after it was cached.
+                    forget_parent_dir(parent);
+                    ensure_parent_dir(parent)?;
+                    std::fs::File::create(&tmp)?
+                } else {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        write_blob(&mut file, &tmp, blob)?;
+        #[cfg(test)]
+        pause_before_publish(&tmp);
+        Ok(())
+    })()
+    .and_then(|()| std::fs::rename(&tmp, &path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
