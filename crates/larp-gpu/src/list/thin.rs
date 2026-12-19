@@ -1133,9 +1133,10 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 }
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    if !barriers.is_null() {
-        // SAFETY: the title passes `count` barriers.
-        record_barriers(front(this), unsafe { std::slice::from_raw_parts(barriers, count as usize) });
+    if count == 0 || !barriers.is_null() {
+        // A zero-count call is a flush marker even when the pointer is null.
+        // SAFETY: for nonzero counts, the title provides the barrier slice.
+        unsafe { record_barrier_call(front(this), count, barriers) };
     }
     0
 }
@@ -1152,6 +1153,22 @@ fn record_barriers(front: &mut Front, barriers: &[Barrier]) {
             if b.kind == 1 { front.retain(b.second as This); }
         }
         front.put_with(BARRIER, &[piece.len() as u64], &[bytes_of(piece.as_ptr(), piece.len())]);
+    }
+}
+
+/// # Safety
+/// For a nonzero count and a non-null pointer, the caller provides an
+/// initialized, readable slice of that many barriers for the call.
+#[inline]
+unsafe fn record_barrier_call(front: &mut Front, count: u32, barriers: *const Barrier) {
+    if count == 0 {
+        record_barriers(front, &[]);
+    } else if !barriers.is_null() {
+        // SAFETY: the caller guarantees the slice when count and pointer are nonzero.
+        record_barriers(
+            front,
+            unsafe { std::slice::from_raw_parts(barriers, count as usize) },
+        );
     }
 }
 
@@ -2364,7 +2381,8 @@ mod barrier_group_tests {
         let mut front = Front::default();
         front.recording = Some(Arc::new(Recording::new(0)));
 
-        record_barriers(&mut front, &[]);
+        // SAFETY: a zero count does not read the pointer.
+        unsafe { record_barrier_call(&mut front, 0, std::ptr::null()) };
 
         assert_eq!(front.words.len(), 2);
         assert_eq!(front.words[0] & 0xffff, BARRIER);
