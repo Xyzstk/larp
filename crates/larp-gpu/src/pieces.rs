@@ -1938,8 +1938,8 @@ mod tests {
     #[test]
     fn upload_memory_is_the_pcs_on_every_host() {
         let heap = State::default().uploads.heap();
-        assert!(!heap.card_mapped(false), "on Windows");
-        assert!(!heap.card_mapped(true), "under Wine");
+        assert_eq!(heap.target(false, false), crate::staging::UploadTarget::Upload, "on Windows");
+        assert_eq!(heap.target(true, false), crate::staging::UploadTarget::Upload, "under Wine");
     }
 
     #[test]

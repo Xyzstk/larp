@@ -6760,8 +6760,8 @@ mod tests {
     #[test]
     fn owned_sends_upload_memory_is_the_cards_only_under_wine() {
         let heap = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()).staging.heap();
-        assert!(!heap.card_mapped(false), "on Windows title threads write the PC's memory");
-        assert!(heap.card_mapped(true), "under Wine the arenas stay in the card's memory");
+        assert_eq!(heap.target(false, false), crate::staging::UploadTarget::Upload, "on Windows title threads write the PC's memory");
+        assert_eq!(heap.target(true, false), crate::staging::UploadTarget::CardMapped, "under Wine the arenas stay in the card's memory");
     }
 
     #[test]

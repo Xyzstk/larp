@@ -1845,15 +1845,21 @@ pub(crate) fn add(what: usize, n: u64) {
 }
 
 fn format_staging_placements(
-    [card_mapped, upload_fallback, upload_over_budget]: [u64; 3],
+    [card_mapped, upload_fallback, upload_over_budget, system_l0, upload_l0_refused]: [u64; 5],
 ) -> String {
+    // The L0 counts only with `LARP_STAGING_HOST=1`, so the line is as before without it.
+    let l0 = if system_l0 + upload_l0_refused > 0 {
+        format!(", {system_l0} system L0, {upload_l0_refused} upload after L0 refused")
+    } else {
+        String::new()
+    };
     format!(
         "; staging placed: {card_mapped} card-mapped, {upload_fallback} upload fallback, {upload_over_budget} upload \
-         over-budget"
+         over-budget{l0}"
     )
 }
 
-fn format_no_figures_line(staging: [u64; 3]) -> String {
+fn format_no_figures_line(staging: [u64; 5]) -> String {
     format!(
         "; the card's budget: the system reports no figures, so nothing is bounded{}",
         format_staging_placements(staging)
@@ -1948,7 +1954,7 @@ fn format_budget_line(
     classes: &str,
     heaps: &str,
     c: [u64; COUNTS],
-    staging: [u64; 3],
+    staging: [u64; 5],
 ) -> String {
     let f = snapshot.local;
     let mb = |b: u64| b >> 20;
@@ -2046,7 +2052,7 @@ mod tests {
         assert_eq!(s.local.target(), 7936 * MB);
         let counts = [17, 4, 5, 6 * MB, 7, 8, 19, 10, 11 * MB, 12, 13 * MB, 14, 15, 16, 17 * MB];
         assert_eq!(
-            format_budget_line(s, "cache 0", "; heaps", counts, [3, 1, 2]),
+            format_budget_line(s, "cache 0", "; heaps", counts, [3, 1, 2, 0, 0]),
             "; the card's budget: target 7936 of a budget of 8192 (--card-budget), the use under it by 1792; \
              by class: cache 0 (what no pool names is with the required); heaps; since the last line: \
              4 of 17 looks over the target, 5 kept textures dropped for it (6 MB) and 12 for the kept side's \
@@ -2227,8 +2233,15 @@ mod tests {
     }
 
     #[test]
+    fn staging_line_adds_the_l0_counts_only_when_there_are_any() {
+        let line = format_no_figures_line([0, 0, 0, 7, 2]);
+        assert!(line.ends_with(", 7 system L0, 2 upload after L0 refused"), "{line}");
+        assert!(!format_no_figures_line([3, 1, 2, 0, 0]).contains("L0"));
+    }
+
+    #[test]
     fn no_figures_line_reports_staging_placements() {
-        let line = format_no_figures_line([3, 1, 2]);
+        let line = format_no_figures_line([3, 1, 2, 0, 0]);
         assert!(
             line.contains(
                 "; staging placed: 3 card-mapped, 1 upload fallback, 2 upload over-budget"

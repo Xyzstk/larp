@@ -35,7 +35,8 @@ pub(crate) enum RingHeap {
     Host,
     /// The card's memory, mapped for the CPU, on every host.
     CardMapped,
-    /// The card's memory under Wine, the PC's on Windows. vkd3d-proton stops
+    /// The card's memory under Wine (unless `LARP_STAGING_HOST=1` routes it
+    /// to explicit `L0` system memory), the PC's on Windows. vkd3d-proton stops
     /// placing upload buffers in the card's memory once anything was made in
     /// a GPU upload heap, so a ring there gets it only by asking for it. On
     /// Windows each write would cross the bus on the thread that copies the
@@ -43,15 +44,43 @@ pub(crate) enum RingHeap {
     CardMappedOnWine,
 }
 
+/// Concrete host heap chosen for a staging allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadTarget {
+    /// Prefer `GPU_UPLOAD` / NVAPI CVV, falling back to `UPLOAD`.
+    CardMapped,
+    /// Standard `D3D12_HEAP_TYPE_UPLOAD`.
+    Upload,
+    /// Explicit `CUSTOM`/`L0` system memory the CPU caches (write-back), via
+    /// `Host::shared_scratch` (`LARP_STAGING_HOST=1`, Wine only): instead of the
+    /// card-mapped memory (`GPU_UPLOAD` / NVAPI CVV) these arenas ask for by
+    /// default, so the CPU's writes stay in the PC's memory and the copy engine
+    /// pulls them across the link.
+    SystemL0,
+}
+
 impl RingHeap {
-    /// Whether the ring asks for memory in the card's on this host.
-    pub(crate) const fn card_mapped(self, on_wine: bool) -> bool {
+    /// Concrete allocation target for this ring on the current host.
+    pub(crate) const fn target(self, on_wine: bool, staging_host: bool) -> UploadTarget {
         match self {
-            Self::Host => false,
-            Self::CardMapped => true,
-            Self::CardMappedOnWine => on_wine,
+            Self::Host => UploadTarget::Upload,
+            Self::CardMapped => UploadTarget::CardMapped,
+            Self::CardMappedOnWine if on_wine && staging_host => UploadTarget::SystemL0,
+            Self::CardMappedOnWine if on_wine => UploadTarget::CardMapped,
+            Self::CardMappedOnWine => UploadTarget::Upload,
         }
     }
+}
+
+/// Opt-in `LARP_STAGING_HOST=1` (off by default): routes
+/// [`RingHeap::CardMappedOnWine`] staging arenas to explicit `L0` system
+/// memory while keeping GPU-hot bind tables in card-mapped VRAM. Meant to
+/// avoid CPU write-combining stalls across narrow/chipset PCIe links (e.g.
+/// Gen 3 x4) under Wine/Proton. Read only under Wine: the switch has no effect
+/// elsewhere.
+fn staging_host_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_STAGING_HOST"))
 }
 
 /// Atomic pin counter operations abstracted so `loom` can model the exact
@@ -805,19 +834,26 @@ enum Placement {
     CardMapped = 0,
     UploadFallback = 1,
     UploadOverBudget = 2,
+    /// `LARP_STAGING_HOST=1`: L0 system memory (`Host::shared_scratch`).
+    SystemL0 = 3,
+    /// `LARP_STAGING_HOST=1`, but the L0 heap was refused: `UPLOAD`.
+    UploadL0Refused = 4,
 }
+
+/// How many [`Placement`]s there are.
+const PLACES: usize = 5;
 
 #[repr(align(64))]
 struct PaddedCounter(AtomicU64);
 
-static PLACEMENTS: [PaddedCounter; 3] = [const { PaddedCounter(AtomicU64::new(0)) }; 3];
-static PLACEMENT_LOGGED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+static PLACEMENTS: [PaddedCounter; PLACES] = [const { PaddedCounter(AtomicU64::new(0)) }; PLACES];
+static PLACEMENT_LOGGED: [AtomicBool; PLACES] = [const { AtomicBool::new(false) }; PLACES];
 
-fn record_placement(counts: &[PaddedCounter; 3], placement: Placement) {
+fn record_placement(counts: &[PaddedCounter; PLACES], placement: Placement) {
     counts[placement as usize].0.fetch_add(1, Relaxed);
 }
 
-fn should_log_once(flags: &[AtomicBool; 3], placement: Placement) -> bool {
+fn should_log_once(flags: &[AtomicBool; PLACES], placement: Placement) -> bool {
     let flag = &flags[placement as usize];
     !flag.load(Relaxed) && !flag.swap(true, Relaxed)
 }
@@ -847,25 +883,32 @@ fn log_placement_once(placement: Placement, bytes: u64) {
                  to host UPLOAD memory (said once)"
             );
         }
+        Placement::SystemL0 => {
+            tracing::info!(bytes, "staging: upload arenas in L0 system memory (LARP_STAGING_HOST=1; said once)");
+        }
+        Placement::UploadL0Refused => {
+            tracing::warn!(
+                bytes,
+                "staging: LARP_STAGING_HOST=1 but the L0 system-memory heap was refused; that arena uses UPLOAD \
+                 (said once)"
+            );
+        }
     }
 }
 
-fn drain_placements(counts: &[PaddedCounter; 3]) -> [u64; 3] {
-    [
-        counts[Placement::CardMapped as usize].0.swap(0, Relaxed),
-        counts[Placement::UploadFallback as usize].0.swap(0, Relaxed),
-        counts[Placement::UploadOverBudget as usize].0.swap(0, Relaxed),
-    ]
+fn drain_placements(counts: &[PaddedCounter; PLACES]) -> [u64; PLACES] {
+    std::array::from_fn(|i| counts[i].0.swap(0, Relaxed))
 }
 
-/// Drains per-placement staging allocation counters since the last report:
-/// `[card_mapped, upload_fallback, upload_over_budget]`.
-pub(crate) fn take_placement_counts() -> [u64; 3] {
+/// Drains per-placement staging allocation counters since the last report,
+/// in [`Placement`] order: `[card_mapped, upload_fallback,
+/// upload_over_budget, system_l0, upload_l0_refused]`.
+pub(crate) fn take_placement_counts() -> [u64; PLACES] {
     drain_placements(&PLACEMENTS)
 }
 
 /// Allocates CPU-written (write-combined), GPU-read staging memory for a ring
-/// that asks for the card's memory on this host ([`RingHeap::card_mapped`]).
+/// that asks for the card's memory on this host ([`RingHeap::target`]).
 ///
 /// While local card memory stays within the placeable budget
 /// (`reserve_budget()` returns `Some(token)`), prefers a card-mapped buffer
@@ -937,34 +980,55 @@ fn make_d3d12_upload(
     made: fn(bool, u64),
 ) -> Option<MadeKind<ID3D12Resource>> {
     let host = host()?;
-    let card_mapped = heap.card_mapped(crate::host::on_wine());
+    let on_wine = crate::host::on_wine();
+    let target = heap.target(on_wine, on_wine && staging_host_on());
     let alloc = |bytes: u64| -> Option<(ID3D12Resource, *mut u8)> {
-        if card_mapped {
-            let slot = std::cell::RefCell::new(None);
-            let ((buffer, data), placement) = allocate_staging(
-                || {
-                    let res = crate::cardmem::reserve_committed_card(bytes)?;
-                    *slot.borrow_mut() = Some(res);
-                    Some(())
-                },
-                |()| {
-                    slot.borrow_mut().take();
-                },
-                || {
-                    let res = slot.borrow_mut().take()?;
-                    host.card_mapped_buffer_with_reservation(crate::hostmem::Pool::Upload, bytes, res)
-                },
-                || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
-            )?;
-            record_placement(&PLACEMENTS, placement);
-            log_placement_once(placement, bytes);
-            Some((buffer, data))
-        } else {
-            // `texevents` needs the PC's memory: `mips::level_image`
-            // (`Got::Upload`) reads its cuts back on the CPU
-            // (`tight_upload`), and such a read of the card's memory stalls
-            // over the bus.
-            host.upload_buffer(crate::hostmem::Pool::Upload, bytes)
+        match target {
+            UploadTarget::CardMapped => {
+                let slot = std::cell::RefCell::new(None);
+                let ((buffer, data), placement) = allocate_staging(
+                    || {
+                        let res = crate::cardmem::reserve_committed_card(bytes)?;
+                        *slot.borrow_mut() = Some(res);
+                        Some(())
+                    },
+                    |()| {
+                        slot.borrow_mut().take();
+                    },
+                    || {
+                        let res = slot.borrow_mut().take()?;
+                        host.card_mapped_buffer_with_reservation(crate::hostmem::Pool::Upload, bytes, res)
+                    },
+                    || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
+                )?;
+                record_placement(&PLACEMENTS, placement);
+                log_placement_once(placement, bytes);
+                Some((buffer, data))
+            }
+            UploadTarget::SystemL0 => {
+                // System memory the CPU caches, instead of the card-mapped
+                // memory these arenas ask for by default; `UPLOAD` if the
+                // custom heap is refused. Counted on the card-budget line
+                // and logged once per outcome, after the allocation.
+                let got = match host.shared_scratch(crate::hostmem::Pool::Upload, bytes) {
+                    Some(l0) => Some((l0, Placement::SystemL0)),
+                    None => host
+                        .upload_buffer(crate::hostmem::Pool::Upload, bytes)
+                        .map(|up| (up, Placement::UploadL0Refused)),
+                };
+                got.map(|(buf, placement)| {
+                    record_placement(&PLACEMENTS, placement);
+                    log_placement_once(placement, bytes);
+                    buf
+                })
+            }
+            UploadTarget::Upload => {
+                // `texevents` needs the PC's memory: `mips::level_image`
+                // (`Got::Upload`) reads its cuts back on the CPU
+                // (`tight_upload`), and such a read of the card's memory stalls
+                // over the bus.
+                host.upload_buffer(crate::hostmem::Pool::Upload, bytes)
+            }
         }
     };
     let (want_own, len) = match want {
@@ -1170,8 +1234,28 @@ mod tests {
             (RingHeap::CardMapped, true, true),
             (RingHeap::CardMappedOnWine, false, true),
         ] {
-            assert_eq!(heap.card_mapped(false), windows, "{heap:?} on Windows");
-            assert_eq!(heap.card_mapped(true), wine, "{heap:?} under Wine");
+            assert_eq!(heap.target(false, false) == UploadTarget::CardMapped, windows, "{heap:?} on Windows");
+            assert_eq!(heap.target(true, false) == UploadTarget::CardMapped, wine, "{heap:?} under Wine");
+        }
+    }
+
+    #[test]
+    fn staging_host_routes_only_wine_staging_to_system_l0() {
+        for (heap, on_wine, staging_host, expected) in [
+            (RingHeap::Host, false, false, UploadTarget::Upload),
+            (RingHeap::Host, true, true, UploadTarget::Upload),
+            (RingHeap::CardMapped, false, true, UploadTarget::CardMapped),
+            (RingHeap::CardMapped, true, true, UploadTarget::CardMapped),
+            (RingHeap::CardMappedOnWine, false, false, UploadTarget::Upload),
+            (RingHeap::CardMappedOnWine, false, true, UploadTarget::Upload),
+            (RingHeap::CardMappedOnWine, true, false, UploadTarget::CardMapped),
+            (RingHeap::CardMappedOnWine, true, true, UploadTarget::SystemL0),
+        ] {
+            assert_eq!(
+                heap.target(on_wine, staging_host),
+                expected,
+                "{heap:?} on_wine={on_wine} staging_host={staging_host}"
+            );
         }
     }
 
@@ -1209,11 +1293,15 @@ mod tests {
     fn record_placement_counts_and_drains_each_variant() {
         assert!(std::mem::align_of::<PaddedCounter>() >= 64);
         assert!(std::mem::size_of::<PaddedCounter>() >= 64);
-        let counts: [PaddedCounter; 3] = [const { PaddedCounter(AtomicU64::new(0)) }; 3];
+        let counts: [PaddedCounter; PLACES] = [const { PaddedCounter(AtomicU64::new(0)) }; PLACES];
         record_placement(&counts, Placement::CardMapped);
         record_placement(&counts, Placement::CardMapped);
         record_placement(&counts, Placement::UploadFallback);
         record_placement(&counts, Placement::UploadOverBudget);
+        record_placement(&counts, Placement::SystemL0);
+        record_placement(&counts, Placement::SystemL0);
+        record_placement(&counts, Placement::SystemL0);
+        record_placement(&counts, Placement::UploadL0Refused);
         assert_eq!(counts[Placement::CardMapped as usize].0.load(Relaxed), 2);
         assert_eq!(
             counts[Placement::UploadFallback as usize].0.load(Relaxed),
@@ -1223,19 +1311,19 @@ mod tests {
             counts[Placement::UploadOverBudget as usize].0.load(Relaxed),
             1
         );
-        assert_eq!(drain_placements(&counts), [2, 1, 1]);
-        assert_eq!(drain_placements(&counts), [0, 0, 0]);
+        assert_eq!(drain_placements(&counts), [2, 1, 1, 3, 1]);
+        assert_eq!(drain_placements(&counts), [0; PLACES]);
     }
 
     #[test]
     fn should_log_once_stays_latched_after_drain() {
-        let counts: [PaddedCounter; 3] = [const { PaddedCounter(AtomicU64::new(0)) }; 3];
-        let logged: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+        let counts: [PaddedCounter; PLACES] = [const { PaddedCounter(AtomicU64::new(0)) }; PLACES];
+        let logged: [AtomicBool; PLACES] = [const { AtomicBool::new(false) }; PLACES];
 
         record_placement(&counts, Placement::CardMapped);
         assert!(should_log_once(&logged, Placement::CardMapped));
         assert!(!should_log_once(&logged, Placement::CardMapped));
-        assert_eq!(drain_placements(&counts), [1, 0, 0]);
+        assert_eq!(drain_placements(&counts), [1, 0, 0, 0, 0]);
 
         record_placement(&counts, Placement::CardMapped);
         assert!(!should_log_once(&logged, Placement::CardMapped));
