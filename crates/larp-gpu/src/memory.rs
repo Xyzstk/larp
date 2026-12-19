@@ -100,7 +100,7 @@ struct Numbered {
     /// constant, a fault).
     used: std::cell::Cell<u64>,
     /// The directory pages that show it.
-    pages: Vec<u32>,
+    pages: CopyPages,
     /// Of a buffer of pieces: the section numbered, as its offset in the
     /// copy and its bytes; the directory's offsets and the
     /// raw view are the section's.
@@ -236,24 +236,46 @@ fn direct_fill_offset(offset: u64) -> Result<u32, &'static str> {
     directory_offset(offset).ok_or("past the directory's 32-bit offsets")
 }
 
-/// The `(page, offset)` pairs filling a whole copy spanning
-/// `[first, first + len)`: each page-aligned page the copy holds whole
-/// that has no copy yet (`has_copy`) and whose offset fits the directory's
-/// 32 bits. A page past them is left out, so it stays unmapped (copy
-/// number 0) instead of wrapping to a wrong offset in the copy; the last
-/// directory entry likewise stays empty.
-fn whole_copy_fills(first: u64, len: u64, has_copy: impl Fn(u64) -> bool) -> Vec<(u64, u32)> {
-    let mut fills = Vec::new();
-    let mut at = first.next_multiple_of(PAGE);
-    while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-        if !has_copy(at / PAGE)
-            && let Some(off) = directory_offset(at - first)
-        {
-            fills.push((at / PAGE, off));
+/// Pages are published in ascending order for whole copies. Keep the
+/// initial consecutive run inline and record pages after gaps and direct
+/// mappings in insertion order, so retirement visits exactly what we filled.
+#[derive(Default)]
+struct CopyPages {
+    run: std::ops::Range<u32>,
+    extra: Vec<u32>,
+}
+
+impl CopyPages {
+    fn push(&mut self, page: u32) {
+        // The last directory page is reserved, so the end fits in u32.
+        if self.run.is_empty() {
+            self.run = page..page + 1;
+        } else if page == self.run.end && self.extra.is_empty() {
+            self.run.end += 1;
+        } else {
+            self.extra.push(page);
         }
-        at += PAGE;
     }
-    fills
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.run.clone().chain(self.extra.iter().copied())
+    }
+}
+
+/// Visit only full pages with representable offsets. The callback publishes
+/// unoccupied pages and returns whether this copy now owns that page.
+/// Each page is visited once, so earlier writes cannot affect later checks.
+fn whole_copy_fills(first: u64, len: u64, mut fill: impl FnMut(u64, u32) -> bool) -> CopyPages {
+    let mut pages = CopyPages::default();
+    let Some(end) = first.checked_add(len) else { return pages };
+    let limit = (end / PAGE).min(u64::from(MEMORY_PAGES) - 1);
+    for page in first.div_ceil(PAGE)..limit {
+        let Some(off) = directory_offset(page * PAGE - first) else { break };
+        if fill(page, off) {
+            pages.push(page as u32);
+        }
+    }
+    pages
 }
 
 impl Memory {
@@ -389,19 +411,18 @@ impl Memory {
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let mut pages = Vec::new();
                 let (first, len) = {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
-                for (page, off) in whole_copy_fills(first, len, |page| self.copy_number(page) != 0) {
-                    self.fill(
-                        page,
-                        CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                        off,
-                    );
-                    pages.push(page as u32);
-                }
+                let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
+                let pages = whole_copy_fills(first, len, |page, off| {
+                    if self.copy_number(page) != 0 {
+                        return false;
+                    }
+                    self.fill(page, number, off);
+                    true
+                });
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
@@ -515,7 +536,7 @@ impl Memory {
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
         let c = self.copies.get_mut(n).and_then(Option::take)?;
         let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
-        for &page in &c.pages {
+        for page in c.pages.iter() {
             if self.copy_number(u64::from(page)) == number {
                 self.empty(u64::from(page));
             }
@@ -875,16 +896,82 @@ mod tests {
     /// directory entry.
     #[test]
     fn a_whole_copy_past_the_directory_offsets_leaves_the_page_unmapped() {
-        let fills = whole_copy_fills(0, (1 << 32) + PAGE, |_| false);
+        let mut fills = Vec::new();
+        whole_copy_fills(0, (1 << 32) + PAGE, |p, off| {
+            fills.push((p, off));
+            true
+        });
         assert!(fills.contains(&(0, 0)));
         assert!(fills.contains(&((1 << 16) - 1, 0xffff_0000)));
         assert!(
             !fills.iter().any(|&(page, _)| page == 1 << 16),
             "the page at offset 1 << 32 stays unmapped"
         );
-        assert_eq!(whole_copy_fills(0, 2 * PAGE, |page| page == 1), vec![(0, 0)]);
+        assert!(whole_copy_fills(0, 2 * PAGE, |page, _| page != 1).iter().eq([0]));
         let last = (u64::from(MEMORY_PAGES) - 1) * PAGE;
-        assert!(whole_copy_fills(last, PAGE, |_| false).is_empty());
+        assert!(whole_copy_fills(last, PAGE, |_, _| true).iter().next().is_none());
+    }
+
+    #[test]
+    fn copy_pages_preserve_holes_offsets_and_late_direct_fills() {
+        let mut writes = Vec::new();
+        let mut pages = whole_copy_fills(3, 7 * PAGE, |page, off| {
+            if page == 3 { return false; }
+            writes.push((page, off));
+            true
+        });
+        assert_eq!(writes, [1, 2, 4, 5, 6].map(|p| (p, (p * PAGE - 3) as u32)));
+        pages.push(0);
+        pages.push(3);
+        assert!(pages.iter().eq([1, 2, 4, 5, 6, 0, 3]));
+        let dense = whole_copy_fills(0, SECTION, |_, _| true);
+        assert_eq!(dense.extra.capacity(), 0);
+        assert!(dense.iter().eq(0..(SECTION / PAGE) as u32));
+    }
+
+    /// cargo test --release -p larp-gpu --lib copy_pages_throughput -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn copy_pages_throughput() {
+        use std::hint::black_box;
+        for count in [1usize, 64, 4096] {
+            for stride in [0, 2] {
+                let taken: Vec<_> = (0..count).map(|p| stride != 0 && p % stride == 1).collect();
+                for stream in [false, true, true, false] {
+                    let start = std::time::Instant::now();
+                    let mut sum = 0;
+                    for _ in 0..(1_000_000 / count).min(100_000) {
+                        let occupied = black_box(&taken);
+                        let len = black_box(count as u64 * PAGE);
+                        if stream {
+                            let pages = whole_copy_fills(0, len, |p, off| {
+                                if occupied[p as usize] { return false; }
+                                black_box((p, off));
+                                true
+                            });
+                            sum += black_box(pages).iter().count();
+                        } else {
+                            let mut fills = Vec::new();
+                            let mut at = 0;
+                            while at + PAGE <= len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+                                if !occupied[(at / PAGE) as usize] && let Some(off) = directory_offset(at) {
+                                    fills.push((at / PAGE, off));
+                                }
+                                at += PAGE;
+                            }
+                            let mut pages = Vec::new();
+                            for (p, off) in fills {
+                                black_box((p, off));
+                                pages.push(p as u32);
+                            }
+                            sum += black_box(pages).len();
+                        }
+                    }
+                    println!("{count} pages stride={stride} stream={stream} {sum} {:?}", start.elapsed());
+                    assert_eq!(sum, taken.iter().filter(|&&b| !b).count() * (1_000_000 / count).min(100_000));
+                }
+            }
+        }
     }
 
     /// The direct-address caller returns its fault rather than a wrapped
