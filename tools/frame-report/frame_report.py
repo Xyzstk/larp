@@ -306,28 +306,27 @@ def summarize(rows):
         ]
         return round(max(ratios), 2) if ratios else None
 
-    def window_values(key):
-        return [r[key] for r in rows if r.get(key) is not None]
-
-    def window_percentile(key, fraction):
-        values = sorted(window_values(key))
+    def gpu_window_stats(key):
+        values = [r[key] for r in rows if r.get(key) is not None]
         if not values:
-            return None
-        rank = (len(values) - 1) * fraction
+            return None, None, None
+        values.sort()
+        count = len(values)
+        middle = count // 2
+        median = values[middle] if count % 2 else (values[middle - 1] + values[middle]) / 2
+        rank = (count - 1) * 0.95
         lower = int(rank)
-        upper = min(lower + 1, len(values) - 1)
-        return round(
-            values[lower] + (values[upper] - values[lower]) * (rank - lower),
-            3,
-        )
+        upper = min(lower + 1, count - 1)
+        p95 = round(values[lower] + (values[upper] - values[lower]) * (rank - lower), 3)
+        return median, p95, values[-1]
 
     changes = [r["interval_change_p95_ms"] for r in rows if r.get("interval_change_p95_ms") is not None]
     metrics = {k: average(k) for k in (*HOST, *CARD)}
     measured = [r for r in rows if r.get("present_us", 0) > 0]
     present_us = sum(r["present_us"] for r in measured)
     present_frames = sum(r["frames"] for r in measured)
-    gpu_times = window_values("gpu_wait_ms")
-    gpu_busy = window_values("gpu_busy_pct")
+    gpu_wait_median, gpu_wait_p95, gpu_wait_peak = gpu_window_stats("gpu_wait_ms")
+    gpu_busy_median, gpu_busy_p95, gpu_busy_peak = gpu_window_stats("gpu_busy_pct")
     p99s = [r["p99"] for r in rows if r.get("p99") is not None]
     memory = dict(
         peak_vram_used_mb=peak("vram_used_mb"),
@@ -344,12 +343,12 @@ def summarize(rows):
         present_fps=round(1_000_000 * present_frames / present_us, 2) if present_us else None,
         present_frames=present_frames,
         median_window_p95=statistics.median(r["p95"] for r in rows),
-        median_window_gpu_wait_ms=statistics.median(gpu_times) if gpu_times else None,
-        p95_window_gpu_wait_ms=window_percentile("gpu_wait_ms", 0.95),
-        peak_window_gpu_wait_ms=max(gpu_times, default=None),
-        median_window_gpu_busy_pct=statistics.median(gpu_busy) if gpu_busy else None,
-        p95_window_gpu_busy_pct=window_percentile("gpu_busy_pct", 0.95),
-        peak_window_gpu_busy_pct=max(gpu_busy, default=None),
+        median_window_gpu_wait_ms=gpu_wait_median,
+        p95_window_gpu_wait_ms=gpu_wait_p95,
+        peak_window_gpu_wait_ms=gpu_wait_peak,
+        median_window_gpu_busy_pct=gpu_busy_median,
+        p95_window_gpu_busy_pct=gpu_busy_p95,
+        peak_window_gpu_busy_pct=gpu_busy_peak,
         median_window_interval_change_p95_ms=statistics.median(changes) if changes else None,
         median_window_p99=statistics.median(p99s) if p99s else None,
         worst=max(r["worst"] for r in rows),
