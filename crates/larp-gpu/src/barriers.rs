@@ -169,18 +169,30 @@ const LAYOUTS: [u32; 5] = [
 
 /// The most groups a title call has (its batch holds 256), and records of
 /// one kind (1,024).
-const MOST_GROUPS: u32 = 256;
-const MOST_RECORDS: u32 = 1024;
+pub(crate) const MOST_GROUPS: u32 = 256;
+pub(crate) const MOST_RECORDS: u32 = 1024;
 
 const GROUP_TEXTURE: u32 = 1;
 const GROUP_BUFFER: u32 = 2;
 
 /// `D3D12_BARRIER_GROUP` as the title builds it.
 #[repr(C)]
-struct Group {
-    kind: u32,
-    count: u32,
-    records: *const u8,
+#[derive(Clone, Copy)]
+pub(crate) struct Group {
+    pub(crate) kind: u32,
+    pub(crate) count: u32,
+    pub(crate) records: *const u8,
+}
+
+/// A group's record size by kind, and where in a record the resource it
+/// names is (a global barrier names none); `None` for a kind not known.
+pub(crate) fn record_layout(kind: u32) -> Option<(usize, Option<usize>)> {
+    match kind {
+        0 => Some((size_of::<Global>(), None)),
+        GROUP_TEXTURE => Some((size_of::<TextureRecord>(), Some(std::mem::offset_of!(TextureRecord, resource)))),
+        GROUP_BUFFER => Some((size_of::<BufferRecord>(), Some(std::mem::offset_of!(BufferRecord, resource)))),
+        _ => None,
+    }
 }
 
 /// `D3D12_BUFFER_BARRIER`.

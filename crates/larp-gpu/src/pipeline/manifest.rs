@@ -300,6 +300,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // is, so an `=ab` A/B run keeps the manifest (and its A/B segments
     // really do alternate instead of invalidating it).
     "LARP_OPT_RECORD_PRIORITY",
+    // Which threads translate recorded lists; scheduling only, not a PSO input.
+    "LARP_DEFER_LISTS",
     // The input mapping and button prompts, and the mouse and driving knobs
     // with them: the play launchers set different values of the first four
     // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
@@ -1818,6 +1820,8 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
+        assert!(!affects_blobs(OsStr::new("LARP_DEFER_LISTS")));
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");

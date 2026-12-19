@@ -306,6 +306,42 @@ pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().map_or(0, |p| p.writes(i))
 }
 
+fn write_end(dst: u64, len: u64) -> Option<u64> {
+    if len == 0 {
+        None
+    } else {
+        dst.checked_add(len)
+    }
+}
+
+/// The device is about to write the view descriptors `[dst, dst + len)`
+/// (bytes): in a rewrite of a global table, each persistent table they meet is
+/// kept from draws until the rewrite ends.
+pub(crate) fn will_write(dst: u64, len: u64) {
+    let Some(end) = write_end(dst, len) else {
+        return;
+    };
+    if !crate::list::tables_rewriting() {
+        return;
+    }
+    // Read now if no draw has yet: else a run's first rewrite takes no lock.
+    let Some(p) = persistent() else {
+        return;
+    };
+    if end <= p.low || dst >= p.high {
+        return;
+    }
+    let from = p
+        .tables
+        .partition_point(|t| t.start <= dst)
+        .saturating_sub(1);
+    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
+        if t.end > dst {
+            crate::list::table_writing(t.index);
+        }
+    }
+}
+
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
 /// persistent table it meets has its count of writes moved.
 pub(crate) fn written(dst: u64, len: u64) {
@@ -534,6 +570,13 @@ mod tests {
             vec![Table { start: 0x2000, end: 0x2200, index: 2 }, Table { start: 0x1000, end: 0x1200, index: 0 }],
             vec![0xdead_0001, 0, 0xdead_0002, 0].into_boxed_slice(),
         )
+    }
+
+    #[test]
+    fn write_end_rejects_empty_and_overflow_ranges() {
+        assert_eq!(write_end(0x1000, 0), None);
+        assert_eq!(write_end(u64::MAX - 3, 8), None);
+        assert_eq!(write_end(0x1000, 0x100), Some(0x1100));
     }
 
     #[test]

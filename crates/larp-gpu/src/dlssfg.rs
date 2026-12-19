@@ -1637,7 +1637,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    let key = title_list as usize;
+    // (The list the submission will name: with calls written down, not the
+    // title's, `crate::list::thin`.)
+    let key = crate::list::submitted_as(title_list) as usize;
     let Some((copies, picked)) = input_copies(depth, vectors, key) else { return };
     // Frame generation may still read the set on the present queue: the
     // host queue that runs `list` waits for it first.
