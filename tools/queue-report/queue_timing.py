@@ -1,5 +1,6 @@
 """Summarize LARP_CARD_TIMES submission histograms over a UTC interval."""
 import argparse
+from bisect import bisect_left, bisect_right
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -183,6 +184,9 @@ def summarize(lines, start, end):
         if "draws and dispatches recorded: " in line:
             at = line.index("draws and dispatches recorded: ") + len("draws and dispatches recorded: ")
             pair = line[at:]
+            # Locate physical-line joins once, then binary-search the two histogram fields.
+            # Wrapped reports can contain many joins at narrow console widths.
+            line_cuts = [cut - prefix for cut in joins(marked)]
             draws, begun, submits = pair.partition("; ExecuteCommandLists begun:")
             if not begun:
                 raise ValueError("Unexpected histogram layout")
@@ -192,8 +196,9 @@ def summarize(lines, start, end):
             for key, text, offset in (("records", draws, at),
                                       ("submits", submits, at + len(draws) + len(begun))):
                 # Join offsets are in the line as marked, before any decoration was stripped.
-                cuts = [cut - prefix - offset for cut in joins(marked)
-                        if offset <= cut - prefix <= offset + len(text)]
+                first = bisect_left(line_cuts, offset)
+                last = bisect_right(line_cuts, offset + len(text), first)
+                cuts = [cut - offset for cut in line_cuts[first:last]]
                 total, tail = bins(text, cuts)
                 counts[key] += n * total
                 late[key] += n * tail
