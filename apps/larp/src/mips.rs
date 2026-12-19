@@ -1921,13 +1921,20 @@ extern "system" fn release(texture: u64) -> u64 {
                 free(at, 0, 0x8000);
             }
         }
+        // A promoted dictionary texture can have cleared its field since
+        // placement. Resolve the handle before release_parts drops the object.
+        let promoted = if memory == 0 && get::<u64>(tex + 0x20) != 0 {
+            if flags & 4 != 0 { address } else { texture_address(tex) }
+        } else {
+            0
+        };
         // 0x144FB04BC
         t.call1(c.release_parts, parts.at() as u64);
         put::<u64>(tex + 0x20, 0);
-        if layer::is_loaded(memory) {
+        if layer::is_handle(memory) {
             layer::field_names(memory, false);
-            RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
-            ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
+        } else if layer::is_handle(promoted) {
+            layer::promoted_released(promoted, tex);
         }
     }
     0
@@ -2299,9 +2306,17 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
     }
 }
 
-/// The colour ramp's plain images, by handle, from the first sample of a
-/// texture to its release ([`release`]).
-static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
+// tex_colour_ramp_sample_cpu_q calls ramp_address at 0x14077A75D, checks
+// for zero at 0x14077A76A and checks RAMP_FORMAT at 0x14077A770. It samples
+// synchronously before returning and never keeps the base across calls.
+// Pin this sample independently in case another thread releases the handle.
+fn pin_ramp(image: std::sync::Arc<[u8]>) -> u64 {
+    thread_local! {
+        static SAMPLE: std::cell::Cell<Option<std::sync::Arc<[u8]>>> = const { std::cell::Cell::new(None) };
+    }
+    let address = image.as_ptr() as u64;
+    SAMPLE.try_with(|slot| slot.set(Some(image))).map_or(0, |()| address)
+}
 
 /// The format the colour ramp reads (it leaves any other alone,
 /// 0x14077A770): four bytes a texel.
@@ -2310,8 +2325,10 @@ const RAMP_FORMAT: u64 = 0x1C;
 /// At the call of `tex_cpu_address_of_q(memory, resource)` in
 /// `tex_colour_ramp_sample_cpu_q` (0x14077A75D), every sample: the address
 /// the ramp adds its layout's offsets to. For a loaded handle, level 0's
-/// plain image at the title's row pitch for the format the ramp reads, kept
-/// until the texture's release; 0 (the ramp skips the sample, 0x14077A76A)
+/// plain image at the title's row pitch for the format the ramp reads.
+/// The last promoted object's release invalidates the cache, but this
+/// sample stays pinned until the next sample on this thread. Returns 0
+/// (the ramp skips the sample, 0x14077A76A)
 /// when the layer has none. The ramp's layout objects are all
 /// [`ramp_layout`]'s, kept by the texture's size, so a texture with no
 /// handle, read at its memory through one of them, is said.
@@ -2326,28 +2343,27 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     } else {
         memory
     };
-    if !layer::is_loaded(handle) {
+    if !layer::is_handle(handle) {
         warn(Warn::RampTexture, || {
             format!("the colour ramp's texture (memory {memory:#x}, resource {resource:#x}) has no loaded handle: read at its memory through a plain layout")
         });
         // SAFETY: `tex_cpu_address_of_q(memory, resource)`.
         return unsafe { t.call2(t.m.calls.cpu_address_of, memory, resource) };
     }
-    if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&handle) {
-        return image.as_ptr() as u64;
-    }
-    let Some(image) = layer::level_image(handle, 0) else {
+    let Some(image) = layer::ramp_image(handle, || {
+        let image = layer::level_image(handle, 0)?;
+        // SAFETY: `tex_level_row_pitch_q(width, format, level)`.
+        let row = unsafe { t.call3(t.m.calls.row_pitch, u64::from(image.width), RAMP_FORMAT, 0) as u32 };
+        let m = Measures { row, slice: row.checked_mul(image.rows)?, rows: image.rows, depth: 1 };
+        let mut plain = vec![0u8; m.slice as usize];
+        // SAFETY: `plain`'s bytes.
+        unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
+        Some(plain.into())
+    }) else {
         warn(Warn::RampTexture, || format!("the colour ramp's texture at handle {handle:#x} has no plain image: not sampled"));
         return 0;
     };
-    // SAFETY: `tex_level_row_pitch_q(width, format, level)`.
-    let row = unsafe { t.call3(t.m.calls.row_pitch, u64::from(image.width), RAMP_FORMAT, 0) as u32 };
-    let m = Measures { row, slice: row.wrapping_mul(image.rows), rows: image.rows, depth: 1 };
-    let mut plain = vec![0u8; m.slice as usize].into_boxed_slice();
-    // SAFETY: `plain`'s bytes.
-    unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
-    let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
-    images.entry(handle).or_insert(plain).as_ptr() as u64
+    pin_ramp(image)
 }
 
 /// At the call of `tex_xg_layout_create_q(description block)` in
@@ -2357,12 +2373,6 @@ extern "system" fn ramp_layout(block: u64) -> u64 {
     // SAFETY: the ramp's description block (0x14077A7FE to 0x14077A873).
     unsafe { plain_layout(block as usize) as u64 }
 }
-
-/// The start of a loaded texture's memory as the title placed it
-/// (`layer::memory_start`), by handle, for [`rows_from_memory`]: from the
-/// first object that reads the texture to the texture's release
-/// ([`release`]). Shared, so a release leaves a reader its bytes.
-static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, std::sync::Arc<[u8]>>>> = LazyLock::new(Default::default);
 
 /// The value that ends a row before its length (0x14404D959).
 const ROW_END: u32 = 0xFFFF_BBFF;
@@ -2513,19 +2523,9 @@ extern "system" fn rows_from_memory(object: u64) {
 /// Use the original row bytes while the texture has never exposed a resource
 /// object. Otherwise use the existing reconstruction and its readback cache.
 fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
-    if let Some(bytes) = layer::placed_row_prefix(handle, len) {
-        return bytes;
-    }
-    if let Some(bytes) = ROWS_MEMORY.read().unwrap_or_else(|e| e.into_inner()).get(&handle)
-        && bytes.len() >= len
-    {
-        return bytes.clone();
-    }
-    let Some(bytes) = layer::memory_start(handle, len) else {
+    let Some(bytes) = layer::row_memory(handle, len) else {
         unreached(0x1_4404_D956, "the rows' loaded texture has no memory the layer can rebuild")
     };
-    let bytes: std::sync::Arc<[u8]> = bytes.into();
-    ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).insert(handle, bytes.clone());
     bytes
 }
 
@@ -2840,6 +2840,41 @@ mod abort_tests {
 #[cfg(test)]
 mod row_tests {
     use super::*;
+
+    #[test]
+    fn promoted_ramp_survives_release_only_until_the_next_sample() {
+        use std::sync::Arc;
+        let handle = layer::hand_out_loaded(&layer::Loaded {
+            texture: 42, desc: [0; 14], memory: 0, size: 0, row_prefix_len: 0,
+        });
+        layer::field_names(handle, true);
+        let image = layer::ramp_image(handle, || Some(Arc::from([1, 2, 3, 4]))).unwrap();
+        let weak = Arc::downgrade(&image);
+        let address = pin_ramp(image);
+        layer::promoted_released(handle, 43);
+        let cached = layer::ramp_image(handle, || None).unwrap();
+        assert_eq!(cached.as_ptr() as u64, address);
+        drop(cached);
+        std::thread::spawn(move || layer::promoted_released(handle, 42)).join().unwrap();
+        assert!(!layer::is_loaded(handle));
+        assert_eq!(&*weak.upgrade().unwrap(), &[1, 2, 3, 4]);
+        pin_ramp(Arc::from([5, 6, 7, 8]));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn release_during_ramp_readback_cannot_repopulate_the_cache() {
+        let handle = layer::hand_out_loaded(&layer::Loaded {
+            texture: 42, desc: [0; 14], memory: 0, size: 0, row_prefix_len: 0,
+        });
+        layer::field_names(handle, true);
+        let result = layer::ramp_image(handle, || {
+            layer::field_names(handle, false);
+            Some(std::sync::Arc::from([1, 2, 3, 4]))
+        });
+        assert!(result.is_none());
+        assert!(!layer::is_loaded(handle));
+    }
 
     #[test]
     fn loaded_rows_survive_placement_without_a_gpu_image() {
