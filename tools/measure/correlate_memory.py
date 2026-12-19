@@ -303,9 +303,17 @@ def correlate(
     for event in events:
         at = event["timestamp_utc"]
         index = bisect.bisect_left(times, at)
-        candidates = ordered[max(0, index - 1) : min(len(ordered), index + 1)]
-        nearest = min(candidates, key=lambda sample: abs((sample["timestamp_utc"] - at).total_seconds()))
-        delta_ms = abs((nearest["timestamp_utc"] - at).total_seconds()) * 1000
+        # Only the two neighbors can win; keep the left one on a tie.
+        if index == 0:
+            best, delta = 0, (times[0] - at).total_seconds()
+        elif index == len(times):
+            best, delta = index - 1, (at - times[-1]).total_seconds()
+        else:
+            left = (at - times[index - 1]).total_seconds()
+            right = (times[index] - at).total_seconds()
+            best, delta = (index - 1, left) if left <= right else (index, right)
+        nearest = ordered[best]
+        delta_ms = delta * 1000
         sample_data = None
         if delta_ms <= window:
             sample_data = {
