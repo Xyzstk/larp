@@ -2311,6 +2311,13 @@ enum Shown {
     Kept,
 }
 
+#[derive(Clone, Copy)]
+enum PresentFrom {
+    Title,
+    Midframe,
+    Pacer,
+}
+
 /// A late pacer cannot display pictures at deadlines already passed.
 /// Keep the newest one due, but never skip the title's own picture.
 fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(Shown, u64)> {
@@ -3037,7 +3044,9 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     let Some((total, trigger_gen)) = midframe_record_lists(&MIDFRAME, n_lists) else {
         return;
     };
+    let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::MidframeLockWait);
     let mut presenting = held(&PRESENTING);
+    drop(wait);
     let Some(p) = presenting.as_mut() else {
         disable_midframe();
         return;
@@ -3081,7 +3090,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if let Some((_, shown)) = p.waiting.pop_front() {
         p.let_go_of_anchor();
         let before = p.sent;
-        p.show(host, shown, None);
+        p.show(host, shown, None, PresentFrom::Midframe);
         if p.sent > before {
             p.mid.push_observe(p.sent, Instant::now(), false, true);
         }
@@ -3464,7 +3473,7 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented. Returns `true`
     /// when `Present()` ran.
-    fn show(&mut self, host: &Host, shown: Shown, mut reflex: Option<&mut Presentation<'_>>) -> bool {
+    fn show(&mut self, host: &Host, shown: Shown, mut reflex: Option<&mut Presentation<'_>>, from: PresentFrom) -> bool {
         let generated = matches!(&shown, Shown::Generated(_));
         let Some(pictures) = self.pictures.clone() else {
             return false;
@@ -3527,7 +3536,7 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present(host, generated, reflex);
+            self.present(host, generated, reflex, from);
             // The first generated picture is counted when the card has made it
             // (`ShownMeter::anchored`), where the pacer waits for that.
             if !(shown == Shown::Generated(0) && pace_from_made()) {
@@ -3608,7 +3617,7 @@ impl Presenting {
             }
 
             fn show_blended(&mut self) -> bool {
-                self.presenting.show(self.host, Shown::Kept, Some(self.reflex))
+                self.presenting.show(self.host, Shown::Kept, Some(self.reflex), PresentFrom::Title)
             }
 
             fn get_buffer(&mut self) -> Option<ID3D12Resource> {
@@ -3671,7 +3680,7 @@ impl Presenting {
             }
 
             fn present(&mut self) {
-                self.presenting.present(self.host, false, Some(self.reflex));
+                self.presenting.present(self.host, false, Some(self.reflex), PresentFrom::Title);
             }
         }
         drive_proxy_show(&mut LiveProxyShow {
@@ -3693,12 +3702,25 @@ impl Presenting {
         host: &Host,
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] generated: bool,
         reflex: Option<&mut Presentation<'_>>,
+        from: PresentFrom,
     ) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // Serialize Present against concurrent GRAPHICS queue submissions
         // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
         // (`nvwgf2umx.dll` crash #4785 / #2568).
-        if crate::host::presented(host.present_swap_chain(&self.swap_chain, reflex)) {
+        let presented = {
+            let _part = match from {
+                PresentFrom::Title => None,
+                PresentFrom::Midframe => Some(crate::framewaits::present_part(
+                    crate::framewaits::PresentPart::MidframePresent,
+                )),
+                PresentFrom::Pacer => Some(crate::framewaits::present_part(
+                    crate::framewaits::PresentPart::PacerPresent,
+                )),
+            };
+            host.present_swap_chain(&self.swap_chain, reflex)
+        };
+        if crate::host::presented(presented) {
             PRESENTED.fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
             if generated {
@@ -3731,7 +3753,7 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept, None);
+                    self.show(host, Shown::Kept, None, PresentFrom::Title);
                 }
             }
         }
@@ -4483,7 +4505,9 @@ fn switch(
             return None;
         }
     }
+    let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::TitleLockWait);
     let mut presenting = held(&PRESENTING);
+    drop(wait);
     if wanted == current && running() == Some(generator) {
         return Some(presenting);
     }
@@ -4723,7 +4747,9 @@ pub(crate) fn present(
         let mut owner = presenting.take().expect("presenting side in use");
         drop(presenting);
         let result = proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain, owner.wait());
+        let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::TitleLockWait);
         presenting = held(&PRESENTING);
+        drop(wait);
         let p = presenting.insert(owner);
         match result {
             Ok(Some((provider, memory))) => {
@@ -4993,7 +5019,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept, Some(reflex));
+        p.show(host, Shown::Kept, Some(reflex), PresentFrom::Title);
         return true;
     }
     if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
@@ -5045,7 +5071,7 @@ pub(crate) fn present(
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;
-    p.show(host, Shown::Generated(0), Some(reflex));
+    p.show(host, Shown::Generated(0), Some(reflex), PresentFrom::Title);
     // On the queue from here; `now`, the title's present, is a generation's
     // preparation earlier and stays the start of the pictures' times.
     let sent = Instant::now();
@@ -5793,6 +5819,7 @@ fn pacer() {
     let fence_event = unsafe { CreateEventW(None, false, false, None) }.ok();
     let wake_event = pacer_wake_event();
     let mut presenting = held(&PRESENTING);
+    let mut pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
     loop {
         if let Some(p) = presenting.as_mut() {
             p.land();
@@ -5865,16 +5892,20 @@ fn pacer() {
                         }
                         .is_ok();
                         if armed {
+                            drop(pacer_hold);
                             drop(presenting);
                             let handles = [fe, we];
                             // SAFETY: valid event handles with finite wait.
                             unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
                             presenting = held(&PRESENTING);
+                            pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                         } else {
+                            drop(pacer_hold);
                             presenting = WAITING
                                 .wait_timeout(presenting, anchor_poll(most, took))
                                 .unwrap_or_else(|e| e.into_inner())
                                 .0;
+                            pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                         }
                     }
                     AnchorWait::Spin { wake: we } => {
@@ -5882,6 +5913,7 @@ fn pacer() {
                         // past `most`; poll with a zero-timeout wake check + bounded cooperative yield.
                         let fence = p.fence.clone();
                         let deadline = since + most;
+                        drop(pacer_hold);
                         drop(presenting);
                         while Instant::now() < deadline {
                             // SAFETY: our fence and live wake event handle; 0 ms timeout never blocks.
@@ -5893,12 +5925,15 @@ fn pacer() {
                             std::thread::yield_now();
                         }
                         presenting = held(&PRESENTING);
+                        pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                     }
                     AnchorWait::Poll => {
+                        drop(pacer_hold);
                         presenting = WAITING
                             .wait_timeout(presenting, anchor_poll(most, took))
                             .unwrap_or_else(|e| e.into_inner())
                             .0;
+                        pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                     }
                 }
                 continue;
@@ -5907,11 +5942,21 @@ fn pacer() {
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         let observing = midframe_on(host) && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
         presenting = match due {
-            None if observing => WAITING
-                .wait_timeout(presenting, Duration::from_micros(500))
-                .unwrap_or_else(|e| e.into_inner())
-                .0,
-            None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
+            None if observing => {
+                drop(pacer_hold);
+                let next = WAITING
+                    .wait_timeout(presenting, Duration::from_micros(500))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
+                next
+            }
+            None => {
+                drop(pacer_hold);
+                let next = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
+                pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
+                next
+            }
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
@@ -5920,7 +5965,10 @@ fn pacer() {
                     } else {
                         at - now
                     };
-                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
+                    drop(pacer_hold);
+                    let next = WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0;
+                    pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
+                    next
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -5929,7 +5977,7 @@ fn pacer() {
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         let before = p.sent;
                         p.meter.skipped += skipped;
-                        p.show(host, shown, None);
+                        p.show(host, shown, None, PresentFrom::Pacer);
                         if midframe_on(host) {
                             disarm_midframe_injection();
                             if p.sent > before && generated_each() == 1 && matches!(shown, Shown::Kept) {

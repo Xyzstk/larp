@@ -109,6 +109,34 @@ static IN: [[AtomicU64; 3]; CALLS] = [const { [const { AtomicU64::new(0) }; 3] }
 /// microseconds asleep.
 static SLEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// A frame-generation lock or Present interval, split by origin.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum PresentPart {
+    TitleLockWait,
+    MidframeLockWait,
+    PacerLockHold,
+    MidframePresent,
+    PacerPresent,
+}
+
+const PRESENT_PARTS: usize = 5;
+const PRESENT_PART_NAMES: [&str; PRESENT_PARTS] = [
+    "title lock wait",
+    "midframe lock wait",
+    "pacer lock hold",
+    "midframe swap-chain Present",
+    "pacer swap-chain Present",
+];
+
+/// Keep independent origin buckets off each other's cache lines.
+#[repr(align(64))]
+struct PresentPartSums([AtomicU64; 3]);
+
+/// Per part since the last report: calls, microseconds, longest call.
+static PRESENT_PART_SUMS: [PresentPartSums; PRESENT_PARTS] =
+    [const { PresentPartSums([const { AtomicU64::new(0) }; 3]) }; PRESENT_PARTS];
+
 thread_local! {
     /// Whether this thread is inside a call counted here: a call of the
     /// title's that another one makes (the extended form of one) counts
@@ -139,6 +167,28 @@ impl Drop for Timed {
         INSIDE.set(false);
         let us = since.elapsed().as_micros() as u64;
         let sum = &IN[what as usize];
+        sum[0].fetch_add(1, Relaxed);
+        sum[1].fetch_add(us, Relaxed);
+        sum[2].fetch_max(us, Relaxed);
+    }
+}
+
+/// A frame-generation present or lock interval. Unlike the title-call timer,
+/// this does not touch the nesting state and can run on the pacer or submit thread.
+pub(crate) struct PresentTimed(Option<(PresentPart, Instant)>);
+
+pub(crate) fn present_part(what: PresentPart) -> PresentTimed {
+    if !crate::cardzones::times() {
+        return PresentTimed(None);
+    }
+    PresentTimed(Some((what, Instant::now())))
+}
+
+impl Drop for PresentTimed {
+    fn drop(&mut self) {
+        let Some((what, since)) = self.0 else { return };
+        let us = since.elapsed().as_micros() as u64;
+        let sum = &PRESENT_PART_SUMS[what as usize].0;
         sum[0].fetch_add(1, Relaxed);
         sum[1].fetch_add(us, Relaxed);
         sum[2].fetch_max(us, Relaxed);
@@ -352,6 +402,27 @@ pub(crate) fn report(frames: f64) {
             )
         })
         .collect();
+    let parts: Vec<String> = PRESENT_PART_SUMS
+        .iter()
+        .zip(PRESENT_PART_NAMES)
+        .filter_map(|(sum, name)| {
+            let [n, us, longest] = sum.0.each_ref().map(|c| c.swap(0, Relaxed));
+            (n > 0).then(|| {
+                format!(
+                    "{name} {:.2} ms/frame, {:.1} calls/frame, {:.2} ms max",
+                    us as f64 / 1e3 / frames,
+                    n as f64 / frames,
+                    longest as f64 / 1e3,
+                )
+            })
+        })
+        .collect();
+    if !parts.is_empty() {
+        tracing::info!(
+            "frame generation present parts (LARP_CARD_TIMES): overlapping intervals per frame over {frames:.0} frames: {}",
+            parts.join("; "),
+        );
+    }
     if calls.is_empty() && fences.is_empty() {
         return;
     }
@@ -364,4 +435,27 @@ pub(crate) fn report(frames: f64) {
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+#[cfg(test)]
+mod present_part_tests {
+    use super::*;
+
+    struct ResetInside;
+
+    impl Drop for ResetInside {
+        fn drop(&mut self) {
+            INSIDE.with(|inside| inside.set(false));
+        }
+    }
+
+    #[test]
+    fn present_parts_nest_without_resetting_title_call() {
+        INSIDE.with(|inside| inside.set(true));
+        let _reset = ResetInside;
+        drop(PresentTimed(Some((
+            PresentPart::PacerPresent,
+            Instant::now(),
+        ))));
+        assert!(INSIDE.with(Cell::get));
+    }
 }
