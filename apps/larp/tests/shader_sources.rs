@@ -322,7 +322,7 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
                     normalized(source).contains("[WaveSize(32)] [numthreads(32, 1, 1)] void main(")
                 );
                 let mut host = interface.clone();
-                let path = shader_replace::apply(hash, "compute", &mut host).unwrap_or_else(|| {
+                let path = shader_replace::apply(hash, "compute", &mut host, true).unwrap_or_else(|| {
                     panic!("{hash} missing for {lanes} lanes, heap limit {limit}")
                 });
                 let expected = dir.join(folder).join(format!("{hash}.compute.dxil"));

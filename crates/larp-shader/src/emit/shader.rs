@@ -230,6 +230,14 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// same rows read at an unknown row are always right.
 pub const USER_ZERO: u32 = 0x10a;
 
+/// A user-data dword the host computes (`root` `Other`): the word of the
+/// list of the view table at root parameter `slot` at entry `dword`, the
+/// word the program would otherwise read from `t<SLOT_TABLES>`
+/// (`LARP_USER_TABLE_WORDS`, `lower.rs` `heap_index`). The host takes it from
+/// the list it builds for the bind, so the program reads it from its root
+/// constants instead of a buffer.
+pub const USER_TABLE_WORD: u32 = 0x110;
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;

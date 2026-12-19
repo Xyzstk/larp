@@ -801,6 +801,8 @@ mod tests {
                     ud[u.index as usize] = match (u.root, u.slot) {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) => 0,
+                        // (`t<SLOT_TABLES>` is zeros here, and so is every list word)
+                        (RootType::Other(crate::emit::USER_TABLE_WORD), _) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }

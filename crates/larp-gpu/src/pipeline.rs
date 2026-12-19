@@ -395,8 +395,20 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
+                // A program with a replacement is translated with its user data where the
+                // console layout puts them: the replacement's code reads them there and keeps
+                // only the translation's interface (`shader_replace::apply`). Without a switch
+                // that moves them, that is the program's own translation (as before them).
+                let console = larp_shader::emit::moves_user_data()
+                    && crate::shader_replace::has(&self.hash, self.stage);
                 let mut done = catch_translation(self.stage, &self.hash, false, || {
-                    translate(&self.container, Some(&self.blake3), false)
+                    if console {
+                        crate::descriptor::host::probe_view_limit();
+                        crate::shader_cache::host_shader_console_layout(&self.container, Some(&self.blake3))
+                            .map(|(host, meta)| translated_from_meta(host, meta))
+                    } else {
+                        translate(&self.container, Some(&self.blake3), false)
+                    }
                 });
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
@@ -430,7 +442,7 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host, console || without);
                         t.replaced = applied.is_some();
                         // It put the replacement's code in `host`, where the
                         // translation's was before `Code::take`.
@@ -563,7 +575,14 @@ impl Shader {
         let mut again = false;
         let done = t.code.get_or_reload(|| {
             again = true;
-            self.translate_again(quad)
+            // The program's own translation of a program with a replacement file
+            // keeps the console layout's user data ([`Shader::translated`]), which
+            // only a switch that moves them makes another translation.
+            let console = !quad
+                && larp_shader::emit::moves_user_data()
+                && self.translated.get().and_then(Option::as_ref).is_some_and(|own| std::ptr::eq(own, t))
+                && crate::shader_replace::has(&self.hash, self.stage);
+            self.translate_again(quad, console)
         });
         match &done {
             Ok(_) if again => {
@@ -587,13 +606,19 @@ impl Shader {
 
     /// The code of this shader's translation (`quad`: its quad mask variant)
     /// made again for [`Shader::dxil`]; the shader cache has it.
-    fn translate_again(&self, quad: bool) -> Result<Code, String> {
+    fn translate_again(&self, quad: bool, console: bool) -> Result<Code, String> {
         if self.container.is_empty() {
             return Err("a made stage has no console program to translate again".to_owned());
         }
         let zone = larp_tracy::zone!("shader translation (code let go)", "{} {}", self.stage, self.hash);
         let done = catch_translation(self.stage, &self.hash, quad, || {
-            translate(&self.container, Some(&self.blake3), quad)
+            if console {
+                crate::descriptor::host::probe_view_limit();
+                crate::shader_cache::host_shader_console_layout(&self.container, Some(&self.blake3))
+                    .map(|(host, meta)| translated_from_meta(host, meta))
+            } else {
+                translate(&self.container, Some(&self.blake3), quad)
+            }
         });
         drop(zone);
         // What the translation left for the debug line after a first one

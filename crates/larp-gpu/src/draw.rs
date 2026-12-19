@@ -4849,6 +4849,25 @@ impl State {
         crate::descriptor::view(table + u64::from(dword) * 4).as_ref().and_then(crate::bvh::structure_view)
     }
 
+    /// Word `entry` of the list this bind built for the table at root
+    /// parameter `slot` (`USER_TABLE_WORD`): what the program would read from
+    /// `t<SLOT_TABLES>` there. The title's null view's slot
+    /// where the bind built no list for the table or the list is shorter.
+    fn table_word(&self, compute: bool, slot: u8, entry: u32) -> u32 {
+        let null = || match self.heaps[0] {
+            0 => 0,
+            h => crate::descriptor::heap(h as This).host().map_or(0, |host| host.title_null()),
+        };
+        let Some(p) = self.scratch.starts.iter().find(|p| p.slot == slot) else {
+            return null();
+        };
+        let words: &[u32] = match p.source {
+            Source::Table(at) => &self.built_ref(compute, at).words,
+            Source::Own(start) => self.scratch.words.get(start..start + p.len).unwrap_or(&[]),
+        };
+        words.get(entry as usize).copied().unwrap_or_else(null)
+    }
+
     /// A user-data dword the host computes for a translated shader
     /// (`larp_shader::emit::USER_MEMORY_BASE`, `USER_VIEW_ADDRESS`).
     fn host_word(
@@ -4860,12 +4879,16 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO,
+            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_TABLE_WORD, USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS, USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
             return 0;
+        }
+        // A list word of this bind's lists (a bind fills it from them first, `State::bind`).
+        if kind == USER_TABLE_WORD {
+            return self.table_word(compute, slot, dword);
         }
         // Added to the row of every other user-data read (`USER_ZERO`).
         if kind == USER_ZERO {
@@ -5378,12 +5401,39 @@ impl State {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
+                // The list words (`USER_TABLE_WORD`) the user data hold, from the lists of
+                // this bind's tables, each found once: a dozen in a mesh stage's.
+                if plan.words {
+                    let mut word_lists: [(u8, &[u32]); 8] = [(0, &[]); 8];
+                    let mut word_lists_len = 0;
+                    for p in self.scratch.starts.iter().take(word_lists.len()) {
+                        let words: &[u32] = match p.source {
+                            Source::Table(at) => &self.built_ref(compute, at).words,
+                            Source::Own(start) => self.scratch.words.get(start..start + p.len).unwrap_or(&[]),
+                        };
+                        word_lists[word_lists_len] = (p.slot, words);
+                        word_lists_len += 1;
+                    }
+                    let word_lists = &word_lists[..word_lists_len];
+                    for u in &t.host.user_data {
+                        if u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD) {
+                            values[u.index as usize] = match list_word(word_lists, u.slot, u.dword) {
+                                Some(word) => word,
+                                None => self.table_word(compute, u.slot, u.dword),
+                            };
+                        }
+                    }
+                }
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find(a, 1, Asker::ViewBias)
                         });
+                        continue;
+                    }
+                    if u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD) {
+                        // Filled above.
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
@@ -9297,10 +9347,27 @@ fn split_report(frames: f64) {
 /// its user data and the dword in it.
 fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let stage = p.stages.first().filter(|_| p.compute)?;
-    let (param, _) = stage.user_data?;
+    group_base_in(stage.user_data, &stage.translated().host)
+}
+
+/// [`group_base`] of a compute stage whose user data are the root constants at
+/// `user_data` (`(parameter, dwords)`) and whose translation is `host`: the
+/// parameter, and the dword the translation reads the group base from (its
+/// place: the console layout's, or the dense one's).
+fn group_base_in(user_data: Option<(u32, u32)>, host: &larp_shader::emit::HostShader) -> Option<(u32, u32)> {
+    let (param, _) = user_data?;
     let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
-    let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+    let word = host.user_data.iter().find(|u| u.root == base)?;
     Some((param, word.index))
+}
+
+/// The word at `entry` of the list a bind built for the table at root
+/// parameter `slot` (`lists`: each table's slot and list words), for a list
+/// word in the user data (`USER_TABLE_WORD`): what the program would read
+/// from `t<SLOT_TABLES>` there. None where the bind built no list for the
+/// table or the list is shorter ([`State::table_word`] then).
+fn list_word(lists: &[(u8, &[u32])], slot: u8, entry: u32) -> Option<u32> {
+    lists.iter().find(|&&(s, _)| s == slot).and_then(|(_, words)| words.get(entry as usize).copied())
 }
 
 /// The signature shared by all parts of a clamped dispatch.
@@ -9327,6 +9394,18 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     Some(signature)
 }
 
+/// The arguments of a host command signature for an indirect `kind` (the
+/// title's code, which is D3D12's argument type): the draw, the dispatch or the
+/// mesh dispatch alone. No root argument: the root constants the bind set, each
+/// user-data dword at the place the translation reads it from (the console's,
+/// or the dense layout's), stay in force for every command it runs.
+fn signature_arguments(kind: u32) -> [D3D12_INDIRECT_ARGUMENT_DESC; 1] {
+    [D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
+        ..Default::default()
+    }]
+}
+
 /// [`host_signature`], from the signatures every thread shares.
 fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
@@ -9335,14 +9414,11 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
         return Some(s.clone());
     }
-    let argument = D3D12_INDIRECT_ARGUMENT_DESC {
-        Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
-        ..Default::default()
-    };
+    let arguments = signature_arguments(kind);
     let desc = D3D12_COMMAND_SIGNATURE_DESC {
         ByteStride: stride,
-        NumArgumentDescs: 1,
-        pArgumentDescs: &argument,
+        NumArgumentDescs: arguments.len() as u32,
+        pArgumentDescs: arguments.as_ptr(),
         NodeMask: 0,
     };
     let mut signature: Option<ID3D12CommandSignature> = None;
@@ -12244,5 +12320,96 @@ mod draw_bind_tests {
             fast_mixed.3,
             "mixed duplicate slot caught by `has_dups` must restore owed bit on invalidate"
         );
+    }
+}
+
+#[cfg(test)]
+mod dense_user_data_tests {
+    //! The host sets each user-data dword where the translation reads it
+    //! (`UserData::index`): under `LARP_USER_DATA_DENSE` that is its place in the
+    //! order the program first reads them, not the console's. A bind
+    //! (`State::bind`, for draws, mesh draws, dispatches and indirect
+    //! dispatches) writes every dword at its index; these pin the other writers.
+    use larp_shader::emit::{HostShader, USER_GROUP_BASE, UserData};
+    use larp_shader::{HwStage, RootType};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+        D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+    };
+
+    /// A compute translation whose user data are `user_data`.
+    fn compute(user_data: Vec<UserData>) -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn user(index: u32, root: RootType, slot: u8, dword: u32) -> UserData {
+        UserData { index, slot, root, dword }
+    }
+
+    #[test]
+    fn a_split_dispatch_sets_the_group_base_where_the_translation_reads_it() {
+        // The parts of a large dispatch, direct or indirect (`indirect::execute_split`), set
+        // the group base at `group_base`'s dword. The console layout puts it after the
+        // layout's own dwords (12 here); the dense one at its first read, here before the
+        // root constant at user data 6.
+        let base = RootType::Other(USER_GROUP_BASE);
+        let console = compute(vec![user(6, RootType::Constants, 0, 6), user(12, base, 0, 0)]);
+        assert_eq!(super::group_base_in(Some((2, console.user_data_dwords())), &console), Some((2, 12)));
+        let dense = compute(vec![user(1, RootType::Constants, 0, 6), user(0, base, 0, 0)]);
+        assert_eq!(dense.user_data_dwords(), 4);
+        assert_eq!(super::group_base_in(Some((2, 4)), &dense), Some((2, 0)));
+        // A program that reads no group base, or no user data: no part sets one.
+        let none = compute(vec![user(0, RootType::Constants, 0, 6)]);
+        assert_eq!(super::group_base_in(Some((2, 4)), &none), None);
+        assert_eq!(super::group_base_in(None, &dense), None);
+    }
+
+    #[test]
+    fn a_list_word_is_what_the_program_would_read_from_the_list() {
+        // The lists a bind built, at their places in `t<SLOT_TABLES>`: table 1's three words
+        // from word 2, table 4's one at word 5. A table's base dword is its list's byte offset
+        // (`made`), and a program reads entry `e` of it at `(base + 32 * e) >> 5`.
+        let built = [0xdead, 0xdead, 10, 11, 12, 40];
+        let lists: [(u8, &[u32]); 2] = [(1, &built[2..5]), (4, &built[5..6])];
+        for (slot, base, entries) in [(1u8, 2 * 32, 3), (4, 5 * 32, 1)] {
+            for entry in 0..entries {
+                let read = built[((base + 32 * entry) >> 5) as usize];
+                assert_eq!(super::list_word(&lists, slot, entry), Some(read), "table {slot}, entry {entry}");
+            }
+        }
+        // Past its list, or a table the bind built no list for: none (the bind then gives
+        // the title's null view, `State::table_word`).
+        assert_eq!(super::list_word(&lists, 4, 1), None);
+        assert_eq!(super::list_word(&lists, 2, 0), None);
+    }
+
+    #[test]
+    fn indirect_commands_set_no_root_constants() {
+        // Each command signature the host makes (`execute_indirect`, and the parts of a split
+        // dispatch) holds the draw or dispatch alone, so a command never sets a user-data
+        // dword: the ones the bind set, at the translation's places, hold for each.
+        for (kind, wanted) in [
+            (0, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW),
+            (1, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED),
+            (2, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH),
+            (10, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH),
+        ] {
+            assert_eq!(super::signature_arguments(kind).map(|a| a.Type), [wanted], "kind {kind}");
+        }
     }
 }

@@ -986,6 +986,72 @@ pub(super) fn match_unused_interpolation(inputs: &mut [SigElement]) {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    let lowered = lower_once(parts);
+    // List words in the user data are kept under the stage's cap. A program whose
+    // user data passed it is lowered again with as many words as leave room for the
+    // rest of its user data (the base dword of each table whose words it gives up
+    // may come back), the first ones it reads; and without words if that still passes.
+    if user_table_words()
+        && let Ok(l) = &lowered
+        && rounded_user_dwords(l) > user_words_cap(parts.native.stage)
+        && l.user_data.iter().any(is_table_word)
+    {
+        let words = l.user_data.iter().filter(|u| is_table_word(u)).count() as u32;
+        let tables = l.user_data.iter().filter(|u| is_table_word(u)).map(|u| u.slot).collect::<std::collections::BTreeSet<_>>().len() as u32;
+        let others = l.user_data.len() as u32 - words;
+        let budget = user_words_cap(parts.native.stage).saturating_sub(others + tables);
+        if budget > 0 {
+            let again = {
+                let _reset = ResetWords::with_budget(budget);
+                lower_once(parts)
+            };
+            if again.as_ref().is_ok_and(|l| rounded_user_dwords(l) <= user_words_cap(parts.native.stage)) {
+                return again;
+            }
+        }
+        let _reset = ResetWords::without_words();
+        return lower_once(parts);
+    }
+    lowered
+}
+
+/// Sets [`WORD_BUDGET`] or [`TABLE_WORDS_OFF`] for one lowering and puts the
+/// previous values back when dropped, also when the lowering panics (the
+/// layer catches a translation's panic and goes on on the same thread, whose
+/// later programs must not be lowered with these still set).
+struct ResetWords {
+    budget: Option<u32>,
+    off: bool,
+}
+
+impl ResetWords {
+    fn with_budget(budget: u32) -> Self {
+        Self { budget: WORD_BUDGET.replace(Some(budget)), off: TABLE_WORDS_OFF.get() }
+    }
+
+    fn without_words() -> Self {
+        Self { budget: WORD_BUDGET.get(), off: TABLE_WORDS_OFF.replace(true) }
+    }
+}
+
+impl Drop for ResetWords {
+    fn drop(&mut self) {
+        WORD_BUDGET.set(self.budget);
+        TABLE_WORDS_OFF.set(self.off);
+    }
+}
+
+fn is_table_word(u: &UserData) -> bool {
+    u.root == RootType::Other(super::shader::USER_TABLE_WORD)
+}
+
+/// The root constant dwords a lowered program's user data take, rounded as the
+/// host lays them.
+fn rounded_user_dwords(l: &Lowered) -> u32 {
+    l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4)
+}
+
+fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
     let exact = lower_with_ieee(parts, &fixed, &fixed.ieee);
@@ -1667,6 +1733,10 @@ struct Lower<'a> {
     params: &'a FxHashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Under [`user_data_dense`]: each user-data index read (the console's,
+    /// or a host word's past the layout) and the dword of the root
+    /// constants it takes, in the order of first read.
+    user_dense: BTreeMap<u32, u32>,
     /// Table places the code moves halves through
     /// ([`super::HostShader::half_views`]), as lowered so far, and the
     /// accesses lowered so.
@@ -6270,6 +6340,187 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b111 } else { 0 }
 }
 
+/// Whether the root constants hold only the user-data dwords a program reads,
+/// in the order of first read (`LARP_USER_DATA_DENSE`: `1`/`on`), instead of
+/// the console's user-data layout dword for dword. The host fills each dword
+/// from where [`super::UserData`] says it comes from, so nothing else
+/// changes; a program that reads 3 dwords of a 16-dword layout takes 4 root
+/// dwords (rounded to whole constant rows) instead of 16. Part of the
+/// translation: the shader cache keys on the answer ([`user_data_layout`]).
+pub fn user_data_dense() -> bool {
+    if CONSOLE_LAYOUT.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_USER_DATA_DENSE.get() {
+        return on;
+    }
+    user_data_layout().0
+}
+
+/// The user-data layout that `LARP_USER_DATA_DENSE` and `LARP_USER_TABLE_WORDS`
+/// ask for, from their values: `(dense, list words)`, list words only with the
+/// dense layout. Two values with the same answer make the same translations,
+/// whatever words spell them (`1` or `on`; `0`, `off`, empty or unset), so the
+/// shader cache keys on this answer and not on the switches' text.
+pub fn user_data_layout_in(
+    dense: Option<&std::ffi::OsStr>,
+    words: Option<&std::ffi::OsStr>,
+) -> (bool, bool) {
+    let dense = larp_core::switch::value_on("LARP_USER_DATA_DENSE", dense);
+    let words = larp_core::switch::value_on("LARP_USER_TABLE_WORDS", words);
+    (dense, dense && words)
+}
+
+/// [`user_data_layout_in`] of this process's environment, read once: the
+/// layout of every translation made outside [`with_console_layout`]. This
+/// ignores that override, so a shader cache key taken while it runs still
+/// names the layout of the translations stored under it (the console-layout
+/// translations have an entry of their own).
+pub fn user_data_layout() -> (bool, bool) {
+    static LAYOUT: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(|| {
+        user_data_layout_in(
+            std::env::var_os("LARP_USER_DATA_DENSE").as_deref(),
+            std::env::var_os("LARP_USER_TABLE_WORDS").as_deref(),
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_USER_DATA_DENSE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_USER_TABLE_WORDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The user-data layout of the translations made on this thread while it lives
+/// (tests): `dense` ([`user_data_dense`]) and list words ([`user_table_words`],
+/// only with `dense`), whatever `LARP_USER_DATA_DENSE` and
+/// `LARP_USER_TABLE_WORDS` say. For a test that holds for one layout only, or
+/// that runs again in the other: the suite also runs with both switches on.
+#[cfg(test)]
+pub(crate) struct TestUserDataLayout(Option<bool>, Option<bool>);
+
+#[cfg(test)]
+impl TestUserDataLayout {
+    pub(crate) fn set(dense: bool, words: bool) -> Self {
+        Self(TEST_USER_DATA_DENSE.replace(Some(dense)), TEST_USER_TABLE_WORDS.replace(Some(words)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestUserDataLayout {
+    fn drop(&mut self) {
+        TEST_USER_DATA_DENSE.set(self.0);
+        TEST_USER_TABLE_WORDS.set(self.1);
+    }
+}
+
+/// Runs `f` with the user data laid out as `dense` and `words` say
+/// ([`TestUserDataLayout`]).
+#[cfg(test)]
+pub(crate) fn with_user_data_layout<R>(dense: bool, words: bool, f: impl FnOnce() -> R) -> R {
+    let _layout = TestUserDataLayout::set(dense, words);
+    f()
+}
+
+/// Whether a view table's list word read at a fixed entry comes from the root
+/// constants (`LARP_USER_TABLE_WORDS`: `1`/`on`; only with
+/// [`user_data_dense`], which leaves room for them): the host writes the word
+/// of the list it builds into the user data ([`super::shader::USER_TABLE_WORD`]),
+/// and the program reads it there instead of from `t<SLOT_TABLES>`, a buffer
+/// load through the texture path. Part of the translation: the shader cache
+/// keys on the answer ([`user_data_layout`]).
+pub fn user_table_words() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_USER_TABLE_WORDS.get() {
+        return on && user_data_dense();
+    }
+    user_data_layout().1 && user_data_dense()
+}
+
+/// Why a view table's entry is read where it is (a census, [`take_list_reads`]).
+#[derive(Clone, Copy)]
+enum ListRead {
+    /// At a fixed, word-aligned place: the list word can be in the user data.
+    Fixed,
+    /// At a place the program computes (a wave-uniform index into the table).
+    Computed,
+    /// At a fixed place not on a list word's boundary.
+    Unaligned,
+}
+
+thread_local! {
+    static LIST_READS: std::cell::RefCell<[u32; 3]> = const { std::cell::RefCell::new([0; 3]) };
+}
+
+/// The view-table entry reads of the programs lowered on this thread since the
+/// last call, as `[fixed, computed, unaligned]`: what list words in the user data
+/// can take ([`user_table_words`]) and what they cannot. Lowering again (the cap)
+/// counts a read twice.
+pub fn take_list_reads() -> [u32; 3] {
+    LIST_READS.with_borrow_mut(std::mem::take)
+}
+
+thread_local! {
+    /// Set while [`with_console_layout`] runs: user data at the console's
+    /// places, whatever the switches say.
+    static CONSOLE_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a switch in force moves user data off the places the console
+/// layout gives them. Every such switch answers here: a replacement
+/// (`larp-gpu`'s `shader_replace`) reads its user data at the console's
+/// places and is refused for a translation not made under
+/// [`with_console_layout`] while this is true.
+pub fn moves_user_data() -> bool {
+    user_data_dense() || user_table_words()
+}
+
+/// Runs `f` (a translation) with the user data at the console layout's places:
+/// no dense layout ([`user_data_dense`]) and so no list words
+/// ([`user_table_words`]). For a program whose code is replaced by our own
+/// (`larp-gpu`'s `shader_replace`): the replacement reads its user data where
+/// the console layout puts it, and keeps only the translation's interface.
+pub fn with_console_layout<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CONSOLE_LAYOUT.set(self.0);
+        }
+    }
+    let _reset = Reset(CONSOLE_LAYOUT.replace(true));
+    f()
+}
+
+thread_local! {
+    /// Set while a program is lowered again without list words in its user
+    /// data: the first lowering's user data passed [`user_words_cap`].
+    static TABLE_WORDS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while a program is lowered again with at most this many list words
+    /// (`lower`); unset, a program takes a word for every fixed entry it reads.
+    static WORD_BUDGET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most user-data dwords a stage's root constants take with list words
+/// in them: no more than the console's layouts took before
+/// ([`user_data_dense`]), so a pipeline's root signature stays within what
+/// fitted. A program whose user data would pass it is lowered again with
+/// fewer list words, or none (`lower`).
+pub fn user_words_cap(stage: HwStage) -> u32 {
+    // Pixel and compute: the most their console layouts took before the dense layout
+    // (20, 24). Mesh: 20, four past its layouts' 16, for half the mesh programs that
+    // still read lists (a mesh and a pixel stage at 40 with the layer's own root
+    // parameters stay under the root signature's 64 dwords; the host warns of any
+    // root signature past them, and its tests hold that budget, `pipeline::host`).
+    // Other stages: 16.
+    match stage {
+        HwStage::Cs => 24,
+        HwStage::Ps | HwStage::Ms => 20,
+        _ => 16,
+    }
+}
+
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
 /// bit 2: med3 clamp). Defaults to `7` (`0b111`) on NVIDIA (and `0` on non-NVIDIA
 /// via [`resolve_host_float_bits`]); override with `LARP_HOST_FLOAT=0` (off) or `1..7`.
@@ -7288,6 +7539,7 @@ impl<'a> Lower<'a> {
             params: &fixed.params,
             user_data: None,
             user_reads: BTreeMap::new(),
+            user_dense: BTreeMap::new(),
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
@@ -8381,7 +8633,11 @@ impl<'a> Lower<'a> {
                 &self.x.io.inputs,
                 self.s.threads.unwrap_or([64, 1, 1]),
             );
-        let user_data = self.user_reads.values().copied().collect();
+        let user_data = self
+            .user_reads
+            .values()
+            .map(|u| UserData { index: self.user_dense.get(&u.index).copied().unwrap_or(u.index), ..*u })
+            .collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
@@ -8879,6 +9135,14 @@ impl<'a> Lower<'a> {
 
     /// User-data dword `index`, loaded in the entry block.
     fn user_at(&mut self, index: u32) -> V {
+        // Densely laid (`LARP_USER_DATA_DENSE`): the next dword of the root
+        // constants at its first read, so dwords no read names take none.
+        let index = if user_data_dense() {
+            let next = self.user_dense.len() as u32;
+            *self.user_dense.entry(index).or_insert(next)
+        } else {
+            index
+        };
         self.s.user_data = self.s.user_data.max(index + 1);
         let h = match self.user_data {
             Some(h) => h,
@@ -16014,6 +16278,39 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        if root == RootType::Table && !sampler {
+            let why = if a.dynamic.is_some() {
+                ListRead::Computed
+            } else if a.offset.checked_add(4 * u32::from(first)).is_none_or(|t| t & 31 != 0) {
+                ListRead::Unaligned
+            } else {
+                ListRead::Fixed
+            };
+            LIST_READS.with_borrow_mut(|c| c[why as usize] += 1);
+        }
+        // A view table's entry at a fixed place: its list word from the root
+        // constants (`LARP_USER_TABLE_WORDS`); within the budget of words a
+        // program over its stage's cap is lowered again with (`lower`).
+        if root == RootType::Table
+            && !sampler
+            && a.dynamic.is_none()
+            && user_table_words()
+            && !TABLE_WORDS_OFF.get()
+            && let Some(total) = a.offset.checked_add(4 * u32::from(first))
+            && total & 31 == 0
+        {
+            let slot = self.x.native.layout[a.param].slot;
+            let entry = total / 32;
+            let known = self.user_reads.values().any(|u| {
+                u.root == RootType::Other(super::shader::USER_TABLE_WORD) && u.slot == slot && u.dword == entry
+            });
+            let taken = || {
+                self.user_reads.values().filter(|u| u.root == RootType::Other(super::shader::USER_TABLE_WORD)).count() as u32
+            };
+            if known || WORD_BUDGET.get().is_none_or(|budget| taken() < budget) {
+                return Ok(self.host_word(RootType::Other(super::shader::USER_TABLE_WORD), slot, entry));
+            }
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -22836,6 +23133,8 @@ pub(in crate::emit) mod int_image_load_tests {
 
     #[test]
     fn each_user_data_row_adds_the_host_zero() {
+        // The console's layout (the rows below are its), whatever the environment says.
+        super::TEST_USER_DATA_DENSE.set(Some(false));
         // The rows themselves, not only the zero dword being asked for: with the zero wanted,
         // every user-data read of the lowered IR loads at `row + USER_ZERO`, and none does
         // without it. Without the `add` the reads would stay at the constant rows the driver
@@ -22858,6 +23157,7 @@ pub(in crate::emit) mod int_image_load_tests {
 
     #[test]
     fn an_nvidia_pixel_program_adds_the_host_zero_to_each_row() {
+        super::TEST_USER_DATA_DENSE.set(Some(false));
         // A graphics stage through the real predicate: on an NVIDIA host the pixel program
         // asks for the zero once and loads each of its four root constants at `row + zero`;
         // on another host it is translated as before, with no zero and no `add`.
@@ -22874,6 +23174,400 @@ pub(in crate::emit) mod int_image_load_tests {
         super::TEST_HOST_NVIDIA.set(None);
         assert!(cs.user_data.iter().all(|u| u.root != zero), "{:?}", cs.user_data);
         assert!(cs.user_rows.iter().all(|&(_, z)| z.is_none()), "{:?}", cs.user_rows);
+    }
+
+    #[test]
+    fn dense_user_data_takes_one_dword_per_read_in_order() {
+        // Under LARP_USER_DATA_DENSE the root constants hold the dwords read and nothing
+        // between them: each `UserData` has its own place, places run 0.. without a gap,
+        // and every read still adds the host zero where it is wanted.
+        let zero = RootType::Other(crate::emit::USER_ZERO);
+        for nvidia in [true, false] {
+            super::TEST_USER_DATA_DENSE.set(Some(false));
+            let laid = lower_user_data_ps(nvidia);
+            super::TEST_USER_DATA_DENSE.set(Some(true));
+            let dense = lower_user_data_ps(nvidia);
+            super::TEST_USER_DATA_DENSE.set(None);
+            // The same dwords are read from the same sources.
+            let sources = |l: &super::Lowered| {
+                let mut v: Vec<_> = l.user_data.iter().map(|u| (u.slot, u.root, u.dword)).collect();
+                v.sort_by_key(|&(slot, root, dword)| (slot, format!("{root:?}"), dword));
+                v
+            };
+            assert_eq!(sources(&laid), sources(&dense), "nvidia {nvidia}");
+            let mut places: Vec<u32> = dense.user_data.iter().map(|u| u.index).collect();
+            places.sort_unstable();
+            assert_eq!(places, (0..dense.user_data.len() as u32).collect::<Vec<_>>(), "nvidia {nvidia}: {:?}", dense.user_data);
+            assert_eq!(dense.user_data.iter().any(|u| u.root == zero), nvidia, "{:?}", dense.user_data);
+            if nvidia {
+                assert!(user_reads(&dense).iter().all(|&(_, adds)| adds), "{:?}", dense.user_rows);
+            }
+        }
+    }
+
+    #[test]
+    fn console_layout_keeps_user_data_where_the_console_puts_them() {
+        // A program with a replacement is translated under `with_console_layout`: its user
+        // data, and so the interface the replacement takes, are those of the translation
+        // with every switch that moves user data off (`moves_user_data`), whatever the
+        // switches say.
+        for nvidia in [true, false] {
+            super::TEST_USER_DATA_DENSE.set(Some(false));
+            super::TEST_USER_TABLE_WORDS.set(Some(false));
+            assert!(!super::moves_user_data());
+            let laid = lower_user_data_ps(nvidia);
+            super::TEST_USER_DATA_DENSE.set(Some(true));
+            super::TEST_USER_TABLE_WORDS.set(Some(true));
+            assert!(super::moves_user_data());
+            let console = super::with_console_layout(|| {
+                assert!(!super::moves_user_data());
+                lower_user_data_ps(nvidia)
+            });
+            assert!(super::moves_user_data(), "the override ends with the call");
+            let dense = lower_user_data_ps(nvidia);
+            super::TEST_USER_DATA_DENSE.set(None);
+            super::TEST_USER_TABLE_WORDS.set(None);
+            assert_eq!(console.user_data, laid.user_data, "nvidia {nvidia}");
+            if nvidia {
+                // The host zero (`USER_ZERO`) lies past the layout's dwords there, and dense
+                // moves it in: the fixture shows a move.
+                assert_ne!(dense.user_data, laid.user_data, "the fixture must move under dense");
+            }
+        }
+    }
+
+    /// `s_load_dwordx4 s[dst:dst+3], s[base:base+1], offset` (bytes, an immediate).
+    const fn s_load_dwordx4_offset(dst: u8, base: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25 | (offset & 0x1F_FFFF),
+        ]
+    }
+
+    /// `s_load_dwordx4 s[dst:dst+3], s[base:base+1], s<soffset>`.
+    const fn s_load_dwordx4_soffset(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            (soffset as u32) << 25,
+        ]
+    }
+
+    /// A compute program with four root constants (`s0..s3`, user data 0 to 3) and a view
+    /// table (`s4`, user data 4, slot 1) of unordered buffer views at dwords `used`: after
+    /// `prelude`, `load` puts a view's descriptor from the table in `s[8:11]`, and the program
+    /// stores `s0` through it.
+    fn table_read_cs(prelude: &[u32], load: [u32; 2], used: &[u32]) -> super::Lowered {
+        table_reads_cs(prelude, &[load], used)
+    }
+
+    /// [`table_read_cs`] with each of `loads` in turn, `s0` stored through each view.
+    fn table_reads_cs(prelude: &[u32], loads: &[[u32; 2]], used: &[u32]) -> super::Lowered {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(prelude);
+        words.push(vop1(0x001, 0, 0)); // v_mov_b32 v0, s0
+        for load in loads {
+            words.extend_from_slice(load);
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        }
+        words.push(S_ENDPGM);
+        let table = |at: u32| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: at / 8,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: used.iter().map(|&at| table(at)).collect(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        lower_image_program(&native, &p)
+    }
+
+    /// A compute program with `constants` root constants (from user data 0; it reads the
+    /// first, if any) and `tables` view tables after them (one user-data dword each, slots from
+    /// 1), each with unordered buffer views at its first `entries` entries: it stores through
+    /// every one, each loaded at its fixed place by its own `s_load_dwordx4`. (It copies each
+    /// table's address to an even register pair first, and so reads every table's base.)
+    fn tables_cs(constants: u8, tables: u8, entries: u32) -> super::Lowered {
+        let mut words = Vec::new();
+        if constants > 0 {
+            words.push(vop1(0x001, 0, 0)); // v_mov_b32 v0, s0
+        }
+        for t in 0..tables {
+            // s[40:41]: the table's address (its user-data dword, a high half of 0)
+            words.push(s_mov_b32(40, constants + t));
+            words.push(s_mov_b32(41, 0x80));
+            for entry in 0..entries {
+                words.extend_from_slice(&s_load_dwordx4_offset(44, 40, 32 * entry));
+                words.extend_from_slice(&buffer_store_dword(0, 44, 0));
+            }
+        }
+        words.push(S_ENDPGM);
+        let mut layout = Vec::new();
+        if constants > 0 {
+            layout.push(RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: u32::from(constants),
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            });
+        }
+        let mut used = Vec::new();
+        for t in 0..tables {
+            let (user_data, slot) = (constants + t, 1 + t);
+            layout.push(RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data,
+                slot,
+            });
+            used.extend((0..entries).map(|entry| UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8 * entry,
+                lower_bound: entry,
+                stride: 0,
+                dwords: 4,
+                user_data,
+                slot,
+            }));
+        }
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo { rsrc2: u32::from(constants + tables) << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        lower_image_program(&native, &p)
+    }
+
+    /// The list words in `l`'s user data, as (table slot, entry), in order.
+    fn table_words(l: &super::Lowered) -> Vec<(u8, u32)> {
+        let mut words: Vec<_> = l
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Other(crate::emit::USER_TABLE_WORD))
+            .map(|u| (u.slot, u.dword))
+            .collect();
+        words.sort_unstable();
+        words
+    }
+
+    /// Whether `l` reads the base of the table at `slot` from its user data.
+    fn reads_table_base(l: &super::Lowered, slot: u8) -> bool {
+        l.user_data.iter().any(|u| u.root == RootType::Table && u.slot == slot)
+    }
+
+    #[test]
+    fn a_fixed_aligned_table_entry_takes_its_list_word_from_the_user_data() {
+        // Entry 1 of the table (byte 32). With list words: its word at (slot 1, entry 1) in the
+        // user data, and neither the list (`t<SLOT_TABLES>`) nor the table's base is read.
+        let read = |dense, words| {
+            super::with_user_data_layout(dense, words, || {
+                let _ = super::take_list_reads();
+                let l = table_read_cs(&[], s_load_dwordx4_offset(8, 4, 32), &[0, 8]);
+                (l, super::take_list_reads())
+            })
+        };
+        let (l, [fixed, computed, unaligned]) = read(true, true);
+        assert!(fixed > 0 && computed == 0 && unaligned == 0, "{:?}", [fixed, computed, unaligned]);
+        assert_eq!(table_words(&l), [(1, 1)], "{:?}", l.user_data);
+        assert!(!l.root_srvs.contains(&crate::emit::SLOT_TABLES), "{:?}", l.root_srvs);
+        assert!(!reads_table_base(&l, 1), "{:?}", l.user_data);
+        // Dense places: `s0` and the word, 0 and 1.
+        let mut places: Vec<u32> = l.user_data.iter().map(|u| u.index).collect();
+        places.sort_unstable();
+        assert_eq!(places, [0, 1], "{:?}", l.user_data);
+        // Without list words (the default layout, the dense one alone, and list words asked
+        // for without it) the same read loads the list through the table's base.
+        for (dense, words) in [(false, false), (true, false), (false, true)] {
+            let (l, _) = read(dense, words);
+            assert!(table_words(&l).is_empty(), "dense {dense}, words {words}: {:?}", l.user_data);
+            assert!(l.root_srvs.contains(&crate::emit::SLOT_TABLES), "dense {dense}, words {words}: {:?}", l.root_srvs);
+            assert!(reads_table_base(&l, 1), "dense {dense}, words {words}: {:?}", l.user_data);
+        }
+    }
+
+    #[test]
+    fn a_computed_or_unaligned_table_entry_keeps_the_list_load() {
+        // An entry the program computes (`s13 = s0 << 5`), and one at byte 16, inside entry 0
+        // and off a list word's boundary: neither takes a word, both read the list through the
+        // table's base, and the census says why.
+        let shift = 0x8000_0000 | 0x1E << 23 | 13 << 16 | (128 + 5) << 8; // s_lshl_b32 s13, s0, 5
+        for (what, prelude, load, used, census) in [
+            ("computed", vec![shift], s_load_dwordx4_soffset(8, 4, 13), vec![0], [false, true, false]),
+            ("unaligned", vec![], s_load_dwordx4_offset(8, 4, 16), vec![4], [false, false, true]),
+        ] {
+            let (l, reads) = super::with_user_data_layout(true, true, || {
+                let _ = super::take_list_reads();
+                let l = table_read_cs(&prelude, load, &used);
+                (l, super::take_list_reads())
+            });
+            assert!(table_words(&l).is_empty(), "{what}: {:?}", l.user_data);
+            assert!(l.root_srvs.contains(&crate::emit::SLOT_TABLES), "{what}: {:?}", l.root_srvs);
+            assert!(reads_table_base(&l, 1), "{what}: {:?}", l.user_data);
+            assert_eq!(reads.map(|n| n > 0), census, "{what}: [fixed, computed, unaligned] {reads:?}");
+        }
+    }
+
+    #[test]
+    fn dense_user_data_close_the_gaps_between_the_dwords_read() {
+        // Eight root constants (`s0..s7`) of which the program reads `s0` and `s6`, and a table
+        // at user data 8 whose entry 0 it stores through. The console's places are 0, 6 and 8
+        // (12 root dwords); the dense layout gives the same three dwords places 0 to 2 (4 root
+        // dwords), with a list word in place of the table's base when list words are on.
+        let program = |dense, words| {
+            let mut code = vec![s_mov_b32(9, 0x80)];
+            code.extend_from_slice(&s_load_dwordx4(12, 8));
+            code.push(vop1(0x001, 0, 0)); // v_mov_b32 v0, s0
+            code.push(vop2(0x25, 0, 0, 6)); // v_add_nc_u32 v0, s6, v0
+            code.extend_from_slice(&buffer_store_dword(0, 12, 0));
+            code.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 8,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 8,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 8,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo { rsrc2: 9 << 1, threads: [1, 1, 1] }),
+                code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            super::with_user_data_layout(dense, words, || lower_image_program(&native, &p))
+        };
+        let places = |l: &super::Lowered| {
+            let mut v: Vec<_> = l.user_data.iter().map(|u| (u.root, u.slot, u.dword, u.index)).collect();
+            v.sort_by_key(|&(root, slot, dword, _)| (format!("{root:?}"), slot, dword));
+            v
+        };
+        let laid = program(false, false);
+        assert_eq!(
+            places(&laid),
+            [(RootType::Constants, 0, 0, 0), (RootType::Constants, 0, 6, 6), (RootType::Table, 1, 0, 8)],
+            "{:?}",
+            laid.user_data
+        );
+        assert_eq!(super::rounded_user_dwords(&laid), 12);
+        for words in [false, true] {
+            let dense = program(true, words);
+            let base = if words {
+                (RootType::Other(crate::emit::USER_TABLE_WORD), 1, 0)
+            } else {
+                (RootType::Table, 1, 0)
+            };
+            let mut sources: Vec<_> = places(&dense).iter().map(|&(root, slot, dword, _)| (root, slot, dword)).collect();
+            sources.sort_by_key(|&(root, slot, dword)| (format!("{root:?}"), slot, dword));
+            let mut want = vec![(RootType::Constants, 0, 0), (RootType::Constants, 0, 6), base];
+            want.sort_by_key(|&(root, slot, dword)| (format!("{root:?}"), slot, dword));
+            assert_eq!(sources, want, "words {words}: {:?}", dense.user_data);
+            let mut at: Vec<u32> = dense.user_data.iter().map(|u| u.index).collect();
+            at.sort_unstable();
+            assert_eq!(at, [0, 1, 2], "words {words}: {:?}", dense.user_data);
+            assert_eq!(super::rounded_user_dwords(&dense), 4, "words {words}");
+        }
+    }
+
+    #[test]
+    fn a_program_past_its_cap_keeps_the_list_words_that_fit() {
+        // A compute program (cap 24) that reads `s0` and the first `entries` entries of its
+        // table at fixed places.
+        let program = |entries: u32| {
+            let loads: Vec<_> = (0..entries).map(|entry| s_load_dwordx4_offset(8, 4, 32 * entry)).collect();
+            let used: Vec<_> = (0..entries).map(|entry| 8 * entry).collect();
+            super::with_user_data_layout(true, true, || table_reads_cs(&[], &loads, &used))
+        };
+        // 24 entries: a word for each would make its user data 25 dwords (28 rounded). It is
+        // lowered again with a budget of 22 words (24 less `s0` and the table's base, which the
+        // entries past the budget read again), given to the first entries it reads: 24 dwords
+        // in all, the last two entries through the list.
+        assert_eq!(super::user_words_cap(HwStage::Cs), 24);
+        let l = program(24);
+        assert_eq!(table_words(&l), (0..22).map(|entry| (1, entry)).collect::<Vec<_>>(), "{:?}", l.user_data);
+        assert!(reads_table_base(&l, 1), "{:?}", l.user_data);
+        assert!(l.root_srvs.contains(&crate::emit::SLOT_TABLES), "{:?}", l.root_srvs);
+        assert_eq!(super::rounded_user_dwords(&l), 24, "{:?}", l.user_data);
+        // Under the cap a program keeps a word for every entry, and no base: 23 entries.
+        let under = program(23);
+        assert_eq!(table_words(&under), (0..23).map(|entry| (1, entry)).collect::<Vec<_>>(), "{:?}", under.user_data);
+        assert!(!reads_table_base(&under, 1), "{:?}", under.user_data);
+        assert!(!under.root_srvs.contains(&crate::emit::SLOT_TABLES), "{:?}", under.root_srvs);
+        assert_eq!(super::rounded_user_dwords(&under), 24, "{:?}", under.user_data);
+    }
+
+    #[test]
+    fn a_program_whose_tables_fill_its_cap_is_lowered_without_list_words() {
+        // 24 tables (`s0..s23`) with two entries read from each at fixed places: 48 words would
+        // pass the compute cap (24), and the tables' bases alone fill it, which leaves no
+        // budget. Lowered again without list words: every table through its base and the list.
+        let l = super::with_user_data_layout(true, true, || tables_cs(0, 24, 2));
+        assert!(table_words(&l).is_empty(), "{:?}", l.user_data);
+        assert!((1..=24).all(|slot| reads_table_base(&l, slot)), "{:?}", l.user_data);
+        assert!(l.root_srvs.contains(&crate::emit::SLOT_TABLES), "{:?}", l.root_srvs);
+        assert_eq!(super::rounded_user_dwords(&l), 24, "{:?}", l.user_data);
+        // The flags are back for the next program: one table, a word for each entry.
+        let next = super::with_user_data_layout(true, true, || tables_cs(0, 1, 2));
+        assert_eq!(table_words(&next), [(1, 0), (1, 1)], "{:?}", next.user_data);
     }
 
     #[test]
@@ -25406,5 +26100,29 @@ mod mad_mac_f16_tests {
                 );
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod reset_words_tests {
+    use super::{ResetWords, TABLE_WORDS_OFF, WORD_BUDGET};
+
+    #[test]
+    fn list_word_flags_come_back_after_a_panicking_lowering() {
+        let caught = std::panic::catch_unwind(|| {
+            let _reset = ResetWords::with_budget(3);
+            assert_eq!(WORD_BUDGET.get(), Some(3));
+            panic!("lowering failed");
+        });
+        assert!(caught.is_err());
+        assert_eq!(WORD_BUDGET.get(), None);
+
+        let caught = std::panic::catch_unwind(|| {
+            let _reset = ResetWords::without_words();
+            assert!(TABLE_WORDS_OFF.get());
+            panic!("lowering failed");
+        });
+        assert!(caught.is_err());
+        assert!(!TABLE_WORDS_OFF.get());
     }
 }

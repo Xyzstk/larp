@@ -676,6 +676,8 @@ mod tests {
                             (RootType::Constants, 0) => case[u.dword as usize],
                             (RootType::Table, _) => 0,
                             (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                            // (`t<SLOT_TABLES>` is zeros here, and so is every list word)
+                            (RootType::Other(crate::emit::USER_TABLE_WORD), _) => 0,
                             other => return Err(format!("unexpected user data {other:?}")),
                         };
                     }

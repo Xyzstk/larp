@@ -116,7 +116,7 @@ fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interfac
             );
         }
         assert_eq!(host.samplers, vec![[0x92, 0x00c0_0000, 0x1450_0000, 0]]);
-        let path = shader_replace::apply(DECAL_RESOLVE, "compute", &mut host)
+        let path = shader_replace::apply(DECAL_RESOLVE, "compute", &mut host, true)
             .unwrap_or_else(|| panic!("{DECAL_RESOLVE}: replacement refused, heap limit {limit}"));
         let expected = dir
             .join(folder)

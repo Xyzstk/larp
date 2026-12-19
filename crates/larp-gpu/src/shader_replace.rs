@@ -402,6 +402,15 @@ fn o3_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, base: &'a File) -> 
     pick_for_heap(wide_heap, hash, stage, counted.unwrap_or(base))
 }
 
+/// Whether program `hash` of `stage` has a replacement file (which [`apply`]
+/// may still skip or refuse): its translation then keeps the console
+/// layout's user data (`crate::pipeline`), as the replacement's code reads
+/// them there. None before [`open`] has read the folder (unit tests that
+/// translate without it, for one), rather than [`files`]' panic.
+pub(crate) fn has(hash: &str, stage: &str) -> bool {
+    FOLDER.get().is_some_and(Result::is_ok) && entry(hash, stage).is_some()
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, f))
@@ -1337,8 +1346,25 @@ fn initialized_nvidia_shadow_info<T>(
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
-pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+///
+/// `console_layout`: whether `host` was translated with its user data at the
+/// console layout's places (`larp_shader::emit::with_console_layout`), where
+/// the replacement's code reads them. While a switch moves user data
+/// (`larp_shader::emit::moves_user_data`) a translation that was not is
+/// refused here, loudly: a replacement given the moved places reads other
+/// dwords than it means.
+pub fn apply(hash: &str, stage: &str, host: &mut HostShader, console_layout: bool) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    if !console_layout && larp_shader::emit::moves_user_data() {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            "shader replacement refused: its translation moved the user data off the console layout's places \
+             (LARP_USER_DATA_DENSE or another layout switch), which its code reads; the translation is used"
+        );
+        return None;
+    }
     // The counters variant (`LARP_RT_COUNTS` in a diagnostics build), when it has one for the heap in use.
     let o3_variant = o3_for_heap(wide_heap(), hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));

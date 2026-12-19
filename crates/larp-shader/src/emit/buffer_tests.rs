@@ -125,6 +125,15 @@ pub(super) fn run_on_capable_backends<H>(
     Ok(())
 }
 
+/// The list word the host writes in the user data for entry `entry` of a view table
+/// ([`super::USER_TABLE_WORD`], `LARP_USER_TABLE_WORDS`): the word `t<SLOT_TABLES>` holds for
+/// that entry (`lists`, from the buffer's first dword, zero past its end) where the table's
+/// user data are `table` (bytes). A harness fills list words from the list it binds, so a
+/// translation with them reads the views the same translation without them reads.
+pub(super) fn list_word(lists: &[u32], table: u32, entry: u32) -> u32 {
+    lists.get(((table + 32 * entry) >> 5) as usize).copied().unwrap_or(0)
+}
+
 /// An unsupported backend is skipped, a capable backend runs its assertions,
 /// and a capable backend's execution or validation error is still a failure.
 #[test]
@@ -975,6 +984,8 @@ pub(super) mod gpu {
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
                         (RootType::Other(crate::emit::USER_MEMORY_BASE), 0) => 0,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        // (`t<SLOT_TABLES>` is zeros here, and so is every list word)
+                        (RootType::Other(crate::emit::USER_TABLE_WORD), _) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
@@ -1261,6 +1272,14 @@ pub(super) mod gpu {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// [`d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits`] with the dense layout
+    /// and list words in the user data, whatever the environment says: the root constants, the
+    /// table's list word and the view heap's base at the places the dense layout gives them.
+    #[test]
+    fn d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits_in_the_dense_layout() {
+        lower::with_user_data_layout(true, true, d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits);
     }
 
     /// In a program `by_hash::ROUNDED_POINT_SAMPLES` names (the test stands in for one with
@@ -4792,11 +4811,12 @@ pub(super) mod gpu {
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
             }
             // the table's list: the descriptor at table byte b is the view at the slot in dword b / 32
+            const LIST: [u32; 2] = [0, 1];
             let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
             lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
-            p.cast::<u32>().add(1).write(1);
+            std::ptr::copy_nonoverlapping(LIST.as_ptr(), p.cast::<u32>(), LIST.len());
             lists.Unmap(0, None);
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
@@ -4831,6 +4851,7 @@ pub(super) mod gpu {
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) | (RootType::Table, 1) => 0,
                     (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                    (RootType::Other(crate::emit::USER_TABLE_WORD), 1) => super::list_word(&LIST, 0, u.dword),
                     other => return Err(format!("unexpected user data {other:?}")),
                 };
             }
@@ -4896,6 +4917,18 @@ pub(super) mod gpu {
             0x80 << 24 | (8 >> 2) << 16 | 2 << 8 | 1,
         ];
         let shader = build_two_view_cs(&body);
+        // With list words in the user data (`LARP_USER_TABLE_WORDS`) the region's load, at a
+        // fixed entry (1, byte 32), takes its view's word from there: the harness writes it from
+        // the list, and the lanes must find the same view through it.
+        if lower::user_table_words() {
+            let words: Vec<_> = shader
+                .user_data
+                .iter()
+                .filter(|u| u.root == RootType::Other(crate::emit::USER_TABLE_WORD))
+                .map(|u| (u.slot, u.dword))
+                .collect();
+            assert!(words.contains(&(1, 1)), "the region's load takes a list word: {:?}", shader.user_data);
+        }
         let mut wrong = Vec::new();
         let mut ran = Vec::new();
         let mut skipped = Vec::new();
@@ -4956,6 +4989,14 @@ pub(super) mod gpu {
             assert!(ran.contains(&"hardware"), "LARP_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// [`lanes_that_skipped_a_region_store_through_the_descriptor_it_loaded`] with the dense
+    /// layout and list words in the user data, whatever the environment says: a list word that
+    /// is not zero (the second view's slot) read from the root constants on the GPU.
+    #[test]
+    fn lanes_that_skipped_a_region_store_through_the_list_word_it_loaded() {
+        lower::with_user_data_layout(true, true, lanes_that_skipped_a_region_store_through_the_descriptor_it_loaded);
     }
 
     /// MUBUF `buffer_atomic_add` (0x32) or `buffer_atomic_cmpswap` (0x31)
@@ -5423,25 +5464,6 @@ pub(super) mod gpu {
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
         let stage_io = io::raise(&p, &native).expect("io");
-        let (lowered, ops) = super::super::shader::recording(|| {
-            lower::lower(&lower::Parts {
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &stage_io,
-                res: &res,
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                prims: Vec::new(),
-                mesh_stride: 0,
-            })
-            .expect("lower")
-        });
-        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-            let mut copy = lowered.dxil.clone();
-            v.validate(&mut copy)
-                .expect("vectorized s_buffer_load + rawBufferLoad.i32 must pass DXIL validator");
-        }
         // Pre-opt rawBufferLoad.i32 calls (straight-line cached handle + shift):
         // - SRV handle (1 t252) + SRV shift (1 t252 word + 1 t253 dword), both reused by dwordx8
         // - dwordx4: 1x mask=15 (was 4x mask=1)
@@ -5449,18 +5471,63 @@ pub(super) mod gpu {
         // - UAV shift (1 t252 word + 1 t253 dword) + UAV handle (1 t252)
         // Total = 9 pre-opt rawBufferLoad.i32 calls (0 rawBufferLoad.f32): a table
         // word's shift is its slot's t253 dword, never the bits packed into the word.
-        let raw_i32 = ops.iter().filter(|o| *o == "rawBufferLoad.i32").count();
-        let raw_f32 = ops.iter().filter(|o| *o == "rawBufferLoad.f32").count();
-        assert_eq!(raw_f32, 0, "integer raw buffer loads must use rawBufferLoad.i32: {ops:?}");
-        assert!(
-            lowered.root_srvs.contains(&super::super::SLOT_SHIFTS),
-            "a table word's raw-view shift must come from SLOT_SHIFTS (t253): {:?}",
-            lowered.root_srvs
-        );
-        assert_eq!(
-            raw_i32, 9,
-            "expected 9 pre-opt rawBufferLoad.i32 calls (1x4 + 2x4 + cached t252 handle/shift + one t253 shift a view), got {raw_i32}: {ops:?}"
-        );
+        // With list words in the user data (`LARP_USER_TABLE_WORDS`) each view's word comes
+        // from the root constants instead of its two t252 loads: 5. Each layout explicitly,
+        // whatever the environment says.
+        for (dense, words, t252) in [(false, false, 4), (true, false, 4), (true, true, 0)] {
+            let layout = format!("dense {dense}, list words {words}");
+            let (lowered, ops) = lower::with_user_data_layout(dense, words, || {
+                super::super::shader::recording(|| {
+                    lower::lower(&lower::Parts {
+                        native: &native,
+                        p: &p,
+                        st: &st,
+                        io: &stage_io,
+                        res: &res,
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
+                        prims: Vec::new(),
+                        mesh_stride: 0,
+                    })
+                    .expect("lower")
+                })
+            });
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                let mut copy = lowered.dxil.clone();
+                v.validate(&mut copy)
+                    .expect("vectorized s_buffer_load + rawBufferLoad.i32 must pass DXIL validator");
+            }
+            let raw_i32 = ops.iter().filter(|o| *o == "rawBufferLoad.i32").count();
+            let raw_f32 = ops.iter().filter(|o| *o == "rawBufferLoad.f32").count();
+            assert_eq!(raw_f32, 0, "{layout}: integer raw buffer loads must use rawBufferLoad.i32: {ops:?}");
+            assert!(
+                lowered.root_srvs.contains(&super::super::SLOT_SHIFTS),
+                "{layout}: a table word's raw-view shift must come from SLOT_SHIFTS (t253): {:?}",
+                lowered.root_srvs
+            );
+            assert_eq!(
+                lowered.root_srvs.contains(&super::super::SLOT_TABLES),
+                t252 > 0,
+                "{layout}: {:?}",
+                lowered.root_srvs
+            );
+            let mut table_words = lowered
+                .user_data
+                .iter()
+                .filter(|u| u.root == RootType::Other(crate::emit::USER_TABLE_WORD))
+                .map(|u| (u.slot, u.dword))
+                .collect::<Vec<_>>();
+            table_words.sort_unstable();
+            // (entry 0 of each table)
+            let want: &[(u8, u32)] = if words { &[(0, 0), (1, 0)] } else { &[] };
+            assert_eq!(table_words, want, "{layout}: {:?}", lowered.user_data);
+            assert_eq!(
+                raw_i32,
+                5 + t252,
+                "{layout}: expected {} pre-opt rawBufferLoad.i32 calls (1x4 + 2x4 + cached t252 handle/shift + one t253 shift a view), got {raw_i32}: {ops:?}",
+                5 + t252
+            );
+        }
     }
 
     #[test]
@@ -6905,6 +6972,10 @@ pub(super) mod gpu {
                         (RootType::Table, 1) => 32,
                         (RootType::ResourceHeap, 2) => heap_byte_off,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        // (from the list above, for the tables at bytes 0 and 32)
+                        (RootType::Other(crate::emit::USER_TABLE_WORD), slot @ (0 | 1)) => {
+                            super::list_word(t252_words, 32 * u32::from(slot), u.dword)
+                        }
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
@@ -7086,6 +7157,14 @@ pub(super) mod gpu {
             }
             null_srv_at_limit.set(false);
         }
+    }
+
+    /// [`p3c1_table_raw_views_take_the_t253_shift_not_the_packed_bits`] with the dense layout and
+    /// list words in the user data, whatever the environment says: the stale packed bits and the
+    /// null view past the heap come from list words the harness writes from the same list.
+    #[test]
+    fn p3c1_table_raw_views_take_the_t253_shift_with_list_words() {
+        lower::with_user_data_layout(true, true, p3c1_table_raw_views_take_the_t253_shift_not_the_packed_bits);
     }
 
     #[test]
@@ -8368,6 +8447,8 @@ pub(super) mod gpu {
                     ud[u.index as usize] = match (u.root, u.slot) {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                        // (`t<SLOT_TABLES>` is zeros here, and so is every list word)
+                        (RootType::Other(crate::emit::USER_TABLE_WORD), _) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
@@ -8785,11 +8866,12 @@ pub(super) mod gpu {
             device.CreateShaderResourceView(&source_buf, Some(&raw_srv(4, 12)), handle_at(heap_slot as usize));
             device.CreateShaderResourceView(&source_buf, Some(&raw_srv(0, 16)), handle_at(table_slot as usize));
 
+            let table_list = [0, table_slot];
             let lists = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
             lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            p.cast::<u32>().add(1).write(table_slot);
+            std::ptr::copy_nonoverlapping(table_list.as_ptr(), p.cast::<u32>(), table_list.len());
             lists.Unmap(0, None);
 
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -8828,6 +8910,7 @@ pub(super) mod gpu {
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) => case[u.dword as usize],
                     (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                    (RootType::Other(crate::emit::USER_TABLE_WORD), 1) => super::list_word(&table_list, 0, u.dword),
                     other => return Err(format!("unexpected user data {other:?}")),
                 };
             }
@@ -8874,6 +8957,12 @@ pub(super) mod gpu {
         if larp_core::agility::tests_lack_shader_model_6_6() {
             return;
         }
+        // The table arm reads its view's list word: from `t<SLOT_TABLES>`, or, with list
+        // words in the user data (`LARP_USER_TABLE_WORDS`), from the root constants.
+        let reads_list = |s: &HostShader| {
+            s.root_srvs.contains(&super::super::SLOT_TABLES)
+                || s.user_data.iter().any(|u| u.root == RootType::Other(crate::emit::USER_TABLE_WORD))
+        };
         for use_phi in [false, true] {
             let kind = if use_phi { "Phi" } else { "Select" };
             let indexed = build_mixed_heap_table_scalar_cs(0x0C, use_phi, true);
@@ -8883,9 +8972,10 @@ pub(super) mod gpu {
                 indexed.root_srvs
             );
             assert!(
-                indexed.root_srvs.contains(&super::super::SLOT_TABLES),
-                "mixed {kind} indexed load must read SLOT_TABLES: {:?}",
-                indexed.root_srvs
+                reads_list(&indexed),
+                "mixed {kind} indexed load must read its list (SLOT_TABLES or a list word): {:?} {:?}",
+                indexed.root_srvs,
+                indexed.user_data
             );
             for table_first in [true, false] {
                 let typed = build_mixed_heap_table_scalar_cs(0x81, use_phi, table_first);
@@ -8895,9 +8985,10 @@ pub(super) mod gpu {
                     typed.root_srvs
                 );
                 assert!(
-                    typed.root_srvs.contains(&super::super::SLOT_TABLES),
-                    "mixed {kind} (table_first={table_first}) d16 load must read SLOT_TABLES: {:?}",
-                    typed.root_srvs
+                    reads_list(&typed),
+                    "mixed {kind} (table_first={table_first}) d16 load must read its list: {:?} {:?}",
+                    typed.root_srvs,
+                    typed.user_data
                 );
             }
         }
@@ -8912,9 +9003,10 @@ pub(super) mod gpu {
                     typed.root_srvs
                 );
                 assert!(
-                    typed.root_srvs.contains(&super::super::SLOT_TABLES),
-                    "mixed LanePhi d16 (wave64={wave64}, heap_on_even={heap_on_even}) must read SLOT_TABLES: {:?}",
-                    typed.root_srvs
+                    reads_list(&typed),
+                    "mixed LanePhi d16 (wave64={wave64}, heap_on_even={heap_on_even}) must read its list: {:?} {:?}",
+                    typed.root_srvs,
+                    typed.user_data
                 );
 
                 let indexed = build_mixed_lane_phi_cs(0x0C, wave64, heap_on_even);
@@ -8924,9 +9016,10 @@ pub(super) mod gpu {
                     indexed.root_srvs
                 );
                 assert!(
-                    indexed.root_srvs.contains(&super::super::SLOT_TABLES),
-                    "mixed LanePhi indexed (wave64={wave64}, heap_on_even={heap_on_even}) must read SLOT_TABLES: {:?}",
-                    indexed.root_srvs
+                    reads_list(&indexed),
+                    "mixed LanePhi indexed (wave64={wave64}, heap_on_even={heap_on_even}) must read its list: {:?} {:?}",
+                    indexed.root_srvs,
+                    indexed.user_data
                 );
                 indexed_lane_phis.push((wave64, heap_on_even, indexed));
             }
@@ -8967,6 +9060,14 @@ pub(super) mod gpu {
         }
         assert!(ran > 0, "no SM 6.6 device");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// [`mixed_heap_and_table_views_omit_slot_strides_and_keep_table_stride`] with the dense
+    /// layout and list words in the user data: the table lanes find their view through the word
+    /// the harness writes from the list, on the GPU and WARP.
+    #[test]
+    fn mixed_heap_and_table_views_keep_the_table_stride_with_list_words() {
+        lower::with_user_data_layout(true, true, mixed_heap_and_table_views_omit_slot_strides_and_keep_table_stride);
     }
 
     #[test]
@@ -9278,6 +9379,9 @@ mod perm_indexed_read_tests {
 
     #[test]
     fn indexed_read_emitted_dxil_op_budgets() {
+        // The budgets of the default layout, whatever the environment says: list words in the
+        // user data (`LARP_USER_TABLE_WORDS`) take loads away.
+        let _layout = crate::emit::lower::TestUserDataLayout::set(false, false);
         #[derive(Clone, Copy)]
         struct Budget {
             insts: usize,
@@ -9624,6 +9728,8 @@ mod perm_indexed_read_tests {
                             (RootType::Constants, 0) => case[u.dword as usize],
                             (RootType::Table, _) => 0,
                             (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                            // (`t<SLOT_TABLES>` is zeros here, and so is every list word)
+                            (RootType::Other(crate::emit::USER_TABLE_WORD), _) => 0,
                             other => return Err(format!("unexpected user data {other:?}")),
                         };
                     }

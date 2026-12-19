@@ -99,6 +99,8 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         barycentrics_emulated: false,
         host_is_intel: false,
         intel_forms: 0,
+        user_data_dense: false,
+        user_table_words: false,
         extra_switches: &EMPTY_SWITCHES,
     }
 }
@@ -414,6 +416,8 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
         "LARP_HOST_NATIVE16",
+        "LARP_USER_DATA_DENSE",
+        "LARP_USER_TABLE_WORDS",
     ];
 
     for sw in typed_switches {
@@ -435,6 +439,8 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_LOOP_REPORT", OsString::from("0")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("0")),
             ("LARP_HOST_NATIVE16", OsString::from("0")),
+            ("LARP_USER_DATA_DENSE", OsString::from("0")),
+            ("LARP_USER_TABLE_WORDS", OsString::from("1")),
             ("TEST_UNRELATED_VAR", OsString::from("anything")),
             ("LARP_PIPELINE_BLOBS", OsString::from("0")),
         ]),
@@ -445,6 +451,8 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_LOOP_REPORT", OsString::from("1")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("1")),
             ("LARP_HOST_NATIVE16", OsString::from("1")),
+            ("LARP_USER_DATA_DENSE", OsString::from("on")),
+            ("LARP_USER_TABLE_WORDS", OsString::from("yes")),
             ("LARP_GAME_DIR", OsString::from("unused-test-directory")),
         ]),
         HashMap::from([
@@ -454,6 +462,8 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_LOOP_REPORT", OsString::new()),
             ("LARP_MESH_EDGE_FLAGS", OsString::new()),
             ("LARP_HOST_NATIVE16", OsString::new()),
+            ("LARP_USER_DATA_DENSE", OsString::new()),
+            ("LARP_USER_TABLE_WORDS", OsString::new()),
         ]),
     ] {
         for names in [&typed_switches[..], larp_shader::SWITCHES] {
@@ -1663,6 +1673,119 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
     check(SettingsKeyInputs { host_is_intel: true, ..base.settings });
     check(SettingsKeyInputs { intel_forms: 1, ..base.settings });
+}
+
+/// Both digests of the settings that the layout switches set to `dense` and
+/// `words` (`None`: unset) make: their answer as the translator reads it
+/// ([`larp_shader::emit::user_data_layout_in`]), and nothing of their text.
+fn user_data_layout_digests(dense: Option<&str>, words: Option<&str>) -> ([u8; 32], [u8; 32]) {
+    let base = base_inputs();
+    let (user_data_dense, user_table_words) = larp_shader::emit::user_data_layout_in(
+        dense.map(std::ffi::OsStr::new),
+        words.map(std::ffi::OsStr::new),
+    );
+    let env: HashMap<&str, OsString> =
+        [("LARP_USER_DATA_DENSE", dense), ("LARP_USER_TABLE_WORDS", words)]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, OsString::from(value?))))
+            .collect();
+    let extra = collect_extra_switches(larp_shader::SWITCHES, |name| env.get(name).cloned());
+    assert!(extra.is_empty(), "the layout switches' text is not in the key: {extra:?}");
+    let settings = SettingsKeyInputs {
+        user_data_dense,
+        user_table_words,
+        extra_switches: &extra,
+        ..base.settings
+    };
+    (settings_digest_from(&settings), build_digest(&BuildKeyInputs { settings, ..base }))
+}
+
+#[test]
+fn user_data_layout_changes_both_keys_and_list_words_need_the_dense_layout() {
+    let base = base_inputs();
+    let digests = |settings: SettingsKeyInputs<'static>| {
+        (settings_digest_from(&settings), build_digest(&BuildKeyInputs { settings, ..base }))
+    };
+    let off = digests(base.settings);
+    let dense = digests(SettingsKeyInputs { user_data_dense: true, ..base.settings });
+    let both = SettingsKeyInputs { user_data_dense: true, user_table_words: true, ..base.settings };
+    let words = digests(both);
+    for (a, b) in [(off, dense), (off, words), (dense, words)] {
+        assert_ne!(a.0, b.0);
+        assert_ne!(a.1, b.1);
+    }
+    // No list word is made without the dense layout: the same translations, the same key.
+    assert_eq!(digests(SettingsKeyInputs { user_table_words: true, ..base.settings }), off);
+}
+
+#[test]
+fn user_data_layout_switches_key_by_their_answer_not_their_text() {
+    let base = base_inputs();
+    let off = user_data_layout_digests(None, None);
+    let default = (settings_digest_from(&base.settings), build_digest(&base));
+    assert_eq!(off, default, "unset keeps the default key");
+    // Off however it is spelled, and list words without the dense layout (which make
+    // none), keep the default key: the same translations as with both unset.
+    for (dense, words) in [
+        (Some("0"), None),
+        (Some(""), None),
+        (None, Some("0")),
+        (Some(" OFF "), Some("no")),
+        (Some("\"0\""), Some("false")),
+        (None, Some("1")),
+        (Some("false"), Some("on")),
+    ] {
+        assert_eq!(user_data_layout_digests(dense, words), off, "{dense:?}, {words:?}");
+    }
+    // One key for the dense layout alone, however it is spelled.
+    let dense = user_data_layout_digests(Some("1"), None);
+    assert_ne!(dense.0, off.0);
+    assert_ne!(dense.1, off.1);
+    for (d, w) in [
+        (Some("on"), None),
+        (Some(" Yes "), Some("0")),
+        (Some("TRUE"), Some("")),
+        (Some("\"1\""), Some("off")),
+        // Not a switch word: read as on (with a warning), and keyed as on.
+        (Some("2"), None),
+    ] {
+        assert_eq!(user_data_layout_digests(d, w), dense, "{d:?}, {w:?}");
+    }
+    // And one for the dense layout with list words.
+    let words = user_data_layout_digests(Some("1"), Some("1"));
+    for other in [off, dense] {
+        assert_ne!(words.0, other.0);
+        assert_ne!(words.1, other.1);
+    }
+    for (d, w) in [
+        (Some("on"), Some("yes")),
+        (Some(" 1"), Some("TRUE ")),
+        (Some("\"on\""), Some("\"1\"")),
+    ] {
+        assert_eq!(user_data_layout_digests(d, w), words, "{d:?}, {w:?}");
+    }
+}
+
+/// `host_shader_console_layout` makes the translations of replaced programs
+/// inside `with_console_layout`, where `user_data_dense()` answers no, and the
+/// cache key ([`build`], made once) is taken there when that is the first
+/// translation. The key must still name the process's layout: under a default
+/// key taken there, dense translations would be stored where a process without
+/// the switch, and a replacement in it, would take them for console-layout ones.
+/// With the switches unset both answers are off; the suite run with the
+/// switches on checks the other side.
+#[test]
+fn the_key_records_the_process_layout_inside_a_console_layout_translation() {
+    let read = || {
+        with_current_settings(|s| (s.user_data_dense, s.user_table_words, settings_digest_from(s)))
+    };
+    let outside = read();
+    let inside = larp_shader::emit::with_console_layout(|| {
+        assert!(!larp_shader::emit::user_data_dense(), "the console layout is in force");
+        read()
+    });
+    assert_eq!(inside, outside);
+    assert_eq!((outside.0, outside.1), larp_shader::emit::user_data_layout());
 }
 
 #[allow(dead_code)]
