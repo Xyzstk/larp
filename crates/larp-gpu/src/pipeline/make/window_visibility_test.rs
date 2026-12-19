@@ -154,6 +154,7 @@ fn window_visibility_dispatch_records_its_wait() {
             fallback: false,
             plan: Plan {
                 lists: false,
+                words: false,
                 memory: false,
                 structures: false,
                 biased: [0; 4],
