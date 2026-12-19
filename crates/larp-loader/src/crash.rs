@@ -2052,13 +2052,32 @@ mod clzero_region_change_tests {
         if host_has_clzero() {
             return;
         }
-        let r = remembered();
-        // SAFETY: the test's allocation, freed and taken again at its base.
-        let again = unsafe {
-            assert_ne!(VirtualFree(r as *mut _, 0, MEM_RELEASE), 0);
-            VirtualAlloc(r as *const _, (2 * PAGE) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
-        } as u64;
-        assert_eq!(again, r, "the base was taken meanwhile");
+        // The other tests of this binary allocate on their own threads, and
+        // one of them can take the freed base before it is asked for again:
+        // then try another region. Each try is a fresh base, so losing all
+        // of them is no race any more, and fails rather than passing unchecked.
+        const TRIES: usize = 8;
+        let r = (0..TRIES)
+            .find_map(|_| {
+                let r = remembered();
+                // SAFETY: the test's allocation, freed and asked for again at
+                // its base; anything else that comes back is released.
+                let again = unsafe {
+                    assert_ne!(VirtualFree(r as *mut _, 0, MEM_RELEASE), 0);
+                    let again = VirtualAlloc(
+                        r as *const _,
+                        (2 * PAGE) as usize,
+                        MEM_RESERVE | MEM_COMMIT,
+                        PAGE_READWRITE,
+                    ) as u64;
+                    if again != 0 && again != r {
+                        assert_ne!(VirtualFree(again as *mut _, 0, MEM_RELEASE), 0);
+                    }
+                    again
+                };
+                (again == r).then_some(r)
+            })
+            .unwrap_or_else(|| panic!("all {TRIES} freed bases were taken meanwhile"));
         fill(r, 2 * PAGE);
         guard(r + 2 * PAGE, r + 4 * PAGE);
         title_zeroes(r + 64, r + 2 * PAGE);
