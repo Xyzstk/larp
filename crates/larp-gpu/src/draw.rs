@@ -415,7 +415,9 @@ pub(crate) struct State {
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
+    viewports_set: bool,
     scissors: Vec<RECT>,
+    scissors_set: bool,
     /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
     hud_scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -4139,7 +4141,9 @@ impl State {
             target_views,
             depth_view,
             viewports,
+            viewports_set,
             scissors,
+            scissors_set,
             hud_scissors,
             blend,
             stencil,
@@ -4201,7 +4205,9 @@ impl State {
         target_views.reuse();
         *depth_view = None;
         viewports.reuse();
+        *viewports_set = false;
         scissors.reuse();
+        *scissors_set = false;
         hud_scissors.reuse();
         *blend = None;
         *stencil = None;
@@ -4682,6 +4688,7 @@ impl State {
         }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
+        self.viewports_set = true;
         true
     }
 
@@ -4697,6 +4704,7 @@ impl State {
         }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
+        self.scissors_set = true;
         true
     }
 
@@ -4786,6 +4794,15 @@ impl State {
         self.set_again(list);
     }
 
+    // An explicit empty update must clear state left by a foreign or internal pass.
+    fn viewports_to_replay(&self) -> Option<&[D3D12_VIEWPORT]> {
+        self.viewports_set.then_some(self.viewports.as_slice())
+    }
+
+    fn scissors_to_replay(&self) -> Option<&[RECT]> {
+        self.scissors_set.then_some(self.scissors.as_slice())
+    }
+
     fn set_again(&mut self, list: &HostList) {
         self.host_rests = list.rests();
         self.host_pipeline = 0;
@@ -4804,11 +4821,11 @@ impl State {
         if self.topology_set {
             emit_topology(list, self.topology);
         }
-        if !self.viewports.is_empty() {
-            crate::draw::viewports(list, &self.viewports);
+        if let Some(viewports) = self.viewports_to_replay() {
+            crate::draw::viewports(list, viewports);
         }
-        if !self.scissors.is_empty() {
-            crate::draw::scissors(list, &self.scissors);
+        if let Some(scissors) = self.scissors_to_replay() {
+            crate::draw::scissors(list, scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -10295,6 +10312,32 @@ mod fixed_state_tests {
         assert!(state.cache_scissors(&[]));
         assert!(state.cache_scissors(&[]));
         assert!(state.cache_scissors(&[rect]));
+    }
+
+    #[test]
+    fn replay_keeps_explicit_empty_raster_state_until_list_reset() {
+        let mut state = State::default();
+        assert!(state.viewports_to_replay().is_none());
+        assert!(state.scissors_to_replay().is_none());
+
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_scissors(&[]));
+        assert!(matches!(state.viewports_to_replay(), Some([])));
+        assert!(matches!(state.scissors_to_replay(), Some([])));
+
+        state.cache_viewports(&[D3D12_VIEWPORT::default()]);
+        state.cache_scissors(&[RECT::default()]);
+        assert_eq!(state.viewports_to_replay().unwrap().len(), 1);
+        assert_eq!(state.scissors_to_replay().unwrap().len(), 1);
+
+        state.cache_viewports(&[]);
+        state.cache_scissors(&[]);
+        assert!(matches!(state.viewports_to_replay(), Some([])));
+        assert!(matches!(state.scissors_to_replay(), Some([])));
+
+        state.clear();
+        assert!(state.viewports_to_replay().is_none());
+        assert!(state.scissors_to_replay().is_none());
     }
 
     #[test]
