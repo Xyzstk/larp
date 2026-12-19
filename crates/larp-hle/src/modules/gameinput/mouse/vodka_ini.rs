@@ -186,25 +186,35 @@ mod tests {
         assert!(text.contains("weapon_wheel = none\n"));
     }
 
-    /// VODKA's own default file, read from its sources beside this checkout
-    /// (skipped where they are not): every line is either translated or
-    /// dropped on purpose, and the result binds what VODKA binds.
+    /// A deterministic subset of VODKA's default bindings. Keep the fixture
+    /// in-repository so the translation contract runs in CI as well as locally.
     #[test]
-    fn vodkas_default_bindings_ini_translates() {
-        let path = std::path::Path::new(r"F:\larp-v140\cmp\vodka\crates\larp-hle\src\modules\gameinput\mnk.rs");
-        let Ok(source) = std::fs::read_to_string(path) else {
-            eprintln!("VODKA sources not found at {}; skipped", path.display());
-            return;
-        };
-        let start = source.find("const DEFAULT_BINDINGS_INI: &str = \"\\").expect("VODKA's default file") ;
-        let body = &source[start..];
-        let body = &body[body.find('\n').unwrap() + 1..];
-        let body = &body[..body.find("\";").unwrap()];
-        let (text, notes) = translate(body, known);
-        for n in &notes {
+    fn representative_default_bindings_translate_without_external_source() {
+        let input = r#"
+MoveUp = W
+MoveDown = S
+MoveLeft = A
+MoveRight = D
+A = Shift, Enter
+B = R
+X = Space, X
+Y = F
+RT = Mouse1
+LT = Mouse2
+NativeAim = 1
+AimSensitivity = 0.0015
+VehicleAutoCenter = auto
+AircraftPitchForward = Shift
+Sprint = Shift
+Sensitivity = 0.135
+LB = Q, WheelUp
+RB = Q, WheelDown
+"#;
+        let (text, notes) = translate(input, known);
+        for note in &notes {
             assert!(
-                !n.contains("not a VODKA name"),
-                "a name in VODKA's default file is missing from the table: {n}"
+                !note.contains("not a VODKA name"),
+                "fixture contains an unmapped VODKA name: {note}"
             );
         }
         let entries = super::super::parse_ini_text(&text);
@@ -220,6 +230,8 @@ mod tests {
         assert_eq!(get("flight_pitch_down"), Some("Shift"));
         assert_eq!(get("auto_sprint"), None, "no auto-sprint in this build");
         assert!(notes.iter().any(|n| n.starts_with("Sprint:")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("WheelUp")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("WheelDown")), "{notes:?}");
         assert_eq!(get("sensitivity"), None);
         let b = super::super::build_bindings(&entries);
         assert_eq!(b.move_up, vec![b'W']);
