@@ -13,12 +13,16 @@
 
 # Tier 1 - supply chain and CI: workflows, dependencies and features (Cargo.toml and
 # Cargo.lock: a feature or default-features change alters the build without touching
-# the lockfile), build scripts, cargo config, and PR #376 blob scoping. Admin or a release manager.
+# the lockfile), build scripts and the build inputs they compile (apps/larp/build_support/
+# is #[path]-included by apps/larp/build.rs; crates/larp-gpu/d3d12ma/ is compiled by
+# crates/larp-gpu/build.rs), cargo config, and PR #376 blob scoping. Admin or a release manager.
 /.github/ @gamingwithhomie @larpcitybackup/release-managers
 **/.cargo/ @gamingwithhomie @larpcitybackup/release-managers
 /Cargo.lock @gamingwithhomie @larpcitybackup/release-managers
 **/Cargo.toml @gamingwithhomie @larpcitybackup/release-managers
 **/build.rs @gamingwithhomie @larpcitybackup/release-managers
+/apps/larp/build_support/ @gamingwithhomie @larpcitybackup/release-managers
+/crates/larp-gpu/d3d12ma/ @gamingwithhomie @larpcitybackup/release-managers
 /crates/larp-gpu/src/pipeline/blobs.rs @gamingwithhomie @larpcitybackup/release-managers
 
 # Shader & replacement-shader changes (Cache: PARTIAL/FULL) — require admin or shader reviewer sign-off.
