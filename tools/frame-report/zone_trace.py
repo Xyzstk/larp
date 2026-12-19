@@ -6,11 +6,13 @@ import heapq
 import json
 import math
 import sys
+from array import array
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
 NS_PER_MS = 1_000_000
+U64_MAX = (1 << 64) - 1
 
 
 def percentile(sorted_values, percent, count=None):
@@ -83,7 +85,7 @@ def atoms(record, thread_names=None):
 class Trace:
     def __init__(self, path, hitches=0, *, collect_samples=True):
         self.times = []
-        self.samples = defaultdict(list)
+        self.samples = defaultdict(lambda: array("Q"))
         self.worst = []
         self.summary = None
         self.thread_names = {}
@@ -154,7 +156,11 @@ class Trace:
         for key, row in parsed_atoms.items():
             self.totals[key].add(vars(row))
             if collect_samples:
-                self.samples[key].append(row.self_ns)
+                samples = self.samples[key]
+                # Same-name site aggregation can exceed a single recorder u64.
+                if row.self_ns > U64_MAX and isinstance(samples, array):
+                    samples = self.samples[key] = list(samples)
+                samples.append(row.self_ns)
         if ms is None:  # The first present has no previous present to time.
             return
         self.times.append(ms)

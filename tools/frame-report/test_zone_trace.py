@@ -68,10 +68,25 @@ class ZoneTraceTests(unittest.TestCase):
         self.assertEqual(trace.mean(("cpu", 2, "work")), 1.5)
         self.assertEqual(trace.mean(("cpu", 3, "work")), 2)
         self.assertEqual(trace.mean(("gpu", "main", "work")), 2)
-        self.assertEqual(trace.samples[key], [10_000_000])
+        self.assertEqual(list(trace.samples[key]), [10_000_000])
+        self.assertEqual(trace.samples[key].typecode, "Q")
         report = self.cli(path, "--hitches", "1")
         self.assertIn("CPU ['worker' #2] 'work'", report)
         self.assertIn("CPU ['worker' #3] 'work'", report)
+
+    def test_sample_series_use_u64_and_promote_for_large_aggregates(self):
+        maximum = (1 << 64) - 1
+        row = cpu(1)
+        row["self_ns"] = maximum
+        trace = z.Trace(self.data(frame(1, 16, [row])))
+        key = ("cpu", 1, "work")
+        self.assertEqual(trace.samples[key][0], maximum)
+        self.assertEqual(trace.samples[key].typecode, "Q")
+
+        path = self.data(frame(1, 16, [row, row]), name="large-aggregate")
+        trace = z.Trace(path)
+        self.assertIsInstance(trace.samples[key], list)
+        self.assertEqual(trace.samples[key], [maximum * 2])
 
     def test_summary_recovers_late_and_dropped_totals(self):
         path = self.data(frame(1, 10, [cpu(1)]),
@@ -79,7 +94,7 @@ class ZoneTraceTests(unittest.TestCase):
                               rejected_gpu_spans=4, cpu=[cpu(6)], gpu=[gpu(4)]))
         trace = z.Trace(path)
         self.assertEqual(trace.mean(("cpu", None, "work")), 3)
-        self.assertEqual(trace.samples["cpu", None, "work"], [1_000_000])
+        self.assertEqual(list(trace.samples["cpu", None, "work"]), [1_000_000])
         text = self.cli(path)
         self.assertIn("dropped_frames=1 late_deltas=3", text)
         self.assertIn("rejected_gpu_spans=4", text)
@@ -107,7 +122,7 @@ class ZoneTraceTests(unittest.TestCase):
             ),
         )
         trace = z.Trace(path)
-        self.assertEqual(trace.samples[("cpu", 2, "record")], [10_000_000, 2_000_000])
+        self.assertEqual(list(trace.samples[("cpu", 2, "record")]), [10_000_000, 2_000_000])
         report = self.cli(path)
         self.assertRegex(
             report,
