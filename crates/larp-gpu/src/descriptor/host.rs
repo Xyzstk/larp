@@ -468,10 +468,13 @@ impl AheadSlot {
     #[inline]
     fn is_reserved(&self, index: u32) -> bool {
         // Acquire: pairs with Release in `try_reserve_raw` and `release`.
-        self.slot.load(std::sync::atomic::Ordering::Acquire) == index
+        index != u32::MAX && self.slot.load(std::sync::atomic::Ordering::Acquire) == index
     }
 
     fn try_reserve_raw(&self, index: u32) -> bool {
+        if index == u32::MAX {
+            return false;
+        }
         let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if *cur != u32::MAX {
             return false;
@@ -483,7 +486,7 @@ impl AheadSlot {
     }
 
     fn try_reserve(&self, index: u32) -> Option<AheadGuard<'_>> {
-        self.try_reserve_raw(index).then_some(AheadGuard { ahead: self, index })
+        self.try_reserve_raw(index).then(|| AheadGuard { ahead: self, index })
     }
 
     fn release(&self, index: u32) {
@@ -497,6 +500,9 @@ impl AheadSlot {
     }
 
     fn wait_not(&self, index: u32) {
+        if index == u32::MAX {
+            return;
+        }
         let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while *cur == index {
             #[cfg(test)]
@@ -2041,6 +2047,9 @@ impl HostHeap {
 
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
+        if index >= self.count {
+            return false;
+        }
         let _stripe = self.lock_stripe(index);
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
@@ -2144,6 +2153,10 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
+        if index >= self.count {
+            // No host slot can be made here, but the title write still runs.
+            return f();
+        }
         let lock = &self.made_locks[self.stripes.at(index)].0;
         let _made = loop {
             let guard = match lock.try_lock() {
@@ -3517,6 +3530,9 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
+        if index >= self.count {
+            return None;
+        }
         let _stripe = self.lock_stripe(index);
         let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
@@ -8408,6 +8424,74 @@ mod tests {
             }
         }
         assert!(fit > 0 && unfit > 0, "{fit} fit, {unfit} do not");
+    }
+
+    #[test]
+    fn ahead_slot_rejects_idle_sentinel_without_waiting() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let ahead = AheadSlot::new();
+            ahead.wait_not(u32::MAX);
+            assert!(!ahead.is_reserved(u32::MAX));
+            assert!(!ahead.try_reserve_raw(u32::MAX));
+            let _guard = ahead.try_reserve(0).expect("slot zero is valid");
+            assert!(ahead.is_reserved(0));
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("idle sentinel must not park");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn ahead_slot_failed_reservations_preserve_the_owner() {
+        let ahead = Arc::new(AheadSlot::new());
+        let guard = ahead.try_reserve(3).expect("initial reservation");
+        let other = Arc::clone(&ahead);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for index in [4, 3] {
+                assert!(other.try_reserve(index).is_none());
+                assert!(other.is_reserved(3));
+            }
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("contender must return");
+        worker.join().unwrap();
+        drop(guard);
+        assert!(ahead.try_reserve(4).is_some());
+    }
+
+    #[test]
+    fn ahead_slot_out_of_range_skips_locked_stripes() {
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let heap = Arc::new(HostHeap::new(false, 64).expect("a host view heap"));
+        let last = heap.count - 1;
+        heap.apart(last, || {
+            assert!(heap.made_locks[heap.stripes.at(last)].0.try_lock().is_err());
+        });
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(heap.describe_slot(last).as_deref(), Some("null"));
+
+        let texture = streamed_texture();
+        let other = Arc::clone(&heap);
+        let locks: Vec<_> = heap.made_locks.iter().map(|stripe| stripe.0.lock().unwrap()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for index in [u32::MAX, other.count] {
+                #[cfg(feature = "diagnostics")]
+                assert!(other.describe_slot(index).is_none());
+                assert!(!other.unmake_shown(index, 0, &texture));
+                assert_eq!(other.apart(index, || index), index);
+            }
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(locks);
+        result.expect("invalid indices must bypass all stripes");
+        worker.join().unwrap();
     }
 
     /// `AheadSlot` reservation lets sibling slots on the same stripe lock the
