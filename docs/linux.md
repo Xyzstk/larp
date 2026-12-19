@@ -104,6 +104,23 @@ Once configured, you can start the game simply with:
 
 The [environment-variable reference](environment-variables.md) lists accepted values. Use `LARP_RESOLUTION=720p` for 1280×720 output, quote values with spaces such as `LARP_UPSCALER_SCALE="ultra performance"`, use `LARP_FRAME_GENERATION=off` to disable generated frames, and use `LARP_TEXTURE_DETAIL=2` for two levels down. `--print-env` shows what the launcher passes. Check the startup settings summary and the warning for rejected overrides in `play.log` to see what the application used.
 
+## Tuning Switches (`linux/launch.ini`)
+
+[linux/launch.ini](../linux/launch.ini) holds the `LARP_*` tuning switches, one `key = value` line each, every one explained in a comment above it: upscaler and frame generation, texture detail, the stutter workarounds (`LARP_QUAD_VARIANT_WAIT`, `LARP_PIPELINE_WAIT_MS`, `LARP_KEEP_WORLD_LOAD`), the Proton memory workarounds, and the diagnostic switches. Every line is commented out, so an untouched file changes nothing. A `;` anywhere on a line starts a comment, so a value cannot hold one; a value with spaces in it may be quoted, and the quotes are taken off before the value is passed on. Delete the leading `;` from the switches you want:
+
+```ini
+; Render a quarter fewer pixels at a 4K output (2224x1248 -> 1920x1080):
+LARP_UPSCALER_SCALE = performance
+```
+
+The file is read at each launch. A copy in `~/.config/larp/launch.ini` wins over the one shipped in `linux/` and survives package updates:
+
+```bash
+cp linux/launch.ini ~/.config/larp/launch.ini
+```
+
+A `LARP_*` variable already in your environment, or set in `linux.env`, wins over both files. A switch named in a file wins over `settings.ini` for the run, and where it is one of `F10`'s rows it fixes that row, so `F10` cannot change it until the next launch. A commented line supplies no override, but the launcher still supplies its own defaults: a 60 FPS cap when nothing sets `LARP_FRAME_RATE`, plus `LARP_REFLEX=boost` when the DLSS library is present and `LARP_FRAME_GENERATION=2x` when both DLSS libraries are present. Only the switches named in `launch.ini` are read: a variable that names a file or folder (`LARP_SDL_PATH`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_DITTOSR_PATH`, `LARP_GAME_EXE`, `LARP_HOME`, `LARP_PIPELINE_CACHE_DIR`, `LARP_CONTROLS_INI`, the `LARP_LINUX_*` folders) is refused with a warning and belongs in `linux.env`, since it says what `larp` opens rather than how it behaves. `linux/run.sh --print-env` prints what a run will actually use: every switch `launch.ini` may set, with the ones nothing set marked `(unset)` so a blank value and an unset one are told apart.
+
 ---
 
 ## GPU & Driver Notes

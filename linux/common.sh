@@ -65,6 +65,138 @@ larp_wine_dir_on_host() {
   fi
 }
 
+# The switches launch.ini may set: the tuning knobs docs/environment-variables.md
+# describes and linux/launch.ini explains. Loader and path variables are
+# deliberately not here: `LARP_SDL_PATH` reaches `LoadLibraryW`,
+# `LARP_DLSS_PATH`/`LARP_FSR_PATH`/`LARP_DITTOSR_PATH` name the folders NGX and
+# FSR load models from, and `LARP_GAME_EXE`, `LARP_HOME`,
+# `LARP_PIPELINE_CACHE_DIR`, `LARP_CONTROLS_INI` and the `LARP_LINUX_*` folders
+# say what larp opens. Those belong in linux.env, the shell file a user writes
+# themselves, not in a settings file that may be copied from somewhere.
+# linux/tests/launch-ini.sh keeps this list in step with linux/launch.ini.
+LARP_LAUNCH_INI_KEYS=(
+  LARP_CVV
+  LARP_D3D12_DRED
+  LARP_DISPLAY_MODE
+  LARP_FRAME_GENERATION
+  LARP_FRAME_GENERATOR
+  LARP_FRAME_RATE
+  LARP_GUARD_HOT
+  LARP_HDR
+  LARP_HOST_RAM_FLOOR_MB
+  LARP_KEEP_DRAWN_PIPELINES
+  LARP_KEEP_GRAPHICS_PIPELINES
+  LARP_KEEP_WORLD_LOAD
+  LARP_LANGUAGE
+  LARP_LOG
+  LARP_MEMORY_ORPHANS
+  LARP_NO_TEARING
+  LARP_PERF_OVERLAY
+  LARP_PIPELINE_BLOBS
+  LARP_PIPELINE_HOLD_PRIORITY
+  LARP_PIPELINE_WAIT_MS
+  LARP_PRELOAD
+  LARP_PRELOAD_THREADS
+  LARP_PROMPTS
+  LARP_QUAD_VARIANT_WAIT
+  LARP_RADV_TRANSFER_QUEUE
+  LARP_REFLEX
+  LARP_REFLEX_SLEEP
+  LARP_RESOLUTION
+  LARP_SHARPENING
+  LARP_STACKS_AT_KILL
+  LARP_TEXTURE_DETAIL
+  LARP_TITLE_MEMORY
+  LARP_UMA
+  LARP_UPSCALER
+  LARP_UPSCALER_SCALE
+  LARP_WINE_NO_SPARSE
+  LARP_WORKER_STACK_MB
+)
+
+# Exports the switches from launch.ini files: `key = value` lines, `;` starts a
+# comment anywhere on the line (so a value cannot hold one), spaces around the
+# `=` and at the ends of the value are not part of it, and a file copied from a
+# Windows install keeps its CRLF line ends. Needs bash 4 or newer (`local -A`).
+# Only a key in LARP_LAUNCH_INI_KEYS above is exported; any other LARP_* name is
+# named in a warning and left to linux.env. Values already set in the
+# environment, or by linux.env, win; the files are read in the order given, so a
+# key set by an earlier file wins over a later one. This is a parser, not
+# `source`: the file cannot run code.
+larp_load_launch_ini() {
+  local file line key value n
+  local -A allowed=()
+  local -A chosen=()
+  for key in "${LARP_LAUNCH_INI_KEYS[@]}"; do
+    allowed["$key"]=1
+  done
+  for file in "$@"; do
+    [[ -f "$file" ]] || continue
+    local -A vals=()
+    n=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      n=$((n + 1))
+      line="${line%$'\r'}"
+      # A file edited on Windows can carry a UTF-8 BOM. U+FEFF is not a POSIX
+      # space, so on line 1 it would make a comment look like a bad line and a
+      # switch look like a name that is not LARP_*.
+      if [[ "$n" -eq 1 ]]; then
+        line="${line#$'\xef\xbb\xbf'}"
+      fi
+      line="${line#"${line%%[![:space:]]*}"}"
+      case "$line" in
+        ''|';'*) continue ;;
+      esac
+      line="${line%%;*}"
+      line="${line%"${line##*[![:space:]]}"}"
+      if [[ "$line" != *=* ]]; then
+        # shellcheck disable=SC2016  # the backticks are the message's.
+        printf 'warning: %s:%s: expected `key = value`, not "%s"; ignored.\n' \
+          "$file" "$n" "$line" >&2
+        continue
+      fi
+      key="${line%%=*}"
+      value="${line#*=}"
+      key="${key%"${key##*[![:space:]]}"}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      # docs/linux.md tells users to quote a value that has spaces in it. Left
+      # quoted, larp reads the quotes as part of the value and rejects it, so
+      # one matching pair of outer quotes is taken off here; an unbalanced
+      # quote stays as written, because the user meant what they typed.
+      case "$value" in
+        '"'*'"') value="${value:1:${#value}-2}" ;;
+        "'"*"'") value="${value:1:${#value}-2}" ;;
+      esac
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      if [[ ! "$key" =~ ^LARP_[A-Z0-9_]+$ ]]; then
+        printf 'warning: %s:%s: "%s" is not a LARP_* switch; ignored.\n' \
+          "$file" "$n" "$key" >&2
+        continue
+      fi
+      if [[ -z "${allowed[$key]:-}" ]]; then
+        printf 'warning: %s:%s: "%s" is not a switch launch.ini sets (the loader and path variables belong in linux.env); ignored.\n' \
+          "$file" "$n" "$key" >&2
+        continue
+      fi
+      vals["$key"]="$value"
+    done < "$file"
+    # An empty array expanded as `"${!vals[@]}"` is an unset-variable error on
+    # Bash before 4.4, and this file may name no switch at all.
+    if [[ "${#vals[@]}" -eq 0 ]]; then
+      continue
+    fi
+    for key in "${!vals[@]}"; do
+      [[ -n "${chosen[$key]:-}" ]] && continue
+      chosen["$key"]=1
+      # An explicit value from the environment or linux.env wins over the file.
+      [[ -n "${!key+x}" ]] && continue
+      export "$key=${vals[$key]}"
+    done
+  done
+}
+
 # Sources linux.env (caller-provided values are kept, except that a configured
 # PROTONPATH takes precedence), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE
 # where they are still unset. One function, so that a `declare` in linux.env

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # linux/run.sh leaves the upscaler and its mode to settings.ini and F10: it
 # exports LARP_UPSCALER and LARP_UPSCALER_SCALE only when the user set them.
+# --print-env reports a switch nothing set with the `(unset)` marker, so a value
+# set to the empty string is told apart from one never chosen.
 # Run: linux/tests/upscaler-env.sh   (exit status 0 when every case passes)
 set -euo pipefail
 
@@ -39,8 +41,8 @@ printf 'LARP_UPSCALER=off\nLARP_UPSCALER_SCALE=quality\n' > "$tmp/linux.env"
 for vendor in nvidia amd; do
   defaults="$(print_env "$vendor" /dev/null)"
   assert_value "$defaults" GPU\ vendor "$vendor"
-  assert_value "$defaults" LARP_UPSCALER ''
-  assert_value "$defaults" LARP_UPSCALER_SCALE ''
+  assert_value "$defaults" LARP_UPSCALER '(unset)'
+  assert_value "$defaults" LARP_UPSCALER_SCALE '(unset)'
   if [[ "$vendor" == nvidia ]]; then
     assert_value "$defaults" LARP_DLSS_PATH "Z:${tmp//\//\\}\\dlss"
   fi
