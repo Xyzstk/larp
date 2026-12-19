@@ -375,11 +375,30 @@ struct Outcome {
 }
 
 /// Patches the zeroing loops in `ranges` (address, bytes) of the image at
-/// `base` of `size` bytes: each a jump to a stub of ours.
+/// `base` of `size` bytes: each a jump to a stub of ours, in a block above
+/// the image.
 ///
 /// # Safety
 /// The ranges are mapped title code that no thread runs yet.
 unsafe fn patch(base: usize, size: usize, ranges: &[(usize, usize)]) -> Result<Outcome> {
+    let above = |len: usize| -> Result<usize> {
+        Ok(crate::tls::near_block_above(base, size, len)? as usize)
+    };
+    // SAFETY: the caller's promise; the block is fresh and ours.
+    unsafe { patch_into(base, ranges, above) }
+}
+
+/// [`patch`], with the block of `len` bytes for the stubs from `allocate`:
+/// writable, zeroed, ours alone, and above the image within reach of its
+/// code.
+///
+/// # Safety
+/// As [`patch`]'s, and the block is as said.
+unsafe fn patch_into(
+    base: usize,
+    ranges: &[(usize, usize)],
+    allocate: impl FnOnce(usize) -> Result<usize>,
+) -> Result<Outcome> {
     let mut found = Vec::new();
     let mut refused = 0;
     for &(at, len) in ranges {
@@ -402,7 +421,7 @@ unsafe fn patch(base: usize, size: usize, ranges: &[(usize, usize)]) -> Result<O
     let infos = found.len() * STUB;
     let table_at = infos + found.len() * INFO;
     let block_len = (table_at + found.len() * 2 * size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>()).next_multiple_of(4096);
-    let block = crate::tls::near_block_above(base, size, block_len)? as usize;
+    let block = allocate(block_len)?;
     let mut placed = vec![false; found.len()];
     for (n, f) in found.iter().enumerate() {
         // A loop whose unwind data is another image's is left to the
@@ -435,7 +454,11 @@ unsafe fn patch(base: usize, size: usize, ranges: &[(usize, usize)]) -> Result<O
     // SAFETY: our block, now code.
     unsafe { FlushInstructionCache(GetCurrentProcess(), block as _, block_len) };
     // Before any jump to a stub is written; the table stays in the block,
-    // registered for the life of the process, as the stubs are.
+    // registered for the life of the process, as the stubs are. Wine bounds
+    // a table from `base` to its last entry, not from its first, and looks
+    // a pc up in the first table so bounded: there this one also spans the
+    // image (whose code is found by its module first) and anything between
+    // the image and the block.
     // SAFETY: `table.len()` entries at `functions`, in address order, whose
     // offsets count from the image's base.
     if !table.is_empty() && !unsafe { RtlAddFunctionTable(functions, table.len() as u32, base as u64) } {
@@ -671,9 +694,9 @@ mod tests {
         // Only the first block set in the process is kept: the lookup's
         // arithmetic, on whichever block that is.
         let (code, _) = looped([0x48, 0x39, 0xD0]);
-        let page = code_page(&code);
+        let page = image_page(&code);
         // SAFETY: our page, not running.
-        unsafe { patch(page, 4096, &[(page, code.len())]) }.unwrap();
+        unsafe { patch_page(page, &[(page, code.len())]) };
         let stubs = STUBS.get().unwrap();
         assert_eq!(stub_site(stubs.block), Some(stubs.sites[0]));
         assert_eq!(stub_site(stubs.block + STUB - 1), Some(stubs.sites[0]));
@@ -714,13 +737,13 @@ mod tests {
             code[0x204..0x208].copy_from_slice(&(len as u32).to_le_bytes());
             code[0x208..0x20C].copy_from_slice(&0x100u32.to_le_bytes());
         }
-        let page = code_page(&code);
+        let page = image_page(&code);
         if frame != 0 {
             // SAFETY: one entry at 200h of our page, never freed.
             assert!(unsafe { RtlAddFunctionTable((page + 0x200) as *mut _, 1, page as u64) });
         }
         // SAFETY: our page, not running.
-        let outcome = unsafe { patch(page, 4096, &[(page, len)]) }.unwrap();
+        let outcome = unsafe { patch_page(page, &[(page, len)]) };
         assert_eq!(outcome, Outcome { patched: 1, refused: 0 });
         // SAFETY: our page: the jump written over the loop.
         let rel = unsafe { ((page + at + 1) as *const i32).read_unaligned() };
@@ -749,11 +772,11 @@ mod tests {
         code[0x118..0x124].copy_from_slice(&function);
         code[0x200..0x20C].copy_from_slice(&function);
         code[0x20C..0x218].copy_from_slice(&entry(fragment, fragment + body.len(), 0x110));
-        let page = code_page(&code);
+        let page = image_page(&code);
         // SAFETY: two entries at 200h of our page, never freed.
         assert!(unsafe { RtlAddFunctionTable((page + 0x200) as *mut _, 2, page as u64) });
         // SAFETY: our page, not running.
-        let outcome = unsafe { patch(page, 4096, &[(page + fragment, body.len())]) }.unwrap();
+        let outcome = unsafe { patch_page(page, &[(page + fragment, body.len())]) };
         assert_eq!(outcome, Outcome { patched: 1, refused: 0 });
         // SAFETY: our page: the jump written over the loop.
         let rel = unsafe { ((page + at + 1) as *const i32).read_unaligned() };
@@ -885,7 +908,45 @@ mod tests {
 
     /// `code` in a fresh executable page of ours.
     fn code_page(code: &[u8]) -> usize {
-        let page = crate::tls::near(code_page as *const () as usize, 0).unwrap() as usize;
+        code_in(crate::tls::near(code_page as *const () as usize, 0).unwrap() as usize, code)
+    }
+
+    /// The room an image page of ours takes: the page, then its stubs'
+    /// block from `ROOM / 2` on.
+    const ROOM: usize = 0x2_0000;
+
+    /// `code` in a fresh executable page of ours at the start of `ROOM`
+    /// bytes of ours, the rest left writable for its stubs: an image for
+    /// [`patch_page`].
+    fn image_page(code: &[u8]) -> usize {
+        let room = crate::tls::near_block(image_page as *const () as usize, 0, ROOM).unwrap();
+        code_in(room as usize, code)
+    }
+
+    /// Patches `ranges` of the image at `page` (from [`image_page`]), its
+    /// stubs in the upper half of the page's room.
+    ///
+    /// A table of stubs counts from its image's base, and Wine bounds a
+    /// table from its base to its last entry and looks a pc up in the first
+    /// table so bounded, in the order they were added. With the block
+    /// wherever `patch` finds one above the page, a table could span other
+    /// tests' blocks between the two, run in parallel, and a walk in one of
+    /// those found no entry: it took the saved RCX for the return address.
+    /// In the page's own room, each table spans memory of its own only.
+    ///
+    /// # Safety
+    /// The ranges are code in the page, not running.
+    unsafe fn patch_page(page: usize, ranges: &[(usize, usize)]) -> Outcome {
+        let half = |len: usize| -> Result<usize> {
+            assert!(len <= ROOM / 2, "the stubs fit the upper half");
+            Ok(page + ROOM / 2)
+        };
+        // SAFETY: the caller's; the upper half is ours, zeroed and writable.
+        unsafe { patch_into(page, ranges, half) }.unwrap()
+    }
+
+    /// `code` at `page`, a fresh writable page of ours, made executable.
+    fn code_in(page: usize, code: &[u8]) -> usize {
         // SAFETY: our fresh writable page.
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len()) };
         let mut old = 0;
@@ -959,9 +1020,9 @@ mod tests {
                         let (code, at) = title_loop(add, limit, reversed, near);
                         let what = format!("add {add:02x?}, limit {limit}, reversed {reversed}, near {near}");
                         let original = code_page(&code);
-                        let patched = code_page(&code);
+                        let patched = image_page(&code);
                         // SAFETY: our page, not running.
-                        let outcome = unsafe { patch(patched, 4096, &[(patched, code.len())]) }.unwrap();
+                        let outcome = unsafe { patch_page(patched, &[(patched, code.len())]) };
                         assert_eq!(outcome, Outcome { patched: 1, refused: 0 }, "{what}");
                         // SAFETY: our page.
                         assert_eq!(unsafe { *((patched + at) as *const u8) }, JMP, "{what}");
@@ -978,9 +1039,9 @@ mod tests {
     fn a_patched_loop_zeroes_whole_lines_and_leaves_rax_past_them() {
         handler_installed();
         let (code, _) = title_loop(ADDS[0], 2, false, false);
-        let patched = code_page(&code);
+        let patched = image_page(&code);
         // SAFETY: our page, not running.
-        unsafe { patch(patched, 4096, &[(patched, code.len())]) }.unwrap();
+        unsafe { patch_page(patched, &[(patched, code.len())]) };
         // Three passes from 8 bytes into the first line: lines 1..4 of the
         // memory zeroed, nothing else.
         let left = run(patched, 8, 64 * 3);
