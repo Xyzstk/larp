@@ -372,6 +372,7 @@ fn env_with(
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        Target::Reflex if text.trim() == "1" => Some(1.0),
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -469,7 +470,8 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => names(),
+        Target::Reflex => format!("{}, or 1 for on", names()),
+        Target::HudPlacement | Target::HudScale | Target::Fov(_) | Target::DrawScale => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -2521,6 +2523,9 @@ mod tests {
     /// takes, and a blank variable counts as unset.
     #[test]
     fn env_warning_lists_values_the_variable_takes() {
+        let reflex = SETTINGS.iter().find(|s| s.target == Target::Reflex).unwrap();
+        let selected = env_with(reflex, "LARP_REFLEX", &|_| Some(" 1 ".into()), &mut Vec::new());
+        assert_eq!(selected.map(|(_, value)| value), Some(1.0));
         // `resolution` also reads LARP_NATIVE_OUTPUT/LARP_NATIVE_SIZE first.
         for def in SETTINGS
             .iter()

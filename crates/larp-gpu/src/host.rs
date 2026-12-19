@@ -18082,12 +18082,32 @@ impl Host {
         tearing: bool,
         reflex: Option<&mut crate::reflex::Presentation<'_>>,
     ) -> windows::core::HRESULT {
-        with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
+        // The presenter lock does not cover the FG pacer or submitters. DXGI
+        // queues work during Present: releasing this turn earlier could let
+        // ExecuteCommandLists or a later fence signal overtake it. Only a
+        // dedicated Streamline present queue can bypass this reservation.
+        #[cfg(feature = "diagnostics")]
+        let waiting = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let (mut wait, mut dxgi) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let result = with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
+            #[cfg(feature = "diagnostics")]
+            { wait = waiting.elapsed(); }
             let flags = present_flags(tearing);
-            // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            let call = || unsafe { swap_chain.Present(0, flags) };
+            let call = || {
+                #[cfg(feature = "diagnostics")]
+                let started = std::time::Instant::now();
+                // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
+                let hr = unsafe { swap_chain.Present(0, flags) };
+                #[cfg(feature = "diagnostics")]
+                { dxgi = started.elapsed(); }
+                hr
+            };
             crate::reflex::present(reflex, call)
-        })
+        });
+        #[cfg(feature = "diagnostics")]
+        tracing::debug!(graphics_turn_us = wait.as_micros(), dxgi_us = dxgi.as_micros(), "present: graphics queue timing");
+        result
     }
 
     /// Executes a frame-generation list. Only a failure before execution can
