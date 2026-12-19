@@ -1054,8 +1054,9 @@ public:
     BOOL GetOldestEmptySince(UINT64* pSinceMs);
 
     /** \brief larp: releases the block that has been completely empty the longest, never below
-    the pool's minimum block count. FALSE if it released none. */
-    BOOL ReleaseOldestEmptyBlock();
+    the pool's minimum block count and only after at least minAgeMs of disuse (0 means no
+    minimum age). FALSE if it released none. */
+    BOOL ReleaseOldestEmptyBlock(UINT64 minAgeMs);
 
     /** \brief Begins defragmentation process of the current pool.
 

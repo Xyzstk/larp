@@ -750,7 +750,7 @@ fn update_drawn_commit_guard_state(
 /// the log when it changes. Called with [`GUARD_REFRESH`] held.
 fn apply_drawn_commit_guard(commit: &SystemCommit, retry_while_paused: bool) {
     let Some(paused) = update_drawn_commit_guard_state(
-        commit.headroom(),
+        commit.growable_headroom(),
         &DRAWN_COMMIT_LOW,
         &DXIL_EVICTION_ASKED,
         retry_while_paused,
@@ -762,7 +762,8 @@ fn apply_drawn_commit_guard(commit: &SystemCommit, retry_while_paused: bool) {
             used_mib = commit.used >> 20,
             limit_mib = commit.limit >> 20,
             page_file_can_grow_mib = commit.growable() >> 20,
-            headroom_mib = commit.headroom() >> 20,
+            live_headroom_mib = commit.live_headroom() >> 20,
+            growable_headroom_mib = commit.growable_headroom() >> 20,
             floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
             resume_mib = DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 20,
             "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM until it is back to 6 GiB"
@@ -771,7 +772,8 @@ fn apply_drawn_commit_guard(commit: &SystemCommit, retry_while_paused: bool) {
         tracing::info!(
             used_mib = commit.used >> 20,
             limit_mib = commit.limit >> 20,
-            headroom_mib = commit.headroom() >> 20,
+            live_headroom_mib = commit.live_headroom() >> 20,
+            growable_headroom_mib = commit.growable_headroom() >> 20,
             "pipelines: drawn-pipeline and quad mask variant retention {}",
             if paused {
                 "paused again (Windows commit headroom below 4 GiB)"
@@ -780,19 +782,6 @@ fn apply_drawn_commit_guard(commit: &SystemCommit, retry_while_paused: bool) {
             }
         );
     }
-}
-
-/// Moves `crate::commit_pressure`'s level by `commit`. Called from the
-/// progress thread alone, so the readings it is given are in order, and
-/// with no lock held: a rise of the level takes the mip handles' lock
-/// (`crate::mips::trim_kept`).
-fn note_commit_pressure(commit: &SystemCommit) {
-    crate::commit_pressure::note(crate::commit_pressure::Reading {
-        used: commit.used,
-        limit: commit.limit,
-        growth: commit.growable(),
-        headroom: commit.headroom(),
-    });
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for
@@ -913,17 +902,7 @@ fn configured_preload_threads() -> Option<&'static str> {
     PRELOAD_THREADS.get().and_then(|v| v.as_deref())
 }
 
-struct SystemCommit {
-    used: u64,
-    limit: u64,
-    /// The commit limit the page files can grow to: the limit and what
-    /// they can still grow ([`commit_ceiling_cached`]), read at one moment.
-    /// Windows extends a page file below its maximum on demand, so part of
-    /// it is commit the limit does not show yet (#2446); and as a file
-    /// grows, the limit takes what the growth gives up, so the sum stays
-    /// what it was and an older reading of it holds against a fresh limit.
-    ceiling: u64,
-}
+use crate::commit_pressure::Reading as SystemCommit;
 
 /// [`SystemCommit::ceiling`], `limit` (read now) and what the page files
 /// can still grow added, read at most once every [`COMMIT_SAMPLE_INTERVAL`]:
@@ -996,30 +975,20 @@ impl SystemCommit {
         })
     }
 
-    /// What the page files can still grow by, as of [`Self::ceiling`].
-    fn growable(&self) -> u64 {
-        self.ceiling.saturating_sub(self.limit)
-    }
-
-    /// The commit still to be had: up to the limit the page files can grow
-    /// to (Windows grows them as commit nears the limit); never less than
-    /// up to the limit now.
-    fn headroom(&self) -> u64 {
-        self.ceiling.max(self.limit).saturating_sub(self.used)
-    }
-
     fn report(&self, threshold: u64, phase: &str) {
         let used_mib = self.used >> 20;
         let limit_mib = self.limit >> 20;
         let page_file_can_grow_mib = self.growable() >> 20;
-        let headroom_mib = self.headroom() >> 20;
-        if self.headroom() < threshold {
+        let live_headroom_mib = self.live_headroom() >> 20;
+        let growable_headroom_mib = self.growable_headroom() >> 20;
+        if self.growable_headroom() < threshold {
             tracing::warn!(
                 phase,
                 used_mib,
                 limit_mib,
                 page_file_can_grow_mib,
-                headroom_mib,
+                live_headroom_mib,
+                growable_headroom_mib,
                 warning_below_mib = threshold >> 20,
                 "resident graphics pipelines: Windows commit headroom is low. Close other apps, check the Windows page file, or disable pipeline retention and restart."
             );
@@ -1029,7 +998,8 @@ impl SystemCommit {
                 used_mib,
                 limit_mib,
                 page_file_can_grow_mib,
-                headroom_mib,
+                live_headroom_mib,
+                growable_headroom_mib,
                 "resident graphics pipelines: Windows system commit"
             );
         }
@@ -2477,7 +2447,7 @@ fn note_hold_ended() {
     static OPEN: std::sync::Once = std::sync::Once::new();
     OPEN.call_once(|| {
         let cap = world_load_cap(
-            SystemCommit::sample().map(|c| c.headroom()),
+            SystemCommit::sample().map(|c| c.growable_headroom()),
             crate::host::physical_memory(),
         );
         WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
@@ -2945,7 +2915,7 @@ fn progress() {
                         last_commit_sample = Instant::now();
                         if let Some(commit) = &commit {
                             if keep_graphics_pipelines() {
-                                let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                                let low = commit.growable_headroom() < LOW_COMMIT_HEADROOM_BYTES;
                                 if low && !commit_warning_active {
                                     commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
                                 }
@@ -2968,7 +2938,7 @@ fn progress() {
                 if pressure_due {
                     last_pressure_sample = Instant::now();
                     if let Some(commit) = &commit {
-                        note_commit_pressure(commit);
+                        crate::commit_pressure::note(*commit);
                     }
                 }
             }
@@ -6122,15 +6092,41 @@ mod tests {
     }
 
     #[test]
+    fn commit_pressure_distinguishes_modest_and_ample_page_file_growth() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        const GIB: u64 = 1 << 30;
+        let mut level = Normal;
+        for (live, room, expected) in [
+            (12 * GIB / 5, 38 * GIB, Normal),
+            (12 * GIB / 5, 7 * GIB, Tight),
+            (4 * GIB, 9 * GIB, Tight),
+            (4 * GIB, 10 * GIB, Normal),
+            (GIB, GIB, Critical),
+            (GIB, 5 * GIB / 2, Tight),
+            (5 * GIB, 9 * GIB, Normal),
+        ] {
+            let commit = SystemCommit {
+                used: 32 * GIB,
+                limit: 32 * GIB + live,
+                ceiling: 32 * GIB + room,
+            };
+            assert_eq!(drawn_commit_headroom_low(commit.growable_headroom()), room < 4 * GIB);
+            level = commit.level_after(level);
+            assert_eq!(level, expected, "{commit:?}");
+        }
+    }
+
+    #[test]
     fn commit_headroom_saturates_at_zero() {
         let commit = SystemCommit {
             used: 60 << 30,
             limit: 64 << 30,
             ceiling: 64 << 30,
         };
-        assert_eq!(commit.headroom(), 4 << 30);
+        assert_eq!(commit.growable_headroom(), 4 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
-        assert_eq!(over_limit.headroom(), 0);
+        assert_eq!(over_limit.growable_headroom(), 0);
+        assert_eq!(over_limit.live_headroom(), 0);
     }
 
     #[test]
@@ -6150,8 +6146,8 @@ mod tests {
             limit: 40_084 << 20,
             ceiling: (40_084 << 20) + growable,
         };
-        assert!(commit.headroom() > 18 * GIB);
-        assert!(!drawn_commit_headroom_low(commit.headroom()));
+        assert!(commit.growable_headroom() > 18 * GIB);
+        assert!(!drawn_commit_headroom_low(commit.growable_headroom()));
         assert_eq!(commit.growable(), 16 * GIB);
         // A healthy drive with 25 GiB free still counts the full 16 GiB growth
         // (25 - 2 = 23 GiB available past the 2 GiB reserve).
@@ -6165,13 +6161,13 @@ mod tests {
             ceiling: (40_084 << 20) + nearly_full,
             ..commit
         };
-        assert_eq!(commit.headroom(), ((40_084 - 37_387) << 20) + 3 * GIB);
-        assert!(!drawn_commit_headroom_low(commit.headroom()));
+        assert_eq!(commit.growable_headroom(), ((40_084 - 37_387) << 20) + 3 * GIB);
+        assert!(!drawn_commit_headroom_low(commit.growable_headroom()));
         let tighter = SystemCommit {
             used: 41_000 << 20,
             ..commit
         };
-        assert!(drawn_commit_headroom_low(tighter.headroom()));
+        assert!(drawn_commit_headroom_low(tighter.growable_headroom()));
     }
 
     #[test]
@@ -6186,7 +6182,7 @@ mod tests {
             limit: 44 * GIB,
             ceiling,
         };
-        assert_eq!(grown.headroom(), 6 * GIB);
+        assert_eq!(grown.growable_headroom(), 6 * GIB);
         assert_eq!(grown.growable(), 12 * GIB);
         // A limit past the kept ceiling (a page file made larger since)
         // counts as it is.
@@ -6195,7 +6191,7 @@ mod tests {
             limit: 60 * GIB,
             ceiling,
         };
-        assert_eq!(raised.headroom(), 10 * GIB);
+        assert_eq!(raised.growable_headroom(), 10 * GIB);
         assert_eq!(raised.growable(), 0);
     }
 

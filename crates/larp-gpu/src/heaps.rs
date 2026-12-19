@@ -35,11 +35,13 @@
 //! for it, so that pieces gather in few heaps and the others empty. Keep at
 //! most one empty spare heap per kind to avoid frame-boundary churn; any
 //! excess empty heap is released immediately in [`put_back`]. `Brief` spares
-//! always expire after 30 seconds ([`SPARE_IDLE`]) of continuous disuse. Other
+//! normally expire after 30 seconds ([`SPARE_IDLE`]) of continuous disuse. Other
 //! kinds keep their sole spare indefinitely when `crate::cardmem` reports ample
 //! budget and headroom (or when DXGI reports no figures), and expire it after
 //! 30 seconds of continuous disuse when local (`Place::Card`) or non-local
-//! (`Place::Pc`) budget or headroom is tight. A heap's number stays its own
+//! (`Place::Pc`) budget or headroom is tight. System commit pressure caps
+//! this idle time even with ample DXGI room ([`pressure_idle_limit`]).
+//! A heap's number stays its own
 //! while it lives (pieces name it); a released one's number is taken by the
 //! next heap made. Releasing is safe once every piece is free: a buffer's
 //! piece is given back when the host destroys the buffer, and a [`Tiles`]
@@ -114,6 +116,19 @@ const BASE_SPARE_BYTES: u64 = (KINDS - 1) as u64 * HEAP;
 /// Continuous disuse before a `Brief` spare (always) or a pressured spare
 /// (when [`should_retain_spare`] returns `false`) is released.
 const SPARE_IDLE: Duration = Duration::from_secs(30);
+
+/// Keep a short reuse window even at critical pressure to avoid creating
+/// and releasing the same heap every frame.
+const CRITICAL_SPARE_IDLE: Duration = Duration::from_secs(5);
+
+fn pressure_idle_limit(pressure: crate::commit_pressure::CommitPressure) -> Option<Duration> {
+    use crate::commit_pressure::CommitPressure;
+    match pressure {
+        CommitPressure::Normal => None,
+        CommitPressure::Tight => Some(SPARE_IDLE),
+        CommitPressure::Critical => Some(CRITICAL_SPARE_IDLE),
+    }
+}
 static CARD_SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn card_split_in(value: Option<&std::ffi::OsStr>) -> bool {
@@ -866,16 +881,27 @@ fn trim_pools<T, R>(
     skip_kind: Option<Kind>,
     now: Instant,
 ) -> Vec<(Kind, Heap<T, R>)> {
+    trim_idle(pools, now, SPARE_IDLE, |kind| {
+        skip_kind == Some(kind) || should_retain_spare(kind, budget)
+    })
+}
+
+fn trim_idle<T, R>(
+    pools: &mut [Pool<T, R>; KINDS],
+    now: Instant,
+    idle: Duration,
+    retain: impl Fn(Kind) -> bool,
+) -> Vec<(Kind, Heap<T, R>)> {
     let mut released = Vec::new();
     for kind in ALL_KINDS {
-        if skip_kind == Some(kind) || should_retain_spare(kind, budget) {
+        if retain(kind) {
             continue;
         }
         let pool = &mut pools[kind as usize];
         let Some((slot, since)) = pool.idle_spare else {
             continue;
         };
-        if now.saturating_duration_since(since) < SPARE_IDLE {
+        if now.saturating_duration_since(since) < idle {
             continue;
         }
         if pool.heaps.get(slot).and_then(Option::as_ref).is_some_and(Heap::empty) {
@@ -982,12 +1008,35 @@ impl<T, R> Pool<T, R> {
 }
 
 /// Called once a second during presentation (never under a title lock).
-/// Reclaims any sole empty spare heap that has been continuously idle for
+/// Under commit pressure, reclaims all spares idle for [`pressure_idle_limit`].
+/// Otherwise reclaims any sole empty spare heap that has been continuously idle for
 /// at least [`SPARE_IDLE`] and is not retained under `cardmem` (plus the
 /// opt-in `Brief` spare unconditionally). Inspects only the five `idle_spare`
 /// slots under `POOLS`, skipping `cardmem` when nothing non-`Brief` is due.
 pub(crate) fn second(now: Instant) {
-    sweep_idle(&POOLS, now, None, current_spare_budget, release);
+    second_in(&POOLS, now, crate::commit_pressure::current(), current_spare_budget, release);
+}
+
+fn second_in<T, R>(
+    table: &Mutex<[Pool<T, R>; KINDS]>,
+    now: Instant,
+    pressure: crate::commit_pressure::CommitPressure,
+    read_budget: impl FnOnce() -> Option<SpareBudget>,
+    mut retire: impl FnMut(Kind, Heap<T, R>),
+) {
+    // Under pressure no kind is retained indefinitely, so no DXGI sample
+    // or unlocked window is needed. Retire outside POOLS as in sweep_idle.
+    if let Some(idle) = pressure_idle_limit(pressure) {
+        let released = {
+            let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
+            trim_idle(&mut pools, now, idle, |_| false)
+        };
+        for (kind, heap) in released {
+            retire(kind, heap);
+        }
+        return;
+    }
+    sweep_idle(table, now, None, read_budget, retire);
 }
 
 // Keep the bytes charged until retirement, even after the slot has been reused.
@@ -2102,6 +2151,35 @@ mod tests {
             let table = pools.lock().unwrap();
             assert_eq!(live_heap_count(&table), 0);
             assert_eq!(table[Kind::Card as usize].idle_spare, None);
+        }
+    }
+
+    #[test]
+    fn commit_pressure_expires_only_continuously_idle_spares() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        assert!(should_retain_spare(Kind::Card, None));
+        let start = Instant::now();
+        for (pressure, seconds) in [(Tight, 30), (Critical, 5)] {
+            let due = start + Duration::from_secs(seconds);
+            let pools = test_pools();
+            let mut table = pools.lock().unwrap();
+            for kind in [Kind::Card, Kind::Upload] {
+                let pool = &mut table[kind as usize];
+                pool.heaps.push(Some(Heap { heap: 1, free: Free::first_taken(HEAP, STEP), ahead: None }));
+                if kind == Kind::Card {
+                    assert!(pool.put_back(0, 0, STEP, || start).is_none());
+                }
+            }
+            drop(table);
+            let sweep = |at, level| {
+                let mut released = Vec::new();
+                second_in(&pools, at, level, || None, |kind, _| released.push(kind));
+                released
+            };
+            assert!(sweep(due - Duration::from_millis(1), pressure).is_empty());
+            assert!(sweep(due, Normal).is_empty());
+            assert_eq!(sweep(due, pressure), vec![Kind::Card]);
+            assert!(pools.lock().unwrap()[Kind::Upload as usize].heaps[0].is_some());
         }
     }
 

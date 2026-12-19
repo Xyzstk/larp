@@ -1,10 +1,8 @@
 //! How short the PC is of commit: one level, read with one relaxed load by
 //! the layer's memory that can be given back when Windows runs out of it.
 //!
-//! The level comes from the headroom the commit guard reads
-//! (`crate::pipeline`'s `SystemCommit`: the commit limit, what the page
-//! files can still grow on their drives short of
-//! `larp_core::commit::PAGE_FILE_DRIVE_RESERVE`, less the commit in use).
+//! Low live headroom triggers trimming only when growth room is modest.
+//! Only a shortage even after possible growth justifies pausing mip-ahead.
 //! Controlled by `LARP_COMMIT_PRESSURE` ([`enabled`]): on by default on
 //! native Windows, off by default under Wine/Proton (where
 //! `SystemPageFileInformationEx` is unimplemented and `GlobalMemoryStatusEx`
@@ -14,11 +12,13 @@
 //! made; the frame and the draws never read the system.
 //!
 //! - [`CommitPressure::Normal`]: nothing changes anywhere.
-//! - [`CommitPressure::Tight`]: under [`TIGHT_BELOW`]; the kept mip
+//! - [`CommitPressure::Tight`]: low growable room or low live room with
+//!   limited growth (see [`Reading::level_after`]); the kept mip
 //!   textures' ceiling is halved (`crate::mips`) and the empty texture heaps
 //!   kept go to their floor (`crate::texheap`).
-//! - [`CommitPressure::Critical`]: under [`CRITICAL_BELOW`]; no mip texture
-//!   is kept, the empty texture heaps stay at their floor.
+//! - [`CommitPressure::Critical`]: headroom including possible growth under
+//!   [`CRITICAL_BELOW`]; no mip texture is kept, mip-ahead pauses and the
+//!   empty texture heaps stay at their floor.
 //!
 //! Each level is left only some way above where it is entered
 //! ([`NORMAL_FROM`], [`TIGHT_FROM`]), so a reading near a threshold does not
@@ -61,13 +61,20 @@ fn enabled_for(asked: Option<bool>, on_wine: bool) -> bool {
     asked.unwrap_or(!on_wine)
 }
 
-/// Headroom under which a normal level becomes tight.
+const GIB: u64 = 1 << 30;
+
+/// Enter Tight below this much growable room, or live room with limited growth.
 pub(crate) const TIGHT_BELOW: u64 = 3 << 30;
-/// Headroom from which a tight or critical level is normal again.
+/// Live headroom, and growable headroom, from which Tight or Critical can be Normal again.
 pub(crate) const NORMAL_FROM: u64 = 5 << 30;
-/// Headroom under which the level is critical: 1.5 GiB.
+/// A system-managed page file can keep live room low even with ample growth.
+/// Only let low live room raise Normal to Tight below this growable headroom.
+const LIVE_TIGHT_GROWABLE_BELOW: u64 = 8 * GIB;
+/// At this much growable headroom low live room no longer holds Tight.
+const LIVE_TIGHT_GROWABLE_FROM: u64 = 10 * GIB;
+/// Growable headroom under which the level is critical: 1.5 GiB.
 pub(crate) const CRITICAL_BELOW: u64 = 3 << 29;
-/// Headroom from which a critical level is tight again: 2.5 GiB.
+/// Growable headroom from which Critical can recover: 2.5 GiB.
 pub(crate) const TIGHT_FROM: u64 = 5 << 29;
 
 /// How short the PC is of commit (module comment).
@@ -138,14 +145,48 @@ pub(crate) struct Reading {
     pub(crate) used: u64,
     /// The commit limit now.
     pub(crate) limit: u64,
-    /// What the page files can still grow by on their drives, short of the
-    /// drive's keep-free reserve.
-    pub(crate) growth: u64,
-    /// The commit still to be had: the limit and the growth, less `used`.
-    pub(crate) headroom: u64,
+    /// The limit plus remaining page file growth, sampled together. Windows
+    /// grows page files on demand (#2446). As the limit rises, remaining
+    /// growth falls by the same amount, so the cached sum can be used with
+    /// a fresh limit without counting that growth twice.
+    pub(crate) ceiling: u64,
 }
 
-/// Moves the level by `reading` ([`CommitPressure::after`]) and says a change
+impl Reading {
+    /// Growable room sets the baseline, including both Critical thresholds.
+    /// Low live room can raise Normal to Tight or delay recovery to Normal.
+    pub(crate) fn level_after(self, was: CommitPressure) -> CommitPressure {
+        use CommitPressure::{Normal, Tight};
+        let room = self.growable_headroom();
+        let baseline = CommitPressure::after(was, room);
+        let (live_limit, room_limit) = match was {
+            Normal => (TIGHT_BELOW, LIVE_TIGHT_GROWABLE_BELOW),
+            Tight | CommitPressure::Critical => (NORMAL_FROM, LIVE_TIGHT_GROWABLE_FROM),
+        };
+        if baseline == Normal && room < room_limit && self.live_headroom() < live_limit {
+            Tight
+        } else {
+            baseline
+        }
+    }
+
+    /// Room available without waiting for Windows to grow a page file.
+    pub(crate) fn live_headroom(self) -> u64 {
+        self.limit.saturating_sub(self.used)
+    }
+
+    /// Possible further growth beyond the current limit.
+    pub(crate) fn growable(self) -> u64 {
+        self.ceiling.saturating_sub(self.limit)
+    }
+
+    /// Room including possible page file growth.
+    pub(crate) fn growable_headroom(self) -> u64 {
+        self.ceiling.max(self.limit).saturating_sub(self.used)
+    }
+}
+
+/// Moves the level by `reading` ([`Reading::level_after`]) and says a change
 /// in the log: a warning the first time a tight or critical level is
 /// entered, the info level after that and on the way back. A rise holds the
 /// kept mip textures to the new level's ceiling at once
@@ -157,22 +198,23 @@ pub(crate) fn note(reading: Reading) {
     }
     let moved = LEVEL.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |stored| {
         let was = CommitPressure::from_stored(stored);
-        let now = CommitPressure::after(was, reading.headroom) as u8;
+        let now = reading.level_after(was) as u8;
         (now != stored).then_some(now)
     });
     let Ok(stored) = moved else {
         return;
     };
     let was = CommitPressure::from_stored(stored);
-    let now = CommitPressure::after(was, reading.headroom);
+    let now = reading.level_after(was);
     let bit = 1u8 << (now as u8);
     let first = now > was && WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0;
     if first {
         tracing::warn!(
             used_mib = reading.used >> 20,
             limit_mib = reading.limit >> 20,
-            growth_mib = reading.growth >> 20,
-            headroom_mib = reading.headroom >> 20,
+            growth_mib = reading.growable() >> 20,
+            live_headroom_mib = reading.live_headroom() >> 20,
+            growable_headroom_mib = reading.growable_headroom() >> 20,
             "commit pressure: {was:?} to {now:?}: Windows commit headroom is low; {}. Close other apps or let \
              Windows grow the page file (said once per level)",
             now.action()
@@ -181,8 +223,9 @@ pub(crate) fn note(reading: Reading) {
         tracing::info!(
             used_mib = reading.used >> 20,
             limit_mib = reading.limit >> 20,
-            growth_mib = reading.growth >> 20,
-            headroom_mib = reading.headroom >> 20,
+            growth_mib = reading.growable() >> 20,
+            live_headroom_mib = reading.live_headroom() >> 20,
+            growable_headroom_mib = reading.growable_headroom() >> 20,
             "commit pressure: {was:?} to {now:?}; {}",
             now.action()
         );
@@ -198,6 +241,53 @@ mod tests {
     use super::{CRITICAL_BELOW, NORMAL_FROM, TIGHT_BELOW, TIGHT_FROM, enabled_for};
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn live_pressure_requires_modest_growth_and_critical_uses_total_room() {
+        let mut level = Normal;
+        for (live, total, expected) in [
+            (12 * GIB / 5, 38 * GIB, Normal),
+            (12 * GIB / 5, 8 * GIB, Normal),
+            (12 * GIB / 5, 7 * GIB, Tight),
+            (4 * GIB, 9 * GIB, Tight),
+            (4 * GIB, 10 * GIB, Normal),
+            (0, 8 * GIB - 1, Tight),
+            (5 * GIB, 9 * GIB, Normal),
+            (0, CRITICAL_BELOW - 1, Critical),
+            (0, 10 * GIB, Normal),
+            (0, CRITICAL_BELOW - 1, Critical),
+            (4 * GIB, 9 * GIB, Tight),
+            (0, CRITICAL_BELOW - 1, Critical),
+            (NORMAL_FROM, 6 * GIB, Normal),
+            (0, 6 * GIB, Tight),
+            (0, CRITICAL_BELOW, Tight),
+            (0, CRITICAL_BELOW - 1, Critical),
+            (0, TIGHT_FROM - 1, Critical),
+            (0, TIGHT_FROM, Tight),
+            (NORMAL_FROM - 1, 6 * GIB, Tight),
+            (NORMAL_FROM, 6 * GIB, Normal),
+        ] {
+            let reading = super::Reading {
+                used: 32 * GIB,
+                limit: 32 * GIB + live,
+                ceiling: 32 * GIB + total,
+            };
+            level = reading.level_after(level);
+            assert_eq!(level, expected, "{reading:?}");
+        }
+    }
+
+    #[test]
+    fn fixed_limit_uses_the_original_single_headroom_thresholds() {
+        for was in [Normal, Tight, Critical] {
+            for threshold in [CRITICAL_BELOW, TIGHT_FROM, TIGHT_BELOW, NORMAL_FROM] {
+                for room in [threshold - 1, threshold] {
+                    let reading = super::Reading { used: 0, limit: room, ceiling: room };
+                    assert_eq!(reading.level_after(was), CommitPressure::after(was, room));
+                }
+            }
+        }
+    }
 
     /// The thresholds as the design states them, worked out by hand.
     #[test]

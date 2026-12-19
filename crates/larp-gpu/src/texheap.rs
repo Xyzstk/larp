@@ -72,7 +72,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
-    fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
+    fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64, min_age_ms: u64);
     fn larp_d3d12ma_set_keep_empty(heaps: *mut c_void, keep: i32);
     fn larp_d3d12ma_piece(
         heaps: *mut c_void,
@@ -796,16 +796,27 @@ pub(crate) fn empty_bytes() -> u64 {
 /// after the texture went, so the heaps kept are the ones emptied last.
 /// Under commit pressure the ceiling is the floor ([`empty_ceiling`]).
 pub(crate) fn keep_empty(most: u64) {
-    let most = empty_ceiling(most, crate::commit_pressure::current());
-    EMPTY_CEILING.store(most, Ordering::Relaxed);
-    if !crate::host::is_intel_vendor() {
-        return;
+    let pressure = crate::commit_pressure::current();
+    EMPTY_CEILING.store(empty_ceiling(most, pressure), Ordering::Relaxed);
+    keep_empty_in(most, crate::host::is_intel_vendor(), pressure, |ceiling, min_age_ms| {
+        if let Some(allocator) = ALLOCATOR.get() {
+            // SAFETY: the allocator is live for the run.
+            unsafe { larp_d3d12ma_keep_empty(allocator.0, ceiling, min_age_ms) };
+        }
+    });
+}
+
+fn keep_empty_in(
+    most: u64,
+    intel: bool,
+    pressure: crate::commit_pressure::CommitPressure,
+    apply: impl FnOnce(u64, u64),
+) {
+    // Keep non-Intel spares well past the 5.0 s and 5.4 s late reads recorded above (`keep_empty`).
+    const MIN_EMPTY_AGE_MS: u64 = 10_000;
+    if intel || pressure != crate::commit_pressure::CommitPressure::Normal {
+        apply(empty_ceiling(most, pressure), if intel { 0 } else { MIN_EMPTY_AGE_MS });
     }
-    let Some(allocator) = ALLOCATOR.get() else {
-        return;
-    };
-    // SAFETY: the allocator is live for the run.
-    unsafe { larp_d3d12ma_keep_empty(allocator.0, most) };
 }
 
 /// The ceiling [`keep_empty`] holds the empty heaps under: `most` when the
@@ -840,9 +851,25 @@ pub(crate) fn empty_since_line() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod pressure_tests {
-    use super::empty_ceiling;
+    use super::{empty_ceiling, keep_empty_in};
     use crate::cardmem::SPARE_LEAST;
     use crate::commit_pressure::CommitPressure;
+
+    #[test]
+    fn only_intel_trims_at_normal_pressure_but_all_vendors_trim_under_pressure() {
+        let most = 3 * SPARE_LEAST;
+        let trim = |intel, pressure| {
+            let mut applied = None;
+            keep_empty_in(most, intel, pressure, |bytes, age| applied = Some((bytes, age)));
+            applied
+        };
+        assert_eq!(trim(true, CommitPressure::Normal), Some((most, 0)));
+        assert_eq!(trim(false, CommitPressure::Normal), None);
+        for pressure in [CommitPressure::Tight, CommitPressure::Critical] {
+            assert_eq!(trim(true, pressure), Some((SPARE_LEAST, 0)));
+            assert_eq!(trim(false, pressure), Some((SPARE_LEAST, 10_000)));
+        }
+    }
 
     #[test]
     fn commit_pressure_holds_the_empty_heaps_to_their_floor_and_normal_changes_nothing() {
@@ -939,9 +966,9 @@ mod spare_tests {
     }
 
     /// Gives back empty heaps down to `most` bytes of them.
-    fn keep_empty_in(allocator: *mut c_void, most: u64) {
+    fn trim_test_allocator(allocator: *mut c_void, most: u64) {
         // SAFETY: the allocator is live.
-        unsafe { larp_d3d12ma_keep_empty(allocator, most) };
+        unsafe { larp_d3d12ma_keep_empty(allocator, most, 0) };
     }
 
     /// A device on the default adapter and the allocator over it, with
@@ -1006,15 +1033,20 @@ mod spare_tests {
             3 * TEST_BLOCK
         );
 
+        // SAFETY: the test owns this live allocator and all three heaps are empty.
+        unsafe { larp_d3d12ma_keep_empty(allocator, 0, u64::MAX) };
+        assert_eq!(heaps_and_empty(allocator), [3, 3], "young heaps survive above the ceiling");
         let first = oldest_empty_ms(allocator);
-        keep_empty_in(allocator, 3 * TEST_BLOCK);
+        trim_test_allocator(allocator, 3 * TEST_BLOCK);
         assert_eq!(
             heaps_and_empty(allocator),
             [3, 3],
             "at the ceiling, none goes"
         );
 
-        keep_empty_in(allocator, 2 * TEST_BLOCK + TEST_BLOCK / 2);
+        assert!(first >= 50, "oldest empty heap should exceed finite min_age_ms: {first} ms");
+        // SAFETY: the test owns this live allocator and the oldest heap has aged past 50 ms.
+        unsafe { larp_d3d12ma_keep_empty(allocator, 2 * TEST_BLOCK + TEST_BLOCK / 2, 50) };
         let second = oldest_empty_ms(allocator);
         assert_eq!(
             heaps_and_empty(allocator),
@@ -1026,7 +1058,7 @@ mod spare_tests {
             "the heap emptied first went: the oldest was empty for {first} ms and is now {second} ms"
         );
 
-        keep_empty_in(allocator, TEST_BLOCK);
+        trim_test_allocator(allocator, TEST_BLOCK);
         let third = oldest_empty_ms(allocator);
         assert_eq!(heaps_and_empty(allocator), [1, 1]);
         assert!(
@@ -1034,7 +1066,7 @@ mod spare_tests {
             "the heap emptied second went: {second} ms then {third} ms"
         );
 
-        keep_empty_in(allocator, 0);
+        trim_test_allocator(allocator, 0);
         assert_eq!(
             heaps_and_empty(allocator),
             [0, 0],
@@ -1066,7 +1098,7 @@ mod spare_tests {
         drop(in_plain);
         assert_eq!(heaps_and_empty(allocator), [2, 2]);
 
-        keep_empty_in(allocator, TEST_BLOCK);
+        trim_test_allocator(allocator, TEST_BLOCK);
         assert_eq!(
             heaps_and_empty(allocator),
             [1, 1],
@@ -1135,10 +1167,10 @@ mod spare_tests {
         assert_eq!(&pool_state(&allocator)[0][1..], &[TEST_BLOCK / 2, 1, 2, 3 * TEST_BLOCK / 2]);
         drop(held);
         assert_eq!(&pool_state(&allocator)[0][1..], &[0, 0, 2, TEST_BLOCK]);
-        keep_empty_in(allocator.0, 0);
+        trim_test_allocator(allocator.0, 0);
         assert_eq!(heaps_and_empty(allocator.0), [1, 0]);
         drop((third, c, d));
-        keep_empty_in(allocator.0, 0);
+        trim_test_allocator(allocator.0, 0);
         assert_eq!(heaps_and_empty(allocator.0), [0, 0]);
     }
 }
@@ -2053,7 +2085,7 @@ mod tests {
             let warm: Vec<_> = (0..5 * per_heap).map(|_| place()).collect();
             let w1 = say("W1 warm-up placed (5 heaps)", w0, blocks());
             drop(warm);
-            larp_d3d12ma_keep_empty(raw, 0);
+            larp_d3d12ma_keep_empty(raw, 0, 0);
             let _ = say("W2 warm-up cleared", w1, blocks());
             assert_eq!(blocks()[0], 0);
             quiet("warm-up");
@@ -2085,8 +2117,7 @@ mod tests {
             commit_pressure::note(Reading {
                 used: 30 << 30,
                 limit: 32 << 30,
-                growth: 0,
-                headroom: 2 << 30,
+                ceiling: 32 << 30,
             });
             assert_eq!(commit_pressure::current(), CommitPressure::Tight);
             assert!(crate::mips::kept_bytes() <= total_bytes / 2, "Tight must halve kept_bytes");
@@ -2118,8 +2149,7 @@ mod tests {
             commit_pressure::note(Reading {
                 used: 31 << 30,
                 limit: 32 << 30,
-                growth: 0,
-                headroom: 1 << 30,
+                ceiling: 32 << 30,
             });
             assert_eq!(commit_pressure::current(), CommitPressure::Critical);
             assert_eq!(crate::mips::kept_bytes(), 0, "Critical must empty kept_bytes");
@@ -2136,7 +2166,7 @@ mod tests {
                 "expected >= 384 MiB total private commit drop after Critical fence, got {} MiB",
                 total_drop >> 20
             );
-            larp_d3d12ma_keep_empty(raw, 0);
+            larp_d3d12ma_keep_empty(raw, 0, 0);
             let _ = say("P1_3c keep_empty(0)", p1_crit_post, blocks());
             assert_eq!(blocks()[0], 0);
             quiet("Phase 1 Critical");
@@ -2145,8 +2175,7 @@ mod tests {
             commit_pressure::note(Reading {
                 used: 26 << 30,
                 limit: 32 << 30,
-                growth: 0,
-                headroom: 6 << 30,
+                ceiling: 32 << 30,
             });
             assert_eq!(commit_pressure::current(), CommitPressure::Normal);
             larp_d3d12ma_set_keep_empty(raw, 1);
@@ -2172,8 +2201,7 @@ mod tests {
             commit_pressure::note(Reading {
                 used: 31 << 30,
                 limit: 32 << 30,
-                growth: 0,
-                headroom: 1 << 30,
+                ceiling: 32 << 30,
             });
             assert_eq!(commit_pressure::current(), CommitPressure::Critical);
             assert_eq!(crate::mips::kept_bytes(), 0);
@@ -2184,7 +2212,7 @@ mod tests {
 
             let floor = empty_ceiling(512 << 20, CommitPressure::Critical);
             assert_eq!(floor, crate::cardmem::SPARE_LEAST);
-            larp_d3d12ma_keep_empty(raw, floor);
+            larp_d3d12ma_keep_empty(raw, floor, 0);
             let p2_trimmed = say("P2_3 keep_empty(SPARE_LEAST)", p2_kept_empty, blocks());
             assert_eq!(blocks()[0], 2);
             assert_eq!(blocks()[2], 2);
@@ -2196,7 +2224,7 @@ mod tests {
             );
             quiet("Phase 2 Intel ceiling");
 
-            larp_d3d12ma_keep_empty(raw, 0);
+            larp_d3d12ma_keep_empty(raw, 0, 0);
             let _ = say("P2_4 keep_empty(0) cleanup", p2_trimmed, blocks());
             assert_eq!(blocks()[0], 0);
             crate::mips::test_clear_kept();

@@ -369,7 +369,8 @@ pub(crate) const SPARE_LEAST: u64 = 2 * crate::texheap::BLOCK;
 /// With shared memory tight, the ceiling drops directly to the minimum
 /// at 75% sampled local use (including kept heaps). Below that point the
 /// normal allowance still applies. [`crate::texheap::keep_empty`] records
-/// the ceiling on every adapter and enforces it only on Intel.
+/// the ceiling on every adapter. It always enforces it on Intel and on all
+/// vendors when commit pressure is `Tight` or `Critical`.
 pub(crate) fn spare_bytes(figures: Option<Snapshot>, kept: u64) -> u64 {
     let room = figures.map_or(0, |s| {
         if s.spill_pressure() {
