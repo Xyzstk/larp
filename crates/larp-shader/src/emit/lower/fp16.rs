@@ -8,9 +8,50 @@
 
 use super::super::bitcode::opt::f16_to_f32;
 use super::super::bitcode::{Attr, Bin, Cast, V, pred};
+use super::super::shader::Shader;
 use super::{Lower, Why, host_float_bits};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
+
+/// `f` (whose bits are `bits`) toward zero as an f16 in the low bits of a dword, as the console
+/// converts it, in block `c`: the host's `legacyF32ToF16`, then two fixes. A finite `f` from
+/// 65504 on, the largest half, gives the largest half of its sign (`0x7BFF`), as toward zero
+/// does, where a host may give infinity, which would spread through blurs and blends of 16-bit
+/// colour. With `keep_nan`, a NaN keeps the top of its payload, quieted, with its sign, where a
+/// host gives a NaN of its own. [`super::super::fp16_probe::check_f32tof16`] runs this on the
+/// device; the lowering uses it only on one that gave the console's bits for every value there.
+pub(in crate::emit) fn host_rtz_half(s: &mut Shader, c: usize, f: V, bits: V, keep_nan: bool) -> V {
+    let i32t = s.t.i32;
+    let h = s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+    let k = |s: &mut Shader, v: u32| s.m.i32(v);
+    let magnitude = k(s, 0x7FFF_FFFF);
+    let a = s.m.bin(c, Bin::And, bits, magnitude);
+    let k16 = k(s, 16);
+    let sign = s.m.bin(c, Bin::LShr, bits, k16);
+    let m = k(s, 0x8000);
+    let sign = s.m.bin(c, Bin::And, sign, m);
+    // Finite from the largest half on: |f| - 65504 below infinity - 65504, unsigned.
+    let largest = k(s, 0x477F_E000);
+    let past = s.m.bin(c, Bin::Sub, a, largest);
+    let span = k(s, 0x7F80_0000 - 0x477F_E000);
+    let over = s.m.cmp(c, pred::IULT, past, span);
+    let big = k(s, 0x7BFF);
+    let big = s.m.bin(c, Bin::Or, sign, big);
+    let h = s.m.select(c, over, big, h);
+    if !keep_nan {
+        return h;
+    }
+    let infinity = k(s, 0x7F80_0000);
+    let is_nan = s.m.cmp(c, pred::IUGT, a, infinity);
+    let k13 = k(s, 13);
+    let payload = s.m.bin(c, Bin::LShr, a, k13);
+    let low = k(s, 0x3FF);
+    let payload = s.m.bin(c, Bin::And, payload, low);
+    let quiet = k(s, 0x7E00);
+    let nan = s.m.bin(c, Bin::Or, payload, quiet);
+    let nan = s.m.bin(c, Bin::Or, nan, sign);
+    s.m.select(c, is_nan, nan, h)
+}
 
 impl Lower<'_> {
     /// Whether this lowering emits native SM 6.2 16-bit float operations.
@@ -82,6 +123,21 @@ impl Lower<'_> {
         let nan = self.s.m.bin(c, Bin::Or, t, s);
         let is_nan = self.s.m.cmp(c, pred::UNO, f, f);
         Some(self.s.m.select(c, is_nan, nan, word))
+    }
+
+    /// The f32 `f` toward zero as an f16 in the low bits of a dword (the rest 0) by the host's
+    /// own conversion ([`host_rtz_half`]), or `None` where [`Self::f16_bits`] works it out on
+    /// the bits: the host did not pass the check at start ([`super::host_f32tof16`]), or `f` is
+    /// a constant (a compiler that folds the conversion need not round as the GPU does, and the
+    /// check sees the GPU only). Where `f` may be a NaN the program loaded or put together, the
+    /// NaN keeps its bits as the console keeps them.
+    pub(super) fn f16_bits_host_rtz(&mut self, f: V) -> Option<V> {
+        if !super::host_f32tof16() || self.s.m.float_k(f).is_some() {
+            return None;
+        }
+        let bits = self.as_int(f);
+        let keep_nan = !self.s.m.is_computed(f);
+        Some(host_rtz_half(&mut self.s, self.cur, f, bits, keep_nan))
     }
 
     /// A `half` in the low 16 bits of a dword, the rest 0.

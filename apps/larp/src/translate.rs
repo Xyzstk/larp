@@ -205,17 +205,22 @@ pub fn run(
         );
     }
     let asked = larp_gpu::native16_env_override();
-    let checked = if pipelines {
+    let (checked, f32tof16) = if pipelines {
         let host = Host::new().map_err(anyhow::Error::msg)?;
-        Some(larp_gpu::probe_device_native16(&host.device, None, asked))
+        let native16 = larp_gpu::probe_device_native16(&host.device, None, asked);
+        (Some(native16), Some(larp_gpu::probe_device_f32tof16(&host.device, None)))
     } else {
-        None
+        (None, None)
     };
     if !larp_gpu::apply_host_native16(checked, asked)
         && asked == Some(true)
         && larp_shader::emit::native_f16_asked()
     {
         eprintln!("LARP_HOST_NATIVE16=1 ignored: the host device did not pass the check");
+    }
+    // Without a device, `LARP_HOST_F32TOF16=1` alone turns the host's conversion on.
+    if !larp_gpu::apply_host_f32tof16(f32tof16) && larp_shader::emit::host_f32tof16_asked() {
+        eprintln!("LARP_HOST_F32TOF16=1 ignored: the host device did not pass the check");
     }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));

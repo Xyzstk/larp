@@ -5029,7 +5029,7 @@ pub(crate) fn host() -> Option<&'static Host> {
             let verdict =
                 require_shader_caps(&host.device).and_then(|()| require_ray_queries(&host.device));
             match verdict {
-                Ok(()) => match note_native_16bit(&host) {
+                Ok(()) => match note_native_16bit(&host).and_then(|()| note_host_f32tof16(&host)) {
                     Ok(()) => {
                         host.ahead_owner = crate::ahead::claim_host_owner();
                         crate::drivercache::start();
@@ -5238,6 +5238,23 @@ fn note_native_16bit(host: &Host) -> Result<(), String> {
         }
     }
     apply_host_native16(Some(passed), asked);
+    Ok(())
+}
+
+/// Runs the check of the host device's f32 to f16 conversion where `LARP_HOST_F32TOF16` asks
+/// for it ([`probe_device_f32tof16`]) and tells the translator whether it may use the
+/// conversion. Called before anything else is sent to the queues of `host`, after
+/// [`note_native_16bit`].
+fn note_host_f32tof16(host: &Host) -> Result<(), String> {
+    let queue = &host.queues[crate::queues::COMPUTE];
+    let passed = probe_device_f32tof16(&host.device, Some(queue));
+    if !passed && larp_shader::emit::host_f32tof16_asked() {
+        // SAFETY: `host.device` is a live D3D12 device created by `create()`.
+        if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+            return Err(setup_refusal("the f32tof16 check", &reason.to_string(), reason.code().0));
+        }
+    }
+    apply_host_f32tof16(Some(passed));
     Ok(())
 }
 
@@ -5931,6 +5948,46 @@ pub fn probe_device_native16(
         }
         Err(why) => {
             tracing::info!("native 16-bit translation: off, the host device failed the check ({ms:.1} ms): {why}");
+            false
+        }
+    }
+}
+
+/// Whether translated programs may narrow toward zero with the host's own f32 to f16
+/// conversion: `LARP_HOST_F32TOF16` asks for it, and the host device passed the check
+/// ([`probe_device_f32tof16`]), or there is no device to ask (`checked` `None`: the offline
+/// translator). D3D leaves the conversion's rounding, its overflow and its NaNs open, and a
+/// device that converts otherwise than the console would draw wrong.
+fn resolve_host_f32tof16(checked: Option<bool>, asked: bool) -> bool {
+    asked && checked != Some(false)
+}
+
+/// Gives the translator the answer of [`resolve_host_f32tof16`] for what `LARP_HOST_F32TOF16`
+/// asks, and returns it.
+pub fn apply_host_f32tof16(checked: Option<bool>) -> bool {
+    let on = resolve_host_f32tof16(checked, larp_shader::emit::host_f32tof16_asked());
+    larp_shader::emit::set_host_f32tof16(on);
+    on
+}
+
+/// Whether `device`'s `legacyF32ToF16`, with the fixes the translation adds, narrows toward
+/// zero as the console does: a small compute dispatch converts values at every boundary
+/// (`larp_shader::emit::fp16_probe::check_f32tof16`), on `queue` if there is an idle one. Not
+/// run unless `LARP_HOST_F32TOF16` asks for the conversion.
+pub fn probe_device_f32tof16(device: &ID3D12Device, queue: Option<&ID3D12CommandQueue>) -> bool {
+    if !larp_shader::emit::host_f32tof16_asked() {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let checked = larp_shader::emit::fp16_probe::check_f32tof16(device, queue);
+    let ms = started.elapsed().as_secs_f32() * 1000.0;
+    match checked {
+        Ok(()) => {
+            tracing::info!("host f32tof16: on, the host device passed the check ({ms:.1} ms)");
+            true
+        }
+        Err(why) => {
+            tracing::warn!("host f32tof16: LARP_HOST_F32TOF16=1 ignored, the host device failed the check ({ms:.1} ms): {why}");
             false
         }
     }
@@ -34346,6 +34403,21 @@ fn only_a_passed_check_or_an_offline_request_turns_native16_on() {
         (Some(true), true, true),
     ] {
         assert_eq!(should_probe_native16(asked, opt_asked), run, "{asked:?} {opt_asked}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_passed_check_or_an_offline_request_turns_f32tof16_on() {
+    for (checked, asked, on) in [
+        (Some(true), true, true),
+        (Some(false), true, false),
+        (None, true, true),
+        (Some(true), false, false),
+        (Some(false), false, false),
+        (None, false, false),
+    ] {
+        assert_eq!(resolve_host_f32tof16(checked, asked), on, "{checked:?} {asked}");
     }
 }
 

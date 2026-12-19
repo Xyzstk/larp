@@ -5,6 +5,10 @@
 //! once. The console rounds to nearest even, denormals included, and fuses. So the device runs
 //! the operations the lowering emits (`lower/fp16.rs`) on [`CASES`], and only an answer right
 //! in every bit lets [`super::set_host_native16`] turn the lowering on.
+//!
+//! [`check_f32tof16`] asks the same of `legacyF32ToF16` (HLSL's `f32tof16`), which needs no
+//! 16-bit operations, where the console narrows toward zero: D3D leaves its rounding open too,
+//! and what it gives past the largest half and for a NaN.
 
 use std::time::{Duration, Instant};
 
@@ -344,6 +348,124 @@ fn shader() -> Vec<u8> {
 pub fn check(device: &ID3D12Device, queue: Option<&ID3D12CommandQueue>) -> Result<(), String> {
     let got = run(device, queue, &shader(), CASES.as_flattened(), OUT * CASES.len(), (CASES.len() as u32).div_ceil(GROUP))?;
     wrong(CASES, &got).map_or(Ok(()), Err)
+}
+
+/// The f32 values [`check_f32tof16`] converts.
+#[rustfmt::skip]
+const TOWARD_ZERO: &[u32] = &[
+    0x0000_0000, 0x8000_0000, // zeros
+    0x0000_0001, 0x8000_0001, 0x807F_FFFF, // f32 denormals: zeros of their sign
+    0x3300_0000, 0xB300_0000, // 2^-25: zeros (a tie to a zero to nearest too)
+    0x337F_FFFF, // just under 2^-24: a zero (the smallest denormal to nearest)
+    0x3380_0000, 0xB380_0000, // 2^-24, the smallest denormal half
+    0x33C0_0000, // 1.5 * 2^-24: one unit (two to nearest)
+    0x3400_0000, // 2^-23
+    0x387F_E000, // the largest denormal half
+    0x387F_FFFF, // just under 2^-14: the largest denormal half (the smallest normal to nearest)
+    0x3880_0000, // 2^-14, the smallest normal half
+    0x3EAA_AAAB, // 1/3
+    0x3F7F_FFFF, // just under 1: 0x3BFF (1 to nearest)
+    0x3F80_0000, 0xBF80_0000, // 1, -1
+    0x3F80_1000, // 1 + 2^-11, half a unit: 1 both ways
+    0x3F80_3000, // 1 + 3 * 2^-11: 0x3C01 (0x3C02 to nearest)
+    0xBF80_3FFF, // just under -(1 + 2^-9) in magnitude: 0xBC01 (0xBC02 to nearest)
+    0x477F_DFFF, // just under 65504: 0x7BFE
+    0x477F_E000, 0xC77F_E000, // 65504, the largest half
+    0x477F_EFFF, // just under 65520: the largest half both ways
+    0x477F_F000, 0xC77F_F000, // 65520: the largest half (infinity to nearest)
+    0x477F_FFFF, // just under 65536
+    0x4780_0000, 0xC780_0000, // 65536, past the halves' exponents
+    0x5015_02F9, 0xD015_02F9, // 1e10
+    0x7F7F_FFFF, 0xFF7F_FFFF, // the largest f32
+    0x7F80_0000, 0xFF80_0000, // infinities
+    0x7FC0_0000, 0xFFC0_0000, // quiet NaNs
+    0x7F80_0001, // a signaling NaN with no payload a half holds
+    0x7FBF_E000, // a signaling NaN with every payload bit a half keeps but the quiet one
+    0x7FC0_1234, 0xFFFF_FFFF, // payloads
+];
+
+/// The f32 `x` narrowed toward zero to an f16, as the console narrows it: of `x`'s sign, the
+/// largest half not above its magnitude (an f32 denormal reads as a zero), the largest finite
+/// half for any finite magnitude past it, infinity for infinity, and for a NaN the top of its
+/// payload, quieted.
+fn toward_zero(x: u32) -> u16 {
+    let (sign, a) = ((x >> 16) as u16 & 0x8000, x & 0x7FFF_FFFF);
+    if a > 0x7F80_0000 {
+        return sign | 0x7E00 | (a >> 13) as u16 & 0x3FF;
+    }
+    if a == 0x7F80_0000 {
+        return sign | 0x7C00;
+    }
+    if a < 0x0080_0000 {
+        return sign;
+    }
+    let v = f32::from_bits(a);
+    // Halves of one sign are in the order of their bits.
+    let (mut lo, mut hi) = (0u16, 0x7BFF);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if widened(mid) <= v {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    sign | lo
+}
+
+/// The first of `inputs` whose two results in `got` ([`toward_zero_shader`]'s) are not the
+/// console's: with a NaN's payload kept, exactly [`toward_zero`]; without, the same, but any
+/// NaN for a NaN. The rest of each dword is 0.
+fn wrong_toward_zero(inputs: &[u32], got: &[u32]) -> Option<String> {
+    for (&x, got) in inputs.iter().zip(got.chunks_exact(2)) {
+        let want = u32::from(toward_zero(x));
+        let any = if x & 0x7FFF_FFFF > 0x7F80_0000 { got[1] >> 16 == 0 && is_nan(got[1] as u16) } else { got[1] == want };
+        if got[0] != want || !any {
+            return Some(format!(
+                "f32tof16 toward zero of {x:#010x} gave {:#010x} and {:#010x}, not {want:#06x}",
+                got[0], got[1]
+            ));
+        }
+    }
+    None
+}
+
+/// The shader of [`check_f32tof16`]: thread `i` narrows the f32 in dword `i` toward zero as the
+/// lowering does (`host_rtz_half`, `lower/fp16.rs`), with the NaN payload kept into dword `2i`
+/// and without into dword `2i + 1`. The values come from memory, so that the GPU does the work
+/// and not the driver's compiler.
+fn toward_zero_shader() -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([GROUP, 1, 1]);
+    let e = s.entry;
+    let (input, output) = (s.root_srv_handle(SLOT), s.root_uav_handle(SLOT));
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let [zero, two, three] = [0, 2, 3].map(|k| s.m.i32(k));
+    let i = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+    let at = s.m.bin(e, Bin::Shl, i, two);
+    let word = s.raw_buffer_load_i32(e, input, at, 1, 4, true);
+    let bits = s.m.extract(e, word, 0);
+    let x = s.m.cast(e, Cast::Bitcast, bits, f32t);
+    let kept = super::lower::host_rtz_half(&mut s, e, x, bits, true);
+    let any = super::lower::host_rtz_half(&mut s, e, x, bits, false);
+    let at = s.m.bin(e, Bin::Shl, i, three);
+    let (void, undef) = (s.t.void, s.m.undef(i32t));
+    let (mask, align) = (s.m.i8(3), s.m.i32(4));
+    let args = [output, at, undef, kept, any, undef, undef, mask, align];
+    s.op(e, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    s.m.terminate(e, Term::Ret);
+    s.finish()
+}
+
+/// Whether `legacyF32ToF16` on `device`, with the fixes the lowering adds (`host_rtz_half`,
+/// `lower/fp16.rs`), gives the console's bits narrowing toward zero for every one of
+/// [`TOWARD_ZERO`]: the rounding, the denormal halves and the signs of zeros as the console's,
+/// and a NaN for a NaN. `Err` says what it got wrong, or why it could not be asked. The work goes
+/// to `queue` as in [`check`]; no 16-bit shader operations are needed.
+pub fn check_f32tof16(device: &ID3D12Device, queue: Option<&ID3D12CommandQueue>) -> Result<(), String> {
+    let groups = (TOWARD_ZERO.len() as u32).div_ceil(GROUP);
+    let got = run(device, queue, &toward_zero_shader(), TOWARD_ZERO, 2 * TOWARD_ZERO.len(), groups)?;
+    wrong_toward_zero(TOWARD_ZERO, &got).map_or(Ok(()), Err)
 }
 
 fn buffer(
@@ -701,8 +823,8 @@ pub(super) mod tests {
         }
     }
 
-    /// The devices of this machine that report 16-bit operations, with their names.
-    fn devices() -> Vec<(&'static str, ID3D12Device)> {
+    /// The devices of this machine, hardware and WARP, with their names.
+    fn every_device() -> Vec<(&'static str, ID3D12Device)> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
         let warp = || -> Result<ID3D12Device, String> {
@@ -718,24 +840,29 @@ pub(super) mod tests {
         };
         let mut found = Vec::new();
         for (name, device) in [("hardware", Host::new().map(|h| h.device)), ("WARP", warp())] {
-            let device = match device {
-                Ok(device) => device,
-                Err(why) => {
-                    eprintln!("{name}: no device ({why}); skipped");
-                    continue;
-                }
-            };
+            match device {
+                Ok(device) => found.push((name, device)),
+                Err(why) => eprintln!("{name}: no device ({why}); skipped"),
+            }
+        }
+        found
+    }
+
+    /// [`every_device`] that reports 16-bit operations.
+    fn devices() -> Vec<(&'static str, ID3D12Device)> {
+        let mut found = every_device();
+        found.retain(|(name, device)| {
             let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
                 device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
             };
-            if asked.is_ok() && o4.Native16BitShaderOpsSupported.as_bool() {
-                found.push((name, device));
-            } else {
+            let native = asked.is_ok() && o4.Native16BitShaderOpsSupported.as_bool();
+            if !native {
                 eprintln!("{name}: no native 16-bit operations; skipped");
             }
-        }
+            native
+        });
         found
     }
 
@@ -757,6 +884,83 @@ pub(super) mod tests {
             let other = wrong(&records, &got);
             eprintln!("{name}, 65536 other records: {other:?}");
             if check(&device, None).is_ok() {
+                assert_eq!(other, None, "{name} passes the check");
+            }
+        }
+    }
+
+    /// f32 values spread over every sign, exponent and top of a mantissa or NaN payload.
+    fn spread() -> Vec<u32> {
+        (0..=u32::MAX).step_by(65_537).collect()
+    }
+
+    /// [`toward_zero`] is the console's conversion as the lowering's integer code models it.
+    #[test]
+    fn toward_zero_is_the_integer_code_toward_zero() {
+        for x in TOWARD_ZERO.iter().copied().chain(spread()) {
+            let (got, want) = (u32::from(toward_zero(x)), super::super::buffer_tests::gpu::ref_f16_bits(x, true));
+            assert_eq!(got, want, "{x:#010x}: {got:#06x}, the integer code {want:#06x}");
+        }
+    }
+
+    /// What [`toward_zero_shader`] stores on a host whose `legacyF32ToF16` gives `host`: the
+    /// lowering's two fixes, on the CPU.
+    fn fixed(inputs: &[u32], host: impl Fn(u32) -> u32) -> Vec<u32> {
+        inputs
+            .iter()
+            .flat_map(|&x| {
+                let (sign, a) = (x >> 16 & 0x8000, x & 0x7FFF_FFFF);
+                let past = a.wrapping_sub(0x477F_E000) < 0x7F80_0000 - 0x477F_E000;
+                let any = if past { sign | 0x7BFF } else { host(x) };
+                let kept = if a > 0x7F80_0000 { sign | 0x7E00 | (a >> 13 & 0x3FF) } else { any };
+                [kept, any]
+            })
+            .collect()
+    }
+
+    /// The fixes take a host's infinity past the largest half and its own NaNs; any other way to
+    /// narrow that is not the console's fails the check.
+    #[test]
+    fn every_wrong_conversion_toward_zero_fails_the_check() {
+        let verdict = |host: &dyn Fn(u32) -> u32| wrong_toward_zero(TOWARD_ZERO, &fixed(TOWARD_ZERO, host));
+        let exact = |x: u32| u32::from(toward_zero(x));
+        let nan = |x: u32| x & 0x7FFF_FFFF > 0x7F80_0000;
+        let sign = |x: u32| x >> 16 & 0x8000;
+        assert_eq!(verdict(&exact), None);
+        // Infinity from 65520 on, as to nearest; one quiet NaN for every NaN.
+        assert_eq!(verdict(&|x| if !nan(x) && x & 0x7FFF_FFFF >= 0x477F_F000 { sign(x) | 0x7C00 } else { exact(x) }), None);
+        assert_eq!(verdict(&|x| if nan(x) { 0x7E00 } else { exact(x) }), None);
+        let wrong: [(&str, &dyn Fn(u32) -> u32); 7] = [
+            ("to nearest even", &|x| u32::from(narrowed(x))),
+            ("denormal halves flushed", &|x| if exact(x) & 0x7C00 == 0 { sign(x) } else { exact(x) }),
+            ("zeros without a sign", &|x| if exact(x) & 0x7FFF == 0 { 0 } else { exact(x) }),
+            ("f32 denormals as +0", &|x| if x & 0x7F80_0000 == 0 { 0 } else { exact(x) }),
+            ("infinity for a NaN", &|x| if nan(x) { sign(x) | 0x7C00 } else { exact(x) }),
+            ("infinity for a NaN whose payload a half cannot hold", &|x| {
+                if nan(x) && x & 0x007F_E000 == 0 { sign(x) | 0x7C00 } else { exact(x) }
+            }),
+            ("the sign extended", &|x| if exact(x) & 0x8000 != 0 { exact(x) | 0xFFFF_0000 } else { exact(x) }),
+        ];
+        for (what, host) in wrong {
+            assert!(verdict(host).is_some(), "{what} passes the check");
+        }
+    }
+
+    /// A device whose conversion passes the check gives the console's bits for 65536 other
+    /// values too. Every device is asked, 16-bit operations or not.
+    #[test]
+    fn a_device_that_passes_the_toward_zero_check_is_right_on_other_values_too() {
+        let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, device) in every_device() {
+            let verdict = check_f32tof16(&device, None);
+            eprintln!("{name}: f32tof16 toward zero: {verdict:?}");
+            let inputs = spread();
+            let groups = (inputs.len() as u32).div_ceil(GROUP);
+            let got = run(&device, None, &toward_zero_shader(), &inputs, 2 * inputs.len(), groups)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let other = wrong_toward_zero(&inputs, &got);
+            eprintln!("{name}, 65536 other values: {other:?}");
+            if verdict.is_ok() {
                 assert_eq!(other, None, "{name} passes the check");
             }
         }

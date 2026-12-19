@@ -1891,6 +1891,169 @@ pub(super) mod gpu {
             }
         }
 
+        /// The console's median of three floats outside MODE.IEEE, as the operand it gives (its
+        /// index): the median, or with a NaN among them the least of the others (none for three
+        /// NaNs). Zeros order -0 below +0.
+        fn console_median(values: [f32; 3]) -> Option<usize> {
+            let mut numbers: Vec<usize> = (0..3).filter(|&k| !values[k].is_nan()).collect();
+            numbers.sort_by(|&x, &y| values[x].total_cmp(&values[y]));
+            match numbers.len() {
+                0 => None,
+                3 => Some(numbers[1]),
+                _ => Some(numbers[0]),
+            }
+        }
+
+        /// Whether `got` is `want` but for what a host's `FMin` and `FMax` leave open: the payload
+        /// of a NaN, and where `loose` (two operands are zeros of either sign, or one is a
+        /// denormal the host may flush), which zero-like value (`zeroish`) a tie gives.
+        fn same_median(got: u32, want: u32, loose: bool, zeroish: impl Fn(u32) -> bool, nan: impl Fn(u32) -> bool) -> bool {
+            got == want || (nan(got) && nan(want)) || (loose && zeroish(got) && zeroish(want))
+        }
+
+        /// `LARP_FAST_MED3`'s form of `v_med3_f32`, on the hardware and WARP, for every triple
+        /// of [`EDGE_F32`]: what the console gives, NaN in any place included (the median of a
+        /// clamp whose bound is a NaN is the other bound's side, the least: `med3(1, 2, NaN)`
+        /// is 1 and `med3(NaN, 1, 0)` is 0), and what the default form gives. Only a tie of
+        /// two zeros, or a denormal the host flushes, can give another zero-like value.
+        #[test]
+        fn fast_med3_gives_the_console_median_with_a_nan_anywhere() {
+            let body = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            let build = |fast| with_float_bits(0, || crate::emit::lower::with_fast_med3(fast, || build_valu_cs(&body)));
+            let (default, fast) = (build(false), build(true));
+            assert_eq!(default.dxil, with_float_bits(0, || build_valu_cs(&body)).dxil, "the switch is off by default");
+            assert_ne!(default.dxil, fast.dxil, "the switch reaches v_med3_f32");
+            validate_dxil(&fast.dxil, "fast v_med3_f32");
+            let mut cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    for &c in &EDGE_F32 {
+                        cases.push([a, b, c, 0]);
+                    }
+                }
+            }
+            let (one, two, nan) = (1.0f32.to_bits(), 2.0f32.to_bits(), 0x7FC0_0000);
+            cases.extend([[one, two, nan, 0], [nan, one, 0, 0]]);
+            let zeroish = |w: u32| w & 0x7F80_0000 == 0;
+            let nan_bits = |w: u32| w & 0x7FFF_FFFF > 0x7F80_0000;
+            let console = |[a, b, c, _]: [u32; 4]| {
+                let words = [a, b, c];
+                let loose = words.iter().filter(|&&w| zeroish(w)).count() >= 2
+                    || words.iter().any(|&w| zeroish(w) && w & 0x7FFF_FFFF != 0);
+                let want = console_median(words.map(f32::from_bits)).map_or(nan, |k| words[k]);
+                (words, want, loose)
+            };
+            // The default form is the reference the model is checked against.
+            let mut defaults = Vec::new();
+            run_cases(&default, &cases, |backend, case, got| {
+                let (words, want, loose) = console(case);
+                assert!(
+                    same_median(got, want, loose, zeroish, nan_bits),
+                    "{backend} default med3{words:08x?}: got {got:#010x}, the console gives {want:#010x}"
+                );
+                defaults.push((backend.to_owned(), case, got));
+            });
+            let mut at = 0;
+            run_cases(&fast, &cases, |backend, case, got| {
+                let (words, want, loose) = console(case);
+                assert!(
+                    same_median(got, want, loose, zeroish, nan_bits),
+                    "{backend} fast med3{words:08x?}: got {got:#010x}, the console gives {want:#010x}"
+                );
+                let (ref label, at_case, base) = defaults[at];
+                assert_eq!((label.as_str(), at_case), (backend, case));
+                assert!(
+                    same_median(got, base, loose, zeroish, nan_bits),
+                    "{backend} med3{words:08x?}: fast {got:#010x}, default {base:#010x}"
+                );
+                at += 1;
+            });
+            assert_eq!(at, defaults.len());
+        }
+
+        /// `v_med3_f16` takes `LARP_FAST_MED3`'s form too (in f32, as without it): the console's
+        /// median for every triple of halves, a NaN in any place included, on the hardware and WARP.
+        #[test]
+        fn fast_med3_gives_the_console_median_of_halves() {
+            let body = [(0x35 << 26) | (0x357 << 16), (vgpr(3) as u32) << 18 | (vgpr(2) as u32) << 9 | vgpr(1) as u32];
+            let build = |fast| with_float_bits(0, || crate::emit::lower::with_fast_med3(fast, || build_valu_cs(&body)));
+            let fast = build(true);
+            assert_ne!(build(false).dxil, fast.dxil, "the switch reaches v_med3_f16");
+            validate_dxil(&fast.dxil, "fast v_med3_f16");
+            const HALVES: [u32; 13] = [
+                0x0000, 0x8000, 0x3C00, 0xBC00, 0x3800, 0x4000, 0x0001, 0x8001, 0x7BFF, 0x7C00, 0xFC00, 0x7E00, 0xFE01,
+            ];
+            let value = |h: u32| {
+                let (e, m) = (h >> 10 & 0x1F, h & 0x3FF);
+                let x = match e {
+                    0 => m as f32 * 2f32.powi(-24),
+                    31 if m == 0 => f32::INFINITY,
+                    31 => f32::NAN,
+                    _ => (1024 + m) as f32 * 2f32.powi(e as i32 - 25),
+                };
+                if h & 0x8000 != 0 { -x } else { x }
+            };
+            let mut cases = Vec::new();
+            for &a in &HALVES {
+                for &b in &HALVES {
+                    for &c in &HALVES {
+                        cases.push([a, b, c, 0]);
+                    }
+                }
+            }
+            // Halves are widened to f32 normals, so only zeros tie.
+            let zero = |h: u32| h & 0x7FFF == 0;
+            let nan = |h: u32| h & 0x7FFF > 0x7C00;
+            run_cases(&fast, &cases, |backend, [a, b, c, _], got| {
+                let words = [a, b, c];
+                let want = console_median(words.map(value)).map_or(0x7E00, |k| words[k]);
+                let got = got & 0xFFFF;
+                let loose = words.iter().filter(|&&h| zero(h)).count() >= 2;
+                assert!(
+                    same_median(got, want, loose, zero, nan),
+                    "{backend} fast v_med3_f16({a:#06x}, {b:#06x}, {c:#06x}): got {got:#06x}, the console gives {want:#06x}"
+                );
+            });
+        }
+
+        /// With MODE.IEEE known only at run time, `LARP_FAST_MED3` takes the branch that runs
+        /// with it clear, which gives the console's NaN rule, and leaves the IEEE branch as it is.
+        #[test]
+        fn fast_med3_takes_the_runtime_mode_branch_with_ieee_clear() {
+            let one = 1.0f32.to_bits();
+            let neg_one = (-1.0f32).to_bits();
+            let snan = 0x7F81_2345;
+            let neg_snan = 0xFF82_3456;
+            let samples = [
+                ([snan, neg_one, one, 0], neg_one),
+                ([snan, neg_one, one, 1], one),
+                ([neg_one, one, neg_snan, 0], neg_one),
+                ([neg_one, one, neg_snan, 1], 0xFFC2_3456),
+                ([one, 0x7FC0_0000, neg_one, 2], neg_one),
+                ([neg_one, 0.5f32.to_bits(), one, 0], 0.5f32.to_bits()),
+            ];
+            let inputs = samples.map(|(input, _)| input);
+            let [med3, sources] = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            // s_setreg_b32 hwreg(HW_REG_MODE, 9, 1), s3; s_nop 7; v_med3_f32.
+            let body = [0xB983_0241, 0xBF80_0007, med3, sources];
+            for (guest_wave, wave64) in [(32, false), (64, true)] {
+                let build = |fast| {
+                    with_float_bits(0, || {
+                        crate::emit::lower::with_fast_med3(fast, || build_cs_with(&body, false, [1, 1, 1], wave64, true))
+                    })
+                };
+                let fast = build(true);
+                assert_ne!(build(false).dxil, fast.dxil, "the switch reaches the branch with MODE.IEEE clear");
+                run_cases(&fast, &inputs, |backend, input, actual| {
+                    let &(_, expected) = samples.iter().find(|(bits, _)| *bits == input).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "{backend} guest wave{guest_wave} fast MED3 inputs {input:08x?}: got {actual:08x}, expected {expected:08x}",
+                    );
+                });
+            }
+        }
+
         #[test]
         fn all_bitmask_combinations_match_baseline_on_combined_shader() {
             // Exercises v_max_f32, v_min_f32, v_mul_legacy_f32, and med3(x, -1.0, 1.0) together.
@@ -5222,7 +5385,7 @@ pub(super) mod gpu {
 
     /// Reference CPU model of the console's f32 -> f16 conversion (RTZ or RTNE),
     /// as `Lower::f16_bits` emits it.
-    fn ref_f16_bits(x: u32, rtz: bool) -> u32 {
+    pub(in crate::emit) fn ref_f16_bits(x: u32, rtz: bool) -> u32 {
         let sign = (x >> 16) & 0x8000;
         let a = x & 0x7FFF_FFFF;
         let infinity = 0x7F80_0000u32;
@@ -5320,6 +5483,63 @@ pub(super) mod gpu {
             }
         });
         assert!(mismatches.is_empty(), "f16 mismatches:\n{}", mismatches.join("\n"));
+    }
+
+    /// `LARP_HOST_F32TOF16` reaches the narrowings toward zero only, and keeps constants on the
+    /// integer code; off, the DXIL is the default's.
+    #[test]
+    fn host_f32tof16_converts_toward_zero_only_and_never_a_constant() {
+        let built = |on: bool, body: &[u32]| super::super::shader::recording(|| lower::with_host_f32tof16(on, || build_valu_cs(body)));
+        let conversions = |ops: &[String]| ops.iter().filter(|o| *o == "legacyF32ToF16").count();
+        // `v_cvt_pkrtz_f16_f32 v0, v1, v2`; the same with the inline constant 0.5 as src0;
+        // `v_cvt_f16_f32 v0, v1`, to nearest even.
+        let pk = [host_float_tests::vop2(0x2F, 0, 2, vgpr(1))];
+        let half_constant = [host_float_tests::vop2(0x2F, 0, 2, 240)];
+        let nearest = [vop1(0x00A, 0, vgpr(1))];
+        let (on, on_ops) = built(true, &pk);
+        validate_dxil(&on.dxil, "v_cvt_pkrtz_f16_f32 by legacyF32ToF16");
+        assert_eq!(conversions(&on_ops), 2);
+        let (off, off_ops) = built(false, &pk);
+        assert_eq!(conversions(&off_ops), 0);
+        assert_eq!(off.dxil, build_valu_cs(&pk).dxil, "the switch is off by default");
+        assert_ne!(off.dxil, on.dxil);
+        assert_eq!(conversions(&built(true, &half_constant).1), 1, "a constant stays on the integer code");
+        let (rne, rne_ops) = built(true, &nearest);
+        assert_eq!(conversions(&rne_ops), 0, "to nearest even never uses the host's conversion");
+        assert_eq!(rne.dxil, build_valu_cs(&nearest).dxil);
+    }
+
+    /// With the host's conversion, `v_cvt_pkrtz_f16_f32` still gives the console's bits, on each
+    /// backend whose conversion passes the check at start (`fp16_probe::check_f32tof16`): past
+    /// the largest half the largest half (the high bits of 16-bit HDR colour), denormal halves,
+    /// signed zeros, and NaN payloads, each half on its own.
+    #[test]
+    fn host_f32tof16_packs_the_console_bits_where_the_device_passes_the_check() {
+        let edge: &[u32] = &[
+            0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001, 0x3300_0000, 0x3380_0000, 0x33C0_0000, 0x387F_FFFF,
+            0x3880_0000, 0x3F7F_FFFF, 0x3F80_0000, 0xBF80_3000, 0x3EAA_AAAB, 0x477F_E000, 0x477F_EF00, 0x477F_F000,
+            0x4780_0000, 0xC780_0000, 0x5015_02F9, 0xD015_02F9, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000,
+            0xFFC0_0001, 0x7F80_0001, 0x7FBF_E000,
+        ];
+        // Each value against another, so a high half spoiled by the low one shows.
+        let cases: Vec<[u32; 4]> = edge.iter().zip(edge.iter().rev()).map(|(&x, &y)| [x, y, 0, 0]).collect();
+        let shader = lower::with_host_f32tof16(true, || build_valu_cs(&[host_float_tests::vop2(0x2F, 0, 2, vgpr(1))]));
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run_on_capable_backends(device, |label, host| {
+            if let Err(why) = super::super::fp16_probe::check_f32tof16(&host.device, None) {
+                eprintln!("{label}: its f32tof16 fails the check ({why}); the conversion is not used there");
+                return Ok(());
+            }
+            let got = run(host, &shader, &cases, None)?;
+            for (&[x, y, ..], got) in cases.iter().zip(got) {
+                let want = ref_f16_bits(x, true) | ref_f16_bits(y, true) << 16;
+                if got != want {
+                    return Err(format!("pkrtz({x:#010x}, {y:#010x}): got {got:#010x}, want {want:#010x}"));
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 
     #[test]
@@ -6488,6 +6708,89 @@ pub(super) mod gpu {
             assert_eq!(
                 got[0], pattern[0],
                 "hardware rawBufferLoad.i32 must preserve exact raw integer bits"
+            );
+        }
+    }
+
+    /// `v_mul_legacy_f32`, `v_mac_legacy_f32` and `v_mad_legacy_f32` with a zero factor:
+    /// the product is +0 whatever the other factor (infinite, NaN) and whatever the signs,
+    /// so a -0 accumulator gives +0 back, with and without `LARP_HOST_FLOAT`'s bits. A
+    /// plain product gives NaN for each of the first and -0 for each of the second.
+    #[test]
+    fn legacy_products_of_a_zero_factor_are_plus_zero_in_every_form() {
+        let (p0, n0) = (0.0f32.to_bits(), (-0.0f32).to_bits());
+        let (inf, ninf) = (f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits());
+        let (nan, nnan) = (0x7FC0_0000, 0xFFC0_0001);
+        let f = |x: f32| x.to_bits();
+        // v0 = v1 * v2.
+        let mul = [host_float_tests::vop2(0x07, 0, 2, vgpr(1))];
+        let mul_cases = [
+            ([p0, inf, 0, 0], p0),
+            ([n0, inf, 0, 0], p0),
+            ([ninf, n0, 0, 0], p0),
+            ([p0, nan, 0, 0], p0),
+            ([nnan, n0, 0, 0], p0),
+            ([f(-3.0), p0, 0, 0], p0),
+            ([f(3.0), n0, 0, 0], p0),
+            ([n0, n0, 0, 0], p0),
+            ([f(-3.0), f(2.0), 0, 0], f(-6.0)),
+            ([inf, f(-2.0), 0, 0], ninf),
+        ];
+        // v0 = v3, then v0 += v1 * v2 (`v_mac_legacy_f32`); v0 = v1 * v2 + v3 (`v_mad_legacy_f32`).
+        let mac = [vop1(0x01, 0, vgpr(3)), host_float_tests::vop2(0x06, 0, 2, vgpr(1))];
+        let mad = vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3));
+        let add_cases = [
+            ([p0, inf, n0, 0], p0),
+            ([ninf, n0, n0, 0], p0),
+            ([f(-3.0), p0, n0, 0], p0),
+            ([n0, f(3.0), n0, 0], p0),
+            ([nan, p0, f(2.0), 0], f(2.0)),
+            ([n0, nnan, f(-1.0), 0], f(-1.0)),
+            ([f(2.0), f(3.0), f(1.0), 0], f(7.0)),
+        ];
+        for bits in [0, 7] {
+            for (what, body, cases) in [
+                ("v_mul_legacy_f32", &mul[..], &mul_cases[..]),
+                ("v_mac_legacy_f32", &mac[..], &add_cases[..]),
+                ("v_mad_legacy_f32", &mad[..], &add_cases[..]),
+            ] {
+                let inputs: Vec<[u32; 4]> = cases.iter().map(|&(case, _)| case).collect();
+                for (backend, got) in host_float_tests::eval_shader(bits, body, &inputs) {
+                    for (&(case, want), g) in cases.iter().zip(got) {
+                        assert_eq!(
+                            g, want,
+                            "{backend} LARP_HOST_FLOAT={bits} {what} {case:x?}: got {g:#010x}, want {want:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `LARP_IEEE_MUL` and `LARP_IEEE_MUL_KEEP` change no legacy multiply: the tests of
+    /// their zero products pass, in a process of their own, with every program asked for
+    /// a plain product (the switches are read from the environment).
+    #[test]
+    fn ieee_mul_switches_leave_legacy_products_as_the_console_gives_them() {
+        const TESTS: [&str; 3] = [
+            "emit::buffer_tests::gpu::legacy_mul_of_zero_is_plus_zero_whatever_the_signs",
+            "emit::buffer_tests::gpu::s5_raw_buffer_load_i32_and_finite_legacy_mul",
+            "emit::buffer_tests::gpu::legacy_products_of_a_zero_factor_are_plus_zero_in_every_form",
+        ];
+        // Outside a program's translation the hash is 0, which the list names.
+        for switches in [
+            &[("LARP_IEEE_MUL", "1")][..],
+            &[("LARP_IEEE_MUL", "0x0,191ecaed66eea3b1"), ("LARP_IEEE_MUL_KEEP", "c4183d3cbee28e8e")][..],
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+            cmd.arg("--exact").args(TESTS).env_remove("LARP_IEEE_MUL").env_remove("LARP_IEEE_MUL_KEEP");
+            cmd.envs(switches.iter().copied());
+            let out = cmd.output().expect("run the legacy multiply tests with the switches set");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("test result: ok. 3 passed;"),
+                "{switches:?}: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
             );
         }
     }

@@ -96,6 +96,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
         native_f16: false,
+        host_f32tof16: false,
         barycentrics_emulated: false,
         host_is_intel: false,
         intel_forms: 0,
@@ -409,6 +410,19 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
     let base = base_inputs();
     let baseline = build_digest(&base);
 
+    // Legacy no-op variables must not evict translations when users still set them.
+    let legacy_noop_values = HashMap::from([
+        ("LARP_IEEE_MUL", OsString::from("1")),
+        ("LARP_IEEE_MUL_KEEP", OsString::from("1")),
+    ]);
+    let legacy_noop_extra = collect_extra_switches(larp_shader::SWITCHES, |name| {
+        legacy_noop_values.get(name).cloned()
+    });
+    assert!(
+        legacy_noop_extra.is_empty(),
+        "legacy no-op float switches must not invalidate the shader cache: {legacy_noop_extra:?}"
+    );
+
     let typed_switches = [
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_OPT",
@@ -416,6 +430,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
         "LARP_HOST_NATIVE16",
+        "LARP_HOST_F32TOF16",
         "LARP_USER_DATA_DENSE",
         "LARP_USER_TABLE_WORDS",
     ];
@@ -439,6 +454,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_LOOP_REPORT", OsString::from("0")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("0")),
             ("LARP_HOST_NATIVE16", OsString::from("0")),
+            ("LARP_HOST_F32TOF16", OsString::from("0")),
             ("LARP_USER_DATA_DENSE", OsString::from("0")),
             ("LARP_USER_TABLE_WORDS", OsString::from("1")),
             ("TEST_UNRELATED_VAR", OsString::from("anything")),
@@ -451,6 +467,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_LOOP_REPORT", OsString::from("1")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("1")),
             ("LARP_HOST_NATIVE16", OsString::from("1")),
+            ("LARP_HOST_F32TOF16", OsString::from("1")),
             ("LARP_USER_DATA_DENSE", OsString::from("on")),
             ("LARP_USER_TABLE_WORDS", OsString::from("yes")),
             ("LARP_GAME_DIR", OsString::from("unused-test-directory")),
@@ -462,6 +479,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_LOOP_REPORT", OsString::new()),
             ("LARP_MESH_EDGE_FLAGS", OsString::new()),
             ("LARP_HOST_NATIVE16", OsString::new()),
+            ("LARP_HOST_F32TOF16", OsString::new()),
             ("LARP_USER_DATA_DENSE", OsString::new()),
             ("LARP_USER_TABLE_WORDS", OsString::new()),
         ]),
@@ -1673,6 +1691,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
     check(SettingsKeyInputs { host_is_intel: true, ..base.settings });
     check(SettingsKeyInputs { intel_forms: 1, ..base.settings });
+    check(SettingsKeyInputs { host_f32tof16: true, ..base.settings });
 }
 
 /// Both digests of the settings that the layout switches set to `dense` and

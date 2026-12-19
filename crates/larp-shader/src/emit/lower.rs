@@ -36,6 +36,9 @@ mod perm;
 /// Native 16-bit float (`half`) lowering, a child module likewise.
 #[path = "lower/fp16.rs"]
 mod fp16;
+/// The host's conversion toward zero, which the start-up check runs as the lowering emits it.
+#[cfg(any(feature = "host", all(test, windows)))]
+pub(super) use fp16::host_rtz_half;
 /// `v_dot4_i32_i8` and `v_dot4c_i32_i8` lowering, a child module likewise.
 #[path = "lower/dot.rs"]
 mod dot;
@@ -6340,6 +6343,42 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b111 } else { 0 }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FAST_MED3: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a float median of three not in MODE.IEEE takes the short form (`LARP_FAST_MED3`, a
+/// translation switch: [`crate::SWITCHES`]): `v_med3_f32`, the branch of one whose MODE.IEEE is
+/// known only at run time that runs with it clear, and `v_med3_f16`. The short form is the
+/// least of the three pairwise maximums: five `FMax`/`FMin`, where the default form has five,
+/// three integer NaN tests, two `or`s and a select. Without a NaN it is the median; with one,
+/// every maximum skips it, so it is the least of the other two, the number the console gives;
+/// with two, the third. It can differ from the default form only in the sign of a zero result,
+/// where two operands are zeros of either sign and the host's `FMin` or `FMax` may give either
+/// (not on hosts that order -0 below +0, as the console does).
+pub(crate) fn fast_med3() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FAST_MED3.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_FAST_MED3"))
+}
+
+/// Runs `f` with the short median of [`fast_med3`] on (`on`) or off on this thread.
+#[cfg(test)]
+pub(super) fn with_fast_med3<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_FAST_MED3.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_FAST_MED3.replace(Some(on)));
+    f()
+}
+
 /// Whether the root constants hold only the user-data dwords a program reads,
 /// in the order of first read (`LARP_USER_DATA_DENSE`: `1`/`on`), instead of
 /// the console's user-data layout dword for dword. The host fills each dword
@@ -6697,6 +6736,54 @@ pub(super) fn with_host_native16<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let _guard = Reset(prev);
     let bit = if on { super::bitcode::opt::NATIVE_F16 } else { 0 };
     super::with_shader_opt(super::shader_opt() | bit, f)
+}
+
+/// Whether `LARP_HOST_F32TOF16` asks for the host's own f32 to f16 conversion where the console
+/// narrows toward zero ([`host_f32tof16`]). Read once.
+pub fn host_f32tof16_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::on("LARP_HOST_F32TOF16"))
+}
+
+/// See [`set_host_f32tof16`].
+static HOST_F32TOF16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the host device's `legacyF32ToF16`, with the fixes the lowering adds
+/// (`host_rtz_half`, `lower/fp16.rs`), gave the console's bits for every value of
+/// [`super::fp16_probe::check_f32tof16`]. D3D leaves the conversion's rounding open. Off until a
+/// host is known.
+pub fn set_host_f32tof16(passed: bool) {
+    HOST_F32TOF16.store(passed, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_F32TOF16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether f32 results the console narrows toward zero (`v_cvt_pkrtz_f16_f32`, and 16-bit results
+/// where MODE rounds toward zero) use the host's `legacyF32ToF16`: asked for
+/// ([`host_f32tof16_asked`]), and the host device passed the check ([`set_host_f32tof16`]).
+/// Narrowing to nearest even never does.
+pub fn host_f32tof16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_F32TOF16.get() {
+        return on;
+    }
+    host_f32tof16_asked() && HOST_F32TOF16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs `f` as on a host whose `legacyF32ToF16` may (`on`) or may not be used, on this thread.
+#[cfg(test)]
+pub(super) fn with_host_f32tof16<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_F32TOF16.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_F32TOF16.replace(Some(on)));
+    f()
 }
 
 thread_local! {
@@ -10190,8 +10277,13 @@ impl<'a> Lower<'a> {
     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts). Toward zero,
+    /// a host whose conversion passed the check at start converts instead
+    /// ([`Self::f16_bits_host_rtz`]).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if rtz && let Some(h) = self.f16_bits_host_rtz(f) {
+            return h;
+        }
         if !rtz {
             if let Some(h) = self.f16_bits_native(f) {
                 return h;
@@ -10449,6 +10541,15 @@ impl<'a> Lower<'a> {
                 return self.binary(36, raised, hi);
             }
         }
+        if fast_med3() {
+            // The least of the pairwise maximums ([`fast_med3`]): a NaN is skipped by both
+            // maximums it is in, which leaves the least of the other operands.
+            let ab = self.binary(35, a, b);
+            let bc = self.binary(35, b, third);
+            let ac = self.binary(35, a, third);
+            let lower = self.binary(36, ab, bc);
+            return self.binary(36, lower, ac);
+        }
         let lo = self.binary(36, a, b);
         let median = self.median_with_pair_min(a, b, third, lo);
         let least = self.binary(36, lo, third);
@@ -10646,6 +10747,13 @@ impl<'a> Lower<'a> {
     /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
+    ///
+    /// Every product proven equal to the plain one, here or by the IR fold
+    /// (`legacy_product_is_exact`), already drops the guard. A guard left is on a factor
+    /// that may be zero while the other may be infinite, NaN or of the other sign, and
+    /// there the console's +0 is what the title reads (a zero vector normalized as
+    /// `x * rsq(dot(x, x))`, 0/1 masks). So nothing reads `LARP_IEEE_MUL` or
+    /// `LARP_IEEE_MUL_KEEP`: dropping a guard that is left could change a result.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
