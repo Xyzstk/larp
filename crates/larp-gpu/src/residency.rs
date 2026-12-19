@@ -29,7 +29,9 @@
 //! to disable for A/B testing.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
@@ -66,6 +68,7 @@ impl Priority {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     const fn bucket(self) -> usize {
         match self {
@@ -77,6 +80,7 @@ impl Priority {
 }
 
 /// Applied residency priority calls by tier (`[Critical, Elevated, Low]`) plus failures.
+#[cfg(test)]
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
@@ -188,6 +192,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
     match result {
         Ok(()) => {
+            #[cfg(test)]
             COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
@@ -196,6 +201,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             }
         }
         Err(e) => {
+            #[cfg(test)]
             COUNTS[3].fetch_add(1, Ordering::Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
