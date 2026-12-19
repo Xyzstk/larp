@@ -62,6 +62,129 @@ const PAGE: u64 = 1 << 16;
 /// most, and a directory offset is 32 bits.
 const SECTION: u64 = crate::pieces::LARGE;
 
+/// Hand-outs already visited by this recording, independently for reads and stores.
+/// The first read must also retain the directory when there are no copies.
+#[derive(Default)]
+pub(crate) struct DirectoryUse {
+    read: Option<u64>,
+    written: u64,
+}
+
+/// Work still needed on this list. Each lower bound is exclusive.
+pub(crate) struct DirectoryPass {
+    first: bool,
+    read_after: Option<u64>,
+    write_after: Option<u64>,
+}
+
+impl DirectoryUse {
+    /// Whether this recording has yet to bind the directory.
+    pub(crate) fn unused(&self) -> bool {
+        self.read.is_none()
+    }
+
+    /// The memory guard serializes numbering and visits. A pass visits every
+    /// live copy, including idle ones, so only later hand-outs can be new.
+    /// Returning a number never revives its old id.
+    pub(crate) fn advance(&mut self, handed: u64, writes: bool) -> DirectoryPass {
+        let first = self.unused();
+        let read_after = (self.read != Some(handed)).then_some(self.read.unwrap_or(0));
+        self.read = Some(handed);
+        let write_after = (writes && self.written < handed).then_some(self.written);
+        if writes {
+            self.written = handed;
+        }
+        DirectoryPass { first, read_after, write_after }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn directory_pass_matches_per_copy_keys_on_reuse_and_late_stores() {
+    use std::collections::HashSet;
+    let mut lists = [DirectoryUse::default(), DirectoryUse::default()];
+    let mut seen: [HashSet<(bool, u64)>; 2] = Default::default();
+    let mut copies = [None; 17];
+    let mut handed = 0;
+    for step in 0..2048 {
+        let slot = step * 7 % copies.len();
+        if step % 3 == 1 {
+            handed += 1;
+            copies[slot] = Some(handed);
+        } else if step % 11 == 2 {
+            handed += 1;
+            copies[slot] = None;
+        }
+        let i = step % 2;
+        if step % 97 == 0 {
+            lists[i] = DirectoryUse::default();
+            seen[i].clear();
+        }
+        let writes = step % 5 == 0;
+        let first = seen[i].insert((false, 0));
+        let pass = lists[i].advance(handed, writes);
+        assert_eq!(pass.first, first);
+        for (store, after) in [(false, pass.read_after), (true, pass.write_after)] {
+            for &id in copies.iter().flatten() {
+                let expected = (!store || writes) && seen[i].insert((store, id));
+                assert_eq!(after.is_some_and(|last| id > last), expected, "step {step}, copy {id}");
+            }
+        }
+    }
+}
+
+/// cargo test --release -p larp-gpu --lib directory_pass_throughput -- --ignored --nocapture
+#[cfg(test)]
+#[test]
+#[ignore]
+fn directory_pass_throughput() {
+    use std::hint::black_box;
+    for count in [1usize, 64, COPIES as usize] {
+        let mut keys = Mutex::new(crate::host::FastSet::<usize>::default());
+        let mut epochs = Mutex::new(DirectoryUse::default());
+        let ids: Vec<_> = (1..=count as u64).collect();
+        for compact in [false, true, true, false] {
+            let start = std::time::Instant::now();
+            let mut visits = 0;
+            for _ in 0..1000 {
+                keys.get_mut().unwrap().clear();
+                *epochs.get_mut().unwrap() = DirectoryUse::default();
+                for writes in [false, true, true] {
+                    let handed = black_box(count as u64);
+                    if compact {
+                        let pass = epochs.lock().unwrap().advance(handed, writes);
+                        visits += usize::from(pass.first);
+                        for last in [pass.read_after, pass.write_after].into_iter().flatten() {
+                            for &id in black_box(&ids) {
+                                if id > last {
+                                    black_box(id);
+                                    visits += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        let insert = |key| keys.lock().unwrap().insert(key);
+                        visits += usize::from(insert(usize::MAX - 0x6d));
+                        let key = |kind: usize, id: u64| 3 << 62 | kind << 59 | id as usize;
+                        for (epoch, kind, wanted) in [(0, 2, true), (1, 3, writes)] {
+                            if wanted && insert(key(epoch, handed)) {
+                                for &id in black_box(&ids) {
+                                    if insert(key(kind, id)) {
+                                        black_box(id);
+                                        visits += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!("{count} copies compact={compact} {:?}, set capacity {}", start.elapsed(), keys.get_mut().unwrap().capacity());
+            assert_eq!(visits, 1000 * (2 * count + 1));
+        }
+    }
+}
+
 struct Memory {
     /// Buffer, its mapping, its GPU address.
     directory: (ID3D12Resource, *mut u32, u64),
@@ -852,8 +975,7 @@ pub(crate) fn ready(
         run.handed = handed;
     }
     let base = run.base;
-    const READ: usize = usize::MAX - 0x6d;
-    let first_read = list.first_use(READ);
+    let pass = list.directory_pass(m.handed, writes);
     // Each copy once per list, whichever list numbered it. The title records
     // its lists on several threads, so a copy can be numbered by another list
     // (or by the frame's fault notes) after this list's first dispatch: this
@@ -862,8 +984,7 @@ pub(crate) fn ready(
     // as it stands and its stores never looked for. Keyed by hand-out (a
     // number given back and handed out again is another copy), and looked
     // over only when numbers were handed out since the list last looked.
-    // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
-    // textures' and the others'.
+    // Read and write passes advance separately: a read-only dispatch cannot cover a later store.
     //
     // Not every numbered copy: not one nothing named in the last
     // [`IDLE_FRAMES`] frames (by a root view, a constant or a fault). Before,
@@ -874,32 +995,28 @@ pub(crate) fn ready(
     // pointer it read (no root view, no constant, no fault: the page has its
     // copy) reads it as it stands; the copy is brought up to date again once
     // something names it.
-    let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
-    let looks = [(0, 2, true), (1, 3, writes)];
     let now = m.now;
-    for (epoch, each, wanted) in looks {
-        if !wanted || !list.first_use(key(epoch, m.handed)) {
-            continue;
-        }
+    for (reading, after) in [(true, pass.read_after), (false, pass.write_after)] {
+        let Some(after) = after else { continue };
         let count = |w: usize, bytes: u64| {
             WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         };
-        if each == 2 {
+        if reading {
             WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         for c in m.copies.iter().flatten() {
-            if !list.first_use(key(each, c.id)) {
+            if c.id <= after {
                 continue;
             }
             let (start, len) = c.span();
             if c.used.get() + IDLE_FRAMES <= now {
-                if each == 2 {
+                if reading {
                     count(W_IDLE, len);
                 }
                 continue;
             }
-            if each == 2 {
+            if reading {
                 count(W_REFRESHED, len);
                 c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
             } else if c.shadow.uploaded() {
@@ -913,7 +1030,7 @@ pub(crate) fn ready(
             }
         }
     }
-    if first_read {
+    if pass.first {
         list.keep(&m.directory.0);
         list.keep(&m.faults.0);
     }
