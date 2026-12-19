@@ -7,7 +7,7 @@ import argparse
 import json
 import re
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -48,8 +48,14 @@ class IndirectRecord:
     host_words: list[int] | None
 
     def as_report(self) -> dict[str, Any]:
+        # Only the word lists are mutable; their elements are immutable integers.
+        values = {field.name: getattr(self, field.name) for field in fields(self)}
+        if self.title_words is not None:
+            values["title_words"] = self.title_words.copy()
+        if self.host_words is not None:
+            values["host_words"] = self.host_words.copy()
         return {
-            **asdict(self),
+            **values,
             "kind_name": KIND_NAMES.get(self.kind, "unknown"),
             "title_records": decode_records(
                 self.title_words, self.kind, self.stride, self.count

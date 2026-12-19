@@ -109,6 +109,18 @@ class IndirectReportTests(unittest.TestCase):
         self.assertEqual(record.as_report()["title_records"], expected)
         self.assertEqual(record.as_report()["host_records"], expected)
 
+    def test_report_raw_word_lists_remain_independent_for_matching_copies(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = self.write_capture(Path(temporary), SAME_CAPTURE)
+            record = parse_bytes_file(path)[0]
+        report = record.as_report()
+        report["title_words"][0] = 9
+        report["host_words"][1] = 7
+        self.assertEqual(report["title_words"], [9, 3, 4])
+        self.assertEqual(report["host_words"], [2, 7, 4])
+        self.assertEqual(record.title_words, [2, 3, 4])
+        self.assertEqual(record.host_words, [2, 3, 4])
+
     def test_reports_different_title_and_host_values_from_real_header(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "frame-17-bytes.txt"
