@@ -238,6 +238,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CARD_SPLIT",
     // Only sizes the host's own indirect clamp and command sequence.
     "LARP_INDIRECT_PARTS",
+    // Diagnostics-only invariant checks, allocation tracking, and capture
+    // output controls never alter PSO descriptions or shader translation.
+    "LARP_DIAG_CHECKS",
+    "LARP_DUMP_TARGETS",
+    "LARP_CAPTURE_FRAMES",
+    "LARP_CAPTURE_FULL",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_ZONE_TRACE",
@@ -1467,6 +1473,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         for (key, value) in [
+            ("LARP_DIAG_CHECKS", "1"),
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_ZONE_TRACE", "frames.jsonl"),
@@ -1870,6 +1877,10 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_DUMP_TARGETS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FRAMES"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FULL"));
         assert!(RUNTIME_ONLY.contains(&"LARP_RECORD_POOL"));
         assert!(!affects_blobs(OsStr::new("larp_record_pool")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));

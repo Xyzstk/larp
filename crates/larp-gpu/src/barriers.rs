@@ -967,13 +967,18 @@ fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
         // A texture group can insert twin copies ahead of this batch.
         let covered = after_full && groups.iter().all(|group| group.kind == GROUP_BUFFER);
         #[cfg(feature = "diagnostics")]
-        let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+        let track_layouts = crate::copystat::deep_checks();
         #[cfg(feature = "diagnostics")]
-        let pairs = pairs.get_or_insert_with(Default::default);
+        let mut details = track_layouts.then(|| {
+            // Lock order: pairs before objects.
+            let pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+            let objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+            (pairs, objects)
+        });
         #[cfg(feature = "diagnostics")]
-        let mut objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "diagnostics")]
-        let objects = objects.get_or_insert_with(Default::default);
+        let mut details = details.as_mut().map(|(pairs, objects)| {
+            (pairs.get_or_insert_with(Default::default), objects.get_or_insert_with(Default::default))
+        });
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
@@ -992,7 +997,7 @@ fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
-                        {
+                        if let Some((pairs, objects)) = &mut details {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
@@ -1008,7 +1013,7 @@ fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
                     stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
                     for r in records {
                         #[cfg(feature = "diagnostics")]
-                        {
+                        if let Some((pairs, _)) = &mut details {
                             *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
                             if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
                                 read.ranged_named.push(r.resource);
@@ -2637,13 +2642,17 @@ pub(crate) struct Marks {
 }
 
 #[cfg(feature = "diagnostics")]
-fn marks(list: &HostList) -> std::sync::MutexGuard<'_, Marks> {
+fn marks(list: &HostList) -> Option<std::sync::MutexGuard<'_, Marks>> {
+    // Gate both sides here so no list queues uses that submission won't drain.
+    if !crate::copystat::deep_checks() {
+        return None;
+    }
     let mut marks = list.barrier_marks();
     let id = list.id();
     if marks.id != id {
         *marks = Marks { id, ..Default::default() };
     }
-    marks
+    Some(marks)
 }
 
 /// Diagnostics: the layouts a title call states of its textures are kept
@@ -2655,7 +2664,7 @@ fn stated(list: &HostList, read: &Read) {
     if read.told.is_empty() && read.ranged_named.is_empty() {
         return;
     }
-    let mut marks = marks(list);
+    let Some(mut marks) = marks(list) else { return };
     for &(resource, after) in &read.told {
         marks.stated.insert(resource, Some(after));
     }
@@ -2722,7 +2731,7 @@ pub(crate) fn used(list: &HostList, resource: usize, wanted: u32, at: &'static s
     use stats::Moved;
     let site = (at.file(), at.line());
     let said = {
-        let mut marks = marks(list);
+        let Some(mut marks) = marks(list) else { return };
         let Some(&said) = marks.stated.get(&resource) else {
             marks.pending.push((resource, wanted, site));
             return;
@@ -2740,7 +2749,7 @@ pub(crate) fn used(list: &HostList, resource: usize, wanted: u32, at: &'static s
 pub(crate) fn submitted(list: &HostList) {
     use stats::Moved;
     let (pending, stated) = {
-        let mut marks = marks(list);
+        let Some(mut marks) = marks(list) else { return };
         let stated: Vec<(usize, Option<u32>)> = marks.stated.iter().map(|(&r, &s)| (r, s)).collect();
         (std::mem::take(&mut marks.pending), stated)
     };
@@ -2788,7 +2797,7 @@ fn count_move(said: Option<u32>, wanted: u32, site: (&'static str, u32), classes
 #[cfg(feature = "diagnostics")]
 pub(crate) fn recorded(list: &HostList, site: usize) {
     stats::add(site, 1);
-    let mut marks = marks(list);
+    let Some(mut marks) = marks(list) else { return };
     marks.since_draw += 1;
     marks.calls += 1;
 }
@@ -2797,23 +2806,28 @@ pub(crate) fn recorded(list: &HostList, site: usize) {
 /// legacy barriers): for [`epochs`] only.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn other_barrier(list: &HostList) {
-    marks(list).calls += 1;
+    if let Some(mut marks) = marks(list) {
+        marks.calls += 1;
+    }
 }
 
 /// A title barrier call with an entry ordering execute-indirect after it,
 /// or a sync 0x420, was recorded into `list`: for [`epochs`].
 #[cfg(feature = "diagnostics")]
 pub(crate) fn title_ordered_indirect(list: &HostList) {
-    marks(list).ordering += 1;
+    if let Some(mut marks) = marks(list) {
+        marks.ordering += 1;
+    }
 }
 
 /// The barrier calls of any kind recorded into `list` so far, and the
 /// title's calls ordering execute-indirect ([`Marks`]): what
-/// `crate::draw::State`'s count of unordered views compares.
+/// `crate::draw::State`'s count of unordered views compares. Absent when
+/// the checks are disabled.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn epochs(list: &HostList) -> (u64, u64) {
-    let marks = marks(list);
-    (marks.calls, marks.ordering)
+pub(crate) fn epochs(list: &HostList) -> Option<(u64, u64)> {
+    let marks = marks(list)?;
+    Some((marks.calls, marks.ordering))
 }
 
 /// A draw into the target set `targets` (a key of its handles) is
@@ -2822,7 +2836,7 @@ pub(crate) fn epochs(list: &HostList) -> (u64, u64) {
 /// the draws could have shared).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn drawn(list: &HostList, targets: u64) {
-    let mut marks = marks(list);
+    let Some(mut marks) = marks(list) else { return };
     if marks.targets == targets {
         stats::add(stats::BETWEEN_DRAWS, u64::from(marks.since_draw));
     }
@@ -3317,6 +3331,31 @@ mod tests {
                 ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE
             );
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn only_deep_checks_collect_marks_and_submission_drains_uses() {
+        let enabled = larp_core::switch::on("LARP_DIAG_CHECKS");
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut batch = Read::default();
+        batch.told.push((11, 0));
+        batch.ranged_named.push(12);
+        stated(&list, &batch);
+        used(&list, 13, 0, std::panic::Location::caller());
+        recorded(&list, stats::SITE_TITLE);
+        other_barrier(&list);
+        title_ordered_indirect(&list);
+        drawn(&list, 42);
+        assert_eq!(epochs(&list), enabled.then_some((2, 1)));
+        {
+            let marks = list.barrier_marks();
+            assert_eq!(marks.stated.len(), if enabled { 2 } else { 0 });
+            assert_eq!(marks.pending.len(), usize::from(enabled));
+            assert_eq!(marks.targets, if enabled { 42 } else { 0 });
+        }
+        submitted(&list);
+        assert!(list.barrier_marks().pending.is_empty());
     }
 
     #[test]

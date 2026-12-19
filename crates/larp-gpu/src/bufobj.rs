@@ -196,7 +196,11 @@ impl Object {
             #[cfg(feature = "diagnostics")]
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
-            chain: crate::writers::title_chain(),
+            chain: if crate::copystat::deep_checks() {
+                crate::writers::title_chain()
+            } else {
+                Default::default()
+            },
             #[cfg(feature = "diagnostics")]
             check: std::sync::Mutex::new(None),
         })
@@ -1128,7 +1132,9 @@ pub(crate) fn counts_miss(address: usize) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missed(address: usize, len: usize, who: &'static std::panic::Location<'static>, what: Miss) {
     add(MISS + what as usize, 1);
-    seen::missed(address, address.saturating_add(len.max(1)));
+    if crate::copystat::deep_checks() {
+        seen::missed(address, address.saturating_add(len.max(1)));
+    }
     let first = {
         let mut by = MISSED.lock().unwrap_or_else(|e| e.into_inner());
         match by.iter_mut().find(|e| std::ptr::eq(e.0, who)) {
@@ -1203,7 +1209,7 @@ pub(crate) fn submitting(objects: Vec<Arc<Object>>) {
 
 // ----- The check -----
 
-/// Diagnostics builds: whether each object's title bytes change only at its events: each is hashed at its
+/// With `LARP_DIAG_CHECKS`: whether each object's title bytes change only at its events: each is hashed at its
 /// creation, its uploads and the closes before its first use, and up to 16 MiB a frame hashed again where no
 /// write lock is open; a difference is a write with no event.
 #[cfg(feature = "diagnostics")]
@@ -1245,6 +1251,9 @@ pub(crate) mod check {
 
     /// `object`'s title bytes are as its last event left them: hashed now.
     pub(crate) fn now(object: &Object) {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let events = object.events.load(Relaxed);
         let sum = read(object);
         if sum.is_none() {
@@ -1255,6 +1264,9 @@ pub(crate) mod check {
 
     /// `bytes`, read from `object`'s title memory just now, went up.
     pub(crate) fn sent(object: &Object, bytes: &[u8]) {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let events = object.events.load(Relaxed);
         *object.check.lock().unwrap_or_else(|e| e.into_inner()) = Some((events, Some(hash(bytes))));
     }
@@ -1268,6 +1280,9 @@ pub(crate) mod check {
     /// their last event. A lock opened or an event made while hashing
     /// leaves the object unjudged.
     pub(crate) fn sweep() {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let frame = crate::frame::current();
         let from = {
             let mut c = CURSOR.lock().unwrap_or_else(|e| e.into_inner());

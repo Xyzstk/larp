@@ -3,8 +3,85 @@
 //! with the frame-rate line.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+const ALLOCS_UNINIT: u8 = 0;
+const ALLOCS_OFF: u8 = 1;
+const ALLOCS_ON: u8 = 2;
+static COUNT_ALLOCS: AtomicU8 = AtomicU8::new(ALLOCS_UNINIT);
+
+// A block allocated before main must have the same accounting policy at free.
+#[inline]
+fn count_allocs() -> bool {
+    match COUNT_ALLOCS.load(Relaxed) {
+        ALLOCS_OFF => false,
+        ALLOCS_ON => true,
+        _ => init_count_allocs(),
+    }
+}
+
+#[cold]
+fn init_count_allocs() -> bool {
+    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+
+    // std::env and switch warnings can allocate and re-enter GlobalAlloc.
+    let mut buf = [0u16; 128];
+    // SAFETY: w! supplies a terminated name and buf holds the advertised number of wide characters.
+    let len = unsafe {
+        GetEnvironmentVariableW(
+            windows_sys::w!("LARP_DIAG_CHECKS"),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    } as usize;
+    // An oversized value is treated as an unknown, nonempty word.
+    let on = len >= buf.len() || (len != 0 && parse_diag_checks_utf16(&buf[..len]));
+    let state = if on { ALLOCS_ON } else { ALLOCS_OFF };
+    // Only the decision is shared. Concurrent first callers all use the winner.
+    match COUNT_ALLOCS.compare_exchange(ALLOCS_UNINIT, state, Relaxed, Relaxed) {
+        Ok(_) => on,
+        Err(winner) => winner == ALLOCS_ON,
+    }
+}
+
+// Mirror switch::value_on without allocating or logging inside the allocator.
+fn parse_diag_checks_utf16(units: &[u16]) -> bool {
+    if char::decode_utf16(units.iter().copied()).any(|c| c.is_err()) {
+        return false;
+    }
+    // All Unicode whitespace fits in one UTF-16 code unit.
+    fn trim(mut s: &[u16]) -> &[u16] {
+        let space = |&u: &u16| char::from_u32(u32::from(u)).is_some_and(char::is_whitespace);
+        while s.first().is_some_and(space) {
+            s = &s[1..];
+        }
+        while s.last().is_some_and(space) {
+            s = &s[..s.len() - 1];
+        }
+        s
+    }
+    let word = match trim(units) {
+        [0x22, inner @ .., 0x22] => trim(inner),
+        other => other,
+    };
+    !word.is_empty()
+        && !["0", "off", "false", "no"].iter().any(|off| {
+            word.len() == off.len()
+                && word
+                    .iter()
+                    .zip(off.bytes())
+                    .all(|(&u, b)| u == u16::from(b) || u == u16::from(b.to_ascii_uppercase()))
+        })
+}
+
+/// Whether to run expensive invariant checks and per-list-call timing.
+/// Producers and consumers of per-list data must agree for the entire run.
+#[inline]
+pub(crate) fn deep_checks() -> bool {
+    static CHECKS: OnceLock<bool> = OnceLock::new();
+    *CHECKS.get_or_init(|| larp_core::switch::on("LARP_DIAG_CHECKS"))
+}
 
 /// Smallest number of bytes left in a loose window at a read-only root view
 /// lookup without a size, since the previous memory report.
@@ -359,6 +436,9 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 /// `len` bytes at `src` were compared after a submission and `written` of
 /// them put back into title memory.
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
+    if !deep_checks() {
+        return;
+    }
     crate::regions::compared(src, len, written);
     let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
@@ -368,6 +448,9 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+    if !deep_checks() {
+        return;
+    }
     crate::regions::refreshed(src, len, us);
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
@@ -402,11 +485,12 @@ fn block_class(size: usize) -> usize {
 
 fn own(size: usize, made: bool) {
     let class = block_class(size);
+    let size = size as u64;
     if made {
-        OWN[class].fetch_add(size as u64, Relaxed);
+        OWN[class].fetch_add(size, Relaxed);
         OWN[4 + class].fetch_add(1, Relaxed);
     } else {
-        OWN[class].fetch_sub(size as u64, Relaxed);
+        OWN[class].fetch_sub(size, Relaxed);
         OWN[4 + class].fetch_sub(1, Relaxed);
     }
 }
@@ -476,7 +560,7 @@ fn big_blocks() -> String {
     format_big_blocks(&snapshot(&BIG_BYTES))
 }
 
-/// An allocator with every block counted in [`OWN`] (two atomic additions
+/// An allocator that counts blocks with deep checks enabled in [`OWN`] (two atomic additions
 /// per allocation and per release: diagnostics builds only). The `larp`
 /// binary makes it its global allocator around mimalloc; a library never
 /// does, so the binary alone picks what stands behind it.
@@ -488,7 +572,7 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> 
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { self.0.alloc(layout) };
-        if !at.is_null() {
+        if count_allocs() && !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -498,7 +582,7 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { self.0.alloc_zeroed(layout) };
-        if !at.is_null() {
+        if count_allocs() && !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -506,13 +590,19 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> 
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
-        own(layout.size(), false);
-        big(at, layout.size(), false);
+        if count_allocs() {
+            own(layout.size(), false);
+            big(at, layout.size(), false);
+        }
         // SAFETY: the caller's contract, passed on.
         unsafe { self.0.dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        if !count_allocs() {
+            // SAFETY: the caller's contract, passed on.
+            return unsafe { self.0.realloc(at, layout, size) };
+        }
         // The old block's entry goes while `at` is still ours: once the
         // inner realloc moves the block, another thread may be given `at`
         // and record its own block there.
@@ -1678,17 +1768,134 @@ mod tests {
 
     /// Empties, on drop (so also when an assertion fails), every entry at
     /// the addresses a test made up; entries elsewhere are left alone.
-    struct Clears(&'static [usize]);
+    struct Clears {
+        saved_state: u8,
+        saved_own: [u64; 8],
+        addresses: &'static [usize],
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn counting(addresses: &'static [usize]) -> Clears {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_state = COUNT_ALLOCS.swap(ALLOCS_ON, Relaxed);
+        let saved_own = std::array::from_fn(|i| OWN[i].swap(0, Relaxed));
+        Clears {
+            saved_state,
+            saved_own,
+            addresses,
+            _guard: guard,
+        }
+    }
 
     impl Drop for Clears {
         fn drop(&mut self) {
+            COUNT_ALLOCS.store(self.saved_state, Relaxed);
+            for (counter, saved) in OWN.iter().zip(self.saved_own) {
+                counter.store(saved, Relaxed);
+            }
             for (place, bytes) in BIG_AT.iter().zip(&BIG_BYTES) {
-                if self.0.contains(&place.load(Relaxed)) {
+                if self.addresses.contains(&place.load(Relaxed)) {
                     bytes.store(0, Relaxed);
                     place.store(0, Relaxed);
                 }
             }
         }
+    }
+
+    #[test]
+    fn parse_diag_checks_utf16_matches_switch_value_on() {
+        for text in [
+            "",
+            "0",
+            "off",
+            "false",
+            "no",
+            "  \"0\"  ",
+            " \"OFF\" ",
+            "1",
+            "on",
+            "true",
+            "yes",
+            " \"1\" ",
+            "banana",
+            "\u{2003}\" FaLsE \"\u{3000}",
+            "\"\"",
+            "\"\"0\"\"",
+            "😀",
+        ] {
+            let units: Vec<_> = text.encode_utf16().collect();
+            assert_eq!(
+                parse_diag_checks_utf16(&units),
+                larp_core::switch::value_on("LARP_DIAG_CHECKS", Some(std::ffi::OsStr::new(text))),
+                "{text:?}"
+            );
+        }
+        assert!(!parse_diag_checks_utf16(&[0x0030, 0xD800]));
+    }
+
+    #[test]
+    fn first_alloc_reads_diag_checks() {
+        const CHILD: &str = "TEST_LARP_FIRST_ALLOC";
+        const SWITCH: &str = "LARP_DIAG_CHECKS";
+        if let Ok(expected) = std::env::var(CHILD) {
+            let enabled = expected == "on";
+            assert_eq!(COUNT_ALLOCS.load(Relaxed), ALLOCS_UNINIT);
+            let heap = Counting(At(OLD));
+            let layout = Layout::from_size_align(64 * MB, 8).unwrap();
+            // SAFETY: At supplies a sentinel never dereferenced and freed once with the same layout.
+            unsafe {
+                let at = heap.alloc(layout);
+                let bytes = (64 * MB) as u64;
+                let live = if enabled {
+                    [0, 0, 0, bytes, 0, 0, 0, 1]
+                } else {
+                    [0; 8]
+                };
+                assert_eq!(snapshot(&OWN), live);
+                assert_eq!(big_at(OLD), if enabled { vec![bytes] } else { vec![] });
+                heap.dealloc(at, layout);
+            }
+            assert_eq!(snapshot(&OWN), [0; 8]);
+            assert!(BIG_AT.iter().all(|slot| slot.load(Relaxed) == 0));
+            return;
+        }
+
+        for value in [None, Some("0"), Some("1")] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "copystat::tests::first_alloc_reads_diag_checks",
+                "--test-threads=1",
+            ])
+            .env(CHILD, if value == Some("1") { "on" } else { "off" })
+            .env_remove(SWITCH);
+            if let Some(value) = value {
+                cmd.env(SWITCH, value);
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed"),
+                "{SWITCH}={value:?}: {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_tracking_skips_alloc_and_realloc() {
+        let _clears = counting(&[OLD, NEW]);
+        COUNT_ALLOCS.store(ALLOCS_OFF, Relaxed);
+        let old = Layout::from_size_align(64 * MB, 8).unwrap();
+        // SAFETY: fake allocators return sentinel addresses that are never dereferenced.
+        unsafe {
+            let at = Counting(At(OLD)).alloc(old);
+            assert!(big_at(OLD).is_empty());
+            Counting(MovesAndReuses).realloc(at, old, 128 * MB);
+        }
+        assert!(big_at(OLD).is_empty());
+        assert!(big_at(NEW).is_empty());
     }
 
     /// Hands out `self.0` for every allocation.
@@ -1747,7 +1954,7 @@ mod tests {
     /// the table that entry lands.
     #[test]
     fn realloc_moving_keeps_a_reused_address() {
-        let _clears = Clears(&[OLD, NEW, FILLER]);
+        let _clears = counting(&[OLD, NEW, FILLER]);
         let filler = Layout::from_size_align(32 * MB, 8).unwrap();
         let old = Layout::from_size_align(64 * MB, 8).unwrap();
         // SAFETY: fake allocators; nothing is dereferenced.
@@ -1767,7 +1974,7 @@ mod tests {
     /// unchanged, and nothing is recorded for a new block.
     #[test]
     fn realloc_that_fails_keeps_the_old_entry() {
-        let _clears = Clears(&[FAIL_OLD, FAIL_NEW]);
+        let _clears = counting(&[FAIL_OLD, FAIL_NEW]);
         let old = Layout::from_size_align(64 * MB, 8).unwrap();
         // SAFETY: fake allocators; nothing is dereferenced.
         let failed = unsafe {

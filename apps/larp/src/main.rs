@@ -148,7 +148,7 @@ unsafe impl std::alloc::GlobalAlloc for TunedMiMalloc {
 #[global_allocator]
 static HEAP: TunedMiMalloc = TunedMiMalloc;
 
-/// In diagnostics builds every block of ours is counted on its way to
+/// With deep checks enabled, counting starts with the first allocation through
 /// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
 /// `diagnostics` feature selects it: other binaries and the tests, and a
 /// build that turns on just `larp-gpu/diagnostics` (feature unification

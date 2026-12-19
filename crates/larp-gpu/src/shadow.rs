@@ -1706,7 +1706,7 @@ pub(crate) fn take_snapshots() {
     }
     RACE[6].fetch_add(snaps.len() as u64, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
-    let _timed = Timed(std::time::Instant::now(), 9);
+    let _timed = crate::copystat::deep_checks().then(|| Timed(std::time::Instant::now(), 9));
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
     wide(copy_jobs(snaps));
@@ -1760,10 +1760,12 @@ fn locked<T>(m: &Mutex<T>, slot: usize) -> std::sync::MutexGuard<'_, T> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
+            let waiting = crate::copystat::deep_checks().then(std::time::Instant::now);
             let g = m.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
-            SNAP_STATS[slot].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if let Some(waiting) = waiting {
+                SNAP_STATS[slot].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = slot;
             g

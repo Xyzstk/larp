@@ -5080,7 +5080,7 @@ impl State {
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
-        {
+        if crate::copystat::deep_checks() {
             use std::hash::{Hash, Hasher};
             let mut key = std::collections::hash_map::DefaultHasher::new();
             (&self.target_handles, self.depth_handle).hash(&mut key);
@@ -6241,7 +6241,7 @@ impl State {
     ///   counted as barrier calls: an upper bound).
     #[cfg(feature = "diagnostics")]
     fn note_views(&mut self, list: &HostList, compute: bool, indirect: Option<Option<(u64, u64)>>) {
-        let (calls, ordering) = crate::barriers::epochs(list);
+        let Some((calls, ordering)) = crate::barriers::epochs(list) else { return };
         let id = list.id();
         let mut views = std::mem::take(&mut self.views);
         if views.list != id {
@@ -7835,7 +7835,9 @@ impl State {
                     match before {
                         Some(old) if carries(old) => {
                             #[cfg(feature = "diagnostics")]
-                            self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
+                            if crate::copystat::deep_checks() {
+                                self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
+                            }
                             let carried_entry = match Lasts::of(old) {
                                 Lasts::Counts if emptied => old | OWED,
                                 Lasts::Opening if opened => old | OWED,

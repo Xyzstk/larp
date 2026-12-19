@@ -1460,7 +1460,7 @@ fn report_taken(frames: f64, w: &[u64; counts::N]) {
     }
 }
 
-/// Diagnostics builds, for the taken
+/// With `LARP_DIAG_CHECKS`, for the taken
 /// ring members: their title bytes change only at their events. The CPU
 /// writes them only inside write locks (the instance rings, the rings of
 /// `gbuf_ring_create_rw_uav3_q`) or not at all after the creation (the
@@ -1499,6 +1499,9 @@ pub(crate) mod check {
     /// The taken ring member at `memory` holds the bytes of its last event:
     /// hashed now.
     pub(super) fn now(memory: usize) {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let Some((len, events)) =
             registry().get(&memory).filter(|b| b.taken && b.ring).map(|b| (b.len, b.write_locks + b.lock_uploads))
         else {
@@ -1517,6 +1520,9 @@ pub(crate) mod check {
     /// with no write lock open is hashed again and held against the hash of
     /// its last event. A lock or an event while hashing leaves it unjudged.
     pub(crate) fn sweep() {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let todo: Vec<(usize, usize, u64, u64)> = registry()
             .iter()
             .filter(|(_, b)| b.taken && b.ring)

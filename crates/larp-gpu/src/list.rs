@@ -450,7 +450,7 @@ fn with_state_on<R>(
     // Not null: `list` came from `host_list`, which maps it the same way.
     let this = thin::for_external(this);
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::copystat::deep_checks().then(std::time::Instant::now);
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     let out = state.with(|state| {
@@ -460,7 +460,9 @@ fn with_state_on<R>(
         f(list, state)
     });
     #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
+    if let Some(started) = started {
+        crate::copystat::recorded(started);
+    }
     out
 }
 
