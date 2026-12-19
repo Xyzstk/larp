@@ -220,7 +220,7 @@ def report(trace, top):
         print(f"\n{title}")
         print(" self ms/f  total ms/f    calls/f     max ms  P95 self ms  zone")
         keys = [key for key in trace.totals if key[0] == kind and (key[1] is not None) == lanes]
-        for key in sorted(keys, key=lambda k: sort_key(trace, k))[:top]:
+        for key in heapq.nsmallest(top, keys, key=lambda k: sort_key(trace, k)):
             row = trace.totals[key]
             p95 = percentile(sorted(trace.samples[key]), 95, trace.seen) / NS_PER_MS
             print(f"{trace.mean(key):10.4f} {row.total_ns / NS_PER_MS / trace.frames:11.4f} "
