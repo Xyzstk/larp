@@ -263,6 +263,121 @@ fn root_cost_counts_constants_tables_and_views_per_stage() {
 }
 
 #[test]
+fn descriptor_ranges_are_bound_after_vector_growth() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    let range = |slot| D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: slot,
+        RegisterSpace: 0,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    };
+    let table = |visibility| D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: std::ptr::null(),
+            },
+        },
+        ShaderVisibility: visibility,
+    };
+
+    // Force a vector reallocation before binding any pointers.
+    let mut ranges = Vec::with_capacity(1);
+    ranges.push(range(2));
+    ranges.push(range(5));
+    ranges.push(range(7));
+    let mut params = vec![
+        table(D3D12_SHADER_VISIBILITY_ALL),
+        super::user_data_param(4, D3D12_SHADER_VISIBILITY_VERTEX),
+        table(D3D12_SHADER_VISIBILITY_PIXEL),
+        table(D3D12_SHADER_VISIBILITY_MESH),
+    ];
+
+    assert!(super::bind_descriptor_ranges(&mut params, &ranges));
+    for (param_index, range_index, slot) in [(0, 0, 2), (2, 1, 5), (3, 2, 7)] {
+        // SAFETY: the parameter type is a descriptor table.
+        let table = unsafe { params[param_index].Anonymous.DescriptorTable };
+        assert_eq!(table.NumDescriptorRanges, 1);
+        assert_eq!(table.pDescriptorRanges, &ranges[range_index] as *const _);
+        // SAFETY: the pointer was bound to this live range vector above.
+        assert_eq!(
+            unsafe { (*table.pDescriptorRanges).BaseShaderRegister },
+            slot
+        );
+    }
+
+    let mut missing = [table(D3D12_SHADER_VISIBILITY_ALL)];
+    assert!(!super::bind_descriptor_ranges(&mut missing, &[]));
+    let mut extra = [super::user_data_param(4, D3D12_SHADER_VISIBILITY_ALL)];
+    assert!(!super::bind_descriptor_ranges(&mut extra, &ranges[..1]));
+}
+
+/// Microbenchmark for per-range Box storage versus one contiguous range array.
+/// Run with cargo test --release --locked -p larp-gpu --lib pipeline::host::tests::descriptor_range_storage_throughput -- --ignored --nocapture.
+#[test]
+#[ignore = "microbenchmark; compare per-range allocations with contiguous storage"]
+fn descriptor_range_storage_throughput() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    let range = |slot| D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: slot,
+        RegisterSpace: 0,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    };
+    let table = |pointer| D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: pointer,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+
+    const ITERATIONS: usize = 20_000;
+    for count in [1usize, 4, 8, 16, 32] {
+        let start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+            let mut params = Vec::with_capacity(count);
+            for slot in 0..count {
+                ranges.push(Box::new(range(slot as u32)));
+                let pointer = &**ranges.last().expect("just pushed") as *const _;
+                params.push(table(pointer));
+            }
+            black_box((ranges, params));
+        }
+        let boxed_ns = start.elapsed().as_nanos() / ITERATIONS as u128;
+
+        let start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let mut ranges = Vec::new();
+            let mut params = Vec::with_capacity(count);
+            for slot in 0..count {
+                ranges.push(range(slot as u32));
+                params.push(table(std::ptr::null()));
+            }
+            assert!(super::bind_descriptor_ranges(&mut params, &ranges));
+            black_box((ranges, params));
+        }
+        let contiguous_ns = start.elapsed().as_nanos() / ITERATIONS as u128;
+        println!(
+            "{count} ranges: boxed={boxed_ns} ns/build ({count} Box allocations); contiguous={contiguous_ns} ns/build (growing range Vec)"
+        );
+    }
+}
+
+#[test]
 fn user_data_param_targets_user_data_space_b0_with_stage_visibility() {
     use windows::Win32::Graphics::Direct3D12::*;
 
