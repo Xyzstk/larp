@@ -1,5 +1,6 @@
-//! Host copies of memory the GPU owns outside the title's alias pool
-//! (`crate::shadow`'s owned copies), placed in heaps shared by many.
+//! Host copies used by the GPU outside the title's alias pool: GPU-owned
+//! shadow copies (`crate::shadow`) and CPU-visible mirrored copies, placed
+//! in separate heaps shared by many.
 //!
 //! Each such copy was a committed buffer of its own. Making one is a call
 //! into the kernel, 1 to 3 ms on an RTX 5060, on the title's render thread
@@ -64,7 +65,13 @@ struct Counts {
     reserved: AtomicU64,
 }
 
-static COUNTS: Counts = Counts {
+static DEFAULT_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+    reserved: AtomicU64::new(0),
+};
+
+static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
     reserved: AtomicU64::new(0),
@@ -248,26 +255,79 @@ fn place_in<H: Clone>(
     result
 }
 
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
-    counts: &COUNTS,
+static DEFAULT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &DEFAULT_COUNTS,
     now: None,
 });
 
-/// A heap and an offset in it, never placed before, for a buffer of
-/// `size` bytes, and the place to keep with the copy; `None` for a copy to
+static SHARED_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &SHARED_COUNTS,
+    now: None,
+});
+
+/// A device-local heap and an offset in it, never placed before, for a buffer
+/// of `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_in(&SLABS, size, make)
+    place_in(&DEFAULT_SLABS, size, make_default)
 }
 
-fn make() -> Option<ID3D12Heap> {
-    let host = crate::host::host()?;
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: D3D12_HEAP_PROPERTIES {
+/// A CPU-visible `WRITE_BACK` L0 heap and an offset in it, never placed before,
+/// for a mirrored buffer of `size` bytes; `None` to commit on its own.
+pub(crate) fn place_shared(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    place_in(&SHARED_SLABS, size, make_shared)
+}
+
+fn make_default() -> Option<ID3D12Heap> {
+    make_heap(
+        D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         },
+        crate::residency::Priority::Elevated,
+        &DEFAULT_COUNTS,
+        &DEFAULT_SAID,
+        "host copies of memory the GPU owns",
+    )
+}
+
+fn make_shared() -> Option<ID3D12Heap> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+    };
+    let reservation = crate::admission::begin_committed_buffer(crate::hostmem::Place::Pc, HEAP)?;
+    let heap = make_heap(
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        crate::residency::Priority::Low,
+        &SHARED_COUNTS,
+        &SHARED_SAID,
+        "host copies of mirrored buffers (shared)",
+    )?;
+    reservation.commit();
+    Some(heap)
+}
+
+/// Per pool: whether a refused heap was logged already, so each pool says so
+/// once.
+static DEFAULT_SAID: std::sync::Once = std::sync::Once::new();
+static SHARED_SAID: std::sync::Once = std::sync::Once::new();
+
+fn make_heap(
+    properties: D3D12_HEAP_PROPERTIES,
+    priority: crate::residency::Priority,
+    counts: &Counts,
+    said: &'static std::sync::Once,
+    label: &'static str,
+) -> Option<ID3D12Heap> {
+    let host = crate::host::host()?;
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: properties,
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
@@ -275,18 +335,18 @@ fn make() -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
+        said.call_once(|| {
+            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in ({label}): each is made on its own (said once)")
         });
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    crate::residency::set_heap(&host.device, &heap, priority);
+    crate::host::name(&heap, || label.to_owned());
     tracing::debug!(
-        live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
-        "host copies: a heap made for copies of memory the GPU owns"
+        live_mb = counts.live.load(Relaxed) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        "host copies: a heap made ({label})"
     );
     Some(heap)
 }
@@ -872,5 +932,309 @@ mod tests {
         assert_eq!(c.reserved.load(Relaxed), 0);
         assert_eq!(c.kept.load(Relaxed), 0);
         assert_eq!(c.live.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn default_and_shared_pool_accounting_is_independent() {
+        let default_wired = DEFAULT_SLABS.lock().unwrap().counts;
+        let shared_wired = SHARED_SLABS.lock().unwrap().counts;
+        assert!(std::ptr::eq(default_wired, &DEFAULT_COUNTS));
+        assert!(std::ptr::eq(shared_wired, &SHARED_COUNTS));
+        assert!(!std::ptr::eq(default_wired, shared_wired));
+
+        let default_counts = counts();
+        let shared_counts = counts();
+        assert!(!std::ptr::eq(default_counts, shared_counts));
+        let default_slabs = Mutex::new(Slabs::<u32> {
+            counts: default_counts,
+            now: None,
+        });
+        let shared_slabs = Mutex::new(Slabs::<u32> {
+            counts: shared_counts,
+            now: None,
+        });
+
+        let default_a = place_in(&default_slabs, ALIGN, || Some(11)).unwrap();
+        let default_b = place_in(&default_slabs, ALIGN, || Some(11)).unwrap();
+        let shared_a = place_in(&shared_slabs, ALIGN, || Some(77)).unwrap();
+        assert_eq!((default_a.0, default_a.1), (11, 0));
+        assert_eq!((default_b.0, default_b.1), (11, ALIGN));
+        assert_eq!((shared_a.0, shared_a.1), (77, 0));
+        assert_eq!(default_counts.live.load(Relaxed), 2 * ALIGN);
+        assert_eq!(shared_counts.live.load(Relaxed), ALIGN);
+        assert_eq!(default_counts.kept.load(Relaxed), HEAP);
+        assert_eq!(shared_counts.kept.load(Relaxed), HEAP);
+        assert_eq!(default_counts.reserved.load(Relaxed), 0);
+        assert_eq!(shared_counts.reserved.load(Relaxed), 0);
+
+        drop((default_a, default_b, shared_a));
+        let default_now = default_slabs.lock().unwrap().now.take();
+        let shared_now = shared_slabs.lock().unwrap().now.take();
+        drop((default_now, shared_now));
+        assert_eq!(default_counts.live.load(Relaxed), 0);
+        assert_eq!(shared_counts.live.load(Relaxed), 0);
+        assert_eq!(default_counts.kept.load(Relaxed), 0);
+        assert_eq!(shared_counts.kept.load(Relaxed), 0);
+    }
+
+    /// The debug layer's stored messages of severity warning or worse, as
+    /// text; the queue is emptied.
+    fn warnings_or_worse(queue: &windows::Win32::Graphics::Direct3D12::ID3D12InfoQueue) -> Vec<String> {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_MESSAGE, D3D12_MESSAGE_SEVERITY_WARNING};
+        let mut said = Vec::new();
+        // SAFETY: each message is read into a buffer of the size the queue
+        // reports, then the queue is emptied.
+        unsafe {
+            for i in 0..queue.GetNumStoredMessages() {
+                let mut size = 0;
+                if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                    continue;
+                }
+                let mut buffer = vec![0u64; size.div_ceil(8)];
+                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if queue.GetMessage(i, Some(message), &mut size).is_ok() {
+                    let m = &*message;
+                    if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                        let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                        said.push(format!("{}: {}", m.Severity.0, String::from_utf8_lossy(text).trim_end_matches('\0')));
+                    }
+                }
+            }
+            queue.ClearStoredMessages();
+        }
+        said
+    }
+
+    /// Copies placed in both pools, as `crate::shadow` places them
+    /// (`owned_copy`: a device-local unordered-access buffer;
+    /// `mirrored`: a mapped `WRITE_BACK` L0 buffer), held by their heaps,
+    /// past more than one heap each, then let go out of order: the debug
+    /// layer says nothing. Run alone: the host is made with the debug layer
+    /// on, and the pools' counts are the process's.
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools); run alone"]
+    fn placed_copies_of_both_pools_draw_no_debug_layer_message() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+        use windows::core::Interface;
+        // SAFETY: set before the host is made, on the one test thread that uses it.
+        unsafe { std::env::set_var("LARP_D3D12_DEBUG", "1") };
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping placed_copies_of_both_pools_draw_no_debug_layer_message: no D3D12 host available");
+            return;
+        };
+        let Ok(queue) = host.device.cast::<windows::Win32::Graphics::Direct3D12::ID3D12InfoQueue>() else {
+            eprintln!(
+                "skipping placed_copies_of_both_pools_draw_no_debug_layer_message: ID3D12InfoQueue unavailable (D3D12 Debug Layer / Graphics Tools not enabled)"
+            );
+            return;
+        };
+        let _ = warnings_or_worse(&queue);
+        let sizes = [ALIGN, 300 << 10, LARGEST, 5 << 10, 700 << 10];
+        let (mut default_heaps, mut shared_heaps) = (Vec::new(), Vec::new());
+        let mut copies: Vec<(ID3D12Resource, Placed)> = Vec::new();
+        for i in 0..48 {
+            let size = sizes[i % sizes.len()];
+            let (heap, offset, placed) = place(size).expect("a default heap");
+            let buffer = host.uav_buffer_from(&heap, offset, size).expect("a placed buffer");
+            assert!(crate::poolheap::hold(&buffer, &heap));
+            if !default_heaps.iter().any(|h: &ID3D12Heap| h.as_raw() == heap.as_raw()) {
+                default_heaps.push(heap.clone());
+            }
+            copies.push((buffer, placed));
+
+            let (heap, offset, placed) = place_shared(size).expect("a shared heap");
+            let (buffer, data) = host.shared_buffer_from(&heap, offset, size).expect("a placed mapped buffer");
+            assert!(crate::poolheap::hold(&buffer, &heap));
+            // SAFETY: the mapping covers `size` bytes; a heap's range is
+            // zeroed when made and never placed twice.
+            unsafe {
+                assert_eq!(*data, 0, "a fresh range starts zeroed");
+                std::ptr::write_bytes(data, i as u8 + 1, size as usize);
+                assert_eq!(*data.add(size as usize - 1), i as u8 + 1);
+            }
+            if !shared_heaps.iter().any(|h: &ID3D12Heap| h.as_raw() == heap.as_raw()) {
+                shared_heaps.push(heap.clone());
+            }
+            copies.push((buffer, placed));
+        }
+        assert!(default_heaps.len() > 1, "the copies did not pass one default heap");
+        assert!(shared_heaps.len() > 1, "the copies did not pass one shared heap");
+        // The heaps live on only in the copies that hold them.
+        drop(default_heaps);
+        drop(shared_heaps);
+        assert_eq!(warnings_or_worse(&queue), Vec::<String>::new(), "placing");
+        // Out of order: every third, then the rest from the back.
+        let mut rest = Vec::new();
+        for (i, copy) in copies.into_iter().enumerate() {
+            if i % 3 == 0 {
+                drop(copy);
+            } else {
+                rest.push(copy);
+            }
+        }
+        while let Some(copy) = rest.pop() {
+            drop(copy);
+        }
+        assert_eq!(warnings_or_worse(&queue), Vec::<String>::new(), "letting go");
+        // Small mirrored buffers allocated before and after an older copy retires
+        // must each receive a fresh zeroed range and never alias or contaminate.
+        let (heap_a, off_a, placed_a) = place_shared(ALIGN).expect("mirrored A");
+        let (buf_a, ptr_a) = host.shared_buffer_from(&heap_a, off_a, ALIGN).expect("mapped A");
+        assert!(crate::poolheap::hold(&buf_a, &heap_a));
+        // SAFETY: `ptr_a` maps `ALIGN` bytes of a newly placed range.
+        let slice_a = unsafe { std::slice::from_raw_parts_mut(ptr_a, ALIGN as usize) };
+        assert!(slice_a.iter().all(|&b| b == 0), "mirrored A must start zeroed");
+        slice_a.fill(0xA5);
+
+        // Allocate B while A is still live (simulating before GPU retirement).
+        let (heap_b, off_b, placed_b) = place_shared(ALIGN).expect("mirrored B");
+        let (buf_b, ptr_b) = host.shared_buffer_from(&heap_b, off_b, ALIGN).expect("mapped B");
+        assert!(crate::poolheap::hold(&buf_b, &heap_b));
+        if heap_a.as_raw() == heap_b.as_raw() {
+            assert_ne!(off_a, off_b, "concurrent mirrored buffers must not share an offset");
+        }
+        // SAFETY: `ptr_b` maps `ALIGN` bytes of a distinct range.
+        let slice_b = unsafe { std::slice::from_raw_parts_mut(ptr_b, ALIGN as usize) };
+        assert!(slice_b.iter().all(|&b| b == 0), "mirrored B must start zeroed");
+        slice_b.fill(0x5A);
+        assert!(slice_a.iter().all(|&b| b == 0xA5), "writing B must not affect A");
+
+        // Retire A, then allocate C and verify fresh zeroed memory and B intact.
+        drop((buf_a, placed_a, heap_a));
+        assert!(slice_b.iter().all(|&b| b == 0x5A), "retiring A must not affect B");
+
+        let (heap_c, off_c, placed_c) = place_shared(ALIGN).expect("mirrored C");
+        let (buf_c, ptr_c) = host.shared_buffer_from(&heap_c, off_c, ALIGN).expect("mapped C");
+        assert!(crate::poolheap::hold(&buf_c, &heap_c));
+        if heap_b.as_raw() == heap_c.as_raw() {
+            assert_ne!(off_b, off_c, "post-retire mirrored C must not share B's offset");
+        }
+        // SAFETY: `ptr_c` maps `ALIGN` bytes of a fresh range.
+        let slice_c = unsafe { std::slice::from_raw_parts_mut(ptr_c, ALIGN as usize) };
+        assert!(slice_c.iter().all(|&b| b == 0), "mirrored C must start zeroed");
+        slice_c.fill(0x3C);
+        assert!(slice_b.iter().all(|&b| b == 0x5A), "writing C must not affect B");
+        assert!(slice_c.iter().all(|&b| b == 0x3C));
+
+        drop((buf_b, placed_b, heap_b));
+        drop((buf_c, placed_c, heap_c));
+        assert_eq!(warnings_or_worse(&queue), Vec::<String>::new(), "mirrored lifecycle");
+        // SAFETY: the device made above.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        // The control, last: a placement off 64 KiB, which the layer reports.
+        let (heap, offset, _placed) = place(ALIGN).expect("a default heap");
+        assert!(host.uav_buffer_from(&heap, offset + 256, ALIGN).is_none());
+        assert!(!warnings_or_worse(&queue).is_empty(), "the debug layer is not on: the test told nothing");
+    }
+
+    /// Measures 210 mirrored-buffer allocations against the committed fallback.
+    /// Run alone on a D3D12 device:
+    /// cargo test --locked --offline -p larp-gpu --lib mirrored_shared_slab_allocation_benchmark -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "manual D3D12 allocation benchmark; run alone on the target GPU"]
+    fn mirrored_shared_slab_allocation_benchmark() {
+        use std::time::Instant;
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping mirrored shared-slab benchmark: no D3D12 host");
+            return;
+        };
+        let Some((heap, offset, placed)) = place_shared(ALIGN) else {
+            eprintln!("skipping mirrored shared-slab benchmark: WRITE_BACK L0 heaps unavailable");
+            return;
+        };
+        let Some((buffer, _data)) = host.shared_buffer_from(&heap, offset, ALIGN) else {
+            let retired = SHARED_SLABS.lock().unwrap_or_else(|e| e.into_inner()).now.take();
+            drop(retired);
+            eprintln!("skipping mirrored shared-slab benchmark: placed WRITE_BACK buffer unavailable");
+            return;
+        };
+        if !crate::poolheap::hold(&buffer, &heap) {
+            // SAFETY: this test is the sole owner of the mapping and no CPU access follows.
+            unsafe { buffer.Unmap(0, None) };
+            drop((buffer, placed));
+            let retired = SHARED_SLABS.lock().unwrap_or_else(|e| e.into_inner()).now.take();
+            drop(retired);
+            eprintln!("skipping mirrored shared-slab benchmark: could not retain test heap");
+            return;
+        }
+        // SAFETY: this test is the sole owner of the mapping and no CPU access follows.
+        unsafe { buffer.Unmap(0, None) };
+        drop((buffer, placed));
+        let retired = SHARED_SLABS.lock().unwrap_or_else(|e| e.into_inner()).now.take();
+        drop(retired);
+
+        let (warm, _data) = host
+            .shared_buffer(crate::hostmem::Pool::Copies, ALIGN)
+            .expect("committed warm-up buffer");
+        // SAFETY: this test is the sole owner of the mapping and no CPU access follows.
+        unsafe { warm.Unmap(0, None) };
+        drop(warm);
+
+        const COUNT: usize = 210;
+        const ROUNDS: usize = 5;
+        for size in [ALIGN, 256 << 10] {
+            let mut committed_us = Vec::with_capacity(ROUNDS);
+            let mut placed_us = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                let measure_committed = || {
+                    let mut buffers = Vec::with_capacity(COUNT);
+                    let started = Instant::now();
+                    for _ in 0..COUNT {
+                        let (buffer, _data) = host
+                            .shared_buffer(crate::hostmem::Pool::Copies, size)
+                            .expect("committed mirrored buffer");
+                        buffers.push(buffer);
+                    }
+                    let elapsed = started.elapsed().as_micros();
+                    for buffer in buffers {
+                        // SAFETY: each resource was mapped by shared_buffer and is no longer accessed.
+                        unsafe { buffer.Unmap(0, None) };
+                    }
+                    elapsed
+                };
+                let measure_placed = || {
+                    let mut buffers = Vec::with_capacity(COUNT);
+                    let started = Instant::now();
+                    for _ in 0..COUNT {
+                        let (heap, offset, placed) =
+                            place_shared(size).expect("shared-slab placement");
+                        let (buffer, _data) = host
+                            .shared_buffer_from(&heap, offset, size)
+                            .expect("placed mirrored buffer");
+                        assert!(crate::poolheap::hold(&buffer, &heap));
+                        crate::host::note_buffer("shared", &buffer, size);
+                        buffers.push((buffer, placed));
+                    }
+                    let elapsed = started.elapsed().as_micros();
+                    for (buffer, placed) in buffers {
+                        // SAFETY: each resource was mapped by shared_buffer_from and is no longer accessed.
+                        unsafe { buffer.Unmap(0, None) };
+                        drop((buffer, placed));
+                    }
+                    let retired = SHARED_SLABS.lock().unwrap_or_else(|e| e.into_inner()).now.take();
+                    drop(retired);
+                    assert_eq!(SHARED_COUNTS.live.load(Relaxed), 0);
+                    assert_eq!(SHARED_COUNTS.kept.load(Relaxed), 0);
+                    assert_eq!(SHARED_COUNTS.reserved.load(Relaxed), 0);
+                    elapsed
+                };
+                if round % 2 == 0 {
+                    committed_us.push(measure_committed());
+                    placed_us.push(measure_placed());
+                } else {
+                    placed_us.push(measure_placed());
+                    committed_us.push(measure_committed());
+                }
+            }
+            committed_us.sort_unstable();
+            placed_us.sort_unstable();
+            let committed = committed_us[ROUNDS / 2];
+            let placed = placed_us[ROUNDS / 2].max(1);
+            println!(
+                "mirrored buffers: {COUNT} x {size} bytes; committed median {committed} us, shared-slab median {placed} us, speedup {:.2}x",
+                committed as f64 / placed as f64,
+            );
+        }
     }
 }
