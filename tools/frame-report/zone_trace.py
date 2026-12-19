@@ -81,7 +81,7 @@ def atoms(record, thread_names=None):
 
 
 class Trace:
-    def __init__(self, path, hitches=0):
+    def __init__(self, path, hitches=0, *, collect_samples=True):
         self.times = []
         self.samples = defaultdict(list)
         self.worst = []
@@ -127,7 +127,7 @@ class Trace:
                         # Includes late deltas and frames missed by the file writer.
                         self.totals = atoms(record, self.thread_names)
                     elif record["kind"] == "frame":
-                        self._frame(record, number, hitches)
+                        self._frame(record, number, hitches, collect_samples)
                     else:
                         raise ValueError("unknown record kind")
                 except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
@@ -135,7 +135,7 @@ class Trace:
         if not self.frames:
             raise ValueError(f"{path}: no presented frames")
 
-    def _frame(self, record, number, hitches):
+    def _frame(self, record, number, hitches, collect_samples):
         frame_number = record["frame"]
         if type(frame_number) is not int or frame_number < 1:
             raise ValueError("invalid frame number")
@@ -153,7 +153,8 @@ class Trace:
         self.frames = self.seen
         for key, row in parsed_atoms.items():
             self.totals[key].add(vars(row))
-            self.samples[key].append(row.self_ns)
+            if collect_samples:
+                self.samples[key].append(row.self_ns)
         if ms is None:  # The first present has no previous present to time.
             return
         self.times.append(ms)
@@ -272,7 +273,7 @@ def main(argv=None):
         parser.error("use positive --top and nonnegative --hitches with a single trace")
     try:
         if args.compare:
-            compare(*(Trace(path) for path in args.compare))
+            compare(*(Trace(path, collect_samples=False) for path in args.compare))
         else:
             report(Trace(args.trace, args.hitches), args.top)
     except (ValueError, OSError) as error:
