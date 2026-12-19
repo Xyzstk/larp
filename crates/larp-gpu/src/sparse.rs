@@ -117,7 +117,7 @@ impl Class {
 /// it: the owner and every [`Span`] of it.
 pub(crate) struct Sparse {
     id: u64,
-    resource: ID3D12Resource,
+    resource: Option<ID3D12Resource>,
     width: u64,
     /// A chunk's bytes: whole tiles.
     chunk: u64,
@@ -429,12 +429,12 @@ impl Sparse {
         };
         BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
         RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
-        Some(Arc::new(Sparse { id, resource, width, chunk, class }))
+        Some(Arc::new(Sparse { id, resource: Some(resource), width, chunk, class }))
     }
 
     /// The buffer (its width the size asked for, on its chunk).
     pub(crate) fn resource(&self) -> &ID3D12Resource {
-        &self.resource
+        self.resource.as_ref().expect("only taken during drop")
     }
 
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
@@ -626,7 +626,9 @@ impl Drop for Sparse {
         };
         // (a submission running now may have used it)
         if let Some(resource) = ended {
-            crate::host::retire(resource);
+            // Admission may run before field destructors release our own reference.
+            drop(self.resource.take());
+            crate::host::retire_reference(resource);
         }
     }
 }

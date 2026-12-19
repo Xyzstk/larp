@@ -1009,7 +1009,7 @@ fn release(kind: Kind, heap: Heap) {
         // List holds protect individual pieces through completion. The idle
         // timer and budget only select spares. Every Brief heap goes through
         // the submission gate outside POOLS, since retire can drop inline.
-        crate::host::retire(released);
+        crate::host::retire_release(HEAP as usize, released);
     }
 }
 

@@ -489,6 +489,46 @@ pub(crate) struct Twin {
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
+fn transfer_bytes(width: u64) -> u64 {
+    width.checked_next_multiple_of(KIB_64).unwrap_or(u64::MAX)
+}
+
+impl Twin {
+    fn retire(self: std::sync::Arc<Self>) {
+        let entries = 1 + usize::from(self.plane.is_some()) + usize::from(self.through.is_some());
+        crate::host::retire_release_payload(entries, 0, self);
+    }
+}
+
+impl crate::host::ReleasePayload for std::sync::Arc<Twin> {
+    fn gives_back(&mut self) -> crate::host::GivesBack {
+        use crate::host::GivesBack;
+        if std::sync::Arc::strong_count(self) != 1 {
+            return GivesBack::Nothing;
+        }
+        let mut bytes = 0u64;
+        let mut entries = 0;
+        for texture in std::iter::once(&self.colour).chain(&self.plane) {
+            if let Some(size) = texture.release_bytes() {
+                bytes = bytes.saturating_add(size);
+                entries += 1;
+            }
+        }
+        if let Some(buffer) = &self.through {
+            if crate::host::references(buffer) == 1 {
+                // SAFETY: the twin owns this live stencil transfer buffer.
+                bytes = bytes.saturating_add(transfer_bytes(unsafe { buffer.GetDesc() }.Width));
+                entries += 1;
+            }
+        }
+        if entries == 0 {
+            GivesBack::Nothing
+        } else {
+            GivesBack::Remaining { entries, bytes: bytes as usize }
+        }
+    }
+}
+
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -1416,7 +1456,9 @@ pub(crate) struct HostTexture {
     layouts: std::sync::Mutex<Layouts>,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
-    /// The bytes the host gives it.
+    /// Allocation size, including textures counted by the handle census.
+    allocation_bytes: u64,
+    /// Bytes counted here, excluding handle textures.
     bytes: u64,
     /// The host texture's resource flags, as made (a description never
     /// changes): what the list's moves and [`HostTexture::title_written`]
@@ -2253,7 +2295,7 @@ pub(crate) fn census() -> Census {
                     if let Some(through) = &t.through {
                         // As `crate::hostmem` counts a buffer.
                         // SAFETY: a plain query of a live resource.
-                        let bytes = unsafe { through.GetDesc() }.Width.next_multiple_of(KIB_64);
+                        let bytes = transfer_bytes(unsafe { through.GetDesc() }.Width);
                         all_bytes += bytes;
                         c.twins[4] += 1;
                         c.twins[5] += bytes;
@@ -2333,6 +2375,7 @@ impl HostTexture {
             shape: shape_of(&texture, &desc),
             pooled: crate::poolheap::pooled(&texture),
             texture,
+            allocation_bytes: bytes,
             bytes,
             flags: desc.Flags.0 as u32,
             format: u32::try_from(desc.Format.0).unwrap_or(0),
@@ -2358,12 +2401,10 @@ impl HostTexture {
     /// (`crate::mips`): the handle's own texture, which rests in `rest`
     /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
     /// handle's texture (`crate::texevents`), not here.
-    fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut own = HostTexture::own(texture, rest);
-        HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
-        own.bytes = 0;
-        own
+    fn at_handle(mut self) -> HostTexture {
+        HOST_TEXTURES[1].fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        self.bytes = 0;
+        self
     }
 
     /// The state it rests in, if it is a texture of the layer's own
@@ -2466,6 +2507,24 @@ impl HostTexture {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn take_list_write(&self) -> bool {
         self.list_wrote.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl HostTexture {
+    fn release_bytes(self: &std::sync::Arc<Self>) -> Option<u64> {
+        (std::sync::Arc::strong_count(self) == 1).then_some(self.allocation_bytes)
+    }
+
+    /// Keep the host copy through completion, charging only its last owner.
+    pub(crate) fn retire(self: std::sync::Arc<Self>) {
+        crate::host::retire_release_payload(1, 0, self);
+    }
+}
+
+impl crate::host::ReleasePayload for std::sync::Arc<HostTexture> {
+    fn gives_back(&mut self) -> crate::host::GivesBack {
+        use crate::host::GivesBack;
+        self.release_bytes().map_or(GivesBack::Nothing, |bytes| GivesBack::Bytes(bytes as usize))
     }
 }
 
@@ -3210,9 +3269,9 @@ impl Drop for Resource {
             if let Some(probe) = copyback_tests::BEFORE_TEXTURE_RETIRE.take() {
                 probe();
             }
-            crate::host::retire(host);
+            host.retire();
             if let Some(twin) = twin {
-                crate::host::retire(twin);
+                twin.retire();
             }
         }
         if let Backing::Address(at) = self.backing {
@@ -3517,7 +3576,7 @@ fn at_handle(
         visible_nodes: 1,
     };
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
-    let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
+    let host = std::sync::Arc::new(HostTexture::own(texture, rest).at_handle());
     *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
@@ -4226,6 +4285,7 @@ pub(crate) mod copyback_tests {
             texture: resource_interface(),
             layouts: std::sync::Mutex::new(Layouts::new(0)),
             shape: [1; 3],
+            allocation_bytes: 0,
             bytes: 0,
             flags: 0,
             format: 0,
@@ -4238,6 +4298,45 @@ pub(crate) mod copyback_tests {
             rest: None,
             pooled: false,
         })
+    }
+
+    #[test]
+    fn reaper_handle_texture_charges_only_the_last_owner() {
+        use crate::host::{GivesBack, ReleasePayload};
+        const SIZE: u64 = 128 << 20;
+        let mut texture = Arc::into_inner(host_texture()).expect("fresh fixture");
+        HOST_TEXTURES[1].fetch_add(SIZE, std::sync::atomic::Ordering::Relaxed);
+        texture.bytes = SIZE;
+        texture.allocation_bytes = SIZE;
+        let mut handle = Arc::new(texture.at_handle());
+        assert_eq!(handle.bytes, 0);
+        let recording = handle.clone();
+        assert!(matches!(handle.gives_back(), GivesBack::Nothing));
+        drop(recording);
+        assert!(matches!(handle.gives_back(), GivesBack::Bytes(n) if n == SIZE as usize));
+    }
+
+    #[test]
+    fn reaper_twin_counts_only_exclusive_planes() {
+        use crate::host::{GivesBack, ReleasePayload};
+        let colour = host_texture();
+        let mut plane = host_texture();
+        Arc::get_mut(&mut plane).expect("fresh fixture").allocation_bytes = 8 << 20;
+        TWINS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut twin = Arc::new(Twin {
+            colour: colour.clone(),
+            through: None,
+            through_rows: Box::default(),
+            plane: Some(plane),
+            #[cfg(feature = "diagnostics")]
+            asked: Default::default(),
+        });
+        let recording = twin.clone();
+        assert!(matches!(twin.gives_back(), GivesBack::Nothing));
+        drop(recording);
+        assert!(matches!(twin.gives_back(), GivesBack::Remaining { entries: 1, bytes: 8388608 }));
+        assert_eq!(transfer_bytes(65537), 131072);
+        assert_eq!(transfer_bytes(u64::MAX), u64::MAX);
     }
 
     #[test]

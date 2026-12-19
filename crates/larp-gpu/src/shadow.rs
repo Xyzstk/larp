@@ -2508,9 +2508,23 @@ fn let_go_idle_from<T: SweepCopy, F: Fn(&T) -> bool>(
 /// thread waits for, so the reaper does it; charged whole, whoever else holds
 /// the copy.
 fn retire_copy(shadow: Arc<Shadow>) {
-    let card = shadow.card.as_ref().map_or(0, |card| card.size);
-    let bytes = usize::try_from(shadow.len.saturating_add(card)).unwrap_or(usize::MAX);
-    crate::host::retire_release(bytes, shadow);
+    crate::host::retire_release(retained_bytes(&shadow) as usize, shadow);
+}
+
+fn retained_bytes(shadow: &Shadow) -> u64 {
+    if let Some(lines) = &shadow.lines {
+        // All shifted views share this heap.
+        return lines.bytes.saturating_add(LEAD);
+    }
+    if let Some(card) = &shadow.card {
+        // Charge staging and device buffers plus room for the optional hashes.
+        // Another owner can still create them before the last reference goes.
+        return card.size.saturating_mul(2).saturating_add(card_hash_bytes(card.size));
+    }
+    if shadow.window && !shadow.owned {
+        return shadow.len;
+    }
+    shadow.len.checked_next_multiple_of(1 << 16).unwrap_or(u64::MAX)
 }
 
 fn retire_idle(gone: Vec<Arc<Shadow>>) {
@@ -2520,7 +2534,7 @@ fn retire_idle(gone: Vec<Arc<Shadow>>) {
     });
     LET_GO[0].fetch_add(went as u64, Ordering::Relaxed);
     LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
-    batch_shadow_chunks(gone, |s| s.len, |bytes, batch| {
+    batch_shadow_chunks(gone, |s| retained_bytes(s), |bytes, batch| {
         crate::host::retire_release_many(batch.len(), bytes, batch);
     });
 }

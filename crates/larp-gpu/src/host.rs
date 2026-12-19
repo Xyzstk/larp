@@ -2767,9 +2767,9 @@ struct ReleaseEntry {
     object: Box<dyn ReleasePayload>,
 }
 
-// Keep one completion stamp per group. Only move a bounded prefix when
-// admission is partial, leaving the original allocation with the inline tail.
-trait ReleasePayload: Send {
+/// Keep one completion stamp per group. Only move a bounded prefix when
+/// admission is partial, leaving the original allocation with the inline tail.
+pub(crate) trait ReleasePayload: Send {
     fn take_prefix(&mut self, _count: usize) -> Option<Box<dyn ReleasePayload>> {
         None
     }
@@ -2782,7 +2782,7 @@ trait ReleasePayload: Send {
 }
 
 /// What dropping a [`ReleasePayload`] gives back.
-enum GivesBack {
+pub(crate) enum GivesBack {
     /// The bytes it was retired with.
     AsRetired,
     /// Nothing: others hold the object too, and the drop counts one down.
@@ -3034,7 +3034,8 @@ pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usiz
     retire_release_payload(object.len(), bytes, object.into_iter());
 }
 
-fn retire_release_payload(entries: usize, bytes: usize, object: impl ReleasePayload + 'static) {
+/// Defer a payload whose ownership can change before completion.
+pub(crate) fn retire_release_payload(entries: usize, bytes: usize, object: impl ReleasePayload + 'static) {
     let entries = entries.max(1);
     #[cfg(test)]
     run_retire_entry_hook();
@@ -16073,7 +16074,7 @@ impl Host {
             if u.own_buffer {
                 retire_reference(u.buffer);
             }
-            retire(u.host);
+            u.host.retire();
         }
     }
 
