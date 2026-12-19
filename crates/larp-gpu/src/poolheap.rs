@@ -1099,6 +1099,39 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+// Number of member bits stored in each row word.
+const SHARE_WORD_BITS: usize = u64::BITS as usize;
+
+/// Build the direct shared-page relation as row-major bits.
+fn page_share_bits<'a>(members: usize, groups: impl Iterator<Item = &'a [usize]>) -> Vec<u64> {
+    let words_per_row = members.div_ceil(SHARE_WORD_BITS);
+    let mut shares = vec![0; members * words_per_row];
+    // Reuse a sparse page mask; each member row touches only words used by that page.
+    let mut group_mask = vec![0u64; words_per_row];
+    let mut touched_words = Vec::new();
+    for group in groups {
+        for &member in group {
+            debug_assert!(member < members);
+            let word = member / SHARE_WORD_BITS;
+            if group_mask[word] == 0 {
+                touched_words.push(word);
+            }
+            group_mask[word] |= 1u64 << (member % SHARE_WORD_BITS);
+        }
+        for &member in group {
+            let row = &mut shares[member * words_per_row..(member + 1) * words_per_row];
+            for &word in &touched_words {
+                row[word] |= group_mask[word];
+            }
+            row[member / SHARE_WORD_BITS] &= !(1u64 << (member % SHARE_WORD_BITS));
+        }
+        for &word in &touched_words {
+            group_mask[word] = 0;
+        }
+        touched_words.clear();
+    }
+    shares
+}
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
@@ -1173,14 +1206,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         tracing::info!("{said}: not shared, neither card budget nor live commit headroom triggered sharing");
         return Err(Why::Room);
     };
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
-            }
-        }
-    }
+    let words_per_row = ones.len().div_ceil(SHARE_WORD_BITS);
+    let share_bits = page_share_bits(ones.len(), by_page.values().map(Vec::as_slice));
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
     // with it.
@@ -1193,10 +1220,17 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     for &i in &order {
         let one = &ones[i];
         let there = &mut placed[one.heap];
+        let share_row = &share_bits[i * words_per_row..(i + 1) * words_per_row];
         let at = ends[one.heap]
             .iter()
             .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+            .find(|&at| {
+                there.iter().all(|&(from, to, j)| {
+                    to <= at
+                        || from >= at + one.size
+                        || (share_row[j / SHARE_WORD_BITS] & (1u64 << (j % SHARE_WORD_BITS))) != 0
+                })
+            })
             .unwrap_or(0);
         offsets[i] = at;
         there.push((at, at + one.size, i));
@@ -1347,5 +1381,117 @@ mod kind_tests {
         let flagged = texture(D3D12_RESOURCE_FLAGS(unordered.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0));
         assert!(same(&flagged, &flagged));
         assert!(!same(&flagged, &texture(unordered)));
+    }
+}
+
+#[cfg(test)]
+mod page_share_bits_tests {
+    use super::{SHARE_WORD_BITS, page_share_bits};
+
+    fn shares(bits: &[u64], words_per_row: usize, i: usize, j: usize) -> bool {
+        bits[i * words_per_row + j / SHARE_WORD_BITS] & (1u64 << (j % SHARE_WORD_BITS)) != 0
+    }
+
+    #[test]
+    fn matches_the_direct_pairwise_page_relation_across_word_boundaries() {
+        let members: usize = 130;
+        let groups = vec![
+            vec![64, 1, 63, 64],
+            vec![1, 2, 65],
+            vec![64, 65, 129],
+            vec![],
+            vec![3],
+        ];
+        let words_per_row = members.div_ceil(SHARE_WORD_BITS);
+        let actual = page_share_bits(members, groups.iter().map(Vec::as_slice));
+        let mut expected = vec![vec![false; members]; members];
+        for group in &groups {
+            for &i in group {
+                for &j in group {
+                    expected[i][j] = i != j;
+                }
+            }
+        }
+        for i in 0..members {
+            for j in 0..members {
+                assert_eq!(shares(&actual, words_per_row, i, j), expected[i][j], "pair ({i}, {j})");
+            }
+        }
+    }
+
+    #[test]
+    fn relation_is_symmetric_but_not_transitive() {
+        let groups = vec![vec![0, 1], vec![1, 2]];
+        let bits = page_share_bits(3, groups.iter().map(Vec::as_slice));
+        assert!(shares(&bits, 1, 0, 1));
+        assert!(shares(&bits, 1, 1, 0));
+        assert!(shares(&bits, 1, 1, 2));
+        assert!(shares(&bits, 1, 2, 1));
+        assert!(!shares(&bits, 1, 0, 2));
+        assert!(!shares(&bits, 1, 2, 0));
+        assert!(!shares(&bits, 1, 1, 1));
+    }
+
+    #[test]
+    fn handles_empty_member_and_page_sets() {
+        let no_groups: Vec<Vec<usize>> = Vec::new();
+        assert!(page_share_bits(0, no_groups.iter().map(Vec::as_slice)).is_empty());
+        assert_eq!(
+            page_share_bits(3, std::iter::empty::<&[usize]>()),
+            vec![0; 3],
+        );
+    }
+}
+
+#[cfg(test)]
+mod page_share_bits_bench {
+    use super::{SHARE_WORD_BITS, page_share_bits};
+
+    /// Benchmark the old byte-per-pair matrix against the row bitset.
+    /// Run with `cargo test --release -p larp-gpu --lib page_share_bits_bench::bench_page_share_bits_vs_bool_matrix -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn bench_page_share_bits_vs_bool_matrix() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for members in [530usize, 4096usize] {
+            let group_count = (members - 8).div_ceil(4) + 1;
+            let groups: Vec<Vec<usize>> = (0..group_count)
+                .map(|group| {
+                    let start = group * 4;
+                    (start..(start + 8).min(members)).collect()
+                })
+                .collect();
+            let iterations = 100;
+
+            let started = Instant::now();
+            for _ in 0..iterations {
+                let mut matrix = vec![vec![false; members]; members];
+                for group in &groups {
+                    for &i in group {
+                        for &j in group {
+                            matrix[i][j] = i != j;
+                        }
+                    }
+                }
+                black_box(matrix);
+            }
+            let bool_elapsed = started.elapsed();
+
+            let started = Instant::now();
+            for _ in 0..iterations {
+                black_box(page_share_bits(members, groups.iter().map(Vec::as_slice)));
+            }
+            let bit_elapsed = started.elapsed();
+            let bool_bytes = members * members * std::mem::size_of::<bool>();
+            let bit_bytes =
+                members * members.div_ceil(SHARE_WORD_BITS) * std::mem::size_of::<u64>();
+            eprintln!(
+                "members={members}, groups={}, stride=4, max_group=8, iterations={iterations}: bool={bool_elapsed:?} ({bool_bytes} bytes), bitset={bit_elapsed:?} ({bit_bytes} bytes), speedup={:.2}x",
+                groups.len(),
+                bool_elapsed.as_secs_f64() / bit_elapsed.as_secs_f64(),
+            );
+        }
     }
 }
