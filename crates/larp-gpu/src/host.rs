@@ -3625,9 +3625,9 @@ pub fn device_removed() -> bool {
 
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed. Then the flights still in the line, with their
-/// lists' pipelines (those the relay took out of it to land are said
-/// where it finds the removal, [`Host::relay_land`]); not waited for if
-/// another thread holds the line.
+/// lists' pipelines. [`relay_worker`] reports flights it took on UINT64_MAX
+/// and [`Host::relay_land`] reports those taken for landing. Don't wait
+/// for the line if another thread holds it.
 pub fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SAID.swap(true, Ordering::Relaxed) {
@@ -4652,6 +4652,10 @@ pub(crate) fn frame_thread() {
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    fail_with_retirement(what, None)
+}
+
+fn fail_with_retirement(what: std::fmt::Arguments, retirement: Option<RetirementWait>) -> ! {
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host() {
@@ -4676,6 +4680,13 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             ),
             None => {}
         }
+    }
+    if let Some(mut wait) = retirement {
+        use std::fmt::Write as _;
+        if removed {
+            wait.completed_at_check = None;
+        }
+        let _ = write!(text, "; {wait}");
     }
     tracing::error!("{text}");
     // The card driver's dump of the fault, if Aftermath is on: written by
@@ -12098,15 +12109,180 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
     }
 }
 
-/// Of the line's things in order (a flight: its host queue and the value
-/// signalled on that queue's fence behind it; a write or a signal behind a
-/// flight: `None`): how many, from the front, can be landed when the card
-/// has reached `completed` on each queue's fence: everything ahead of the
-/// first flight it has not run. A later flight never lands before an
-/// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// D3D12 returns UINT64_MAX when the device has been removed.
+fn completed_fence(value: u64) -> Option<u64> {
+    (value != u64::MAX).then_some(value)
+}
+
+fn relay_completions(host: &Host) -> [Option<u64>; 2] {
+    host.fences.each_ref().map(|f| {
+        // SAFETY: a plain query on a fence owned by the host.
+        completed_fence(unsafe { f.GetCompletedValue() })
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetirementWait {
+    submission: u64,
+    queue: usize,
+    target: u64,
+    completed_at_check: Option<u64>,
+}
+
+struct FenceCompletion(Option<u64>);
+
+impl std::fmt::Display for FenceCompletion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(value) => write!(f, "{value}"),
+            None => f.write_str("unknown"),
+        }
+    }
+}
+
+impl std::fmt::Display for RetirementWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "submission={} queue={} target_fence={} completed_at_check={}",
+            self.submission,
+            crate::queues::name(self.queue),
+            self.target,
+            FenceCompletion(self.completed_at_check),
+        )
+    }
+}
+
+/// Keep only the first unconfirmed flight's values, so reporting needs no line lock.
+fn first_blocked(line: &[Late], completed: [Option<u64>; 2]) -> Option<(usize, RetirementWait)> {
+    line.iter().enumerate().find_map(|(index, item)| {
+        let Late::Run(flight) = item else { return None };
+        let value = completed[flight.queue];
+        if value.is_some_and(|v| v >= flight.fence) {
+            return None;
+        }
+        let wait = RetirementWait {
+            submission: flight.number,
+            queue: flight.queue,
+            target: flight.fence,
+            // The other queue's sample can predate removal.
+            completed_at_check: if completed.contains(&None) { None } else { value },
+        };
+        Some((index, wait))
+    })
+}
+
+/// Land in order, including writes and signals behind each completed flight.
+/// Removal on either queue invalidates the whole check, even a ready prefix.
+fn landable(line: &[Late], completed: [Option<u64>; 2]) -> Option<usize> {
+    if completed.contains(&None) {
+        return None;
+    }
+    Some(first_blocked(line, completed).map_or(line.len(), |(index, _)| index))
+}
+
+fn flights_in_items(items: &[Late]) -> Vec<&Flight> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Late::Run(flight) => Some(flight),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    use crate::queues::{COMPUTE, GRAPHICS};
+
+    fn flight(number: u64, queue: usize, fence: u64) -> Late {
+        Late::Run(Flight {
+            number,
+            queue,
+            fence,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            closed: Vec::new(),
+            backs: Vec::new(),
+            touch: None,
+            layers: Vec::new(),
+            sent_at: Default::default(),
+        })
+    }
+
+    #[test]
+    fn flights_in_items_keeps_every_flight_in_line_order() {
+        let write = || Late::Write(0, crate::queue::Written::Value(7), 4, 40);
+        let items = [
+            write(),
+            flight(9, GRAPHICS, 40),
+            write(),
+            flight(4, COMPUTE, 17),
+            flight(8, GRAPHICS, 42),
+            write(),
+            flight(2, COMPUTE, 18),
+            write(),
+        ];
+        let flights = flights_in_items(&items);
+        assert_eq!(flights.iter().map(|f| f.number).collect::<Vec<_>>(), [9, 4, 8, 2]);
+        assert!(flights_in_items(&items[..1]).is_empty());
+    }
+
+    #[test]
+    fn completed_fence_rejects_only_device_removal() {
+        assert_eq!(completed_fence(u64::MAX), None);
+        for value in [0, 17, u64::MAX - 1] {
+            assert_eq!(completed_fence(value), Some(value));
+        }
+    }
+
+    #[test]
+    fn landable_refuses_device_removal_on_either_queue() {
+        let line = [flight(1, GRAPHICS, 40), flight(2, COMPUTE, 17)];
+        for raw in [[u64::MAX, 17], [40, u64::MAX], [u64::MAX; 2]] {
+            assert_eq!(landable(&line, raw.map(completed_fence)), None);
+        }
+        assert_eq!(landable(&line[..1], [Some(40), None]), None);
+        assert_eq!(landable(&line, [Some(40), Some(17)]), Some(2));
+    }
+
+    #[test]
+    fn landable_stops_at_the_first_pending_flight() {
+        let line = [
+            flight(1, GRAPHICS, 40),
+            Late::Write(0, crate::queue::Written::Value(7), 4, 40),
+            flight(2, COMPUTE, 17),
+            flight(3, GRAPHICS, 42),
+        ];
+        assert_eq!(landable(&line, [None, Some(17)]), None);
+        assert_eq!(landable(&line, [Some(39), Some(17)]), Some(0));
+        assert_eq!(landable(&line, [Some(42), Some(16)]), Some(2));
+        assert_eq!(landable(&line, [Some(40), Some(17)]), Some(3));
+        assert_eq!(landable(&line, [Some(42), Some(17)]), Some(4));
+    }
+
+    #[test]
+    fn retirement_wait_preserves_the_first_unconfirmed_submission() {
+        let line = [flight(8, GRAPHICS, 40), flight(9, COMPUTE, 17), flight(10, GRAPHICS, 42)];
+        let expected = RetirementWait {
+            submission: 9,
+            queue: COMPUTE,
+            target: 17,
+            completed_at_check: Some(16),
+        };
+        assert_eq!(first_blocked(&line, [Some(40), Some(16)]), Some((1, expected)));
+        let text = expected.to_string();
+        assert!(text.contains("submission=9 queue=compute"));
+        assert!(text.contains("target_fence=17 completed_at_check=16"));
+        let unknown = RetirementWait { completed_at_check: None, ..expected };
+        assert_eq!(first_blocked(&line, [Some(40), None]), Some((1, unknown)));
+        assert!(unknown.to_string().contains("completed_at_check=unknown"));
+        assert_eq!(first_blocked(&line[1..], [None, Some(16)]), Some((0, unknown)));
+        assert_eq!(first_blocked(&line[..1], [Some(40), None]), None);
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -12771,6 +12947,12 @@ impl Line {
         }
         self.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
         true
+    }
+
+    /// Take the line for a fatal removal report; keep late signals queued until exit.
+    fn take_for_device_removal(&mut self) -> Vec<Late> {
+        self.settling = true;
+        self.line.drain(..).collect()
     }
 }
 
@@ -13862,8 +14044,12 @@ mod late_signal_tests {
         assert!(!line.push_signal(f1, 7));
         assert_eq!(refs(f1), 1);
 
-        // While a flight is settling, late signals retain their fence.
-        line.settling = true;
+        // A fatal drain keeps the line settling while diagnostics run unlocked.
+        line.line.push(Late::Write(0, crate::queue::Written::Value(7), 4, 40));
+        let taken = line.take_for_device_removal();
+        assert_eq!(taken.len(), 1);
+        assert!(line.settling);
+        drop(taken);
         assert!(line.push_signal(f1, 7));
         assert_eq!(refs(f1), 2);
         assert!(line.push_signal(f2, 9));
@@ -14158,20 +14344,38 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
-                // SAFETY: plain queries.
-                let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let completed = relay_completions(host);
+                let Some(n) = landable(&line.line, completed) else {
+                    let blocked = first_blocked(&line.line, completed).map(|(_, wait)| wait);
+                    // Keep the entire batch alive for diagnostics, outside the line lock.
+                    // Mark it settling first so concurrent late signals stay queued.
+                    let items = line.take_for_device_removal();
+                    drop(line);
+                    // Preserve both observations before device diagnostics can stall.
+                    let first: &dyn std::fmt::Display = match &blocked {
+                        Some(wait) => wait,
+                        None => &"first_unconfirmed=unknown",
+                    };
+                    tracing::error!(
+                        "submission retirement: fence returned UINT64_MAX; graphics={} compute={}; {first}",
+                        FenceCompletion(completed[crate::queues::GRAPHICS]),
+                        FenceCompletion(completed[crate::queues::COMPUTE]),
+                    );
+                    let flights = flights_in_items(&items);
+                    // SAFETY: host owns the live device reference for this query.
+                    if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+                        host.report_relay_removal(&flights);
+                    }
+                    say_flights(&flights, "in the line at the fence sentinel", 3, true);
+                    fail(format_args!(
+                        "submission retirement: fence returned UINT64_MAX with {} submissions in the line; {first}",
+                        flights.len()
+                    ));
+                };
                 if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    let (_, wait) = first_blocked(&line.line, completed)
+                        .expect("only an unconfirmed flight can block a nonempty line");
+                    break Err(wait);
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -14187,12 +14391,12 @@ fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
-            Err((queue, target)) => {
+            Err(wait) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                    host.fences[wait.queue].SetEventOnCompletion(wait.target, event).map(|()| {
+                        wait_card_with_retirement(event, "the relay", Some(wait));
                     })
                 };
                 if waited.is_err() {
@@ -17137,6 +17341,19 @@ impl Host {
         true
     }
 
+    // Fence progress cannot identify which flight faulted. Report the whole batch.
+    fn report_relay_removal(&self, flights: &[&Flight]) -> ! {
+        say_flights(flights, "landing at the removal", 3, true);
+        let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+        fail(format_args!(
+            "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
+            flights.len(),
+            runs.len(),
+            self.removal_data(&runs),
+            last_notes(&runs)
+        ));
+    }
+
     /// [`late`], on the thread that lands flights: `items` are the first
     /// things of the line, flights the card has run and what follows them.
     /// What their shaders wrote goes into title memory (copies in the
@@ -17150,32 +17367,13 @@ impl Host {
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
         {
-            let flights: Vec<&Flight> = items
-                .iter()
-                .filter_map(|l| match l {
-                    Late::Run(flight) => Some(flight),
-                    _ => None,
-                })
-                .collect();
+            let flights = flights_in_items(&items);
             if !flights.is_empty() {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                    // A removed device's fences read as reached (vkd3d-proton
-                    // with its fault report and breadcrumbs off), so these are
-                    // every flight the line held, the ones the card finished
-                    // before the fault among them: which one it stood in is
-                    // not known here, so all are named. (With the fault
-                    // report on, fences stay blocked and the wait for the
-                    // first unfinished flight names it, [`wait_card`].)
-                    say_flights(&flights, "landing at the removal", 3, true);
-                    let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-                    fail(format_args!(
-                        "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
-                        flights.len(),
-                        runs.len(),
-                        self.removal_data(&runs),
-                        last_notes(&runs)
-                    ));
+                    // relay_worker reports UINT64_MAX through the same helper.
+                    // Catch removal after the fence sample, before any read-back or signal.
+                    self.report_relay_removal(&flights);
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -22690,6 +22888,10 @@ fn wait_long(event: HANDLE, what: &str) {
 /// still present (and again when it eventually completes); only a removed
 /// device or wait failure ends the run.
 fn wait_card(event: HANDLE, what: &'static str) {
+    wait_card_with_retirement(event, what, None);
+}
+
+fn wait_card_with_retirement(event: HANDLE, what: &'static str, retirement: Option<RetirementWait>) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let started = std::time::Instant::now();
     let mut warned = false;
@@ -22702,6 +22904,9 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 if res == WaitSlice::TimedOut && slice == 9 && !warned {
                     warned = true;
                     tracing::warn!(what, "card wait: not ended after 10 s");
+                    if let Some(wait) = retirement {
+                        tracing::warn!("submission retirement: waiting for fence; {wait}");
+                    }
                     #[cfg(feature = "diagnostics")]
                     unfinished_flights();
                 }
@@ -22720,14 +22925,18 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 return;
             }
             CardWaitOutcome::DeviceRemoved => {
-                fail(format_args!("host GPU device removed while {what} waited for the card"));
+                fail_with_retirement(
+                    format_args!("host GPU device removed while {what} waited for the card"),
+                    retirement.map(|wait| RetirementWait { completed_at_check: None, ..wait }),
+                );
             }
             CardWaitOutcome::WaitFailed(code) => {
                 #[cfg(feature = "diagnostics")]
                 unfinished_flights();
-                fail(format_args!(
-                    "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
-                ));
+                fail_with_retirement(
+                    format_args!("WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"),
+                    retirement,
+                );
             }
             CardWaitOutcome::LongWait => {
                 #[cfg(feature = "diagnostics")]

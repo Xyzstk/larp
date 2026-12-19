@@ -553,15 +553,10 @@ fn send(host: &Host, list: &ID3D12GraphicsCommandList, caller: &ID3D12Fence) -> 
 }
 
 fn land_ready(host: &Host) -> usize {
-    // SAFETY: the mock owns both fences through the query.
-    let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+    let completed = relay_completions(host);
     let items = {
         let mut line = line();
-        let fences: Vec<_> = line.line.iter().map(|item| match item {
-            Late::Run(f) => Some((f.queue, f.fence)),
-            _ => None,
-        }).collect();
-        let n = landable(&fences, completed);
+        let Some(n) = landable(&line.line, completed) else { return 0 };
         if n == 0 {
             return 0;
         }
