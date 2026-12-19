@@ -2459,16 +2459,67 @@ struct Reactive {
     title_out: This,
 }
 
+/// Whether super resolution is given the title's reactive mask
+/// (`LARP_DLSS_BIAS_MASK`): on unless the switch says `0`, `off`, `false` or
+/// `no`, so a player can rule the mask out when something smears or ghosts.
+/// Read once on first use; runtime only (`crate::pipeline::manifest`).
+fn bias_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bias_mask_wanted(std::env::var("LARP_DLSS_BIAS_MASK").ok().as_deref());
+        if !on {
+            tracing::info!("DLSS: the title's reactive mask is not given to super resolution (LARP_DLSS_BIAS_MASK)");
+        }
+        on
+    })
+}
+
+/// [`bias_mask_on`] for the switch's value `value`.
+fn bias_mask_wanted(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// The NGX parameter super resolution reads the reactive mask from.
+const BIAS_MASK: &std::ffi::CStr = c"DLSS.Input.Bias.Current.Color.Mask";
+
+/// The reactive mask's copy, host texture and use, where `wanted`
+/// ([`bias_mask_on`]): `prepare` places the copy and finds the host texture,
+/// `decide` is [`mask_use`] for them. Off, neither runs: nothing is placed,
+/// looked up or moved, and the mask is [`MaskUse::Left`].
+fn prepare_mask(
+    wanted: bool,
+    prepare: impl FnOnce() -> (Placed, Option<*mut c_void>),
+    decide: impl FnOnce(Placed, bool) -> MaskUse,
+) -> (Placed, Option<*mut c_void>, MaskUse) {
+    if !wanted {
+        return (Placed::No, None, MaskUse::Left);
+    }
+    let (placed, host_mask) = prepare();
+    (placed, host_mask, decide(placed, host_mask.is_some()))
+}
+
+/// Sets [`BIAS_MASK`] through `set`: the host texture where the mask is given,
+/// null otherwise. Written on every evaluation, so the parameter map (kept
+/// from frame to frame) never holds an earlier frame's mask.
+fn bind_mask(mask: MaskUse, host_mask: Option<*mut c_void>, mut set: impl FnMut(&std::ffi::CStr, *mut c_void)) {
+    let given = if mask == MaskUse::Left { std::ptr::null_mut() } else { host_mask.unwrap_or(std::ptr::null_mut()) };
+    set(BIAS_MASK, given);
+}
+
 /// Upscales `pass` with super resolution, given the title's reactive mask.
 fn super_resolve(pass: &Pass, state: &mut crate::draw::State, reactive: &Reactive) -> Upscaled {
     let Pass { ngx, ctx, list, dispatch, title_reset, ref inputs, .. } = *pass;
     let &Reactive { mask: reactive, stated, ref title_inputs, title_out } = reactive;
-    // The last of the copies into placed views: all of them stand before
-    // the mask is moved, which is around the evaluation alone.
-    let placed = place(list, reactive);
-    let host_mask = crate::resource::host_resource(reactive).map(ID3D12Resource::as_raw);
-    let mask = mask_use(reactive, stated, placed, host_mask.is_some(), title_inputs, title_out);
-    if mask == MaskUse::Left && !reactive.is_null() {
+    let wanted = bias_mask_on();
+    // Disabling the mask must skip its placed-view copy and host lookup too;
+    // otherwise NGX ignores it but the GPU still pays for preparing it.
+    let (placed, host_mask, mask) = prepare_mask(
+        wanted,
+        // Copies into placed views must precede moving the mask around evaluation.
+        || (place(list, reactive), crate::resource::host_resource(reactive).map(ID3D12Resource::as_raw)),
+        |placed, has_host| mask_use(reactive, stated, placed, has_host, title_inputs, title_out),
+    );
+    if wanted && mask == MaskUse::Left && !reactive.is_null() {
         #[cfg(feature = "diagnostics")]
         MISSING_REACTIVE.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2490,18 +2541,16 @@ fn super_resolve(pass: &Pass, state: &mut crate::draw::State, reactive: &Reactiv
         ctx.sr_remade.fetch_add(1, Relaxed);
     }
     crate::cardzones::own(list, CARD_UPSCALING);
-    note_moved_mask(list, mask, crate::resource::host_copy(reactive).as_ref());
+    if matches!(mask, MaskUse::Moved { .. }) {
+        note_moved_mask(list, mask, crate::resource::host_copy(reactive).as_ref());
+    }
     let move_mask = |from, to| crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, to);
     let (result, reset) = with_mask_moved(mask, move_mask, || {
-        // Null where none is given, so the map (kept from frame to frame)
-        // never holds an earlier frame's mask.
-        let mut mask_given = std::ptr::null_mut();
         if mask != MaskUse::Left {
             read_by_shaders(list, reactive, placed);
-            mask_given = host_mask.unwrap_or(std::ptr::null_mut());
         }
         evaluate(ngx, &feature, list.list.as_raw(), dispatch, title_reset, inputs, |map| {
-            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask_given);
+            bind_mask(mask, host_mask, |name, value| map.set_resource(name, value));
             map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
             map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
         })
@@ -2829,16 +2878,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 }
 
 #[cfg(test)]
+#[test]
+fn the_bias_mask_switch_turns_off_only_on_an_off_word() {
+    for off in ["0", "off", " OFF ", "false", "no"] {
+        assert!(!bias_mask_wanted(Some(off)), "{off:?}");
+    }
+    for on in [None, Some(""), Some("1"), Some("on"), Some("title"), Some("anything")] {
+        assert!(bias_mask_wanted(on), "{on:?}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::ffi::c_void;
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     use std::sync::{Arc, Barrier, Mutex};
 
     use super::{
-        Context, FeatureKind, MaskUse, Placed, PreExposures, Shape, Slot, after_ray_reconstruction, default_preset,
+        BIAS_MASK, Context, FeatureKind, MaskUse, Placed, PreExposures, Shape, Slot, after_ray_reconstruction, default_preset,
         ensure_feature, feature_fits, feature_shape_for_create, find_or_make, fits_output, hint_preset,
-        hold_ray_reconstruction, leave_ray_reconstruction, mask_use, parse_negate_jitter, parse_preset, perf_quality,
-        preset_for_mode, retire, should_release_sr, with_mask_moved,
+        hold_ray_reconstruction, leave_ray_reconstruction, bind_mask, mask_use, parse_negate_jitter, parse_preset, perf_quality,
+        prepare_mask, preset_for_mode, retire, should_release_sr, with_mask_moved,
     };
     use crate::ffx::History;
     use crate::mfg::Arch;
@@ -3725,6 +3786,46 @@ mod tests {
         assert_eq!(run(MaskUse::Moved { from: 0x8, to: 0x40 }), moved);
         assert_eq!(run(MaskUse::AsIs), [Did::Evaluate]);
         assert_eq!(run(MaskUse::Left), [Did::Evaluate]);
+    }
+
+    /// One super-resolution frame's mask handling against a parameter map that
+    /// already holds `earlier`: what the map holds after, and how many
+    /// placements, lookups, moves and mask writes were made.
+    fn bias_mask_frame(wanted: bool, resource: This, stated: u32, host: bool, earlier: *mut c_void) -> (*mut c_void, usize, usize, usize) {
+        let host_texture = 0x5000 as *mut c_void;
+        let (prepared, moves) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let (_, host_mask, use_) = prepare_mask(
+            wanted,
+            || {
+                prepared.set(prepared.get() + 1);
+                (Placed::No, host.then_some(host_texture))
+            },
+            |placed, has_host| mask_use(resource, stated, placed, has_host, &[1, 2, 3, 4].map(title), title(6)),
+        );
+        let mut map = std::collections::HashMap::from([(BIAS_MASK.to_owned(), earlier)]);
+        let mut writes = 0;
+        with_mask_moved(use_, |_, _| moves.set(moves.get() + 1), || {
+            bind_mask(use_, host_mask, |name, value| {
+                writes += 1;
+                map.insert(name.to_owned(), value);
+            });
+        });
+        (map[BIAS_MASK], prepared.get(), moves.get(), writes)
+    }
+
+    #[test]
+    fn the_bias_mask_switch_off_binds_null_and_prepares_nothing() {
+        let earlier = 0x9000 as *mut c_void;
+        // A readable title mask in a layout that would be moved: with the switch
+        // off, nothing is placed, looked up or moved, and the earlier binding is cleared.
+        assert_eq!(bias_mask_frame(false, title(5), WRITTEN, true, earlier), (std::ptr::null_mut(), 0, 0, 1));
+        // On: placed and looked up once, moved there and back, bound to the host texture.
+        assert_eq!(bias_mask_frame(true, title(5), WRITTEN, true, earlier), (0x5000 as *mut c_void, 1, 2, 1));
+        assert_eq!(bias_mask_frame(true, title(5), COMPUTE_READ, true, earlier), (0x5000 as *mut c_void, 1, 0, 1));
+        // None named, no host texture, or the output itself: null, never the earlier one.
+        assert_eq!(bias_mask_frame(true, std::ptr::null(), 0, false, earlier), (std::ptr::null_mut(), 1, 0, 1));
+        assert_eq!(bias_mask_frame(true, title(5), WRITTEN, false, earlier), (std::ptr::null_mut(), 1, 0, 1));
+        assert_eq!(bias_mask_frame(true, title(6), WRITTEN, true, earlier), (std::ptr::null_mut(), 1, 0, 1));
     }
 
     #[test]

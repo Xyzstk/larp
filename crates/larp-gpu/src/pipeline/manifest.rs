@@ -292,6 +292,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEPT_MIPS_MB",
     "LARP_COMMIT_PRESSURE",
     "LARP_FSR_VERSION",
+    // Whether DLSS super resolution is given the title's reactive mask
+    // (`dlss`): an input of the evaluation, never a pipeline.
+    "LARP_DLSS_BIAS_MASK",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
