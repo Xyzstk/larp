@@ -106,12 +106,30 @@ def parse_kb_fields(text: str, keys: set[str]) -> dict[str, int | None]:
         name, separator, raw = line.partition(":")
         if not separator or name not in keys:
             continue
-        parts = raw.split()
-        if len(parts) < 2 or parts[1].lower() != "kb":
-            continue
+        _set_kb(values, name, raw)
+    return values
+
+
+def _set_kb(values: dict[str, int | None], name: str, raw: str) -> None:
+    parts = raw.split()
+    if len(parts) >= 2 and parts[1].lower() == "kb":
         number = _parse_integer(parts[0])
         values[name] = number * 1024 if number is not None else None
-    return values
+
+
+def _parse_process_status(text: str) -> tuple[dict[str, int | None], int | None]:
+    # The same status record supplies resident memory and the thread count.
+    values: dict[str, int | None] = dict.fromkeys(STATUS_FIELDS)
+    threads = None
+    for line in text.splitlines():
+        name, separator, raw = line.partition(":")
+        if separator and name in values:
+            _set_kb(values, name, raw)
+        elif "Threads" in line:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].removesuffix(":") == "Threads":
+                threads = _parse_integer(parts[1])
+    return values, threads
 
 
 def parse_counter_fields(text: str, keys: set[str]) -> dict[str, int | None]:
@@ -220,8 +238,7 @@ def collect_sample(
         status_text = (process_root / "status").read_text(encoding="ascii", errors="replace")
     except PermissionError:
         status_text = ""
-    status = parse_kb_fields(status_text, set(STATUS_FIELDS))
-    thread_count = parse_counter_fields(status_text, {"Threads"})["Threads"]
+    status, thread_count = _parse_process_status(status_text)
     meminfo = parse_kb_fields(_read_text(proc_root / "meminfo"), set(MEMINFO_FIELDS))
     vmstat = parse_counter_fields(_read_text(proc_root / "vmstat"), set(VMSTAT_FIELDS))
     psi = parse_psi(_read_text(proc_root / "pressure" / "memory"))

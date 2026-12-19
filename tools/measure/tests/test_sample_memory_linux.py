@@ -27,6 +27,17 @@ class ProcfsParserTests(unittest.TestCase):
         self.assertEqual(parsed["RssFile"], 512 * 1024)
         self.assertIsNone(parsed["VmSwap"])
 
+    def test_process_status_keeps_both_units_and_ignores_invalid_units(self):
+        memory, threads = sampler._parse_process_status(
+            "Name: Threads\nVmRSS: 512 kB\nVmRSS: 1 MB\n"
+            "Threads: 8\nThreads:\n"
+        )
+        self.assertEqual(memory["VmRSS"], 512 * 1024)
+        self.assertIsNone(memory["VmSwap"])
+        self.assertEqual(threads, 8)
+        _, threads = sampler._parse_process_status("Threads: 4\nThreads: missing\n")
+        self.assertIsNone(threads)
+
     def test_vmstat_counters_parse_as_integers_and_missing_stays_none(self):
         parsed = sampler.parse_counter_fields(
             "pswpin 12\npswpout 34\npgmajfault 56\npgscan_kswapd 78\n",
