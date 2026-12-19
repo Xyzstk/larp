@@ -47,6 +47,17 @@ class MemoryReportTests(unittest.TestCase):
         self.assertEqual(row["shared_buffers_mb"], 512)
         self.assertEqual(row["card_buffers_mb"], 256)
 
+    def test_skips_unrelated_and_short_memory_lines_but_keeps_detailed_rows(self):
+        stamp = "2026-01-01T00:00:00Z"
+        rows = list(memory_report.memory_samples([
+            f"{stamp} DEBUG larp_gpu::draw: deferred draw",
+            f"{stamp} INFO larp_gpu::shadow: memory: process 120 MB private and resident",
+            memory_line(stamp, 200, 150, 800, 1800, extras=False),
+        ], require_records=True))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["private_commit_mb"], 200)
+        self.assertIsNone(rows[0]["host_copies_mb"])
+
     def test_summary_uses_peaks_minima_and_per_field_coverage(self):
         rows = list(memory_report.memory_samples([
             memory_line("2026-01-01T00:00:00Z", 8192, 4096, 1024, 6144),

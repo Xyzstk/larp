@@ -30,18 +30,19 @@ FIELDS = (
     "card_buffers_mb",
 )
 
+MEMORY_MARKER = "memory:"
 MEMORY_LINE = re.compile(
-    r"memory:\s+([\d.]+) MB private "
+    rf"{MEMORY_MARKER}\s+([\d.]+) MB private "
     r"\(([\d.]+) MB of it in memory; the PC has "
     r"([\d.]+) MB free and ([\d.]+) MB left to commit\)"
 )
 OPTIONAL = {
-    "host_copies_mb": r"host copies of title memory: \d+ alive ([\d.]+) MB",
-    "snapshot_buffers_mb": r"snapshot buffers kept: \d+ reserving ([\d.]+) MB",
-    "host_textures_mb": r"host textures: \d+ alive ([\d.]+) MB",
-    "upload_buffers_mb": r"made so far: \d+ upload buffers ([\d.]+) MB",
-    "shared_buffers_mb": r"\d+ shared buffers ([\d.]+) MB",
-    "card_buffers_mb": r"\d+ card buffers ([\d.]+) MB",
+    "host_copies_mb": re.compile(r"host copies of title memory: \d+ alive ([\d.]+) MB"),
+    "snapshot_buffers_mb": re.compile(r"snapshot buffers kept: \d+ reserving ([\d.]+) MB"),
+    "host_textures_mb": re.compile(r"host textures: \d+ alive ([\d.]+) MB"),
+    "upload_buffers_mb": re.compile(r"made so far: \d+ upload buffers ([\d.]+) MB"),
+    "shared_buffers_mb": re.compile(r"\d+ shared buffers ([\d.]+) MB"),
+    "card_buffers_mb": re.compile(r"\d+ card buffers ([\d.]+) MB"),
 }
 
 
@@ -49,6 +50,8 @@ def memory_samples(lines, start=None, end=None, *, require_records=False):
     """Yield detailed samples in [start, end). The CLI also checks the capture format."""
     seen_record = False
     for lineno, line in _logical_lines(lines):
+        if MEMORY_MARKER not in line:
+            continue
         match = MEMORY_LINE.search(line)
         if not match:
             continue
@@ -69,7 +72,7 @@ def memory_samples(lines, start=None, end=None, *, require_records=False):
             "commit_headroom_mb": values[3],
         }
         for field, pattern in OPTIONAL.items():
-            value = re.search(pattern, line)
+            value = pattern.search(line)
             sample[field] = float(value[1]) if value else None
         yield sample
     if require_records and not seen_record:
