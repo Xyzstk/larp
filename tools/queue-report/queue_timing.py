@@ -11,6 +11,8 @@ JOIN = "\x00"
 
 # Windows PowerShell prefixes a redirected executable's stderr with "<name>.exe : "; the log line follows it.
 _DECORATED = re.compile(r"\S+\.exe : ", re.IGNORECASE)
+_ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
+_LOG_START = re.compile(r"\d{4}-\d\d-\d\dT")
 # The producer writes plain decimals ("1", "0.5"); float() also takes "nan", "1e5" and "1_0", which it never writes.
 _DECIMAL = re.compile(r"-?(?:\d+(?:\.\d*)?|\.\d+)")
 # Anchors of a histogram report. At a narrow console a wrapped report's first piece already holds one of these,
@@ -96,10 +98,12 @@ def unwrap(lines):
     """
     text = previous = ""
     for raw in lines:
-        line = re.sub(r"\x1b\[[0-9;]*m", "", raw.rstrip("\r\n"))
-        shown = text.replace(JOIN, "")
-        if (re.match(r"\d{4}-\d\d-\d\dT", _undecorated(line))
-                or (len(previous) < 79 and not _is_histogram_continuation(shown, line))):
+        line = raw.rstrip("\r\n")
+        if "\x1b[" in line:
+            line = _ANSI_COLOR.sub("", line)
+        # A timestamp or a wide preceding line settles the join without inspecting the accumulated text.
+        if (_LOG_START.match(_undecorated(line))
+                or (len(previous) < 79 and not _is_histogram_continuation(text.replace(JOIN, ""), line))):
             if text:
                 yield text
             text = line

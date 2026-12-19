@@ -239,6 +239,14 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(summary["approx_pct_records_from_ms_47"], 75)
             self.assertEqual(summary["approx_pct_submits_from_ms_47"], 16.7)
 
+    def test_unwrap_distinguishes_decorated_timestamp_from_continuation(self):
+        wide = "2026-01-01T12:00:00  INFO " + "x" * 80
+        decorated = "pYtHon.ExE : 2026-01-01T12:00:01  INFO next"
+        wrapped = "    continued"
+        lines = [wide + "\r\n", wrapped + "\n", "\x1b[2m" + decorated + "\x1b[0m\n"]
+        self.assertEqual(list(queue_timing.unwrap(lines)),
+                         [wide + queue_timing.JOIN + wrapped, decorated])
+
     def test_short_line_is_not_joined(self):
         lines = [
             "2026-01-01T12:00:00  INFO larp: build",
