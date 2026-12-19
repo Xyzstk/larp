@@ -58,8 +58,9 @@ pub fn run(
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
 
-    // The mapped image is backed by the file `load` wrote. Only the optional
-    // virtual HUD needs the unpatched bytes, which it reads again on demand.
+    // Keep just the allocator instructions for comparison after the other
+    // hooks. The optional virtual HUD rereads the original file on demand.
+    let record_room = crate::record_room::plan(&prepared);
     drop(prepared);
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
@@ -335,6 +336,10 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    if let Some(plan) = record_room {
+        // SAFETY: this is the image loaded from the plan's input, before title execution.
+        unsafe { plan.install(&image) };
+    }
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

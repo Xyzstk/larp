@@ -305,6 +305,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_RECORD_PRIORITY",
     // Which threads translate recorded lists; scheduling only, not a PSO input.
     "LARP_DEFER_LISTS",
+    // The title's record allocation and overflow guard leave PSOs unchanged.
+    "LARP_RECORD_POOL",
     // The input mapping and button prompts, and the mouse and driving knobs
     // with them: the play launchers set different values of the first four
     // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
@@ -1844,6 +1846,8 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_RECORD_POOL"));
+        assert!(!affects_blobs(OsStr::new("larp_record_pool")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
         assert!(!affects_blobs(OsStr::new("LARP_DEFER_LISTS")));
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);

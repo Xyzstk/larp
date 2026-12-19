@@ -1183,7 +1183,7 @@ fn plan_record_set_trim(h: &RecordSetHead, rd: impl Fn(u64) -> [u8; 16]) -> Reco
 ///
 /// # Safety
 /// `base..base + image_size` must be readable mapped image memory.
-unsafe fn verify_image_bytes(base: usize, image_size: usize, checks: &[(usize, &[u8], &str)]) -> Vec<String> {
+pub(crate) unsafe fn verify_image_bytes(base: usize, image_size: usize, checks: &[(usize, &[u8], &str)]) -> Vec<String> {
     let mut mismatches = Vec::new();
     for &(rva, want, label) in checks {
         if rva.checked_add(want.len()).is_none_or(|end| end > image_size) {

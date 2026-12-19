@@ -1192,6 +1192,25 @@ pub struct MaterialInstances {
 /// The record pool (R3) as `gpupool_record48_rebuild_q` writes it.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordPool {
+    /// Call that lays out the frame heaps before the pool is constructed.
+    pub laid_out: CallSite,
+    /// Image offsets of the last allocation's base (pointer) and length (u32).
+    pub records: usize,
+    pub bytes: usize,
+    /// Image offsets of the enclosing committed region's base and size (u64).
+    pub region: usize,
+    pub region_size: usize,
+    /// Region sizes whose unused tail was verified on both console profiles.
+    pub seen: &'static [usize],
+    /// Original capacity and the unchecked per-frame return list's capacity.
+    pub stock: usize,
+    pub most: usize,
+    /// After unlocking, publish the index and return the record pointer.
+    pub taken: Function,
+    /// First store at risk when the allocator returned null.
+    pub store: usize,
+    /// Image offset of the reserved empty record's index (u32), never recycled.
+    pub none: usize,
     /// In the set: the word that is negative when a record is to be
     /// written (i64).
     pub rebuild_at: usize,
@@ -2185,6 +2204,17 @@ const HOOKS: &[Hooks] = &[Hooks {
             no_root_constant: 0xFF,
         },
         record_pool: RecordPool {
+            laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
+            records: 0x77A_E2F8,
+            bytes: 0x77A_E300,
+            region: 0x77A_EB08,
+            region_size: 0x77A_EB18,
+            seen: &[49_283_072],
+            stock: 20_000,
+            most: 40_000,
+            taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+            store: 0x4F3_FC13,
+            none: 0x6BA_7C30,
             rebuild_at: 16,
             index_mask: 0x3F_FFFF,
             pool: 0x8F2_37C8,
@@ -2354,6 +2384,23 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_pool_fits_the_return_list_and_free_list() {
+        let hash = crate::KNOWN_BUILDS[0].blake3;
+        assert!(hooks(&hash[..63]).is_none());
+        let events = hooks(hash).unwrap().heap_events.unwrap();
+        let r = events.record_pool;
+        assert_eq!((r.stock, r.record), (20_000, 48));
+        // The frame's return list at +0x8F71F50 has an eight-byte header.
+        assert_eq!(8 + r.most * 4, 0x2_7108);
+        assert!(r.most < 0x1_FFFF); // all 17 bits set ends the free list
+        let [op, rel @ ..] = r.laid_out.bytes;
+        assert_eq!(op, 0xE8);
+        assert_eq!((r.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
+        assert!(events.record_rebuild.rva + events.record_rebuild.entry.len() <= r.taken.rva);
+        assert_eq!((r.taken.rva, r.store), (0x4F3_FC06, 0x4F3_FC13));
+    }
 
     /// The early return's `je` is retargeted from the plain epilogue to the
     /// unlocking exit, and nothing else about the instruction changes.
