@@ -36,9 +36,8 @@
 //! - The render thread begins a frame by posting its token item to the
 //!   submit thread ([`frame_posted`], `Hooks::post_frame_token`): the
 //!   number joins a queue in the items' order. With no number waiting (a
-//!   frame no tick built: the loading screen) the queue gets 0, a frame
-//!   without markers; through Streamline, whose frame generation needs a
-//!   number on every present, a new one.
+//!   frame no tick built: the loading screen) the queue gets 0. Only
+//!   Streamline needs a number for it, assigned at submission.
 //! - The submit thread runs that item as the origin event and takes the
 //!   queue's oldest number; the present that follows carries it.
 //!
@@ -54,7 +53,12 @@
 //! from one counter that only ticks draw on, first marked at their ticks and
 //! presented in the ticks' order, meet all of it, also where frames of ticks
 //! and frames of none mix (into and out of the loading screen). Through
-//! Streamline a present can come out of order there.
+//! Streamline a repeat can overtake queued ticks. [`Submitting::own_number`]
+//! reserves room to renumber those frames in submission order. If a repeat
+//! presents after the next tick has begun on every tick, each repeat opens
+//! a new runway and renumbers the queued tick. Present IDs stay strictly
+//! increasing but no longer match their tick's `SimulationStart` and `Sleep`
+//! IDs. Keeping those IDs would put the presents out of order.
 //!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
@@ -415,13 +419,18 @@ struct Submitting {
     /// needs one on every present. Without it they get 0, so that the ticks'
     /// numbers have no gaps and none is passed by a present of such a frame.
     every_frame: bool,
+    /// Highest number allocated, including any reserved for pending frames.
     last: u64,
+    /// Last ID assigned to a submission or a present without an origin event.
+    issued: u64,
+    /// Reserved IDs above `issued` through this number belong to the submitter.
+    runway_end: u64,
     // Token users reserve the mode, not the mutex, across driver calls.
     users: usize,
     tick: u64,
     flipped: u64,
     built: u64,
-    posted: VecDeque<Frame>,
+    posted: VecDeque<u64>,
     current: Option<Frame>,
     /// The number of the frame the submit thread began whose submission has
     /// not started yet ([`submit_started`]); 0: none.
@@ -714,13 +723,7 @@ pub fn frame_posted(token: u64) {
     if !submitting.active {
         return;
     }
-    // (A frame without a number joins the queue too: it has an item.)
-    let frame = if built != 0 { (built, true) } else { (submitting.own_number(), false) };
-    submitting.posted.push_back(frame);
-    while submitting.posted.len() > POSTED {
-        submitting.posted.pop_front();
-        NOT_RUN.fetch_add(1, Relaxed);
-    }
+    submitting.post(built);
 }
 
 /// The title's submit thread begins a frame at the origin event: the oldest
@@ -771,13 +774,28 @@ fn start_submission(state: &State, marker: &dyn Fn(u64, Kind)) {
 }
 
 impl Submitting {
+    /// Keep an unticked item's place without letting it overtake a tick.
+    fn post(&mut self, built: u64) {
+        self.posted.push_back(built);
+        if self.posted.len() > POSTED {
+            self.posted.pop_front();
+            NOT_RUN.fetch_add(1, Relaxed);
+        }
+    }
+
     /// The frame's number, 0 for one that goes without markers. A frame
     /// before it that sent nothing is dropped from `unstarted` unmarked.
     fn begin_submission(&mut self) -> u64 {
         if !self.active {
             return 0;
         }
-        let frame = self.posted.pop_front().unwrap_or_else(|| (self.own_number(), false));
+        let tick = self.posted.pop_front().unwrap_or_default();
+        let frame = if tick != 0 && (!self.every_frame || tick > self.issued) {
+            self.issued = tick;
+            (tick, true)
+        } else {
+            (self.own_number(), false)
+        };
         self.current = Some(frame);
         self.unstarted = frame.0;
         frame.0
@@ -789,10 +807,23 @@ impl Submitting {
         self.tick
     }
 
-    /// The number of a frame no tick built: a new one where every frame
-    /// needs one, else none.
+    /// Streamline needs a fresh ID for a repeat, an unticked submission or
+    /// a tick overtaken by either. Reserve enough consecutive IDs for the
+    /// remaining queue, a waiting flip and a tick that can still flip. The
+    /// next tick then keeps its own ID even if it starts before they drain.
     fn own_number(&mut self) -> u64 {
-        if self.every_frame { self.number() } else { 0 }
+        if !self.every_frame {
+            return 0;
+        }
+        if self.issued < self.runway_end {
+            self.issued += 1;
+        } else {
+            self.issued = self.number();
+            let updating = self.tick != 0 && self.tick != self.flipped;
+            self.last += self.posted.len() as u64 + u64::from(self.built != 0) + u64::from(updating);
+            self.runway_end = self.last;
+        }
+        self.issued
     }
 
     fn number(&mut self) -> u64 {
@@ -1227,7 +1258,7 @@ pub(crate) mod testing {
     ) {
         let state = super::State::new(super::Submitting {
             active: true,
-            posted: super::VecDeque::from([(1, true)]),
+            posted: super::VecDeque::from([1]),
             last: 1,
             ..Default::default()
         });
@@ -1253,7 +1284,7 @@ pub(crate) mod testing {
     ) {
         let state = super::State::new(super::Submitting {
             active: true,
-            posted: super::VecDeque::from([(1, true)]),
+            posted: super::VecDeque::from([1]),
             last: 1,
             ..Default::default()
         });
@@ -1524,8 +1555,9 @@ mod tests {
     fn reflex_markers_bracket_present_after_submission_with_one_fg_token() {
         let state = State::new(Submitting {
             active: true,
-            last: 42,
-            posted: VecDeque::from([(41, true), (42, false)]),
+            every_frame: true,
+            last: 41,
+            posted: VecDeque::from([41, 0]),
             ..Default::default()
         });
         assert_eq!(state.lock().begin_submission(), 41);
@@ -1557,7 +1589,7 @@ mod tests {
             tick: 46,
             flipped: 45,
             built: 45,
-            posted: VecDeque::from([(43, true), (44, false)]),
+            posted: VecDeque::from([43, 0]),
             current: Some((41, true)),
             ..Default::default()
         });
@@ -1693,12 +1725,6 @@ mod tests {
         assert_eq!(*events.borrow(), [(2, Kind::SubmitEnd)]);
     }
 
-    /// What `frame_posted` does for a frame: one a tick built, or none did.
-    fn post(frames: &mut Submitting, built: Option<u64>) {
-        let frame = built.map_or_else(|| (frames.own_number(), false), |n| (n, true));
-        frames.posted.push_back(frame);
-    }
-
     #[test]
     fn reflex_tickless_frames_take_a_number_only_where_every_frame_needs_one() {
         // Loading frames (no tick) between the frames of ticks: posted and
@@ -1706,11 +1732,11 @@ mod tests {
         let run = |every_frame: bool| {
             let mut frames = Submitting { active: true, every_frame, ..Default::default() };
             let mut ticks = vec![frames.begin_tick()];
-            post(&mut frames, None);
-            post(&mut frames, Some(ticks[0]));
+            frames.post(0);
+            frames.post(ticks[0]);
             ticks.push(frames.begin_tick());
-            post(&mut frames, None);
-            post(&mut frames, Some(ticks[1]));
+            frames.post(0);
+            frames.post(ticks[1]);
             ticks.push(frames.begin_tick());
             let mut presents = Vec::new();
             for _ in 0..4 {
@@ -1732,11 +1758,43 @@ mod tests {
             run(false),
             (vec![1, 2, 3, 4], vec![(0, false), (1, true), (0, false), (2, true), (0, false), (0, false)])
         );
-        // Streamline: a number for each, from the one counter.
-        assert_eq!(
-            run(true),
-            (vec![1, 3, 5, 8], vec![(2, false), (1, true), (4, false), (3, true), (6, false), (7, false)])
-        );
+        // Streamline: posting alone consumes no numbers. The loading frame
+        // overtakes both posted ticks, so neither can keep its original ID.
+        let (ticks, presents) = run(true);
+        assert_eq!(&ticks[..3], &[1, 2, 3]);
+        assert_eq!(presents, [(4, false), (5, false), (6, false), (7, false), (8, false), (9, false)]);
+        assert!(ticks[3] > 9);
+    }
+
+    #[test]
+    fn streamline_repeat_leaves_room_for_pending_frames_and_recovers_tick_ids() {
+        let mut frames = Submitting { active: true, every_frame: true, ..Default::default() };
+        let posted = frames.begin_tick();
+        frames.post(posted);
+        frames.built = frames.begin_tick();
+        frames.flipped = frames.built;
+        let updating = frames.begin_tick();
+
+        // A repeat has no origin event. Start another tick before the
+        // submitter catches up, so allocating one ID at a time would fail.
+        assert_eq!(frames.take_frame(), (4, false));
+        let built = std::mem::take(&mut frames.built);
+        frames.post(built);
+        frames.post(updating);
+        let next = frames.begin_tick();
+        frames.post(next);
+        for id in 5..=7 {
+            assert_eq!(frames.begin_submission(), id);
+            assert_eq!(frames.take_frame(), (id, false));
+        }
+        assert_eq!(next, 8);
+        assert_eq!(frames.begin_submission(), next);
+        assert_eq!(frames.take_frame(), (next, true));
+        let following = frames.begin_tick();
+        frames.post(following);
+        assert_eq!(following, next + 1);
+        assert_eq!(frames.begin_submission(), following);
+        assert_eq!(frames.take_frame(), (following, true));
     }
 
     #[test]
@@ -1745,8 +1803,8 @@ mod tests {
         // frame of a tick that had begun before the loading frame was posted.
         let mut frames = Submitting { active: true, ..Default::default() };
         let tick = frames.begin_tick();
-        post(&mut frames, None);
-        post(&mut frames, Some(tick));
+        frames.post(0);
+        frames.post(tick);
         let (mut reports, mut last, mut sampled) = (Vec::new(), 0, Vec::new());
         for _ in 0..2 {
             frames.begin_submission();
@@ -1800,7 +1858,7 @@ mod tests {
         let state = State::new(Submitting {
             active: true,
             last: 32,
-            posted: VecDeque::from([(31, true), (32, true)]),
+            posted: VecDeque::from([31, 32]),
             ..Default::default()
         });
         let events = RefCell::new(Vec::new());
@@ -1836,7 +1894,7 @@ mod tests {
             // Tick 1 is posted and begun, sends no title list, begins its
             // presentation, then drops before copying (e.g. failed GetBuffer).
             let tick = state.lock().begin_tick();
-            post(&mut state.lock(), Some(tick));
+            state.lock().post(tick);
             assert_eq!(state.lock().begin_submission(), tick);
             let abandoned = Presentation::begin(&state, &mark);
             drop(abandoned);
@@ -1859,8 +1917,8 @@ mod tests {
             // the newer frame's pending start ID.
             let first = state.lock().begin_tick();
             let second = state.lock().begin_tick();
-            post(&mut state.lock(), Some(first));
-            post(&mut state.lock(), Some(second));
+            state.lock().post(first);
+            state.lock().post(second);
             assert_eq!(state.lock().begin_submission(), first);
             let stale = Presentation::begin(&state, &mark);
             assert_eq!(state.lock().begin_submission(), second);
@@ -1876,7 +1934,7 @@ mod tests {
         let state = State::new(Submitting {
             active: true,
             last: 42,
-            posted: VecDeque::from([(41, true), (42, true)]),
+            posted: VecDeque::from([41, 42]),
             ..Default::default()
         });
         let events = RefCell::new(Vec::new());
@@ -1925,7 +1983,7 @@ mod tests {
         for presentation_first in [true, false] {
             let state = State::new(Submitting {
                 active: true,
-                posted: VecDeque::from([(1, true)]),
+                posted: VecDeque::from([1]),
                 last: 1,
                 ..Default::default()
             });
@@ -2028,7 +2086,7 @@ mod tests {
         }
 
         // Unwind safety: a panicking callback clears `starting` and wakes waiters.
-        let state = State::new(Submitting { active: true, posted: VecDeque::from([(1, true)]), last: 1, ..Default::default() });
+        let state = State::new(Submitting { active: true, posted: VecDeque::from([1]), last: 1, ..Default::default() });
         assert_eq!(state.lock().begin_submission(), 1);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             start_submission(&state, &|_, _| panic!("simulated callback panic"));
@@ -2057,7 +2115,7 @@ mod tests {
         for abandon_next in [false, true] {
             let state = State::new(Submitting {
                 active: true,
-                posted: VecDeque::from([(1, true), (2, true)]),
+                posted: VecDeque::from([1, 2]),
                 last: 2,
                 ..Default::default()
             });
@@ -2150,7 +2208,7 @@ mod tests {
         // while `starting == 1`) waits for frame 1's delivery and then claims 2.
         let state = State::new(Submitting {
             active: true,
-            posted: VecDeque::from([(1, true), (2, true)]),
+            posted: VecDeque::from([1, 2]),
             last: 2,
             ..Default::default()
         });
@@ -2207,7 +2265,7 @@ mod tests {
         const WAITERS: usize = 4;
         let state = State::new(Submitting {
             active: true,
-            posted: VecDeque::from([(1, true)]),
+            posted: VecDeque::from([1]),
             last: 1,
             ..Default::default()
         });
@@ -2270,7 +2328,7 @@ mod tests {
         let state = State::new(Submitting {
             active: true,
             last: 53,
-            posted: VecDeque::from([(51, true), (52, true), (53, true)]),
+            posted: VecDeque::from([51, 52, 53]),
             ..Default::default()
         });
         let events = RefCell::new(Vec::new());
@@ -2290,7 +2348,7 @@ mod tests {
             let mut frames = state.lock();
             frames.active = true;
             let tick = frames.begin_tick();
-            frames.posted.push_back((tick, true));
+            frames.posted.push_back(tick);
             assert_eq!(frames.begin_submission(), 54);
         }
         start_submission(&state, &mark);

@@ -3678,6 +3678,28 @@ fn lock_submitted(submitted: &Mutex<[u64; 2]>) -> TextureLock<'_, [u64; 2]> {
     TextureLock::new(submitted.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+fn try_lock_submitted(submitted: &Mutex<[u64; 2]>) -> Option<TextureLock<'_, [u64; 2]>> {
+    match submitted.try_lock() {
+        Ok(guard) => Some(TextureLock::new(guard)),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(TextureLock::new(e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[cfg(test)]
+mod submitted_lock_tests {
+    use super::*;
+
+    #[test]
+    fn try_lock_submitted_does_not_wait_for_an_existing_submission() {
+        let submitted = Mutex::new([0; 2]);
+        let held = lock_submitted(&submitted);
+        assert!(try_lock_submitted(&submitted).is_none());
+        drop(held);
+        assert!(try_lock_submitted(&submitted).is_some());
+    }
+}
+
 struct LockedSubmission<'a> {
     submitted: TextureLock<'a, [u64; 2]>,
     prep: SubmissionPrep,
@@ -14161,6 +14183,27 @@ pub(crate) fn settle_now(why: usize) {
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// Try to finish host submissions before synchronizing with a separate present queue.
+///
+/// The present callback already owns GraphicsTurn. Submission paths take
+/// submitted before reserving that turn, so blocking on submitted here can
+/// deadlock against a submitter waiting for this present. Skip this restart and
+/// retry on the next present instead.
+pub(crate) fn try_settle_for_sync() -> bool {
+    if !late() {
+        return true;
+    }
+    let Some(host) = host_if_initialized() else { return true };
+    let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
+    let Some(mut submitted) = try_lock_submitted(&host.submitted) else {
+        drop(locking);
+        return false;
+    };
+    drop(locking);
+    host.settle(&mut submitted, WHY_SYNC);
+    true
 }
 
 /// [`settle_now`] for a queue the title suspends (`crate::queue`): what it
@@ -28741,7 +28784,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(reflex.pin(), [width, height]);
+                    crate::slfg::before_present(&self.device, reflex.pin(), [width, height]);
                 }
                 // The present queue's fence value behind the present (0: the
                 // frames' own queue presents).

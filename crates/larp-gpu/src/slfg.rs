@@ -1284,13 +1284,68 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
 /// [`swap_chain_made`] says so of the next one.
 pub(crate) fn swap_chain_retired() {
     OWN_PRESENT_ACTIVE.store(false, Release);
+    clear_token_cache();
+}
+
+// Streamline recycles its ring of tokens, reusing only the most recent
+// index on a repeated lookup. Interleaved markers for adjacent frames
+// would otherwise advance the ring several times per present.
+// The eight cached slots assume Streamline's ring can hold all concurrently
+// live indices (a tick ahead, submission and present). TOKENS serializes
+// lookup and fetch only. Fewer repeat fetches narrow the window in which a
+// shorter ring could recycle a token while a caller is still using it.
+const TOKEN_SLOTS: usize = 8;
+
+struct TokenCache {
+    slots: [(u32, usize); TOKEN_SLOTS],
+    next: usize,
+}
+
+impl TokenCache {
+    const fn new() -> Self {
+        Self { slots: [(0, 0); TOKEN_SLOTS], next: 0 }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    fn get_or_fetch(
+        &mut self,
+        index: u32,
+        fetch: impl FnOnce() -> Option<*mut abi::FrameToken>,
+    ) -> Option<*mut abi::FrameToken> {
+        if let Some(&(_, ptr)) = self.slots.iter().find(|&&(id, ptr)| id == index && ptr != 0) {
+            return Some(ptr as *mut abi::FrameToken);
+        }
+        let token = fetch()?;
+        let ptr = token as usize;
+        // A recycled pointer now names this index alone.
+        if let Some(slot) = self.slots.iter_mut().find(|(_, cached)| *cached == ptr) {
+            *slot = (index, ptr);
+        } else {
+            self.slots[self.next] = (index, ptr);
+            self.next = (self.next + 1) % TOKEN_SLOTS;
+        }
+        Some(token)
+    }
+}
+
+// Serialize lookup and allocation together. This leaf lock covers only
+// Streamline's token bookkeeping, never sleep, markers or GPU work.
+static TOKENS: Mutex<TokenCache> = Mutex::new(TokenCache::new());
+
+fn clear_token_cache() {
+    TOKENS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
-    let mut token = std::ptr::null_mut();
-    // SAFETY: an out pointer and an index.
-    let code = unsafe { (sl.get_new_frame_token)(&mut token, &index) };
-    (code == 0 && !token.is_null()).then_some(token)
+    TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get_or_fetch(index, || {
+        let mut token = std::ptr::null_mut();
+        // SAFETY: both the out pointer and the frame index live through the call.
+        let code = unsafe { (sl.get_new_frame_token)(&mut token, &index) };
+        (code == 0 && !token.is_null()).then_some(token)
+    })
 }
 
 /// Frame numbers given to Streamline are 32-bit and never 0.
@@ -1484,6 +1539,17 @@ fn accepted(code: i32) -> bool {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// The presenter owns the state while tagging and switching. Restore even
+/// on unwind so the kept textures still outlive work already submitted.
+struct PresentState(State);
+
+impl Drop for PresentState {
+    fn drop(&mut self) {
+        *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::mem::take(&mut self.0));
+    }
+}
+
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
@@ -1549,15 +1615,36 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(device: &ID3D12Device, frame: u64, size: [u32; 2]) {
     if !live() {
         return;
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
+    // The host's presenter lock serializes all writers, including resize
+    // (same presenter -> submitted / present_sync order as prepare_swap_chain_change_for).
+    // Keep the last mode visible to status() and leave STATE unlocked across
+    // the settle and drain when a restart uses the dedicated present queue.
+    let mut state = {
+        let mut slot = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = slot.take().unwrap_or_default();
+        *slot = Some(State { on: state.on, generated: state.generated, ..State::default() });
+        PresentState(state)
+    };
+    let state = &mut state.0;
     let wanted = crate::dlssfg::asked_count();
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = state.get_or_insert_with(State::default);
+    let apply = |state: &mut State, on| {
+        switch(functions, state, on, wanted, size, own_present().is_some(), || {
+            if !crate::host::try_settle_for_sync() {
+                return SettleResult::Busy;
+            }
+            if drain_present_queue(device, "before releasing DLSS Frame Generation resources") {
+                SettleResult::Drained
+            } else {
+                SettleResult::Failed
+            }
+        })
+    };
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.take_previous(std::time::Instant::now());
     if frame == 0 {
@@ -1565,12 +1652,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        apply(state, false);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
+        apply(state, false);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1627,9 +1714,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     };
-    present_with_tags(state, inputs, sizes, tag, clear_tags, |f| f.keep, |state, on| {
-        switch(functions, state, on, wanted, size)
-    });
+    present_with_tags(state, inputs, sizes, tag, clear_tags, |f| f.keep, apply);
 }
 
 /// Only successfully tagged inputs can enable generation for this present.
@@ -1669,7 +1754,22 @@ fn kept_limit(swapchain_buffers: u32) -> usize {
     (swapchain_buffers as usize).saturating_add(2)
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SettleResult {
+    Busy,
+    Drained,
+    Failed,
+}
+
+fn switch(
+    functions: &Functions,
+    state: &mut State,
+    on: bool,
+    wanted: u32,
+    size: [u32; 2],
+    present_queue: bool,
+    settle: impl FnOnce() -> SettleResult,
+) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     if wanted == 0 {
@@ -1678,6 +1778,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     // A restart is this present with frame generation off and its resources
     // released; the next one turns it on again.
     let restart = std::mem::take(&mut state.restart) && state.on;
+    let orig_on = on;
     let on = on && wanted != 0 && !restart;
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
@@ -1706,10 +1807,34 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
+    let was_on = state.on;
+    let drained = if was_on && !on && restart && present_queue {
+        // Earlier presents on the separate queue may still use the resources.
+        match settle() {
+            SettleResult::Busy => {
+                // A submitter can hold submitted while waiting for the
+                // GraphicsTurn this present owns. Keep resources and retry.
+                if orig_on && wanted != 0 {
+                    state.restart = true;
+                }
+                false
+            }
+            SettleResult::Drained => true,
+            SettleResult::Failed => false,
+        }
+    } else {
+        true
+    };
+    if !drained && orig_on && wanted != 0 {
+        // Inputs are still tagged and the present queue did not drain:
+        // keep generation running rather than releasing resources in use.
+        return;
+    }
+    let release = restart && drained;
     let try_set = |enable: bool, gen_count: u32| -> i32 {
         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.num_frames_to_generate = gen_count.max(1);
-        options.flags = if restart { 0 } else { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF };
+        options.flags = if release { 0 } else { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF };
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
@@ -1717,7 +1842,6 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
-    let was_on = state.on;
     let code = try_set(on, generated);
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
     if accepted(code) {
@@ -1856,12 +1980,17 @@ pub(crate) fn after_present(signalled: u64) {
 pub(crate) fn resizing() -> bool {
     // Lock order: the host holds the presenter lock before taking STATE.
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    resizing_with(live(), state.as_mut(), &FG_PER, &QUIET, |options| {
+    let ready = resizing_with(live(), state.as_mut(), &FG_PER, &QUIET, |options| {
         let set_options = FUNCTIONS.get()?.dlssg_set_options?;
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: the presenting thread keeps the viewport and options alive for the call.
         Some(unsafe { set_options(&viewport, options) })
-    })
+    });
+    drop(state);
+    if ready {
+        clear_token_cache();
+    }
+    ready
 }
 
 fn resizing_with(
@@ -1951,6 +2080,47 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn token_cache_fetches_once_per_interleaved_frame_and_evicts_recycled_pointers() {
+        let mut cache = TokenCache::new();
+        let mut ring = [0u32; 6];
+        let mut calls = 0;
+        for id in [1, 2, 1, 2, 1, 3, 4, 5, 6, 1, 7, 7, 1] {
+            let token = cache.get_or_fetch(id, || {
+                let slot = calls % ring.len();
+                calls += 1;
+                ring[slot] = id;
+                Some(std::ptr::addr_of_mut!(ring[slot]).cast())
+            });
+            let slot = ring.iter().position(|&frame| frame == id).expect("frame still in the ring");
+            assert_eq!(token, Some(std::ptr::addr_of_mut!(ring[slot]).cast()));
+        }
+        // Frame 7 reused frame 1's slot, so only frame 1 needed a second fetch.
+        assert_eq!(calls, 8);
+    }
+
+    #[test]
+    fn token_cache_keeps_eight_frames_and_forgets_them_on_clear() {
+        let mut cache = TokenCache::new();
+        let mut tokens = [0u8; 9];
+        let mut token = |id: u32| Some(std::ptr::addr_of_mut!(tokens[id as usize - 1]).cast());
+        assert_eq!(cache.get_or_fetch(1, || None), None);
+        for id in 1..=8 {
+            assert_eq!(cache.get_or_fetch(id, || token(id)), token(id));
+        }
+        for id in 1..=8 {
+            assert_eq!(cache.get_or_fetch(id, || panic!("miss for frame {id}")), token(id));
+        }
+        assert_eq!(cache.get_or_fetch(9, || token(9)), token(9));
+        assert_eq!(cache.get_or_fetch(1, || None), None);
+        assert_eq!(cache.get_or_fetch(2, || None), token(2));
+        cache.clear();
+        for id in 2..=9 {
+            assert_eq!(cache.get_or_fetch(id, || None), None);
+        }
+        assert_eq!(cache.get_or_fetch(2, || token(1)), token(1));
+    }
 
     /// Exercise consecutive frame tokens with local input slots and a scripted driver.
     pub(crate) fn check_deferred_frame(
@@ -2237,7 +2407,9 @@ pub(super) mod tests {
         let functions = Functions { dlssg_set_options: Some(set), ..Functions::default() };
         let present = |state: &mut State, tagged, wanted, answer| {
             ANSWER.set(answer);
-            switch(&functions, state, tagged, wanted, [1920, 1080]);
+            switch(&functions, state, tagged, wanted, [1920, 1080], false, || {
+                panic!("single-queue restarts must not settle")
+            });
             CALLS.take()
         };
         let mut state = State { native_most: 1, most: 1, ..State::default() };
@@ -2267,6 +2439,91 @@ pub(super) mod tests {
         state.restarts = MOST_RESTARTS;
         assert_eq!(present(&mut state, false, 0, abi::RESULT_OK), [(abi::DLSSG_OFF, KEEP)]);
         assert_eq!(state.restarts, 0);
+    }
+
+    #[test]
+    fn only_restarts_on_the_present_queue_settle_before_set_options() {
+        use std::cell::{Cell, RefCell};
+        thread_local! {
+            static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn set(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+            // SAFETY: `switch` passes filled options.
+            let options = unsafe { &*options };
+            CALLS.with_borrow_mut(|calls| calls.push((options.mode, options.flags)));
+            abi::RESULT_OK
+        }
+        const KEEP: u32 = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let functions = Functions { dlssg_set_options: Some(set), ..Functions::default() };
+        let run = |state: &mut State, tagged, wanted, drained: SettleResult| {
+            let settles = Cell::new(0u32);
+            switch(&functions, state, tagged, wanted, [1920, 1080], true, || {
+                assert!(CALLS.with_borrow(Vec::is_empty), "settle must precede SetOptions");
+                settles.set(settles.get() + 1);
+                drained
+            });
+            (settles.get(), CALLS.take())
+        };
+
+        let mut state = State { native_most: 1, most: 1, ..State::default() };
+        // Losing tags for one present keeps resources without waiting.
+        assert_eq!(run(&mut state, true, 1, SettleResult::Failed), (0, vec![(abi::DLSSG_ON, KEEP)]));
+        assert_eq!(run(&mut state, false, 1, SettleResult::Failed), (0, vec![(abi::DLSSG_OFF, KEEP)]));
+        assert_eq!(run(&mut state, true, 1, SettleResult::Failed), (0, vec![(abi::DLSSG_ON, KEEP)]));
+
+        // A drained restart can release resources.
+        state.restart = true;
+        assert_eq!(run(&mut state, true, 1, SettleResult::Drained), (1, vec![(abi::DLSSG_OFF, 0)]));
+        assert_eq!(run(&mut state, true, 1, SettleResult::Failed), (0, vec![(abi::DLSSG_ON, KEEP)]));
+
+        // Tagged restart with undrained present queue keeps generation on.
+        state.restart = true;
+        assert_eq!(run(&mut state, true, 1, SettleResult::Failed), (1, vec![]));
+        assert!(state.on);
+        assert!(!state.restart);
+
+        // Untagged restart with undrained present queue turns off while retaining resources.
+        state.restart = true;
+        assert_eq!(run(&mut state, false, 1, SettleResult::Failed), (1, vec![(abi::DLSSG_OFF, KEEP)]));
+        assert!(!state.on);
+
+        // Turning the setting off retains resources without waiting.
+        state.on = true;
+        state.generated = 1;
+        state.restarts = MOST_RESTARTS;
+        state.restart = false;
+        assert_eq!(run(&mut state, true, 0, SettleResult::Failed), (0, vec![(abi::DLSSG_OFF, KEEP)]));
+        assert!(!state.on);
+        assert_eq!(state.restarts, 0);
+    }
+
+    #[test]
+    fn busy_submission_lock_keeps_restart_pending_without_releasing_resources() {
+        use std::cell::RefCell;
+        thread_local! {
+            static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn set(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+            // SAFETY: switch passes filled options.
+            let options = unsafe { &*options };
+            CALLS.with_borrow_mut(|calls| calls.push((options.mode, options.flags)));
+            abi::RESULT_OK
+        }
+        let functions = Functions { dlssg_set_options: Some(set), ..Functions::default() };
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            restart: true,
+            ..State::default()
+        };
+
+        switch(&functions, &mut state, true, 1, [1920, 1080], true, || SettleResult::Busy);
+
+        assert!(state.on);
+        assert!(state.restart);
+        assert!(CALLS.with_borrow(Vec::is_empty));
     }
 
     #[test]
