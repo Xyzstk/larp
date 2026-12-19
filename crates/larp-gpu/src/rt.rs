@@ -19,8 +19,8 @@
 //!   instance descriptions with every prebuilt bottom level's title address replaced by its
 //!   host structure's (a pass of ours; an instance naming no host structure gets mask 0 and no
 //!   structure, and is counted). An update needs the structure it updates; without one it is
-//!   a full build, counted. Its scratch is the range of the title's scratch buffer the call
-//!   names ([`title_scratch`]);
+//!   a full build, counted. A missing bottom level can use bounded layer scratch if the
+//!   title's range ([`title_scratch`]) is too short for the full build;
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes; diagnostics builds count their leaves' opaque bits), with
 //!   scratch of the layer's own (the title gives a rehydrate none);
@@ -827,9 +827,11 @@ const C_DECODES_KEPT: usize = 54;
 /// Updates given no compacted size: their structure is not compacted again and the title asks
 /// none ([`takes_size`]).
 const C_UPDATE_UNSIZED: usize = 55;
+#[cfg(feature = "diagnostics")]
+const C_REBUILD_SCRATCH: usize = 56;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 56;
+const C_REFUSED: usize = 57;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -873,7 +875,7 @@ fn count(hash: &str, what: usize) {
         }
     }
 }
-/// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
+/// Peak bytes of layer scratch in one call, including bottom-level rebuilds.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 
 /// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
@@ -2539,16 +2541,11 @@ fn refuse_build(jobs: &mut Vec<Job>, dest: u64, clear: impl FnOnce(u64)) {
     }
 }
 
-/// Keep the original indices for tables, copies and post-build slots.
-fn recording_jobs(jobs: &mut [Job], mut clear: impl FnMut(u64)) -> impl Iterator<Item = (usize, &mut Job)> {
-    jobs.iter_mut().enumerate().filter_map(move |(k, job)| {
-        if job.refused {
-            clear(job.dest);
-            None
-        } else {
-            Some((k, job))
-        }
-    })
+fn recording_job(job: &Job, clear: impl FnOnce(u64)) -> bool {
+    if job.refused {
+        clear(job.dest);
+    }
+    !job.refused
 }
 
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
@@ -3709,9 +3706,19 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
         let mut passes = false;
+        let mut rebuild_budget = 0u64;
+        let mut batch_scratch = 0u64;
         for run in build_runs(&mut jobs) {
-            passes |= record_jobs(ready, l, run, rehydrate);
+            passes |= record_jobs(
+                ready,
+                l,
+                run,
+                rehydrate,
+                &mut rebuild_budget,
+                &mut batch_scratch,
+            );
         }
+        SCRATCH_MOST.fetch_max(batch_scratch, Ordering::Relaxed);
         passes
     });
     if done.is_none() {
@@ -3972,7 +3979,14 @@ fn finish_decodes(
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -> bool {
+fn record_jobs(
+    ready: &Ready,
+    l: &HostList,
+    jobs: &mut [Job],
+    rehydrate: bool,
+    rebuild_budget: &mut u64,
+    batch_scratch: &mut u64,
+) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
         clear_refusals(jobs);
@@ -4168,14 +4182,13 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     }
     // The builds.
     let mut descs = Vec::new();
-    // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
     // Each built structure's scratch position (Ok(title_gpu) or Err(layer_offset)),
     // scratch byte size, and destination byte size, paired with `descs`.
     let mut scratch_at: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
+    let mut cpu_sizes: Vec<(usize, u32, u64)> = Vec::new();
     // Reserve room for every possible full-build fallback, but allocate only when a
     // recorded build actually needs a slot (compacted updates usually need none).
     let mut post_capacity = Some(jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64);
@@ -4183,22 +4196,26 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     let mut slots = 0u32;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
+    let mut pending = PendingBuilds::<Structure>::new();
     #[allow(clippy::type_complexity)]
-    let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let mut tops: Vec<(usize, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
     {
         let mut table_cursor = 0;
-        'jobs: for (k, job) in recording_jobs(jobs, clear_destination) {
+        'jobs: for (k, job) in jobs.iter_mut().enumerate() {
+            if !recording_job(job, |dest| pending.clear(dest, clear_destination)) {
+                continue;
+            }
             let instances = next_indexed(&tables, &mut table_cursor, k);
             if job.top && job.array.is_none() {
                 // No room for its instance array (counted). An empty top can still build.
-                clear_destination(job.dest);
+                pending.clear(job.dest, clear_destination);
                 if job.count > 0 {
                     continue;
                 }
             }
             if job.top && job.count > 0 && instances.is_none() {
                 Refusal::NoCopy.count();
-                map().as_mut().and_then(|m| gone(m, job.dest));
+                pending.clear(job.dest, clear_destination);
                 continue;
             }
             // SAFETY: the instance table owns a live buffer.
@@ -4210,14 +4227,18 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             // structure, [`Lease`]): into the mapped one's range where that is one and large
             // enough (the console's rehydrate is in place too, at the same address), else into
             // a new range, and the mapped one's goes back when the new one replaces it.
+            let prior = pending.get(job.dest);
             let destination = match &job.block {
                 Some(block) => Some((block.resource.clone(), job.dest, None)),
                 None => {
-                    let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).and_then(|s| {
-                        let lease = s.lease.as_ref()?;
-                        (s.top == job.top && s.size >= info.ResultDataMaxSizeInBytes)
-                            .then(|| (s.resource.clone(), s.gpu, Some(lease.clone())))
-                    });
+                    let mapped = {
+                        let m = map_read();
+                        prior.or_else(|| m.as_ref().and_then(|m| m.get(&job.dest))).and_then(|s| {
+                            let lease = s.lease.as_ref()?;
+                            (s.top == job.top && s.size >= info.ResultDataMaxSizeInBytes)
+                                .then(|| (s.resource.clone(), s.gpu, Some(lease.clone())))
+                        })
+                    };
                     if mapped.is_some() {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                     }
@@ -4227,11 +4248,10 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 }
             };
             let Some((resource, gpu, lease)) = destination else {
-                map().as_mut().and_then(|m| gone(m, job.dest));
+                pending.clear(job.dest, clear_destination);
                 continue;
             };
-            // Earlier jobs in this batch have already published their entries. Keep the
-            // decision and its replacement under the same lock, including after allocation.
+            // A private predecessor takes precedence even when span growth releases the lock.
             let mut span = job.span.take();
             let mut span_bytes = job.placed_bytes;
             let range = job.block.as_ref().map(|b| b.range);
@@ -4240,7 +4260,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 let Some((m, plan)) = lock_for_span(
                     || {
                         let m = map();
-                        let source = m.as_ref().and_then(|m| m.get(&job.dest)).map(BuildSource::from);
+                        let source = prior.or_else(|| m.as_ref().and_then(|m| m.get(&job.dest))).map(BuildSource::from);
                         let plan = job.plan(source, gpu);
                         (m, plan)
                     },
@@ -4254,10 +4274,10 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                         true
                     },
                 ) else {
-                    map().as_mut().and_then(|m| gone(m, job.dest));
+                    pending.clear(job.dest, clear_destination);
                     continue 'jobs;
                 };
-                let current = m.as_ref().and_then(|m| m.get(&job.dest));
+                let current = prior.or_else(|| m.as_ref().and_then(|m| m.get(&job.dest)));
                 let standing = current.filter(|_| plan.updating()).map(|s| s.compactable);
                 let compactable = plan.flags & ALLOW_COMPACTION != 0 && standing.unwrap_or(true);
                 let sizes = takes_size(plan.flags, standing, !job.posts.is_empty());
@@ -4276,7 +4296,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                         // inputs outside the lock and select the build again before publishing it.
                         drop(m);
                         let Some(out) = buffer(job.index_len(), BufferUse::KeptIndices) else {
-                            map().as_mut().and_then(|m| gone(m, job.dest));
+                            pending.clear(job.dest, clear_destination);
                             continue 'jobs;
                         };
                         pass_wait.before_pass(l);
@@ -4327,22 +4347,21 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                              (an update made a full build; the first 16 are said)"
                         );
                     }
-                    gone(m, job.dest);
+                    pending.clear(job.dest, |dest| { gone(m, dest); });
                     continue;
                 }
             }
-            let Some(need) = plan.scratch_bytes(&info, job.scratch, || {
+            let Some((scratch_pos, need)) =
+                plan.scratch(job, &mut scratch_len, rebuild_budget, || prior.is_none() && !m.contains_key(&job.dest))
+            else {
                 C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                gone(m, job.dest);
-            }) else { continue };
-            let scratch_pos = match job.scratch {
-                Some((at, _)) => Ok(at),
-                None => {
-                    let offset = scratch_len;
-                    scratch_len += need.max(1).next_multiple_of(256);
-                    Err(offset)
-                }
+                pending.clear(job.dest, |dest| { gone(m, dest); });
+                continue;
             };
+            #[cfg(feature = "diagnostics")]
+            if scratch_pos.is_err() && job.scratch.is_some() {
+                C[C_REBUILD_SCRATCH].fetch_add(1, Ordering::Relaxed);
+            }
             // (a range of a slab keeps its size; an update keeps the structure's)
             let size = lease.as_ref().map_or(plan.bytes, |l| l.len);
             scratch_at.push((scratch_pos, need.max(1), size.max(1)));
@@ -4366,12 +4385,12 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             // top level built before keeps the range it was built with, so a structure built
             // in place whose copy moved is read through its old copy until the next top-level
             // build: positions of before, bounded by that copy's own counts.
+            let current = prior.or_else(|| m.get(&job.dest));
             let range = if job.top {
                 job.array.clone()
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
-                let own = m
-                    .get(&job.dest)
+                let own = current
                     .filter(|s| s.gpu == gpu)
                     .and_then(|s| s.range.clone())
                     .filter(|r| r.len >= len);
@@ -4391,49 +4410,40 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             // Its compacted size's qword.
             let slot = post_slot(post.as_ref(), sizes, &mut slots);
             let at = slot.as_ref().map(|s| s.1);
-            // One kept whole ([`kept_whole`]), built in full or updated: its compacted size is
-            // its full size (the prebuild's), written here and not asked of the card, so the
-            // title sizes its compaction copy's destination to that and the copy is a clone.
-            if let (true, Some((p, s))) = (sized_here(slot.is_some(), flags, keeps_whole), &slot) {
-                // SAFETY: the mapping of the call's post-build buffer, a qword a compactable
-                // build; no query writes this one, and it is written under the map's lock
-                // before `put` below (a compaction copy reads it from the map).
-                unsafe {
-                    std::ptr::write_volatile(p.data.cast::<u64>().add(*s as usize), info.ResultDataMaxSizeInBytes)
-                };
+            // Defer CPU-side compacted-size writes until after layer scratch
+            // allocation succeeds so a dropped build never publishes a size.
+            if let (true, Some((_, s))) = (sized_here(slot.is_some(), flags, keeps_whole), &slot) {
+                cpu_sizes.push((k, *s, info.ResultDataMaxSizeInBytes));
             }
             if job.top {
-                tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
+                tops.push((k, resource.clone(), gpu, span.clone(), holds.clone()));
             }
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
-            if updating && m.get(&job.dest).is_some_and(Structure::resized) {
+            if updating && current.is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
             let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
-            put(
-                m,
-                job.dest,
-                Structure {
-                    resource,
-                    gpu,
-                    size,
-                    lease,
-                    span,
-                    top: job.top,
-                    updatable: flags & ALLOW_UPDATE != 0,
-                    build_flags: flags & !0x20,
-                    geom_sig: job.geom_sig,
-                    holds,
-                    range,
-                    ranges,
-                    compactable,
-                    compacted,
-                    updated,
-                    indices: job.kept.clone(),
-                },
-            );
+                if updating { (current.and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let structure = Structure {
+                resource,
+                gpu,
+                size,
+                lease,
+                span,
+                top: job.top,
+                updatable: flags & ALLOW_UPDATE != 0,
+                build_flags: flags & !0x20,
+                geom_sig: job.geom_sig,
+                holds,
+                range,
+                ranges,
+                compactable,
+                compacted,
+                updated,
+                indices: job.kept.clone(),
+            };
+            pending.stage(k, job.dest, scratch_pos, updating, structure, |s| put(m, job.dest, s));
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -4444,71 +4454,96 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 k,
                 at,
             ));
-            let counter = match (rehydrate, job.top, updating) {
-                (true, ..) => C_REHYDRATES,
-                (_, true, _) => C_TOPS,
-                (_, _, true) => C_UPDATES,
-                _ => C_BUILDS,
-            };
-            C[counter].fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            if job.top {
-                let described = Arc::new(std::mem::take(&mut job.described));
-                with(&TOPS, |m| {
-                    let builds = m.entry(job.dest).or_default();
-                    builds.push_front(described);
-                    builds.truncate(KEPT_BUILDS);
-                });
-            } else {
-                let how = match (rehydrate, updating, job.flags & 0x20 != 0) {
-                    (true, ..) => "rehydrated",
-                    (_, true, _) => "updated",
-                    (_, false, true) => "built (an update without a structure)",
-                    _ => "built",
-                };
-                let geometries = job
-                    .geometries
-                    .iter()
-                    .enumerate()
-                    .map(|(g, d)| {
-                        // SAFETY: triangle descriptions (`geometry` makes only those).
-                        let t = unsafe { d.Anonymous.Triangles };
-                        Geometry {
-                            vertex_format: t.VertexFormat.0 as u32,
-                            stride: t.VertexBuffer.StrideInBytes,
-                            vertices: t.VertexCount,
-                            index_format: t.IndexFormat.0 as u32,
-                            indices: t.IndexCount,
-                            transform: t.Transform3x4 != 0,
-                            packed: job.decodes.iter().any(|x| x.0 == g),
-                            quantised: job.positions.iter().any(|x| x.0 == g),
-                            opaque: d.Flags.0 & 1 != 0,
-                            source: job.sources[g],
-                        }
-                    })
-                    .collect();
-                with(&MADE, |m| m.insert(job.dest, Made { how: how.to_owned(), geometries }));
-            }
         }
     }
     if descs.is_empty() {
         return passes;
     }
-    // The layer's scratch, for a rehydrate call's builds.
-    SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
-    let scratch = if scratch_len == 0 {
+    // Disjoint layer scratch for rehydrates or missing bottom levels.
+    // Count only successfully allocated bytes toward SCRATCH_MOST.
+    let scratch = if pending.pending_puts.is_empty() {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, BufferUse::Scratch) else {
-            // The structures stay mapped but unbuilt this time: they are taken out.
-            let mut m = map();
-            for (_, k, _) in &descs {
-                m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
+        let (scratch, failed) = pending.allocate(
+            || (scratch_len != 0).then(|| buffer(scratch_len, BufferUse::Scratch)).flatten(),
+            |entries, allocated| {
+                let mut guard = map();
+                let m = guard.get_or_insert_with(BTreeMap::new);
+                publish_builds(m, entries, allocated, put);
+            },
+        );
+        if scratch.is_some() {
+            *batch_scratch = batch_scratch.saturating_add(scratch_len);
+        } else if !failed.is_empty() {
+            // A failed rehydrate leaves the standing entry alone. Removing it
+            // could erase a replacement installed by another list during allocation.
+            drop_unallocated_scratch(&mut descs, &mut scratch_at, &mut writes, &mut cpu_sizes, &failed);
+            tops.retain(|(k, ..)| failed.binary_search(k).is_err());
+            if descs.is_empty() {
+                return passes;
             }
-            return passes;
-        };
-        Some(scratch)
+        }
+        scratch
     };
+    for (desc, k, _) in &descs {
+        let job = &mut jobs[*k];
+        let updating = desc.Inputs.Flags.0 as u32 & 0x20 != 0;
+        let counter = match (rehydrate, job.top, updating) {
+            (true, ..) => C_REHYDRATES,
+            (_, true, _) => C_TOPS,
+            (_, _, true) => C_UPDATES,
+            _ => C_BUILDS,
+        };
+        C[counter].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if job.top {
+            let described = Arc::new(std::mem::take(&mut job.described));
+            with(&TOPS, |m| {
+                let builds = m.entry(job.dest).or_default();
+                builds.push_front(described);
+                builds.truncate(KEPT_BUILDS);
+            });
+        } else {
+            let how = match (rehydrate, updating, job.flags & 0x20 != 0) {
+                (true, ..) => "rehydrated",
+                (_, true, _) => "updated",
+                (_, false, true) => "built (an update without a structure)",
+                _ => "built",
+            };
+            let geometries = job
+                .geometries
+                .iter()
+                .enumerate()
+                .map(|(g, d)| {
+                    // SAFETY: triangle descriptions (`geometry` makes only those).
+                    let t = unsafe { d.Anonymous.Triangles };
+                    Geometry {
+                        vertex_format: t.VertexFormat.0 as u32,
+                        stride: t.VertexBuffer.StrideInBytes,
+                        vertices: t.VertexCount,
+                        index_format: t.IndexFormat.0 as u32,
+                        indices: t.IndexCount,
+                        transform: t.Transform3x4 != 0,
+                        packed: job.decodes.iter().any(|x| x.0 == g),
+                        quantised: job.positions.iter().any(|x| x.0 == g),
+                        opaque: d.Flags.0 & 1 != 0,
+                        source: job.sources[g],
+                    }
+                })
+                .collect();
+            with(&MADE, |m| m.insert(job.dest, Made { how: how.to_owned(), geometries }));
+        }
+    }
+    if !cpu_sizes.is_empty()
+        && let Some(p) = post.as_ref()
+    {
+        let _m = map();
+        for &(_, s, size) in &cpu_sizes {
+            // SAFETY: persistent mapping of this call's post-build buffer;
+            // no GPU query writes `sized_here` slots, and only surviving builds remain.
+            unsafe { std::ptr::write_volatile(p.data.cast::<u64>().add(s as usize), size) };
+        }
+    }
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     for ((desc, _, _), &(at, _, _)) in descs.iter_mut().zip(&scratch_at) {
@@ -4573,14 +4608,131 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         }
         record_build_post_barrier(l);
     }
-    for (dest, resource, gpu, span, holds) in &tops {
-        shown_built(l, *dest, resource, *gpu, span, holds);
+    for (k, resource, gpu, span, holds) in &tops {
+        shown_built(l, jobs[*k].dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
     passes
+}
+
+struct PendingBuild<T> {
+    job: usize,
+    dest: u64,
+    needs_layer_scratch: bool,
+    cleared: bool,
+    value: T,
+}
+
+fn publish_builds<T>(
+    m: &mut BTreeMap<u64, T>,
+    mut entries: Vec<PendingBuild<T>>,
+    allocated: bool,
+    put: impl Fn(&mut BTreeMap<u64, T>, u64, T),
+) {
+    if !allocated {
+        // Give the last surviving update first claim on an empty destination.
+        entries.reverse();
+    }
+    for PendingBuild { dest, value, .. } in entries {
+        // Fallback requires a missing key and clear removes it. On failure,
+        // preserve any entry another list published during allocation.
+        if allocated || !m.contains_key(&dest) {
+            put(m, dest, value);
+        }
+    }
+}
+
+/// Keep the recording list's view separate from copy lookups on other lists.
+/// The index avoids scanning every earlier rehydrate for each destination.
+struct PendingBuilds<T> {
+    pending_puts: Vec<PendingBuild<T>>,
+    latest: BTreeMap<u64, Option<usize>>,
+}
+
+impl<T> PendingBuilds<T> {
+    fn new() -> Self {
+        Self { pending_puts: Vec::new(), latest: BTreeMap::new() }
+    }
+
+    fn get(&self, dest: u64) -> Option<&T> {
+        let index = (*self.latest.get(&dest)?)?;
+        Some(&self.pending_puts[index].value)
+    }
+
+    fn clear(&mut self, dest: u64, clear: impl FnOnce(u64)) {
+        // Keep job indices for failure filtering even after a refusal.
+        if self.latest.insert(dest, None).flatten().is_some() {
+            for entry in &mut self.pending_puts {
+                if entry.dest == dest {
+                    entry.cleared = true;
+                }
+            }
+        }
+        clear(dest);
+    }
+
+    fn stage(
+        &mut self,
+        job: usize,
+        dest: u64,
+        scratch: Result<u64, u64>,
+        updating: bool,
+        value: T,
+        put: impl FnOnce(T),
+    ) {
+        if scratch.is_err() || self.latest.contains_key(&dest) {
+            // Only an update inherits its predecessor's scratch dependency.
+            let previous = self.latest.get(&dest).copied().flatten();
+            let needs_layer_scratch = scratch.is_err()
+                || (updating && previous.is_some_and(|i| self.pending_puts[i].needs_layer_scratch));
+            self.latest.insert(dest, Some(self.pending_puts.len()));
+            self.pending_puts.push(PendingBuild { job, dest, needs_layer_scratch, cleared: false, value });
+        } else {
+            put(value);
+        }
+    }
+
+    fn allocate<S>(
+        mut self,
+        allocate: impl FnOnce() -> Option<S>,
+        publish: impl FnOnce(Vec<PendingBuild<T>>, bool),
+    ) -> (Option<S>, Vec<usize>) {
+        let scratch = allocate();
+        let allocated = scratch.is_some();
+        let mut entries = std::mem::take(&mut self.pending_puts);
+        // Staging follows job order, so failed indices stay sorted for binary search.
+        let mut failed = Vec::new();
+        entries.retain(|p| {
+            if !allocated && p.needs_layer_scratch {
+                failed.push(p.job);
+                false
+            } else {
+                !p.cleared
+            }
+        });
+        if !entries.is_empty() {
+            publish(entries, allocated);
+        }
+        (scratch, failed)
+    }
+}
+
+/// Keep each surviving descriptor aligned with its scratch, copies and size writes.
+fn drop_unallocated_scratch<T, W>(
+    descs: &mut Vec<(T, usize, Option<u32>)>,
+    scratch_at: &mut Vec<(Result<u64, u64>, u64, u64)>,
+    writes: &mut Vec<(usize, W)>,
+    cpu_sizes: &mut Vec<(usize, u32, u64)>,
+    failed: &[usize],
+) {
+    let mut jobs = descs.iter();
+    scratch_at.retain(|_| jobs.next().is_some_and(|(_, k, _)| failed.binary_search(k).is_err()));
+    descs.retain(|(_, k, _)| failed.binary_search(k).is_err());
+    writes.retain(|(k, _)| failed.binary_search(k).is_err());
+    cpu_sizes.retain(|(k, _, _)| failed.binary_search(k).is_err());
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -5172,18 +5324,46 @@ impl BuildPlan {
         true
     }
 
-    fn scratch_bytes(
+    /// Return the title address or reserve a disjoint layer offset. Only check for a
+    /// missing source on a short range, under the same lock that selected this plan.
+    fn scratch(
         &self,
-        info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
-        scratch: Option<(u64, u64)>,
-        refuse: impl FnOnce(),
-    ) -> Option<u64> {
+        job: &Job,
+        reserved: &mut u64,
+        rebuild_budget: &mut u64,
+        missing: impl FnOnce() -> bool,
+    ) -> Option<(Result<u64, u64>, u64)> {
+        const MAX_REBUILD: u64 = 16 * 1024 * 1024;
+        const MAX_BATCH: u64 = 64 * 1024 * 1024;
+        let info = &job.info;
         let bytes = if self.updating() { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-        if scratch.is_some_and(|(_, range)| bytes > range) {
-            refuse();
-            return None;
+        if let Some((gpu, range)) = job.scratch {
+            if bytes <= range {
+                return Some((Ok(gpu), bytes));
+            }
+            if self.updating() || job.flags & 0x20 == 0 || job.top || gpu == 0 || !gpu.is_multiple_of(256)
+                || range == 0 || bytes > MAX_REBUILD || !missing()
+            {
+                return None;
+            }
         }
-        Some(bytes)
+        let aligned = bytes.max(1).checked_next_multiple_of(256)?;
+        let next_budget = if job.scratch.is_some() {
+            let next = rebuild_budget.checked_add(aligned)?;
+            if next > MAX_BATCH {
+                return None;
+            }
+            Some(next)
+        } else {
+            None
+        };
+        let offset = *reserved;
+        let next = offset.checked_add(aligned)?;
+        if let Some(next_budget) = next_budget {
+            *rebuild_budget = next_budget;
+        }
+        *reserved = next;
+        Some((Err(offset), bytes))
     }
 }
 
@@ -6676,9 +6856,9 @@ pub(crate) fn report(frames: f64) {
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2} (taken from their full build by updates {:.2}), quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
-         updates given no compacted size (not compacted again, not asked) {:.2}, \
+         bottom-level rebuilds reserving layer scratch {:.2}, updates given no compacted size (not compacted again, not asked) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
-         {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
+         {alive} ({tops} top levels), {:.1} MB; the layer's scratch at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
          their geometry's flag, per frame (since the start): structures read {}, leaves {}, opaque {}, differing \
          {} of which leaf opaque and geometry not {} and geometry opaque and leaf not {}, naming no geometry {}; \
@@ -6697,6 +6877,7 @@ pub(crate) fn report(frames: f64) {
         per(C_POSITIONS),
         per(C_POSITION_VERTICES),
         per(C_UPDATE_WITHOUT),
+        per(C_REBUILD_SCRATCH),
         per(C_UPDATE_UNSIZED),
         per(C_COPY_WITHOUT),
         if refused.is_empty() { "none".to_owned() } else { refused.join(", ") },
@@ -8011,7 +8192,7 @@ mod live_parts_tests {
 
     fn update_batch(range: u64, sparse: bool, order: &[u32]) -> (Vec<(usize, u64, Option<u32>)>, Option<u64>) {
         use super::{
-            BuildSource, build_room, geom_signature, lock_for_span, post_slot, recording_jobs,
+            BuildSource, build_room, geom_signature, lock_for_span, post_slot, recording_job,
             refuse_build, takes_size,
         };
         use std::{cell::RefCell, collections::BTreeMap};
@@ -8054,7 +8235,8 @@ mod live_parts_tests {
 
         let mut recorded = Vec::new();
         let mut slots = 0;
-        for (k, job) in recording_jobs(&mut jobs, clear) {
+        for (k, job) in jobs.iter_mut().enumerate() {
+            if !recording_job(job, clear) { continue; }
             let mut span = sparse.then_some(job.placed_bytes);
             let mut may_grow = true;
             let (_, plan) = lock_for_span(
@@ -8111,7 +8293,7 @@ mod live_parts_tests {
     }
 
     fn mixed_batch(order: impl IntoIterator<Item = super::Job>) -> (Vec<u64>, Vec<Vec<u64>>) {
-        use super::{BuildSource, recording_jobs, refuse_build};
+        use super::{BuildSource, recording_job, refuse_build};
         use std::{cell::RefCell, collections::BTreeMap};
 
         let a = compacted_job();
@@ -8141,7 +8323,8 @@ mod live_parts_tests {
                 });
                 tables.push(live_parts(items, map.len(), |_| 0).0);
             }
-            for (_, job) in recording_jobs(batch, clear) {
+            for job in batch {
+                if !recording_job(job, clear) { continue; }
                 if job.top {
                     continue;
                 }
@@ -8259,6 +8442,215 @@ mod live_parts_tests {
     }
 
     #[test]
+    fn only_a_missing_bottom_level_can_replace_short_update_scratch() {
+        let mut job = compacted_job();
+        job.info.ScratchDataSizeInBytes = 1025;
+        job.info.UpdateScratchDataSizeInBytes = 256;
+        job.scratch = Some((0x20000, 256));
+        let source = super::BuildSource { layout: (false, true, 1, 17), bytes: 4096, gpu: job.dest };
+        let mut reserved = 0;
+        let mut budget = 0;
+        let update = job.plan(Some(source), job.dest);
+        assert_eq!(update.scratch(&job, &mut reserved, &mut budget, || panic!("update fits")), Some((Ok(0x20000), 256)));
+        let rebuild = job.plan(None, job.dest);
+        assert_eq!(rebuild.scratch(&job, &mut reserved, &mut budget, || false), None);
+        job.top = true;
+        assert_eq!(job.plan(None, job.dest).scratch(&job, &mut reserved, &mut budget, || true), None);
+        job.top = false;
+        job.flags = 1;
+        assert_eq!(job.plan(None, job.dest).scratch(&job, &mut reserved, &mut budget, || true), None);
+        job.flags = 0x21;
+        job.scratch = Some((0, 256));
+        assert_eq!(job.plan(None, job.dest).scratch(&job, &mut reserved, &mut budget, || true), None);
+        job.scratch = Some((0x20004, 256));
+        assert_eq!(job.plan(None, job.dest).scratch(&job, &mut reserved, &mut budget, || true), None);
+        job.scratch = Some((0x20000, 0));
+        assert_eq!(job.plan(None, job.dest).scratch(&job, &mut reserved, &mut budget, || true), None);
+        assert_eq!((reserved, budget), (0, 0));
+        job.scratch = Some((0x20000, 256));
+        let rebuild = job.plan(None, job.dest);
+        assert_eq!(rebuild.scratch(&job, &mut reserved, &mut budget, || true), Some((Err(0), 1025)));
+        assert_eq!(rebuild.scratch(&job, &mut reserved, &mut budget, || true), Some((Err(1280), 1025)));
+        assert_eq!((reserved, budget), (2560, 2560));
+    }
+
+    #[test]
+    fn rebuild_scratch_refuses_excess_without_consuming_the_budget() {
+        let mut job = compacted_job();
+        job.scratch = Some((0x20000, 256));
+        let plan = job.plan(None, job.dest);
+        let mut reserved = 0;
+        let mut budget = 0;
+        const MIB: u64 = 1024 * 1024;
+        job.info.ScratchDataSizeInBytes = 16 * MIB + 1;
+        assert_eq!(plan.scratch(&job, &mut reserved, &mut budget, || true), None);
+        job.info.ScratchDataSizeInBytes = 16 * MIB;
+        for i in 0..4 {
+            assert_eq!(plan.scratch(&job, &mut reserved, &mut budget, || true), Some((Err(i * 16 * MIB), 16 * MIB)));
+        }
+        assert_eq!(plan.scratch(&job, &mut reserved, &mut budget, || true), None);
+        assert_eq!((reserved, budget), (64 * MIB, 64 * MIB));
+    }
+
+    #[test]
+    fn rebuild_scratch_batch_budget_persists_across_split_runs() {
+        const MIB: u64 = 1024 * 1024;
+        let mut job = compacted_job();
+        job.flags = 0x21;
+        job.info.ScratchDataSizeInBytes = 16 * MIB;
+        job.scratch = Some((0x20000, 256));
+        let plan = job.plan(None, job.dest);
+        let mut budget = 0;
+        let mut reserved_a = 0;
+        for i in 0..3 {
+            assert_eq!(plan.scratch(&job, &mut reserved_a, &mut budget, || true), Some((Err(i * 16 * MIB), 16 * MIB)));
+        }
+        let mut reserved_b = 0;
+        assert_eq!(plan.scratch(&job, &mut reserved_b, &mut budget, || true), Some((Err(0), 16 * MIB)));
+        assert_eq!(plan.scratch(&job, &mut reserved_b, &mut budget, || true), None);
+        assert_eq!((reserved_a, reserved_b, budget), (48 * MIB, 16 * MIB, 64 * MIB));
+        // A rehydrate without title scratch is not bounded by the fallback budget.
+        job.scratch = None;
+        assert_eq!(plan.scratch(&job, &mut reserved_b, &mut budget, || true), Some((Err(16 * MIB), 16 * MIB)));
+        assert_eq!((reserved_b, budget), (32 * MIB, 64 * MIB));
+    }
+
+    #[test]
+    fn scratch_publication_waits_for_allocation() {
+        use std::{cell::RefCell, collections::BTreeMap};
+        for succeeds in [false, true] {
+            let shared = RefCell::new(BTreeMap::new());
+            let lookup = |dest| shared.borrow().get(&dest).copied();
+            let mut pending = super::PendingBuilds::new();
+            for (k, dest, scratch, value) in [
+                (0, 10, Err(0), "fallback"),
+                (1, 20, Ok(256), "independent"),
+                (2, 30, Err(512), "base"),
+                (3, 30, Ok(768), "update"),
+                (4, 40, Err(1024), "fallback"),
+                (5, 40, Ok(1280), "refused later"),
+                (6, 50, Err(1536), "fallback"),
+                (7, 50, Ok(1792), "full build"),
+                (8, 50, Ok(2048), "surviving update"),
+            ] {
+                if k == 3 {
+                    assert_eq!(pending.get(dest), Some(&"base"));
+                }
+                pending.stage(k, dest, scratch, k == 3 || k == 8, value, |s| {
+                    shared.borrow_mut().insert(dest, s);
+                });
+            }
+            pending.clear(40, |_| {});
+            assert_eq!(pending.get(30), Some(&"update"));
+            assert_eq!(pending.get(40), None);
+            let (result, failed) = pending.allocate(
+                || {
+                    assert_eq!(lookup(10), None);
+                    assert_eq!(lookup(20), Some("independent"));
+                    assert_eq!(lookup(30), None);
+                    assert_eq!(lookup(40), None);
+                    shared.borrow_mut().insert(30, "other list");
+                    assert_eq!(lookup(50), None);
+                    shared.borrow_mut().insert(50, "other list");
+                    succeeds.then_some(())
+                },
+                |entries, allocated| {
+                    super::publish_builds(&mut shared.borrow_mut(), entries, allocated, |m, dest, value| {
+                        m.insert(dest, value);
+                    });
+                },
+            );
+            assert_eq!(failed, if succeeds { vec![] } else { vec![0, 2, 3, 4, 6] });
+            assert_eq!(result.is_some(), succeeds);
+            assert_eq!(lookup(10), succeeds.then_some("fallback"));
+            assert_eq!(lookup(20), Some("independent"));
+            assert_eq!(lookup(30), Some(if succeeds { "update" } else { "other list" }));
+            assert_eq!(lookup(40), None);
+            assert_eq!(lookup(50), Some(if succeeds { "surviving update" } else { "other list" }));
+        }
+    }
+
+    #[test]
+    fn cleared_destination_accepts_a_full_build_without_layer_scratch() {
+        let mut pending = super::PendingBuilds::new();
+        pending.clear(10, |_| {});
+        let mut published = Vec::new();
+        pending.stage(1, 10, Ok(256), false, 1, |job| published.push(job));
+        let (_, failed) = pending.allocate(
+            || None::<()>,
+            |entries, _| published.extend(entries.into_iter().map(|p| p.value)),
+        );
+        assert!(failed.is_empty());
+        assert_eq!(published, [1]);
+    }
+
+    #[test]
+    fn unallocated_scratch_drops_only_fallback_and_dependent_builds() {
+        use super::drop_unallocated_scratch;
+        let dests = [0x1000u64, 0x2000, 0x1000, 0x3000, 0x3000, 0x3000, 0x3000];
+        let mut descs = vec![
+            (false, 0usize, None),
+            (false, 1, None),
+            (true, 2, None),
+            (false, 3, None),
+            (false, 4, None),
+            (true, 5, None),
+            (false, 6, None),
+        ];
+        let mut scratch_at = vec![
+            (Err(0), 1024, 4096),
+            (Ok(0x20000), 256, 4096),
+            (Ok(0x30000), 256, 4096),
+            (Err(1024), 1024, 4096),
+            (Ok(0x40000), 512, 4096),
+            (Ok(0x50000), 256, 4096),
+            (Err(2048), 1024, 4096),
+        ];
+        let mut writes = vec![(0usize, "a"), (1, "b"), (2, "c"), (3, "d"), (4, "e"), (5, "f"), (6, "g")];
+        let mut cpu_sizes = vec![
+            (0usize, 0u32, 111u64), (1, 1, 222), (2, 2, 333), (3, 3, 444),
+            (4, 4, 555), (5, 5, 666), (6, 6, 777),
+        ];
+        let mut shared = std::collections::BTreeMap::new();
+        let mut pending = super::PendingBuilds::new();
+        for (k, &(scratch, ..)) in scratch_at.iter().enumerate() {
+            pending.stage(k, dests[k], scratch, descs[k].0, k, |job| {
+                shared.insert(dests[k], job);
+            });
+        }
+        assert_eq!(shared.get(&0x3000), None);
+        let (_, failed) = pending.allocate(
+            || None::<()>,
+            |entries, allocated| {
+                assert_eq!(entries.iter().map(|p| p.job).collect::<Vec<_>>(), [4, 5]);
+                super::publish_builds(&mut shared, entries, allocated, |m, dest, value| {
+                    m.insert(dest, value);
+                });
+            },
+        );
+        assert_eq!(failed, [0, 2, 3, 6]);
+        assert_eq!(shared, std::collections::BTreeMap::from([(0x2000, 1), (0x3000, 5)]));
+        drop_unallocated_scratch(&mut descs, &mut scratch_at, &mut writes, &mut cpu_sizes, &failed);
+        assert_eq!(descs.iter().map(|d| d.1).collect::<Vec<_>>(), [1, 4, 5]);
+        assert_eq!(scratch_at, [(Ok(0x20000), 256, 4096), (Ok(0x40000), 512, 4096), (Ok(0x50000), 256, 4096)]);
+        assert_eq!(writes, [(1, "b"), (4, "e"), (5, "f")]);
+        let mut published = [0u64; 7];
+        for &(_, slot, size) in &cpu_sizes {
+            published[slot as usize] = size;
+        }
+        assert_eq!(published, [0, 222, 0, 0, 555, 666, 0]);
+        let mut all_fallback = vec![(false, 0usize, None)];
+        let mut all_scratch = vec![(Err(0), 1024, 4096)];
+        let mut all_writes = vec![(0usize, "x")];
+        let mut all_sizes = vec![(0usize, 0u32, 999u64)];
+        drop_unallocated_scratch(&mut all_fallback, &mut all_scratch, &mut all_writes, &mut all_sizes, &failed);
+        assert!(all_fallback.is_empty());
+        assert!(all_scratch.is_empty());
+        assert!(all_writes.is_empty());
+        assert!(all_sizes.is_empty());
+    }
+
+    #[test]
     fn recording_reacquires_span_after_prior_job_clears_destination() {
         use super::{BuildSource, lock_for_span};
         use std::{collections::BTreeMap, sync::RwLock};
@@ -8275,9 +8667,10 @@ mod live_parts_tests {
         // The earlier job's actual scratch refusal removes the compacted source.
         prior.info.UpdateScratchDataSizeInBytes = 2048;
         prior.scratch = Some((0x20000, 1024));
-        let short = prior.plan(Some(compacted), prior.dest).scratch_bytes(&prior.info, prior.scratch, || {
+        let short = prior.plan(Some(compacted), prior.dest).scratch(&prior, &mut 0, &mut 0, || false);
+        if short.is_none() {
             entries.write().unwrap().remove(&job.dest);
-        });
+        }
         assert!(short.is_none());
         let mut acquired = Vec::new();
         let mut may_grow = true;
@@ -8314,7 +8707,7 @@ mod live_parts_tests {
                 || ((), job.plan(None, job.dest)), Some(4096), Some(range), &mut may_grow,
                 |bytes| { acquired = Some(bytes); true },
             ).unwrap();
-            assert_eq!(plan.scratch_bytes(&job.info, job.scratch, || panic!("full scratch fits")), Some(4096));
+            assert_eq!(plan.scratch(&job, &mut 0, &mut 0, || panic!("full scratch fits")), Some((Ok(0x20000), 4096)));
             assert_eq!(acquired, expected);
             assert_eq!((plan.flags, plan.source, plan.bytes), (1, 0, 8192));
             assert_eq!(plan.bytes <= super::build_room(acquired.or(Some(4096)), Some(range)), expected.is_some());
