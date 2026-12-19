@@ -1,7 +1,7 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
 //! Most flags default ON (`<FLAG>=0` or `<FLAG>=off` disables them for A/B
-//! testing without rebuilding); `LARP_OPT_DRAW_BIND` and
-//! `LARP_OPT_RECORD_PRIORITY` are opt-in and default OFF.
+//! testing without rebuilding); `LARP_OPT_DRAW_BIND`, `LARP_OPT_RECORD_PRIORITY`,
+//! and `LARP_UPLOAD_SINGLEFLIGHT` are opt-in and default OFF.
 
 use std::sync::OnceLock;
 
@@ -34,6 +34,23 @@ pub(crate) fn fast_heap_tables() -> bool {
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+}
+
+/// Whether pinned upload-ring arena misses are coalesced (opt-in; default off).
+#[inline]
+pub(crate) fn upload_singleflight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = upload_singleflight_value(
+            std::env::var_os("LARP_UPLOAD_SINGLEFLIGHT").as_deref(),
+        );
+        tracing::info!(on, "perf: single-maker coalescing for pinned upload arenas (LARP_UPLOAD_SINGLEFLIGHT)");
+        on
+    })
+}
+
+fn upload_singleflight_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_UPLOAD_SINGLEFLIGHT", value).unwrap_or(false)
 }
 
 #[inline]
@@ -189,6 +206,32 @@ mod tests {
             assert!(
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_singleflight_is_opt_in_and_defaults_off() {
+        use super::upload_singleflight_value;
+
+        for (value, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("off"), false),
+            (Some("false"), false),
+            (Some("no"), false),
+            (Some("1"), true),
+            (Some("on"), true),
+            (Some("true"), true),
+            (Some("yes"), true),
+            (Some("2"), false),
+            (Some("garbage"), false),
+        ] {
+            assert_eq!(
+                upload_singleflight_value(value.map(OsStr::new)),
+                expected,
+                "{value:?}"
             );
         }
     }

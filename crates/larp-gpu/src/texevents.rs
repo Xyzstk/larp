@@ -2056,7 +2056,8 @@ where
             }
             None => match turn_gate() {
                 crate::ahead::Turn::Make(ticket) => turn = Some(ticket),
-                crate::ahead::Turn::Again => {}
+                // The gate was already consulted; don't serialize a second wait.
+                crate::ahead::Turn::Again => turn = Some(None),
             },
         }
     }
@@ -2145,10 +2146,11 @@ fn lock_queue() -> QueueGuard<'static> {
 ///
 /// `QUEUE` protects the queue only: memory to be made (a new arena, or a
 /// buffer of its own over [`OWN_UPLOAD`]) is made unlocked via [`upload_then_with`],
-/// coalesced per arena behind [`ARENA_GATE`] (`crate::ahead`) with a post-ticket
-/// re-check under `QUEUE`, so that drains are not held up by creation and
-/// concurrent exhaustion never double-allocates; any discarded or replaced
-/// buffer is dropped outside `QUEUE`.
+/// coalesced per arena behind [`ARENA_GATE`] (`crate::ahead`) with a bounded
+/// wait and post-ticket re-check under `QUEUE`; a timeout falls back to inline
+/// creation. Drains are not held up by creation, and any discarded or replaced
+/// buffer is dropped outside `QUEUE`. Pinned-ring singleflight is opt-in;
+/// `LARP_UPLOAD_AHEAD` also enables coalescing and the background worker.
 fn upload_then<R>(
     len: u64,
     may: impl Fn(&Queue) -> bool,
@@ -2163,7 +2165,7 @@ fn upload_then<R>(
         crate::host::now_ms,
         may,
         then,
-        || crate::ahead::turn(ARENA_GATE),
+        || crate::ahead::turn_pinned(ARENA_GATE),
         |want| {
             let made = want.make()?;
             if ahead_on && made.is_arena() {
@@ -7619,6 +7621,7 @@ mod upload_ahead_tests {
         ahead: AheadArenaSlot<LockCheckedArena, ()>,
         wants_ahead_calls: AtomicUsize,
         wants_ahead_reply: bool,
+        reject_made: bool,
     }
 
     impl TestUploadQueue {
@@ -7628,6 +7631,7 @@ mod upload_ahead_tests {
                 ahead: AheadArenaSlot::new(),
                 wants_ahead_calls: AtomicUsize::new(0),
                 wants_ahead_reply: false,
+                reject_made: false,
             }
         }
     }
@@ -7664,6 +7668,9 @@ mod upload_ahead_tests {
             made: Self::Made,
             _finished: u64,
         ) -> Result<(Self::Cut, Option<Self::Made>), Self::Made> {
+            if self.reject_made {
+                return Err(made);
+            }
             if let Some((ref arena, ref mut used)) = self.active
                 && *used + len <= ARENA
             {
@@ -7844,6 +7851,109 @@ mod upload_ahead_tests {
             q.active.take()
         };
         drop(active);
+    }
+
+    #[test]
+    fn upload_then_does_not_reenter_gate_after_maker_returns_none() {
+        const SIBLINGS: usize = 4;
+        const CUT: u64 = 1 << 20;
+
+        let queue = Arc::new(Mutex::new({
+            let mut queue = TestUploadQueue::new();
+            queue.reject_made = true;
+            queue
+        }));
+        let gate = Arc::new(crate::ahead::Gate::new());
+        let drops_unlocked = Arc::new(AtomicUsize::new(0));
+        let sibling_turn_calls = Arc::new(AtomicUsize::new(0));
+        let inline_makes = Arc::new(AtomicUsize::new(0));
+        let (ticket_tx, ticket_rx) = std::sync::mpsc::channel();
+
+        let maker_queue = Arc::clone(&queue);
+        let maker_gate = Arc::clone(&gate);
+        let maker = std::thread::spawn(move || {
+            let result = upload_then_with(
+                CUT,
+                true,
+                || maker_queue.lock().unwrap(),
+                || 0,
+                || 1_000,
+                |_| true,
+                |_, cut| cut,
+                || {
+                    let turn = maker_gate.turn_with(
+                        "test-maker-failure",
+                        Duration::from_secs(30),
+                        |_| {},
+                    );
+                    if matches!(&turn, crate::ahead::Turn::Make(Some(_))) {
+                        ticket_tx.send(()).unwrap();
+                    }
+                    turn
+                },
+                |_want| {
+                    assert!(
+                        maker_gate.wait_until_waiting(SIBLINGS, Duration::from_secs(5)),
+                        "all siblings must park before the maker reports allocation failure"
+                    );
+                    None
+                },
+            );
+            assert!(result.is_none(), "the first maker deliberately returns no arena");
+        });
+
+        ticket_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first maker must own the gate before siblings start");
+
+        let siblings: Vec<_> = (0..SIBLINGS)
+            .map(|id| {
+                let queue = Arc::clone(&queue);
+                let gate = Arc::clone(&gate);
+                let drops_unlocked = Arc::clone(&drops_unlocked);
+                let sibling_turn_calls = Arc::clone(&sibling_turn_calls);
+                let inline_makes = Arc::clone(&inline_makes);
+                std::thread::spawn(move || {
+                    let result = upload_then_with(
+                        CUT,
+                        true,
+                        || queue.lock().unwrap(),
+                        || 0,
+                        || 1_000,
+                        |_| true,
+                        |_, cut| cut,
+                        || {
+                            sibling_turn_calls.fetch_add(1, Ordering::Relaxed);
+                            gate.turn_with(
+                                "test-maker-failure",
+                                Duration::from_secs(30),
+                                |_| {},
+                            )
+                        },
+                        |_want| {
+                            inline_makes.fetch_add(1, Ordering::Relaxed);
+                            Some(LockCheckedArena {
+                                id,
+                                queue_lock: Arc::clone(&queue),
+                                drops_unlocked: Arc::clone(&drops_unlocked),
+                            })
+                        },
+                    );
+                    assert!(result.is_none(), "the test queue rejects every inline arena");
+                })
+            })
+            .collect();
+
+        for sibling in siblings {
+            sibling.join().unwrap();
+        }
+        maker.join().unwrap();
+
+        assert_eq!(sibling_turn_calls.load(Ordering::Relaxed), SIBLINGS);
+        assert_eq!(inline_makes.load(Ordering::Relaxed), SIBLINGS);
+        assert_eq!(drops_unlocked.load(Ordering::Relaxed), SIBLINGS);
+        assert_eq!(gate.waits(), SIBLINGS as u64);
+        assert_eq!(gate.timeouts(), 0, "a completed maker must wake waiters, not time them out");
     }
 
     #[test]

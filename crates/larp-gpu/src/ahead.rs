@@ -3,9 +3,11 @@
 //! Adapted from `ka1qux/clancy-larp` (`51d5e554`), licensed under GPL-3.0-or-later.
 //!
 //! Upload memory is otherwise allocated inline by the thread that runs out:
-//! placed-buffer upload heaps (`crate::heaps`, 128 MiB) and texture-event
-//! upload arenas (`crate::texevents`, 32 MiB). With `LARP_UPLOAD_AHEAD` on
-//! (explicit opt-in; off by default):
+//! placed-buffer upload heaps (`crate::heaps`, 128 MiB) and pinned upload
+//! arenas for pieces and texture events (32 MiB). Pinned-ring arena misses use
+//! single-maker coalescing when opted in (`LARP_UPLOAD_SINGLEFLIGHT=1`, default off).
+//!
+//! With `LARP_UPLOAD_AHEAD` on (explicit opt-in; off by default):
 //!
 //! - **Ahead.** When an upload pool is past 75% used with no spare, a single
 //!   background worker at `THREAD_PRIORITY_BELOW_NORMAL` pre-creates the next
@@ -17,10 +19,13 @@
 //!   a thread that runs out while another makes one waits up to [`WAIT_MOST`]
 //!   (250 ms), asking for a temporary boost to `THREAD_PRIORITY_NORMAL`, and
 //!   retries before falling back to inline creation. A denied priority change
-//!   leaves the same bounded wait and ticket wakeup in place.
+//!   leaves the same bounded wait and ticket wakeup in place. Ahead mode also
+//!   enables coalescing for upload pools whose default singleflight switch is
+//!   disabled.
 //!
-//! Off (the default, or `LARP_UPLOAD_AHEAD=0`), upload memory is allocated
-//! inline where it runs out, as before.
+//! Off (the default, or `LARP_UPLOAD_AHEAD=0`), there is no speculative
+//! background creation; pinned rings coalesce arena misses when either
+//! `LARP_UPLOAD_SINGLEFLIGHT=1` or `LARP_UPLOAD_AHEAD=1`, then fall back inline.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -320,9 +325,9 @@ pub(crate) fn made(what: What, ahead: bool) {
 
 static PRIORITY_FAILURES: AtomicU64 = AtomicU64::new(0);
 
-/// Returns `([heaps_ahead, heaps_inline, arenas_ahead, arenas_inline, waits, priority_failures], held_bytes)`
+/// Returns `([heaps_ahead, heaps_inline, arenas_ahead, arenas_inline, waits, timeouts, priority_failures], held_bytes)`
 /// for `crate::made`'s periodic log line.
-pub(crate) fn counts() -> ([u64; 6], u64) {
+pub(crate) fn counts() -> ([u64; 7], u64) {
     (
         [
             COUNT[0].load(Ordering::Relaxed),
@@ -330,6 +335,7 @@ pub(crate) fn counts() -> ([u64; 6], u64) {
             COUNT[2].load(Ordering::Relaxed),
             COUNT[3].load(Ordering::Relaxed),
             GATE.waits(),
+            GATE.timeouts(),
             PRIORITY_FAILURES.load(Ordering::Relaxed),
         ],
         BUDGET.held(),
@@ -345,6 +351,7 @@ pub(crate) struct Gate {
     #[cfg(test)]
     waiting_cv: Condvar,
     waits: AtomicU64,
+    timeouts: AtomicU64,
 }
 
 struct GateState {
@@ -393,11 +400,16 @@ impl Gate {
             #[cfg(test)]
             waiting_cv: Condvar::new(),
             waits: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn waits(&self) -> u64 {
         self.waits.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn timeouts(&self) -> u64 {
+        self.timeouts.load(Ordering::Relaxed)
     }
 
     /// Blocks up to `timeout` until at least `expected` callers are parked in
@@ -477,6 +489,7 @@ impl Gate {
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
             else {
+                self.timeouts.fetch_add(1, Ordering::Relaxed);
                 break Turn::Make(None);
             };
             g = self
@@ -492,15 +505,45 @@ impl Gate {
 
 static GATE: Gate = Gate::new();
 
-/// Coalesces an exhausted caller for `kind` at the layer's gate; when
-/// `LARP_UPLOAD_AHEAD` is off (or shutdown has begun), falls straight back to
-/// inline creation with no ticket.
+/// Coalesces an exhausted caller for `kind` at the layer's gate when
+/// `LARP_UPLOAD_AHEAD` is on; otherwise falls back to inline creation.
 pub(crate) fn turn(kind: &'static str) -> Turn<'static> {
     if on() && !is_shutdown() {
         GATE.turn_with(kind, WAIT_MOST, hurry)
     } else {
         Turn::Make(None)
     }
+}
+
+fn turn_pinned_with<'a>(
+    gate: &'a Gate,
+    kind: &'static str,
+    singleflight: bool,
+    ahead_on: bool,
+    shutdown: bool,
+    most: Duration,
+    on_hurry: impl FnOnce(u64),
+) -> Turn<'a> {
+    if (singleflight || ahead_on) && !shutdown {
+        gate.turn_with(kind, most, on_hurry)
+    } else {
+        Turn::Make(None)
+    }
+}
+
+/// Coalesces an exhausted pinned upload-ring caller for `kind`. The opt-in
+/// `LARP_UPLOAD_SINGLEFLIGHT` switch works without the background worker;
+/// `LARP_UPLOAD_AHEAD` also enables the same gate.
+pub(crate) fn turn_pinned(kind: &'static str) -> Turn<'static> {
+    turn_pinned_with(
+        &GATE,
+        kind,
+        crate::perf_flags::upload_singleflight(),
+        on(),
+        is_shutdown(),
+        WAIT_MOST,
+        hurry,
+    )
 }
 
 /// Non-blocking maker ticket at the layer's gate for our background worker.
@@ -1362,6 +1405,128 @@ mod tests {
     }
 
     #[test]
+    fn pinned_ring_singleflight_is_independent_of_the_ahead_worker() {
+        let gate = Arc::new(Gate::new());
+        let Turn::Make(Some(ticket)) = turn_pinned_with(
+            &gate,
+            "pieces upload arenas",
+            true,
+            false,
+            false,
+            Duration::from_secs(10),
+            |_| {},
+        ) else {
+            panic!("explicitly enabled pinned singleflight must acquire a maker ticket");
+        };
+
+        let waiter_gate = Arc::clone(&gate);
+        let waiter = std::thread::spawn(move || {
+            matches!(
+                turn_pinned_with(
+                    &waiter_gate,
+                    "pieces upload arenas",
+                    true,
+                    false,
+                    false,
+                    Duration::from_secs(10),
+                    |_| {},
+                ),
+                Turn::Again
+            )
+        });
+        assert!(
+            gate.wait_until_waiting(1, Duration::from_secs(5)),
+            "pinned-ring sibling must wait behind the active maker"
+        );
+        drop(ticket);
+        assert!(waiter.join().unwrap());
+
+        let disabled = Gate::new();
+        assert!(
+            matches!(
+                turn_pinned_with(
+                    &disabled,
+                    "pieces upload arenas",
+                    false,
+                    false,
+                    false,
+                    Duration::from_secs(1),
+                    |_| {},
+                ),
+                Turn::Make(None)
+            ),
+            "singleflight off and ahead off must fall back inline"
+        );
+        assert!(
+            matches!(
+                turn_pinned_with(
+                    &disabled,
+                    "pieces upload arenas",
+                    false,
+                    true,
+                    false,
+                    Duration::from_secs(1),
+                    |_| {},
+                ),
+                Turn::Make(Some(_))
+            ),
+            "ahead mode must retain its coalescing gate"
+        );
+        assert!(
+            matches!(
+                turn_pinned_with(
+                    &disabled,
+                    "pieces upload arenas",
+                    true,
+                    true,
+                    true,
+                    Duration::from_secs(1),
+                    |_| {},
+                ),
+                Turn::Make(None)
+            ),
+            "shutdown must not wait on a coalescing gate"
+        );
+    }
+
+    #[test]
+    fn gate_wakes_a_parked_sibling_when_the_ticket_holder_panics() {
+        let gate = Arc::new(Gate::new());
+        let Turn::Make(Some(ticket)) =
+            gate.turn_with("panicking maker", Duration::from_secs(30), |_| {})
+        else {
+            panic!("first caller must own the maker ticket");
+        };
+
+        let waiter_gate = Arc::clone(&gate);
+        let waiter = std::thread::spawn(move || {
+            matches!(
+                waiter_gate.turn_with("panicking maker", Duration::from_secs(30), |_| {}),
+                Turn::Again
+            )
+        });
+        assert!(
+            gate.wait_until_waiting(1, Duration::from_secs(5)),
+            "the sibling must be parked before the maker unwinds"
+        );
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ticket = ticket;
+            panic!("simulated panic while holding the maker ticket");
+        }));
+        assert!(panic.is_err());
+        assert!(
+            waiter.join().unwrap(),
+            "dropping the ticket during unwind must wake the sibling with Turn::Again"
+        );
+        assert_eq!(
+            gate.timeouts(),
+            0,
+            "the wakeup must not depend on the wait timeout"
+        );
+    }
+
+    #[test]
     fn gate_hurries_only_our_worker_and_falls_back_after_timeout() {
         assert_eq!(WAIT_MOST, Duration::from_millis(250));
         let gate = Arc::new(Gate::new());
@@ -1406,6 +1571,11 @@ mod tests {
         });
         assert!(matches!(timed_out, Turn::Make(None)));
         assert!(!hurried_inline.load(Ordering::Relaxed));
+        assert_eq!(
+            gate.timeouts(),
+            1,
+            "the bounded inline wait is reported as a timeout"
+        );
         drop(inline_ticket);
     }
 

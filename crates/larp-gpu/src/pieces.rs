@@ -137,6 +137,7 @@ const CHUNK: u64 = 4 << 20;
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+const UPLOAD_GATE: &str = "pieces upload arenas";
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
@@ -694,10 +695,32 @@ impl State {
     }
 }
 
+/// Rechecks a pinned upload ring after taking its per-kind maker turn. The
+/// ticket is a marker, not a held mutex: callers keep it across allocation,
+/// then release it after installing the arena and dropping the ring lock.
+fn recheck_after_upload_turn<'a, C, W>(
+    want: W,
+    turn: impl FnOnce() -> crate::ahead::Turn<'a>,
+    mut cut: impl FnMut() -> Result<C, W>,
+) -> (W, Option<C>, Option<crate::ahead::Ticket<'a>>) {
+    let ticket = match turn() {
+        crate::ahead::Turn::Again => None,
+        crate::ahead::Turn::Make(ticket) => ticket,
+    };
+    match cut() {
+        Ok(cut) => {
+            drop(ticket);
+            (want, Some(cut), None)
+        }
+        Err(want) => (want, None, ticket),
+    }
+}
+
 /// `len` bytes of upload memory: the cut from the ring, or a buffer of its
 /// own over [`OWN_UPLOAD`]. `STATE` protects the table only: memory to be
 /// made is created outside `STATE` and installed under `STATE` afterwards,
-/// dropping any redundant allocation outside `STATE`.
+/// dropping any redundant allocation outside `STATE`. Concurrent arena
+/// misses use a bounded per-kind ticket and recheck before creating memory.
 fn upload(len: u64) -> Option<crate::staging::PinnedCut> {
     let finished = crate::host::finished();
     let want = {
@@ -707,6 +730,22 @@ fn upload(len: u64) -> Option<crate::staging::PinnedCut> {
             Err(want) => want,
         }
     };
+    let (want, cut, ticket) = if want.is_arena() {
+        recheck_after_upload_turn(
+            want,
+            || crate::ahead::turn_pinned(UPLOAD_GATE),
+            || {
+                let finished = crate::host::finished();
+                let mut g = state();
+                g.get_or_insert_with(State::default).uploads.cut(len, finished)
+            },
+        )
+    } else {
+        (want, None, None)
+    };
+    if let Some(cut) = cut {
+        return Some(cut);
+    }
     let made = want.make()?;
     let finished = crate::host::finished();
     let mut g = state();
@@ -718,11 +757,13 @@ fn upload(len: u64) -> Option<crate::staging::PinnedCut> {
         Ok(res) => res,
         Err(rejected) => {
             drop(g);
+            drop(ticket);
             drop(rejected);
             return None;
         }
     };
     drop(g);
+    drop(ticket);
     drop(spare);
     Some(cut)
 }
@@ -1940,6 +1981,84 @@ mod tests {
         let heap = State::default().uploads.heap();
         assert_eq!(heap.target(false, false), crate::staging::UploadTarget::Upload, "on Windows");
         assert_eq!(heap.target(true, false), crate::staging::UploadTarget::Upload, "under Wine");
+    }
+
+    #[test]
+    fn upload_miss_rechecks_ring_after_another_maker_finishes() {
+        let (want, cut, ticket) = recheck_after_upload_turn(
+            "arena",
+            || crate::ahead::Turn::Again,
+            || Ok::<_, &str>(42),
+        );
+        assert_eq!(want, "arena");
+        assert_eq!(cut, Some(42));
+        assert!(ticket.is_none());
+
+        let (want, cut, ticket) = recheck_after_upload_turn(
+            "arena",
+            || crate::ahead::Turn::Make(None),
+            || Ok::<_, &str>(43),
+        );
+        assert_eq!(want, "arena");
+        assert_eq!(
+            cut,
+            Some(43),
+            "a timed-out caller still rechecks before allocating"
+        );
+        assert!(ticket.is_none());
+    }
+
+    #[test]
+    fn upload_miss_after_turn_again_recheck_falls_back_to_inline_arena() {
+        struct Want(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Want {
+            fn make(self) -> Option<u32> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(42)
+            }
+        }
+
+        let inline_makes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let make_want = || Want(std::sync::Arc::clone(&inline_makes));
+        let (want, cut, ticket) = recheck_after_upload_turn(
+            make_want(),
+            || crate::ahead::Turn::Again,
+            || Err::<u32, Want>(make_want()),
+        );
+
+        assert!(cut.is_none());
+        assert!(ticket.is_none(), "Turn::Again carries no maker ticket");
+        assert_eq!(want.make(), Some(42), "the caller creates its arena inline");
+        assert_eq!(inline_makes.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn upload_miss_keeps_maker_ticket_when_recheck_still_misses() {
+        let gate = crate::ahead::Gate::new();
+        let crate::ahead::Turn::Make(Some(ticket)) = gate.turn_with(
+            "pieces upload test",
+            std::time::Duration::from_secs(1),
+            |_| {},
+        ) else {
+            panic!("test must acquire the maker ticket");
+        };
+        let (want, cut, ticket) = recheck_after_upload_turn(
+            "arena",
+            || crate::ahead::Turn::Make(Some(ticket)),
+            || Err::<u32, &str>("still needs an arena"),
+        );
+        assert_eq!(want, "still needs an arena");
+        assert!(cut.is_none());
+        let ticket = ticket.expect("maker ticket must stay alive across allocation");
+        assert!(
+            gate.try_ticket_with_gen("pieces upload test", None).is_none(),
+            "a second maker must not enter while the first allocation is in flight"
+        );
+        drop(ticket);
+        assert!(
+            gate.try_ticket_with_gen("pieces upload test", None).is_some(),
+            "the gate must release after the first allocation completes"
+        );
     }
 
     #[test]
