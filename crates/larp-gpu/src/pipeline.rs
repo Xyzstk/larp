@@ -1446,6 +1446,11 @@ pub fn input_given_at() -> Option<std::time::Instant> {
     make::input_given_at()
 }
 
+/// Called at entry to `frame_render_phases_create` (`make::render_phases_begin`).
+pub fn render_phases_begin() {
+    make::render_phases_begin();
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
