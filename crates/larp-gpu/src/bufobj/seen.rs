@@ -211,11 +211,7 @@ pub(crate) fn pieces(from: usize, to: usize) -> Vec<(usize, usize, Option<Desc>)
 /// caller's): its records go.
 pub(crate) fn gone(start: usize, borrowed: bool) {
     let mut map = creations();
-    let gone: Vec<(usize, u64)> =
-        map.range((start, 0)..=(start, u64::MAX)).filter(|(_, c)| c.borrowed == borrowed).map(|(k, _)| *k).collect();
-    for k in gone {
-        map.remove(&k);
-    }
+    map.extract_if((start, 0)..=(start, u64::MAX), |_, c| c.borrowed == borrowed).for_each(drop);
 }
 
 /// A miss inside a creation: (what became of it, borrowed, its chain).

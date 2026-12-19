@@ -1101,9 +1101,8 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
+    for (_, records) in named.by_place.extract_if(start..end, |_, _| true) {
+        for (i, key) in records {
             named.by_record.remove(&key);
             if let Some(e) = PLACED_TABLE.made(i) {
                 // The generation first: a making that stores its view after

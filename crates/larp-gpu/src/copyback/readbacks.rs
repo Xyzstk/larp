@@ -402,8 +402,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
     let end = start + len;
     let mut map = objects_mut();
-    let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
-    for s in over {
+    while let Some((&s, _)) = map.range(..end).next_back().filter(|(s, r)| **s + r.len > start) {
         if let Some(old) = map.remove(&s) {
             *old.lock_alive() = false;
             add(OVER, 1);

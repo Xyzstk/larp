@@ -877,9 +877,9 @@ pub fn created(resource: Resource, initial_data: bool) {
     let ring = CREATING.with(Cell::get).is_some_and(|c| c.ring);
     if registry_on() {
         let mut map = registry();
-        let gone: Vec<usize> = meeting(&map, resource.memory, end).map(|(m, _)| m).collect();
-        for m in gone {
-            map.remove(&m);
+        let first = meeting(&map, resource.memory, end).next().map(|(start, _)| start);
+        if let Some(first) = first {
+            map.extract_if(first..end, |_, _| true).for_each(drop);
         }
         map.insert(
             resource.memory,
@@ -961,10 +961,9 @@ pub fn released(memory: usize, cpu_kind: u8) {
     {
         counts::add(counts::RELEASES, 1);
         let mut ended = ended_notes();
-        let gone: Vec<usize> =
-            ended.range(memory..).take_while(|(_, v)| v.1 == memory).map(|(&s, _)| s).collect();
-        for s in gone {
-            ended.remove(&s);
+        let last = ended.range(memory..).take_while(|(_, v)| v.1 == memory).last().map(|(&s, _)| s);
+        if let Some(last) = last {
+            ended.extract_if(memory..=last, |_, _| true).for_each(drop);
         }
     }
     crate::finals::end_origin(Class::WcHeap, memory, Ended::BufferReleased);
@@ -1029,9 +1028,9 @@ pub(crate) fn ended_by_us(f: &crate::finals::Final) {
 #[cfg(feature = "diagnostics")]
 fn forget_ended(from: usize, to: usize) {
     let mut ended = ended_notes();
-    let gone: Vec<usize> = ended.range(..to).rev().take_while(|(_, v)| v.0 > from).map(|(&s, _)| s).collect();
-    for s in gone {
-        ended.remove(&s);
+    let first = ended.range(..to).rev().take_while(|(_, v)| v.0 > from).last().map(|(&s, _)| s);
+    if let Some(first) = first {
+        ended.extract_if(first..to, |_, _| true).for_each(drop);
     }
 }
 

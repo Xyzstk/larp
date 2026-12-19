@@ -209,13 +209,8 @@ fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u
 /// Removes all private-data entries belonging to `addr` in O(log N + k)
 /// without scanning unrelated objects or allocating.
 fn remove_private_data_from(map: &mut BTreeMap<(usize, Iid), Vec<u8>>, addr: usize) -> usize {
-    let mut removed = 0usize;
     let range = (addr, [0u8; 16])..=(addr, [u8::MAX; 16]);
-    while let Some(key) = map.range(range.clone()).next().map(|(&k, _)| k) {
-        map.remove(&key);
-        removed += 1;
-    }
-    removed
+    map.extract_if(range, |_, _| true).count()
 }
 
 fn remove_private_data(addr: usize) {

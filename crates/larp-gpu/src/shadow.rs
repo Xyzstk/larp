@@ -5202,15 +5202,11 @@ pub(crate) fn readback_written(start: u64) -> bool {
 pub(crate) fn let_go_taken(start: u64, released_end: Option<usize>) {
     let gone = {
         let mut map = buffers_mut();
-        let keys: Vec<(u64, usize)> =
-            map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
         let mut end = released_end.map_or(start, |end| end as u64);
         let mut gone = Vec::new();
-        for key in keys {
-            if let Some(entry) = map.remove(&key) {
-                end = end.max(entry.end);
-                gone.extend(entry.shadow);
-            }
+        for (_, entry) in map.extract_if((start, 0)..=(start, usize::MAX), |_, e| e.taken) {
+            end = end.max(entry.end);
+            gone.extend(entry.shadow);
         }
         crate::descriptor::stage::taken_changed(start, end);
         gone
