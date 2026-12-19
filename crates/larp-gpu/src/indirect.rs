@@ -553,11 +553,14 @@ enum Grid {
 /// Programs that can exceed [`PART`] groups in x, sorted by hash.
 const OVER: &[(&str, Grid)] = &[
     ("0ea6fac38d096770", Grid::Content),     // DenoiseShadowMaskLDSPacked
+    ("0f303afc7d91c03a", Grid::Content),     // TrailMapBlitBlurCombineFade_indirect
+    ("1a90e86251be0059", Grid::Content),     // IndirectApplyDiffusionInScattering
     ("1f1fbd86759b3da2", Grid::Tile8),       // ProjDecalReduceClassification_Scalarized
     ("2dc364df5d3278b8", Grid::FinalGather), // FinalGather_0_1_1_0
     ("34992f2b65a789a5", Grid::Tile8),       // TemporalResolve1_Alpha
     ("559d9f0184e15fe3", Grid::Content),     // TraceShadowRays_Checkerboard
     ("71883e40620a567a", Grid::Tile8),       // TemporalResolve2_Opaque_FrameStatistics
+    ("731a39171b568298", Grid::Content),     // IndirectApplyDiffusionInScattering_HeatHaze
     ("940c2635dc1312f4", Grid::FinalGather), // FinalGather_1_1_1_0
     ("b96880482a17f632", Grid::Tile8),       // ProjDecalReduceClassification_Vectorized
     ("c4183d3cbee28e8e", Grid::Tile8),       // ProjDecalResolve_Vectorized
@@ -1307,6 +1310,26 @@ mod tests {
             assert!(mode.plan("3b471c122be79b3e", (1920, 1080)).is_none());
             assert!(mode.plan("unknown", (1920, 1080)).is_none());
         }
+    }
+
+    #[test]
+    fn trail_map_and_wet_in_scattering_run_in_parts() {
+        // The trail map asks for 256 x 256 groups in x at every size; the wet in-scattering
+        // pair one per 8x8 pixels of a target 32 wider than the render: 484 x 270 at native
+        // 3840x2160, 644 x 270 at 5120x2160. Neither follows the output, so no part is gated.
+        for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
+            #[cfg(feature = "diagnostics")]
+            assert_eq!(bounded(hash), Bound::Unread, "{hash} has a read bound");
+            for mode in [SplitMode::Native, SplitMode::Extended, SplitMode::Wine] {
+                for size in [(1920, 1080), (3840, 2160), (5120, 2160), (0, 0)] {
+                    let plan = mode.plan(hash, size).unwrap_or_else(|| panic!("{hash} {size:?} not split"));
+                    assert!(split_records(0, plan).all(|r| r.count_at.is_none()), "{hash} {size:?}");
+                }
+            }
+        }
+        assert_eq!(parts(SplitMode::Native, 256 * 256), [65_535, 1, 0, 0]);
+        assert_eq!(parts(SplitMode::Native, 484 * 270), [65_535, 65_145, 0, 0]);
+        assert!(644 * 270 <= SplitMode::Native.capacity() * PART);
     }
 
     #[test]
