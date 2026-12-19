@@ -24222,10 +24222,13 @@ impl Meter {
                 #[cfg(feature = "diagnostics")]
                 let sweep = {
                     let found = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_SWEEP_FOUND[i].load(Ordering::Relaxed));
+                    let [first, copies, releases] =
+                        crate::draw::HEAP_FULL_PASSES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                     format!(
                         "{:.0} as the sweep's share; slots the sweep found changed that none of those had named, so far: {} \
                          whose view had ended, {} whose memory has no copy any more, {} with a copy where there was none, {} \
-                         with another copy, {} reading another range of the same copy",
+                         with another copy, {} reading another range of the same copy; full passes since last report: \
+                         {first} first, {copies} with copy log overflow, {releases} with release log overflow",
                         why[4], found[0], found[1], found[2], found[3], found[4],
                     )
                 };

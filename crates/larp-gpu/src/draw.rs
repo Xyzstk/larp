@@ -1996,6 +1996,10 @@ pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// their logs keep); in a diagnostics build, the sweep's share
 /// (`SWEEP_PASSES`).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Full passes since the last report: first pass, then overflows of the
+/// copy and release logs on subsequent passes (both can overflow together).
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_FULL_PASSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// What the sweep's looks found that none of the events had named
 /// ([`Picks::unheard`]): a view that had ended; a view whose memory has no
 /// copy any more; a copy where there was none; another copy; another range
@@ -5928,7 +5932,22 @@ impl State {
                 why[2] = (slots.len() - released) as u64;
                 false
             }
-            _ => {
+            // Only diagnostics distinguish the reasons for a full pass.
+            #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+            (passes, changes, entries) => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    if passes == 0 {
+                        HEAP_FULL_PASSES[0].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        if changes.is_none() {
+                            HEAP_FULL_PASSES[1].fetch_add(1, Ordering::Relaxed);
+                        }
+                        if entries.is_none() {
+                            HEAP_FULL_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
                 slots.extend(host.buffer_slots());
                 slots.extend(picks.slots.keys().copied());
                 true
