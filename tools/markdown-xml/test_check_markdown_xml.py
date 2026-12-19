@@ -39,6 +39,20 @@ class Findings(unittest.TestCase):
         self.assertEqual(check.findings("––\x0c".encode("utf-8")), [(1, 3, 0x0C)])
 
 
+    def test_positions_across_multiple_matches_and_bad_utf8(self):
+        data = b"\xe2\x82\x0c" + "é\ufffe".encode("utf-8") + b"\x80\x01\n\nA\x00"
+        self.assertEqual(
+            check.findings(data),
+            [(1, 2, 0x0C), (1, 4, 0xFFFE), (1, 6, 0x01), (3, 2, 0x00)],
+        )
+
+    def test_dense_line_counts_each_forbidden_code_point_once(self):
+        self.assertEqual(
+            check.findings(("字\uffff" * 2048).encode("utf-8")),
+            [(1, column, 0xFFFF) for column in range(2, 4097, 2)],
+        )
+
+
 class Main(unittest.TestCase):
     def run_main(self, paths, stdin=None):
         out = io.StringIO()

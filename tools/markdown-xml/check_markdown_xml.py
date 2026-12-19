@@ -27,11 +27,21 @@ def findings(data):
     counted from 1; the column in characters, as GitHub's annotations count
     it."""
     found = []
+    line = column = 1
+    end = 0
     for m in FORBIDDEN.finditer(data):
         at = m.start()
-        line_start = data.rfind(b"\n", 0, at) + 1
-        column = len(data[line_start:at].decode("utf-8", "replace")) + 1
-        found.append((data.count(b"\n", 0, at) + 1, column, ord(m.group().decode("utf-8"))))
+        breaks = data.count(b"\n", end, at)
+        if breaks:
+            line += breaks
+            column = 1
+            end = data.rfind(b"\n", end, at) + 1
+        # A match is one complete code point, beginning at a non-continuation
+        # byte. Decoding the gap separately preserves UTF-8 replacement counts.
+        column += len(data[end:at].decode("utf-8", "replace"))
+        found.append((line, column, ord(m.group().decode("utf-8"))))
+        column += 1
+        end = m.end()
     return found
 
 
