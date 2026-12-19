@@ -388,7 +388,7 @@ fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
-unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -1063,9 +1063,16 @@ fn path_name(buf: &[u16], len: usize) -> &[u16] {
     &buf[..len.min(buf.len())]
 }
 
-/// `module+rva`, or the bare address.
+/// `module+rva`, the title loop a stub of `crate::zeroloops` stands for, or
+/// the bare address.
 pub fn locate(address: usize) -> String {
-    module_of(address).unwrap_or_else(|| format!("{address:#x}"))
+    module_of(address)
+        .or_else(|| {
+            let site = crate::zeroloops::stub_site(address)?;
+            let loop_at = module_of(site).unwrap_or_else(|| format!("{site:#x}"));
+            Some(format!("{address:#x} (zero-loop stub for {loop_at})"))
+        })
+        .unwrap_or_else(|| format!("{address:#x}"))
 }
 
 fn module_of(address: usize) -> Option<String> {

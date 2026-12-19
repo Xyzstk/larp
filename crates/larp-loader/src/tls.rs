@@ -193,6 +193,18 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
 /// `len` writable, zeroed bytes within `rel32` reach of `[base, base +
 /// size)`, leaked like [`near`]'s page.
 pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
+    block_near(base, size, len, true)
+}
+
+/// [`near_block`], but only above `base + size`: for a block whose unwind
+/// data counts its offsets from `base` (`crate::zeroloops`), which an
+/// offset of 32 bits without sign then reaches.
+pub(crate) fn near_block_above(base: usize, size: usize, len: usize) -> Result<*mut u8> {
+    block_near(base, size, len, false)
+}
+
+/// [`near_block`], trying below the image (when `below`) and above it.
+fn block_near(base: usize, size: usize, len: usize, below: bool) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
     // The search spans 1 GiB each side, so every call site stays in reach.
     if size >= 1 << 30 {
@@ -201,7 +213,7 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
     let above = (base + size).next_multiple_of(GRANULE);
     for k in 0..(1usize << 14) {
         for hint in [
-            base.checked_sub(len.next_multiple_of(GRANULE) + k * GRANULE),
+            base.checked_sub(len.next_multiple_of(GRANULE) + k * GRANULE).filter(|_| below),
             Some(above + k * GRANULE),
         ] {
             let Some(hint) = hint else { continue };

@@ -347,6 +347,11 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The title's clzero zeroing loops as stores of ours, on processors without
+    // clzero (LARP_ZERO_LOOPS). Last of the patches, so that every byte-checked
+    // hook above was placed on the title's own bytes.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_loader::zeroloops::install(image.base(), image.info()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

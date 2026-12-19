@@ -401,6 +401,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Background upload heap/arena pre-creation and single-maker coalescing
     // (`ahead`): changes when upload memory is created, never pipeline descriptions.
     "LARP_UPLOAD_AHEAD",
+    // The title's clzero loops run as stores of ours (`larp_loader::zeroloops`):
+    // CPU code only, never a pipeline's description or shader code.
+    "LARP_ZERO_LOOPS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1755,6 +1758,27 @@ mod tests {
                 "LARP_COMMITTED_RT_PLACED_TEST={value} changed the identity"
             );
         }
+    }
+
+    /// Turning the title's zero-loop patch off or on keeps the warm
+    /// manifest: it changes CPU code only.
+    #[test]
+    fn zero_loops_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["0", "off", "1"] {
+            assert_eq!(
+                with(Some(("LARP_ZERO_LOOPS", value))),
+                base,
+                "LARP_ZERO_LOOPS={value} changed the identity"
+            );
+        }
+        assert_ne!(with(Some(("LARP_ZERO_LOOPS_2", "0"))), base);
     }
 
     #[test]
