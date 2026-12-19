@@ -1732,7 +1732,8 @@ fn lower_pool_budget(own: u64, asked: u64) -> Option<u64> {
 }
 
 /// The launch's explicit --stream-budget takes precedence over automatic
-/// sizing. Lower the category budgets in the same ratio as the pool.
+/// sizing. Lower the large category budgets in the same ratio as the
+/// pool and keep the small ones ([`category_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -1794,16 +1795,18 @@ fn lower_budget() {
         }
         return;
     };
+    let at = |i: usize| (t.categories + i * 8) as *mut u64;
+    // SAFETY: the title's ten budgets, eight bytes each, in its mapped
+    // image; its init thread is in the pager's init and nothing reads
+    // them before a hand-out.
+    let titles: [u64; CATEGORIES] = std::array::from_fn(|i| unsafe { at(i).read_volatile() });
+    let lowered = category_budgets(titles, asked, own);
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
+        *c = [titles[i], lowered[i]];
+        if c[1] != c[0] {
+            // SAFETY: as above.
+            unsafe { at(i).write_volatile(c[1]) };
         }
     }
     // SAFETY: the title's pool budget, as above.
@@ -1820,6 +1823,49 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// The largest of the title's category budgets [`lower_budget`] leaves at
+/// the title's size. The title sets categories 5 to 8 to 16, 8, 16 and
+/// 1 MiB on Series S and 64, 8, 64 and 1 MiB on Series X, what the map
+/// and the interface stream; the world's five are 80 MiB and more on
+/// both.
+const SMALL_CATEGORY: u64 = 64 << 20;
+
+/// The title's category budgets (`title`) once the pool's goes from `own`
+/// to `asked` ([`lower_budget`]), each a multiple of 64 KiB where lowered.
+///
+/// A small category (at most [`SMALL_CATEGORY`]) keeps the title's budget:
+/// lowering those with the pool (1 to 16 MB at the title's, halved at a
+/// 2000 MB pool) left the map screen on its loading screen for good, for
+/// at most some tens of MB saved. A larger one is lowered by the pool's
+/// ratio, so that the largest does not take most of a lowered pool, and
+/// further where that and the kept small ones together would pass the
+/// lowered pool: the large ones absorb what the small ones keep, and the
+/// budgets never add up to more than the pool's. A pool too small for the
+/// small ones alone lowers all of them in its ratio, as before.
+fn category_budgets(title: [u64; CATEGORIES], asked: u64, own: u64) -> [u64; CATEGORIES] {
+    let ratio =
+        |c: u64, to: u64, from: u64| (u128::from(c) * u128::from(to) / u128::from(from)) as u64;
+    let sum = |small: bool| {
+        let them = title.iter().filter(|&&c| (c <= SMALL_CATEGORY) == small);
+        them.fold(0u64, |s, &c| s.saturating_add(c))
+    };
+    let (kept, large) = (sum(true), sum(false));
+    if own == 0 {
+        return title;
+    }
+    if kept >= asked {
+        return title.map(|c| ratio(c, asked, own) & !0xFFFF);
+    }
+    // The large ones in the pool's ratio, or in that of what the small
+    // ones leave of the pool where the pool's would pass it.
+    let (to, from) = if ratio(large, asked, own) <= asked - kept {
+        (asked, own)
+    } else {
+        (asked - kept, large)
+    };
+    title.map(|c| if c <= SMALL_CATEGORY { c } else { ratio(c, to, from) & !0xFFFF })
 }
 
 /// Whole 64 KiB pages for a non-empty arena reservation that fits `u32` page indices.
@@ -4440,6 +4486,87 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn small_category_budgets_keep_the_titles_and_large_ones_scale() {
+        const MB: u64 = 1 << 20;
+        // The title's ten budgets on Series S, and a pool lowered from its
+        // 3977 MB to 2000 MB.
+        let title = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|c| c * MB);
+        let (own, asked) = (3977 * MB, 2000 * MB);
+        let got = category_budgets(title, asked, own);
+        assert_eq!(got[5..], title[5..], "a small category keeps the title's");
+        for (c, got) in title[..5].iter().zip(&got[..5]) {
+            let exact = c * (asked / MB) / (own / MB);
+            assert!(
+                *got <= exact && exact - got < 64 * 1024,
+                "{c}: {got} is not {exact} to 64 KiB"
+            );
+            assert_eq!(got & 0xFFFF, 0, "a multiple of 64 KiB");
+        }
+        // Series X's small ones (64, 8, 64 and 1 MiB) are kept too.
+        let x = [1029, 96, 100, 80, 100, 64, 8, 64, 1, 0].map(|c| c * MB);
+        let got_x = category_budgets(x, asked, own);
+        assert_eq!(got_x[5..], x[5..]);
+        assert_eq!(got_x[..5], got[..5], "the large ones as on Series S");
+        // A pool at the title's (no lowering asked) changes nothing.
+        assert_eq!(category_budgets(title, own, own), title.map(|c| c & !0xFFFF));
+    }
+
+    /// The kept small budgets never take the categories past the lowered
+    /// pool: the large ones absorb them, and are never above the pool's
+    /// ratio.
+    #[test]
+    fn category_budgets_stay_within_the_lowered_pool() {
+        const MB: u64 = 1 << 20;
+        let title = [1029, 96, 100, 80, 100, 64, 8, 64, 1, 0].map(|c| c * MB);
+        let sum = |b: [u64; CATEGORIES]| b.iter().sum::<u64>();
+        // The title's own pool, and one its categories nearly fill, where
+        // keeping the small ones would pass a lowered pool.
+        for own in [3977 * MB, sum(title)] {
+            for asked in (138 * MB..own).step_by(37 * MB as usize) {
+                let got = category_budgets(title, asked, own);
+                assert!(sum(got) <= asked, "{own} to {asked}: {} past the pool", sum(got));
+                assert_eq!(got[5..], title[5..], "{own} to {asked}: the small ones kept");
+                for (c, got) in title[..5].iter().zip(&got[..5]) {
+                    let ratio = (u128::from(*c) * u128::from(asked) / u128::from(own)) as u64;
+                    let ratio = ratio & !0xFFFF;
+                    assert!(*got <= ratio, "{own} to {asked}: {got} above the ratio's {ratio}");
+                }
+            }
+        }
+        // At the title's pool, 3977 MB, the large ones keep the pool's ratio.
+        let got = category_budgets(title, 2000 * MB, 3977 * MB);
+        assert_eq!(got[0], ((1029 * MB as u128 * 2000 / 3977) as u64) & !0xFFFF);
+        // A pool too small for the small ones alone lowers all in its ratio.
+        let tiny = category_budgets(title, 100 * MB, 3977 * MB);
+        assert!(sum(tiny) <= 100 * MB);
+        assert_eq!(tiny[5], ((64 * MB as u128 * 100 / 3977) as u64) & !0xFFFF);
+    }
+
+    /// [`lower_budget`] with an asked budget: the title's pool budget is the
+    /// asked one, the small categories keep theirs and the large ones are
+    /// lowered.
+    #[test]
+    fn lower_budget_keeps_the_small_categories_in_the_title() {
+        const MB: u64 = 1 << 20;
+        let _serial = title_of_statics(0, 3977 * MB);
+        let title = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|c| c * MB);
+        for (at, c) in TEST_CATEGORIES.iter().zip(title) {
+            at.store(c, Relaxed);
+        }
+        ASKED.store(2000 * MB, Relaxed);
+        lower_budget();
+        let now = TEST_CATEGORIES.each_ref().map(|c| c.swap(0, Relaxed));
+        ASKED.store(0, Relaxed);
+        BUDGET_FROM.store(BUDGET_TITLES, Relaxed);
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MB);
+        assert_eq!((OWN.load(Relaxed), LOWERED.load(Relaxed)), (3977 * MB, 2000 * MB));
+        assert_eq!(now, category_budgets(title, 2000 * MB, 3977 * MB));
+        assert_eq!(now[5..], title[5..]);
+        assert!(now[0] < title[0]);
+        assert!(now.iter().sum::<u64>() <= 2000 * MB);
+    }
 
     fn sample(system: u64, budget: u64) -> Option<crate::cardmem::Figures> {
         Some(crate::cardmem::Figures { system, budget, used: 0 })
