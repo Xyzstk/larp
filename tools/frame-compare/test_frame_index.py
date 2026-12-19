@@ -21,6 +21,19 @@ class FrameIndexTests(unittest.TestCase):
             self.assertEqual(set(frames), {Path("scene/frames/001.PNG"), Path("002.png")})
             self.assertEqual(frames[Path("002.png")], root / "002.png")
 
+    def test_ignores_empty_source_marked_subdirectory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            nested = root / "notes" / "nested"
+            nested.mkdir(parents=True)
+            (nested / ".larp-root").touch()
+            (nested / "README.md").touch()
+            (root / "001.png").touch()
+
+            frames = compare_frames.frames_in(root)
+
+            self.assertEqual(set(frames), {Path("001.png")})
+
     def test_rejects_source_marker_in_nested_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

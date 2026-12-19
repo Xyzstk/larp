@@ -29,22 +29,20 @@ def frames_in(directory):
     # Check each traversed directory once instead of resolving every PNG and
     # walking all of its ancestors to look for the source-tree marker.
     frames = {}
-    pending = [directory]
+    pending = [(directory, False)]
     while pending:
-        current = pending.pop()
-        if (current / ".larp-root").is_file():
-            raise ValueError("runtime inputs and outputs must be outside the source tree")
+        current, protected = pending.pop()
+        protected = protected or (current / ".larp-root").is_file()
         with os.scandir(current) as entries:
             for entry in entries:
                 path = Path(entry.path)
                 if entry.is_dir(follow_symlinks=False):
-                    pending.append(path)
-                elif entry.is_file():
-                    if path.suffix.lower() != ".png":
-                        continue
+                    pending.append((path, protected))
+                elif entry.is_file() and path.suffix.lower() == ".png":
                     # Preserve support for external file symlinks, while still
-                    # rejecting a link that points back into a source tree.
-                    resolved = external_path(path) if entry.is_symlink() else path
+                    # rejecting PNGs inside a marked source subtree or a link
+                    # that resolves back into a source tree.
+                    resolved = external_path(path) if protected or entry.is_symlink() else path
                     frames[path.relative_to(directory)] = resolved
     return frames
 
