@@ -19,7 +19,7 @@ FETCHED_PR_KEYS = {"number", "title", "body", "author", "draft", "base", "additi
 QUERY = """
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 40, after: $cursor) {
+    pullRequests(states: OPEN, first: 100, after: $cursor) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number title body isDraft additions deletions baseRefName

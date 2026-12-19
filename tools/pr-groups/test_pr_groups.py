@@ -318,6 +318,7 @@ class FetchTests(unittest.TestCase):
                         pr_groups.fetch_open_prs("larpcitybackup/larp")
                 self.assertIn("pagination", str(cm.exception))
                 self.assertLessEqual(len(calls), 2)
+                self.assertTrue(any("first: 100" in arg for arg in calls[0]))
 
 
 class FromJsonTests(unittest.TestCase):
