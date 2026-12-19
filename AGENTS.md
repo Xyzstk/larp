@@ -4,6 +4,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 
 ## Read Before You Act
 - Before writing or changing code, read `docs/agents/coding.md` and follow it.
+- Before prioritizing or executing performance work, read `docs/agents/performance.md` and follow it.
 - Before opening or substantially updating a PR, read `docs/agents/pull-requests.md` and follow it.
 - Before writing, changing or running a test, read `docs/agents/testing.md` and follow it.
 - Before writing error handling, a panic path (`unwrap`, `expect`), arithmetic or an `as` cast that sizes or addresses memory, a log line or a message a player may see, read `docs/agents/errors.md` and follow it.
@@ -49,4 +50,4 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Revert first on regressions:** When a merged PR causes a confirmed visual, crash, or performance regression, **revert it first** cleanly instead of stacking speculative band-aid fixes on top of a broken commit.
 
 ## 6. Instruction Files Stay Lean
-- `AGENTS.md` (and `CLAUDE.md`, which imports it) holds only invariants and one-line rules; agents load it whole on every task. Detail goes in one doc per activity under `docs/agents/` (`coding.md`, `pull-requests.md`, `errors.md`, `unsafe.md`, `hot-paths.md`, `concurrency.md`, `shaders.md`, `git.md`, `verifying.md`, `testing.md`, `reviewing.md`; later e.g. `debugging.md`), read only for that activity. A new rule adds one line here, or falls under its doc's trigger line, and its explanation goes in the activity's doc, not a new file. A new doc adds its trigger line to "Read Before You Act".
+- `AGENTS.md` (and `CLAUDE.md`, which imports it) holds only invariants and one-line rules; agents load it whole on every task. Detail goes in one doc per activity under `docs/agents/` (`coding.md`, `pull-requests.md`, `errors.md`, `unsafe.md`, `hot-paths.md`, `concurrency.md`, `shaders.md`, `git.md`, `verifying.md`, `testing.md`, `reviewing.md`, `issues.md`, `reflex2-framewarp.md`, `performance.md`; later e.g. `debugging.md`), read only for that activity. A new rule adds one line here, or falls under its doc's trigger line, and its explanation goes in the activity's doc, not a new file. A new doc adds its trigger line to "Read Before You Act".

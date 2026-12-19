@@ -2,11 +2,12 @@
 
 A hot path runs per draw, per dispatch, per descriptor or per copy, on many
 threads, for many players. Read this before changing one. Speed is a
-requirement and so is evidence: a perf claim carries before/after numbers
-(`docs/agents/pull-requests.md`); for one function, a benchmark in the repo's
-style, an `#[ignore]` test with its run command in the doc comment (see
-`xma_throughput` in `crates/larp-formats/src/xma.rs`), or a bench target
-(`docs/agents/testing.md`).
+requirement and so is evidence. Use the claim-appropriate metrics and
+comparison method in `performance.md`; for one function, use a benchmark in
+the repo's style, an `#[ignore]` test with its run command in the doc comment
+(see `xma_throughput` in `crates/larp-formats/src/xma.rs`), or a bench target
+(`docs/agents/testing.md`). `pull-requests.md` describes how to present the
+evidence in the PR.
 
 ## No allocation per call
 

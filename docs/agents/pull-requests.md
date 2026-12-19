@@ -26,7 +26,7 @@ The author is responsible for focused checks that establish the changed behaviou
 
 For a bug fix, add a regression test when the defect can be meaningfully reproduced in a test. If no useful test can exercise it, explain the limitation and provide the strongest practical alternative. Do not add a ceremonial test that cannot fail for the original defect.
 
-For a performance claim or optimization, provide a focused before/after measurement when it can be measured meaningfully. Use the same input and environment, describe the method and result, and avoid unsupported claims. A narrow function-level measurement does not imply a requirement to build or test the entire application locally. Do not benchmark unrelated paths merely because the changed code is near them.
+For performance claims, follow `performance.md` for scope-appropriate metrics and comparison. A function-level change may use a focused before/after measurement with the same input and environment; it does not imply a requirement to build or test the entire application locally. Do not benchmark unrelated paths merely because the changed code is near them.
 
 For Rust changes, run the narrowest useful `cargo test` first: target the changed test with a filter, then run the affected crate's relevant tests when needed to cover interactions. Include dependent or caller crates only when the changed interface or behaviour reaches them. A workspace-wide `cargo test --workspace` on every iteration recompiles and reruns large amounts of unrelated code, slowing feedback without adding useful signal for a one-function change. Do not make it a routine local gate; CI owns broad workspace, integration and platform-matrix validation.
 
