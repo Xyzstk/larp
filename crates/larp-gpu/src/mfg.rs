@@ -674,16 +674,36 @@ pub(crate) fn is_dlssg_provider_path(full_path: &str, file_name: &str) -> bool {
         && file_name_lower.ends_with(".bin")
 }
 
-/// Inspects loaded `nvngx_dlssg*.dll` and NVIDIA OTA DLSS-G `.bin` modules and patches the Ada
-/// `ngx_mfg_gate` check when `enabled() && arch() == Arch::Ada` (never patches on `Blackwell` or
-/// when an external unlocker DLL is loaded).
+fn should_unlock_loaded_providers(
+    enabled: bool,
+    external_loaded: bool,
+    arch: Arch,
+    is_discrete_nvidia: Option<bool>,
+) -> bool {
+    enabled && !external_loaded && arch == Arch::Ada && is_discrete_nvidia == Some(true)
+}
+
+/// Inspects loaded nvngx_dlssg*.dll and NVIDIA OTA DLSS-G .bin modules and patches the Ada
+/// ngx_mfg_gate check only on an initialized proprietary NVIDIA adapter with dedicated VRAM.
+/// It never patches on NVK, an unknown host, Blackwell, or when an external unlocker DLL is loaded.
 pub fn try_unlock_loaded_providers() {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
     use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    if !enabled() || external_loaded() || arch() != Arch::Ada {
+    let enabled = enabled();
+    let external_loaded = external_loaded();
+    let arch = arch();
+    if !enabled || external_loaded || arch != Arch::Ada {
+        return;
+    }
+
+    // Fail closed until the D3D12 host identifies the proprietary NVIDIA driver.
+    // DLSS-G and Streamline transitions retry this check after host initialization.
+    let is_discrete_nvidia =
+        crate::host::host_if_initialized().map(|host| host.is_discrete_nvidia());
+    if !should_unlock_loaded_providers(enabled, external_loaded, arch, is_discrete_nvidia) {
         return;
     }
 
@@ -1184,6 +1204,22 @@ mod tests {
         assert_eq!(join_notes(Some("A.".into()), None).as_deref(), Some("A."));
         assert_eq!(join_notes(None, Some("B.")).as_deref(), Some("B."));
         assert_eq!(join_notes(Some("A.".into()), Some("B.")).as_deref(), Some("A. B."));
+    }
+
+    #[test]
+    fn mfg_unlocker_requires_proprietary_nvidia_ada_host() {
+        let eligible = |enabled, external_loaded, arch, host| {
+            should_unlock_loaded_providers(enabled, external_loaded, arch, host)
+        };
+
+        assert!(eligible(true, false, Arch::Ada, Some(true)));
+        assert!(!eligible(true, false, Arch::Ada, Some(false)));
+        assert!(!eligible(true, false, Arch::Ada, None));
+        assert!(!eligible(false, false, Arch::Ada, Some(true)));
+        assert!(!eligible(true, true, Arch::Ada, Some(true)));
+        assert!(!eligible(true, false, Arch::Blackwell, Some(true)));
+        assert!(!eligible(true, false, Arch::AmpereTuring, Some(true)));
+        assert!(!eligible(true, false, Arch::Other, Some(true)));
     }
 
     #[test]
