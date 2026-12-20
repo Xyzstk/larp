@@ -322,6 +322,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Recording and submission queue selection leave the PSO unchanged.
     "LARP_ASYNC_COMPUTE",
     "LARP_ONE_QUEUE",
+    "LARP_NATIVE_COMPUTE_QUEUE",
     // The recording threads' priority (`larp-gpu` `list`): raising them
     // changes when lists are recorded, never what a pipeline's description
     // is, so an `=ab` A/B run keeps the manifest (and its A/B segments
@@ -1857,12 +1858,18 @@ mod tests {
             p.identity()
         };
         let base = with(None);
-        for name in ["LARP_REA_SCHED", "LARP_ASYNC_COMPUTE", "LARP_ONE_QUEUE"] {
+        for name in [
+            "LARP_REA_SCHED",
+            "LARP_ASYNC_COMPUTE",
+            "LARP_ONE_QUEUE",
+            "LARP_NATIVE_COMPUTE_QUEUE",
+        ] {
             for value in ["1", "0"] {
                 assert_eq!(with(Some((name, value))), base, "{name}={value} changed the identity");
             }
         }
         assert_ne!(with(Some(("LARP_ONE_QUEUE_2", "1"))), base);
+        assert_ne!(with(Some(("LARP_NATIVE_COMPUTE_QUEUE_2", "1"))), base);
         assert_ne!(with(Some(("LARP_ASYNC_COMPUTE_2", "1"))), base);
         assert_ne!(with(Some(("LARP_REA_SCHED_2", "1"))), base);
     }
