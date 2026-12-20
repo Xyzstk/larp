@@ -2064,7 +2064,7 @@ fn category_budgets(title: [u64; CATEGORIES], asked: u64, own: u64) -> [u64; CAT
     if own == 0 {
         return title;
     }
-    if kept >= asked {
+    if kept > asked {
         return title.map(|c| ratio(c, asked, own) & !0xFFFF);
     }
     // The large ones in the pool's ratio, or in that of what the small
@@ -4752,6 +4752,14 @@ mod tests {
         // At the title's pool, 3977 MB, the large ones keep the pool's ratio.
         let got = category_budgets(title, 2000 * MB, 3977 * MB);
         assert_eq!(got[0], ((1029 * MB as u128 * 2000 / 3977) as u64) & !0xFFFF);
+        // At exact equality, the small categories still fit and stay intact;
+        // the large categories take zero rather than scaling every category.
+        let small_total = title[5..].iter().sum::<u64>();
+        let exact = category_budgets(title, small_total, 3977 * MB);
+        assert_eq!(exact[5..], title[5..]);
+        assert!(exact[..5].iter().all(|&c| c == 0));
+        assert_eq!(sum(exact), small_total);
+
         // A pool too small for the small ones alone lowers all in its ratio.
         let tiny = category_budgets(title, 100 * MB, 3977 * MB);
         assert!(sum(tiny) <= 100 * MB);
