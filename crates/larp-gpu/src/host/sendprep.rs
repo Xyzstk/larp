@@ -362,7 +362,7 @@ fn execute_locked(
     evicted: &mut super::RecycledBindBuffers,
     lists: &[This],
     queue: usize,
-) -> usize {
+) -> super::LateSend {
     let n = lists.len();
     if n < 2
         || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i]))
@@ -411,25 +411,26 @@ fn execute_groups(
     bounds: &[usize],
     mut begin: impl FnMut() -> super::SubmissionPrep,
     mut end_empty: impl FnMut(super::SubmissionPrep),
-    mut detach_and_send: impl FnMut(&mut super::LockedSubmission<'_>, std::ops::Range<usize>) -> usize,
-) -> usize {
-    let mut total_lists = 0;
+    mut detach_and_send: impl FnMut(&mut super::LockedSubmission<'_>, std::ops::Range<usize>) -> super::LateSend,
+) -> super::LateSend {
+    let mut total = super::LateSend::default();
     for pair in bounds.windows(2) {
         // The first nonempty group owns the sweep, lock and planning time.
         // Later groups start after the previous join, before detaching.
-        let next_group = total_lists != 0;
+        let next_group = total.lists != 0;
         if next_group {
             submitted.prep = begin();
         }
         let sent = detach_and_send(submitted, pair[0]..pair[1]);
         // submit_locked closes nonempty groups. send_late closes an
         // entirely empty submission, including any leading empty groups.
-        if next_group && sent == 0 {
+        if next_group && sent.lists == 0 {
             end_empty(submitted.prep);
         }
-        total_lists += sent;
+        total.lists += sent.lists;
+        total.wait_most |= sent.wait_most;
     }
-    total_lists
+    total
 }
 
 #[cfg(test)]
@@ -473,21 +474,52 @@ mod preparing_tests {
                     let n = counts[range.start];
                     if n == 0 {
                         let (_, order) = crate::list::detach(&[std::ptr::null()]);
-                        return order.len();
+                        return super::super::LateSend { lists: order.len(), wait_most: false };
                     }
                     if later {
                         assert_eq!(submitted.prep.diagnostic_us(at(42)), (0, 32));
                         assert_eq!(submitted.prep.preparing_us(at(45)), 35);
                     }
                     entered.set(None); // submit_locked ends a nonempty group.
-                    n
+                    super::super::LateSend { lists: n, wait_most: range.start == 0 }
                 },
             );
-            assert_eq!(sent, counts[0] + counts[1]);
+            assert_eq!(sent.lists, counts[0] + counts[1]);
+            assert_eq!(sent.wait_most, counts[0] != 0);
             assert_eq!(empty_ends, usize::from(counts == [1, 0]));
             // Only an entirely empty submission is left for send_late.
-            assert_eq!(entered.get().is_some(), sent == 0);
+            assert_eq!(entered.get().is_some(), sent.lists == 0);
         }
+    }
+
+    #[test]
+    fn finish_late_send_releases_submission_lock_before_most_wait() {
+        let lock = Mutex::new([0; 2]);
+        let submission = LockedSubmission {
+            submitted: super::super::lock_submitted(&lock),
+            prep: SubmissionPrep::new(Instant::now()),
+        };
+        let order = std::cell::RefCell::new(Vec::new());
+        super::super::finish_late_send(
+            submission,
+            super::super::LateSend { lists: 4, wait_most: true },
+            || {
+                assert!(
+                    lock.try_lock().is_ok(),
+                    "submission lock must be released before WHY_MOST wait"
+                );
+                order.borrow_mut().push("wait_most");
+            },
+            |n_lists| {
+                assert_eq!(n_lists, 4);
+                assert!(
+                    lock.try_lock().is_ok(),
+                    "submission lock must stay released for graphics_submitted"
+                );
+                order.borrow_mut().push("after_wait");
+            },
+        );
+        assert_eq!(*order.borrow(), ["wait_most", "after_wait"]);
     }
 }
 

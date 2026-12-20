@@ -3870,6 +3870,36 @@ struct LockedSubmission<'a> {
     prep: SubmissionPrep,
 }
 
+/// Result of sending one or more late flights under the submission lock.
+/// When `wait_most` is set, the caller must wait for in-flight lists to
+/// drop below [`LATE_MOST`] after releasing `self.submitted`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct LateSend {
+    lists: usize,
+    wait_most: bool,
+}
+
+/// Releases the submission lock before any [`WHY_MOST`] backpressure wait
+/// so concurrent callers (`try_feed_early`, `present`, other queues) do not
+/// block on `self.submitted` while waiting for flights to land.
+fn finish_late_send(
+    submitted: LockedSubmission<'_>,
+    sent: LateSend,
+    wait_most: impl FnOnce(),
+    after_wait: impl FnOnce(usize),
+) {
+    if sent.lists == 0 {
+        submitted.prep.end_empty();
+    }
+    drop(submitted);
+    if sent.wait_most {
+        wait_most();
+    }
+    if sent.lists != 0 {
+        after_wait(sent.lists);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SubmissionPrep {
     called: std::time::Instant,
@@ -18987,7 +19017,7 @@ impl Host {
         &self,
         queue: usize,
         evicted: &mut RecycledBindBuffers,
-        send: impl FnOnce(&mut LockedSubmission<'_>, &mut RecycledBindBuffers) -> usize,
+        send: impl FnOnce(&mut LockedSubmission<'_>, &mut RecycledBindBuffers) -> LateSend,
     ) {
         let prep = SubmissionPrep::new(std::time::Instant::now());
         // Zones of their own, each ended before the next: the stages of the
@@ -19002,14 +19032,21 @@ impl Host {
             let _tracy = larp_tracy::zone_fine!("send_late: the submission lock");
             self.lock_submission(prep)
         };
-        let n_lists = send(&mut submitted, evicted);
-        if n_lists == 0 {
-            submitted.prep.end_empty();
-        }
-        drop(submitted);
-        if queue == crate::queues::GRAPHICS && n_lists != 0 {
-            crate::dlssfg::graphics_submitted(self, n_lists);
-        }
+        let sent = send(&mut submitted, evicted);
+        finish_late_send(
+            submitted,
+            sent,
+            || {
+                let _zone = crate::submitzones::enter(crate::submitzones::Place::Most);
+                // Until there are fewer, not until there are none.
+                relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            },
+            |n_lists| {
+                if queue == crate::queues::GRAPHICS {
+                    crate::dlssfg::graphics_submitted(self, n_lists);
+                }
+            },
+        );
     }
 
     /// [`Host::execute_late`] with `self.submitted` already held by the caller
@@ -19023,10 +19060,10 @@ impl Host {
         order: Vec<usize>,
         queue: usize,
         after: [u64; 2],
-    ) -> usize {
+    ) -> LateSend {
         if order.is_empty() {
             crate::list::recycle_into(lists, &order, evicted);
-            return 0;
+            return LateSend::default();
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -19042,14 +19079,14 @@ impl Host {
                 self.submit_duplicate_runs(submitted, &runs, false, after, None);
                 drop(runs);
                 crate::list::recycle_into(lists, &order, evicted);
-                return n_lists;
+                return LateSend { lists: n_lists, wait_most: false };
             }
             self.submit_locked(submitted, &runs, true, false, queue, after, None)
         };
         let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle_into(lists, &order, evicted);
-            return 0;
+            return LateSend::default();
         };
         let most = {
             let mut line = line();
@@ -19095,17 +19132,13 @@ impl Host {
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
-        crate::submitzones::to(crate::submitzones::Place::Most);
-        if most {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
-        } else {
+        if !most {
             LINE_MOVED.notify_one();
         }
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        n_lists
+        LateSend { lists: n_lists, wait_most: most }
     }
 
     #[cfg(test)]
