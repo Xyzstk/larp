@@ -57,8 +57,8 @@
 //! member is not taken. A buffer is taken
 //! where the layer registers its resource, inside the title's creation
 //! ([`creating`] at its entry, [`taking`] from `crate::shadow::register`),
-//! so no copy or view of it is made before. Its initial data, and the whole
-//! buffer at the close of each write lock on it ([`unlocking`]), go up from
+//! so no copy or view of it is made before. Its initial data, and the locked
+//! range at the close of each write lock on it ([`unlocking`]), go up from
 //! title memory to the copy ahead of the next submission
 //! (`crate::shadow::owned_sends`). Its release ([`released`]) gives the
 //! range back and lets the copy go.
@@ -551,7 +551,7 @@ pub(crate) struct Buf {
     pub(crate) write_locks: u64,
     /// The GPU's from its creation ([`taking`]).
     pub(crate) taken: bool,
-    /// Of a taken buffer: write locks closed, each sending it up whole.
+    /// Of a taken buffer: write locks closed, each sending the locked bytes.
     pub(crate) lock_uploads: u64,
     /// Made inside `gbuf_ring_fill`: a ring member.
     pub(crate) ring: bool,
@@ -749,6 +749,11 @@ enum NotFinal {
 #[cfg(feature = "diagnostics")]
 const NOT_FINALS: usize = 5;
 
+// Discard and ambiguous closes have no reliable preserved region.
+fn tracked_write(lock: Lock, seen: bool) -> Option<(usize, usize)> {
+    (seen && matches!(lock.mode, 2 | 5)).then_some((lock.ptr, lock.size))
+}
+
 /// `tex_unlock(lock)` is about to run: the end of a write window. The
 /// locked part of the buffer becomes final with a new generation if
 /// nothing says otherwise ([`NotFinal`]).
@@ -768,13 +773,13 @@ pub fn unlocking(lock: Lock) {
         return;
     }
     // A buffer object of `crate::bufobj`: if still in the class, close its
-    // write lock and upload the whole object as before; if it left the class
+    // write lock and upload its locked bytes; if it left the class
     // while a write lock was open, still balance its open-lock counter so
     // `Object::lock_open()` does not remain stuck true.
     if let Some(object) = lock_object_any(&lock) {
         if object.in_class() {
-            crate::bufobj::lock_closing(&object);
-            let how = crate::shadow::object_written(&object);
+            let seen = crate::bufobj::lock_closing(&object);
+            let how = crate::shadow::object_lock_written(&object, tracked_write(lock, seen && !object.lock_open()));
             crate::bufobj::closed(&object, how);
             return;
         }
@@ -789,11 +794,13 @@ pub fn unlocking(lock: Lock) {
     // `OPEN` even when `lock.resource` is `None`, so returning early on a null
     // resource would leak the open entry and block later locks at `lock.ptr`
     // from finalizing.
+    let mut exact = false;
     let seen = {
         let mut open = open();
         match open.get_mut(&lock.ptr) {
             None => None,
             Some(entry) => {
+                exact = entry.openers == 1 && lock.ptr.checked_add(lock.size) == Some(entry.end);
                 entry.openers -= 1;
                 let last = entry.openers == 0;
                 if last {
@@ -804,10 +811,10 @@ pub fn unlocking(lock: Lock) {
         }
     };
     let Some(resource) = lock.resource else { return };
-    // A taken buffer: no final range; the whole buffer goes up from title
+    // A taken buffer: no final range; the locked bytes go up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && is_taken(&resource) {
-        let now = crate::shadow::taken_written(resource.memory as u64);
+        let now = crate::shadow::taken_lock_written(resource.memory as u64, tracked_write(lock, exact));
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
         {
@@ -1384,6 +1391,10 @@ fn report_taken(frames: f64, w: &[u64; counts::N]) {
         *last = ups;
         d
     };
+    tracing::debug!(
+        "buffer objects and taken buffers: {} full snapshots at write closes since startup",
+        crate::shadow::FULL_CLOSES.load(Relaxed)
+    );
     let [copies, copy_bytes] = crate::shadow::taken_copies();
     let [ranges, range_bytes] = crate::regions::taken_now();
     tracing::debug!(
@@ -1453,7 +1464,7 @@ fn report_taken(frames: f64, w: &[u64; counts::N]) {
             .map(|(m, len, bind, n, chain)| format!("{m:#x} {len} bytes bind {bind:#x}: {n}, created by {chain}"))
             .collect();
         tracing::debug!(
-            "  write-combined heap, taken buffers now live sent up whole at write locks' close since their creation \
+            "  write-combined heap, taken buffers now live sent up at write locks' close since their creation \
              ({total} buffers; the 10 most): {}",
             rows.join("; ")
         );
@@ -1591,6 +1602,14 @@ pub(crate) mod check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_observed_non_discard_writes_have_a_range() {
+        let lock = Lock { ptr: 64, size: 32, mode: 2, resource: None };
+        assert_eq!(tracked_write(lock, true), Some((64, 32)));
+        assert_eq!(tracked_write(lock, false), None);
+        assert_eq!(tracked_write(Lock { mode: 4, ..lock }, true), None);
+    }
 
     // `touches` is a conservative fast-path query over per-class min/max bounds;
     // it may report gaps between unrelated final ranges. Tests need exact overlap.

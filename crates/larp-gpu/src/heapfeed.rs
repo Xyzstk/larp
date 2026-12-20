@@ -252,6 +252,16 @@ fn pending_over_cap(pending: usize, scratch: usize, next: usize) -> bool {
     pending >= MAX_PENDING_WRITES || scratch + next > SCRATCH_CAP
 }
 
+// Keep a larger continuation with the pending snapshots. Cutting it directly
+// would put it before its predecessor in the arena, or strand alignment
+// padding between them. Isolated large writes still bypass scratch.
+fn pack_pending(from: u64, to: u64, min: u64, end: u64) -> bool {
+    let len = to - from;
+    len <= SMALL_MAX as u64
+        || (len <= MAX_SPAN_BYTES && min < end && from <= end && to >= min
+            && to.max(end) - from.min(min) <= MAX_SPAN_BYTES)
+}
+
 /// A snapshotted small fed-heap write buffered in `Feed::scratch`.
 /// Every entry has `len > 0`, so `scratch_off` is strictly monotonically
 /// increasing in chronological capture order across partial flush retries.
@@ -911,7 +921,9 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        if coalesce_on() && byte_len <= SMALL_MAX {
+        let rel_from = (from - start) as u64;
+        let rel_to = (to - start) as u64;
+        if coalesce_on() && pack_pending(rel_from, rel_to, self.pending_min_at, self.pending_max_end) {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
@@ -938,8 +950,6 @@ impl Feed {
         }
         // Preserve strict chronological ordering only when the direct large
         // write overlaps or lies within a bridgeable gap of buffered writes.
-        let rel_from = (from - start) as u64;
-        let rel_to = (to - start) as u64;
         let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
         if !self.pending_small.is_empty()
             && pending_conflicts(
@@ -2957,6 +2967,29 @@ mod coalesce_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unaligned_head_and_large_continuation_pack_with_latest_bytes() {
+        let n = SMALL_MAX + 1;
+        let mut scratch = vec![1; 7];
+        scratch.extend(vec![2; n]);
+        scratch.extend([3; 4]);
+        let mut writes = [
+            SmallWrite { at: 0, scratch_off: 0, len: 7 },
+            SmallWrite { at: 7, scratch_off: 7, len: n as u32 },
+            SmallWrite { at: 5, scratch_off: (7 + n) as u32, len: 4 },
+        ];
+        assert!(pack_pending(7, 7 + n as u64, 0, 7));
+        assert!(!pack_pending(8, 8 + n as u64, 0, 7));
+        assert!(!pack_pending(7, MAX_SPAN_BYTES + 1, 0, 7));
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, 0, &[], 0, MAX_SPAN_BYTES, 0, &mut blocks);
+        assert_eq!(blocks.len(), 1);
+        let b = blocks[0];
+        let mut data = Vec::new();
+        assemble_block(b.start, b.end, &mut writes, &scratch, &mut data, |_, _| unreachable!());
+        assert_eq!(data, [vec![1; 5], vec![3; 4], vec![2; n - 2]].concat());
+    }
 
     #[test]
     fn the_feeds_upload_memory_is_the_cards_only_under_wine() {

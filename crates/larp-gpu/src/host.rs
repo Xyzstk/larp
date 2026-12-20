@@ -15785,7 +15785,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.at,
                     len: send.len,
                 });
                 // (A copy has a tail to fill only where there are zeros.)
@@ -15835,7 +15835,7 @@ impl Host {
             }
             for send in up {
                 if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_bytes = retired_bytes.saturating_add(send.reaper_bytes());
                     retired_up.push(send.upload);
                 }
                 retired_shadows.push(send.copy);
@@ -15878,7 +15878,7 @@ impl Host {
         let mut retired_bytes: usize = 0;
         for send in owned {
             if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_bytes = retired_bytes.saturating_add(send.reaper_bytes());
                 retired_up.push(send.upload);
             }
             pre.held.push(send.copy);
@@ -15906,7 +15906,7 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: 0,
+                    at: send.at,
                     len: send.len,
                 });
                 // (A copy has a tail to fill only where there are zeros.)

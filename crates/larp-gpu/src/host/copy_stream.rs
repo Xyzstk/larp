@@ -64,7 +64,7 @@ fn emit(
     batch: bool,
     copy: impl FnMut(usize, u64),
 ) {
-    if batch && run.len() > 2 {
+    if batch && run.len() >= 2 {
         run.sort_unstable_by_key(|&i| {
             let c = info(i);
             (c.0, c.1, c.2)
@@ -125,6 +125,14 @@ mod tests {
                 ops
             })
             .collect()
+    }
+
+    #[test]
+    fn reversed_disjoint_pair_folds_only_if_packed() {
+        let mut v = [(1, 2, 7, 23, 9, 0), (1, 2, 0, 16, 7, 0)];
+        assert_eq!(sequence(&v, true, true), [vec![(1, 16)]]);
+        v[0].3 = 32;
+        assert_eq!(sequence(&v, true, true), [vec![(1, 7), (0, 9)]]);
     }
 
     #[test]
