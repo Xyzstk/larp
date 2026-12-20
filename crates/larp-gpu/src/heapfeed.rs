@@ -1263,7 +1263,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else {
-            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            let bytes = QUEUED_BYTES.load(Ordering::Relaxed);
+            try_early(bytes, || crate::host::heap_early(bytes));
             return;
         };
         match want.make() {

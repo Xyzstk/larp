@@ -4217,11 +4217,21 @@ pub fn video_skipped(why: VideoSkip) {
     );
 }
 
+/// A full copy uses the unmodified host footprint, origin zero and no source box.
+/// A partial copy must neither supersede nor be discarded by another copy.
+pub(crate) struct ObjectCopy {
+    pub(crate) subresource: u32,
+    pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    full: bool,
+    #[cfg(feature = "diagnostics")]
+    rows: u32,
+}
+
 /// Queued upload into a title texture object's host copy before submission.
 struct ObjectUpload {
     host: Arc<crate::resource::HostTexture>,
     buffer: ID3D12Resource,
-    copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    copies: Vec<ObjectCopy>,
     arena: Option<usize>,
     pin: Option<crate::staging::Pin>,
 }
@@ -4235,7 +4245,7 @@ pub(crate) struct TakenObjectUpload {
     /// The upload memory, and per subresource the footprint of its bytes
     /// in it.
     pub(crate) buffer: ID3D12Resource,
-    pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    pub(crate) copies: Vec<ObjectCopy>,
     /// Whether `buffer` is a dedicated upload buffer to retire after copy.
     pub(crate) own_buffer: bool,
 }
@@ -4862,7 +4872,14 @@ fn feed_made(
                 .map(|(p, &sub)| {
                     let mut footprint = p.footprint;
                     footprint.Offset += cut.offset;
-                    (sub, footprint)
+                    ObjectCopy {
+                        subresource: sub,
+                        footprint,
+                        // GetCopyableFootprints for this host subresource, only relocated.
+                        full: true,
+                        #[cfg(feature = "diagnostics")]
+                        rows: p.rows,
+                    }
                 })
                 .collect();
             add(counts.textures + kind, 1);
@@ -5108,6 +5125,50 @@ fn fed_check(resource: crate::object::This) {
     add(CHECK_US, began.elapsed().as_micros() as u64);
 }
 
+fn drain_objects(q: &mut Queue, flag: &impl WaitingFlag, number: u64) -> Vec<TakenObjectUpload> {
+    let queued = q.objects.take(flag);
+    let mut out = Vec::with_capacity(queued.len());
+    for u in queued {
+        q.uploads.submitted(u.arena, number);
+        out.push(TakenObjectUpload {
+            host: u.host,
+            buffer: u.buffer,
+            copies: u.copies,
+            own_buffer: u.arena.is_none(),
+        });
+        drop(u.pin);
+    }
+    out
+}
+
+// The drain has already submitted every arena and released its pins. Keep
+// even empty uploads for layout tracking and retirement. Each upload lists
+// distinct subresources (one footprint per mip and slice).
+fn discard_superseded<'a, T: 'a>(
+    uploads: impl DoubleEndedIterator<Item = (&'a Arc<T>, &'a mut Vec<ObjectCopy>)>,
+) {
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashSet<(usize, u32)>> = Default::default();
+    }
+    SEEN.with_borrow_mut(|seen| {
+        seen.clear();
+        for (host, copies) in uploads.rev() {
+            let key = Arc::as_ptr(host) as usize;
+            copies.retain(|copy| {
+                if !copy.full || seen.insert((key, copy.subresource)) {
+                    return true;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    add(SUPERSEDED_COPIES, 1);
+                    add(SUPERSEDED_BYTES, crate::texture::part_slice_bytes(&copy.footprint, copy.rows).unwrap_or(0));
+                }
+                false
+            });
+        }
+    });
+}
+
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
@@ -5117,21 +5178,11 @@ pub(crate) fn take_objects(number: u64) -> Vec<TakenObjectUpload> {
     if !HAS_OBJECTS.waiting() {
         return Vec::new();
     }
-    with_queue(|q| {
-        let queued = q.objects.take(&HAS_OBJECTS);
-        let mut out = Vec::with_capacity(queued.len());
-        for u in queued {
-            q.uploads.submitted(u.arena, number);
-            out.push(TakenObjectUpload {
-                host: u.host,
-                buffer: u.buffer,
-                copies: u.copies,
-                own_buffer: u.arena.is_none(),
-            });
-            drop(u.pin);
-        }
-        out
-    })
+    let mut uploads = with_queue(|q| drain_objects(q, &HAS_OBJECTS, number));
+    if uploads.len() > 1 {
+        discard_superseded(uploads.iter_mut().map(|u| (&u.host, &mut u.copies)));
+    }
+    uploads
 }
 
 /// An upload a drain records.
@@ -5807,7 +5858,9 @@ mod at {
     /// names a mip handle the registry has a texture for (`super::nulled_naming`).
     pub(super) const NULLED_NAMING: usize = 169;
     pub(super) const POOL_SKIPPED: usize = 170;
-    pub(super) const COUNTS: usize = 171;
+    pub(super) const SUPERSEDED_COPIES: usize = 171;
+    pub(super) const SUPERSEDED_BYTES: usize = 172;
+    pub(super) const COUNTS: usize = 173;
 }
 use at::*;
 
@@ -6071,7 +6124,7 @@ pub(crate) fn report(frames: f64) {
          a texture for placed views that does not follow the object's events): the title's {:.2}, placed views' \
          {:.2}; uses of a texture served by its \
          events, video planes included {:.1}; events a fed texture missed \
-         (no upload memory, not detiled) {:.2} (expected 0)",
+         (no upload memory, not detiled) {:.2} (expected 0); superseded copies {:.2} ({:.3} MB pitched)",
         four(OBJECT_CREATED),
         four(OBJECT_MADE),
         per(MADE_TEXTURES + 1),
@@ -6106,6 +6159,8 @@ pub(crate) fn report(frames: f64) {
         per(UNMAP_LEFT),
         per(SERVED),
         per(EVENT_LOST),
+        per(SUPERSEDED_COPIES),
+        mb(SUPERSEDED_BYTES),
     );
     if check_on() {
         tracing::debug!(
@@ -6719,6 +6774,71 @@ mod tests {
         BOUND, Bytes, Entry, Flagged, HAS_OBJECTS, Hosted, Late, NEW, Pending, QUEUE, Queue, ReadUpload, Ready, Taken,
         WaitingFlag, drop_for_release, settle_miss, shape, take_objects, take_written, with_registry,
     };
+
+    #[test]
+    fn superseded_upload_still_submits_its_arena_and_releases_its_pin() {
+        use crate::resource::copyback_tests::{host_texture, resource_interface};
+        use crate::staging::{PinnedMade, PinnedStaging};
+
+        let mut memory = [0u8; 512];
+        let mut q = Queue {
+            uploads: PinnedStaging::new(512, 1024, 256, false, "objects", |_, _| {}, None),
+            ..Queue::default()
+        };
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let host = host_texture();
+        let made = PinnedMade::test_arena(resource_interface(), memory.as_mut_ptr());
+        let (cut, _) = q.uploads.cut_with(512, made, 0).ok().unwrap();
+        let pin = cut.pin.clone().expect("arena cut pinned");
+        for (buffer, arena, pin) in [(cut.buffer, cut.arena, cut.pin), (resource_interface(), None, None)] {
+            q.objects.push(super::ObjectUpload {
+                host: host.clone(),
+                buffer,
+                arena,
+                pin,
+                copies: vec![super::ObjectCopy {
+                    subresource: 0,
+                    footprint: Default::default(),
+                    full: true,
+                    #[cfg(feature = "diagnostics")]
+                    rows: 1,
+                }],
+            }, &flag);
+        }
+        let mut uploads = super::drain_objects(&mut q, &flag, 5);
+        super::discard_superseded(uploads.iter_mut().map(|u| (&u.host, &mut u.copies)));
+        assert!(uploads[0].copies.is_empty() && !uploads[0].own_buffer);
+        assert!(uploads[1].own_buffer && uploads[1].copies.len() == 1);
+        assert!(q.uploads.cut(512, 5).is_err());
+        drop(pin);
+        assert!(q.uploads.cut(512, 4).is_err());
+        assert!(q.uploads.cut(512, 5).is_ok());
+    }
+
+    #[test]
+    fn only_full_object_copies_of_the_same_generation_in_one_drain_are_superseded() {
+        let host = Arc::new(0x1000u64);
+        let other = Arc::new(*host);
+        let copy = |subresource, full| super::ObjectCopy {
+            subresource,
+            full,
+            footprint: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            rows: 1,
+        };
+        let mut batch = [
+            (host.clone(), vec![copy(0, true)]),
+            (host.clone(), vec![copy(3, true), copy(0, true), copy(2, false), copy(1, true)]),
+            (other, vec![copy(0, true)]),
+            (host.clone(), vec![copy(0, true), copy(2, true), copy(3, false)]),
+        ];
+        super::discard_superseded(batch.iter_mut().map(|(h, c)| (&*h, c)));
+        let kept = batch.each_ref().map(|(_, c)| c.iter().map(|p| p.subresource).collect::<Vec<_>>());
+        assert_eq!(kept, [vec![], vec![3, 2, 1], vec![0], vec![0, 2, 3]]);
+        let mut next = vec![copy(0, true)];
+        super::discard_superseded(std::iter::once((&host, &mut next)));
+        assert_eq!(next.len(), 1);
+    }
 
     /// An upload at `address`, in `state`, of a texture that is not made:
     /// settled as one the host had no memory for if `unmade`.

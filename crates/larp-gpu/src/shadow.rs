@@ -176,6 +176,8 @@ pub(crate) struct Shadow {
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    // Positive proof only for owned_copy buffers outside the alias pool.
+    exclusive_readback: bool,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
@@ -3242,6 +3244,7 @@ impl Shadow {
             unzeroed: false,
             tail_zeroed: AtomicBool::new(false),
             readback: None,
+            exclusive_readback: false,
             held: Default::default(),
             slab: None,
         }
@@ -3305,6 +3308,7 @@ impl Shadow {
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
+        let exclusive = pooled.is_none();
         let pooled = pooled.or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
@@ -3345,6 +3349,9 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            // Slab and packed placements are never reused, committed buffers
+            // have their own storage. Pool placements can have other writers.
+            shadow.exclusive_readback = exclusive;
             shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
         }
         tracing::trace!(
@@ -3478,6 +3485,11 @@ impl Shadow {
     /// the card's writes alone).
     pub(crate) fn writes_stay(&self) -> bool {
         self.fed
+    }
+
+    /// Whether a readback write identifies an unaliased host buffer.
+    pub(crate) fn exclusive_readback(&self) -> bool {
+        self.exclusive_readback && self.readback.is_some()
     }
 
     /// The readback object this is the copy of (`crate::copyback`).

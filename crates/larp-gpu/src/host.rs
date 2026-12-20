@@ -5120,9 +5120,57 @@ fn take_early_skips() -> [u64; 2] {
     total
 }
 
-pub(crate) fn heap_early() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FeedState {
+    started: u64,
+    finished: u64,
+    registering: u64,
+}
+
+impl FeedState {
+    fn current() -> Self {
+        Self {
+            started: started(),
+            finished: finished(),
+            // Pair with synchronous submitters publishing their registration.
+            registering: REGISTERING.load(Ordering::SeqCst),
+        }
+    }
+
+    fn live(self) -> bool {
+        self.started > self.finished || reg_count(self.registering) != 0
+    }
+
+    fn retry(self, previous: Self, queued: u64, rejected: u64) -> bool {
+        self != previous || queued < rejected || queued - rejected >= crate::heapfeed::EARLY_BYTES
+    }
+}
+
+#[test]
+fn live_feed_retries_on_progress_or_another_batch() {
+    let n = crate::heapfeed::EARLY_BYTES;
+    let live = FeedState { started: 7, finished: 6, registering: 0 };
+    assert!(live.live());
+    assert!(!live.retry(live, n * 2 - 1, n));
+    assert!(live.retry(live, n * 2, n));
+    let idle = FeedState { finished: 7, ..live };
+    assert!(idle.retry(live, n, n) && !idle.live());
+    let pending = FeedState { registering: 1 << REG_SHIFT, ..idle };
+    assert!(pending.live() && idle.retry(pending, n, n));
+    assert!(FeedState { started: 8, ..live }.retry(live, n, n));
+}
+
+/// A rejection only delays speculative sends on this thread. Normal
+/// submission drains unconditionally, and every retry checks twice.
+pub(crate) fn heap_early(bytes: u64) {
+    thread_local! {
+        static LIVE: std::cell::Cell<Option<(FeedState, u64)>> = const { std::cell::Cell::new(None) };
+    }
+    if LIVE.get().is_some_and(|(state, at)| !FeedState::current().retry(state, bytes, at)) {
+        return;
+    }
     if let Some(host) = host_if_initialized() {
-        host.try_feed_early(crate::heapfeed::take_for_send);
+        LIVE.set(host.try_feed_early(crate::heapfeed::take_for_send).map(|state| (state, bytes)));
     }
 }
 
@@ -5130,28 +5178,29 @@ impl Host {
     fn try_feed_early(
         &self,
         take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
-    ) {
+    ) -> Option<FeedState> {
         // A live flight or a registered synchronous submitter can still read
         // title memory. The latter has not advanced STARTED yet.
-        if started() > finished() || reg_count(REGISTERING.load(Ordering::SeqCst)) != 0 {
+        let state = FeedState::current();
+        if state.live() {
             EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
-            return;
+            return Some(state);
         }
         let Ok(lock) = self.submitted.try_lock() else {
             EARLY_FEED_SKIPS.with(|c| c.busy.fetch_add(1, Ordering::Relaxed));
-            return;
+            return None;
         };
         let _lock = TextureLock::new(lock);
         // Recheck after taking the lock: a synchronous submitter may have
         // registered between the first check and this one. Leave writes staged
         // until normal submission if any older reader is live.
-        let prior = started();
-        if prior > finished() || reg_count(REGISTERING.load(Ordering::SeqCst)) != 0 {
+        let state = FeedState::current();
+        if state.live() {
             EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
-            return;
+            return Some(state);
         }
-        let number = prior + 1;
-        let Some((queued, buffer)) = take(number) else { return };
+        let number = state.started + 1;
+        let (queued, buffer) = take(number)?;
         let copies: Vec<_> = queued.iter().map(|q| CopyRef {
             class: CopyClass::Heap,
             to: &buffer,
@@ -5168,6 +5217,7 @@ impl Host {
         EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push((value, held));
         drop(_lock);
         release_early(self);
+        None
     }
 }
 
@@ -16630,7 +16680,7 @@ impl Host {
     /// video planes). One list takes each texture from the layouts the
     /// lists submitted so far left it in to the copy destination layout
     /// where those do not hold a copy's write (`crate::barriers::bracket`),
-    /// copies every upload in event order, and takes it back. Recorded into
+    /// copies surviving subresources in event order, and takes it back. Recorded into
     /// `pre`, before the submission's lists move on the layouts noted.
     fn object_send(&self, number: u64, pre: &mut PreSend) {
         let _zone = larp_tracy::zone!("object_send");
@@ -16660,7 +16710,8 @@ impl Host {
         unsafe {
             crate::barriers::record_textures(&list, &to_copy);
             for u in &uploads {
-                for &(subresource, footprint) in &u.copies {
+                for copy in &u.copies {
+                    let (subresource, footprint) = (copy.subresource, copy.footprint);
                     let to = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&u.host.texture),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -32265,6 +32316,20 @@ mod in_flight_tests {
         let text = report(&history, 1);
         assert_eq!(window(&text), "0..2", "{text}");
         assert_eq!(listed(&text), [0, 1], "{text}");
+    }
+}
+
+/// Orders UAV accesses to one resource. The caller keeps it live through submission.
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
     }
 }
 

@@ -13,6 +13,30 @@ const TAIL: usize = SIZE - 4;
 const HEADWORD: [u8; 4] = 0x1122_3344u32.to_le_bytes();
 const TAILWORD: [u8; 4] = 0x5566_7788u32.to_le_bytes();
 
+#[test]
+fn exclusive_producers_share_one_batch_and_uncertainty_replaces_it_with_null() {
+    let a = crate::resource::copyback_tests::resource_interface();
+    let b = crate::resource::copyback_tests::resource_interface();
+    let mut batch = Vec::new();
+    assert!(plan_barriers([(true, Some(&a)), (true, Some(&b))].into_iter(), &mut batch));
+    assert_eq!(batch.len(), 2);
+    for (barrier, expected) in batch.iter().zip([&a, &b]) {
+        assert_eq!(barrier.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: the tagged UAV points to a live fixture held above.
+        assert_eq!(unsafe { barrier.Anonymous.UAV.pResource.as_ref() }, Some(expected));
+    }
+    for producers in [
+        [(false, Some(&a)), (true, Some(&b))], // incomplete writer tracking
+        [(true, Some(&a)), (true, None)],      // second buffer may alias
+    ] {
+        assert!(!plan_barriers(producers.into_iter(), &mut batch));
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: the checked UAV variant holds a null resource.
+        assert!(unsafe { batch[0].Anonymous.UAV.pResource.is_none() });
+    }
+}
+
 struct Guest(*mut [u8]);
 
 impl Guest {
