@@ -9,7 +9,7 @@
 //! are unknown; with `LARP_WRITERS=1` ([`observing`]) its blocks are made
 //! read-only too after each refresh, only to take that fault and name the
 //! writer (`crate::watch::observe`). Chains are kept per reservation
-//! (`crate::regions`), and each is logged at least once. A fault names the
+//! (`crate::regions`), and each retained chain is logged at least once. A fault names the
 //! byte written exactly (the fault's address), so each chain's faults are
 //! counted by the creation holding that byte (`crate::bufobj::seen`, either
 //! heap), with the buffer object there and what the title's events say of
@@ -100,13 +100,61 @@ struct Writes {
     shared: u64,
     /// By the innermost creation holding the written address
     /// (`crate::bufobj::seen`; `None`: in none).
-    hits: HashMap<Option<crate::bufobj::seen::Desc>, Hit>,
+    hits: CappedMap<Option<crate::bufobj::seen::Desc>, Hit, MAX_HITS_PER_CHAIN>,
+}
+
+/// Maximum distinct chains tracked per interval or remembered in [`SHOWN`].
+const MAX_TRACKED_CHAINS: usize = 16_384;
+
+// Bound the second level too: each chain reports only its three most frequent hits.
+const MAX_HITS_PER_CHAIN: usize = 32;
+
+/// Per-interval diagnostic rows and the number of events omitted from their breakdown.
+pub(crate) struct CappedMap<K, V, const LIMIT: usize> {
+    pub(crate) rows: HashMap<K, V>,
+    pub(crate) dropped: u64,
+}
+
+impl<K, V, const LIMIT: usize> Default for CappedMap<K, V, LIMIT> {
+    fn default() -> Self {
+        Self { rows: HashMap::new(), dropped: 0 }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V, const LIMIT: usize> CappedMap<K, V, LIMIT> {
+    /// Continue updating known rows at capacity, counting each refused event once.
+    pub(crate) fn track(&mut self, key: K, new: impl FnOnce() -> V) -> Option<&mut V> {
+        if self.rows.len() >= LIMIT {
+            let row = self.rows.get_mut(&key);
+            if row.is_none() {
+                self.dropped = self.dropped.saturating_add(1);
+            }
+            return row;
+        }
+        Some(self.rows.entry(key).or_insert_with(new))
+    }
 }
 
 /// By chain and the base of the reservation written (0: in none).
-static FAULTS: Mutex<Option<HashMap<([u64; DEPTH], usize), Writes>>> = Mutex::new(None);
+static FAULTS: Mutex<Option<CappedMap<([u64; DEPTH], usize), Writes, MAX_TRACKED_CHAINS>>> = Mutex::new(None);
 /// The chains a report has shown.
 static SHOWN: Mutex<Option<std::collections::HashSet<([u64; DEPTH], usize)>>> = Mutex::new(None);
+
+fn note_shown_chain(
+    shown: &mut std::collections::HashSet<([u64; DEPTH], usize)>,
+    cap: usize,
+    key: ([u64; DEPTH], usize),
+) -> bool {
+    if shown.contains(&key) {
+        return false;
+    }
+    if shown.len() >= cap {
+        // Clearing at capacity bounds memory; subsequent chains are treated as
+        // new again so log volume stays bounded per clear cycle.
+        shown.clear();
+    }
+    shown.insert(key)
+}
 
 /// `LARP_WRITERS=1`: the first write to each 64 KiB block of
 /// write-watched title memory after a refresh took it is named too, as the
@@ -119,9 +167,9 @@ pub(crate) fn observing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_WRITERS").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
 }
-static VIEWS: Mutex<Option<HashMap<([u64; DEPTH], u8), Seen>>> = Mutex::new(None);
+static VIEWS: Mutex<Option<CappedMap<([u64; DEPTH], u8), Seen, MAX_TRACKED_CHAINS>>> = Mutex::new(None);
 /// Those of them the engine's setters gave no size for (`crate::rootsize`).
-static SIZELESS: Mutex<Option<HashMap<([u64; DEPTH], u8), Seen>>> = Mutex::new(None);
+static SIZELESS: Mutex<Option<CappedMap<([u64; DEPTH], u8), Seen, MAX_TRACKED_CHAINS>>> = Mutex::new(None);
 
 /// A guard fault at `at`, from the faulting thread's `context`: unwinds the
 /// title's frames from it.
@@ -176,14 +224,17 @@ pub(crate) fn fault(context: *const CONTEXT, at: usize) {
     let state = object.as_ref().map(|o| o.left_words());
     let key = (chain, crate::regions::base_of(at));
     let mut map = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
-    let w = map.get_or_insert_with(HashMap::new).entry(key).or_default();
+    let Some(w) = map.get_or_insert_with(Default::default).track(key, Writes::default) else {
+        return;
+    };
     w.seen.note(at as u64);
     w.at[class] += 1;
     w.shared += u64::from(shared);
-    let hit = w
-        .hits
-        .entry(desc)
-        .or_insert(Hit { count: 0, lowest: at as u64, highest: at as u64, at: [0; ATS], shared: 0, object: None });
+    let Some(hit) = w.hits.track(desc, || Hit {
+        count: 0, lowest: at as u64, highest: at as u64, at: [0; ATS], shared: 0, object: None,
+    }) else {
+        return;
+    };
     hit.count += 1;
     hit.lowest = hit.lowest.min(at as u64);
     hit.highest = hit.highest.max(at as u64);
@@ -237,11 +288,15 @@ pub(crate) fn view(compute: bool, slot: u32, address: u64, sizeless: bool) {
     let chain = title_chain();
     let key = (chain, (slot as u8) | if compute { 0x80 } else { 0 });
     let mut map = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_with(HashMap::new).entry(key).or_default().note(address);
+    if let Some(view) = map.get_or_insert_with(Default::default).track(key, Seen::default) {
+        view.note(address);
+    }
     drop(map);
     if sizeless {
         let mut map = SIZELESS.lock().unwrap_or_else(|e| e.into_inner());
-        map.get_or_insert_with(HashMap::new).entry(key).or_default().note(address);
+        if let Some(view) = map.get_or_insert_with(Default::default).track(key, Seen::default) {
+            view.note(address);
+        }
     }
 }
 
@@ -295,12 +350,14 @@ pub(crate) fn report() {
     use crate::bufobj::seen::{Desc, Kind};
     let chain = chain_text;
     let faults = FAULTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    let total: u64 = faults.values().map(|w| w.seen.count).sum();
+    let CappedMap { rows: faults, dropped } = faults;
+    let total = dropped.saturating_add(faults.values().map(|w| w.seen.count).sum());
+    let missing_hits: u64 = faults.values().map(|w| w.hits.dropped).sum();
     let mut faults: Vec<_> = faults.into_iter().collect();
     faults.sort_by_key(|(_, w)| std::cmp::Reverse(w.seen.count));
     let layers: u64 = faults.iter().filter(|(k, _)| layers_frame(&k.0).is_some()).map(|(_, w)| w.seen.count).sum();
     tracing::debug!(
-        "  writers: {total} guard faults in {} chains ({layers} of them by chains whose writing frame is the layer's); \
+        "  writers: {total} guard faults, {dropped} omitted at the chain limit, {missing_hits} more omitted from creation details; {} tracked chains ({layers} of them by chains whose writing frame is the layer's); \
          the most frequent follow, each with what the written bytes were in at the fault and the creations they lie in \
          (each fault's own address; only the first write to a 64 KiB block after a refresh marked it faults)",
         faults.len()
@@ -308,10 +365,10 @@ pub(crate) fn report() {
     let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     let shown = shown.get_or_insert_with(Default::default);
     for (i, (key, w)) in faults.iter().enumerate() {
-        let new = shown.insert(*key);
+        let new = note_shown_chain(shown, MAX_TRACKED_CHAINS, *key);
         if i < 25 || new {
             let s = &w.seen;
-            let mut hits: Vec<(&Option<Desc>, &Hit)> = w.hits.iter().collect();
+            let mut hits: Vec<(&Option<Desc>, &Hit)> = w.hits.rows.iter().collect();
             hits.sort_by_key(|h| std::cmp::Reverse(h.1.count));
             let named: Vec<String> = hits
                 .iter()
@@ -335,8 +392,8 @@ pub(crate) fn report() {
                 },
                 at_words(&w.at),
                 w.shared,
-                w.hits.keys().filter(|d| d.is_some()).count(),
-                if w.hits.contains_key(&None) { " and in none" } else { "" },
+                w.hits.rows.keys().filter(|d| d.is_some()).count(),
+                if w.hits.rows.contains_key(&None) { " and in none" } else { "" },
                 named.join("; "),
                 if hits.len() > 3 { format!("; and {} more", hits.len() - 3) } else { String::new() },
             );
@@ -360,7 +417,7 @@ pub(crate) fn report() {
     let mut groups: HashMap<(usize, Option<Kind>), Group> = HashMap::new();
     for ((c, base), w) in &faults {
         let layer = layers_frame(c).is_some();
-        for (d, h) in &w.hits {
+        for (d, h) in &w.hits.rows {
             let g = groups.entry((*base, d.map(|d| d.kind()))).or_default();
             if g.faults == 0 {
                 g.len = (usize::MAX, 0);
@@ -429,10 +486,11 @@ pub(crate) fn report() {
         return;
     }
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    let total: u64 = views.values().map(|s| s.count).sum();
+    let CappedMap { rows: views, dropped } = views;
+    let total = dropped.saturating_add(views.values().map(|s| s.count).sum());
     let mut views: Vec<_> = views.into_iter().collect();
     views.sort_by_key(|(_, s)| std::cmp::Reverse(s.count));
-    tracing::debug!("  root view binders: {total} binds in {} chains; the most frequent follow", views.len());
+    tracing::debug!("  root view binders: {total} binds, {dropped} omitted at the chain limit, {} tracked chains; the most frequent follow", views.len());
     for ((c, slot), s) in views.iter().take(25) {
         let kind = if slot & 0x80 != 0 { "compute" } else { "graphics" };
         tracing::debug!(
@@ -448,11 +506,12 @@ pub(crate) fn report() {
     let Some(sizeless) = SIZELESS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
-    let total: u64 = sizeless.values().map(|s| s.count).sum();
+    let CappedMap { rows: sizeless, dropped } = sizeless;
+    let total = dropped.saturating_add(sizeless.values().map(|s| s.count).sum());
     let mut sizeless: Vec<_> = sizeless.into_iter().collect();
     sizeless.sort_by_key(|(_, s)| std::cmp::Reverse(s.count));
     tracing::debug!(
-        "  root view binders without an engine size: {total} binds in {} chains; the most frequent follow",
+        "  root view binders without an engine size: {total} binds, {dropped} omitted at the chain limit, {} tracked chains; the most frequent follow",
         sizeless.len()
     );
     for ((c, slot), s) in sizeless.iter().take(25) {
@@ -465,5 +524,36 @@ pub(crate) fn report() {
             s.highest,
             chain(c)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEPTH, note_shown_chain};
+    use std::collections::HashSet;
+
+    #[test]
+    fn capped_rows_count_each_refusal_and_keep_existing_counts() {
+        let mut views = super::CappedMap::<_, super::Seen, 2>::default();
+        for key in [1, 2, 3, 3, 1] {
+            if let Some(view) = views.track(key, super::Seen::default) {
+                view.note(10);
+            }
+        }
+        assert_eq!((views.rows.len(), views.dropped), (2, 2));
+        assert_eq!(views.rows[&1].count, 2);
+        assert_eq!(views.rows[&2].count, 1);
+    }
+
+    #[test]
+    fn shown_chain_set_resets_when_full_instead_of_growing_unbounded() {
+        let mut shown = HashSet::new();
+        for i in 0..20u64 {
+            let mut chain = [0u64; DEPTH];
+            chain[0] = 0x1400_0000 + i;
+            assert!(note_shown_chain(&mut shown, 8, (chain, 0x1000)));
+            assert!(!note_shown_chain(&mut shown, 8, (chain, 0x1000)));
+            assert!(shown.len() <= 8);
+        }
     }
 }

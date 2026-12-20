@@ -474,11 +474,12 @@ macro_rules! frame_mark_named {
     ($name:literal) => {};
 }
 
-// Do not initialize Tracy's lazy location until a client needs it.
+// Do not touch lazy locations or Zone::at when neither Tracy nor local zone
+// tracing is active.
 #[doc(hidden)]
 #[inline(always)]
 pub fn __tracy_only_idle() -> bool {
-    cfg!(feature = "tracy") && !connected()
+    !connected()
 }
 
 #[doc(hidden)]
@@ -583,7 +584,7 @@ pub fn thread_name(name: &str) {
 /// on, so a name the title gave its thread stays.
 #[inline(always)]
 pub fn title_thread_name(name: &str) {
-    #[cfg(all(feature = "diagnostics", not(feature = "tracy")))]
+    #[cfg(feature = "diagnostics")]
     if recording() {
         recorder::title_thread_name(name);
     }
@@ -597,28 +598,53 @@ pub fn title_thread_name(name: &str) {
             return;
         }
         if !described() {
-            thread_name(name);
+            if let Some(client) = tracy_client::Client::running() {
+                client.set_thread_name(name);
+            }
         }
     }
-    #[cfg(not(feature = "tracy"))]
+    #[cfg(not(any(feature = "diagnostics", feature = "tracy")))]
     let _ = name;
+}
+
+/// Reads the current OS thread's Win32 description (`GetThreadDescription`),
+/// returning `None` when unset, empty, or off Windows.
+#[cfg(all(windows, any(feature = "diagnostics", feature = "tracy")))]
+pub(crate) fn os_thread_description() -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadDescription};
+    let mut text = std::ptr::null_mut();
+    // SAFETY: queries the calling thread's description; the system allocates
+    // the NUL-terminated UTF-16 buffer, which is freed with `LocalFree` below.
+    unsafe {
+        if GetThreadDescription(GetCurrentThread(), &mut text) < 0 || text.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let found = if len == 0 {
+            None
+        } else {
+            let slice = std::slice::from_raw_parts(text, len);
+            let decoded = String::from_utf16_lossy(slice);
+            (!decoded.is_empty()).then_some(decoded)
+        };
+        LocalFree(text.cast());
+        found
+    }
+}
+
+#[cfg(all(not(windows), any(feature = "diagnostics", feature = "tracy")))]
+pub(crate) fn os_thread_description() -> Option<String> {
+    None
 }
 
 /// Whether this thread has a description (a name) already.
 #[cfg(feature = "tracy")]
 fn described() -> bool {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadDescription};
-    let mut text = std::ptr::null_mut();
-    // SAFETY: this thread; the system allocates the text, freed below.
-    unsafe {
-        if GetThreadDescription(GetCurrentThread(), &mut text) < 0 || text.is_null() {
-            return false;
-        }
-        let named = *text != 0;
-        LocalFree(text.cast());
-        named
-    }
+    os_thread_description().is_some()
 }
 
 /// A row of zones timed by a clock that is not this process's: a queue of
@@ -751,5 +777,28 @@ mod tests {
         assert_eq!(parse_tracy_wait(Some("inf")), None);
         assert_eq!(parse_tracy_wait(Some("NaN")), None);
         assert_eq!(parse_tracy_wait(Some("-1")), None);
+    }
+
+    #[cfg(all(windows, any(feature = "diagnostics", feature = "tracy")))]
+    #[test]
+    fn os_thread_description_reads_win32_thread_name_on_unnamed_rust_thread() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
+
+        std::thread::spawn(|| {
+            assert!(std::thread::current().name().is_none());
+            let wide: Vec<u16> = "EngineJobWorker-3"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: NUL-terminated UTF-16 string applied to this fresh test thread.
+            let hr = unsafe { SetThreadDescription(GetCurrentThread(), wide.as_ptr()) };
+            assert!(hr >= 0, "SetThreadDescription failed: {hr:#x}");
+            assert_eq!(
+                super::os_thread_description().as_deref(),
+                Some("EngineJobWorker-3")
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

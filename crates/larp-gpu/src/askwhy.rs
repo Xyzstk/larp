@@ -529,11 +529,15 @@ mod on {
         creations: usize,
     }
 
+    use crate::writers::CappedMap;
+
+    const MAX_TRACKED_COPIES: usize = 16_384;
+
     #[derive(Default)]
     struct Stats {
         rows: HashMap<(usize, Who), Row>,
         res: HashMap<usize, Res>,
-        copies: HashMap<u64, CopyRow>,
+        copies: CappedMap<u64, CopyRow, MAX_TRACKED_COPIES>,
         /// The frame the sets are of, and (copy, from, to) and (reservation,
         /// copy) seen in it.
         frame: u64,
@@ -684,22 +688,23 @@ mod on {
                 }
             }
         }
-        let c = s.copies.entry(shadow.id()).or_default();
-        (c.start, c.len, c.window, c.base) = (start, len, shadow.window(), base);
-        if c.at_start.is_none() {
-            let (s0, e0) = (start as usize, (start + len) as usize);
-            c.at_start = Some(crate::bufobj::seen::holding(s0));
-            c.creations = crate::bufobj::seen::meeting(s0, e0, 0).1;
+        if let Some(c) = s.copies.track(shadow.id(), CopyRow::default) {
+            (c.start, c.len, c.window, c.base) = (start, len, shadow.window(), base);
+            if c.at_start.is_none() {
+                let (s0, e0) = (start as usize, (start + len) as usize);
+                c.at_start = Some(crate::bufobj::seen::holding(s0));
+                c.creations = crate::bufobj::seen::meeting(s0, e0, 0).1;
+            }
+            for (e, v) in c.events.iter_mut().zip(by_event) {
+                *e += v;
+            }
+            c.units += 1;
+            c.askings += record.asked.len() as u64;
+            c.ranges += u64::from(!repeat);
+            c.asked += asked_bytes;
+            c.said += record.said;
+            c.who[who as usize] += 1;
         }
-        for (e, v) in c.events.iter_mut().zip(by_event) {
-            *e += v;
-        }
-        c.units += 1;
-        c.askings += record.asked.len() as u64;
-        c.ranges += u64::from(!repeat);
-        c.asked += asked_bytes;
-        c.said += record.said;
-        c.who[who as usize] += 1;
         for (e, v) in s.ever.iter_mut().zip([1, u64::from(asked), record.asked.len() as u64, record.ask_us, asked_bytes]) {
             *e += v;
         }
@@ -857,11 +862,12 @@ mod on {
                 },
             }
         };
+        let CappedMap { rows: copies, dropped } = copies;
         let mut copies: Vec<(u64, CopyRow)> = copies.into_iter().filter(|c| c.1.askings > 0).collect();
         copies.sort_by(|a, b| b.1.asked.cmp(&a.1.asked).then(b.1.askings.cmp(&a.1.askings)));
         let listed = copies.iter().filter(|c| mb(c.1.asked, frames) >= 0.1).count();
         tracing::debug!(
-            "  ask-why copies: {} host copies asked; the {listed} that asked about 0.1 MB a frame or more follow, then \
+            "  ask-why copies: {dropped} refreshes omitted at the copy limit; {} tracked host copies asked; the {listed} that asked about 0.1 MB a frame or more follow, then \
              every copy that asked by the creation at its start",
             copies.len()
         );
@@ -988,6 +994,28 @@ mod on {
                 objects,
                 g.wider,
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{CopyRow, MAX_TRACKED_COPIES, Stats};
+
+        #[test]
+        fn copy_limit_counts_omitted_refreshes_until_the_report() {
+            let mut stats = Stats::default();
+            for id in 0..MAX_TRACKED_COPIES as u64 {
+                stats.copies.track(id, CopyRow::default).unwrap().units += 1;
+            }
+            for _ in 0..2 {
+                assert!(stats.copies.track(u64::MAX, CopyRow::default).is_none());
+            }
+            stats.copies.track(1, CopyRow::default).unwrap().units += 1;
+            let report = std::mem::take(&mut stats.copies);
+            assert_eq!(report.rows.len(), MAX_TRACKED_COPIES);
+            assert_eq!(report.rows[&1].units, 2);
+            assert_eq!(report.dropped, 2);
+            assert_eq!(stats.copies.dropped, 0);
         }
     }
 }

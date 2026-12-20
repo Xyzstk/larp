@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 const MAX_STATIC_ZONES: usize = 4096;
 const MAX_DYNAMIC_ZONES: usize = 2048;
-const LOCAL_NAMES: usize = 512;
+const LOCAL_NAMES: usize = MAX_DYNAMIC_ZONES * 2;
 const OTHER_STATIC: u32 = 0;
 const OTHER_DYNAMIC: u32 = 1;
 const SLOTS: usize = MAX_STATIC_ZONES + MAX_DYNAMIC_ZONES + 2;
@@ -241,17 +241,45 @@ thread_local! {
     static TLS: RefCell<Option<TlsRecorder>> = const { RefCell::new(None) };
 }
 
+fn name_id_in(
+    cache: &mut HashMap<String, u32>,
+    name: &str,
+    intern: impl FnOnce(&str) -> u32,
+) -> u32 {
+    if let Some(&id) = cache.get(name) {
+        return id;
+    }
+    let id = intern(name);
+    if cache.len() >= LOCAL_NAMES {
+        // Clearing at `LOCAL_NAMES` (4096) keeps per-thread memory bounded;
+        // threads with more distinct dynamic names re-intern through `REGISTRY`.
+        cache.clear();
+    }
+    cache.insert(name.to_owned(), id);
+    id
+}
+
 impl TlsRecorder {
     fn new() -> Self {
         let thread = std::thread::current();
-        let name = thread.name().map(Arc::from).unwrap_or_else(|| {
-            let id = format!("{:?}", thread.id());
-            format!(
-                "thread-{}",
-                id.trim_start_matches("ThreadId(").trim_end_matches(')')
-            )
-            .into()
-        });
+        let os_name = if thread.name().is_none() {
+            super::os_thread_description()
+        } else {
+            None
+        };
+        let named = thread.name().is_some() || os_name.is_some();
+        let name = thread
+            .name()
+            .map(Arc::from)
+            .or_else(|| os_name.map(Arc::from))
+            .unwrap_or_else(|| {
+                let id = format!("{:?}", thread.id());
+                format!(
+                    "thread-{}",
+                    id.trim_start_matches("ThreadId(").trim_end_matches(')')
+                )
+                .into()
+            });
         let slot = Arc::new(ThreadSlot {
             tid: NEXT_TID.fetch_add(1, Relaxed),
             inbox: Mutex::new(Inbox {
@@ -265,29 +293,28 @@ impl TlsRecorder {
             .unwrap_or_else(|e| e.into_inner())
             .threads
             .push(slot.clone());
+        Self::for_slot(slot, named, FRAME_EPOCH.load(Relaxed))
+    }
+
+    fn for_slot(slot: Arc<ThreadSlot>, named: bool, local_epoch: u64) -> Self {
         Self {
             slot,
             stack: Vec::with_capacity(64),
             cur: vec![ZoneAcc::default(); SLOTS],
             touched: Vec::with_capacity(SLOTS),
             names: HashMap::new(),
-            local_epoch: FRAME_EPOCH.load(Relaxed),
-            named: thread.name().is_some(),
+            local_epoch,
+            named,
         }
     }
 
     fn name_id(&mut self, name: &str) -> u32 {
-        if let Some(&id) = self.names.get(name) {
-            return id;
-        }
-        let id = REGISTRY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .intern(name);
-        if self.names.len() < LOCAL_NAMES {
-            self.names.insert(name.to_owned(), id);
-        }
-        id
+        name_id_in(&mut self.names, name, |n| {
+            REGISTRY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .intern(n)
+        })
     }
 
     fn push(&mut self, zone_id: u32) -> Guard {
@@ -408,11 +435,20 @@ pub(super) fn thread_name(name: &str) {
     });
 }
 
-#[cfg(not(feature = "tracy"))]
 pub(super) fn title_thread_name(name: &str) {
-    if local(|tls| !tls.named) == Some(true) {
-        thread_name(name);
-    }
+    local(|tls| {
+        if tls.named {
+            return;
+        }
+        let chosen: Arc<str> = super::os_thread_description()
+            .map_or_else(|| Arc::from(name), Arc::from);
+        tls.slot
+            .inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .name = chosen;
+        tls.named = true;
+    });
 }
 
 pub(super) fn plot(name: &'static str, value: f64) {
@@ -576,7 +612,7 @@ struct Frame {
     plots: BTreeMap<&'static str, f64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Plot {
     count: u64,
     avg: f64,
@@ -603,7 +639,7 @@ impl Plot {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Summary {
     frames: u64,
     late_deltas: u64,
@@ -644,47 +680,100 @@ impl Capture {
         }
     }
 
-    // Lock order: RUN, REGISTRY, then one inbox or queue. Workers never
-    // acquire another lock with their inbox held. The writer does the
-    // last collection, so shutdown itself never waits on these locks.
-    fn collect(&mut self, reg: &mut Registry, epoch: u64) {
-        reg.threads.retain(|slot| {
-            let mut inbox = slot.inbox.lock().unwrap_or_else(|e| e.into_inner());
-            let Inbox {
-                name,
-                deltas,
-                exited,
-            } = &mut *inbox;
-            let tid = slot.tid;
-            self.summary.thread_names.insert(tid, name.clone());
-            for delta in deltas.drain(..) {
-                self.cpu(&reg.sites[delta.id as usize], tid, name, delta);
+    // Lock order: RUN -> short REGISTRY snapshots (never holding REGISTRY
+    // across inbox/queue locks or BTreeMap merges). Workers never acquire
+    // another lock with their inbox held.
+    fn collect_from(&mut self, registry: &Mutex<Registry>, epoch: u64) {
+        let (threads, queues, plots) = {
+            let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+            // Detach only queues with no producer BEFORE draining them.
+            // Registry + snapshot own two refs. A producer that drops later
+            // leaves its queue registered for one final drain next frame.
+            let queues = reg.queues.clone();
+            reg.queues.retain(|queue| Arc::strong_count(queue) > 2);
+            (reg.threads.clone(), queues, std::mem::take(&mut reg.plots))
+        };
+
+        let mut thread_snapshots = Vec::with_capacity(threads.len());
+        let mut exited_tids = Vec::new();
+        let mut any_deltas = false;
+        for slot in &threads {
+            let (name, deltas, exited) = {
+                let mut inbox = slot.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    inbox.name.clone(),
+                    std::mem::take(&mut inbox.deltas),
+                    inbox.exited,
+                )
+            };
+            if exited {
+                exited_tids.push(slot.tid);
             }
-            !*exited
-        });
+            if !deltas.is_empty() {
+                any_deltas = true;
+            }
+            thread_snapshots.push((slot.tid, name, deltas));
+        }
+
+        let mut queue_snapshots = Vec::with_capacity(queues.len());
+        for queue in &queues {
+            let (rejected, finished) = {
+                let mut data = queue.data.lock().unwrap_or_else(|e| e.into_inner());
+                let rejected = data.rejected_gpu_spans;
+                data.rejected_gpu_spans = 0;
+                (rejected, std::mem::take(&mut data.finished))
+            };
+            queue_snapshots.push((queue.name.clone(), rejected, finished));
+        }
+        drop(threads);
+        drop(queues);
+
+        let resolved_cpu = if !exited_tids.is_empty() || any_deltas {
+            let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+            if !exited_tids.is_empty() {
+                reg.threads.retain(|slot| !exited_tids.contains(&slot.tid));
+            }
+            let mut resolved = Vec::new();
+            if any_deltas {
+                for (tid, name, deltas) in &mut thread_snapshots {
+                    for delta in deltas.drain(..) {
+                        let site = reg.sites[delta.id as usize].clone();
+                        resolved.push((site, *tid, name.clone(), delta));
+                    }
+                }
+            }
+            resolved
+        } else {
+            Vec::new()
+        };
+
+        for (tid, name, _) in thread_snapshots {
+            self.summary.thread_names.insert(tid, name);
+        }
+        for (site, tid, name, delta) in resolved_cpu {
+            self.cpu(&site, tid, &name, delta);
+        }
+
         let frame = self.pending.entry(epoch).or_default();
-        reg.queues.retain(|queue| {
-            let mut data = queue.data.lock().unwrap_or_else(|e| e.into_inner());
+        for (queue_name, rejected, finished) in queue_snapshots {
             self.summary.rejected_gpu_spans = self
                 .summary
                 .rejected_gpu_spans
-                .saturating_add(data.rejected_gpu_spans);
-            data.rejected_gpu_spans = 0;
-            for (name, acc) in std::mem::take(&mut data.finished) {
+                .saturating_add(rejected);
+            for (name, acc) in finished {
                 let key = (
                     Site {
                         name,
                         file: "",
                         line: 0,
                     },
-                    queue.name.clone(),
+                    queue_name.clone(),
                 );
                 self.summary.gpu.entry(key.clone()).or_default().merge(acc);
                 frame.gpu.entry(key).or_default().merge(acc);
             }
-            Arc::strong_count(queue) > 1
-        });
-        frame.plots = std::mem::take(&mut reg.plots);
+        }
+        frame.plots = plots;
         for (&name, &value) in &frame.plots {
             self.summary.plots.entry(name).or_default().sample(value);
         }
@@ -695,10 +784,10 @@ impl Capture {
             if epoch > through {
                 break;
             }
-            if let Some((_, frame)) = self.pending.pop_first()
+            if let Some((epoch, frame)) = self.pending.pop_first()
                 && output.file
             {
-                output.frame(frame.json(epoch));
+                output.frame(epoch, frame);
             }
         }
         self.emitted = through;
@@ -742,14 +831,14 @@ pub(super) fn frame_mark() {
         }
     });
     let capture = &mut run.capture;
-    capture.collect(
-        &mut REGISTRY.lock().unwrap_or_else(|e| e.into_inner()),
-        epoch,
-    );
+    capture.collect_from(&REGISTRY, epoch);
     capture.summary.frames = epoch;
     capture.finish(epoch - 1, &run.output);
     if !run.output.file && run.reported.elapsed() >= REPORT_INTERVAL {
-        let _ = run.output.lines.try_send(capture.summary.json());
+        let _ = run
+            .output
+            .items
+            .try_send(TraceItem::Summary(Box::new(capture.summary.clone())));
         run.reported = Instant::now();
     }
 }
@@ -820,9 +909,14 @@ pub(super) fn flush_with_budget(budget: Duration) {
     }
 }
 
+enum TraceItem {
+    Frame(u64, Frame),
+    Summary(Box<Summary>),
+}
+
 struct Output {
     file: bool,
-    lines: mpsc::SyncSender<String>,
+    items: mpsc::SyncSender<TraceItem>,
     final_capture: mpsc::SyncSender<Capture>,
     done: mpsc::Receiver<()>,
 }
@@ -836,26 +930,28 @@ fn log_writer_error(err: &std::io::Error) {
 
 fn write_trace<W: std::io::Write>(
     mut sink: Option<W>,
-    lines: &mpsc::Receiver<String>,
+    items: &mpsc::Receiver<TraceItem>,
     last: &mpsc::Receiver<Capture>,
 ) -> std::io::Result<()> {
     let is_file = sink.is_some();
-    let mut emit = |line: String| -> std::io::Result<()> {
+    let mut emit = |mut line: String| -> std::io::Result<()> {
         if let Some(file) = &mut sink {
-            writeln!(file, "{line}")?;
+            line.push('\n');
+            file.write_all(line.as_bytes())?;
         } else {
             eprintln!("zone trace: {line}");
         }
         Ok(())
     };
-    for line in lines.iter() {
+    for item in items.iter() {
+        let line = match item {
+            TraceItem::Frame(epoch, frame) => frame.json(epoch),
+            TraceItem::Summary(summary) => summary.json(),
+        };
         emit(line)?;
     }
     if let Ok(mut capture) = last.recv() {
-        capture.collect(
-            &mut REGISTRY.lock().unwrap_or_else(|e| e.into_inner()),
-            FRAME_EPOCH.load(Relaxed),
-        );
+        capture.collect_from(&REGISTRY, FRAME_EPOCH.load(Relaxed));
         // A partial tail contributes to totals but is not a presented frame.
         if is_file {
             for (epoch, frame) in capture.pending.range(..=capture.summary.frames) {
@@ -895,7 +991,7 @@ impl Output {
 
     fn start_with_sink<W: std::io::Write + Send + 'static>(sink: Option<W>) -> Option<Self> {
         let file = sink.is_some();
-        let (lines, rx) = mpsc::sync_channel::<String>(256);
+        let (items, rx) = mpsc::sync_channel::<TraceItem>(256);
         // Reserve a separate slot for the summary even if all frames are backed up.
         let (final_capture, last) = mpsc::sync_channel(1);
         let (finished, done) = mpsc::sync_channel(1);
@@ -916,15 +1012,15 @@ impl Output {
         }
         Some(Self {
             file,
-            lines,
+            items,
             final_capture,
             done,
         })
     }
 
-    fn frame(&self, line: String) {
+    fn frame(&self, epoch: u64, frame: Frame) {
         if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
-            self.lines.try_send(line)
+            self.items.try_send(TraceItem::Frame(epoch, frame))
         {
             DROPPED_FRAMES.fetch_add(1, Relaxed);
         }
@@ -932,7 +1028,7 @@ impl Output {
 
     fn begin_close(self, capture: Capture) -> mpsc::Receiver<()> {
         let _ = self.final_capture.try_send(capture);
-        drop(self.lines);
+        drop(self.items);
         self.done
     }
 }
@@ -1063,6 +1159,51 @@ impl Summary {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    fn test_worker() -> TlsRecorder {
+        let slot = Arc::new(ThreadSlot {
+            tid: 1,
+            inbox: Mutex::new(Inbox {
+                name: "worker".into(),
+                deltas: Vec::new(),
+                exited: false,
+            }),
+        });
+        TlsRecorder::for_slot(slot, true, 1)
+    }
+
+    #[test]
+    fn same_epoch_pop_does_not_wait_for_inbox() {
+        let mut worker = test_worker();
+        let slot = worker.slot.clone();
+        let start = Instant::now();
+        worker.stack.push(OpenFrame {
+            zone_id: 2,
+            start,
+            child_ns: 5,
+        });
+
+        let inbox = slot.inbox.lock().unwrap();
+        let (done, popped) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            worker.pop(start + Duration::from_nanos(30), 1);
+            done.send(()).unwrap();
+            worker
+        });
+        // Release the lock before joining even if pop regresses and blocks.
+        let result = popped.recv_timeout(Duration::from_secs(5));
+        drop(inbox);
+        let worker = thread.join().unwrap();
+        result.expect("same-epoch pop waited for the inbox");
+        assert_eq!(worker.cur[2].self_ns, 25);
+        assert!(slot.inbox.lock().unwrap().deltas.is_empty());
+        drop(worker);
+        let inbox = slot.inbox.lock().unwrap();
+        assert!(inbox.exited);
+        assert_eq!(inbox.deltas.len(), 1);
+        let delta = &inbox.deltas[0];
+        assert_eq!((delta.epoch, delta.id, delta.acc.self_ns), (1, 2, 25));
+    }
 
     #[test]
     fn switch_words_and_quoted_paths() {
@@ -1426,11 +1567,13 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with(r#"{"kind":"frame","frame":1,"#));
         assert!(lines[0].contains("worker") && lines[0].contains("draws"));
+        assert!(!lines[0].contains(r#""name":"late""#));
         assert_eq!(lines[0].matches(r#""thread":"title: records lists""#).count(), 2);
         assert!(!lines[0].contains("tail"));
         assert!(lines[1].starts_with(r#"{"kind":"frame","frame":2,"#));
         assert!(lines[2].starts_with(r#"{"kind":"summary","frames":2,"#));
         assert!(lines[2].contains("tail") && lines[2].contains("late worker"));
+        assert!(lines[2].contains(r#""name":"late""#));
         assert!(lines[2].contains(r#""late_deltas":1"#));
         assert!(lines[2].contains(r#""rejected_gpu_spans":0"#));
     }
@@ -1530,18 +1673,18 @@ mod tests {
         assert!(!is_enabled());
         assert!(card_zones_latched());
 
-        // With the consumer stalled the pending line must remain intact.
-        let (lines, rx) = mpsc::sync_channel(1);
+        // With the consumer stalled the pending frame must remain intact.
+        let (items, rx) = mpsc::sync_channel(1);
         let output = Output {
-            lines,
+            items,
             file: true,
             final_capture: mpsc::sync_channel(1).0,
             done: mpsc::sync_channel(1).1,
         };
-        output.frame("first".into());
-        output.frame("second".into());
+        output.frame(1, Frame::default());
+        output.frame(2, Frame::default());
         assert_eq!(DROPPED_FRAMES.load(Relaxed), 1);
-        assert_eq!(rx.try_recv().unwrap(), "first");
+        assert!(matches!(rx.try_recv().unwrap(), TraceItem::Frame(1, _)));
     }
 
     #[test]
@@ -1641,9 +1784,112 @@ mod tests {
         }
 
         let mut capture = Capture::default();
-        capture.collect(&mut reg, 1);
+        let reg_mutex = Mutex::new(reg);
+        capture.collect_from(&reg_mutex, 1);
         assert_eq!(capture.summary.rejected_gpu_spans, 7);
         assert!(capture.summary.json().contains(r#""rejected_gpu_spans":7"#));
+
+        // A rejection after this drain must survive the last producer's exit.
+        reversed.end(9);
+        drop(reversed);
+        capture.collect_from(&reg_mutex, 2);
+        assert_eq!(capture.summary.rejected_gpu_spans, 8);
+        assert!(!reg_mutex.lock().unwrap().queues.iter().any(|q| &*q.name == "reversed"));
+        capture.collect_from(&reg_mutex, 3);
+        assert_eq!(capture.summary.rejected_gpu_spans, 8);
+    }
+
+    #[test]
+    fn local_name_cache_retains_all_dynamic_zones_without_registry_reentry() {
+        let mut reg = Registry::new();
+        let mut cache = HashMap::new();
+        let mut intern_calls = 0usize;
+        for i in 0..MAX_DYNAMIC_ZONES {
+            let name = format!("dyn-{i}");
+            let id = name_id_in(&mut cache, &name, |n| {
+                intern_calls += 1;
+                reg.intern(n)
+            });
+            assert_ne!(id, OTHER_DYNAMIC);
+        }
+        assert_eq!(intern_calls, MAX_DYNAMIC_ZONES);
+        // Every one of the 2,048 dynamic names (including those past 512) must hit locally.
+        for i in [0, 511, 512, 1024, MAX_DYNAMIC_ZONES - 1] {
+            let name = format!("dyn-{i}");
+            let id = name_id_in(&mut cache, &name, |_| {
+                panic!("cached dynamic zone {name} must not touch REGISTRY");
+            });
+            assert_ne!(id, OTHER_DYNAMIC);
+        }
+        // Filling past `LOCAL_NAMES` evicts cleanly and stays bounded.
+        for i in MAX_DYNAMIC_ZONES..(LOCAL_NAMES + 8) {
+            let name = format!("overflow-{i}");
+            let id = name_id_in(&mut cache, &name, |n| reg.intern(n));
+            assert_eq!(id, OTHER_DYNAMIC);
+            assert!(cache.len() <= LOCAL_NAMES);
+        }
+    }
+
+    #[test]
+    fn collection_releases_registry_before_waiting_on_producers() {
+        let worker = test_worker();
+        let queue = Arc::new(Queue {
+            name: "test".into(),
+            data: Mutex::default(),
+        });
+        let mut reg = Registry::new();
+        reg.threads.push(worker.slot.clone());
+        reg.queues.push(queue.clone());
+        let registry = Mutex::new(reg);
+        for block_cpu in [true, false] {
+            std::thread::scope(|scope| {
+                let _inbox = block_cpu.then(|| worker.slot.inbox.lock().unwrap());
+                let _data = (!block_cpu).then(|| queue.data.lock().unwrap());
+                scope.spawn(|| Capture::default().collect_from(&registry, 1));
+                // The third reference belongs to the blocked collector's snapshot.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Arc::strong_count(&queue) < 3 || registry.try_lock().is_err() {
+                    assert!(Instant::now() < deadline, "registry unavailable during drain");
+                    std::thread::yield_now();
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn rollover_and_exit_publish_each_epoch_once() {
+        let mut worker = test_worker();
+        let mut reg = Registry::new();
+        let zone_id = reg.intern("job");
+        let key = (reg.sites[zone_id as usize].clone(), worker.slot.tid);
+        reg.threads.push(worker.slot.clone());
+        let registry = Mutex::new(reg);
+        let mut capture = Capture::default();
+        let start = Instant::now();
+        for (epoch, elapsed) in [(1, 10), (1, 20), (2, 40)] {
+            worker.stack.push(OpenFrame {
+                zone_id,
+                start,
+                child_ns: 0,
+            });
+            worker.pop(start + Duration::from_nanos(elapsed), epoch);
+        }
+
+        capture.collect_from(&registry, 2);
+        let first = capture.pending[&1].cpu[&key];
+        assert_eq!((first.calls, first.total_ns), (2, 30));
+        assert!(capture.pending[&2].cpu.is_empty());
+        assert_eq!(registry.lock().unwrap().threads.len(), 1);
+
+        drop(worker);
+        capture.collect_from(&registry, 2);
+        let second = capture.pending[&2].cpu[&key];
+        assert_eq!((second.calls, second.total_ns), (1, 40));
+        assert!(registry.lock().unwrap().threads.is_empty());
+        capture.collect_from(&registry, 3);
+        let total = capture.summary.cpu[&key];
+        assert_eq!((total.calls, total.total_ns), (3, 70));
+        assert_eq!(capture.summary.late_deltas, 0);
     }
 
     #[test]

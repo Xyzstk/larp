@@ -235,6 +235,27 @@ fn all(from: Option<&[Figure]>, to: &[Figure]) -> String {
 }
 
 impl Watch {
+    /// Whether feeding `s` will invoke `figures`: checked under the lock so
+    /// DXGI and process-memory queries can run outside `WATCH`.
+    fn needs_figures(&self, s: Sample) -> bool {
+        let next_now = self.now + s.secs;
+        if next_now - self.written >= EVERY {
+            return true;
+        }
+        if s.draws >= WORLD_DRAWS {
+            let after_n = if let Some(open) = &self.open {
+                Some(open.after.n + 1)
+            } else if self.low >= BREAK_SAMPLES {
+                Some(1)
+            } else {
+                None
+            };
+            after_n.is_some_and(|n| n >= SETTLE)
+        } else {
+            s.draws < BREAK_DRAWS && self.world_seen && self.low == 0
+        }
+    }
+
     /// Takes a second's sample; `figures` reads the account and is called
     /// only when a line or a break's start needs it.
     pub(crate) fn feed(
@@ -479,19 +500,31 @@ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
         return;
     }
     static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
-    let lines = {
+    let sample = Sample {
+        secs,
+        fps,
+        gpu_ms,
+        draws,
+    };
+    let mut prefetched: Option<Vec<Figure>> = None;
+    let lines = loop {
         let mut w = WATCH
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        w.get_or_insert_with(Watch::default).feed(
-            Sample {
-                secs,
-                fps,
-                gpu_ms,
-                draws,
-            },
-            &mut figures,
-        )
+        let watch = w.get_or_insert_with(Watch::default);
+        if watch.needs_figures(sample) && prefetched.is_none() {
+            drop(w);
+            prefetched = Some(figures());
+            continue;
+        }
+        break watch.feed(sample, &mut || {
+            if let Some(cached) = prefetched.as_ref() {
+                cached.clone()
+            } else {
+                debug_assert!(false, "sessionwatch: needs_figures missed a feed() branch");
+                figures()
+            }
+        });
     };
     for line in lines {
         match line {
@@ -822,5 +855,38 @@ mod tests {
         ];
         assert_eq!(changes(&from, &to), "b -60 (now 40), heaps +2 (now 5)");
         assert_eq!(changes(&from, &from), "nothing by 8 MB or more");
+    }
+
+    #[test]
+    fn needs_figures_matches_every_feed_read() {
+        let mut w = Watch::default();
+        let mut sequence = Vec::new();
+        // Pre-world low draws do not trigger a break read.
+        sequence.extend(std::iter::repeat_n(s(60.0, 1.0, 50.0), 5));
+        // Enter world for 20 s.
+        sequence.extend(std::iter::repeat_n(s(60.0, 2.0, 5000.0), 20));
+        // Break starts (low == 0 -> reads), continues for 4 s, neutral draws for 3 s.
+        sequence.extend(std::iter::repeat_n(s(60.0, 0.2, 80.0), 4));
+        sequence.extend(std::iter::repeat_n(s(60.0, 0.8, 700.0), 3));
+        // World returns for 5 s (not settled yet), dips low again, then settles across minute boundary.
+        sequence.extend(std::iter::repeat_n(s(60.0, 2.0, 5000.0), 5));
+        sequence.extend(std::iter::repeat_n(s(60.0, 0.2, 80.0), 3));
+        sequence.extend(std::iter::repeat_n(s(60.0, 2.0, 5000.0), 90));
+
+        for (step, sample) in sequence.into_iter().enumerate() {
+            let predicted = w.needs_figures(sample);
+            let mut reads = 0u32;
+            let _ = w.feed(sample, &mut || {
+                reads += 1;
+                vec![Figure::bytes("the card's own in use", 6000 << 20)]
+            });
+            assert_eq!(
+                predicted,
+                reads > 0,
+                "step {step} (now={:.1}, draws={}): predicted={predicted}, reads={reads}",
+                w.now,
+                sample.draws
+            );
+        }
     }
 }
