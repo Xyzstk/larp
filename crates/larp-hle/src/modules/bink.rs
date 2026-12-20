@@ -13,8 +13,9 @@
 //! all take the movie first and at most three integer or pointer arguments,
 //! so a wrapper passes all four argument registers on unchanged. Opening,
 //! frame buffers, sound and the decoding threads go straight to the DLL.
-//! Each movie is looked at once, on the first of these calls for it, when
-//! its looping flag is final (`BinkSetWillLoop` may change it after opening).
+//! Each movie is classified once, on the first of these calls, when its
+//! looping flag is final (`BinkSetWillLoop` may change it after opening). Cached
+//! hits only read the decision; terminal frame fields are initialized on insert.
 //!
 //! Imports bound by the loader are wrapped ([`SkipMovies`]): those of the
 //! executable and its DLLs at startup (beneath the FidelityFX interposer,
@@ -29,7 +30,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;
@@ -77,7 +78,18 @@ struct Movie {
     read_error: u32,
     open_flags: u32,
 }
-const _: () = assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
+const _: () = {
+    assert!(std::mem::size_of::<Movie>() == 0x24);
+    assert!(std::mem::offset_of!(Movie, width) == 0x00);
+    assert!(std::mem::offset_of!(Movie, height) == 0x04);
+    assert!(std::mem::offset_of!(Movie, frames) == 0x08);
+    assert!(std::mem::offset_of!(Movie, frame_num) == 0x0c);
+    assert!(std::mem::offset_of!(Movie, last_frame_num) == 0x10);
+    assert!(std::mem::offset_of!(Movie, frame_rate) == 0x14);
+    assert!(std::mem::offset_of!(Movie, frame_rate_div) == 0x18);
+    assert!(std::mem::offset_of!(Movie, read_error) == 0x1c);
+    assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
+};
 
 /// `open_flags`: the movie starts over after its last frame.
 const WILL_LOOP: u32 = 0x80;
@@ -114,8 +126,9 @@ const WRAPPERS: [Export; 9] = [
 static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
-/// Open movies seen so far, and whether each is skipped.
-static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// Read-mostly cache of open movie skip decisions.
+/// Entries are immutable after first classification.
+static MOVIES: RwLock<Option<HashMap<usize, bool>>> = RwLock::new(None);
 
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
@@ -164,56 +177,72 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
-fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
-    MOVIES.lock().unwrap_or_else(|e| e.into_inner())
+fn movies_read() -> std::sync::RwLockReadGuard<'static, Option<HashMap<usize, bool>>> {
+    MOVIES.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether `movie` is skipped, deciding it the first time; a skipped movie
-/// is (kept) on its last frame.
+fn movies_write() -> std::sync::RwLockWriteGuard<'static, Option<HashMap<usize, bool>>> {
+    MOVIES.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `movie` is skipped, deciding it the first time. A skipped movie
+/// has its terminal frame fields initialized once; cached hits are read-only.
 fn skipped(movie: *mut Movie) -> bool {
     if movie.is_null() {
         return false;
     }
-    let mut movies = movies();
-    let movies = movies.get_or_insert_with(HashMap::new);
-    let skip = *movies.entry(movie as usize).or_insert_with(|| {
-        // SAFETY: the title passes the handle the DLL opened; it points at
-        // the movie structure, which starts with `Movie`.
-        let m = unsafe { &*movie };
-        let looping = m.open_flags & WILL_LOOP != 0;
+    let key = movie as usize;
+    if let Some(skip) = movies_read()
+        .as_ref()
+        .and_then(|movies| movies.get(&key))
+        .copied()
+    {
+        return skip;
+    }
+
+    let (skip, width, height, frames, looping) = {
+        let mut guard = movies_write();
+        let movies = guard.get_or_insert_with(HashMap::new);
+        if let Some(&skip) = movies.get(&key) {
+            return skip;
+        }
+
+        let (width, height, frames, open_flags) = {
+            // SAFETY: the title passes the live handle opened by Bink; the
+            // pointer addresses the movie structure, which starts with `Movie`.
+            let movie = unsafe { &*movie };
+            (movie.width, movie.height, movie.frames, movie.open_flags)
+        };
+        let looping = open_flags & WILL_LOOP != 0;
         let mode = MODE.load(Ordering::Relaxed);
         let wanted = if mode == Mode::Intro as u8 {
             let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
-            first && (m.width, m.height, m.frames) == INTRO
+            first && (width, height, frames) == INTRO
         } else {
             !looping || mode == Mode::All as u8
         };
-        let skip = m.frames > 0 && wanted;
-        tracing::info!(
-            width = m.width,
-            height = m.height,
-            frames = m.frames,
-            looping,
-            skip,
-            "Bink movie"
-        );
-        skip
-    });
-    if skip {
-        // SAFETY: as above; the title reads these fields, the DLL does not
-        // run for this movie any more (except to close it).
-        unsafe {
-            let frames = (*movie).frames;
-            (*movie).frame_num = frames;
-            (*movie).last_frame_num = frames;
+        let skip = frames > 0 && wanted;
+        if skip {
+            // SAFETY: Bink supplied a live handle. The MOVIES write lock
+            // serializes this first classification; skipped frame exports
+            // return before calling the DLL, and the title reads these fields.
+            let movie = unsafe { &mut *movie };
+            movie.frame_num = frames;
+            movie.last_frame_num = frames;
         }
-    }
+        movies.insert(key, skip);
+        (skip, width, height, frames, looping)
+    };
+    tracing::info!(width, height, frames, looping, skip, "Bink movie");
     skip
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
-    if let Some(movies) = movies().as_mut() {
-        movies.remove(&(movie as usize));
+    {
+        let mut guard = movies_write();
+        if let Some(movies) = guard.as_mut() {
+            movies.remove(&(movie as usize));
+        }
     }
     forward(CLOSE, movie, a, b, c)
 }
@@ -315,6 +344,14 @@ mod tests {
         })
     }
 
+    fn movies_empty() -> bool {
+        MOVIES
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(true, HashMap::is_empty)
+    }
+
     // The wrappers' state is global, so all of it in one test.
     #[test]
     fn skips_movies_and_passes_the_rest_through() {
@@ -346,6 +383,35 @@ mod tests {
         let intro_ptr: *mut Movie = &mut *intro;
         assert_eq!(wait(intro_ptr, 0, 0, 0), 0);
         assert_eq!((intro.frame_num, intro.last_frame_num), (300, 300));
+
+        // Cached async callbacks on one movie are read-only and can share the
+        // map read lock instead of serializing on a process-wide mutex.
+        let intro_addr = intro_ptr as usize;
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(move || {
+                    for _ in 0..128 {
+                        assert_eq!(do_async(intro_addr as *mut Movie, 0, 0, 0), 1);
+                    }
+                });
+            }
+        });
+
+        // Concurrent first callbacks still publish one decision and initialize
+        // the terminal frame fields exactly once under the map write lock.
+        let mut parallel = movie(300, 0);
+        let parallel_ptr: *mut Movie = &mut *parallel;
+        let parallel_addr = parallel_ptr as usize;
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(move || {
+                    for _ in 0..128 {
+                        assert_eq!(do_async(parallel_addr as *mut Movie, 0, 0, 0), 1);
+                    }
+                });
+            }
+        });
+        assert_eq!((parallel.frame_num, parallel.last_frame_num), (300, 300));
         assert_eq!(do_async(intro_ptr, 0, 0, 0), 1);
         assert_eq!(next(intro_ptr, 0, 0, 0), 0);
         assert_eq!(intro.frame_num, 300);
@@ -361,8 +427,9 @@ mod tests {
 
         close(intro_ptr, 0, 0, 0);
         close(menu_ptr, 0, 0, 0);
-        assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
-        assert!(movies().as_ref().unwrap().is_empty());
+        close(parallel_ptr, 0, 0, 0);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 3);
+        assert!(movies_empty());
 
         // With `all`, looping movies are skipped too (decided per movie,
         // when it is first seen).
@@ -408,3 +475,7 @@ mod tests {
         close(late_ptr, 0, 0, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "bink_lock_bench.rs"]
+mod lock_bench;
