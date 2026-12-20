@@ -87,23 +87,41 @@ pub(super) fn fft_plan() -> &'static FftPlan {
 }
 
 /// Packs `BLOCK_SIZE` real samples (followed by `BLOCK_SIZE` implicit zeros)
-/// into `z[j] = x[2j] + i * x[2j + 1]` in 10-bit bit-reversed order, with
-/// stage-0 (`half = 1`) butterflies pre-applied by duplicating each sample into
-/// its paired odd slot (`z[j + CFFT_HALF] == 0`).
+/// into the 1024-point complex FFT's bit-reversed order. Stage 0 is folded by
+/// duplicating each nonzero sample; stage 1 is applied while writing each
+/// four-element group, avoiding a separate read/write pass over the spectrum.
 #[inline]
 pub(super) fn pack_zero_padded_input(
     input: &[f32; super::BLOCK_SIZE],
     dst: &mut Spectrum,
     plan: &FftPlan,
 ) {
-    for q in 0..CFFT_HALF {
-        let j = plan.bit_rev_9[q] as usize;
-        let even = input[2 * j];
-        let odd = input[2 * j + 1];
-        dst.re[2 * q] = even;
-        dst.re[2 * q + 1] = even;
-        dst.im[2 * q] = odd;
-        dst.im[2 * q + 1] = odd;
+    for q in (0..CFFT_HALF).step_by(2) {
+        let j0 = plan.bit_rev_9[q] as usize;
+        let j1 = plan.bit_rev_9[q + 1] as usize;
+        let (a_re, a_im) = (input[2 * j0], input[2 * j0 + 1]);
+        let (b_re, b_im) = (input[2 * j1], input[2 * j1 + 1]);
+        let base = 2 * q;
+
+        let sum_re = a_re + b_re;
+        let sum_im = a_im + b_im;
+        let diff_re = a_re - b_re;
+        let diff_im = a_im - b_im;
+
+        // The second butterfly uses the forward -i twiddle.
+        let cross_sum_re = a_re + b_im;
+        let cross_sum_im = a_im - b_re;
+        let cross_diff_re = a_re - b_im;
+        let cross_diff_im = a_im + b_re;
+
+        dst.re[base] = sum_re;
+        dst.re[base + 1] = cross_sum_re;
+        dst.re[base + 2] = diff_re;
+        dst.re[base + 3] = cross_diff_re;
+        dst.im[base] = sum_im;
+        dst.im[base + 1] = cross_sum_im;
+        dst.im[base + 2] = diff_im;
+        dst.im[base + 3] = cross_diff_im;
     }
 }
 
@@ -154,13 +172,13 @@ fn butterfly_block(
 }
 
 /// In-place 1024-point radix-2 DIT FFT on bit-reversed SoA buffers (unnormalized).
-/// When `SKIP_STAGE0` is true, the caller already folded stage 0 during zero-padded
-/// input packing.
-pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
+/// When `SKIP_PACKED_STAGES` is true, the zero-padded forward packer has
+/// already folded stages 0 and 1 into its write pass.
+pub(super) fn fft1024<const INVERSE: bool, const SKIP_PACKED_STAGES: bool>(
     buf: &mut Spectrum,
     plan: &FftPlan,
 ) {
-    if !SKIP_STAGE0 {
+    if !SKIP_PACKED_STAGES {
         for (rc, ic) in buf.re.chunks_exact_mut(2).zip(buf.im.chunks_exact_mut(2)) {
             let (ur, tr) = (rc[0], rc[1]);
             let (ui, ti) = (ic[0], ic[1]);
@@ -171,24 +189,30 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
         }
     }
 
-    // Stage 1: half = 2, twiddles = [1, ∓i].
-    for (rc, ic) in buf.re.chunks_exact_mut(4).zip(buf.im.chunks_exact_mut(4)) {
-        let (u0r, u0i) = (rc[0], ic[0]);
-        let (t0r, t0i) = (rc[2], ic[2]);
-        rc[0] = u0r + t0r;
-        ic[0] = u0i + t0i;
-        rc[2] = u0r - t0r;
-        ic[2] = u0i - t0i;
+    if !SKIP_PACKED_STAGES {
+        // Stage 1: half = 2, twiddles = [1, ∓i].
+        for (rc, ic) in buf.re.chunks_exact_mut(4).zip(buf.im.chunks_exact_mut(4)) {
+            let (u0r, u0i) = (rc[0], ic[0]);
+            let (t0r, t0i) = (rc[2], ic[2]);
+            rc[0] = u0r + t0r;
+            ic[0] = u0i + t0i;
+            rc[2] = u0r - t0r;
+            ic[2] = u0i - t0i;
 
-        let (u1r, u1i) = (rc[1], ic[1]);
-        let (v1r, v1i) = (rc[3], ic[3]);
-        let (t1r, t1i) = if INVERSE { (-v1i, v1r) } else { (v1i, -v1r) };
-        rc[1] = u1r + t1r;
-        ic[1] = u1i + t1i;
-        rc[3] = u1r - t1r;
-        ic[3] = u1i - t1i;
+            let (u1r, u1i) = (rc[1], ic[1]);
+            let (v1r, v1i) = (rc[3], ic[3]);
+            let (t1r, t1i) = if INVERSE { (-v1i, v1r) } else { (v1i, -v1r) };
+            rc[1] = u1r + t1r;
+            ic[1] = u1i + t1i;
+            rc[3] = u1r - t1r;
+            ic[3] = u1i - t1i;
+        }
     }
 
+    fft1024_from_stage2::<INVERSE>(buf, plan);
+}
+
+fn fft1024_from_stage2<const INVERSE: bool>(buf: &mut Spectrum, plan: &FftPlan) {
     let tw = if INVERSE {
         &plan.inv_twiddles
     } else {
@@ -323,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn fft1024_roundtrip_and_skip_stage0_packing_match() {
+    fn fft1024_roundtrip_and_fused_pack_match_full_path() {
         let plan = fft_plan();
         let orig_re: [f32; CFFT_SIZE] = std::array::from_fn(|i| ((i * 17) as f32 * 0.031).sin());
         let orig_im: [f32; CFFT_SIZE] =
@@ -347,7 +371,7 @@ mod tests {
             );
         }
 
-        // Verify `pack_zero_padded_input` + `SKIP_STAGE0 = true` equals explicit zero-padded stage 0.
+        // Verify the fused zero-padded pack + stages 0 and 1 against the full path.
         let samples: [f32; super::super::BLOCK_SIZE] =
             std::array::from_fn(|i| ((i * 23) as f32 * 0.013).sin());
         let mut fast = Box::new(Spectrum::ZERO);
@@ -362,7 +386,154 @@ mod tests {
         bit_reverse_swap(&mut full);
         fft1024::<false, false>(&mut full, plan);
 
+        let mut legacy = Box::new(Spectrum::ZERO);
+        legacy_forward_fft(&samples, &mut legacy, plan);
+        assert_eq!(fast.re, legacy.re);
+        assert_eq!(fast.im, legacy.im);
         assert_eq!(fast.re, full.re);
         assert_eq!(fast.im, full.im);
+    }
+
+    #[inline(always)]
+    fn pack_zero_padded_input_legacy(
+        input: &[f32; super::super::BLOCK_SIZE],
+        dst: &mut Spectrum,
+        plan: &FftPlan,
+    ) {
+        for q in 0..CFFT_HALF {
+            let j = plan.bit_rev_9[q] as usize;
+            let even = input[2 * j];
+            let odd = input[2 * j + 1];
+            dst.re[2 * q] = even;
+            dst.re[2 * q + 1] = even;
+            dst.im[2 * q] = odd;
+            dst.im[2 * q + 1] = odd;
+        }
+    }
+
+    #[inline(always)]
+    fn apply_forward_stage1_legacy(buf: &mut Spectrum) {
+        for (rc, ic) in buf.re.chunks_exact_mut(4).zip(buf.im.chunks_exact_mut(4)) {
+            let (u0r, u0i) = (rc[0], ic[0]);
+            let (t0r, t0i) = (rc[2], ic[2]);
+            rc[0] = u0r + t0r;
+            ic[0] = u0i + t0i;
+            rc[2] = u0r - t0r;
+            ic[2] = u0i - t0i;
+
+            let (u1r, u1i) = (rc[1], ic[1]);
+            let (v1r, v1i) = (rc[3], ic[3]);
+            let (t1r, t1i) = (v1i, -v1r);
+            rc[1] = u1r + t1r;
+            ic[1] = u1i + t1i;
+            rc[3] = u1r - t1r;
+            ic[3] = u1i - t1i;
+        }
+    }
+
+    #[inline(always)]
+    fn legacy_forward_fft(
+        input: &[f32; super::super::BLOCK_SIZE],
+        dst: &mut Spectrum,
+        plan: &FftPlan,
+    ) {
+        pack_zero_padded_input_legacy(input, dst, plan);
+        apply_forward_stage1_legacy(dst);
+        fft1024_from_stage2::<false>(dst, plan);
+    }
+
+    #[inline(always)]
+    fn fused_forward_fft(
+        input: &[f32; super::super::BLOCK_SIZE],
+        dst: &mut Spectrum,
+        plan: &FftPlan,
+    ) {
+        pack_zero_padded_input(input, dst, plan);
+        fft1024::<false, true>(dst, plan);
+    }
+
+    fn measure_legacy_forward_fft(
+        input: &[f32; super::super::BLOCK_SIZE],
+        dst: &mut Spectrum,
+        plan: &FftPlan,
+        iterations: usize,
+    ) -> u128 {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let input = black_box(input);
+        let start = Instant::now();
+        for _ in 0..iterations {
+            legacy_forward_fft(input, dst, plan);
+            black_box(&*dst);
+        }
+        start.elapsed().as_nanos() / iterations as u128
+    }
+
+    fn measure_fused_forward_fft(
+        input: &[f32; super::super::BLOCK_SIZE],
+        dst: &mut Spectrum,
+        plan: &FftPlan,
+        iterations: usize,
+    ) -> u128 {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let input = black_box(input);
+        let start = Instant::now();
+        for _ in 0..iterations {
+            fused_forward_fft(input, dst, plan);
+            black_box(&*dst);
+        }
+        start.elapsed().as_nanos() / iterations as u128
+    }
+
+    /// Manual A/B microbenchmark for the forward pack + FFT path.
+    ///
+    /// Run with:
+    /// cargo test --release --locked --offline -p larp-hle --lib modules::dsp::fft::tests::bench_forward_pack_fft_ns_per_transform -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "manual release microbenchmark"]
+    fn bench_forward_pack_fft_ns_per_transform() {
+        const ITERATIONS: usize = 5_000;
+        const ROUNDS: usize = 5;
+
+        let plan = fft_plan();
+        let samples: [f32; super::super::BLOCK_SIZE] =
+            std::array::from_fn(|i| ((i * 23) as f32 * 0.013).sin());
+        let mut legacy = Box::new(Spectrum::ZERO);
+        let mut fused = Box::new(Spectrum::ZERO);
+        let mut legacy_ns = [0u128; ROUNDS];
+        let mut fused_ns = [0u128; ROUNDS];
+
+        legacy_forward_fft(&samples, &mut legacy, plan);
+        fused_forward_fft(&samples, &mut fused, plan);
+        assert_eq!(legacy.re, fused.re);
+        assert_eq!(legacy.im, fused.im);
+
+        for round in 0..ROUNDS {
+            if round % 2 == 0 {
+                legacy_ns[round] =
+                    measure_legacy_forward_fft(&samples, &mut legacy, plan, ITERATIONS);
+                fused_ns[round] = measure_fused_forward_fft(&samples, &mut fused, plan, ITERATIONS);
+            } else {
+                fused_ns[round] = measure_fused_forward_fft(&samples, &mut fused, plan, ITERATIONS);
+                legacy_ns[round] =
+                    measure_legacy_forward_fft(&samples, &mut legacy, plan, ITERATIONS);
+            }
+            println!(
+                "round {round}: legacy={} ns/transform, fused={} ns/transform",
+                legacy_ns[round], fused_ns[round]
+            );
+        }
+
+        legacy_ns.sort_unstable();
+        fused_ns.sort_unstable();
+        let legacy_median = legacy_ns[ROUNDS / 2];
+        let fused_median = fused_ns[ROUNDS / 2];
+        println!(
+            "median: legacy={legacy_median} ns/transform, fused={fused_median} ns/transform, speedup={:.3}x",
+            legacy_median as f64 / fused_median as f64
+        );
     }
 }
