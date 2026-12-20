@@ -122,7 +122,7 @@ struct Constants {
     rsz_a: [u32; 2],
     osz: [u32; 2],
     vscale: [f32; 2],
-    vscale_a: [f32; 2],
+    vscale_a: [f32; 2], // A's motion vectors in B's render-pixel grid
     t: f32,
     level: u32,
     flags: u32,
@@ -711,6 +711,9 @@ impl Context {
         }
         let a_render = if history.valid { history.render } else { f.render };
         let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
+        // The shader compares A and B motion in B's render-pixel units.
+        let a_scale =
+            motion_scale_to_render_grid(a_scale, a_render, f.render);
         let base = Constants {
             rsz: f.render,
             rsz_a: a_render,
@@ -955,4 +958,38 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+/// Converts a motion-vector multiplier from the source frame's render grid to the current frame's grid.
+/// MVFG compares A's and B's motion in B's render-pixel units.
+fn motion_scale_to_render_grid(scale: [f32; 2], source: [u32; 2], target: [u32; 2]) -> [f32; 2] {
+    // Avoid divisions on the steady-state path; render grids usually remain unchanged.
+    if source == target {
+        return scale;
+    }
+    [
+        scale[0] * target[0] as f32 / source[0].max(1) as f32,
+        scale[1] * target[1] as f32 / source[1].max(1) as f32,
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn previous_motion_scale_is_converted_to_current_render_grid() {
+    assert_eq!(
+        motion_scale_to_render_grid([1.0, 1.0], [1280, 720], [1920, 1080]),
+        [1.5, 1.5]
+    );
+    assert_eq!(
+        motion_scale_to_render_grid([0.5, 2.0], [1280, 720], [2560, 720]),
+        [1.0, 2.0]
+    );
+    assert_eq!(
+        motion_scale_to_render_grid([1.5, 1.5], [1920, 1080], [1280, 720]),
+        [1.0, 1.0]
+    );
+    assert_eq!(
+        motion_scale_to_render_grid([1.25, 0.5], [1920, 1080], [1920, 1080]),
+        [1.25, 0.5]
+    );
 }

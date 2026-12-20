@@ -17,7 +17,7 @@ cbuffer Constants : register(b0)
     uint2 rszA;     // A's
     uint2 osz;      // the picture's size
     float2 vscale;  // B's motion vectors to render pixels
-    float2 vscaleA; // A's
+    float2 vscaleA; // A's motion vectors in B's render-pixel grid
     float t;        // this generated frame's time, 0 (A) to 1 (B)
     uint level;     // passes 4 and 5: the finer level of the two
     uint flags;
