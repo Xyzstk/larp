@@ -2,7 +2,7 @@
 
 `sample_memory_linux.py` records process memory composition and system-wide reclaim/swap pressure while LARP runs under Proton. It uses procfs and Python's standard library only. It does not start, stop, or control the target process.
 
-This complements the Windows sampler in PR #3061. The Linux capture is particularly useful when the target process's private-memory total grows but the host starts swapping: it separates resident anonymous pages from file-backed/shared pages and records the actual swap-in/out and PSI signals.
+This complements the Windows sampler, `sample_memory.py` (`MEMORY_PRESSURE.md`). The Linux capture is particularly useful when the target process's private-memory total grows but the host starts swapping: it separates resident anonymous pages from file-backed/shared pages and records the actual swap-in/out and PSI signals.
 
 ## Run
 

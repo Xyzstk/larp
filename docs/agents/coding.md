@@ -40,7 +40,7 @@ let named = std::env::var("LARP_NAME_OBJECTS").as_deref() == Ok("1");
 
 A switch of another shape (default-on, opt-in only on an exact word, a
 number) uses the function in `switch.rs` that fits (`asked`, `word`,
-`exact_on`) or gets a new one beside them, not a local parser.
+`exact_on`, `number`) or gets a new one beside them, not a local parser.
 
 ## One purpose per PR
 

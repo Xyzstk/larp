@@ -6,7 +6,7 @@
 
 Upstream keeps at most one completely empty block per block vector and deletes the others in `BlockVector::Free`. It also deletes a block that empties while the process is over the system's budget, and deletes an empty last block when another block frees a piece.
 
-Here `BlockVector::Free` never deletes a block. The title can read a freed texture seconds after it destroyed it, and when the heap had already been released the device was removed. The layer releases empty blocks itself, once a frame, through the pool functions below (`shim.cpp` `larp_d3d12ma_keep_empty`).
+Here, with empty blocks kept (a switch: see the last section), `BlockVector::Free` never deletes a block. The title can read a freed texture seconds after it destroyed it, and when the heap had already been released the device was removed. The layer releases empty blocks itself, once a frame, through the pool functions below (`shim.cpp` `larp_d3d12ma_keep_empty`).
 
 What changed in `BlockVector`:
 
@@ -14,11 +14,15 @@ What changed in `BlockVector`:
 - `NormalBlock::m_EmptySinceMs` is the `GetTickCount64()` time at which the block last became empty. `CreateBlock` and `Free` set it.
 - `FindOldestEmptyBlock` finds the block that has been empty the longest. `GetOldestEmptySince` reads its time under the read lock, and `ReleaseOldestEmptyBlock` rechecks the minimum empty age and deletes the oldest eligible block under the write lock (the heap itself is released after the lock), never below the vector's minimum block count.
 
-The same holds in the allocator's default pools, which the layer does not use: an empty block there is never released. Defragmentation is not used by the layer and was not changed.
+The same holds in the allocator's default pools, which the layer does not use: with empty blocks kept, an empty block there is never released. Defragmentation is not used by the layer and was not changed.
 
 ## Pool functions
 
 `Pool` has three public functions that call the block vector's: `GetEmptyBlockCount`, `GetOldestEmptySince` and `ReleaseOldestEmptyBlock`. They are declared in `D3D12MemAlloc.h` with a `larp:` note.
+
+## TLSF search for a larger free block
+
+In `BlockMetadata_TLSF::CreateAllocationRequest`, `nextListIndex` and `prevListIndex` start at `m_ListsCount`, not 0 as released: VulkanMemoryAllocator's fix 59734bb (its issue #343) for the same function. Results are the same; a heap with no room says so at once instead of walking every free block of the heap.
 
 ## Texture pressure maintenance
 

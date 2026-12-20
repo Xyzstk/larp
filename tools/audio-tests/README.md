@@ -36,7 +36,7 @@ live read-position rechecks, mixer progress without the voice mutex, voice
 fairness, ring-offset wrapping, loops, carry, and input exhaustion/refill.
 
 ThreadSanitizer reproduced the word-1 read/write race with the concurrent
-test added to the original PR #515 patch (`ef7eab2b`). It reported no race
+test added to the original larpcity/larp#515 patch (`ef7eab2b`). It reported no race
 with the fix. Local validation used Rust 1.98.1 on aarch64 macOS with
 `RUSTC_BOOTSTRAP=1` for the sanitizer/build-std flags: all 17 tests passed
 normally and under ThreadSanitizer, both with and without diagnostics.

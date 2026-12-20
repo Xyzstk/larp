@@ -51,7 +51,7 @@ summary. The JSON reports two frame rates:
 
 - `fps` uses the host's logged `ms/frame`, rounded to 0.1 ms. The tool weights
   this value by each report's frame count before converting to FPS. Since
-  [#2039](https://github.com/larpcity/larp/pull/2039), the host logs the
+  larpcity/larp#2039 (`399096496` on `main`), the host logs the
   average over the whole reporting window. Earlier builds logged the last
   one-second sample in each window.
 - `present_fps` divides the number of measured present intervals
@@ -94,7 +94,7 @@ Use a separate run with `LARP_CARD_TIMES` unset to measure normal FPS. In
 one RTX 2060 SUPER test, enabling GPU timestamps in the same scene raised
 frame time from about 41 ms to 61–64 ms. The cost can vary with the work
 being measured. Keep the switch the same across runs when comparing FPS or
-frame time. [Measurements and settings from #4172](https://github.com/larpcity/larp/issues/4172).
+frame time. Measurements and settings are in larpcity/larp#4172.
 
 When the log includes the card-memory summary, the CSV also records per-window
 VRAM and shared GPU-memory use and budgets. The JSON reports peak VRAM and

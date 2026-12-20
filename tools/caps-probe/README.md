@@ -43,17 +43,18 @@ the `system` mode into the Agility one.
 
 ## Reading it
 
-The keys map to the order `host.rs` checks them:
+Where each key is checked, by function, in `crates/larp-gpu/src/host.rs` unless the row names
+another file. Line numbers there move with most changes, so search for the function name:
 
 | key | gate | where |
 |---|---|---|
-| `HighestShaderModel` | must be ≥ 6.6 | `emit/host.rs:108` |
-| `EnhancedBarriersSupported` | must be 1 | `host.rs:3281` |
-| `BarycentricsSupported` | refusable, 101 pixel PSOs when 0 | `host.rs:2493` |
-| `MeshShaderTier` | refusable, whole scene when 0 | `host.rs:2509` |
-| `RaytracingTier` | refusable, 45 compute PSOs below 1.1 | `host.rs:2776` |
-| `WaveLaneCount*` | codegen only | `host.rs:3115` |
-| `DepthBoundsTestSupported`, `RelaxedFormatCastingSupported` | behaviour only | `host.rs:7648`, `7618` |
+| `HighestShaderModel` | must be ≥ 6.6 | `mesh_shaders_supported`, through `require_shader_caps`; for the shader tests, `Host::new` in `crates/larp-shader/src/emit/host.rs` |
+| `EnhancedBarriersSupported` | must be 1 | `enhanced_barriers`, from `create_host_device` |
+| `BarycentricsSupported` | refusable, 101 pixel PSOs when 0 | `barycentrics_supported`, through `require_shader_caps` |
+| `MeshShaderTier` | refusable, whole scene when 0 | `mesh_shaders_supported`, through `require_shader_caps` |
+| `RaytracingTier` | refusable, 45 compute PSOs below 1.1 | `raytracing_tier`, through `require_ray_queries` |
+| `WaveLaneCount*` | codegen only | `create` (the `host device: wave lanes` log line) |
+| `DepthBoundsTestSupported`, `RelaxedFormatCastingSupported` | behaviour only | `Host::depth_bounds`, `Host::format_casting` |
 
 `(query failed)` on `EnhancedBarriersSupported` means the runtime is older than the struct, not
 that the adapter lacks it — the inbox runtime on Windows 10 does this, and it is also why the

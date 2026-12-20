@@ -1,7 +1,7 @@
 # analyze.py: a redacted report of one measurement run
 
-`analyze.py` reads the files one `tools/measure/Measure-Scene.ps1` run writes (`<tag>.summary.json`,
-`<tag>.presentmon.csv`, `<tag>.log`; the scripts are in #664) and needs nothing else: Python 3.10+, standard
+`analyze.py` reads the files one `Measure-Scene.ps1` run writes (`<tag>.summary.json`,
+`<tag>.presentmon.csv`, `<tag>.log`; the capture scripts, from larpcity/larp#664, are not on `main`) and needs nothing else: Python 3.10+, standard
 library only, no title, GPU or PresentMon.
 
 `analyze.py` (optional, Python 3.10+, standard library only) checks one run's evidence and writes a redacted
@@ -72,7 +72,7 @@ Missing counters and out-of-window samples remain null; they are never treated a
 
 `compare_memory.py before.summary.json after.summary.json` produces a Markdown comparison; add `--json` for machine-readable output. It warns when either capture covers less than 90% of its requested sampling window, even when both captures are equally incomplete, and separately warns when relative coverage differs by more than 10%. A complete 300-second capture at a 1,000 ms interval has about 300 samples; two samples cover only about 0.7% and are not a usable A/B pair.
 
-Standard PDH/PerfMon CSV input recognizes English counter names and the German names covered
+For `correlate_memory.py`, standard PDH/PerfMon CSV input recognizes English counter names and the German names covered
 by the regression fixture. Other translated headers are not inferred; if no supported names
 match, the file is rejected with a collection hint. Use sample_memory.py on other localized
 Windows installations for its stable, language-independent schema. PDH's recorded Windows

@@ -1,6 +1,6 @@
 # Sampling process and system memory pressure
 
-Run this alongside the `tools/measure` PresentMon capture to record memory
+Run this alongside a PresentMon capture to record memory
 pressure over the same scene window. It uses Python's standard library and
 Windows APIs; it does not start, pause, or control the game.
 
