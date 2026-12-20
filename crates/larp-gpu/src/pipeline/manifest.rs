@@ -277,6 +277,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // single graphics queue. Present timing only; no pipeline's description
     // or translation follows from it.
     "LARP_FG_MIDFRAME",
+    // Whether the interface alone is drawn and tagged for Streamline's DLSS-G
+    // (`slfg` `ui_wanted`): a texture of larp's own, beside the title's
+    // pipelines, so no pipeline's description or translation follows from it.
+    "LARP_SL_UI",
     // Whether Streamline's swap chain presents on its own direct queue
     // (`slfg` `own_present_queue`): queue and present synchronization only;
     // no pipeline's description or translation follows from it.
@@ -1912,6 +1916,8 @@ mod tests {
         }
         // Whole names only: a longer name that starts with one still counts.
         assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
+        // Streamline's interface texture is larp's own: an A/B keeps the manifest.
+        assert!(!affects_blobs(OsStr::new("LARP_SL_UI")));
         assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
     }
 

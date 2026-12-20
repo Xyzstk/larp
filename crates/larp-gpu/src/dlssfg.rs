@@ -6191,6 +6191,26 @@ pub(crate) fn asked_count() -> u32 {
     asked()
 }
 
+/// The copies and both optional outputs survive together until the
+/// present queue has finished reading the frame.
+pub(crate) struct StreamlineKeep {
+    _copies: Arc<InputCopies>,
+    _hudless: Option<ID3D12Resource>,
+    _ui: Option<ID3D12Resource>,
+}
+
+impl StreamlineKeep {
+    #[inline]
+    pub(crate) fn set_outputs(
+        &mut self,
+        hudless: Option<ID3D12Resource>,
+        ui: Option<ID3D12Resource>,
+    ) {
+        self._hudless = hudless;
+        self._ui = ui;
+    }
+}
+
 /// A frame's inputs for Streamline's frame generation: the copies of its
 /// depth and motion vectors and what its constants are made of.
 pub(crate) struct ForStreamline {
@@ -6207,8 +6227,8 @@ pub(crate) struct ForStreamline {
     reset: bool,
     depth_inverted: bool,
     vectors_jittered: bool,
-    /// Held until a later present (the copies the tags name).
-    pub keep: Box<dyn std::any::Any + Send>,
+    /// Held until a later present (the copies and output textures the tags name).
+    pub keep: Box<StreamlineKeep>,
 }
 
 /// The title's camera of a frame given to Streamline, and of the frame given
@@ -6648,7 +6668,11 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
         reset: inputs.reset || anew,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
-        keep: Box::new(inputs.copies.clone()),
+        keep: Box::new(StreamlineKeep {
+            _copies: inputs.copies.clone(),
+            _hudless: None,
+            _ui: None,
+        }),
     })
 }
 
