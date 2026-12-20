@@ -2338,16 +2338,22 @@ pub(crate) fn tick() {
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
 }
 
+/// Coarse milliseconds since the first `now_ms` call (falls back to
+/// `now_ms` before `tick` first moves `COARSE_MS`).
+pub(crate) fn coarse_ms() -> u64 {
+    match COARSE_MS.load(Ordering::Relaxed) {
+        0 => now_ms(),
+        ms => ms,
+    }
+}
+
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
 /// frames begun so far (high half, `crate::frame::current`) and tenths of a
 /// second since the start, by [`COARSE_MS`] (the clock itself until that is
 /// first moved). Host copies of title memory and host textures note when
 /// they were last used with it.
 pub(crate) fn moment() -> u64 {
-    let ms = match COARSE_MS.load(Ordering::Relaxed) {
-        0 => now_ms(),
-        ms => ms,
-    };
+    let ms = coarse_ms();
     (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
 }
 
@@ -2577,6 +2583,7 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
     crate::pieces::trim_uploads(finished, now);
     crate::texevents::trim_uploads(finished, now);
+    trim_card_work(now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -11544,6 +11551,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// Last time (ms) when `fetched` was allocated or used.
+    fetched_used_ms: u64,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -11585,6 +11594,167 @@ unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
+fn card_work_fetched_idle(used_ms: u64, now: u64, idle_ms: u64) -> bool {
+    now.saturating_sub(used_ms) >= idle_ms
+}
+
+/// Plan/fence state checked before dropping `CardWork::fetched`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardWorkOutstanding {
+    /// Dwords of `differs` reserved by plans whose results were not read yet.
+    taken: u32,
+    /// Plans made and not done with (`Host::card_done`).
+    out: u32,
+    /// Old-way fetches whose flights have not all landed yet.
+    inflight_pending: bool,
+}
+
+impl CardWorkOutstanding {
+    fn of(work: &CardWork) -> Self {
+        Self {
+            taken: work.taken,
+            out: work.out,
+            inflight_pending: work
+                .inflight
+                .as_ref()
+                .is_some_and(|i| !i.brought.is_empty()),
+        }
+    }
+
+    fn idle(self) -> bool {
+        self.taken == 0 && self.out == 0 && !self.inflight_pending
+    }
+}
+
+fn card_work_fetched_trimmable(
+    used_ms: u64,
+    now: u64,
+    idle_ms: u64,
+    outstanding: CardWorkOutstanding,
+) -> bool {
+    outstanding.idle() && card_work_fetched_idle(used_ms, now, idle_ms)
+}
+
+/// Drops the old-way readback staging allocation after an idle window.
+///
+/// The lock serializes trimming against `Host::card_back`, which records
+/// the copy, signals and waits for the graphics fence before releasing
+/// `CARD_WORK`. No outstanding plans/results or old-way fetch awaiting a
+/// flight landing may remain, so no future `card_back` can expect this buffer.
+fn trim_card_work(now: u64) {
+    const FETCHED_IDLE_MS: u64 = 5_000;
+    let idle_ms = ram_idle_ms(available_physical_ram()).min(FETCHED_IDLE_MS);
+    let dropped = {
+        // `card_back` holds CARD_WORK across a fence wait. A busy lock means a
+        // readback is in flight, so there is nothing to trim: skip this sweep
+        // rather than stall submission behind it. The next sweep retries.
+        let Some(mut guard) = lock_unless_busy(&CARD_WORK) else {
+            return;
+        };
+        let Some(work) = guard.as_mut() else {
+            return;
+        };
+        if work.fetched.is_some()
+            && card_work_fetched_trimmable(
+                work.fetched_used_ms,
+                now,
+                idle_ms,
+                CardWorkOutstanding::of(work),
+            )
+        {
+            work.fetched.take()
+        } else {
+            None
+        }
+    };
+    drop(dropped);
+}
+
+/// Takes `m` without waiting: `None` when another thread holds it. A poisoned
+/// lock is recovered, as the blocking callers in this file do.
+fn lock_unless_busy<T>(m: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[cfg(test)]
+mod card_work_trim_tests {
+    use super::{CardWorkOutstanding, card_work_fetched_trimmable, lock_unless_busy};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    #[test]
+    fn a_held_lock_skips_and_an_uncontended_retry_takes_it() {
+        let m = Arc::new(Mutex::new(7u32));
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = {
+            let m = Arc::clone(&m);
+            std::thread::spawn(move || {
+                let _guard = m.lock().unwrap();
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        };
+        held_rx.recv().unwrap();
+        assert!(lock_unless_busy(&m).is_none(), "a held lock must be skipped, not waited on");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(lock_unless_busy(&m).map(|g| *g), Some(7));
+    }
+
+    #[test]
+    fn a_poisoned_lock_is_recovered() {
+        let m = Arc::new(Mutex::new(3u32));
+        let poisoner = Arc::clone(&m);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(lock_unless_busy(&m).map(|g| *g), Some(3));
+    }
+
+    #[test]
+    fn trims_only_after_idle_window_with_no_outstanding_work() {
+        let idle = CardWorkOutstanding::default();
+        assert!(card_work_fetched_trimmable(1_000, 6_000, 5_000, idle));
+        assert!(!card_work_fetched_trimmable(1_000, 5_999, 5_000, idle));
+        assert!(!card_work_fetched_trimmable(5_000, 4_000, 5_000, idle));
+    }
+
+    #[test]
+    fn old_timestamp_never_overrides_outstanding_plan_or_flight() {
+        let old = (1_000, 1_000_000, 5_000);
+        for outstanding in [
+            CardWorkOutstanding {
+                out: 1,
+                ..Default::default()
+            },
+            CardWorkOutstanding {
+                taken: 64,
+                ..Default::default()
+            },
+            CardWorkOutstanding {
+                inflight_pending: true,
+                ..Default::default()
+            },
+            CardWorkOutstanding {
+                taken: 64,
+                out: 2,
+                inflight_pending: true,
+            },
+        ] {
+            assert!(
+                !card_work_fetched_trimmable(old.0, old.1, old.2, outstanding),
+                "trimmed with outstanding state {outstanding:?}",
+            );
+        }
+    }
+}
 pub(crate) fn root_param_constants(
     shader_register: u32,
     num_32bit_values: u32,
@@ -16991,6 +17161,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                fetched_used_ms: 0,
                 taken: 0,
                 out: 0,
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
@@ -18142,6 +18313,7 @@ impl Host {
                 work.fetched =
                     self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
             }
+            work.fetched_used_ms = coarse_ms();
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
