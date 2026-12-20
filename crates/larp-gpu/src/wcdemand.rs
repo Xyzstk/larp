@@ -37,7 +37,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering::Relaxed;
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, VirtualAlloc, VirtualFree};
 
@@ -99,8 +100,22 @@ pub fn on_demand(kind: u32, flags: u64, protect: u32) -> bool {
 pub fn reserved(base: usize, len: usize, protect: u32) {
     PROTECT.store(protect as usize, Relaxed);
     RANGE[1].store(base + len, Relaxed);
-    RANGE[0].store(base, Relaxed);
+    // Release: pairs with Acquire loads of `RANGE[0]` in `range()` / `snapshot()`,
+    // publishing `RANGE[1]` before `RANGE[0]` becomes non-zero.
+    RANGE[0].store(base, Ordering::Release);
     install();
+}
+
+/// The reserved `[base, end)` range of the on-demand write-combined heap, or
+/// `None` while the heap is the title's own commit.
+pub(crate) fn range() -> Option<(usize, usize)> {
+    // Acquire: pairs with Release store of `RANGE[0]` in `reserved()`.
+    let base = RANGE[0].load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    let end = RANGE[1].load(Relaxed);
+    (end > base).then_some((base, end))
 }
 
 fn in_range(at: usize) -> bool {
@@ -327,6 +342,38 @@ pub fn freeing(allocator: usize, at: usize) {
         COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         COUNTS[DECOMMITS].fetch_add(1, Relaxed);
     }
+}
+
+/// Non-destructive atomic snapshot of the on-demand write-combined heap's
+/// state, for the once-a-minute memory report. Does not reset the per-frame
+/// commit/decommit counters read by [`figures`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    /// Reserved span size in bytes (`end - base`).
+    pub(crate) reserved: u64,
+    /// Current live-range eager-commit credit in bytes (shared pages can be
+    /// credited once per overlapping allocation).
+    pub(crate) committed_credit: u64,
+    /// Peak live-range eager-commit credit in bytes.
+    pub(crate) peak_credit: u64,
+    /// Pages committed by the vectored exception handler on access outside
+    /// a live allocation (or of a refused allocation).
+    pub(crate) fault_pages: u64,
+    /// Eager commits refused by the host.
+    pub(crate) refused: u64,
+}
+
+/// Reads [`Snapshot`] using only atomic loads (`None` while the heap is not
+/// managed on demand).
+pub(crate) fn snapshot() -> Option<Snapshot> {
+    let (base, end) = range()?;
+    Some(Snapshot {
+        reserved: end.saturating_sub(base) as u64,
+        committed_credit: COUNTS[0].load(Relaxed),
+        peak_credit: COUNTS[1].load(Relaxed),
+        fault_pages: COUNTS[2].load(Relaxed),
+        refused: COUNTS[3].load(Relaxed),
+    })
 }
 
 /// Per-range eager-commit credits for live allocations now and at most (a

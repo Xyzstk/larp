@@ -225,6 +225,8 @@ pub fn run(
             tracing::warn!(why, "pause menu: installation skipped");
         }
     }
+    // Register the binary's mimalloc subprocess commit reader for the periodic memory report.
+    larp_gpu::on_allocator_commit(crate::mimalloc_commit);
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.

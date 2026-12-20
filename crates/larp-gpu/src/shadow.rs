@@ -2848,7 +2848,9 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
 /// Every build's memory line, once a minute and at the first report: the
 /// process's memory beside what of the layer's grows with the time played
 /// and what keeps it (a run whose memory grows for hours says here which of
-/// these grew with it).
+/// these grew with it). Dispatched onto the background `larp-memory-report`
+/// thread so neither the working-set walk nor the disk/owner queries run on
+/// the presenting thread.
 pub(crate) fn memory_line() {
     const EVERY_MS: u64 = 60_000;
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -2857,6 +2859,10 @@ pub(crate) fn memory_line() {
     if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
+    crate::memdiag::schedule(emit_memory_line);
+}
+
+fn emit_memory_line() {
     let windows = {
         let loose = window_snapshot();
         windows_held(loose.iter().map(|s| {
@@ -2867,17 +2873,18 @@ pub(crate) fn memory_line() {
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
     let waiting = crate::host::retired_waiting();
+    let proc_mem = crate::host::process_memory();
     tracing::info!(
-        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
+        "memory: process {}; host copies of title memory {} alive {} MB; placed textures kept \
          {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}{}",
-        crate::host::private_resident() >> 20,
+        crate::host::resident_field(proc_mem.private_resident),
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
         crate::resource::placed_textures(),
         kept >> 20,
         started.saturating_sub(finished),
         waiting,
-        crate::host::commit_fields(crate::host::private_bytes(), crate::host::system_commit()),
+        crate::host::commit_fields(proc_mem.private_commit, crate::host::system_commit()),
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
@@ -2902,6 +2909,7 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    crate::memdiag::log_after_memory_line(proc_mem);
 }
 
 /// Logs the allocation route and padded-size distribution of owned copies once a minute.

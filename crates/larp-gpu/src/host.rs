@@ -4566,57 +4566,260 @@ pub(crate) fn system_commit() -> Option<(u64, u64)> {
 /// The memory line's commit fields, appended after its other fields (tools
 /// read the line by its fields, so the earlier ones keep their words): the
 /// process's commit (its private bytes), then the system's commit and
-/// limit when the system said them.
-pub(crate) fn commit_fields(process: u64, system: Option<(u64, u64)>) -> String {
+/// limit when the system said them. A commit the counters did not give is
+/// said as not available: a 0 would read as a process that commits nothing.
+pub(crate) fn commit_fields(process: Option<u64>, system: Option<(u64, u64)>) -> String {
+    let process = match process {
+        Some(bytes) => format!("; process commit {} MB", bytes >> 20),
+        None => "; process commit not available".to_owned(),
+    };
     match system {
-        Some((used, limit)) => {
-            format!("; process commit {} MB; system commit {} of {} MB", process >> 20, used >> 20, limit >> 20)
+        Some((used, limit)) => format!("{process}; system commit {} of {} MB", used >> 20, limit >> 20),
+        None => format!("{process}; system commit unknown"),
+    }
+}
+
+/// The memory line's first field: the process's private memory that is in
+/// the PC's physical memory, or that the system did not say it
+/// ([`ProcessMemory::private_resident`]).
+pub(crate) fn resident_field(resident: Option<u64>) -> String {
+    match resident {
+        Some(bytes) => format!("{} MB private and resident", bytes >> 20),
+        None => "private and resident not available".to_owned(),
+    }
+}
+
+/// The same memory in GB to one decimal, for the line that closes the
+/// making of the pipelines, or that the system did not say it.
+pub(crate) fn resident_gb(resident: Option<u64>) -> String {
+    match resident {
+        Some(bytes) => format!("{:.1}", bytes as f64 / 1e9),
+        None => "not available".to_owned(),
+    }
+}
+
+/// One snapshot of the process's memory counters from `K32GetProcessMemoryInfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessMemory {
+    /// Private memory resident in physical RAM (`PrivateWorkingSetSize`).
+    /// `None` when the system did not say it: the counters could not be
+    /// read, or only their short form was filled, whose `PagefileUsage` is
+    /// not that memory. On Windows it is commit (every page committed,
+    /// touched or not, and whatever else the system charges to the
+    /// process). Under Wine on Linux it is the anonymous memory resident or
+    /// swapped out. Either way it is said as the commit and not here.
+    pub(crate) private_resident: Option<u64>,
+    /// Private committed bytes (`PagefileUsage`); `None` when the counters
+    /// could not be read.
+    pub(crate) private_commit: Option<u64>,
+    /// Shared committed bytes (`SharedCommitUsage`, Windows 10 22H2+); `None`
+    /// when the OS does not fill `PROCESS_MEMORY_COUNTERS_EX2`.
+    pub(crate) shared_commit: Option<u64>,
+    /// Total process page faults (soft + hard, 32-bit wrapping `PageFaultCount`),
+    /// or `None` if `K32GetProcessMemoryInfo` failed. `None` under Wine too,
+    /// which never counts them and leaves the field 0.
+    pub(crate) page_faults: Option<u32>,
+}
+
+/// Reads the process's resident, private-commit, shared-commit and page-fault
+/// counters in one `K32GetProcessMemoryInfo` call (a working-set walk in the
+/// kernel, so off the frame's path: [`private_bytes`]).
+///
+/// Uses `PROCESS_MEMORY_COUNTERS_EX2` (Windows 10 22H2+); a system that fills
+/// only the short form leaves `PrivateWorkingSetSize` 0 or refuses the longer
+/// struct, and the short form is read ([`process_memory_from`]).
+pub(crate) fn process_memory() -> ProcessMemory {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // Verified against Windows SDK `10.0.22621.0\um\psapi.h` (`PROCESS_MEMORY_COUNTERS_EX2`).
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<PROCESS_MEMORY_COUNTERS_EX2>() == 96);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, PageFaultCount) == 4);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, PagefileUsage) == 56);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, PrivateWorkingSetSize) == 80);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, SharedCommitUsage) == 88);
+    };
+    let mut c = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process; `PROCESS_MEMORY_COUNTERS_EX2` begins as
+    // `PROCESS_MEMORY_COUNTERS` and `cb` names its whole size.
+    let filled = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(),
+            c.cb,
+        )
+    } != 0;
+    let long = filled.then(|| LongCounters {
+        private_working_set: c.PrivateWorkingSetSize as u64,
+        pagefile: c.PagefileUsage as u64,
+        shared_commit: c.SharedCommitUsage,
+        page_faults: c.PageFaultCount,
+    });
+    let short = || {
+        // The short form, which every system fills.
+        let mut short = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized `PROCESS_MEMORY_COUNTERS`.
+        let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut short, short.cb) } != 0;
+        filled.then(|| ShortCounters { pagefile: short.PagefileUsage as u64, page_faults: short.PageFaultCount })
+    };
+    let mut memory = process_memory_from(long, short);
+    // Wine fills these counters from the process's status file, which has no
+    // fault count: `PageFaultCount` stays 0 there, and is not said as one.
+    if on_wine() {
+        memory.page_faults = None;
+    }
+    memory
+}
+
+/// The long form of the process's counters, as the system filled it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LongCounters {
+    private_working_set: u64,
+    pagefile: u64,
+    shared_commit: u64,
+    page_faults: u32,
+}
+
+/// The short form of the process's counters, as the system filled it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortCounters {
+    pagefile: u64,
+    page_faults: u32,
+}
+
+/// The snapshot one read of the counters gives. The long form is taken when
+/// it carries a private working set; `short` is read only otherwise. From
+/// the short form the commit is known and the resident memory is not
+/// ([`ProcessMemory::private_resident`]). When the short read fails after a
+/// long form that was read without a private working set, that long form's
+/// leading fields still give the commit and the fault count. With neither
+/// form nothing is known, and nothing is said as 0.
+fn process_memory_from(long: Option<LongCounters>, short: impl FnOnce() -> Option<ShortCounters>) -> ProcessMemory {
+    if let Some(long) = long.filter(|long| long.private_working_set != 0) {
+        return ProcessMemory {
+            private_resident: Some(long.private_working_set),
+            private_commit: Some(long.pagefile),
+            shared_commit: Some(long.shared_commit),
+            page_faults: Some(long.page_faults),
+        };
+    }
+    let (pagefile, page_faults) = match (short(), long) {
+        (Some(short), _) => (short.pagefile, short.page_faults),
+        (None, Some(long)) => (long.pagefile, long.page_faults),
+        (None, None) => {
+            return ProcessMemory { private_resident: None, private_commit: None, shared_commit: None, page_faults: None };
         }
-        None => format!("; process commit {} MB; system commit unknown", process >> 20),
+    };
+    ProcessMemory {
+        private_resident: None,
+        private_commit: Some(pagefile),
+        shared_commit: None,
+        page_faults: Some(page_faults),
     }
 }
 
 /// The process's private memory that is in the PC's physical memory (the
 /// memory lines of the log; a walk of the working set, so off the frame's
-/// path: [`private_bytes`]). The private bytes are not that on
-/// Windows: they count every page committed, touched or not, and whatever
-/// else the system charges to the process's commit. Windows reports the
-/// private working set in the longer form of the counters
-/// (`PROCESS_MEMORY_COUNTERS_EX2`, Windows 10 22H2 on); a system that
-/// fills only the short form leaves the field 0, or refuses the longer
-/// one, and the private bytes stand in: an older Windows, and Wine, whose
-/// private bytes are the anonymous memory resident or swapped out, so the
-/// same thing already.
-pub(crate) fn private_resident() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    /// `PROCESS_MEMORY_COUNTERS_EX2`: `cb`, the page faults, six sizes
-    /// (the working set's and the quotas'), `PagefileUsage`, its peak and
-    /// `PrivateUsage`, `PrivateWorkingSetSize`, `SharedCommitUsage`.
-    #[repr(C)]
-    #[derive(Default)]
-    struct Counters {
-        cb: u32,
-        _page_faults: u32,
-        _before: [usize; 6],
-        pagefile: usize,
-        _between: [usize; 2],
-        private_working_set: usize,
-        _shared_commit: u64,
+/// path: [`private_bytes`]). `None` when the system did not say it
+/// ([`ProcessMemory::private_resident`]).
+pub(crate) fn private_resident() -> Option<u64> {
+    process_memory().private_resident
+}
+
+/// Cumulative write I/O of this process (`GetProcessIoCounters`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessIo {
+    /// Total bytes transferred by write operations (`WriteTransferCount`).
+    pub(crate) write_bytes: u64,
+    /// Total write I/O operations (`WriteOperationCount`).
+    pub(crate) write_ops: u64,
+}
+
+/// Reads this process's cumulative write I/O (`GetProcessIoCounters`), or
+/// `None` if the OS call fails. Single fast kernel query (~1-2 us, no working
+/// set walk).
+///
+/// `None` under Wine too. Wine answers the call with every counter 0 and
+/// counts nothing, and a 0 here would read as "larp wrote nothing".
+pub(crate) fn process_io() -> Option<ProcessIo> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS};
+    if on_wine() {
+        return None;
     }
-    let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
-    // SAFETY: our own process; the structure begins as the short form does
-    // and `cb` says its whole size, which is what the call may fill.
-    let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) } != 0;
-    if filled && c.private_working_set != 0 {
-        return c.private_working_set as u64;
-    }
-    // The short form, which every system fills.
-    c = Counters { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: as above; the short form is the structure's beginning, up
-    // to the peak of `PagefileUsage`.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
-    c.pagefile as u64
+    // Verified against Windows SDK `10.0.22621.0\um\winnt.h` (`_IO_COUNTERS`).
+    const _: () = {
+        assert!(size_of::<IO_COUNTERS>() == 48);
+        assert!(std::mem::offset_of!(IO_COUNTERS, WriteOperationCount) == 8);
+        assert!(std::mem::offset_of!(IO_COUNTERS, WriteTransferCount) == 32);
+    };
+    let mut io = IO_COUNTERS::default();
+    // SAFETY: our own process handle and a writable `IO_COUNTERS` on this stack.
+    let ok = unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut io) } != 0;
+    ok.then_some(ProcessIo {
+        write_bytes: io.WriteTransferCount,
+        write_ops: io.WriteOperationCount,
+    })
+}
+
+/// Snapshot of title memory as `larp-hle`'s `xmem` counts it, for the
+/// once-a-minute memory report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleMemorySnapshot {
+    /// Whether `LARP_TITLE_MEMORY=title` tracks the `XMemVirtualAlloc`
+    /// reservations; `false` under the default `LARP_TITLE_MEMORY=process`.
+    pub tracks_reservations: bool,
+    /// Total title memory (`XMemVirtualAlloc` reservations + `XMemAllocDefault`
+    /// heap + physical pages). `None` where the reservations are not tracked,
+    /// and also where they are tracked and no walk of them has completed yet:
+    /// [`Self::tracks_reservations`] tells the two apart.
+    pub tracked_total: Option<u64>,
+    /// Live `XMemAllocDefault` heap blocks in bytes (always counted).
+    pub heap: u64,
+    /// Live `XMemAllocatePhysicalPages` bytes (always counted).
+    pub physical: u64,
+}
+
+static TITLE_MEMORY: OnceLock<fn() -> TitleMemorySnapshot> = OnceLock::new();
+
+/// Registers the runtime's reader of title memory (`larp-hle` `xmem`) for the
+/// periodic memory report.
+pub fn on_title_memory(read: fn() -> TitleMemorySnapshot) {
+    let _ = TITLE_MEMORY.set(read);
+}
+
+pub(crate) fn title_memory() -> Option<TitleMemorySnapshot> {
+    TITLE_MEMORY.get().map(|read| read())
+}
+
+/// The Rust global allocator's own commit and reservation figures (e.g. from
+/// mimalloc's subprocess stats).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocatorCommit {
+    /// Bytes currently committed by the allocator.
+    pub committed: u64,
+    /// Bytes currently reserved by the allocator.
+    pub reserved: u64,
+}
+
+static ALLOCATOR_COMMIT: OnceLock<fn() -> Option<AllocatorCommit>> = OnceLock::new();
+
+/// Registers the binary's reader of global-allocator commit (`mimalloc`) for the
+/// periodic memory report.
+pub fn on_allocator_commit(read: fn() -> Option<AllocatorCommit>) {
+    let _ = ALLOCATOR_COMMIT.set(read);
+}
+
+pub(crate) fn allocator_commit() -> Option<AllocatorCommit> {
+    ALLOCATOR_COMMIT.get().and_then(|read| read())
 }
 
 /// What the runtime does when the host GPU fails for good: report it like a
@@ -25805,15 +26008,99 @@ mod meter_tests {
     fn the_memory_line_ends_with_the_process_commit_then_the_system_commit() {
         let mb = |n: u64| n << 20;
         assert_eq!(
-            commit_fields(mb(6_144), Some((mb(21_500), mb(26_169)))),
+            commit_fields(Some(mb(6_144)), Some((mb(21_500), mb(26_169)))),
             "; process commit 6144 MB; system commit 21500 of 26169 MB"
         );
-        assert_eq!(commit_fields(mb(6_144), None), "; process commit 6144 MB; system commit unknown");
+        assert_eq!(commit_fields(Some(mb(6_144)), None), "; process commit 6144 MB; system commit unknown");
+        assert_eq!(
+            commit_fields(None, Some((mb(21_500), mb(26_169)))),
+            "; process commit not available; system commit 21500 of 26169 MB"
+        );
+    }
+
+    #[test]
+    fn the_long_counters_give_resident_memory_and_commit_apart() {
+        let long =
+            LongCounters { private_working_set: 10 << 30, pagefile: 21 << 30, shared_commit: 243 << 20, page_faults: 7 };
+        let mem = process_memory_from(Some(long), || panic!("the short form is not read when the long one answers"));
+        assert_eq!(
+            mem,
+            ProcessMemory {
+                private_resident: Some(10 << 30),
+                private_commit: Some(21 << 30),
+                shared_commit: Some(243 << 20),
+                page_faults: Some(7),
+            }
+        );
+    }
+
+    #[test]
+    fn a_short_form_read_gives_commit_and_no_resident_memory() {
+        let short = ShortCounters { pagefile: 21 << 30, page_faults: 7 };
+        // The long form refused, and the long form filled with no private
+        // working set: both fall to the short form.
+        let empty = LongCounters { private_working_set: 0, pagefile: 21 << 30, shared_commit: 0, page_faults: 7 };
+        for long in [None, Some(empty)] {
+            let mem = process_memory_from(long, || Some(short));
+            assert_eq!(mem.private_resident, None, "commit is not resident memory: {long:?}");
+            assert_eq!(mem.private_commit, Some(21 << 30));
+            assert_eq!(mem.shared_commit, None);
+            assert_eq!(mem.page_faults, Some(7));
+        }
+        assert_eq!(resident_field(None), "private and resident not available");
+        assert_eq!(resident_gb(None), "not available");
+    }
+
+    #[test]
+    fn a_long_form_without_a_working_set_keeps_its_commit_when_the_short_read_fails() {
+        let empty = LongCounters { private_working_set: 0, pagefile: 21 << 30, shared_commit: 0, page_faults: 7 };
+        let mem = process_memory_from(Some(empty), || None);
+        assert_eq!(
+            mem,
+            ProcessMemory {
+                private_resident: None,
+                private_commit: Some(21 << 30),
+                shared_commit: None,
+                page_faults: Some(7),
+            }
+        );
+    }
+
+    #[test]
+    fn counters_that_cannot_be_read_are_not_available_and_not_zero() {
+        let mem = process_memory_from(None, || None);
+        assert_eq!(
+            mem,
+            ProcessMemory { private_resident: None, private_commit: None, shared_commit: None, page_faults: None }
+        );
+        assert_eq!(resident_field(mem.private_resident), "private and resident not available");
+        assert_eq!(resident_gb(mem.private_resident), "not available");
+        assert_eq!(commit_fields(mem.private_commit, None), "; process commit not available; system commit unknown");
+    }
+
+    #[test]
+    fn resident_memory_that_was_read_keeps_the_fields_words() {
+        assert_eq!(resident_field(Some(10_153 << 20)), "10153 MB private and resident");
+        assert_eq!(resident_gb(Some(10_200_000_000)), "10.2");
     }
 
     #[test]
     fn the_process_and_system_commit_are_read() {
         assert!(private_bytes() > 0);
+        let mem = process_memory();
+        assert!(mem.private_commit.is_some_and(|bytes| bytes > 0), "{mem:?}");
+        // A system without the long counters gives no resident memory; one
+        // that gives it never gives 0.
+        assert_ne!(mem.private_resident, Some(0), "{mem:?}");
+        if on_wine() {
+            // Wine answers the fault count and the I/O counters with a 0 it
+            // never counts. Both are not available there, and never 0.
+            assert_eq!(mem.page_faults, None, "{mem:?}");
+            assert_eq!(process_io(), None);
+        } else {
+            assert!(mem.page_faults.is_some(), "{mem:?}");
+            assert!(process_io().is_some(), "GetProcessIoCounters succeeds on this process");
+        }
         let (used, limit) = system_commit().expect("the system's commit");
         assert!(used > 0 && used <= limit, "{used} of {limit}");
     }

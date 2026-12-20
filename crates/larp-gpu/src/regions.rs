@@ -643,6 +643,28 @@ impl<const INLINE: usize> RangeSet<INLINE> {
             .any(|&(b, e)| b < end && at < e)
     }
 
+    /// Copies all stored `[base, end)` ranges out without holding any lock
+    /// after returning.
+    fn snapshot(&self) -> Vec<(usize, usize)> {
+        let count = self.count.load(Acquire);
+        if count == 0 {
+            return Vec::new();
+        }
+        let inline = count.min(INLINE);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..inline {
+            let b = self.slots[i].0.load(Relaxed);
+            let e = self.slots[i].1.load(Relaxed);
+            if e > b {
+                out.push((b, e));
+            }
+        }
+        if count > INLINE {
+            out.extend_from_slice(&self.overflow.read().unwrap_or_else(|e| e.into_inner()));
+        }
+        out
+    }
+
     #[cfg(feature = "diagnostics")]
     fn parts(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
         let count = self.count.load(Acquire);
@@ -1415,6 +1437,22 @@ fn publish_graphics_heap<const INLINE: usize>(snapshot: &RangeSnapshot<INLINE>, 
         }
     }
     snapshot.publish(Some(&runs[..n]));
+}
+
+/// Snapshots the recorded title reservations and write-combined heap ranges
+/// (`[base, end)`) for address-space attribution; no lock is held after return.
+pub(crate) fn snapshot_ranges() -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let regions = REGIONS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|r| {
+            let end = r.base.checked_add(r.len)?;
+            (end > r.base).then_some((r.base, end))
+        })
+        .collect();
+    let wc_heaps = WC_HEAPS.snapshot();
+    (regions, wc_heaps)
 }
 
 /// The title reserved `[base, base + len)` with these arguments of

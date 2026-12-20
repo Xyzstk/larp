@@ -361,7 +361,7 @@ pub fn title_wc_heap(allocator: usize) {
 /// The title's write-combined heap as its allocator counts it: bytes
 /// handed out, the heap's size, and the largest allocation made so far.
 /// Zeros before the title made the heap.
-fn title_wc_heap_use() -> Option<[u64; 3]> {
+pub(crate) fn title_wc_heap_use() -> Option<[u64; 3]> {
     let allocator = TITLE_WC_HEAP.load(Ordering::Relaxed) as usize;
     if allocator == 0 {
         return None;

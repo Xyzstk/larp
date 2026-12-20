@@ -4243,6 +4243,69 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+/// The open streamed arena's `[base, end)` address span, or `None` while
+/// closed.
+pub(crate) fn arena_range() -> Option<(usize, usize)> {
+    // Acquire: pairs with Release store of `ARENA[1]` in `open()` / `close_current_arena_locked()`.
+    let len = ARENA[1].load(Ordering::Acquire);
+    if len == 0 {
+        return None;
+    }
+    let base = ARENA[0].load(Relaxed);
+    let end = base.checked_add(len)?;
+    (base != 0 && end > base).then_some((base, end))
+}
+
+/// The streamed memory arena's commit and placed-texture decommit figures,
+/// for the once-a-minute memory report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    /// Bytes currently committed inside the arena.
+    pub(crate) committed: u64,
+    /// Bytes currently handed out to the title (`State::counted`).
+    pub(crate) handed_out: u64,
+    /// Committed bytes retained in the warm reuse pool (`State::warm.bytes()`).
+    pub(crate) warm_pool: u64,
+    /// Blocks waiting for in-flight storage reads before reuse/decommit.
+    pub(crate) resting_blocks: u64,
+    /// Committed bytes held by those resting blocks.
+    pub(crate) resting_bytes: u64,
+    /// Loaded placed-texture bytes currently decommitted.
+    pub(crate) placed_decommitted_now: u64,
+    /// Cumulative loaded placed-texture bytes ever decommitted.
+    pub(crate) placed_decommitted_ever: u64,
+    /// Cumulative bytes recommitted by the allocator on block reuse.
+    pub(crate) placed_recommitted: u64,
+    /// Cumulative page faults on decommitted placed-texture pages.
+    pub(crate) placed_faults: u64,
+}
+
+/// Reads [`Snapshot`]: the allocator's own figures under `STATE`, held for
+/// two field reads and one pass over the resting blocks that sums their
+/// bytes, with no call (once a minute, from the memory report's thread),
+/// the rest from the counters. Returns `None` while the arena is closed.
+pub(crate) fn snapshot() -> Option<Snapshot> {
+    let (handed_out, warm_pool, resting_blocks, resting_bytes) = {
+        let st = state();
+        let st = st.as_ref()?;
+        let resting_bytes = st
+            .resting
+            .iter()
+            .fold(0u64, |sum, &(_, _, committed)| sum.saturating_add(u64::from(committed).saturating_mul(PAGE as u64)));
+        (st.counted, st.warm.bytes(), st.resting.len() as u64, resting_bytes)
+    };
+    Some(Snapshot {
+        committed: COMMITTED.load(Relaxed),
+        handed_out,
+        warm_pool,
+        resting_blocks,
+        resting_bytes,
+        placed_decommitted_now: PLACED_DECOMMITTED_NOW.load(Relaxed),
+        placed_decommitted_ever: PLACED_DECOMMITTED_EVER.load(Relaxed),
+        placed_recommitted: PLACED_RECOMMITTED_ALLOC.load(Relaxed),
+        placed_faults: PLACED_DECOMMIT_FAULTS.load(Relaxed),
+    })
+}
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
@@ -9578,5 +9641,34 @@ mod tests {
             before_decommits as f64 / after_decommits as f64,
             before_ms / after_ms,
         );
+    }
+
+    #[test]
+    fn the_snapshot_follows_what_is_handed_out_and_what_the_warm_pool_keeps() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _headroom = with_headroom(Some(8 << 30));
+        let arena = TestArena::open(4, 16 * PAGE as u64);
+        assert!(arena_range().is_some());
+        let s0 = snapshot().expect("arena open");
+        assert_eq!(s0.handed_out, 0);
+        assert_eq!(s0.warm_pool, 0);
+        assert_eq!(s0.resting_blocks, 0);
+
+        let mut map = map_of(&[2 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let s1 = snapshot().expect("arena open");
+        assert_eq!(s1.handed_out, 2 * PAGE as u64);
+        assert_eq!(s1.warm_pool, 0);
+
+        // SAFETY: live map.
+        unsafe { free_map(map.as_mut_ptr()) };
+        let s2 = snapshot().expect("arena open");
+        assert_eq!(s2.handed_out, 0);
+        assert_eq!(s2.warm_pool, 2 * PAGE as u64);
+
+        drop(arena);
+        assert!(snapshot().is_none(), "closed arena returns None");
+        assert!(arena_range().is_none());
     }
 }

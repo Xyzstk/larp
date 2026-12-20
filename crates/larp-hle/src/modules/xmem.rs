@@ -3218,8 +3218,33 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// Snapshot of the title's memory as `xmem` counts it, for the periodic
+/// memory report in `larp-gpu`.
+///
+/// Only calls [`title_used`] when `LARP_TITLE_MEMORY=title` tracks
+/// `XMemVirtualAlloc` reservations; under the default `process` mode
+/// `tracked_total` is `None` so an incomplete sum is never printed as a full
+/// total, while `heap` and `physical` are always read from their atomics.
+///
+/// The report thread calls this. In `title` mode [`title_used`] keeps its own
+/// lock for the length of its walk, so a title query that arrives during the
+/// report's walk waits for it and then reads the figure it left.
+fn title_memory_snapshot() -> larp_gpu::TitleMemorySnapshot {
+    let tracks_reservations = report_title_memory();
+    // `None` in `title` mode too, until a walk of the reservations has
+    // completed. The mode is carried apart so the report can tell the two.
+    let tracked_total = if tracks_reservations { title_used().map(|b| b as u64) } else { None };
+    larp_gpu::TitleMemorySnapshot {
+        tracks_reservations,
+        tracked_total,
+        heap: HEAP_BYTES.load(Ordering::Relaxed) as u64,
+        physical: PHYSICAL_BYTES.load(Ordering::Relaxed) as u64,
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     larp_gpu::regions::mapped_pages_from(mapped_pages);
+    larp_gpu::on_title_memory(title_memory_snapshot);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
@@ -5732,5 +5757,18 @@ mod tests {
         assert_eq!(failure.os_error, larp_core::commit::ERROR_COMMITMENT_LIMIT);
         // Page 0 committed before run 2 failed; pages 2..4 remain uncommitted for retry.
         assert_eq!(section.1[0].load(Ordering::Acquire), 0b0011);
+    }
+
+    #[test]
+    fn title_memory_snapshot_reports_heap_and_physical_counters() {
+        let _heap = heap_bytes_guard();
+        let _phys = physical_bytes_guard();
+        let snap = title_memory_snapshot();
+        assert_eq!(snap.tracks_reservations, report_title_memory());
+        assert_eq!(snap.heap, HEAP_BYTES.load(Ordering::Relaxed) as u64);
+        assert_eq!(snap.physical, PHYSICAL_BYTES.load(Ordering::Relaxed) as u64);
+        if !report_title_memory() {
+            assert_eq!(snap.tracked_total, None);
+        }
     }
 }
