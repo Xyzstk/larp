@@ -390,21 +390,10 @@ pub(crate) fn target_format(format: u32) -> u32 {
             let Some(host) = crate::host::host() else {
                 return false;
             };
-            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32),
-                ..Default::default()
-            };
-            // SAFETY: a plain query into our own structure.
-            let asked = unsafe {
-                host.device.CheckFeatureSupport(
-                    D3D12_FEATURE_FORMAT_SUPPORT,
-                    (&raw mut support).cast(),
-                    size_of_val(&support) as u32,
-                )
-            };
+            let support = host.format_support(f);
             let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
                 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
-            let refused = asked.is_err() || support.Support1.0 & both != both;
+            let refused = support.is_none_or(|flags| flags.0 & both != both);
             if refused {
                 tracing::debug!(
                     format = f,
@@ -2605,6 +2594,33 @@ impl Drop for HostTexture {
     }
 }
 
+fn plane_count(slots: &[std::sync::OnceLock<u8>], format: i32, probe: impl FnOnce() -> Option<u8>) -> u8 {
+    match slots.get(format as usize) {
+        Some(slot) => crate::host::cached_feature(slot, probe),
+        None => probe(),
+    }
+    .unwrap_or(1)
+    .max(1)
+}
+
+#[cfg(test)]
+mod plane_count_tests {
+    use super::plane_count;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn caches_success_by_device_and_format_and_retries_errors() {
+        let a = [const { OnceLock::new() }; 3];
+        let b = [const { OnceLock::new() }; 3];
+        assert_eq!(plane_count(&a, 1, || None), 1);
+        assert_eq!(plane_count(&a, 1, || Some(2)), 2);
+        assert_eq!(plane_count(&a, 2, || Some(1)), 1);
+        assert_eq!(plane_count(&b, 1, || Some(1)), 1);
+        assert_eq!(plane_count(&a, 1, || panic!("re-probed a cached format")), 2);
+        assert_eq!(plane_count(&[], 1, || Some(2)), 2);
+    }
+}
+
 /// The mips, array slices (one for a volume) and planes of host texture
 /// `texture`, of description `desc`.
 fn shape_of(
@@ -2614,23 +2630,29 @@ fn shape_of(
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device,
     };
-    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
     let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain queries: the texture's device, and a format's planes
-    // into a structure of the given size.
-    unsafe {
-        if texture.GetDevice(&mut device).is_ok()
-            && let Some(device) = &device
-        {
-            let asked =
-                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
-            if asked.is_err() {
-                info.PlaneCount = 1;
-            }
-        }
-    }
+    // SAFETY: texture is live and the output owns the returned device reference.
+    let planes = if unsafe { texture.GetDevice(&mut device) }.is_ok()
+        && let Some(device) = device
+    {
+        // Both references are live during the comparison. Foreign devices
+        // (including test devices) must never populate the host's slots.
+        let slots = crate::host::host_if_initialized()
+            .filter(|host| windows::core::Interface::as_raw(&host.device) == windows::core::Interface::as_raw(&device))
+            .map_or(&[][..], |host| host.plane_counts());
+        plane_count(slots, desc.Format.0, || {
+            let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
+            // SAFETY: info is writable and matches FORMAT_INFO and its size.
+            unsafe {
+                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32)
+            }.ok()?;
+            Some(info.PlaneCount)
+        })
+    } else {
+        1
+    };
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
-    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(info.PlaneCount).max(1)]
+    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(planes)]
 }
 
 /// How many textures placed in title memory have a resource of ours

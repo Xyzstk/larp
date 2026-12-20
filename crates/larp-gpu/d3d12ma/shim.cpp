@@ -66,6 +66,10 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     return S_OK;
 }
 
+// Shared with the Rust placed-resource path. Counts rounded mip0 tiles
+// before the driver sees a request for small placement.
+extern "C" int larp_mip0_fits_small(const D3D12_RESOURCE_DESC* desc);
+
 // The most a texture takes at the default alignment for the small alignment to be asked for it.
 // The host allows 4 KiB for a texture whose most detailed level is 64 KiB at most, and such a
 // texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
@@ -88,9 +92,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, cons
 // that it can align the texture itself (vkd3d-proton, where the driver wants more), or with no
 // size: each leaves `desc` as it was.
 static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
-    if (whole->SizeInBytes > SMALL_MOST || desc->Alignment != 0 || desc->SampleDesc.Count != 1 ||
-        desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-        (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+    if (whole->SizeInBytes > SMALL_MOST || !larp_mip0_fits_small(desc))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
     const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(device, desc);

@@ -639,6 +639,74 @@ pub(crate) fn title_piece(
     )
 }
 
+/// The C++ placement path uses the same eligibility check as Rust.
+///
+/// # Safety
+/// A non-null pointer must reference a live, immutable descriptor for this call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn larp_mip0_fits_small(desc: *const D3D12_RESOURCE_DESC) -> i32 {
+    if desc.is_null() {
+        return 0;
+    }
+    // SAFETY: shim.cpp borrows the caller's descriptor for this synchronous call.
+    mip0_fits_small(unsafe { &*desc })
+}
+
+fn mip0_fits_small(desc: &D3D12_RESOURCE_DESC) -> i32 {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if desc.Alignment != 0
+        || desc.SampleDesc.Count != 1
+        || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
+        || (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0
+        || desc.Width == 0
+        || desc.Height == 0
+        || desc.DepthOrArraySize == 0
+    {
+        return 0;
+    }
+    let format = desc.Format.0 as u32;
+    // Single-plane DXGI formats only. Exclude packed pairs, video and
+    // console-only formats even where the copy path knows their byte size.
+    if !matches!(format, 1..=4 | 9..=18 | 23..=39 | 41..=43 | 48..=54 | 56..=65 | 67 | 70..=99 | 115) {
+        return 0;
+    }
+    let Some((bytes, block)) = crate::resource::element(format) else { return 0 };
+    // D3D12MA GetSmallAlignmentTileShape, in storage units (4x4 blocks
+    // for BC). Array slices have independent mip0 tiles; only volume
+    // textures contribute depth. 1D block-compressed formats and
+    // non-unit 1D heights are not eligible.
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && (block != 1 || desc.Height != 1) {
+        return 0;
+    }
+    let (w, h, d) = match (desc.Dimension, bytes) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1) => (4096, 1, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 2) => (2048, 1, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 4) => (1024, 1, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 8) => (512, 1, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 16) => (256, 1, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1) => (64, 64, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 2) => (64, 32, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4) => (32, 32, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 8) => (32, 16, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 16) => (16, 16, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1) => (16, 16, 16),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 2) => (16, 16, 8),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 4) => (16, 8, 8),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 8) => (8, 8, 8),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 16) => (8, 8, 4),
+        _ => return 0,
+    };
+    let depth = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        u64::from(desc.DepthOrArraySize)
+    } else {
+        1
+    };
+    let tiles = desc.Width.div_ceil(w * block)
+        .checked_mul(u64::from(desc.Height).div_ceil(h * block))
+        .and_then(|xy| xy.checked_mul(depth.div_ceil(d)));
+    i32::from(tiles.is_some_and(|count| count <= 16))
+}
+
 /// The plain description of `d` (no sampler feedback region), for the size queries.
 fn plain_desc(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
@@ -677,7 +745,7 @@ fn piece_for(
 ) -> Option<Piece> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-        D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Heap,
+        D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, ID3D12Heap,
     };
     if !fits_a_heap(size, alignment, block()) {
         return None;
@@ -693,13 +761,7 @@ fn piece_for(
     }
     // As `d3d12ma/shim.cpp` `on_4k`.
     let mut small = false;
-    if !target
-        && uncast
-        && size <= 128 << 10
-        && desc.Alignment == 0
-        && desc.SampleDesc.Count == 1
-        && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
-    {
+    if uncast && size <= 128 << 10 && mip0_fits_small(&plain_desc(desc)) != 0 {
         let mut on = plain_desc(desc);
         on.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
         // SAFETY: as above.
@@ -1283,6 +1345,102 @@ mod tests {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn small_cases() -> impl Iterator<Item = (D3D12_RESOURCE_DESC, bool)> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 128,
+            Height: 128,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let volume = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 32,
+            ..base
+        };
+        let one_d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 2,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ..base
+        };
+        let mut cases = vec![
+            (base, true),
+            (D3D12_RESOURCE_DESC { Width: 32, Height: 32, ..base }, true),
+            (D3D12_RESOURCE_DESC { Width: 129, ..base }, false),
+            (D3D12_RESOURCE_DESC { Width: 64, Height: 64, DepthOrArraySize: 2, ..base }, true),
+            (D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..base }, true),
+            (D3D12_RESOURCE_DESC { Width: 129, DepthOrArraySize: 2, ..base }, false),
+            (volume, false),
+            (D3D12_RESOURCE_DESC { DepthOrArraySize: 16, ..volume }, true),
+            (one_d, true),
+            (D3D12_RESOURCE_DESC { Width: 4097, ..one_d }, false),
+        ];
+        for (format, width) in [
+            (DXGI_FORMAT_BC1_UNORM, 512), (DXGI_FORMAT_BC4_UNORM, 512),
+            (DXGI_FORMAT_BC2_UNORM, 256), (DXGI_FORMAT_BC3_UNORM, 256),
+            (DXGI_FORMAT_BC5_UNORM, 256), (DXGI_FORMAT_BC6H_UF16, 256), (DXGI_FORMAT_BC7_UNORM, 256),
+        ] {
+            // Four tile rows. One more block starts a fifth column.
+            let bc = D3D12_RESOURCE_DESC { Format: format, Width: width, Height: 256, ..base };
+            cases.push((bc, true));
+            cases.push((D3D12_RESOURCE_DESC { Width: width + 4, ..bc }, false));
+        }
+        cases.into_iter()
+    }
+
+    #[test]
+    fn small_alignment_counts_whole_tiles() {
+        // SAFETY: null is explicitly supported by the shim entry point.
+        assert_eq!(unsafe { larp_mip0_fits_small(std::ptr::null()) }, 0);
+        for (desc, accepted) in small_cases() {
+            // SAFETY: the local descriptor remains live and immutable during the call.
+            assert_eq!(unsafe { larp_mip0_fits_small(&desc) } != 0, accepted, "{desc:?}");
+            assert_eq!(mip0_fits_small(&desc) != 0, accepted, "{desc:?}");
+        }
+        let (mut desc, _) = small_cases().next().expect("RGBA control");
+        desc.SampleDesc.Count = 4;
+        assert_eq!(mip0_fits_small(&desc), 0);
+        desc.SampleDesc.Count = 1;
+        desc.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+        assert_eq!(mip0_fits_small(&desc), 0);
+        {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            };
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+            };
+            let valid_1d = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                MipLevels: 1,
+                ..Default::default()
+            };
+            assert_eq!(mip0_fits_small(&valid_1d), 1);
+            let bc_1d = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_BC3_UNORM, ..valid_1d };
+            assert_eq!(mip0_fits_small(&bc_1d), 0);
+            // SAFETY: the local descriptor remains live and immutable during the call.
+            assert_eq!(unsafe { larp_mip0_fits_small(&bc_1d) }, 0);
+            let bad_height_1d = D3D12_RESOURCE_DESC { Height: 2, ..valid_1d };
+            assert_eq!(mip0_fits_small(&bad_height_1d), 0);
+        }
+    }
+
     #[test]
     fn sparse_pool_rescans_only_after_mutation_or_threshold_change() {
         let mut pool = SparsePool::default();
@@ -1721,6 +1879,7 @@ mod tests {
                 .expect("the test binary started again");
             let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            print!("{said}");
             return;
         }
         // SAFETY: plain D3D12 calls on objects made here; the allocator is
@@ -1750,6 +1909,24 @@ mod tests {
                 };
                 queue.PushStorageFilter(&filter).expect("a storage filter");
                 queue.ClearStoredMessages();
+            }
+            let small = u64::from(windows::Win32::Graphics::Direct3D12::D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+            for (mut desc, accepted) in small_cases() {
+                if mip0_fits_small(&desc) != 0 {
+                    desc.Alignment = small;
+                }
+                assert_eq!(desc.Alignment != 0, accepted);
+                let info = device.GetResourceAllocationInfo(0, &[desc]);
+                assert_ne!(info.SizeInBytes, u64::MAX, "{desc:?}");
+                if accepted {
+                    assert_eq!(info.Alignment, small, "{desc:?}");
+                }
+                if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 2 {
+                    println!("{}x{}x2 RGBA8: {info:?}", desc.Width, desc.Height);
+                }
+                if let Some(queue) = &queue {
+                    assert_eq!(queue.GetNumStoredMessages(), 0, "{desc:?}");
+                }
             }
             let placer: ID3D12Device10 = device.cast().expect("CreatePlacedResource2 (ID3D12Device10)");
             let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))

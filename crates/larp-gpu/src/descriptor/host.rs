@@ -907,29 +907,8 @@ const UNCAPPED_VIEWS: u32 = 1 << 21;
 /// the world: a compute program read view slot 16,777,088 (0xffff80) of a
 /// heap of 1,507,328, past its end. Unclamped, that index is undefined on
 /// any host.
-fn view_heap_caps(device: &ID3D12Device) -> (Option<i32>, Option<u32>) {
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: options is the correctly sized writable options structure.
-    let reported = unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    };
-    let mut limits = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-    // SAFETY: limits is the correctly sized writable options19 structure.
-    let limits_reported = unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS19,
-            (&raw mut limits).cast(),
-            size_of_val(&limits) as u32,
-        )
-    };
-    (
-        reported.ok().map(|_| options.ResourceBindingTier.0),
-        limits_reported.ok().map(|_| limits.MaxViewDescriptorHeapSize),
-    )
+fn view_heap_caps(host: &crate::host::Host) -> (Option<i32>, Option<u32>) {
+    (host.options().map(|options| options.ResourceBindingTier.0), host.max_view_descriptors())
 }
 
 /// Returns whether a shader-visible view heap of `wanted` descriptors can fit
@@ -969,7 +948,7 @@ pub(crate) fn probe_view_limit() {
                     })
             };
             if let Err(error) = &made {
-                let (resource_binding_tier, max_view_descriptors) = view_heap_caps(&host.device);
+                let (resource_binding_tier, max_view_descriptors) = view_heap_caps(host);
                 tracing::info!(
                     views = count,
                     hresult = format_args!("{:#010x}", error.code().0 as u32),
@@ -998,7 +977,7 @@ pub(crate) fn probe_view_limit() {
             );
         }
         let (views, uncapped_probe_hresult) = if uncapped || wide_ok {
-            let (tier, max_view_descriptors) = view_heap_caps(&host.device);
+            let (tier, max_view_descriptors) = view_heap_caps(host);
             if !wide_view_heap_fits_caps(tier, max_view_descriptors, UNCAPPED_VIEWS) {
                 tracing::info!(
                     views = UNCAPPED_VIEWS,
@@ -4168,38 +4147,10 @@ fn buffer_uav_view_ok(format: DXGI_FORMAT, buffer: &D3D12_BUFFER_UAV, width: u64
 /// Typed buffer views need the device's format support as well as a legal
 /// byte range. An element size alone does not imply buffer support.
 fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
-    // All formats whose size `resource::element` knows fit here. Each is
-    // queried once for the process's host device, with no lock afterwards.
-    static FORMATS: [std::sync::OnceLock<D3D12_FORMAT_SUPPORT1>; 256] =
-        [const { std::sync::OnceLock::new() }; 256];
-    let Some(slot) = FORMATS.get(format.0 as usize) else {
+    if !(0..256).contains(&format.0) {
         return D3D12_FORMAT_SUPPORT1_NONE;
-    };
-    if let Some(&cached) = slot.get() {
-        return cached;
     }
-    let Some(host) = host() else {
-        return D3D12_FORMAT_SUPPORT1_NONE;
-    };
-    *slot.get_or_init(|| {
-        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-            Format: format,
-            ..Default::default()
-        };
-        // SAFETY: a plain query into our own structure.
-        let asked = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut support).cast(),
-                size_of_val(&support) as u32,
-            )
-        };
-        if asked.is_ok() {
-            support.Support1
-        } else {
-            D3D12_FORMAT_SUPPORT1_NONE
-        }
-    })
+    host().and_then(|host| host.format_support(format.0 as u32)).unwrap_or(D3D12_FORMAT_SUPPORT1_NONE)
 }
 
 /// How many of `count` elements of `element` bytes from `first` on lie in
@@ -5098,25 +5049,11 @@ fn fits_desc(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unor
 /// Probes whether the active host device supports typed UAVs for DXGI `format`.
 /// A missing device or failed query leaves the format unknown for a later retry.
 fn query_typed_store(format: u32) -> Option<bool> {
-    let h = host()?;
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-        Format: DXGI_FORMAT(format as i32),
-        ..Default::default()
-    };
-    // SAFETY: a plain query into a struct of its size.
-    let result = unsafe {
-        h.device.CheckFeatureSupport(
-            D3D12_FEATURE_FORMAT_SUPPORT,
-            (&raw mut support).cast(),
-            size_of_val(&support) as u32,
-        )
-    };
-    typed_store_support(result, support.Support1)
+    typed_store_support(host()?.format_support(format))
 }
 
-fn typed_store_support(result: windows::core::Result<()>, flags: D3D12_FORMAT_SUPPORT1) -> Option<bool> {
-    result.ok()?;
-    Some(flags.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0)
+fn typed_store_support(flags: Option<D3D12_FORMAT_SUPPORT1>) -> Option<bool> {
+    Some(flags?.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0)
 }
 
 // Use the same operations on the production and Loom atomic types.
@@ -5146,10 +5083,8 @@ macro_rules! typed_store_slot {
 /// when `fast` is true (`LARP_OPT_DRAW_BIND=1`), `fast_table` stores `0`
 /// (unknown), `1` (false), or `2` (true) for DXGI formats `<= 192` and
 /// `overflow` handles formats `> 192`, probing off-lock in both paths.
-/// When `fast` is false (`LARP_OPT_DRAW_BIND=0`), `legacy` holds its mutex
-/// across `probe` to preserve the serialized device-query path. In every
-/// path, `probe` returning `None` returns `false` without poisoning any
-/// cache entry.
+/// Legacy mode uses its own vector for every format. Both vectors
+/// publish the first successful result and never hold a lock across a probe.
 fn typed_store_with(
     format: u32,
     fast: bool,
@@ -5158,23 +5093,12 @@ fn typed_store_with(
     legacy: &Mutex<Vec<(u32, bool)>>,
     probe: impl FnOnce(u32) -> Option<bool>,
 ) -> bool {
-    if !fast {
-        // Hold the mutex across probe so LARP_OPT_DRAW_BIND=0 preserves serialized device queries.
-        let mut known = legacy.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
-            return ok;
-        }
-        let Some(ok) = probe(format) else {
-            return false;
-        };
-        known.push((format, ok));
-        return ok;
-    }
-    if let Some(slot) = fast_table.get(format as usize) {
+    if fast && let Some(slot) = fast_table.get(format as usize) {
         return typed_store_slot!(slot, probe(format));
     }
+    let cache = if fast { overflow } else { legacy };
     {
-        let known = overflow.lock().unwrap_or_else(|e| e.into_inner());
+        let known = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
             return ok;
         }
@@ -5182,7 +5106,7 @@ fn typed_store_with(
     let Some(ok) = probe(format) else {
         return false;
     };
-    let mut known = overflow.lock().unwrap_or_else(|e| e.into_inner());
+    let mut known = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&(_, existing)) = known.iter().find(|(f, _)| *f == format) {
         return existing;
     }
@@ -8956,7 +8880,7 @@ mod drawstat_tests {
 mod draw_bind_host_tests {
     use super::{D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, resolve_buffer_slot, typed_store_support, typed_store_with};
     use std::sync::atomic::AtomicU8;
-    use std::sync::{Arc, Mutex, TryLockError, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
     fn fresh_table() -> [AtomicU8; 193] {
@@ -8965,16 +8889,16 @@ mod draw_bind_host_tests {
 
     #[test]
     fn typed_store_retries_failed_feature_query_but_caches_unsupported() {
-        let failed = || typed_store_support(Err(windows::core::Error::empty()), Default::default());
+        let failed = || typed_store_support(None);
         assert_eq!(failed(), None);
-        assert_eq!(typed_store_support(Ok(()), Default::default()), Some(false));
+        assert_eq!(typed_store_support(Some(Default::default())), Some(false));
         let table = fresh_table();
         let overflow = Mutex::new(Vec::new());
         let legacy = Mutex::new(Vec::new());
         for (format, fast) in [(28, true), (300, true), (28, false)] {
             assert!(!typed_store_with(format, fast, &table, &overflow, &legacy, |_| failed()));
             assert!(typed_store_with(format, fast, &table, &overflow, &legacy, |_| {
-                typed_store_support(Ok(()), D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
+                typed_store_support(Some(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW))
             }));
         }
     }
@@ -9002,7 +8926,7 @@ mod draw_bind_host_tests {
     }
 
     #[test]
-    fn typed_store_fast_probes_off_lock_and_legacy_holds_mutex() {
+    fn typed_store_probes_off_lock_in_both_modes() {
         let fast = fresh_table();
         let overflow = Mutex::new(Vec::new());
         let legacy = Mutex::new(Vec::new());
@@ -9037,11 +8961,9 @@ mod draw_bind_host_tests {
             panic!("overflow hit must not probe again");
         }));
 
-        // Legacy mode holds its mutex across probe to preserve pre-PR serialized behavior.
         assert!(typed_store_with(28, false, &fast, &overflow, &legacy, |_| {
             assert!(
-                matches!(legacy.try_lock(), Err(TryLockError::WouldBlock)),
-                "legacy mutex must be held during probe"
+                legacy.try_lock().is_ok(), "legacy probe must not hold its mutex"
             );
             probes += 1;
             Some(true)
@@ -9055,8 +8977,7 @@ mod draw_bind_host_tests {
         assert!(!typed_store_with(300, false, &fast, &overflow, &legacy, |f| {
             assert_eq!(f, 300);
             assert!(
-                matches!(legacy.try_lock(), Err(TryLockError::WouldBlock)),
-                "legacy mutex must be held during overflow-range probe"
+                legacy.try_lock().is_ok(), "legacy probe must not hold its mutex"
             );
             assert!(overflow.try_lock().is_ok(), "legacy probe must not lock overflow");
             probes += 1;
@@ -9070,7 +8991,7 @@ mod draw_bind_host_tests {
     }
 
     #[test]
-    fn typed_store_legacy_serializes_concurrent_probe_under_mutex() {
+    fn typed_store_legacy_keeps_first_published_result() {
         let fast = Arc::new(fresh_table());
         let overflow = Arc::new(Mutex::new(Vec::new()));
         let legacy = Arc::new(Mutex::new(Vec::new()));
@@ -9089,20 +9010,13 @@ mod draw_bind_host_tests {
 
         entered_rx.recv_timeout(Duration::from_secs(5)).expect("legacy probe entered");
         assert!(
-            matches!(legacy.try_lock(), Err(TryLockError::WouldBlock)),
-            "legacy mutex must remain held across probe"
+            legacy.try_lock().is_ok(), "legacy probe must not hold its mutex"
         );
 
-        let (f2, o2, l2) = (Arc::clone(&fast), Arc::clone(&overflow), Arc::clone(&legacy));
-        let t2 = std::thread::spawn(move || {
-            typed_store_with(28, false, &f2, &o2, &l2, |_| {
-                panic!("concurrent legacy caller must wait and reuse cached result");
-            })
-        });
+        assert!(!typed_store_with(28, false, &fast, &overflow, &legacy, |_| Some(false)));
 
         release_tx.send(()).unwrap();
-        assert!(t1.join().unwrap());
-        assert!(t2.join().unwrap());
+        assert!(!t1.join().unwrap());
         assert!(legacy.try_lock().is_ok(), "legacy mutex must be released after return");
     }
 
@@ -9120,8 +9034,7 @@ mod draw_bind_host_tests {
 
         assert!(!typed_store_with(10, false, &fast, &overflow, &legacy, |_| {
             assert!(
-                matches!(legacy.try_lock(), Err(TryLockError::WouldBlock)),
-                "legacy mutex must be held during None probe"
+                legacy.try_lock().is_ok(), "legacy probe must not hold its mutex"
             );
             None
         }));

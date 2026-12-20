@@ -2047,32 +2047,10 @@ pub(crate) fn clearable(flags: u32, format: u32, samples: u32) -> bool {
 /// asked once a format. False while there is no host device, and for a
 /// format number the table does not hold.
 fn renders_to(format: u32) -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
-    };
-    const YES: u8 = 1;
-    const NO: u8 = 2;
-    // Indexed by format number (DXGI's are all under 256); 0: not asked yet.
-    static ANSWERS: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
-    let Some(answer) = ANSWERS.get(format as usize) else { return false };
-    match answer.load(Relaxed) {
-        YES => return true,
-        NO => return false,
-        _ => {}
-    }
-    let Some(host) = crate::host::host() else { return false };
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
-        ..Default::default()
-    };
-    // SAFETY: a plain query into our own structure.
-    let asked = unsafe {
-        host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
-    };
-    let renders = asked.is_ok() && support.Support1.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 != 0;
-    answer.store(if renders { YES } else { NO }, Relaxed);
-    renders
+    use windows::Win32::Graphics::Direct3D12::D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
+    format < 256 && crate::host::host()
+        .and_then(|host| host.format_support(format))
+        .is_some_and(|flags| flags.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 != 0)
 }
 
 /// The batches [`zero_textures`] records: the call's entries with each

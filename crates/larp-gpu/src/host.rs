@@ -229,8 +229,94 @@ thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
+// Owned by the device's Host, so a recreated device starts with empty slots.
+// Concurrent misses may probe twice. Only publication takes the OnceLock.
+struct DeviceFeatures {
+    planes: [OnceLock<u8>; 256],
+    support: [OnceLock<D3D12_FORMAT_SUPPORT1>; 256],
+    options: OnceLock<D3D12_FEATURE_DATA_D3D12_OPTIONS>,
+    view_limit: OnceLock<u32>,
+}
+
+impl DeviceFeatures {
+    fn new() -> Self {
+        Self {
+            planes: [const { OnceLock::new() }; 256],
+            support: [const { OnceLock::new() }; 256],
+            options: OnceLock::new(),
+            view_limit: OnceLock::new(),
+        }
+    }
+}
+
+/// Publishes only successful answers, after the driver call returns.
+pub(crate) fn cached_feature<T: Copy>(slot: &OnceLock<T>, probe: impl FnOnce() -> Option<T>) -> Option<T> {
+    if let Some(value) = slot.get() {
+        return Some(*value);
+    }
+    let value = probe()?;
+    Some(*slot.get_or_init(|| value))
+}
+
+impl Host {
+    /// Plane counts for resources belonging to this device.
+    pub(crate) fn plane_counts(&self) -> &[OnceLock<u8>] {
+        &self.features.planes
+    }
+
+    /// The device's first set of format flags, retrying unsuccessful probes.
+    pub(crate) fn format_support(&self, format: u32) -> Option<D3D12_FORMAT_SUPPORT1> {
+        let probe = || {
+            let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
+                ..Default::default()
+            };
+            // SAFETY: data is writable and matches the feature and byte count.
+            unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut data).cast(), size_of_val(&data) as u32,
+                )
+            }.ok()?;
+            Some(data.Support1)
+        };
+        match self.features.support.get(format as usize) {
+            Some(slot) => cached_feature(slot, probe),
+            None => probe(),
+        }
+    }
+
+    /// Immutable heap and binding capabilities of this device.
+    pub(crate) fn options(&self) -> Option<D3D12_FEATURE_DATA_D3D12_OPTIONS> {
+        cached_feature(&self.features.options, || {
+            let mut data = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            // SAFETY: data is writable and matches the feature and byte count.
+            unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS, (&raw mut data).cast(), size_of_val(&data) as u32,
+                )
+            }.ok()?;
+            Some(data)
+        })
+    }
+
+    /// Maximum view heap size when the runtime reports OPTIONS19.
+    pub(crate) fn max_view_descriptors(&self) -> Option<u32> {
+        cached_feature(&self.features.view_limit, || {
+            let mut data = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+            // SAFETY: data is writable and matches the feature and byte count.
+            unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS19, (&raw mut data).cast(), size_of_val(&data) as u32,
+                )
+            }.ok()?;
+            Some(data.MaxViewDescriptorHeapSize)
+        })
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    features: DeviceFeatures,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
     /// Serializes host `ExecuteCommandLists`, `Signal`, `Wait`,
@@ -6591,6 +6677,7 @@ fn create() -> windows::core::Result<Host> {
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
+            features: DeviceFeatures::new(),
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
