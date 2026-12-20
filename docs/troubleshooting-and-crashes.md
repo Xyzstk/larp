@@ -326,6 +326,8 @@ launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<pa
 
 No computer name, account name or serial number is written.
 
+At a crash, `larp.exe` starts a second `larp.exe` for a moment to write the memory dump (`LARP_CRASH_DUMP` in [environment-variables.md](environment-variables.md)); `crashes.log` then ends with `larp: memory dump written: …` or `larp: no memory dump: <why>`. Neither line is there when the dump took longer than its limit and the second `larp.exe` had to end the game. A `crash-….dmp.part` file is a dump that was cut off, not one to open, unless the `no memory dump` line says it was kept because it could not be checked.
+
 `zip-logs` leaves out the memory dumps (`crash-*.dmp`, next to `crashes.log` in `Larp\data\<title>\`). A dump can hold account names, paths and tokens from the game's memory, so **don't attach one to a public issue**. If a maintainer asks for it, share it privately.
 
 ### "does not translate" lines
