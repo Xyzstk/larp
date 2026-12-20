@@ -1179,10 +1179,100 @@ fn compute_route_counters_separate_fallbacks() {
 pub(crate) fn report_routes() {
     let [native, idle, early, graphics, barriers, indirect, rt, copy, env] =
         ROUTES.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [dispatch, single, gfx, invalid, payload, split, alias, unknown, resource, twin, uav, state, after_i, after_b] =
+        DETAILS.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+    tracing::debug!("compute scan: indirect_dispatch={dispatch} indirect_single={single} indirect_graphics={gfx} indirect_invalid={invalid} blocked_after_indirect={after_i} blocked_after_legacy={after_b} legacy_barrier payload={payload} split={split} alias={alias} unknown={unknown} resource={resource} twin={twin} texture_uav={uav} state={state}");
     tracing::debug!("compute lists: native={} DIRECT early_fed={early} graphics_cmd={graphics} legacy_barrier={barriers} indirect={indirect} rt={rt} copyback={copy} direct_env={env}", native + idle);
 }
 
-fn classify(mut words: &[u64]) -> Route {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Detail {
+    Dispatch, Single, Graphics, Invalid,
+    Payload, Split, Alias, Unknown, Resource, Twin, TextureUav, State,
+    #[cfg(feature = "diagnostics")]
+    AfterIndirect,
+    #[cfg(feature = "diagnostics")]
+    AfterLegacy,
+}
+
+#[cfg(feature = "diagnostics")]
+static DETAILS: [AtomicU64; Detail::AfterLegacy as usize + 1] = [const { AtomicU64::new(0) }; Detail::AfterLegacy as usize + 1];
+
+#[cfg(feature = "diagnostics")]
+fn detail(reason: Detail) {
+    DETAILS[reason as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn compute_indirect(words: &[u64]) -> Detail {
+    let &[sig, max, arguments, offset, count, count_offset] = words else { return Detail::Invalid };
+    let Ok(max) = u32::try_from(max) else { return Detail::Invalid };
+    let Some((stride, args)) = crate::signature::layout(sig as This) else { return Detail::Invalid };
+    let Some(bytes) = super::indirect_record_bytes(args, stride, max.max(1)) else { return Detail::Invalid };
+    let kind = args[0][0];
+    if super::host_argument(kind) != 2 {
+        return Detail::Graphics;
+    }
+    if max != 0 && (bytes > u64::from(u32::MAX)
+        || super::indirect_address(arguments as This, offset, bytes).is_none()
+        || (count != 0 && super::indirect_address(count as This, count_offset, 4).is_none()))
+    {
+        return Detail::Invalid;
+    }
+    if kind == 105 { Detail::Single } else { Detail::Dispatch }
+}
+
+fn compute_transition(states: [u32; 2], buffer: bool) -> bool {
+    const COMPUTE_TEXTURE_STATES: u32 = 0x008 | 0x040 | 0x400 | 0x800;
+    const COMPUTE_BUFFER_STATES: u32 = COMPUTE_TEXTURE_STATES | 1 | 0x200;
+    let mask = if buffer { COMPUTE_BUFFER_STATES } else { COMPUTE_TEXTURE_STATES };
+    // state_layout folds PIXEL_SHADER_RESOURCE into the same layout as non-pixel.
+    states.into_iter().all(|s| s & !mask == 0 && (s & 0x408 == 0 || s.is_power_of_two()))
+        && (buffer || crate::barriers::compute_layouts(states.map(crate::barriers::state_layout)))
+}
+
+fn compute_legacy(words: &[u64]) -> Result<(), Detail> {
+    for b in Barrier::decode(words).ok_or(Detail::Payload)? {
+        if b.flags != 0 { return Err(Detail::Split); }
+        match b.kind {
+            1 => return Err(Detail::Alias),
+            2 if b.first.is_null() => continue,
+            0 | 2 => {}
+            _ => return Err(Detail::Unknown),
+        }
+        if !crate::resource::is_resource(b.first) { return Err(Detail::Resource); }
+        let buffer = crate::resource::buffer_bytes(b.first).is_some();
+        let texture = if buffer {
+            None
+        } else {
+            let (_, desc) = crate::resource::texture_memory(b.first).ok_or(Detail::Resource)?;
+            if crate::resource::depth_and_unordered(b.first) { return Err(Detail::Twin); }
+            if b.kind == 2 { return Err(Detail::TextureUav); }
+            Some(desc)
+        };
+        if b.kind == 0 {
+            let states = [(b.second >> 32) as u32, b.last as u32];
+            if !compute_transition(states, buffer) { return Err(Detail::State); }
+            if (states[0] | states[1]) & 0x008 != 0 && texture.is_some_and(|desc| desc.flags() & 0x4 == 0) {
+                return Err(Detail::TextureUav);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn classify(words: &[u64]) -> Route {
+    #[cfg(feature = "diagnostics")]
+    let mut allowed = [false; 2];
+    let route = scan(words, #[cfg(feature = "diagnostics")] &mut allowed);
+    #[cfg(feature = "diagnostics")]
+    if !route.native() {
+        if allowed[0] { detail(Detail::AfterIndirect); }
+        if allowed[1] { detail(Detail::AfterLegacy); }
+    }
+    route
+}
+
+fn scan(mut words: &[u64], #[cfg(feature = "diagnostics")] allowed: &mut [bool; 2]) -> Route {
     #[cfg(feature = "diagnostics")]
     if crate::passrec::on() {
         return Route::DirectEnv;
@@ -1196,8 +1286,27 @@ fn classify(mut words: &[u64]) -> Route {
             RESET | UPLOAD | HEAPS | COMPUTE_CONSTANTS => {}
             TABLE | ROOT_VIEW if args.first().is_some_and(|v| v & 1 != 0) => {}
             BARRIER_GROUPS if compute_groups(args) => route = Route::Native,
-            BARRIER => return Route::LegacyBarrier,
-            op if op == Plain::EXECUTE_INDIRECT as u64 => return Route::Indirect,
+            BARRIER => {
+                if let Err(_reason) = compute_legacy(args) {
+                    #[cfg(feature = "diagnostics")]
+                    detail(_reason);
+                    return Route::LegacyBarrier;
+                }
+                #[cfg(feature = "diagnostics")]
+                { allowed[1] = true; }
+                route = Route::Native;
+            }
+            op if op == Plain::EXECUTE_INDIRECT as u64 => {
+                let reason = compute_indirect(args);
+                #[cfg(feature = "diagnostics")]
+                detail(reason);
+                if !matches!(reason, Detail::Dispatch | Detail::Single) {
+                    return Route::Indirect;
+                }
+                #[cfg(feature = "diagnostics")]
+                { allowed[0] = true; }
+                route = Route::Native;
+            }
             op if [COPY_TEXTURE, Plain::COPY_BUFFER as u64, Plain::COPY_RESOURCE as u64,
                 Plain::COPY_RESOURCE_X as u64, Plain::COPY_MEMORY as u64].contains(&op) => return Route::Copyback,
             op if [Plain::COMPUTE_CONSTANT, Plain::COMPUTE_VIEW, Plain::SET_PIPELINE, Plain::SYNC_CACHE]
@@ -1270,6 +1379,143 @@ fn compute_requires_a_complete_graphics_free_recording() {
     assert!(!compute_groups(&[1, 1, 1 << 32, 0x40_0000_0080, 0]));
     assert!(compute_groups(&[1, 1, (1 << 32) | 2, 0x80_0000_0080, 0, 0, 0, 0]));
     assert!(!compute_groups(&[1, 1, (1 << 32) | 1, 0x80_0000_0080, 0, 2, 0, 0, 0, 0, 0]));
+}
+
+#[cfg(test)]
+fn guest_resource(texture: bool, flags: u32) -> windows::core::IUnknown {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    use windows::core::Interface;
+    use std::ptr::{from_ref, null};
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: if texture { D3D12_RESOURCE_DIMENSION_TEXTURE2D } else { D3D12_RESOURCE_DIMENSION_BUFFER },
+        Width: 64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        Layout: if texture { D3D12_TEXTURE_LAYOUT_UNKNOWN } else { D3D12_TEXTURE_LAYOUT_ROW_MAJOR },
+        Format: if !texture { DXGI_FORMAT_UNKNOWN } else if flags == 6 { DXGI_FORMAT_D32_FLOAT } else { DXGI_FORMAT_R8G8B8A8_UNORM },
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAGS(flags as i32), ..Default::default()
+    };
+    let mut raw = null();
+    assert_eq!(crate::resource::create_committed(null(), from_ref(&heap).cast(), 0, from_ref(&desc).cast(),
+        0, null(), &crate::resource::PAGEABLE_IIDS[0], &mut raw), S_OK);
+    // SAFETY: successful creation transfers an owned guest COM reference.
+    unsafe { windows::core::IUnknown::from_raw(raw.cast_mut().cast()) }
+}
+
+#[test]
+fn indirect_requires_dispatch_and_complete_ranges() {
+    use windows::core::Interface;
+    let buffer = guest_resource(false, 0);
+    let b = buffer.as_raw() as u64;
+    assert_eq!(compute_indirect(&[0; 5]), Detail::Invalid);
+    assert_eq!(compute_indirect(&[0; 6]), Detail::Invalid);
+    for (kind, expected) in [(0, Detail::Graphics), (1, Detail::Graphics), (10, Detail::Graphics),
+        (99, Detail::Invalid), (2, Detail::Dispatch), (105, Detail::Single)] {
+        let sig = crate::signature::test_signature(20, vec![[kind, 0, 0, 0]]);
+        let ptr = std::ptr::from_ref(sig.as_ref()) as u64;
+        let args = [ptr, 3, b, 4, b, 60];
+        assert_eq!(compute_indirect(&args), expected);
+        if matches!(kind, 2 | 105) {
+            let op = Plain::EXECUTE_INDIRECT as u64 | (6 << 16);
+            let mut words = vec![op];
+            words.extend(args);
+            words.push(CLOSE);
+            assert_eq!(classify(&words), Route::Native);
+            words.insert(7, Plain::DRAW as u64);
+            assert_eq!(classify(&words), Route::GraphicsCmd);
+            for (slot, bad) in [(1, u32::MAX as u64), (1, u64::MAX), (2, 0), (3, 2), (3, 8),
+                (3, u64::MAX - 3), (5, 1), (5, 64), (5, u64::MAX - 3)] {
+                let mut invalid = args;
+                invalid[slot] = bad;
+                assert_eq!(compute_indirect(&invalid), Detail::Invalid, "{invalid:?}");
+            }
+            assert_eq!(compute_indirect(&[ptr, 0, 0, 0, 0, 0]), expected);
+        }
+    }
+    for (stride, count) in [(8, 1), (13, 1), (24, 2), (12, 0)] {
+        let sig = crate::signature::test_signature(stride, vec![[2, 0, 0, 0]; count]);
+        assert_eq!(compute_indirect(&[std::ptr::from_ref(sig.as_ref()) as u64, 1, b, 0, 0, 0]), Detail::Invalid);
+    }
+}
+
+#[test]
+fn legacy_texture_uav_entry_requires_flag() {
+    use windows::core::Interface;
+    let texture = guest_resource(true, 0);
+    assert_eq!(compute_legacy(&[1, 0, texture.as_raw() as u64, 0, 0x008]), Err(Detail::TextureUav));
+}
+
+#[test]
+fn legacy_texture_uav_exit_requires_flag() {
+    use windows::core::Interface;
+    let texture = guest_resource(true, 0);
+    assert_eq!(compute_legacy(&[1, 0, texture.as_raw() as u64, 0x008 << 32, 0]), Err(Detail::TextureUav));
+}
+
+#[test]
+fn legacy_texture_uav_allows_flagged_transitions() {
+    use windows::core::Interface;
+    let texture = guest_resource(true, 0x4);
+    let t = texture.as_raw() as u64;
+    assert_eq!(compute_legacy(&[2, 0, t, 0, 0x008, 0, t, 0x008 << 32, 0]), Ok(()));
+}
+
+#[test]
+fn legacy_validates_every_raw_state_before_layout_conversion() {
+    use windows::core::Interface;
+    let buffer = guest_resource(false, 0);
+    let texture = guest_resource(true, 0);
+    let twin = guest_resource(true, 6);
+    let (b, t) = (buffer.as_raw() as u64, texture.as_raw() as u64);
+    assert_eq!(compute_legacy(&[0]), Ok(()));
+    assert_eq!(compute_legacy(&[2, 2, 0, 0, 0, 2, b, 0, 0]), Ok(()));
+    assert_eq!(compute_legacy(&[2, 0, b, 0x201 << 32, 8, 0, t, 0x40 << 32, 0x400]), Ok(()));
+    for state in [0x80, 0xc0, 0x4, 0x408, 0x48, 0x400000, 0x80000000] {
+        assert_eq!(compute_legacy(&[2, 2, b, 0, 0, 0, t, state << 32, 0]), Err(Detail::State));
+        assert_eq!(compute_legacy(&[1, 0, b, 0, state]), Err(Detail::State));
+    }
+    assert_eq!(compute_legacy(&[1, 0, t, 0, 0x200]), Err(Detail::State));
+    assert_eq!(compute_legacy(&[1, 0, twin.as_raw() as u64, 0, 8]), Err(Detail::Twin));
+    assert_eq!(compute_legacy(&[1, 2, t, 0, 0]), Err(Detail::TextureUav));
+    assert_eq!(compute_legacy(&[1, 1, b, 0, 0]), Err(Detail::Alias));
+    assert_eq!(compute_legacy(&[1, 1 << 32, b, 0, 0]), Err(Detail::Split));
+    assert_eq!(compute_legacy(&[1, 9, b, 0, 0]), Err(Detail::Unknown));
+    for bad in [&[0, 0][..], &[1, 2, b, 0], &[u64::MAX]] {
+        assert_eq!(compute_legacy(bad), Err(Detail::Payload));
+    }
+    assert_eq!(classify(&[BARRIER | 1 << 16, 0, Plain::DRAW as u64, CLOSE]), Route::GraphicsCmd);
+}
+
+/// Run with native_compute -- --ignored --test-threads=1 --nocapture.
+#[test]
+#[ignore = "requires native D3D12 compute and the Debug Layer"]
+fn native_compute_legacy_barriers() {
+    use windows::core::Interface;
+    if !native_compute(2) || matches!(crate::host::host_vendor(), 0 | 0x1414) {
+        eprintln!("SKIPPED: no native compute hardware route");
+        return;
+    }
+    let host = crate::host::host().expect("native route has a host");
+    let debug = crate::barriers::scope_hardware_test::Callback::strict(host).expect("enable Debug Layer");
+    let buffer = guest_resource(false, 0);
+    let texture = guest_resource(true, 0);
+    let mut list = super::boxed(2, std::ptr::null(), super::Made::Front);
+    let this = std::ptr::from_mut(&mut *list).cast_const().cast();
+    list.thin.begin(2, std::ptr::null());
+    let entries = [UAV_BARRIER, Barrier { first: buffer.as_raw().cast(), ..UAV_BARRIER },
+        Barrier { kind: 0, first: buffer.as_raw().cast(), last: 0x200, ..UAV_BARRIER },
+        Barrier { kind: 0, first: texture.as_raw().cast(), last: 0x800, ..UAV_BARRIER },
+        Barrier { kind: 0, first: texture.as_raw().cast(), second: 0x800 << 32, ..UAV_BARRIER }];
+    barrier(this, entries.len() as u32, entries.as_ptr());
+    barrier(this, 0, std::ptr::null());
+    list_close(this);
+    let translated = submitted(&[this]);
+    let runs = super::host_lists_of(translated[0]);
+    assert!(!runs.is_empty() && runs.iter().all(|l| l.compute_list));
+    host.execute(&runs);
+    debug.assert_no_warnings();
 }
 
 /// Run alone with cargo test -p larp-gpu --lib native_compute_stream -- --ignored --nocapture
@@ -1774,7 +2020,9 @@ fn translate_with(list: This, stream: &[u64], abandoned: &AtomicBool, consume_up
                     closed = true;
                 }
                 BARRIER => {
-                    super::barrier(list, n as u32, at_or(w, 1));
+                    if let Some(entries) = Barrier::decode(w) {
+                        super::barrier(list, entries.len() as u32, entries.as_ptr());
+                    }
                 }
                 BARRIER_GROUPS => {
                     let carried = w.get(1) == Some(&1);

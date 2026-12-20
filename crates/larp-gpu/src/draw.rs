@@ -9518,6 +9518,10 @@ impl State {
             return Prepare::Dropped;
         };
         let offset = args.offset(arguments);
+        if !offset.is_multiple_of(4) || counter.as_ref().is_some_and(|(s, at)| !s.offset(*at).is_multiple_of(4)) {
+            why("unaligned host indirect offset");
+            return Prepare::Dropped;
+        }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that, else as made.
@@ -9819,7 +9823,7 @@ pub(crate) fn split_signature() -> Option<ID3D12CommandSignature> {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.

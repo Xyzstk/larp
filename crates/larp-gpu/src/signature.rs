@@ -71,7 +71,11 @@ pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {
     if this.is_null() {
         return None;
     }
-    // SAFETY: the title passes one of our signatures.
+    // SAFETY: recorded object arguments are retained until replay finishes.
+    if unsafe { (*this).table() } != FUNCTIONS.0.as_ptr() {
+        return None;
+    }
+    // SAFETY: the table identifies our live Signature.
     let s = unsafe { &*this.cast::<Signature>() };
     Some((s.stride, &s.arguments))
 }
@@ -92,3 +96,12 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     Table(f)
 };
+
+#[cfg(test)]
+pub(crate) fn test_signature(stride: u32, arguments: Vec<[u32; 4]>) -> impl AsRef<Object> {
+    struct Owned(Box<Signature>);
+    impl AsRef<Object> for Owned {
+        fn as_ref(&self) -> &Object { &self.0.object }
+    }
+    Owned(Box::new(Signature { object: Object::new(&FUNCTIONS), stride, arguments }))
+}

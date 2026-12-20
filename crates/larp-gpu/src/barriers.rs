@@ -764,7 +764,8 @@ pub(crate) fn compute_copy(b: &Texture) -> bool {
         && b.access.iter().all(|&a| matches!(a, ACCESS_NO_ACCESS | ACCESS_COMMON | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST))
 }
 
-fn compute_layouts(layout: [u32; 2]) -> bool {
+/// Both endpoints must be legal on the compute queue.
+pub(crate) fn compute_layouts(layout: [u32; 2]) -> bool {
     layout.into_iter().all(compute_layout)
 }
 
@@ -816,6 +817,10 @@ fn compute_scopes_keep_copy_and_reject_graphics_dependencies() {
     let mut g = Global { sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_EXECUTE_INDIRECT],
         access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT] };
     assert!(compute_global(g));
+    let clamp = Wait::ClampAfter.global();
+    assert!(compute_global(clamp));
+    assert_eq!(clamp.sync, [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT]);
+    assert_eq!(clamp.access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT]);
     let undefined_after = u64::from(LAYOUT_UNDEFINED) << 32;
     assert!(!compute_record(GROUP_TEXTURE, &[0, 0, undefined_after, 0]));
     compute_scope(&mut g.sync);

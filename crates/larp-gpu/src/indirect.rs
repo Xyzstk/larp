@@ -472,7 +472,7 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
 }
 
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
-fn min_stride(kind: u32) -> Option<u32> {
+pub(crate) fn min_stride(kind: u32) -> Option<u32> {
     match kind {
         0 => Some(16),
         1 => Some(20),
@@ -1534,7 +1534,7 @@ void main(uint3 group : SV_GroupID) {
 
     /// Run the clamp and its consumer on one list, then read back both
     /// the records and what the dispatches actually executed.
-    fn check_split<const N: usize>(host: &crate::host::Host, counter: &Clamp, given: u32, plan: SplitPlan) {
+    fn check_split<const N: usize>(host: &crate::host::Host, counter: &Clamp, given: u32, plan: SplitPlan, native_kind: Option<u32>) {
         use crate::hostmem::Pool;
 
         let bytes = plan.mode.bytes();
@@ -1542,12 +1542,21 @@ void main(uint3 group : SV_GroupID) {
         let (src, data) = host.upload_buffer(Pool::Upload, PART_BYTES).expect("upload buffer");
         // SAFETY: the upload buffer is mapped and holds one record.
         unsafe { data.cast::<[u32; 3]>().write_unaligned([given, 1, 1]) };
-        let clamp = host.new_list().unwrap();
+        let clamp = if native_kind.is_some() {
+            let list = host.counted_list(true, crate::allocators::COMPUTE).expect("compute clamp");
+            assert!(list.compute_list);
+            list
+        } else {
+            host.new_list().unwrap()
+        };
         // Exercise nonzero offsets for both the argument and the count.
         clamp.indirect_slot(bytes).expect("reserve the first slot");
         let (dst, at) = bound_split(&clamp, (&src, 0), plan).expect("the clamp was recorded");
         assert_ne!(at, 0);
-        let signature = crate::draw::split_signature().expect("dispatch signature");
+        let signature = match native_kind {
+            Some(kind) => crate::draw::host_signature(crate::list::host_argument(kind), PART_BYTES as u32),
+            None => crate::draw::split_signature(),
+        }.expect("dispatch signature");
         // A fresh committed UAV starts zeroed, with three words per part.
         let counts = host.uav_buffer(Pool::Bind, bytes).expect("group counters");
         // SAFETY: the counter uses the clamp's root layout (b0 and u0).
@@ -1557,7 +1566,14 @@ void main(uint3 group : SV_GroupID) {
             clamp.list.SetPipelineState(&counter.pso);
             clamp.list.SetComputeRoot32BitConstant(0, plan.mode.capacity(), 1);
             clamp.list.SetComputeRootUnorderedAccessView(3, counts.GetGPUVirtualAddress());
-            execute_split(&clamp, &signature, (&dst, at), (0, 0), plan);
+            if native_kind.is_some() && given <= PART {
+                // Execute the original record without splitting. Its Y word
+                // doubles as the count (one), at a nonzero aligned offset.
+                clamp.list.SetComputeRoot32BitConstant(0, 0, 0);
+                clamp.list.ExecuteIndirect(&signature, 1, &src, 0, Some(&src), 4);
+            } else {
+                execute_split(&clamp, &signature, (&dst, at), (0, 0), plan);
+            }
         }
         clamp.close();
         host.execute(&[&clamp]);
@@ -1593,6 +1609,30 @@ void main(uint3 group : SV_GroupID) {
         let total = observed.iter().map(|r| r[0]).sum::<u32>();
         assert_eq!(total, if given > plan.mode.capacity() * PART { PART } else { given });
         eprintln!("ExecuteIndirect: {given} requested, {total} groups, [groups, dispatches, base] {observed:?}");
+    }
+
+    /// Run with native_compute -- --ignored --test-threads=1 --nocapture.
+    #[test]
+    #[ignore = "requires native D3D12 compute and the Debug Layer"]
+    fn native_compute_indirect_clamp() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("SKIPPED: no D3D12 device");
+            return;
+        };
+        if crate::queues::compute_type() != crate::queues::COMPUTE_TYPE || matches!(crate::host::host_vendor(), 0 | 0x1414) {
+            eprintln!("SKIPPED: native compute hardware unavailable");
+            return;
+        }
+        let debug = crate::barriers::scope_hardware_test::Callback::strict(host).expect("enable Debug Layer");
+        let counter = make_from(&host.device, COUNT_GROUPS).expect("group counting pipeline");
+        let plan = split_plan("940c2635dc1312f4", (1920, 1080)).expect("split program");
+        for (kind, given) in [(2, 100), (105, 101), (105, PART + 17)] {
+            match plan.mode {
+                SplitMode::Wine | SplitMode::Native => check_split::<4>(host, &counter, given, plan, Some(kind)),
+                SplitMode::Extended => check_split::<6>(host, &counter, given, plan, Some(kind)),
+            }
+        }
+        debug.assert_no_warnings();
     }
 
     /// Host::execute drains the info queue, so capture validation messages
@@ -1640,8 +1680,8 @@ void main(uint3 group : SV_GroupID) {
         let limit = plan.mode.capacity() * PART;
         for given in [100, 65_535 + 17, 131_070, 131_071, 153_920, 259_200, 262_141, 345_600, limit, limit + 1] {
             match plan.mode {
-                SplitMode::Wine | SplitMode::Native => check_split::<4>(host, &counter, given, plan),
-                SplitMode::Extended => check_split::<6>(host, &counter, given, plan),
+                SplitMode::Wine | SplitMode::Native => check_split::<4>(host, &counter, given, plan, None),
+                SplitMode::Extended => check_split::<6>(host, &counter, given, plan, None),
             }
         }
         if let Some(q) = queue {

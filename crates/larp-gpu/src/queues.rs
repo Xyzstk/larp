@@ -22,7 +22,7 @@
 //! The two queues are ordered against each other by host fence waits
 //! (`ID3D12CommandQueue::Wait` on the other queue's fence, at a value
 //! already signalled), each placed by `crate::host::Host::order`, only
-//! where something asks ([`WHY_TITLE`] to [`WHY_FETCH`]), the same way
+//! where something asks ([`WHY_TITLE`] to [`WHY_HANDOFF`]), the same way
 //! round for both queues where the reason is what both lists touch:
 //! - a value wait of the title's that a flight's bottom-of-pipe write
 //!   meets;
@@ -176,9 +176,30 @@ pub(crate) const WHY_SETUP: usize = 4;
 /// On the compute queue: behind the relay's fetch of card copies' pieces
 /// on the graphics queue (a wait on the relay's own fence).
 pub(crate) const WHY_FETCH: usize = 5;
+/// Internal physical queue change, independent of title value waits.
+pub(crate) const WHY_HANDOFF: usize = 6;
 /// The reasons counted.
 #[cfg(feature = "diagnostics")]
-const WHYS: usize = 6;
+const WHYS: usize = WHY_HANDOFF + 1;
+
+#[cfg(feature = "diagnostics")]
+static RUNS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Count switches even where the source fence has already completed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn switched(to: usize) {
+    RUNS[to].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Count physical list types, excluding the bridge back to the logical queue.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn submitted_types(logical: usize, seen: [bool; 2], mixed_groups: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if logical == COMPUTE && seen[GRAPHICS] && !seen[COMPUTE] {
+        RUNS[2].fetch_add(1, Relaxed);
+    }
+    RUNS[3].fetch_add(mixed_groups, Relaxed);
+}
 
 /// Diagnostics, since the last report, per host queue: the title's
 /// submissions prepared for it, the `ExecuteCommandLists` of their lists,
@@ -416,6 +437,9 @@ pub(crate) fn line(frames: f64) {
     let r = REPEATS.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
     let (g, k) = (&c[GRAPHICS], &c[COMPUTE]);
     let why = |q: &[f64; 3 + WHYS], why: usize| q[3 + why];
+    let runs = RUNS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    tracing::debug!("queue runs per frame: direct->compute={:.1} compute->direct={:.1} all_direct_compute={:.1} mixed_groups={:.1} handoff waits graphics={:.1} compute={:.1}",
+        runs[COMPUTE], runs[GRAPHICS], runs[2], runs[3], why(g, WHY_HANDOFF), why(k, WHY_HANDOFF));
     let t = UNTOLD.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
     let sends = UNTOLD_SENDS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
     let untold = |q: usize| {
@@ -434,11 +458,11 @@ pub(crate) fn line(frames: f64) {
          not tell {:.1} ({untold_g}; of the waits, asked by the layer's sends: {:.1} readback objects' bytes, {:.1} \
          the texture events' uploads, {:.1} the mip handles' copies, {:.1} uploads into texture objects, {:.1} sends \
          to copies in the card's memory and card copies, {:.1} tile mappings taken out), a title list's wait for \
-         earlier work {:.1}); {settled:.1} settles with compute flights in the air; compute {:.1} prepared, {:.1} \
+         earlier work {:.1}, handoff={:.1}); {settled:.1} settles with compute flights in the air; compute {:.1} prepared, {:.1} \
          sent, {:.1} of them with graphics work on the card they were not told to wait for; {:.1} waits for the \
          graphics queue, each by what asked the furthest (the title's value waits {:.1}, the sends ahead of them \
          {:.1}, a texture or range both touch {:.1}, could not tell {:.1} ({untold_k}), a title list's wait for earlier work {:.1}, the relay's fetch of card \
-         copies' pieces {:.1}); title lists submitted again with no reset since: graphics {:.1} ({:.1} with a wait \
+         copies' pieces {:.1}, handoff={:.1}); title lists submitted again with no reset since: graphics {:.1} ({:.1} with a wait \
          for earlier work, {:.1} whose first submission did other work, not run again), compute {:.1} ({:.1}, \
          {:.1}); pairs the title's waits leave unordered, one writing what the other touches (0 if the title's \
          fences order all it shares between its queues; the layer orders those it sees): a graphics submission \
@@ -461,6 +485,7 @@ pub(crate) fn line(frames: f64) {
         sends[SEND_COPIES],
         sends[SEND_TILES],
         why(g, WHY_SETUP),
+        why(g, WHY_HANDOFF),
         k[0],
         k[1],
         k[2],
@@ -471,6 +496,7 @@ pub(crate) fn line(frames: f64) {
         why(k, WHY_UNTOLD),
         why(k, WHY_SETUP),
         why(k, WHY_FETCH),
+        why(k, WHY_HANDOFF),
         r[GRAPHICS][0],
         r[GRAPHICS][1],
         r[GRAPHICS][2],

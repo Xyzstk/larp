@@ -1985,6 +1985,21 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+impl Barrier {
+    // The thin stream retains each object and stores the original C records.
+    fn decode(words: &[u64]) -> Option<&[Self]> {
+        const _: () = assert!(size_of::<Barrier>() == 32 && align_of::<Barrier>() == align_of::<u64>());
+        let (&count, payload) = words.split_first()?;
+        let n = u32::try_from(count).ok()? as usize;
+        if payload.len() != n.checked_mul(4)? {
+            return None;
+        }
+        // SAFETY: equal alignment, exact length, only integers and raw pointers.
+        // The returned slice borrows the stream, including for an empty flush.
+        Some(unsafe { std::slice::from_raw_parts(payload.as_ptr().cast(), n) })
+    }
+}
+
 enum LegacyBarrierHost<T, H> {
     Null,
     Owned(This, H),
@@ -4263,14 +4278,24 @@ fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64
     let [[kind, ..]] = args else {
         return None;
     };
-    let minimum = match *kind {
-        0 => 16,             // draw
-        1 => 20,             // indexed draw
-        2 | 10 | 105 => 12,  // dispatch, mesh, single-pass dispatch
-        _ => return None,
-    };
-    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
-        .then(|| u64::from(stride) * u64::from(max))
+    let minimum = crate::indirect::min_stride(host_argument(*kind))?;
+    if max == 0 || stride < minimum || !stride.is_multiple_of(4) {
+        return None;
+    }
+    u64::from(stride).checked_mul(u64::from(max))
+}
+
+/// Normalize console single-pass dispatch to the D3D12 dispatch argument.
+pub(crate) fn host_argument(kind: u32) -> u32 {
+    if kind == 105 { 2 } else { kind }
+}
+
+fn indirect_address(buffer: This, offset: u64, bytes: u64) -> Option<u64> {
+    if !crate::resource::is_resource(buffer) {
+        return None;
+    }
+    let (p, width) = crate::resource::buffer_bytes(buffer)?;
+    indirect_buffer_address(p as u64, width, offset, bytes)
 }
 
 /// Validates an indirect arguments or count buffer offset and byte extent
@@ -4310,20 +4335,16 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
-        crate::resource::buffer_bytes(arguments)
-            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
-    });
-    let counter = crate::resource::buffer_bytes(count)
-        .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
+    let address = indirect_record_bytes(args, stride, max)
+        .and_then(|bytes| indirect_address(arguments, offset, bytes));
+    let counter = indirect_address(count, count_offset, 4);
     let mut outcome = crate::draw::Prepare::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
-        const DISPATCH_SINGLE: u32 = 105;
         const MESH: u32 = 10;
-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        let kind = host_argument(*kind);
         maybe_cut(this, if kind == MESH { list_cut_mesh() } else { 4 });
         with_work(this, |list, s| {
             outcome = s.execute_indirect(list, (kind, stride, max), address, counter);

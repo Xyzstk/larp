@@ -971,6 +971,54 @@ fn joins_lists(late: bool, queue: usize, card: bool, compute: bool) -> bool {
     late && queue == crate::queues::GRAPHICS && !card && !compute
 }
 
+/// Keep the physical run across execution scopes. Every recorded end is
+/// observable: publish on the logical timeline, then reuse that very signal
+/// to resume the run if the next group still needs the other engine.
+#[derive(Default)]
+struct QueueRun {
+    active: usize,
+    resume: Option<u64>,
+    #[cfg(feature = "diagnostics")]
+    seen: [bool; 2],
+    #[cfg(feature = "diagnostics")]
+    mixed: u64,
+}
+
+impl QueueRun {
+    fn new(logical: usize) -> Self {
+        Self { active: logical, ..Self::default() }
+    }
+
+    fn switch(&mut self, next: usize, signal: impl FnOnce(usize) -> u64, wait: impl FnOnce(usize, u64, usize)) {
+        // Even a same-queue execute consumes the mark: it no longer covers
+        // all preceding work after the first command list of this group.
+        let mark = self.resume.take();
+        crate::queues::handoff(&mut self.active, next, |from| mark.unwrap_or_else(|| signal(from)), |to, value| {
+            #[cfg(feature = "diagnostics")]
+            crate::queues::switched(to);
+            wait(to, value, crate::queues::WHY_HANDOFF);
+        });
+    }
+}
+
+#[test]
+fn physical_runs_keep_scopes_and_bridge_observed_marks() {
+    use crate::queues::{COMPUTE, GRAPHICS, WHY_HANDOFF, WHY_TITLE};
+    assert_ne!(WHY_HANDOFF, WHY_TITLE);
+    let mut run = QueueRun::new(COMPUTE);
+    let mut waits = Vec::new();
+    let mut signals = 0;
+    for (target, mark) in [(GRAPHICS, None), (GRAPHICS, None), (COMPUTE, None),
+        (GRAPHICS, Some(99)), (COMPUTE, None), (COMPUTE, Some(100)), (GRAPHICS, None), (COMPUTE, None)] {
+        if mark.is_some() { run.resume = mark; }
+        run.switch(target, |_| { signals += 1; signals }, |q, v, why| waits.push((q, v, why)));
+        assert_eq!(run.resume, None);
+    }
+    assert_eq!(run.active, COMPUTE);
+    assert_eq!(waits, [GRAPHICS, COMPUTE, GRAPHICS, COMPUTE, GRAPHICS, COMPUTE].into_iter()
+        .zip([1, 2, 99, 3, 4, 5]).map(|(q, v)| (q, v, WHY_HANDOFF)).collect::<Vec<_>>());
+}
+
 /// [`scopes::fence_groups`] for the lists from place `first` on, with `ends`
 /// and what `send` is told in places of all of `lists`.
 fn groups_from<T, E>(
@@ -18312,14 +18360,21 @@ impl Host {
         Ok(value)
     }
 
-    /// Keep a logical submission on its original fence timeline. DIRECT
-    /// helpers (such as depth copyback) and unclassified title work
-    /// must run on graphics. Bridge both edges so even an intermediate
-    /// title signal covers every preceding physical list.
+    fn switch_run(&self, submitted: &mut [u64; 2], run: &mut QueueRun, next: usize) {
+        run.switch(next,
+            |from| self.signal(submitted, from)
+                .unwrap_or_else(|e| fail(format_args!("queue handoff signal failed ({e})"))),
+            |to, value, why| { self.order(to, value, why); },
+        );
+    }
+
+    /// Retain the physical queue across compatible groups. The caller
+    /// bridges back only at an observed mark or the final logical signal.
     fn execute_scoped_before(
         &self,
         submitted: &mut [u64; 2],
         queue: usize,
+        run: &mut QueueRun,
         lists: &[Option<ID3D12CommandList>],
         scopes: &scopes::Scopes,
         base: usize,
@@ -18332,23 +18387,14 @@ impl Host {
             let compute = native && list.as_ref().is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE);
             crate::queues::physical(queue, compute, native)
         };
-        let mut current = queue;
-        let mut switch = |next| crate::queues::handoff(
-            &mut current,
-            next,
-            |from| self.signal(submitted, from)
-                .unwrap_or_else(|e| fail(format_args!("queue handoff signal failed ({e})"))),
-            |to, value| { self.order(to, value, crate::queues::WHY_TITLE); },
-        );
+        #[cfg(feature = "diagnostics")]
+        let mut types = [false; 2];
         scopes.execute(lists, base, |call| {
             for group in call.chunk_by(|a, b| route(a) == route(b)) {
                 let target = route(&group[0]);
                 #[cfg(feature = "diagnostics")]
-                if target != queue {
-                    static WARN: std::sync::Once = std::sync::Once::new();
-                    WARN.call_once(|| tracing::warn!("host queues: mixed list types require a fence handoff (said once)"));
-                }
-                switch(target);
+                { types[target] = true; }
+                self.switch_run(submitted, run, target);
                 // SAFETY: closed lists of the selected queue type.
                 self.with_queue_before(target, || {
                     if let Some(before) = before.take() {
@@ -18357,7 +18403,13 @@ impl Host {
                 }, |q| unsafe { q.ExecuteCommandLists(group) });
             }
         });
-        switch(queue);
+        #[cfg(feature = "diagnostics")]
+        {
+            run.mixed += u64::from(types == [true, true]);
+            for (seen, present) in run.seen.iter_mut().zip(types) {
+                *seen |= present;
+            }
+        }
     }
 
     /// Sends a submission's `lists` to host queue `queue` and signals its
@@ -18386,15 +18438,29 @@ impl Host {
     ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
+        let mut run = QueueRun::new(queue);
         let mut before = Some(before);
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            self.execute_scoped_before(submitted, queue, lists, scopes, base, || {
+            self.execute_scoped_before(submitted, queue, &mut run, lists, scopes, base, || {
                 if let Some(before) = before.take() {
                     before();
                 }
             });
         }
+        self.finish_lists(submitted, queue, &mut run, before)
+    }
+
+    fn finish_lists(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        run: &mut QueueRun,
+        before: Option<impl FnOnce()>,
+    ) -> windows::core::Result<u64> {
+        self.switch_run(submitted, run, queue);
+        #[cfg(feature = "diagnostics")]
+        crate::queues::submitted_types(queue, run.seen, run.mixed);
         #[cfg(feature = "diagnostics")]
         {
             let other = crate::queues::other(queue);
@@ -18406,7 +18472,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
         self.signal_before(submitted, queue, || {
-            if let Some(before) = before.take() {
+            if let Some(before) = before {
                 before();
             }
         })
@@ -18430,13 +18496,18 @@ impl Host {
         ends: &[usize],
         scopes: &scopes::Scopes,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
+        let mut run = QueueRun::new(queue);
         groups_from(lists, first, ends, |group, base, last| {
-            if last {
-                return self.send_lists(submitted, queue, group, scopes, base);
+            if !group.is_empty() {
+                crate::cardzones::sending(self, queue);
+                self.execute_scoped_before(submitted, queue, &mut run, group, scopes, base, || {});
             }
-            crate::cardzones::sending(self, queue);
-            self.execute_scoped_before(submitted, queue, group, scopes, base, || {});
+            if last {
+                return self.finish_lists(submitted, queue, &mut run, None::<fn()>);
+            }
+            self.switch_run(submitted, &mut run, queue);
             let mark = self.signal(submitted, queue)?;
+            run.resume = Some(mark);
             crate::queues::marked(queue);
             Ok(mark)
         })
