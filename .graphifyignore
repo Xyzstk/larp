@@ -1,5 +1,5 @@
 # Local/build outputs and temporary agent worktrees
-# Keep the tracked source, tests, docs, shaders, and platform code available to Graphify.
+# Keep tracked runtime source, tests, shaders, and platform code available.
 target/
 .worktrees/
 Temp/
@@ -21,3 +21,9 @@ __pycache__/
 *.core
 *.trace
 *.heap
+
+# Repository-support content not needed for runtime/code relationship analysis
+.github/
+docs/
+locales/
+tools/
