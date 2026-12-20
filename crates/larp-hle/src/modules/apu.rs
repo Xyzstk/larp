@@ -358,9 +358,15 @@ pub extern "system" fn XApuEnqueueCommand(
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
-    if id.options & SIGNAL != 0 && !connection.event.is_null() {
-        // SAFETY: our event.
-        unsafe { SetEvent(connection.event) };
+    // Publish the FIFO result and count before waking the consumer. SetEvent
+    // only signals that the queue may have data, so keep the kernel call
+    // outside the per-connection state lock.
+    let event = connection.event;
+    let signal_event = id.options & SIGNAL != 0 && !event.is_null();
+    drop(state);
+    if signal_event {
+        // SAFETY: our event; the result has already been published.
+        unsafe { SetEvent(event) };
     }
     S_OK
 }
@@ -1617,3 +1623,7 @@ mod abi {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "apu_lock_bench.rs"]
+mod lock_bench;
