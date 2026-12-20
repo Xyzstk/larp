@@ -249,6 +249,8 @@ pub fn run(
     if execute {
         larp_hle::settings::recommend::offer();
     }
+    // Without a chosen size the title keeps its own pool and planes, at 3840x2160
+    // too: that is the way back when it stops at start.
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if uses_native_ultrawide(res) {
@@ -267,7 +269,10 @@ pub fn run(
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            let holds_both = crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            if interface_plane_at_4k(series_s, res, holds_both) {
+                larp_hle::settings::interface_plane_at_4k();
+            }
         }
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
@@ -422,6 +427,21 @@ fn virtual_hud_requires_the_original_bytes_after_owned_preparation() -> Result<(
     let error = changed.expect_err("the patched image must not pass as the original");
     assert!(error.to_string().contains("executable changed"), "{error}");
     Ok(())
+}
+
+/// Whether the title is to give the interface a plane of its own at Series X's
+/// stock output size; at the others the settings turn it on by themselves.
+fn interface_plane_at_4k(series_s: bool, chosen: (u32, u32), pool_holds_both: bool) -> bool {
+    pool_holds_both && !series_s && chosen == (3840, 2160)
+}
+
+#[cfg(test)]
+#[test]
+fn the_interface_plane_at_4k_needs_series_x_and_the_pool() {
+    assert!(interface_plane_at_4k(false, (3840, 2160), true));
+    assert!(!interface_plane_at_4k(false, (3840, 2160), false));
+    assert!(!interface_plane_at_4k(true, (3840, 2160), true));
+    assert!(!interface_plane_at_4k(false, (2560, 1440), true));
 }
 
 fn uses_native_ultrawide(size: (u32, u32)) -> bool {

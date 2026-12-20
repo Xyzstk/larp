@@ -1272,14 +1272,14 @@ pub(crate) fn presented() -> u64 {
 /// The plane the others are laid over: the first in the HDR10 colour space
 /// that has a resource, else the first plane.
 ///
-/// Under its HDR output mode with an interface plane of its own (which a
-/// custom output size brings, through the legacy 4K interface flag), the
-/// title gives the interface first (sRGB, 8 bits) and its scene second
-/// (HDR10, 10 bits), and the console's display lays the interface over the
-/// scene. Taken as the base, the interface would set the swap chain's
-/// format (8 bits, so HDR10 never on) and the opaque scene would cover it.
-/// Otherwise (SDR, where the scene comes first, or a first plane in the
-/// HDR10 colour space) the first plane stays the base.
+/// Under its HDR output mode with an interface plane of its own (the legacy
+/// 4K interface flag, which `larp_hle::settings` puts in), the title gives
+/// the interface first (sRGB, 8 bits) and its scene second (HDR10, 10
+/// bits), and the console's display lays the interface over the scene. Taken
+/// as the base, the interface would set the swap chain's format (8 bits, so
+/// HDR10 never on) and the opaque scene would cover it. Otherwise (SDR,
+/// where the scene comes first, or a first plane in the HDR10 colour space)
+/// the first plane stays the base.
 fn base_plane(planes: &[Plane]) -> usize {
     planes
         .iter()

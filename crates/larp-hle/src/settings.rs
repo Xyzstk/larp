@@ -1386,15 +1386,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
-                    write(block, 0x638, Kind::Bool, 1.0);
                     let active = if larp_gpu::hud_layout::virtual_hud() {
                         larp_gpu::hud_layout::active_virtual_size()
                     } else {
                         None
                     };
-                    let legacy = legacy_ui_size(active);
-                    write(block, 0x63C, Kind::U32, f64::from(legacy.0));
-                    write(block, 0x640, Kind::U32, f64::from(legacy.1));
+                    put_interface_plane(block, legacy_ui_size(active));
                 }
             }
             Target::UpscalerScale
@@ -1421,6 +1418,26 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Fov(_)
             | Target::Language | Target::DrawScale => {}
         }
+    }
+}
+
+static INTERFACE_PLANE_AT_4K: AtomicBool = AtomicBool::new(false);
+
+/// Gives the interface a plane of its own at Series X's stock output too, so
+/// that frame generation gets the scene alone. Call only once the title's
+/// UI memory pool holds the plane: the title stops at start otherwise.
+pub fn interface_plane_at_4k() {
+    INTERFACE_PLANE_AT_4K.store(true, Ordering::Relaxed);
+}
+
+/// # Safety
+/// As [`write`].
+unsafe fn put_interface_plane(block: *mut u8, size: (u32, u32)) {
+    // SAFETY: the caller's block; the offsets lie inside it.
+    unsafe {
+        write(block, 0x638, Kind::Bool, 1.0);
+        write(block, 0x63C, Kind::U32, f64::from(size.0));
+        write(block, 0x640, Kind::U32, f64::from(size.1));
     }
 }
 
@@ -1487,6 +1504,13 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    if INTERFACE_PLANE_AT_4K.load(Ordering::Relaxed) {
+        // SAFETY: the caller's block is writable and BLOCK_SIZE bytes.
+        unsafe { put_interface_plane(block, (3840, 2160)) };
+        if first {
+            ours.push("interface plane 3840x2160".to_owned());
         }
     }
     if let Some(scale) = draw_scale {
@@ -2235,6 +2259,46 @@ mod tests {
             assert_eq!(opts[2].title, Some(0.0));
             assert!(!guard.as_ref().unwrap().applied);
         }
+    }
+
+    #[test]
+    fn a_chosen_4k_is_told_apart_from_the_default() {
+        let _globals = test_globals();
+        let def = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        let requested = |text: &str| {
+            let running = parse(def, text).expect("a value of the row");
+            install(vec![Opt { def, wanted: running, running, queued: None, title: None, env: None }], None);
+            let size = super::requested_resolution();
+            state().take();
+            size
+        };
+        assert_eq!(requested("default"), None);
+        assert_eq!(requested("3840x2160"), Some((3840, 2160)));
+    }
+
+    #[test]
+    fn applying_turns_the_interface_plane_on_at_4k_only_when_asked() {
+        let _globals = test_globals();
+        let apply = |asked: bool| {
+            super::INTERFACE_PLANE_AT_4K.store(asked, Ordering::Relaxed);
+            install(Vec::new(), None);
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            let plane = unsafe {
+                applying(block);
+                let word = |at| super::read(block, at, larp_game::settings::Kind::U32) as u32;
+                (block.add(0x638).read(), word(0x63C), word(0x640))
+            };
+            super::INTERFACE_PLANE_AT_4K.store(false, Ordering::Relaxed);
+            state().take();
+            plane
+        };
+        assert_eq!(apply(false), (0, 0, 0));
+        assert_eq!(apply(true), (1, 3840, 2160));
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:
