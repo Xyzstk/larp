@@ -40,8 +40,8 @@
 //! list declares on its copy, a copy of the title's into it, a write of the
 //! layer's into its title memory. The object is mirrored from then on: its
 //! entry gets a mirrored copy at the next lookup (`crate::shadow::lookup`).
-//! What the operation that found it wrote into the uploaded copy is in
-//! neither title memory nor that mirrored copy.
+//! Buffer UAV descriptors and storing root UAVs evict before resolving the
+//! copy. A late leave in gpu_writes cannot recover stores to an uploaded copy.
 //!
 //! **Counts** ([`report`], diagnostics builds): objects alive and the card's
 //! memory their copies hold, creations by heap, candidates left out by
@@ -113,7 +113,7 @@ const OUT_WORDS: [&str; OUTS] = [
 pub(crate) enum Leave {
     /// A read lock on it (the CPU reads GPU output there).
     ReadLock = 1,
-    /// A list declares shader writes to its copy.
+    /// A writable shader view or a declaration of shader writes.
     ShaderWrites = 2,
     /// A copy of the title's (buffer copy, read back) names it as the
     /// destination, or a bottom-of-pipe write lands in it.
@@ -908,6 +908,36 @@ pub(crate) fn destination(at: usize, len: usize) {
     leave_over(at, len, Leave::CopyDest);
 }
 
+/// Resolve writable views against the mirror. Leaving at dispatch time
+/// would strand the first shader stores in the uploaded copy.
+#[inline]
+pub(crate) fn shader_writes(address: u64, len: u64) {
+    if let Ok(at) = usize::try_from(address) {
+        leave_over(at, usize::try_from(len).unwrap_or(usize::MAX), Leave::ShaderWrites);
+    }
+}
+
+#[cfg(test)]
+/// Removes the test allocation from the object index on drop.
+pub(crate) struct TestUploaded(usize);
+
+#[cfg(test)]
+impl TestUploaded {
+    /// Register a disjoint allocation for the lifetime of the guard.
+    pub(crate) fn register(start: usize, len: usize) -> Self {
+        let object = Object::new(start, len, 0, 0, Heap::Coherent, false, true);
+        assert!(OBJECTS.insert_borrowed(&object), "test allocation already registered");
+        Self(start)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestUploaded {
+    fn drop(&mut self) {
+        OBJECTS.remove_key(self.0, true);
+    }
+}
+
 /// Write locks opened on objects so far, counted after the object's own
 /// count ([`opened`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
@@ -1540,6 +1570,29 @@ mod tests {
 
     fn make_obj(start: usize, len: usize, heap: Heap, borrowed: bool) -> Arc<Object> {
         Object::new(start, len, 0, 0, heap, false, borrowed)
+    }
+
+    #[test]
+    fn shader_writes_leave_only_overlapping_objects() {
+        let idx = ObjectIndex::new();
+        let start = usize::MAX - 64;
+        let objects = [0, 16, 32, 48].map(|offset| {
+            let object = make_obj(start + offset, 16, Heap::Coherent, false);
+            assert!(idx.insert_replacing(&object).is_empty());
+            object
+        });
+        idx.leave_over(start + 17, 0, Leave::ShaderWrites);
+        assert!(objects.iter().all(|o| o.in_class()));
+        idx.leave_over(start + 16, 17, Leave::ShaderWrites);
+        assert!(objects[0].in_class() && objects[3].in_class());
+        for object in &objects[1..3] {
+            assert!(!object.in_class());
+            assert_eq!(object.left.load(Relaxed), Leave::ShaderWrites as u8);
+            assert!(idx.at(object.start).is_some());
+        }
+        idx.leave_over(start + 63, 8, Leave::ShaderWrites);
+        assert!(!objects[3].in_class());
+        assert!(objects[0].in_class());
     }
 
     #[test]

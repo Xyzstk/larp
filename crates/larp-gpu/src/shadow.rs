@@ -3575,9 +3575,9 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
-        // A buffer object's copy: shaders writing it is a fault of the
-        // class's rule. The object leaves the class (mirrored from its next
-        // lookup); what these shaders write stays in this copy.
+        // UAV paths evict before resolving the copy. This fallback protects
+        // later lookups if an uploaded copy still reaches a shader store.
+        // It cannot redirect stores already targeting this copy.
         if let Some(object) = &self.uploaded {
             object.leave(crate::bufobj::Leave::ShaderWrites);
             list.hold_copy(self);
