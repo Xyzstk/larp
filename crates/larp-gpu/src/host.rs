@@ -6819,6 +6819,13 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+struct IncomingRead {
+    key: usize,
+    index: u32,
+    layout: u32,
+    before: (u32, u32),
+}
+
 /// Metadata accumulated during recording and read back at submission.
 /// When both are needed, take deferred before recording; never call back
 /// into a list method holding the recording guard.
@@ -6837,6 +6844,11 @@ struct Recording {
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
     entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>,
+    /// First depth read barriers without a prior statement on this list.
+    incoming_reads: Vec<IncomingRead>,
+    /// Latest partial depth statement per plane/mip/slice. A later whole
+    /// statement supersedes these indices without walking the map.
+    partial_depth: FastMap<(usize, u32), usize>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -6860,6 +6872,8 @@ impl Recording {
     fn clear(&mut self) {
         self.named.clear();
         self.entries.clear();
+        self.incoming_reads.clear();
+        self.partial_depth.clear();
         self.away.clear();
         self.twins.clear();
         self.pipelines.clear();
@@ -6907,6 +6921,8 @@ pub(crate) struct HostList {
     /// The last command was a full global barrier. Only the recording thread
     /// changes this, and borrowing the list for other work invalidates it.
     pub(crate) after_full_barrier: std::sync::atomic::AtomicBool,
+    /// Set under the recording lock, visible at submission as for `has_barrier`.
+    has_incoming_reads: std::sync::atomic::AtomicBool,
     /// True when `Deferred::wrote`, `Deferred::readbacks` and
     /// `Deferred::open_uses` may be non-empty, so a submission asks most
     /// lists, which have none, without a lock. Set with `deferred` locked,
@@ -7105,6 +7121,8 @@ struct Named {
     /// The place in [`Recording::entries`] of its last barrier of the whole
     /// texture, while no barrier of a part of it came after ([`enter_layout`]).
     whole_at: Option<usize>,
+    /// Last whole statement even if followed by a partial one.
+    depth_whole: Option<usize>,
     /// The layer took it to another layout and back inside the list
     /// ([`HostList::note_bracket`]).
     bracket: bool,
@@ -7191,6 +7209,7 @@ impl Named {
             alias_copy: AliasCopyState::default(),
             write: false,
             whole_at: None,
+            depth_whole: None,
             bracket: false,
         }
     }
@@ -7204,9 +7223,9 @@ fn stated_batch_accumulates_scopes_and_submits_only_the_final_layout() {
     let copies = std::slice::from_ref(&copy);
     let [first, mut last] = around(&copy.texture, WHOLE, LAYOUT_UNDEFINED, ACCESS_COPY_DEST);
     last.layout[1] = 7;
-    list.stated_batch(copies, &[first], &[(0, true, false)]);
+    list.stated_batch(copies, &mut [first], &[(0, true, false)], &mut Vec::new());
     assert_eq!(list.layout_now(&copy), Some(LAYOUT_COPY_DEST));
-    list.stated_batch(copies, &[last], &[(0, false, true)]);
+    list.stated_batch(copies, &mut [last], &[(0, false, true)], &mut Vec::new());
     {
         let recording = list.recording();
         let n = &recording.named[&(std::sync::Arc::as_ptr(&copy) as usize)];
@@ -8862,6 +8881,7 @@ thread_local! {
 /// chunks touched by late fills, and their barriers.
 #[derive(Default)]
 struct PreludeBufs {
+    reads: Vec<crate::barriers::Texture>,
     twins: Vec<(ID3D12Resource, ID3D12Resource, u64)>,
     chunks: Vec<(usize, usize)>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
@@ -15397,6 +15417,7 @@ impl Host {
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 after_full_barrier: std::sync::atomic::AtomicBool::new(false),
+                has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
                 has_wrote_textures: std::sync::atomic::AtomicBool::new(false),
                 has_readback_writes: std::sync::atomic::AtomicBool::new(false),
                 has_open_uses: std::sync::atomic::AtomicBool::new(false),
@@ -19258,6 +19279,7 @@ impl Host {
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
+        let mut bridged = FastSet::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
@@ -19320,7 +19342,14 @@ impl Host {
                 scopes.rr_prelude(&mut lists, Some(conversion), &sources);
                 list_start = lists.len();
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
+            bridged.clear();
+            if let Some(prelude) = list.prelude(&mut noted, released, &mut bridged) {
+                // Name the prelude separately: a consumer starting with NONE
+                // must cut after its bridge, even for an earlier submission.
+                if !bridged.is_empty() {
+                    scopes.title_with_rr(list_start, bridged.iter().map(|&key| (key, [false; 2])), false, false);
+                    list_start = lists.len() + 1;
+                }
                 lists.push(Some(prelude));
             }
             crate::cardzones::layers_before(i, queue);
@@ -20306,6 +20335,7 @@ impl HostList {
         self.zones.reset();
         self.keep_behind(None);
         self.recording().clear();
+        self.has_incoming_reads.store(false, Ordering::Relaxed);
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.after_full_barrier.store(false, Ordering::Relaxed);
@@ -20592,16 +20622,17 @@ impl HostList {
     pub(crate) fn stated_batch(
         &self,
         copies: &[std::sync::Arc<crate::resource::HostTexture>],
-        textures: &[crate::barriers::Texture],
+        textures: &mut [crate::barriers::Texture],
         says: &[(usize, bool, bool)],
+        repairs: &mut Vec<(usize, crate::barriers::Texture)>,
     ) {
         debug_assert_eq!(textures.len(), says.len());
         if textures.is_empty() {
             return;
         }
         let mut recording = self.recording();
-        let Recording { named, entries, .. } = &mut *recording;
-        for (barrier, &(at, written, terminal)) in textures.iter().zip(says) {
+        let Recording { named, entries, incoming_reads, partial_depth, .. } = &mut *recording;
+        for (i, (barrier, &(at, written, terminal))) in textures.iter_mut().zip(says).enumerate() {
             let copy = &copies[at];
             let key = std::sync::Arc::as_ptr(copy) as usize;
             let n = named.entry(key).or_insert_with(|| Named::of(copy));
@@ -20609,9 +20640,55 @@ impl HostList {
                 n.write_epoch = n.write_epoch.wrapping_add(1);
             }
             n.write |= written;
-            n.none[0] |= barrier.sync[0] == crate::barriers::SYNC_NONE;
             n.none[1] |= terminal;
+            let depth = !self.compute_list && copy.flags() & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32 != 0;
+            let whole = is_all_subresources(barrier.sub);
+            let read = depth && crate::barriers::generic_read(barrier.layout[0]);
+            if depth && (read || !whole) {
+                // A draw before the first statement may already need DEPTH_READ.
+                // Keep the direct superset through that draw, including on planes
+                // without a previous statement in a partially covered texture.
+                if read && n.last != 0 && n.depth_whole.is_none() {
+                    barrier.layout[0] = crate::barriers::LAYOUT_DIRECT_GENERIC_READ;
+                    barrier.sync[0] = crate::barriers::SYNC_ALL;
+                    barrier.access[0] = crate::barriers::ACCESS_COMMON;
+                }
+                let layout = barrier.layout[0];
+                let start = incoming_reads.len();
+                let before = (barrier.sync[0], barrier.access[0]);
+                crate::barriers::for_subresources(copy.shape(), barrier.sub, |index| {
+                    let part = if whole {
+                        if n.whole_at.is_some() { None } else { partial_depth.get(&(key, index)).copied() }
+                    } else {
+                        partial_depth.insert((key, index), entries.len())
+                    };
+                    if !read {
+                        return;
+                    }
+                    if let Some(at) = part.max(n.depth_whole) {
+                        if let Some(bridge) = crate::barriers::read_bridge(&copy.texture, index, entries[at].2, layout, before) {
+                            barrier.sync[0] = bridge.sync[1];
+                            barrier.access[0] = bridge.access[1];
+                            repairs.push((i, bridge));
+                        }
+                    } else {
+                        incoming_reads.push(IncomingRead { key, index, layout, before });
+                    }
+                });
+                if incoming_reads.len() != start {
+                    // One widened barrier may span both incoming and repaired planes.
+                    for incoming in &mut incoming_reads[start..] {
+                        incoming.before = (barrier.sync[0], barrier.access[0]);
+                    }
+                    n.bracket = true;
+                    self.has_incoming_reads.store(true, Ordering::Relaxed);
+                }
+            }
+            n.none[0] |= barrier.sync[0] == crate::barriers::SYNC_NONE;
             enter_layout(entries, &mut n.whole_at, copy, barrier.sub, barrier.layout[1]);
+            if depth && whole {
+                n.depth_whole = n.whole_at;
+            }
         }
     }
 
@@ -20897,15 +20974,18 @@ impl HostList {
 
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]), if it has any. What it
-    /// reads goes into `noted`.
-    fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
+    /// reads goes into `noted`. Also reconcile incoming depth layouts
+    /// unless this list was released and will not execute.
+    fn prelude(&self, noted: &mut PreludeNotes, released: bool, bridged: &mut FastSet<usize>) -> Option<ID3D12CommandList> {
         self.assert_closed();
         let _zone = larp_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
         // Acquire: pairs with the Release store in `note_twinned`.
         let twinned = SCRATCH_TWINNED.load(Ordering::Acquire);
-        if !prelude_due(fills.is_empty(), twinned) {
+        // The list is closed and cannot be reset until submission completes.
+        let incoming = !released && self.has_incoming_reads.load(Ordering::Relaxed);
+        if !prelude_due(fills.is_empty(), twinned) && !incoming {
             return None;
         }
         // The list's scratch chunks in the card's memory ([`scratch_twin`]):
@@ -20915,6 +20995,20 @@ impl HostList {
         // The vectors are the thread's, kept with their capacity from one
         // prelude to the next, as this path runs for every list submitted.
         let mut bufs = PRELUDE_BUFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        // Earlier submitted lists have published their final layouts. Lock
+        // order as in layouts_submitted: recording, then texture layouts.
+        if incoming {
+            let recording = self.recording();
+            for &IncomingRead { key, index, layout, before } in &recording.incoming_reads {
+                let copy = &recording.named[&key]._copy;
+                if let Some(actual) = copy.layout_of(index)
+                    && let Some(bridge) = crate::barriers::read_bridge(&copy.texture, index, actual, layout, before)
+                {
+                    bridged.insert(key);
+                    bufs.reads.push(bridge);
+                }
+            }
+        }
         if twinned {
             let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             for (i, (c, size)) in s.chunks.iter().enumerate().take(s.current + 1) {
@@ -20925,12 +21019,13 @@ impl HostList {
             }
         }
         let PreludeBufs {
+            reads,
             twins,
             chunks,
             barriers,
         } = &mut bufs;
         chunks.clear();
-        if fills.is_empty() && twins.is_empty() {
+        if fills.is_empty() && twins.is_empty() && reads.is_empty() {
             PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
             return None;
         }
@@ -20943,6 +21038,7 @@ impl HostList {
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
                 crate::cardzones::layer(list, false, "layer: preludes");
+                crate::barriers::record_textures(list, reads);
                 // The scratch in the card's memory: what the CPU wrote, up
                 // from its upload buffer (in the common state, as every
                 // buffer is at a submission's start, taken to the copy
@@ -21020,6 +21116,7 @@ impl HostList {
         }
         self.closed_side(LEASE_PRELUDE);
         // The buffers' references are let go; only the capacity is kept.
+        bufs.reads.clear();
         bufs.twins.clear();
         bufs.chunks.clear();
         bufs.barriers.clear();
@@ -33299,7 +33396,7 @@ mod lazy_touch_and_submit_tests {
             crate::barriers::LAYOUT_COMMON,
             crate::barriers::ACCESS_SHADER_RESOURCE,
         )[0];
-        list.stated_batch(std::slice::from_ref(&transitioned), &[barrier], &[(0, false, false)]);
+        list.stated_batch(std::slice::from_ref(&transitioned), &mut [barrier], &[(0, false, false)], &mut Vec::new());
 
         let before = list.rr_interfered_before_now();
         assert!(before.binary_search(&key(&read_only)).is_err(), "read-only use is not interference");
@@ -34125,6 +34222,7 @@ pub(crate) mod pix_test_support {
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             after_full_barrier: std::sync::atomic::AtomicBool::new(false),
+            has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
             has_wrote_textures: std::sync::atomic::AtomicBool::new(false),
             has_readback_writes: std::sync::atomic::AtomicBool::new(false),
             has_open_uses: std::sync::atomic::AtomicBool::new(false),

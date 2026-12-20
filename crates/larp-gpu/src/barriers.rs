@@ -136,7 +136,7 @@ pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
-const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+pub(crate) const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
 const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
@@ -240,6 +240,35 @@ pub(crate) struct Texture {
     resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
     flags: u32,
+}
+
+/// Both layouts allow shader reads, but only the direct one allows depth reads.
+/// They are distinct even when the title mentions only the shared access.
+pub(crate) fn generic_read(layout: u32) -> bool {
+    matches!(layout, LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ)
+}
+
+/// Move one plane/mip/slice to the incoming layout named by a title barrier.
+/// `(sync, access)` is the consumer barrier's before-side so sequential
+/// barriers stay compatible (`SYNC_NONE` is widened to `SYNC_ALL`/`ACCESS_COMMON`).
+/// The recording list holds the texture through submission.
+pub(crate) fn read_bridge(
+    texture: &ID3D12Resource,
+    index: u32,
+    actual: u32,
+    expected: u32,
+    (sync, access): (u32, u32),
+) -> Option<Texture> {
+    // NONE starts a new execution scope, or is widened on the consumer too.
+    let (sync, access) = if sync == SYNC_NONE { (SYNC_ALL, ACCESS_COMMON) } else { (sync, access) };
+    (actual != expected && generic_read(actual) && generic_read(expected)).then(|| Texture {
+        sync: [SYNC_ALL, sync],
+        access: [ACCESS_COMMON, access],
+        layout: [actual, expected],
+        resource: texture.as_raw(),
+        sub: [index, 0, 0, 0, 0, 0],
+        flags: 0,
+    })
 }
 
 /// Every subresource of a texture, as a barrier's range.
@@ -405,6 +434,30 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
+    }
+}
+
+/// Visit just the flattened indices covered by a host barrier in plane order.
+pub(crate) fn for_subresources(shape: [u32; 3], sub: [u32; 6], mut visit: impl FnMut(u32)) {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return;
+    };
+    if sub[1] == 0 {
+        if sub[0] == u32::MAX {
+            (0..total).for_each(visit);
+        } else if sub[0] < total {
+            visit(sub[0]);
+        }
+        return;
+    }
+    let range = |at: usize, limit| sub[at]..sub[at].saturating_add(sub[at + 1]).min(limit);
+    for plane in range(4, planes) {
+        for slice in range(2, slices) {
+            for mip in range(0, mips) {
+                visit((plane * slices + slice) * mips + mip);
+            }
+        }
     }
 }
 
@@ -896,6 +949,7 @@ pub(crate) struct Read {
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
     textures: Vec<Texture>,
+    repairs: Vec<(usize, Texture)>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// Per texture barrier: its copy, whether the title may write it in
     /// the new layout (or the layer gives it zeros there), and whether a
@@ -945,6 +999,7 @@ fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
     read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
+    read.repairs.clear();
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
@@ -1804,7 +1859,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        list.stated_batch(&read.copies, &read.textures, &read.says);
+        list.stated_batch(&read.copies, &mut read.textures, &read.says, &mut read.repairs);
+        // Insert backwards so the original batch indices remain valid.
+        for (at, bridge) in read.repairs.drain(..).rev() {
+            read.textures.insert(at, bridge);
+            for index in read.zeroed.iter_mut().chain(&mut read.copied) {
+                if *index >= at {
+                    *index += 1;
+                }
+            }
+        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
@@ -3512,12 +3576,46 @@ mod tests {
     }
 
     #[test]
+    fn depth_ranges_visit_only_covered_mips_slices_and_planes() {
+        let indices = |sub| {
+            let mut out = Vec::new();
+            for_subresources([3, 2, 2], sub, |i| out.push(i));
+            out
+        };
+        assert_eq!(indices(WHOLE), (0..12).collect::<Vec<_>>());
+        assert_eq!(indices([8, 0, 0, 0, 0, 0]), [8]);
+        assert_eq!(indices([1, u32::MAX, 1, 1, 0, 2]), [4, 5, 10, 11]);
+        assert_eq!(indices([0, 1, 0, 2, 1, 1]), [6, 9]);
+        assert!(indices([12, 0, 0, 0, 0, 0]).is_empty());
+    }
+
+    #[test]
+    fn depth_shader_reads_bridge_only_distinct_generic_layouts_per_plane() {
+        let copy = crate::resource::copyback_tests::host_texture();
+        let direct = made_in(state_layout(0x20 | 0x80), false);
+        let shader = made_in(state_layout(0x80), false);
+        assert_eq!((direct, shader), (LAYOUT_DIRECT_GENERIC_READ, LAYOUT_GENERIC_READ));
+        for (index, (from, to)) in [(0, (direct, shader)), (1, (shader, direct))] {
+            let b = read_bridge(&copy.texture, index, from, to, (SYNC_NONE, ACCESS_NO_ACCESS)).expect("distinct read layouts");
+            assert_eq!(b.layout, [from, to]);
+            assert_eq!(b.sub, [index, 0, 0, 0, 0, 0]);
+            assert_eq!(b.sync, [SYNC_ALL; 2]);
+            assert_eq!(b.access, [ACCESS_COMMON; 2]);
+            let narrow = (SYNC_COMPUTE_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE);
+            let b = read_bridge(&copy.texture, index, from, to, narrow).unwrap();
+            assert_eq!((b.sync[1], b.access[1]), narrow);
+            assert!(read_bridge(&copy.texture, index, from, from, (SYNC_NONE, ACCESS_NO_ACCESS)).is_none());
+            assert!(read_bridge(&copy.texture, index, LAYOUT_UNDEFINED, to, (SYNC_NONE, ACCESS_NO_ACCESS)).is_none());
+        }
+    }
+
+    #[test]
     fn stated_batch_keeps_copy_indices_and_last_layout_in_recorded_order() {
         let (list, _) = crate::host::pix_test_support::mock_host_list();
         let copies = [crate::resource::copyback_tests::host_texture(), crate::resource::copyback_tests::host_texture()];
-        let textures = [ranged(2, WHOLE, 0, 8, 0), ranged(1, WHOLE, 0, 3, 0), tex(2, 0, 8, 7, 0)];
+        let mut textures = [ranged(2, WHOLE, 0, 8, 0), ranged(1, WHOLE, 0, 3, 0), tex(2, 0, 8, 7, 0)];
         let says = [(1, true, false), (0, true, true), (1, false, true)];
-        list.stated_batch(&copies, &textures, &says);
+        list.stated_batch(&copies, &mut textures, &says, &mut Vec::new());
         assert_eq!(list.layout_now(&copies[0]), Some(3));
         assert_eq!(list.layout_now(&copies[1]), Some(7));
         assert_eq!(copies[1].layout_of(0), Some(0), "submission has not run yet");
