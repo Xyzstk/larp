@@ -373,11 +373,11 @@ impl Pending {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             // On an Intel card under Windows the pipeline nobody took goes once the
             // submissions running now have finished (the fork cnf-larp-arc-b580's
-            // `ed0a635e`, #2246); on every other host here, as before.
+            // `ed0a635e`, #2246). Otherwise the worker releases it here.
             if crate::host::is_intel() {
                 crate::host::retire(made);
             } else {
-                drop(made);
+                crate::host::release_warm_pipeline(made);
             }
         }
         {

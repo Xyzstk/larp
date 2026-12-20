@@ -324,6 +324,7 @@ pub(crate) struct Host {
     /// across the title submission thread and the frame-generation pacer thread
     /// (`dlssfg::Presenting::show`). Never held across CPU preparation.
     graphics_turn: GraphicsTurn,
+    warm_pipeline_release: WarmPipelineRelease,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -5181,6 +5182,15 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     initialized(&HOST)
 }
 
+/// An unclaimed pipeline was never submitted. Release it outside the worker
+/// queue and completion locks, even when it must wait for a present.
+pub(crate) fn release_warm_pipeline(pipeline: Option<crate::pipeline::host::HostPipeline>) {
+    if let (Some(host), Some(pipeline)) = (host_if_initialized(), pipeline) {
+        // The root signature and stage metadata can drop outside the turn.
+        host.warm_pipeline_release.release(pipeline.pso);
+    }
+}
+
 pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
 }
@@ -6841,13 +6851,14 @@ fn create() -> windows::core::Result<Host> {
             "copy queue: single-list enhanced barrier batching"
         );
         tracing::info!("host device: D3D12 device made");
-        Ok(Host {
+        let mut host = Host {
             device,
             features: DeviceFeatures::new(),
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             graphics_turn: GraphicsTurn::default(),
+            warm_pipeline_release: WarmPipelineRelease(None),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -6870,7 +6881,9 @@ fn create() -> windows::core::Result<Host> {
             graphics_queues,
             bind_spares: std::sync::Arc::new(BindSpares::new()),
             ahead_owner: None,
-        })
+        };
+        host.warm_pipeline_release = WarmPipelineRelease::for_driver(host.nvidia_driver_version());
+        Ok(host)
     }
 }
 
@@ -19216,7 +19229,7 @@ impl Host {
                 { dxgi = started.elapsed(); }
                 hr
             };
-            crate::reflex::present(reflex, call)
+            self.warm_pipeline_release.present(|| crate::reflex::present(reflex, call))
         });
         #[cfg(feature = "diagnostics")]
         tracing::debug!(graphics_turn_us = wait.as_micros(), dxgi_us = dxgi.as_micros(), "present: graphics queue timing");
@@ -29891,12 +29904,12 @@ impl Host {
                     // presenter's lock.
                     let mut present_took = None;
                     let flags = present_flags(p.tearing);
-                    presented(reflex.present(|| {
+                    presented(self.warm_pipeline_release.present(|| reflex.present(|| {
                         let started = crate::cardzones::times().then(std::time::Instant::now);
                         let hr = p.swap_chain.Present(0, flags);
                         present_took = started.map(|started| started.elapsed());
                         hr
-                    }));
+                    })));
                     signalled = match crate::slfg::signal_present_queue(index) {
                         Ok(value) => value,
                         Err(e) => fail(format_args!("the present queue could not signal after presenting ({e})")),
@@ -35783,6 +35796,31 @@ struct GraphicsTurn {
 
 struct ReservedGraphics<'a>(&'a GraphicsTurn);
 
+/// On native NVIDIA 610.74, Present drains completed shader jobs while
+/// holding the driver's manager lock. CShader::FinalRelease takes the job
+/// first, then the manager. Exclude only the unclaimed PSO's destruction
+/// from both present paths. Creation and translation stay parallel.
+///
+/// Reserve after the graphics turn (if any). A releasing worker never
+/// needs the graphics turn, and the dedicated present queue stays independent.
+struct WarmPipelineRelease(Option<GraphicsTurn>);
+
+impl WarmPipelineRelease {
+    fn for_driver(nvidia: Option<u32>) -> Self {
+        Self((nvidia == Some(61_074)).then(GraphicsTurn::default))
+    }
+
+    fn present<R>(&self, call: impl FnOnce() -> R) -> R {
+        let _turn = self.0.as_ref().map(GraphicsTurn::reserve);
+        call()
+    }
+
+    fn release<T>(&self, pipeline: T) {
+        let _turn = self.0.as_ref().map(GraphicsTurn::reserve);
+        drop(pipeline);
+    }
+}
+
 impl GraphicsTurn {
     fn reserve(&self) -> ReservedGraphics<'_> {
         let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
@@ -35833,6 +35871,43 @@ mod graphics_queue_lock_tests {
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn warm_pipeline_release_waits_for_present_on_610_74_only() {
+        use super::{Host, WarmPipelineRelease};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct Pipeline(mpsc::Sender<()>);
+        impl Drop for Pipeline {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        for driver in [None, Some(61_073), Some(61_075)] {
+            assert!(WarmPipelineRelease::for_driver(driver).0.is_none());
+        }
+        let driver = Host::nvidia_driver_version_from_umd(0x0020_0000_0010_0432);
+        let gate = Arc::new(WarmPipelineRelease::for_driver(Some(driver)));
+        let turn = gate.0.as_ref().unwrap();
+        let (released, received) = mpsc::channel();
+        let limit = Duration::from_secs(10);
+        let worker = gate.present(|| {
+            let other = Arc::clone(&gate);
+            let worker = std::thread::spawn(move || other.release(Pipeline(released)));
+            let deadline = Instant::now() + limit;
+            while turn.waiting.load(Ordering::Relaxed) == 0 {
+                assert!(!worker.is_finished(), "the worker released the PSO inside Present");
+                assert!(Instant::now() < deadline, "the worker never reached the release turn");
+                std::thread::yield_now();
+            }
+            assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Empty));
+            worker
+        });
+        received.recv_timeout(limit).unwrap();
+        worker.join().unwrap();
+    }
 
     #[test]
     fn graphics_queue_lock_serializes_graphics_and_present_without_blocking_compute() {
