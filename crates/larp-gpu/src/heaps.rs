@@ -532,6 +532,16 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn try_cut_card<T: Clone, R>(pools: &Mutex<[Pool<T, R>; KINDS]>, len: u64) -> Option<(T, usize, u64)> {
+    let mut pools = match pools.try_lock() {
+        Ok(pools) => pools,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let (heap, number, at, _) = pools[Kind::Card as usize].cut(len)?;
+    Some((heap, number, at))
+}
+
 /// Gate name for upload heaps in `crate::ahead`.
 const UPLOAD_GATE: &str = "heaps of upload memory";
 
@@ -1158,8 +1168,37 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    place_buffer(device, kind, pool, size, state, flags, |len| take(device, kind, len))
+}
+
+/// Places an uninitialized buffer in an existing card heap, without waiting
+/// for the pool lock or growing the pool. A miss leaves allocation to the caller.
+#[track_caller]
+pub(crate) fn card_buffer_if_available(
+    device: &ID3D12Device,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<ID3D12Resource> {
+    place_buffer(device, Kind::Card, pool, size, state, flags, |len| {
+        let (heap, number, at) = try_cut_card(&POOLS, len)?;
+        Some((heap.0, number, at))
+    })
+}
+
+#[track_caller]
+fn place_buffer(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    reserve: impl FnOnce(u64) -> Option<(ID3D12Heap, usize, u64)>,
+) -> Option<ID3D12Resource> {
     let len = piece_len(size)?;
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = reserve(len)?;
     let initial_state = placed_buffer_initial_state(kind, state);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -1299,6 +1338,28 @@ mod tests {
 
     fn test_pools<T>() -> Mutex<[Pool<T>; KINDS]> {
         Mutex::new([const { Pool::new() }; KINDS])
+    }
+
+    #[test]
+    fn reuse_only_card_cut_never_uses_another_kind_or_grows() {
+        let pools = test_pools();
+        let card = Kind::Card as usize;
+        let brief = Kind::Brief as usize;
+        {
+            let mut table = pools.lock().unwrap();
+            table[brief].heaps.push(Some(Heap { heap: 7u8, free: Free::empty_heap(HEAP), ahead: None }));
+        }
+        assert_eq!(try_cut_card(&pools, STEP), None);
+        {
+            let mut table = pools.lock().unwrap();
+            assert!(table[card].heaps.is_empty());
+            table[card].heaps.push(Some(Heap { heap: 9, free: Free::first_taken(HEAP, HEAP - STEP), ahead: None }));
+        }
+        assert_eq!(try_cut_card(&pools, STEP), Some((9, 0, HEAP - STEP)));
+        assert_eq!(try_cut_card(&pools, STEP), None);
+        let table = pools.lock().unwrap();
+        assert_eq!(table[card].heaps.len(), 1);
+        assert!(table[brief].heaps[0].as_ref().unwrap().empty());
     }
 
     #[test]
