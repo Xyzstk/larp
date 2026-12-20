@@ -24,12 +24,31 @@ use crate::resource::{self, HostTexture};
 
 struct TitleTexture(IUnknown, Arc<HostTexture>);
 
+/// Retain real GPU work through synchronous execution of a barrier test.
+pub(crate) fn copy_work(list: &HostList) -> impl Sized {
+    let [src, dst] = std::array::from_fn(|_| TitleTexture::new(
+        DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 1, D3D12_RESOURCE_STATE_COMMON,
+    ));
+    dst.copy_from(list, &src);
+    (src, dst)
+}
+
 impl TitleTexture {
     fn new(
         format: DXGI_FORMAT,
         flags: D3D12_RESOURCE_FLAGS,
         mips: u16,
         initial: D3D12_RESOURCE_STATES,
+    ) -> Self {
+        Self::with_clear(format, flags, mips, initial, None)
+    }
+
+    fn with_clear(
+        format: DXGI_FORMAT,
+        flags: D3D12_RESOURCE_FLAGS,
+        mips: u16,
+        initial: D3D12_RESOURCE_STATES,
+        clear: Option<&D3D12_CLEAR_VALUE>,
     ) -> Self {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -59,7 +78,7 @@ impl TitleTexture {
                 0,
                 from_ref(&desc).cast(),
                 initial.0 as u32,
-                null(),
+                clear.map_or(null(), |value| from_ref(value).cast()),
                 &resource::PAGEABLE_IIDS[0],
                 &mut raw
             ),
@@ -201,6 +220,20 @@ impl<T> Callback<T> {
         Some(Self(queue, cookie, state))
     }
 }
+impl Callback<Mutex<Vec<i32>>> {
+    pub(crate) fn strict(host: &Host) -> Option<Self> {
+        static MESSAGES: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+        MESSAGES.lock().unwrap().clear();
+        Self::register(host, Some(warned), &MESSAGES)
+    }
+
+    pub(crate) fn assert_no_warnings(&self) {
+        let messages = self.2.lock().unwrap().clone();
+        assert!(messages.is_empty(), "D3D12 warning/error IDs: {messages:?}");
+        eprintln!("D3D12 Debug Layer: 0 warnings/errors");
+    }
+}
+
 impl Callback {
     pub(crate) fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
         error.store(-1, Relaxed);
@@ -389,6 +422,69 @@ fn depth_read_layout_on_hardware() {
     // SAFETY: the host retains the device throughout the test.
     unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
     assert!(SEEN.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 adapter and native compute, run in isolation"]
+fn native_compute_texture_copyback() {
+    let Some(host) = host() else {
+        eprintln!("SKIPPED: no D3D12 host");
+        return;
+    };
+    if matches!(crate::host::host_vendor(), 0 | 0x1414) || crate::queues::compute_type() != crate::queues::COMPUTE_TYPE {
+        eprintln!("SKIPPED: no native hardware compute route");
+        return;
+    }
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    let debug = Callback::strict(host);
+    assert!(!crate::host::d3d12_debug_on() || debug.is_some());
+    let colour = [0.0, 1.0, 0.0, 1.0];
+    let clear = D3D12_CLEAR_VALUE {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Anonymous: D3D12_CLEAR_VALUE_0 { Color: colour },
+    };
+    let [src, dst] = std::array::from_fn(|_| TitleTexture::with_clear(
+        DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1, D3D12_RESOURCE_STATE_COMMON, Some(&clear),
+    ));
+    let bytes = buffers::texture_buffer(dst.guest() as usize, buffers::Case::ReadMap).unwrap();
+    let mut direct = host.new_list().unwrap();
+    direct.mark_title();
+    let target = D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32;
+    title_transition(&direct, src.guest() as usize, u32::MAX, 0, target);
+    direct.uses(src.guest(), &src.1, target);
+    let rtv = host.rtv(0, Some(&src.1.texture), None);
+    // SAFETY: the live RTV names src in render-target layout on an open DIRECT list.
+    unsafe { direct.list.ClearRenderTargetView(rtv, &colour, None) };
+    title_transition(&direct, src.guest() as usize, u32::MAX, target, 0);
+    let mut compute = host.counted_list(true, crate::allocators::COMPUTE).unwrap();
+    compute.mark_title();
+    assert_eq!(compute.shader_read_state(), 0x40);
+    // A handle stays in the DIRECT producer's read superset. A twin
+    // transitions from UAV to compute SRV and back again at close.
+    let resting = [crate::texevents::shader_read(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS].map(|state| {
+        let texture = TitleTexture::new(
+            DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 1, D3D12_RESOURCE_STATE_COMMON,
+        );
+        // SAFETY: the live texture starts in COMMON, the legacy interop
+        // point. The open DIRECT producer establishes its resting state.
+        unsafe { direct.list.ResourceBarrier(&[transition(&texture.1.texture, D3D12_RESOURCE_STATE_COMMON, state)]) };
+        let own = resource::copyback_tests::resting_texture(texture.1.texture.clone(), state.0 as u32);
+        compute.uses(texture.guest(), &own, compute.shader_read_state());
+        (texture, own)
+    });
+    direct.close();
+    compute.uses(src.guest(), &src.1, compute.shader_read_state());
+    dst.copy_from(&compute, &src);
+    compute.close();
+    host.execute(&[&direct, &compute]);
+    drop(resting);
+    // SAFETY: synchronous execution has completed and the readback remains mapped.
+    assert_eq!(unsafe { (bytes as *const [u8; 4]).read() }, [0, 255, 0, 255]);
+    // SAFETY: the host retains the device throughout the test.
+    unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    if let Some(callback) = debug {
+        callback.assert_no_warnings();
+    }
 }
 
 #[test]

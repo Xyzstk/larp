@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use super::{
     ALLOCATOR_IIDS, LIST_FUNCTIONS, LIST_IIDS, List, NEWER_LIST_FUNCTIONS, Object, PAGEABLE_IIDS,
-    S_OK, This, Written, close, create_allocator, defer_write, new_list,
+    S_OK, This, Written, create_allocator, defer_write, new_list,
 };
 use crate::host::wait_test_support::{QueueGate, adapter_name, line_test_lock, queue_state};
 use crate::host::{Host, host, late};
@@ -149,22 +149,26 @@ fn list(kind: u32, newer: bool) -> GuestObject {
         new_list(kind, allocator.0, null(), &LIST_IIDS[0], &mut result),
         S_OK
     );
-    // SAFETY: new_list returned a live List owned by this test; it selects
-    // the guest interface before the object is shared with any other caller.
+    let front = super::thin::is_front(result);
+    // SAFETY: the test exclusively owns the newly created list.
     unsafe {
-        (*result.cast_mut().cast::<List>()).object = Object::new(if newer {
+        (*result.cast_mut().cast::<List>()).object = Object::new(if front {
+            if newer { &super::NEWER_THIN_FUNCTIONS } else { &super::THIN_FUNCTIONS }
+        } else if newer {
             &NEWER_LIST_FUNCTIONS
         } else {
             &LIST_FUNCTIONS
         });
     }
     crate::object::add_ref(result);
-    assert!(super::host_list(result).is_some());
+    assert_eq!(super::host_for_barriers(result).is_some(), !front);
     GuestObject(result)
 }
 
 fn submit(queue: &GuestObject, list: &GuestObject) {
-    assert_eq!(close(list.0), S_OK);
+    // SAFETY: the live list's slot 9 is Close on both guest interfaces.
+    let close_list: extern "system" fn(This) -> i32 = unsafe { transmute(list.slot(9)) };
+    assert_eq!(close_list(list.0), S_OK);
     // SAFETY: queue is a live command queue; slot 10 is ExecuteCommandLists
     // in its vtable, and the function signature matches that method.
     let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(queue.slot(10)) };
@@ -378,6 +382,8 @@ fn wait32_mask_on_guest_queues() {
         println!("skipping: no D3D12 device with enhanced barriers");
         return;
     };
+    let debug = crate::barriers::scope_hardware_test::Callback::strict(host);
+    assert!(!crate::host::d3d12_debug_on() || debug.is_some());
     println!("D3D12 adapter: {}", adapter_name(host));
     assert!(late(), "test requires deferred submissions");
     assert_eq!(
@@ -432,6 +438,9 @@ fn wait32_mask_on_guest_queues() {
         before,
         "zero mask with a nonzero reference",
     );
+    if let Some(callback) = debug {
+        callback.assert_no_warnings();
+    }
 }
 
 #[test]

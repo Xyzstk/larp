@@ -5110,6 +5110,11 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        // A compute list has no fixed-function state to restore, including
+        // the empty OM binding normally emitted after a cut.
+        if list.compute_list {
+            return;
+        }
         if self.targets_set {
             self.targets_viewed(list, false);
         } else {
@@ -10359,8 +10364,7 @@ fn readable(
                 // reads the memory as it is.
                 let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
                 if !written_here {
-                    const SHADER_READ: u32 = 0x40 | 0x80;
-                    list.uses(this, copy, SHADER_READ);
+                    list.uses(this, copy, list.shader_read_state());
                 }
                 // Read again in the list, the note stands until a texture
                 // of the list is written: but a view placed by the title,

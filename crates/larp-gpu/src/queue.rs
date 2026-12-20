@@ -885,7 +885,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
-        let lists = if crate::list::thin_on() {
+        let lists = if crate::list::thin_on()
+            || (crate::queues::compute_type() == crate::queues::COMPUTE_TYPE
+                && lists.iter().any(|&l| crate::list::kind_of(l) == Some(2)))
+        {
             made = crate::list::thin_submitted(lists);
             &made[..]
         } else {

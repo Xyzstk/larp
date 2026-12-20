@@ -320,6 +320,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
 | `LARP_DSTORAGE_CACHE_GB` | integer GB | `256` direct launch; `64` via `linux/run.sh` | Maximum size of the persistent decoded DirectStorage cache. `0` disables storing entries. Invalid values use `256` GB; when unset, the Linux launcher supplies `64` GB before the process starts. |
 | `LARP_IME_DETACH` | `0` to disable | on | Detaches the Windows IME context from the game window so CJK candidate UI does not intercept gameplay keys. Only `0` opts out. |
 | `LARP_ONE_QUEUE` | `0` / `1` (switch) | `0` (off) | Set `1` to run title compute submissions on the graphics host queue in submission order. |
+| `LARP_NATIVE_COMPUTE_QUEUE` | `0` / `1` (switch) | `0` (off) | Use a native COMPUTE queue for compatible lists with DIRECT fallback. `LARP_ONE_QUEUE=1` takes precedence. Enable by default and remove after validation on Windows NVIDIA, Windows AMD and Linux/Proton. |
 | `LARP_MVFG_OFF` | comma-separated `nogap`, `noedge`, `noshade`, `nocore`, `noboth`, `nofringe`, `mvflip` | unset | Disables the named MVFG rules for comparison. Names are case-sensitive; unknown names are ignored. |
 | `LARP_DLSS_JITTER` | `negate` (case-insensitive) | unset | Negates the jitter supplied to DLSS. Other values are ignored and logged. |
 | `LARP_VIEW_LIMIT` | unsigned 32-bit slot index | unset | Used only by `larp.exe translate`: simulates a host with its view heap capped at this null-slot index. It has no effect on normal game runs. |

@@ -61,7 +61,7 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -69,14 +69,39 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The separate host queue for compute submissions when routing is split.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// Native engine for independent compute submissions.
+pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+
+// Enable by default and remove after Windows NVIDIA, Windows AMD and Proton validation.
+const NATIVE: &str = "LARP_NATIVE_COMPUTE_QUEUE";
+
+fn selected_type(shared: bool, native: Option<bool>) -> D3D12_COMMAND_LIST_TYPE {
+    if shared || native != Some(true) { D3D12_COMMAND_LIST_TYPE_DIRECT } else { COMPUTE_TYPE }
+}
+
+/// The type used both to create the second queue and to select its lists.
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    static KIND: std::sync::OnceLock<D3D12_COMMAND_LIST_TYPE> = std::sync::OnceLock::new();
+    *KIND.get_or_init(|| selected_type(one(), larp_core::switch::asked(NATIVE)))
+}
+
+/// Physical queue capable of executing a closed host list.
+pub(crate) fn physical(logical: usize, compute: bool, native: bool) -> usize {
+    if !native { logical } else if compute { COMPUTE } else { GRAPHICS }
+}
+
+/// Bridge changes of physical queue on the logical submission's timeline.
+pub(crate) fn handoff(
+    current: &mut usize,
+    next: usize,
+    signal: impl FnOnce(usize) -> u64,
+    wait: impl FnOnce(usize, u64),
+) {
+    if *current != next {
+        wait(next, signal(*current));
+        *current = next;
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -102,11 +127,11 @@ fn one() -> bool {
 /// Report the selected submission route when the host creates its queues.
 pub(crate) fn log_routing() {
     if one() {
-        tracing::info!("host queues: graphics and compute share the graphics queue (LARP_ONE_QUEUE opt-in)");
-    } else if COMPUTE_TYPE == D3D12_COMMAND_LIST_TYPE_DIRECT {
+        tracing::info!("host queues: graphics and compute share the DIRECT graphics queue (LARP_ONE_QUEUE opt-in)");
+    } else if compute_type() == D3D12_COMMAND_LIST_TYPE_DIRECT {
         tracing::info!("host queues: compute uses a second DIRECT queue");
     } else {
-        tracing::info!("host queues: compute uses a separate queue");
+        tracing::info!("host queues: compute uses a COMPUTE queue with DIRECT fallback");
     }
 }
 
@@ -463,6 +488,71 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run alone with cargo test -p larp-gpu --lib native_compute_submission -- --ignored --nocapture
+    #[test]
+    #[ignore = "requires a compatible D3D12 hardware device"]
+    fn native_compute_submission() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("SKIPPED: no compatible D3D12 device");
+            return;
+        };
+        if matches!(crate::host::host_vendor(), 0 | 0x1414) || compute_type() != COMPUTE_TYPE {
+            eprintln!("SKIPPED: software or unknown adapter, or native compute disabled");
+            return;
+        }
+        let debug = crate::barriers::scope_hardware_test::Callback::strict(host);
+        if crate::host::d3d12_debug_on() {
+            assert!(debug.is_some(), "D3D12 Debug Layer unavailable");
+        }
+        let compute = host.counted_list(true, crate::allocators::COMPUTE).expect("compute list");
+        assert!(compute.compute_list && !compute.is_direct);
+        crate::barriers::sync_on(&compute.list).expect("compute enhanced barrier");
+        let _compute_work = crate::barriers::scope_hardware_test::copy_work(&compute);
+        compute.close();
+        let direct = host.new_list().expect("direct fallback");
+        crate::barriers::sync_on(&direct.list).expect("direct enhanced barrier");
+        let _direct_work = crate::barriers::scope_hardware_test::copy_work(&direct);
+        direct.close();
+        host.execute(&[&compute, &direct]);
+        // SAFETY: the synchronous submission has returned and the device is live.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("submission completed");
+        if let Some(callback) = &debug {
+            callback.assert_no_warnings();
+        }
+    }
+
+    #[test]
+    fn compute_route_and_graphics_fallback() {
+        let select = |v: Option<&str>| selected_type(false, larp_core::switch::asked_in(NATIVE, v.map(AsRef::as_ref)));
+        assert_eq!(select(None), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(select(Some("0")), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(select(Some("1")), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        assert_eq!(selected_type(true, Some(true)), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(physical(COMPUTE, false, true), GRAPHICS);
+        assert_eq!(physical(COMPUTE, true, true), COMPUTE);
+        assert_eq!(physical(COMPUTE, false, false), COMPUTE);
+    }
+
+    #[test]
+    fn mixed_lists_return_to_the_logical_fence() {
+        for (one, native, expected) in [
+            ("0", "0", vec![]),
+            ("1", "1", vec![]),
+            ("0", "1", vec![(GRAPHICS, 11), (COMPUTE, 10)]),
+        ] {
+            let shared = parse_one_queue(Some(one.as_ref()));
+            let enabled = selected_type(shared, larp_core::switch::asked_in(NATIVE, Some(native.as_ref()))) == COMPUTE_TYPE;
+            let logical = for_kind_with(2, shared);
+            let mut current = logical;
+            let mut waits = Vec::new();
+            for next in [physical(logical, enabled, enabled), physical(logical, false, enabled), logical] {
+                handoff(&mut current, next, |q| 10 + q as u64, |q, value| waits.push((q, value)));
+            }
+            assert_eq!(waits, expected);
+            assert_eq!(current, logical);
+        }
+    }
 
     #[test]
     fn one_queue_defaults_to_off() {

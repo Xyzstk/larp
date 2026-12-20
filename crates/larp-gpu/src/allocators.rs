@@ -86,7 +86,14 @@ fn per_list() -> bool {
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+/// Allocators and lists for the asynchronous compute engine.
+pub(crate) const COMPUTE: usize = 2;
+/// Native types indexed by allocator pool.
+pub(crate) const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
+    D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE,
+];
 
 /// The most reset allocators of one kind a thread's [`Home`] keeps for its
 /// later lists; one given back past that is dropped ([`home_keeps`]). Above
@@ -106,12 +113,12 @@ fn home_keeps(kept: usize, keep_all: bool) -> bool {
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 2]>,
+    by_kind: Mutex<[Vec<T>; KINDS.len()]>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { by_kind: Mutex::new([const { Vec::new() }; KINDS.len()]) }
     }
 
     /// Keeps `item` for a later [`Home::pop`] if [`home_keeps`] lets it, else
@@ -136,7 +143,7 @@ impl<T> Home<T> {
 
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
+        let mut drained = Vec::with_capacity(by_kind.iter().map(Vec::len).sum());
         for q in &mut *by_kind {
             free_count.fetch_sub(q.len(), Relaxed);
             drained.append(q);
@@ -245,7 +252,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind, and its affine free pool.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; KINDS.len()],
     home: Option<Arc<Home<Arc<Pooled>>>>,
 }
 
@@ -261,6 +268,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::{COPY, DIRECT, HOME_MOST, Home, drain_preserving_capacity, home_keeps};
+
+    #[test]
+    fn compute_allocators_have_their_own_pool() {
+        assert_eq!(super::KINDS[super::COMPUTE], super::D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        let count = AtomicUsize::new(0);
+        let home = Home::new();
+        assert_eq!(home.keep(super::COMPUTE, 42, false, &count), None);
+        assert_eq!(home.pop(DIRECT, &count), None);
+        assert_eq!(home.pop(COPY, &count), None);
+        assert_eq!(home.drain_all(&count), [42]);
+        assert_eq!(count.load(Relaxed), 0);
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -398,7 +417,7 @@ impl Drop for Taken {
 
 thread_local! {
     static TAKEN: RefCell<Taken> = const {
-        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None })
+        RefCell::new(Taken { frame: 0, by_kind: [const { Vec::new() }; KINDS.len()], home: None })
     };
 }
 

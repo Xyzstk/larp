@@ -4438,6 +4438,18 @@ pub(crate) mod copyback_tests {
         unsafe { ID3D12Resource::from_raw(raw.cast_mut().cast()) }
     }
 
+    /// Wrap a test resource already in its legacy resting state.
+    pub(crate) fn resting_texture(texture: ID3D12Resource, rest: u32) -> Arc<HostTexture> {
+        Arc::new(HostTexture::own(texture, rest))
+    }
+
+    pub(crate) fn mock_resting_texture(rest: u32, flags: u32) -> Arc<HostTexture> {
+        let mut t = Arc::try_unwrap(host_texture()).ok().expect("unique mock HostTexture");
+        t.rest = Some(rest);
+        t.flags = flags;
+        Arc::new(t)
+    }
+
     pub(crate) fn host_texture() -> Arc<HostTexture> {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Arc::new(HostTexture {

@@ -255,13 +255,15 @@ pub(crate) fn behind(
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
+    let mut compatible = last.compute_list;
     let mut to = Vec::new();
     let mut from = Vec::new();
     for (i, Back(_, copy, _)) in kept.iter().enumerate() {
         if !first_pointer(&kept, i, |Back(_, copy, _)| Arc::as_ptr(copy) as usize) {
             continue;
         }
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        let (there, back, compute) = crate::barriers::bracket_for_queue(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        compatible &= compute;
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }
@@ -272,7 +274,8 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
-    let list = last.record_behind(|list| {
+    compatible = compatible && to.iter().chain(&from).all(crate::barriers::compute_copy);
+    let list = last.record_behind(compatible, |list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
         buffers::record(list, &kept);
@@ -409,6 +412,18 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod source_dedup_tests {
+    #[test]
+    fn copy_source_without_barriers_still_checks_the_queue() {
+        use crate::barriers::{ACCESS_COPY_SOURCE, WHOLE, bracket_for_queue};
+        let texture = crate::resource::copyback_tests::host_texture();
+        for layout in [18, 19, 22, 0, 1, 7] {
+            texture.stated(WHOLE, layout);
+            let (to, from, compute) = bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
+            assert!(to.is_empty() && from.is_empty());
+            assert_eq!(compute, layout < 18, "layout {layout}");
+        }
+    }
+
     use super::first_pointer;
     use std::sync::Arc;
 

@@ -1,6 +1,6 @@
-//! List calls that only write down their arguments when `LARP_DEFER_LISTS`
-//! is enabled (opt-in);
-//! what they mean is worked out by threads of ours, beside the title's.
+//! Buffered list calls. Native compute uses the first chunk to choose a
+//! legal list type before Reset. LARP_DEFER_LISTS additionally enables
+//! background translation for all lists.
 //!
 //! Why: the title's render workers spend most of their time inside our
 //! translation of its list calls. An xperf at a heavy spot (12/07,
@@ -63,6 +63,13 @@ fn chunk() -> usize {
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
 /// more share the last.
 const MOST_THREADS: usize = 32;
+
+/// Buffer compute calls until their first chunk can be classified. Keep
+/// translation on the caller unless deferred translation was requested.
+pub(super) fn native_compute(kind: u32) -> bool {
+    kind == 2 && crate::queues::compute_type() == crate::queues::COMPUTE_TYPE
+        && crate::host::late() && crate::host::host().is_some()
+}
 
 /// Whether list calls are only written down when `LARP_DEFER_LISTS` is
 /// enabled (with a host device).
@@ -269,7 +276,9 @@ impl Front {
         };
         // (Else a thread, of ours or the title's, is on it and takes this
         // chunk too, in order.)
-        if schedule {
+        if schedule && recording.kind == 2 && !asked() && !holding() {
+            recording.run_guarded();
+        } else if schedule {
             held(&READY).push_back(recording.clone());
             WORK.notify_one();
         }
@@ -338,7 +347,7 @@ static WORK: Condvar = Condvar::new();
 
 
 /// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static BACKS: [Mutex<Vec<usize>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
 
 /// An AddRef'd COM interface retained by a deferred recording.
 struct ComHold(This);
@@ -535,7 +544,7 @@ impl Recording {
     /// Translates what there is.
     fn run(self: &Arc<Self>) {
         loop {
-            let (chunk, back) = {
+            let (chunk, mut back, compute) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
@@ -545,15 +554,30 @@ impl Recording {
                 inner.queued -= chunk.len();
                 // Room for a writer waiting ([`Self::keep_up`]) while this one translates.
                 self.moved.notify_all();
+                let mut compute = false;
                 if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                    compute = native_compute(self.kind) && compute_stream(&chunk);
+                    inner.back = back_list(self.kind, compute) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.back as This, compute)
             };
             // (A global table is read under [`reading`], at each draw.)
             let translating = held(&self.translating);
             let translating_for = TranslatingFor::set(&self.abandoned);
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (_calls, mut closed) = translate_with(back, &chunk, &self.abandoned, !compute);
+            if compute {
+                if super::compute_fallback(back) {
+                    let old = back;
+                    let direct = back_list(self.kind, false);
+                    held(&self.inner).back = direct as usize;
+                    super::discard_back(old, closed);
+                    return_back(old as usize);
+                    back = direct;
+                    (_, closed) = translate_with(back, &chunk, &self.abandoned, true);
+                } else {
+                    take_uploads(back, &chunk);
+                }
+            }
             drop(translating_for);
             #[cfg(test)]
             let_go_tests::translated(&self.abandoned);
@@ -594,30 +618,34 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
-            // One without a host side (none could be made, or a test's) is not handed out again.
-            // SAFETY: a list of ours nobody uses.
-            let usable = unsafe { (*(inner.back as *const List)).host.is_some() };
-            let keep = usable && {
-                let mut backs = held(&BACKS);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
-            };
-            if !keep {
-                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
-            }
+            return_back(inner.back);
         }
     }
 }
 
+fn return_back(back: usize) {
+    const BACKS_MOST: usize = 256;
+    // One without a host side (none could be made, or a test's) is not handed out again.
+    // SAFETY: a list of ours nobody uses.
+    let host = unsafe { &(*(back as *const List)).host };
+    let keep = host.as_ref().is_some_and(|h| {
+        let mut backs = held(&BACKS[usize::from(h.compute_list)]);
+        (backs.len() < BACKS_MOST).then(|| backs.push(back)).is_some()
+    });
+    if !keep {
+        // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
+        unsafe { drop(Box::from_raw(back as *mut List)) };
+    }
+}
+
 /// A list of ours, closed (opened by its stream's first call, a reset).
-fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+fn back_list(kind: u32, compute: bool) -> This {
+    if let Some(back) = held(&BACKS[usize::from(compute)]).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    Box::into_raw(super::back_list_boxed(kind)).cast_const().cast()
+    Box::into_raw(super::back_list_boxed(kind, compute)).cast_const().cast()
 }
 
 thread_local! {
@@ -1026,6 +1054,107 @@ const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
+// A list cannot change type after Reset. Only a complete recording can
+// prove that a later chunk or external call will not require graphics.
+// Texture barriers can expand to depth-twin draws and clears. Indirect
+// signatures, queries and foreign passes can also need DIRECT.
+fn compute_stream(mut words: &[u64]) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::passrec::on() {
+        return false;
+    }
+    while let Some((&header, rest)) = words.split_first() {
+        let Some((args, remaining)) = rest.split_at_checked((header >> 16) as usize) else { return false };
+        words = remaining;
+        match header & 0xffff {
+            CLOSE => return words.is_empty(),
+            RESET | UPLOAD | HEAPS | COMPUTE_CONSTANTS => {}
+            TABLE | ROOT_VIEW if args.first().is_some_and(|v| v & 1 != 0) => {}
+            BARRIER_GROUPS if compute_groups(args) => {}
+            op if [Plain::COMPUTE_CONSTANT, Plain::COMPUTE_VIEW, Plain::SET_PIPELINE,
+                Plain::DISPATCH, Plain::DISPATCH_X, Plain::WRITE32, Plain::WRITE64,
+                Plain::WAIT_VALUE, Plain::WAIT_VALUE64, Plain::SYNC_CACHE, Plain::SYNC_WAIT]
+                .into_iter().any(|plain| plain as u64 == op) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+// The packed stream stores a group's sync and access pairs as two words.
+fn compute_groups(args: &[u64]) -> bool {
+    let [n, 1, rest @ ..] = args else { return false };
+    let Some((headers, mut records)) = rest.split_at_checked(*n as usize) else { return false };
+    for &header in headers {
+        let kind = header as u32;
+        let Some((bytes, _)) = record_layout(kind) else { return false };
+        for _ in 0..(header >> 32) {
+            let Some((record, tail)) = records.split_at_checked(bytes.div_ceil(8)) else { return false };
+            if !crate::barriers::compute_record(kind, record) {
+                return false;
+            }
+            records = tail;
+        }
+    }
+    records.is_empty()
+}
+
+#[test]
+fn compute_requires_a_complete_graphics_free_recording() {
+    let dispatch = Plain::DISPATCH as u64;
+    assert!(compute_stream(&[RESET | 1 << 16, 0, dispatch | 3 << 16, 1, 1, 1, CLOSE]));
+    assert!(!compute_stream(&[RESET, dispatch]));
+    for op in [TARGETS, CLEAR_DSV, CLEAR_RTV, Plain::DRAW as u64, Plain::BEGIN_QUERY as u64,
+        Plain::EXECUTE_INDIRECT as u64, BARRIER] {
+        assert!(!compute_stream(&[RESET, dispatch, op, CLOSE]));
+    }
+    assert!(compute_groups(&[1, 1, 1 << 32, 0x80_0000_0080, 0]));
+    assert!(!compute_groups(&[1, 1, 1 << 32, 0x40_0000_0080, 0]));
+    assert!(compute_groups(&[1, 1, (1 << 32) | 2, 0x80_0000_0080, 0, 0, 0, 0]));
+    assert!(!compute_groups(&[1, 1, (1 << 32) | 1, 0x80_0000_0080, 0, 2, 0, 0, 0, 0, 0]));
+}
+
+/// Run alone with cargo test -p larp-gpu --lib native_compute_stream -- --ignored --nocapture
+#[test]
+#[ignore = "requires a compatible D3D12 hardware device"]
+fn native_compute_stream() {
+    if !native_compute(2) || matches!(crate::host::host_vendor(), 0 | 0x1414) {
+        eprintln!("SKIPPED: no native compute hardware route");
+        return;
+    }
+    let host = crate::host::host().expect("native route has a host");
+    let debug = crate::barriers::scope_hardware_test::Callback::strict(host);
+    if crate::host::d3d12_debug_on() {
+        assert!(debug.is_some(), "D3D12 Debug Layer unavailable");
+    }
+    // Run each route twice so that resetting a pooled back is covered too.
+    for fallback in [false, true, false, true] {
+        let mut list = super::boxed(2, std::ptr::null(), super::Made::Front);
+        let this = std::ptr::from_mut(&mut *list).cast_const().cast();
+        list.thin.begin(2, std::ptr::null());
+        if fallback {
+            // Fixed-function state is sufficient to require DIRECT.
+            topology(this, 4);
+        }
+        sync_wait(this, 0, 0, 0, 0);
+        list_close(this);
+        let translated = submitted(&[this]);
+        let runs = super::host_lists_of(translated[0]);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].compute_list, !fallback);
+        // Give the stream's global barrier a real copy to synchronize.
+        let work = host.counted_list(true, super::native_kind(!fallback)).unwrap();
+        let _textures = crate::barriers::scope_hardware_test::copy_work(&work);
+        work.close();
+        host.execute(&[&work, runs[0]]);
+        // SAFETY: the synchronous submission has completed on this live device.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("submission completed");
+        if let Some(callback) = &debug {
+            callback.assert_no_warnings();
+        }
+    }
+}
+
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
     if items.is_null() || count == 0 {
@@ -1419,10 +1548,28 @@ extern "system" fn copy_texture_region_x(
 // ---------------------------------------------------------------------------
 // The calls made of the words.
 
+/// Moves the `UPLOAD` blocks borrowed during a speculative compute pass
+/// onto `list` once that pass succeeds without falling back to DIRECT.
+fn take_uploads(list: This, words: &[u64]) {
+    // SAFETY: a back list owned exclusively by this translating thread.
+    let back = unsafe { &mut *list.cast_mut().cast::<List>() };
+    let mut uploads = back.uploads.lock().unwrap_or_else(|e| e.into_inner());
+    let before = uploads.len();
+    keep_uploads(words, &mut uploads);
+    if uploads.len() > before {
+        back.has_uploads.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
+#[cfg(test)]
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    translate_with(list, stream, abandoned, true)
+}
+
+fn translate_with(list: This, stream: &[u64], abandoned: &AtomicBool, consume_uploads: bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     #[cfg(test)]
@@ -1436,115 +1583,127 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         // rewrite's locks), gets its list back as soon as it may.
         skip = skip || abandoned.load(Acquire);
         if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let Upload(block, place, size) = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: a list of ours, which this thread translates.
-            let back = unsafe { &mut *list.cast_mut().cast::<List>() };
-            back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-            back.has_uploads.store(true, std::sync::atomic::Ordering::Relaxed);
-            if back.host.is_some() && !skip {
-                back.state.with(|state| state.upload_block(place, size));
+            if consume_uploads {
+                // SAFETY: made by `allocate_upload`, named once.
+                let Upload(block, place, size) = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+                // SAFETY: a list of ours, which this thread translates.
+                let back = unsafe { &mut *list.cast_mut().cast::<List>() };
+                back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+                back.has_uploads.store(true, std::sync::atomic::Ordering::Relaxed);
+                if back.host.is_some() && !skip {
+                    back.state.with(|state| state.upload_block(place, size));
+                }
+            } else {
+                // SAFETY: borrowed for the speculative pass; owned until `take_uploads`
+                // or a DIRECT replay consumes it once.
+                let Upload(_, place, size) = unsafe { &*(w[0] as *const Upload) };
+                let back = unsafe { &mut *list.cast_mut().cast::<List>() };
+                if back.host.is_some() && !skip {
+                    back.state.with(|state| state.upload_block(*place, *size));
+                }
             }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if run_plain(op, list, w) {
-            continue;
-        }
-        let n = w.first().map_or(0, |&n| n as usize);
-        match op {
-            RESET => super::reset_list(list, w[0] as This),
-            CLOSE => {
-                super::close(list);
-                closed = true;
-            }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
-            }
-            BARRIER_GROUPS => {
-                let carried = w.get(1) == Some(&1);
-                if !carried || n > MOST_GROUPS as usize {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
-                    continue;
+        if !run_plain(op, list, w) {
+            let n = w.first().map_or(0, |&n| n as usize);
+            match op {
+                RESET => super::reset_list(list, w[0] as This),
+                CLOSE => {
+                    super::close(list);
+                    closed = true;
                 }
-                let mut groups = [const { std::mem::MaybeUninit::<Group>::uninit() }; MOST_GROUPS as usize];
-                let mut from = 2 + n;
-                for k in 0..n {
-                    let head = w[2 + k];
-                    let (kind, count) = (head as u32, (head >> 32) as u32);
-                    let bytes = record_layout(kind).map_or(0, |(size, _)| size) * count as usize;
-                    groups[k].write(Group { kind, count, records: at(w, from, bytes) });
-                    from += bytes.div_ceil(8);
+                BARRIER => {
+                    super::barrier(list, n as u32, at_or(w, 1));
                 }
-                // SAFETY: the first `n` entries were initialized above.
-                super::barrier_groups(list, n as u32, groups.as_ptr().cast());
-            }
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            TABLE => {
-                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
-                let (handle, layout) = (w[1], noted.then_some(w[2]));
-                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
-            }
-            ROOT_VIEW => {
-                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
-                let (address, size) = (w[1], w[2]);
-                with_state(list, |_, s| s.set_view(compute, slot, address, size));
-            }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-            VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
+                BARRIER_GROUPS => {
+                    let carried = w.get(1) == Some(&1);
+                    if !carried || n > MOST_GROUPS as usize {
+                        super::barrier_groups(list, n as u32, std::ptr::null());
+                    } else {
+                        let mut groups = [const { std::mem::MaybeUninit::<Group>::uninit() }; MOST_GROUPS as usize];
+                        let mut from = 2 + n;
+                        for k in 0..n {
+                            let head = w[2 + k];
+                            let (kind, count) = (head as u32, (head >> 32) as u32);
+                            let bytes = record_layout(kind).map_or(0, |(size, _)| size) * count as usize;
+                            groups[k].write(Group { kind, count, records: at(w, from, bytes) });
+                            from += bytes.div_ceil(8);
+                        }
+                        // SAFETY: the first `n` entries were initialized above.
+                        super::barrier_groups(list, n as u32, groups.as_ptr().cast());
                     }
                 }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
+                SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+                BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+                HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+                COMPUTE_CONSTANTS => {
+                    state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                }
+                GRAPHICS_CONSTANTS => {
+                    state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                }
+                TABLE => {
+                    let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
+                    let (handle, layout) = (w[1], noted.then_some(w[2]));
+                    with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
+                }
+                ROOT_VIEW => {
+                    let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
+                    let (address, size) = (w[1], w[2]);
+                    with_state(list, |_, s| s.set_view(compute, slot, address, size));
+                }
+                INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+                VERTEX_BUFFERS => {
+                    let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
+                    state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+                }
+                TARGETS => {
+                    let mut handles = [0u64; 8];
+                    let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                    for (k, h) in handles.iter_mut().enumerate().take(n) {
+                        if w[1] >> k & 1 != 0 {
+                            *h = place(k);
+                        }
+                    }
+                    let depth = if w[2] != 0 { place(n) } else { 0 };
+                    state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                }
+                CLEAR_RTV => {
+                    super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
+                }
+                CLEAR_DSV => {
+                    super::clear_dsv(
+                        list,
+                        w[3..].as_ptr() as u64,
+                        w[1] as u32,
+                        Word::unword(w[2]),
+                        (w[1] >> 32) as u8,
+                        n as u32,
+                        at(w, 3 + RECORD, n),
+                    );
+                }
+                COPY_TEXTURE => {
+                    let step = size_of::<CopyLocation>().div_ceil(8);
+                    let boxed = (w[1] >> 32) as usize;
+                    super::copy_texture_region(
+                        list,
+                        at_or(w, 2),
+                        w[0] as u32,
+                        (w[0] >> 32) as u32,
+                        w[1] as u32,
+                        at_or(w, 2 + step),
+                        at(w, 2 + 2 * step, boxed),
+                    );
+                }
+                _ => {}
             }
-            CLEAR_RTV => {
-                super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
-            }
-            CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
-            }
-            COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
-            _ => {}
+        }
+        if !consume_uploads && super::compute_fallback(list) {
+            break;
         }
     }
     (calls, closed)
@@ -2059,6 +2218,45 @@ mod let_go_tests {
         drop(front);
     }
 
+    #[test]
+    fn closing_compute_with_a_rewritten_dispatch_table_defers_translation() {
+        let _pausing = held(&PAUSING);
+        const INDEX: u32 = 125;
+        let mut front = Front::default();
+        let recording = Arc::new(Recording::new(2));
+        held(&recording.inner).back = hostless_back() as usize;
+        front.recording = Some(recording.clone());
+        let rewrite = Rewriting::begin();
+        table_writing(INDEX);
+        front.put(TABLE, &[1, u64::from(INDEX), 0]);
+        front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        front.close();
+        assert!(recording.claim(), "close must leave the dispatch for a translator");
+        assert!(!recording.done());
+        // A hostless back has no shader reflection. Model the dispatch's
+        // persistent read from the table binding in the queued chunk.
+        let (blocked_tx, blocked) = channel();
+        let (done_tx, done) = channel();
+        let worker = std::thread::spawn(move || {
+            let index = {
+                let inner = held(&recording.inner);
+                let words = &inner.chunks[0];
+                assert_eq!(words[0] & 0xffff, TABLE);
+                assert_eq!(words[4] & 0xffff, Plain::DISPATCH as u64);
+                words[2] as u32
+            };
+            let lock = table_lock(index);
+            blocked_tx.send(lock.try_read().is_err()).unwrap();
+            let _read = read_or_let_go(lock).expect("rewrite released the table");
+            recording.run();
+            done_tx.send(recording.done()).unwrap();
+        });
+        assert!(blocked.recv_timeout(Duration::from_secs(30)).unwrap());
+        drop(rewrite);
+        assert!(done.recv_timeout(Duration::from_secs(30)).unwrap());
+        worker.join().unwrap();
+    }
+
     /// A rewrite holding a table hands nothing over, as a thread of ours
     /// stopped at that table makes no room: two legacy barrier calls bigger
     /// than the backlog are written down at once, in calls of at most
@@ -2280,6 +2478,68 @@ mod upload_tests {
         assert_eq!(back.uploads.get_mut().unwrap().len(), 1);
         assert!(*back.has_uploads.get_mut(), "reset_list clears uploads only when this is set");
     }
+
+    #[test]
+    fn compute_fallback_replays_chunk_on_direct_and_consumes_uploads_once() {
+        // 1. Speculative pass hits compute fallback: upload stays borrowed,
+        //    loop breaks before CLOSE, discard_back clears the flag, and
+        //    replaying on DIRECT consumes the upload once and closes.
+        let (mut compute_host, _compute_log) = crate::host::pix_test_support::mock_host_list();
+        compute_host.compute_list = true;
+        let tex = crate::resource::copyback_tests::mock_resting_texture(0x8C0, 0x4);
+        let mut compute_back = super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), Some(compute_host));
+        let compute_this: This = std::ptr::from_mut::<List>(&mut *compute_back).cast();
+        let upload = Box::into_raw(Box::new(super::Upload(vec![0; 64], 0, 64)));
+        let stream = [
+            super::UPLOAD | 1 << 16,
+            upload as u64,
+            super::Plain::DISPATCH as u64,
+            super::CLOSE,
+        ];
+        compute_back.host.as_ref().unwrap().uses(std::ptr::null(), &tex, 0x8);
+        assert!(super::compute_fallback(compute_this));
+        let (calls, closed) = super::translate_with(
+            compute_this,
+            &stream,
+            &std::sync::atomic::AtomicBool::new(false),
+            false,
+        );
+        assert_eq!(calls, 2, "speculative pass must stop immediately on compute_fallback");
+        assert!(!closed);
+        assert!(compute_back.uploads.get_mut().unwrap().is_empty());
+        assert!(!*compute_back.has_uploads.get_mut());
+        super::discard_back(compute_this, closed);
+        assert!(!super::compute_fallback(compute_this));
+
+        let mut direct_back = super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), None);
+        let direct_this: This = std::ptr::from_mut::<List>(&mut *direct_back).cast();
+        let (_, closed) = super::translate_with(
+            direct_this,
+            &stream,
+            &std::sync::atomic::AtomicBool::new(false),
+            true,
+        );
+        assert!(closed);
+        assert_eq!(direct_back.uploads.get_mut().unwrap().len(), 1);
+        assert!(*direct_back.has_uploads.get_mut());
+
+        // 2. Clean speculative pass moves borrowed uploads onto the list via take_uploads.
+        let mut clean_back = super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), None);
+        let clean_this: This = std::ptr::from_mut::<List>(&mut *clean_back).cast();
+        let upload2 = Box::into_raw(Box::new(super::Upload(vec![0; 32], 0, 32)));
+        let stream2 = [super::UPLOAD | 1 << 16, upload2 as u64, super::CLOSE];
+        let (_, closed2) = super::translate_with(
+            clean_this,
+            &stream2,
+            &std::sync::atomic::AtomicBool::new(false),
+            false,
+        );
+        assert!(closed2);
+        assert!(clean_back.uploads.get_mut().unwrap().is_empty());
+        super::take_uploads(clean_this, &stream2);
+        assert_eq!(clean_back.uploads.get_mut().unwrap().len(), 1);
+        assert!(*clean_back.has_uploads.get_mut());
+    }
 }
 
 #[cfg(test)]
@@ -2332,6 +2592,26 @@ mod marker_tests {
 #[cfg(test)]
 mod kind_tests {
     use super::super::*;
+
+    #[test]
+    fn compute_front_selects_its_back_list_kind_from_the_complete_stream() {
+        for graphics in [false, true] {
+            let mut list = boxed(2, std::ptr::null(), Made::Front);
+            let this: This = std::ptr::from_mut(&mut *list).cast_const().cast();
+            list.thin.begin(2, std::ptr::null());
+            assert!(super::is_front(this));
+            assert_eq!(kind_of(this), Some(2));
+            assert!(host_for_barriers(this).is_none());
+            if graphics {
+                super::topology(this, 4);
+            }
+            super::dispatch(this, 1, 1, 1);
+            list.thin.put(super::CLOSE, &[]);
+            let compute = super::compute_stream(&list.thin.words);
+            assert_eq!(native_kind(compute), if graphics { crate::allocators::DIRECT } else { crate::allocators::COMPUTE });
+            assert_eq!(crate::queues::physical(1, compute, true), usize::from(!graphics));
+        }
+    }
 
     /// A title list written down tells the type it was made with, as one not
     /// written down does: ray reconstruction asks it of the title's list.
