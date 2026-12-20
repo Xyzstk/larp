@@ -1,0 +1,23 @@
+# Local/build outputs and temporary agent worktrees
+# Keep the tracked source, tests, docs, shaders, and platform code available to Graphify.
+target/
+.worktrees/
+Temp/
+graphify-out/
+
+# Local assistant/tool state
+.agents/
+.codex/
+
+# Common generated/dependency directories when present in a checkout
+node_modules/
+__pycache__/
+.pytest_cache/
+.vscode/
+.idea/
+
+# Large local artifacts that should never be part of the code graph
+*.dmp
+*.core
+*.trace
+*.heap
