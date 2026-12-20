@@ -1180,7 +1180,10 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 // Linear lookup wins for small wait-cut batches; index only large ones.
-const SEEN_INDEX_THRESHOLD: usize = 128;
+// The indexed lookup pays for a hash table allocation and hashing each probe.
+// The synthetic submission benchmark shows linear lookup is faster through
+// 128 lists, while indexed lookup wins from 192 lists onward.
+const SEEN_INDEX_THRESHOLD: usize = 192;
 
 fn seen_index<T>(
     seen: &[(This, T)],
