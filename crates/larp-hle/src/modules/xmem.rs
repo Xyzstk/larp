@@ -4111,33 +4111,60 @@ mod tests {
         release_parts(&[base]);
     }
 
+    /// How many fresh placeholders a test reserving a just-released address
+    /// tries before it gives up: another test can take the range first.
+    const RETAKES: usize = 16;
+
     #[test]
     fn late_commit_forgets_released_placeholders_with_and_without_the_hook() {
         let _guard = physical_bytes_guard();
         for hooked in [false, true] {
-            let base = reserve_pages(2);
-            assert!(physical().reservations.contains_key(&(base as usize)));
-            if hooked {
-                release_parts(&[base]);
-                assert!(!physical().reservations.contains_key(&(base as usize)));
-            } else {
-                // SAFETY: release our intact placeholder as the default pass-through does.
-                assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
-            }
-            // SAFETY: reserve the released address as ordinary private memory,
-            // indistinguishable from a placeholder by VirtualQuery alone.
-            assert_eq!(unsafe { VirtualAlloc(base, 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) }, base);
+            // Between the release and the reserve at the same address, a test
+            // running alongside can be given that range: then start over with
+            // a fresh placeholder.
+            let base = (0..RETAKES)
+                .find_map(|_| {
+                    let base = reserve_pages(2);
+                    assert!(physical().reservations.contains_key(&(base as usize)));
+                    if hooked {
+                        release_parts(&[base]);
+                        assert!(!physical().reservations.contains_key(&(base as usize)));
+                    } else {
+                        // SAFETY: release our intact placeholder as the default pass-through does.
+                        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+                    }
+                    // SAFETY: reserve the released address as ordinary private memory,
+                    // indistinguishable from a placeholder by VirtualQuery alone.
+                    let again = unsafe { VirtualAlloc(base, 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+                    if again.is_null() {
+                        // Someone else has the range now: drop what we knew of it.
+                        physical().forget_range(base as usize, 2 * PAGE);
+                        return None;
+                    }
+                    assert_eq!(again, base);
+                    Some(base)
+                })
+                .expect("the released range was taken every time");
             let inner = base.wrapping_byte_add(4096);
             assert_eq!(commit_at(inner, 4096), inner);
             assert_eq!(query_region(inner as usize).unwrap().State, MEM_COMMIT);
             assert!(!physical().reservations.contains_key(&(base as usize)));
             release_parts(&[base]);
         }
-        let base = reserve_pages(2);
-        // SAFETY: release our intact placeholder through the unhooked path.
-        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
-        let at = XMemVirtualAlloc(base, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
-        assert_eq!(at, base);
+        let base = (0..RETAKES)
+            .find_map(|_| {
+                let base = reserve_pages(2);
+                // SAFETY: release our intact placeholder through the unhooked path.
+                assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+                let at = XMemVirtualAlloc(base, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+                if at.is_null() {
+                    physical().forget_range(base as usize, 2 * PAGE);
+                    return None;
+                }
+                assert_eq!(at, base);
+                Some(base)
+            })
+            .expect("the released range was taken every time");
         assert!(!physical().reservations.contains_key(&(base as usize)));
         assert_eq!(query_region(base as usize).unwrap().State, MEM_COMMIT);
         release_parts(&[base]);
