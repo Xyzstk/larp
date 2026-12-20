@@ -3267,6 +3267,7 @@ impl State {
         what: &str,
         warm_cap: u64,
         published: bool,
+        reap: &mut crate::texevents::UnmapReap,
     ) -> FreedSlots {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
@@ -3337,13 +3338,20 @@ impl State {
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
-        crate::texevents::unmapped(at, PAGE);
+        reap.extend(crate::texevents::unmapped(at, PAGE));
         FreedSlots::single(s.gpu, MAX_REUSABLE_SLOTS as u32)
     }
 
     #[cfg(test)]
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) -> FreedSlots {
-        self.unslot_with_cap(t, address, n, what, WARM_CAP_NORMAL, true)
+    fn unslot(
+        &mut self,
+        t: &Locked,
+        address: usize,
+        n: u32,
+        what: &str,
+        reap: &mut crate::texevents::UnmapReap,
+    ) -> FreedSlots {
+        self.unslot_with_cap(t, address, n, what, WARM_CAP_NORMAL, true, reap)
     }
 }
 
@@ -3750,7 +3758,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let allow_reclaim = attempt < MAX_RECLAIM_RETRIES;
         let t = Locked::take();
         // SAFETY: by the contract.
-        let (handed, pending) = unsafe { alloc_map_locked(&t, map, warm_cap, allow_reclaim) };
+        let (handed, pending, reap) = unsafe { alloc_map_locked(&t, map, warm_cap, allow_reclaim) };
         // However the hand-out ended, the title gets its lock back with the
         // budget settled by the pause and the card's room as they are now: a
         // look or a change of the pause that came while it ran, or loans taken
@@ -3760,6 +3768,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // refused hand-out parks, and must not hold any lock while it does.
         drop(t);
         finish_decommits(pending);
+        reap.reap();
         match handed {
             Handed::Done => {
                 reset_refusal_spin();
@@ -3823,12 +3832,12 @@ unsafe fn alloc_map_locked(
     map: *mut u8,
     warm_cap: u64,
     allow_reclaim: bool,
-) -> (Handed, Option<PendingBatch>) {
+) -> (Handed, Option<PendingBatch>, crate::texevents::UnmapReap) {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let Some(count) = virtuals.checked_add(physicals) else {
         breach(format_args!("a resource map has an overflowing chunk count; it is refused"));
-        return (Handed::Breach, None);
+        return (Handed::Breach, None, crate::texevents::UnmapReap::default());
     };
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
@@ -3843,28 +3852,28 @@ unsafe fn alloc_map_locked(
             // in slots(), so it must not also be held back as a block.
             let Some(next) = slots.checked_add(((s + 4095) & !4095) as u32) else {
                 breach(format_args!("a resource map's small-page estimate overflows; it is refused"));
-                return (Handed::Breach, None);
+                return (Handed::Breach, None, crate::texevents::UnmapReap::default());
             };
             slots = next;
         } else {
             let Some(rounded) = round64k_checked(s) else {
                 breach(format_args!("a resource map chunk size overflows; it is refused"));
-                return (Handed::Breach, None);
+                return (Handed::Breach, None, crate::texevents::UnmapReap::default());
             };
             let Some(next) = blocks.checked_add(rounded) else {
                 breach(format_args!("a resource map's block estimate overflows; it is refused"));
-                return (Handed::Breach, None);
+                return (Handed::Breach, None, crate::texevents::UnmapReap::default());
             };
             blocks = next;
         }
     }
     let Some(slots_rounded) = slots.checked_add(0xFFFF) else {
         breach(format_args!("a resource map's small-page estimate overflows; it is refused"));
-        return (Handed::Breach, None);
+        return (Handed::Breach, None, crate::texevents::UnmapReap::default());
     };
     let Some(total) = blocks.checked_add(u64::from(slots_rounded & 0xFFFF_0000)) else {
         breach(format_args!("a resource map's total estimate overflows; it is refused"));
-        return (Handed::Breach, None);
+        return (Handed::Breach, None, crate::texevents::UnmapReap::default());
     };
     t.settle();
     // As the budget stands before any loan of this map's (for the map, or
@@ -3873,13 +3882,13 @@ unsafe fn alloc_map_locked(
     if t.used().checked_add(total).is_none_or(|need| need > t.budget()) && !t.lend(total) {
         t.starve();
         refuse(Refusal::Budget, total);
-        return (Handed::RefusedBudget, None);
+        return (Handed::RefusedBudget, None, crate::texevents::UnmapReap::default());
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
         t.unlend(before);
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
-        return (Handed::NoArena, None);
+        return (Handed::NoArena, None, crate::texevents::UnmapReap::default());
     };
     let mut done = 0;
     let mut refused = None;
@@ -3915,6 +3924,7 @@ unsafe fn alloc_map_locked(
         done += 1;
     }
     if need_reclaim {
+        let mut reap = crate::texevents::UnmapReap::default();
         for i in (0..done).rev() {
             let s = size(i);
             // SAFETY: as above.
@@ -3927,6 +3937,7 @@ unsafe fn alloc_map_locked(
                     "a reclaim rollback's hand-out back",
                     warm_cap,
                     false,
+                    &mut reap,
                 );
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
@@ -3943,7 +3954,7 @@ unsafe fn alloc_map_locked(
         let pending = st.take_pending();
         drop(g);
         t.unlend(before);
-        return (Handed::ReclaimAndRetry, pending);
+        return (Handed::ReclaimAndRetry, pending, reap);
     }
     if done < count {
         let refusal_kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
@@ -3951,6 +3962,7 @@ unsafe fn alloc_map_locked(
         // keeps only what its small pages did.
         let used_before = t.used();
         let mut freed_slots = FreedSlots::default();
+        let mut reap = crate::texevents::UnmapReap::default();
         for i in (0..done).rev() {
             let s = size(i);
             // SAFETY: as above.
@@ -3963,6 +3975,7 @@ unsafe fn alloc_map_locked(
                     "a refused map's hand-out back",
                     warm_cap,
                     false,
+                    &mut reap,
                 ));
             } else {
                 // A block handed out in this call was never charged to the
@@ -4001,7 +4014,7 @@ unsafe fn alloc_map_locked(
         }
         // The decommits, wake, and backoff wait for the caller, which first gives the
         // title its lock back ([`alloc_map`]).
-        return (Handed::RefusedChunks { kind: refusal_kind, freed_budget, freed_slots }, pending);
+        return (Handed::RefusedChunks { kind: refusal_kind, freed_budget, freed_slots }, pending, reap);
     }
     let pending = st.take_pending();
     drop(g);
@@ -4019,7 +4032,7 @@ unsafe fn alloc_map_locked(
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
-    (Handed::Done, pending)
+    (Handed::Done, pending, crate::texevents::UnmapReap::default())
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -4051,12 +4064,13 @@ pub unsafe fn free_map(map: *mut u8) {
     };
     let used_before = t.used();
     let mut freed_slots = FreedSlots::default();
+    let mut reap = crate::texevents::UnmapReap::default();
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        freed_slots.merge(trim_with_cap(st, &t, at, size, kept, warm_cap));
+        freed_slots.merge(trim_with_cap(st, &t, at, size, kept, warm_cap, &mut reap));
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -4078,6 +4092,7 @@ pub unsafe fn free_map(map: *mut u8) {
                 "a map's small chunk",
                 warm_cap,
                 true,
+                &mut reap,
             ));
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
@@ -4093,7 +4108,7 @@ pub unsafe fn free_map(map: *mut u8) {
         t.set_used(t.used().saturating_sub(bytes));
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
-            crate::texevents::unmapped(at, bytes as usize);
+            reap.extend(crate::texevents::unmapped(at, bytes as usize));
         }
     }
     let pending = st.take_pending();
@@ -4102,6 +4117,7 @@ pub unsafe fn free_map(map: *mut u8) {
     drop(g);
     drop(t);
     finish_decommits(pending);
+    reap.reap();
     notify_freed(freed_budget, freed_slots);
 }
 
@@ -4117,6 +4133,7 @@ fn trim_with_cap(
     size: u64,
     kept: u16,
     warm_cap: u64,
+    reap: &mut crate::texevents::UnmapReap,
 ) -> FreedSlots {
     add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
@@ -4148,7 +4165,7 @@ fn trim_with_cap(
                 breach(format_args!("a trim address overflows; the kept slots are not changed"));
                 return FreedSlots::default();
             };
-            return st.unslot_with_cap(t, trim_at, 16 - u32::from(kept & 0xF), "a trim", warm_cap, true);
+            return st.unslot_with_cap(t, trim_at, 16 - u32::from(kept & 0xF), "a trim", warm_cap, true, reap);
         }
         return FreedSlots::default();
     }
@@ -4175,14 +4192,22 @@ fn trim_with_cap(
             "a trim of a small chunk",
             warm_cap,
             true,
+            reap,
         );
     }
     FreedSlots::default()
 }
 
 #[cfg(test)]
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlots {
-    trim_with_cap(st, t, at, size, kept, WARM_CAP_NORMAL)
+fn trim(
+    st: &mut State,
+    t: &Locked,
+    at: usize,
+    size: u64,
+    kept: u16,
+    reap: &mut crate::texevents::UnmapReap,
+) -> FreedSlots {
+    trim_with_cap(st, t, at, size, kept, WARM_CAP_NORMAL, reap)
 }
 
 /// Something the allocator was asked that does not match what it holds:
@@ -5024,6 +5049,7 @@ mod tests {
         static FULL: AtomicU64 = AtomicU64::new(PAGE as u64);
         static COUNTERS: OnceLock<Title> = OnceLock::new();
         extern "system" fn unlock(_: usize) {}
+        let mut reap = crate::texevents::UnmapReap::default();
         let t = Locked(COUNTERS.get_or_init(|| Title {
             lock: 0,
             lock_fn: 0,
@@ -5052,16 +5078,18 @@ mod tests {
 
             if trim_block {
                 st.blocks.insert(0, Block { order: 0, kind: Kind::Cpu, committed: 1 });
-                trim(&mut st, &t, aligned, PAGE as u64, 15);
+                trim(&mut st, &t, aligned, PAGE as u64, 15, &mut reap);
             } else {
                 st.set_small(0, Small { gpu: false, used: 0b11, resting: 0 });
-                st.unslot(&t, at, 1, "test");
+                st.unslot(&t, at, 1, "test", &mut reap);
             }
             assert_eq!(st.small[&0].used & 1, 1, "the sibling slot stays live");
             assert_eq!(st.slots(&t, 1, false, 0), Ok(at));
             assert_eq!(piece.with_source(at, 48, || Some(())), None);
             assert_eq!(st.counted, PAGE as u64);
         }
+        drop(t);
+        reap.reap();
     }
 
     #[test]
@@ -5468,6 +5496,27 @@ mod tests {
 
     fn map_dest(map: &[u8; 40]) -> usize {
         u64::from_le_bytes(map[24..32].try_into().expect("destination slice is 8 bytes")) as usize
+    }
+
+    #[test]
+    fn free_map_drops_gpu_texture_after_both_pager_locks() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(2, 2 * PAGE as u64);
+        let mut map = single_physical_map(PAGE as u64);
+        // SAFETY: the map describes one GPU page in the live test arena.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let entry = crate::texevents::test_register_entry(map_dest(&map) as u64, PAGE as u64);
+        let (tx, rx) = std::sync::mpsc::channel();
+        entry.on_drop(move || {
+            let state_free = STATE.try_lock().is_ok();
+            // Acquire pairs with test_unlock's Release of the title lock.
+            let title_free = !TEST_TITLE_LOCK.load(Ordering::Acquire);
+            let _ = tx.send((state_free, title_free));
+        });
+        // SAFETY: return the live map exactly once, with its arena still open.
+        unsafe { free_map(map.as_mut_ptr()) };
+        let locks = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("GPU owner reaped");
+        assert_eq!(locks, (true, true), "state and title locks at Hosted::drop");
     }
 
     #[test]
@@ -7257,6 +7306,7 @@ mod tests {
         // without changing `used`, while allocating a new small page is refused.
         let near_cap = 2 * PAGE as u64 - PAGE as u64 / 2;
         TEST_USED.store(near_cap, Relaxed);
+        let mut reap = crate::texevents::UnmapReap::default();
         {
             let t = Locked::take();
             let mut g = state();
@@ -7265,9 +7315,10 @@ mod tests {
             assert_eq!(TEST_USED.load(Relaxed), near_cap);
             assert_eq!(st.slots(&t, 1, true, 0), Err(Refusal::Budget));
             assert_eq!(TEST_USED.load(Relaxed), near_cap);
-            st.unslot(&t, reused, 1, "test slot reuse cleanup");
+            st.unslot(&t, reused, 1, "test slot reuse cleanup", &mut reap);
             assert_eq!(TEST_USED.load(Relaxed), near_cap);
         }
+        reap.reap();
         // SAFETY: as above.
         assert!(!unsafe { alloc_map(gpu_small.as_mut_ptr()) });
         assert_eq!(TEST_USED.load(Relaxed), near_cap);
@@ -7464,33 +7515,35 @@ mod tests {
         assert!(unsafe { alloc_map(block_b.as_mut_ptr()) });
         let addr_a = map_dest(&block_a);
 
+        let mut reap = crate::texevents::UnmapReap::default();
         {
             let t = Locked::take();
             let mut g = state();
             let st = g.as_mut().expect("arena open");
 
-            trim(st, &t, addr_a, u64::MAX, 1);
+            trim(st, &t, addr_a, u64::MAX, 1, &mut reap);
             assert_eq!(BREACHES.load(Relaxed), breaches_before + 1);
             assert_eq!(st.blocks.len(), 2);
             assert!(st.small.is_empty());
 
-            trim(st, &t, addr_a, PAGE as u64, 17);
+            trim(st, &t, addr_a, PAGE as u64, 17, &mut reap);
             assert_eq!(BREACHES.load(Relaxed), breaches_before + 2);
             assert_eq!(st.blocks.len(), 2);
             assert!(st.small.is_empty());
 
-            trim(st, &t, usize::MAX - 100, (2 * SLOT) as u64, 1);
+            trim(st, &t, usize::MAX - 100, (2 * SLOT) as u64, 1, &mut reap);
             assert_eq!(BREACHES.load(Relaxed), breaches_before + 4);
             assert_eq!(st.blocks.len(), 2);
             assert!(st.small.is_empty());
 
             // Positive control: valid 8-slot trim converts `block_a` to a small page.
-            trim(st, &t, addr_a, PAGE as u64, 8);
+            trim(st, &t, addr_a, PAGE as u64, 8, &mut reap);
             assert_eq!(BREACHES.load(Relaxed), breaches_before + 4);
             assert_eq!(st.blocks.len(), 1);
             assert_eq!(st.small.len(), 1);
-            st.unslot(&t, addr_a, 8, "test cleanup");
+            st.unslot(&t, addr_a, 8, "test cleanup", &mut reap);
         }
+        reap.reap();
 
         // SAFETY: `block_b` is live.
         unsafe { free_map(block_b.as_mut_ptr()) };
