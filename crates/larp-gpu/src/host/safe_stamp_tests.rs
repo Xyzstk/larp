@@ -395,11 +395,16 @@ mod mock_host {
         t[offset_of!(ID3D12Fence_Vtbl, Signal) / size_of::<*const ()>()] = fence_signal as *const ();
         t
     });
+    extern "system" fn graphics_type(_: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+
     static LIST_VTBL: SyncVtbl<LIST_SLOTS> = SyncVtbl(const {
         let mut t = [mock_unexpected as *const (); LIST_SLOTS];
         t[0] = com_query::<KIND_LIST> as *const ();
         t[1] = com_add_ref as *const ();
         t[2] = com_release::<MockGraphicsList> as *const ();
+        t[offset_of!(ID3D12CommandList_Vtbl, GetType) / size_of::<*const ()>()] = graphics_type as *const ();
         t
     });
     static NON_CMD_LIST_VTBL: SyncVtbl<LIST_SLOTS> = SyncVtbl(const {

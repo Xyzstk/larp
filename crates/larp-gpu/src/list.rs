@@ -567,7 +567,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
 /// command stream. The callback reports whether it replaced the compute
 /// bindings, so the state lock is only needed after the host calls.
 pub(crate) fn with_recording(this: This, f: impl FnOnce(&crate::host::HostList) -> bool) -> Option<()> {
-    let this = if this.is_null() { this } else { thin::for_external(this) };
+    let this = if this.is_null() { this } else { thin::for_rt(this) };
     if this.is_null() {
         return None;
     }
@@ -4896,6 +4896,8 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+#[cfg(feature = "diagnostics")]
+pub(crate) use thin::report_routes;
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`).

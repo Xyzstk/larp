@@ -134,6 +134,8 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
+    // Keep an eligible recording together until Close, bounded by BACKLOG.
+    classify_whole: bool,
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
@@ -175,6 +177,7 @@ impl Front {
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
         let recording = Arc::new(Recording::new(kind));
+        self.classify_whole = native_compute(kind);
         self.recording = Some(recording);
         self.unrecorded.clear();
         self.closed = false;
@@ -202,6 +205,9 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        if self.classify_whole && self.words.len().saturating_add(1 + args.len()) > BACKLOG && !holding() {
+            self.give(true);
+        }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -215,9 +221,15 @@ impl Front {
             return;
         }
         let need = 1 + args.len() + blobs.iter().map(|blob| blob.len().div_ceil(8)).sum::<usize>();
-        if need > chunk() && !holding() {
-            // Barriers of up to 16 MiB in one call: room is made first.
-            self.hand_over();
+        let overflow = self.classify_whole && self.words.len().saturating_add(need) > BACKLOG;
+        if (need > chunk() || overflow) && !holding() {
+            // A single barrier call can exceed the budget. It must wait
+            // alone, without the deferred prefix in its allocation.
+            if overflow {
+                self.give(true);
+            } else {
+                self.hand_over();
+            }
             if let Some(recording) = &self.recording {
                 recording.keep_up(need);
             }
@@ -244,7 +256,7 @@ impl Front {
     /// rewrite that holds tables they stay here until it ends: a thread of
     /// ours stopped at one of those tables makes no room before.
     fn hand_over(&mut self) {
-        if !holding() {
+        if !defer_chunk(self.classify_whole, self.words.len()) && !holding() {
             self.give(true);
         }
     }
@@ -263,6 +275,7 @@ impl Front {
         if wait {
             recording.keep_up(self.words.len());
         }
+        self.classify_whole = false;
         let fresh = held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(chunk() + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         if !self.retained.refs.is_empty() {
@@ -438,6 +451,8 @@ struct Inner {
     scheduled: bool,
     /// The list of ours (0: none yet).
     back: usize,
+    #[cfg(feature = "diagnostics")]
+    route: Option<Route>,
     /// That list was closed by the stream.
     closed: bool,
     /// The most words that waited.
@@ -462,6 +477,10 @@ impl Inner {
 /// Words of one list waiting for a thread of ours past which the title's
 /// thread that writes it down waits (3 MiB).
 const BACKLOG: usize = if cfg!(test) { 4 * CHUNK } else { 1024 * CHUNK };
+
+fn defer_chunk(classify_whole: bool, words: usize) -> bool {
+    classify_whole && words < BACKLOG
+}
 
 impl Recording {
     /// Waits while the words waiting to be translated, and `need` more, are
@@ -544,7 +563,7 @@ impl Recording {
     /// Translates what there is.
     fn run(self: &Arc<Self>) {
         loop {
-            let (chunk, mut back, compute) = {
+            let (chunk, mut back, compute, idle) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
@@ -555,11 +574,16 @@ impl Recording {
                 // Room for a writer waiting ([`Self::keep_up`]) while this one translates.
                 self.moved.notify_all();
                 let mut compute = false;
+                let mut idle = false;
                 if inner.back == 0 {
-                    compute = native_compute(self.kind) && compute_stream(&chunk);
+                    let route = if native_compute(self.kind) { classify(&chunk) } else { Route::DirectEnv };
+                    compute = route.native();
+                    idle = route == Route::Idle;
+                    #[cfg(feature = "diagnostics")]
+                    { inner.route = Some(route); }
                     inner.back = back_list(self.kind, compute) as usize;
                 }
-                (chunk, inner.back as This, compute)
+                (chunk, inner.back as This, compute, idle)
             };
             // (A global table is read under [`reading`], at each draw.)
             let translating = held(&self.translating);
@@ -569,13 +593,23 @@ impl Recording {
                 if super::compute_fallback(back) {
                     let old = back;
                     let direct = back_list(self.kind, false);
-                    held(&self.inner).back = direct as usize;
+                    {
+                        let mut inner = held(&self.inner);
+                        inner.back = direct as usize;
+                        #[cfg(feature = "diagnostics")]
+                        { inner.route = Some(Route::GraphicsCmd); }
+                    }
                     super::discard_back(old, closed);
                     return_back(old as usize);
                     back = direct;
                     (_, closed) = translate_with(back, &chunk, &self.abandoned, true);
                 } else {
                     take_uploads(back, &chunk);
+                }
+            }
+            if idle && closed {
+                for part in super::host_lists_of(back) {
+                    part.mark_binding_only();
                 }
             }
             drop(translating_for);
@@ -715,13 +749,36 @@ pub(crate) fn for_external(this: This) -> This {
     if !is_front(this) {
         return this;
     }
-    let front = front(this);
-    front.hand_over_now();
-    let Some(recording) = front.recording.clone() else {
-        return std::ptr::null();
-    };
-    recording.wait(false);
-    recording.back()
+    front(this).external(false)
+}
+
+/// Flush the stream for an external ray tracing build or dispatch.
+pub(super) fn for_rt(this: This) -> This {
+    if !is_front(this) {
+        return this;
+    }
+    front(this).external(true)
+}
+
+impl Front {
+    fn external(&mut self, _rt: bool) -> This {
+        #[cfg(feature = "diagnostics")]
+        let rt_first = _rt && self.classify_whole && !self.words.is_empty();
+        self.hand_over_now();
+        let Some(recording) = &self.recording else { return std::ptr::null() };
+        recording.wait(false);
+        // Only this first handoff can select DIRECT. Classification of
+        // earlier commands in the prefix takes precedence over the RT call.
+        #[cfg(feature = "diagnostics")]
+        if rt_first {
+            let mut inner = held(&recording.inner);
+            if inner.route == Some(Route::EarlyFed) {
+                inner.route = Some(Route::Rt);
+            }
+            return inner.back as This;
+        }
+        recording.back()
+    }
 }
 
 /// The list a submission of `this` will name in its place ([`submitted`]):
@@ -742,6 +799,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut out = Vec::with_capacity(lists.len());
     for &l in lists {
         if !is_front(l) {
+            #[cfg(feature = "diagnostics")]
+            if super::kind_of(l) == Some(2) {
+                count_route(Route::DirectEnv);
+            }
             out.push(l);
             continue;
         }
@@ -754,6 +815,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         let back = recording.back();
         if !back.is_null() {
+            #[cfg(feature = "diagnostics")]
+            if recording.kind == 2 {
+                count_route(held(&recording.inner).route.unwrap_or(Route::EarlyFed));
+            }
             out.push(back);
         }
     }
@@ -1058,27 +1123,120 @@ const ROOT_VIEW: u64 = after(18);
 // prove that a later chunk or external call will not require graphics.
 // Texture barriers can expand to depth-twin draws and clears. Indirect
 // signatures, queries and foreign passes can also need DIRECT.
-fn compute_stream(mut words: &[u64]) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Route {
+    Native,
+    Idle,
+    EarlyFed,
+    GraphicsCmd,
+    LegacyBarrier,
+    Indirect,
     #[cfg(feature = "diagnostics")]
-    if crate::passrec::on() {
-        return false;
+    Rt,
+    Copyback,
+    DirectEnv,
+}
+
+impl Route {
+    fn native(self) -> bool {
+        matches!(self, Self::Native | Self::Idle)
     }
-    while let Some((&header, rest)) = words.split_first() {
-        let Some((args, remaining)) = rest.split_at_checked((header >> 16) as usize) else { return false };
-        words = remaining;
-        match header & 0xffff {
-            CLOSE => return words.is_empty(),
-            RESET | UPLOAD | HEAPS | COMPUTE_CONSTANTS => {}
-            TABLE | ROOT_VIEW if args.first().is_some_and(|v| v & 1 != 0) => {}
-            BARRIER_GROUPS if compute_groups(args) => {}
-            op if [Plain::COMPUTE_CONSTANT, Plain::COMPUTE_VIEW, Plain::SET_PIPELINE,
-                Plain::DISPATCH, Plain::DISPATCH_X, Plain::WRITE32, Plain::WRITE64,
-                Plain::WAIT_VALUE, Plain::WAIT_VALUE64, Plain::SYNC_CACHE, Plain::SYNC_WAIT]
-                .into_iter().any(|plain| plain as u64 == op) => {}
-            _ => return false,
+}
+
+#[cfg(feature = "diagnostics")]
+static ROUTES: RouteCounts = [const { AtomicU64::new(0) }; Route::DirectEnv as usize + 1];
+
+#[cfg(feature = "diagnostics")]
+type RouteCounts = [AtomicU64; Route::DirectEnv as usize + 1];
+
+#[cfg(feature = "diagnostics")]
+fn count_route(route: Route) {
+    route.count(&ROUTES);
+}
+
+#[cfg(feature = "diagnostics")]
+impl Route {
+    fn count(self, counters: &RouteCounts) {
+        counters[self as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn compute_route_counters_separate_fallbacks() {
+    let counters = RouteCounts::default();
+    for (i, route) in [Route::Native, Route::Idle, Route::EarlyFed, Route::GraphicsCmd,
+        Route::LegacyBarrier, Route::Indirect, Route::Rt, Route::Copyback, Route::DirectEnv].into_iter().enumerate() {
+        for _ in 0..=i {
+            route.count(&counters);
         }
     }
-    false
+    assert_eq!(counters.map(AtomicU64::into_inner), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+/// Submitted compute title lists since the previous report, including repeats.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report_routes() {
+    let [native, idle, early, graphics, barriers, indirect, rt, copy, env] =
+        ROUTES.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+    tracing::debug!("compute lists: native={} DIRECT early_fed={early} graphics_cmd={graphics} legacy_barrier={barriers} indirect={indirect} rt={rt} copyback={copy} direct_env={env}", native + idle);
+}
+
+fn classify(mut words: &[u64]) -> Route {
+    #[cfg(feature = "diagnostics")]
+    if crate::passrec::on() {
+        return Route::DirectEnv;
+    }
+    let mut route = Route::Idle;
+    while let Some((&header, rest)) = words.split_first() {
+        let Some((args, remaining)) = rest.split_at_checked((header >> 16) as usize) else { return Route::EarlyFed };
+        words = remaining;
+        match header & 0xffff {
+            CLOSE if words.is_empty() => return route,
+            RESET | UPLOAD | HEAPS | COMPUTE_CONSTANTS => {}
+            TABLE | ROOT_VIEW if args.first().is_some_and(|v| v & 1 != 0) => {}
+            BARRIER_GROUPS if compute_groups(args) => route = Route::Native,
+            BARRIER => return Route::LegacyBarrier,
+            op if op == Plain::EXECUTE_INDIRECT as u64 => return Route::Indirect,
+            op if [COPY_TEXTURE, Plain::COPY_BUFFER as u64, Plain::COPY_RESOURCE as u64,
+                Plain::COPY_RESOURCE_X as u64, Plain::COPY_MEMORY as u64].contains(&op) => return Route::Copyback,
+            op if [Plain::COMPUTE_CONSTANT, Plain::COMPUTE_VIEW, Plain::SET_PIPELINE, Plain::SYNC_CACHE]
+                .into_iter().any(|plain| plain as u64 == op) => {}
+            op if [Plain::DISPATCH, Plain::DISPATCH_X, Plain::WRITE32, Plain::WRITE64,
+                Plain::WAIT_VALUE, Plain::WAIT_VALUE64, Plain::SYNC_WAIT]
+                .into_iter().any(|plain| plain as u64 == op) => route = Route::Native,
+            _ => return Route::GraphicsCmd,
+        }
+    }
+    Route::EarlyFed
+}
+
+#[test]
+fn compute_chunk_budget_and_routes() {
+    let mut front = Front::default();
+    front.recording = Some(Arc::new(Recording::new(2)));
+    front.classify_whole = true;
+    for _ in 0..CHUNK {
+        front.put(Plain::DISPATCH as u64, &[]);
+    }
+    assert_eq!(front.words.len(), CHUNK);
+    assert_eq!(front.recording.as_ref().unwrap().handed.load(Acquire), 0);
+    front.words.push(CLOSE);
+    assert_eq!(classify(&front.words), Route::Native);
+    front.words.clear();
+    assert!(!defer_chunk(false, CHUNK));
+    assert!(!defer_chunk(true, BACKLOG));
+    assert_eq!(classify(&[RESET, CLOSE]), Route::Idle);
+    for (op, route) in [(BARRIER, Route::LegacyBarrier), (Plain::EXECUTE_INDIRECT as u64, Route::Indirect),
+        (COPY_TEXTURE, Route::Copyback), (TARGETS, Route::GraphicsCmd), (Plain::DISPATCH as u64, Route::Native)] {
+        assert_eq!(classify(&[RESET, op, CLOSE]), route);
+    }
+    assert_eq!(classify(&[RESET, Plain::DISPATCH as u64]), Route::EarlyFed);
+}
+
+#[cfg(test)]
+fn compute_stream(words: &[u64]) -> bool {
+    classify(words).native()
 }
 
 // The packed stream stores a group's sync and access pairs as two words.
@@ -2171,6 +2329,198 @@ mod let_go_tests {
     /// that one call, and its calls keep their order.
     #[test]
     fn a_call_bigger_than_the_backlog_waits_for_room_before_it_is_copied() {
+        check_large_call(false);
+    }
+
+    #[test]
+    fn oversized_call_flushes_deferred_prefix_before_copying() {
+        check_large_call(true);
+    }
+
+    #[test]
+    fn prefix_plus_call_exceeding_backlog_flushes_deferred_prefix_before_copying() {
+        let _pausing = held(&PAUSING);
+        let recording = Arc::new(Recording::new(0));
+        held(&recording.inner).back = hostless_back() as usize;
+        let gone = Arc::downgrade(&recording);
+        let mut front = Front::default();
+        front.recording = Some(recording.clone());
+        front.classify_whole = true;
+        for _ in 0..BACKLOG / 3 - 1 {
+            front.put(Plain::COPY_RESOURCE as u64, &[0, 0]);
+        }
+        let prefix = front.words.len();
+        assert_eq!(prefix, BACKLOG - 3);
+        assert_eq!(held(&recording.inner).queued, 0);
+
+        const COUNT: u32 = 16;
+        let need = 3 + 1 + COUNT as usize * 8;
+        assert!(need <= BACKLOG);
+        assert!(prefix + need > BACKLOG);
+        let (copied_tx, copied) = channel();
+        let title = std::thread::spawn(move || {
+            let records = [0u8; COUNT as usize * 64];
+            let group = Group { kind: 1, count: COUNT, records: records.as_ptr() };
+            record_barrier_groups(&mut front, &[group]);
+            copied_tx.send(()).unwrap();
+            front
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while held(&recording.inner).queued == 0 {
+            assert!(std::time::Instant::now() < deadline, "the deferred prefix is handed over");
+            std::thread::yield_now();
+        }
+        {
+            let inner = held(&recording.inner);
+            assert_eq!(inner.queued, prefix);
+            assert_eq!(inner.chunks[0].len(), prefix);
+            assert_eq!(inner.chunks[0][0] & 0xffff, Plain::COPY_RESOURCE as u64);
+            assert!(matches!(copied.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        }
+
+        let (inside, go, _order) = watch(&recording);
+        let (finished_tx, finished) = channel();
+        let worker = {
+            let recording = recording.clone();
+            std::thread::spawn(move || {
+                recording.run();
+                finished_tx.send(()).unwrap();
+            })
+        };
+        inside.recv_timeout(Duration::from_secs(30)).expect("the worker takes the prefix");
+        copied.recv_timeout(Duration::from_secs(30)).expect("the barrier now fits");
+        let mut front = title.join().unwrap();
+        assert_eq!(front.words.len(), need);
+        assert_eq!(front.words[0] & 0xffff, BARRIER_GROUPS);
+        front.hand_over();
+        assert_eq!(held(&recording.inner).queued, need);
+        front.close();
+        go.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(30)).expect("the worker drains the recording");
+        worker.join().unwrap();
+        assert!(recording.done());
+        assert_eq!(held(&recording.inner).queued, 0);
+        held(&READY).retain(|r| !Arc::ptr_eq(r, &recording));
+        front.submitted = true;
+        drop((front, recording));
+        assert!(gone.upgrade().is_none(), "the recording is dropped");
+    }
+
+    /// Walks an encoded word stream and returns whether it contains a `CLOSE` op.
+    fn stream_has_close(words: &[u64]) -> bool {
+        let mut i = 0;
+        while i < words.len() {
+            let op = words[i] & 0xffff;
+            if op == CLOSE {
+                return true;
+            }
+            i += 1 + (words[i] >> 16) as usize;
+        }
+        false
+    }
+
+    #[test]
+    fn kind2_put_and_barrier_overflow_flush_early_fed_and_clear_classify_whole() {
+        let _pausing = held(&PAUSING);
+
+        // 1. Small-op overflow branch in `Front::put`.
+        let recording = Arc::new(Recording::new(2));
+        held(&recording.inner).scheduled = true;
+        let gone = Arc::downgrade(&recording);
+        let mut front = Front::default();
+        front.recording = Some(recording.clone());
+        front.classify_whole = true;
+        front.put(RESET, &[0]);
+        for _ in 0..(BACKLOG - 2) / 4 {
+            front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        }
+        let prefix = front.words.len();
+        assert_eq!(prefix, BACKLOG - 2);
+        assert_eq!(recording.handed.load(Acquire), 0);
+        assert!(front.classify_whole);
+        assert_eq!(held(&recording.inner).back, 0);
+
+        // Next 4-word dispatch overflows BACKLOG and flushes the prefix.
+        front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        assert!(!front.classify_whole, "put overflow must clear classify_whole");
+        assert_eq!(recording.handed.load(Acquire), 1);
+        assert_eq!(front.words.len(), 4);
+        assert_eq!(front.words[0] & 0xffff, Plain::DISPATCH as u64);
+        {
+            let mut inner = held(&recording.inner);
+            assert_eq!(inner.back, 0);
+            assert_eq!(inner.chunks.len(), 1);
+            let first = inner.chunks.pop_front().unwrap();
+            inner.queued = 0;
+            inner.scheduled = false;
+            assert_eq!(first.len(), prefix);
+            assert!(!stream_has_close(&first), "first handed-over chunk must not contain CLOSE");
+            assert_eq!(classify(&first), Route::EarlyFed);
+            assert!(!classify(&first).native());
+        }
+        front.words.clear();
+        front.submitted = true;
+        drop((front, recording));
+        assert!(gone.upgrade().is_none(), "put overflow recording is dropped");
+
+        // 2. Large-op (`put_with` / `record_barrier_groups`) overflow branch.
+        let recording = Arc::new(Recording::new(2));
+        held(&recording.inner).scheduled = true;
+        let gone = Arc::downgrade(&recording);
+        let mut front = Front::default();
+        front.recording = Some(recording.clone());
+        front.classify_whole = true;
+        front.put(RESET, &[0]);
+        for _ in 0..360 {
+            front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        }
+        let prefix = front.words.len();
+        const COUNT: u32 = 16;
+        let need = 3 + 1 + COUNT as usize * 8;
+        assert!(prefix <= BACKLOG && need <= BACKLOG && prefix + need > BACKLOG);
+        assert_eq!(recording.handed.load(Acquire), 0);
+        assert!(front.classify_whole);
+
+        let (copied_tx, copied) = channel();
+        let title = std::thread::spawn(move || {
+            let records = [0u8; COUNT as usize * 64];
+            let group = Group { kind: 1, count: COUNT, records: records.as_ptr() };
+            record_barrier_groups(&mut front, &[group]);
+            copied_tx.send(()).unwrap();
+            front
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while recording.handed.load(Acquire) == 0 {
+            assert!(std::time::Instant::now() < deadline, "deferred prefix is handed over");
+            std::thread::yield_now();
+        }
+        {
+            let mut inner = held(&recording.inner);
+            assert_eq!(inner.back, 0);
+            assert_eq!(inner.chunks.len(), 1);
+            let first = inner.chunks.pop_front().unwrap();
+            inner.queued = 0;
+            inner.scheduled = false;
+            assert_eq!(first.len(), prefix);
+            assert!(!stream_has_close(&first), "first handed-over chunk must not contain CLOSE");
+            assert_eq!(classify(&first), Route::EarlyFed);
+            assert!(!classify(&first).native());
+        }
+        recording.moved.notify_all();
+        copied.recv_timeout(Duration::from_secs(30)).expect("barrier now fits after prefix drains");
+        let mut front = title.join().unwrap();
+        assert!(!front.classify_whole, "barrier overflow must clear classify_whole");
+        assert_eq!(front.words.len(), need);
+        assert_eq!(front.words[0] & 0xffff, BARRIER_GROUPS);
+        front.words.clear();
+        front.submitted = true;
+        drop((front, recording));
+        assert!(gone.upgrade().is_none(), "barrier overflow recording is dropped");
+    }
+
+    fn check_large_call(deferred: bool) {
         let _pausing = held(&PAUSING);
         const GROUPS: usize = 4;
         let recording = Arc::new(Recording::new(0));
@@ -2183,8 +2533,14 @@ mod let_go_tests {
             let mut front = Front::default();
             front.recording = Some(recording.clone());
             std::thread::spawn(move || {
-                front.put(Plain::COPY_RESOURCE as u64, &[0, 0]);
-                front.hand_over();
+                front.classify_whole = deferred;
+                let calls = if deferred { BACKLOG / 3 - 1 } else { 1 };
+                for _ in 0..calls {
+                    front.put(Plain::COPY_RESOURCE as u64, &[0, 0]);
+                }
+                if !deferred {
+                    front.hand_over();
+                }
                 record_barrier_groups(&mut front, &many_barriers(&records, GROUPS));
                 done_tx.send(()).unwrap();
                 (front, records)
@@ -2192,7 +2548,8 @@ mod let_go_tests {
         };
         let first_op = |r: &Recording| held(&r.inner).chunks.front().map(|c| c[0] & 0xffff);
         assert!(done.recv_timeout(Duration::from_millis(300)).is_err(), "the big call waits");
-        assert_eq!(held(&recording.inner).queued, 3, "and is not copied yet");
+        let prefix = if deferred { BACKLOG - 3 } else { 3 };
+        assert_eq!(held(&recording.inner).queued, prefix, "and is not copied yet");
         assert_eq!(first_op(&recording), Some(Plain::COPY_RESOURCE as u64));
         // The first chunk is taken and held in translation: none waits.
         let (inside_rx, go_tx, _order) = watch(&recording);
@@ -2216,6 +2573,30 @@ mod let_go_tests {
         held(&READY).retain(|r| !Arc::ptr_eq(r, &recording));
         front.submitted = true;
         drop(front);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn rt_only_accounts_for_the_first_direct_handoff() {
+        for (early, expected) in [(true, Route::EarlyFed), (false, Route::Rt)] {
+            let recording = Arc::new(Recording::new(2));
+            {
+                // A hostless back skips the device-dependent classifier.
+                let mut inner = held(&recording.inner);
+                inner.back = hostless_back() as usize;
+                inner.route = Some(Route::EarlyFed);
+            }
+            let mut front = Front::default();
+            front.recording = Some(recording.clone());
+            front.classify_whole = true;
+            front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+            if early {
+                front.external(false); // PIX flushed the stream first.
+                front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+            }
+            front.external(true);
+            assert_eq!(held(&recording.inner).route, Some(expected));
+        }
     }
 
     #[test]

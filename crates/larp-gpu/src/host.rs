@@ -1579,6 +1579,31 @@ impl Spans {
 mod copy_stream;
 mod scopes;
 
+// Each physical queue must independently cover the copy fence.
+fn advance_copy_wait(waited: &mut [u64; 2], queue: usize, value: u64) -> bool {
+    if value <= waited[queue] {
+        return false;
+    }
+    waited[queue] = value;
+    true
+}
+
+fn copy_info(c: &CopyRef<'_>) -> copy_stream::Info {
+    (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+}
+
+// A drained heap batch is one immutable version. Its uploads all target
+// one buffer and cannot alias that buffer. Prove a single run while
+// borrowing the descriptors, never carry the proof into a later drain.
+fn heap_batch<T>(items: impl Iterator<Item = (u64, u64, T)>) -> (Vec<T>, bool) {
+    let mut end = Some(0);
+    let copies = items.map(|(at, len, copy)| {
+        end = end.filter(|&last| last <= at && len != 0).and_then(|_| at.checked_add(len));
+        copy
+    }).collect();
+    (copies, end.is_some())
+}
+
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
 /// same offsets of the same buffer (the destinations are buffers of their
@@ -5200,15 +5225,22 @@ impl Host {
         }
         let number = state.started + 1;
         let (queued, buffer) = take(number)?;
-        let copies: Vec<_> = queued.iter().map(|q| CopyRef {
+        let _zone = larp_tracy::zone!("copy_send");
+        let (copies, ordered) = heap_batch(queued.iter().map(|q| (q.at, q.len, CopyRef {
             class: CopyClass::Heap,
             to: &buffer,
             from: &q.buffer,
             offset: q.offset,
             at: q.at,
             len: q.len,
-        }).collect();
-        self.copy_send_refs(number, &copies);
+        })));
+        let runs = if ordered && !copies.is_empty() {
+            copy_stream::Runs::Direct(copies.len())
+        } else {
+            copy_stream::Runs::Indexed(copy_runs(&copies))
+        };
+        self.copy_send_runs(number, &copies, runs);
+        drop(_zone);
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut held = vec![buffer];
@@ -6967,6 +6999,8 @@ struct IncomingRead {
 /// into a list method holding the recording guard.
 #[derive(Default)]
 struct Recording {
+    // Proven by the entire thin stream. Reset invalidates the proof.
+    binding_only: bool,
     /// The title textures the list names, by host copy: by a use of a
     /// command of the title's ([`HostList::uses`]) or by a barrier of the
     /// title's ([`HostList::stated_batch`]). The list moves none of them itself
@@ -7006,6 +7040,7 @@ struct Recording {
 
 impl Recording {
     fn clear(&mut self) {
+        self.binding_only = false;
         self.named.clear();
         self.entries.clear();
         self.incoming_reads.clear();
@@ -13033,6 +13068,8 @@ struct TexUse {
 /// by a computed index is not in it.
 #[derive(Default)]
 struct Touch {
+    // True only for complete binding-only streams; RT accesses invalidate the proof.
+    binding_only: bool,
     textures: FastMap<usize, TexUse>,
     /// By host copy (its pointer): title address ranges, sorted and joined.
     reads: FastMap<usize, Vec<(usize, usize)>>,
@@ -13064,18 +13101,28 @@ impl Touch {
     /// signalled last before its lists.
     fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
         use std::sync::Arc;
-        let mut t = Touch { from, ..Touch::default() };
+        let mut t = Touch {
+            from,
+            binding_only: !runs.is_empty() && card.is_none() && noted.moves.is_empty()
+                && noted.sampled.is_empty() && noted.read.is_empty(),
+            ..Touch::default()
+        };
         let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
-            t.rt_read |= list.rt_read.load(Ordering::Relaxed);
-            t.rt_write |= list.rt_write.load(Ordering::Relaxed);
-            for (&key, n) in list.recording().named.iter() {
+            let rt_read = list.rt_read.load(Ordering::Relaxed);
+            let rt_write = list.rt_write.load(Ordering::Relaxed);
+            t.rt_read |= rt_read;
+            t.rt_write |= rt_write;
+            let recording = list.recording();
+            t.binding_only &= recording.binding_only && !rt_read && !rt_write;
+            for (&key, n) in recording.named.iter() {
                 let used = t.textures.entry(key).or_insert(TexUse { write: false, bracket: false });
                 used.write |= n.write;
                 used.bracket |= n.bracket;
             }
+            drop(recording);
             {
                 let deferred = list.deferred();
                 for step in &deferred.copies {
@@ -13122,6 +13169,10 @@ impl Touch {
         t
     }
 
+    fn needs_sends(&self, sent: bool) -> bool {
+        sent || !self.binding_only
+    }
+
     /// Whether the submission names host copy `shadow` at all.
     fn names(&self, shadow: usize) -> bool {
         self.held.contains(&shadow)
@@ -13131,6 +13182,22 @@ impl Touch {
             || self.card.contains(&shadow)
             || self.fills.contains(&shadow)
     }
+}
+
+// The newest possible consumer orders every older one. A missing Touch
+// is unknown, and an explicit dependency always wins over a stream proof.
+fn send_dependency(
+    flights: &[(u64, Option<&Touch>)],
+    waited: u64,
+    touches: impl Fn(&Touch) -> bool,
+) -> Option<(u64, usize)> {
+    flights.iter().rev().take_while(|(value, _)| *value > waited).find_map(|&(value, flight)| {
+        match flight {
+            Some(t) if touches(t) => Some((value, crate::queues::WHY_SEND)),
+            Some(t) if t.binding_only => None,
+            _ => Some((value, crate::queues::WHY_UNTOLD)),
+        }
+    })
 }
 
 /// What a submission and a flight of the other host queue the card may
@@ -13277,7 +13344,7 @@ fn across(
             *n += u64::from(on);
         }
         if fence > waited {
-            let n = bracketed(t, other, floor);
+            let n = if t.binding_only { 0 } else { bracketed(t, other, floor) };
             if n > 0 {
                 latest = fence;
                 found[1] += n;
@@ -13285,7 +13352,7 @@ fn across(
         }
     }
     crate::queues::unordered(queue, pairs);
-    if let Some(&(fence, Some(newest))) = flights.last()
+    if let Some(&(fence, Some(newest))) = flights.iter().rev().find(|(_, f)| !f.is_some_and(|t| t.binding_only))
         && fence > waited
     {
         let n = untold(t, newest);
@@ -16023,17 +16090,7 @@ impl Host {
         if copies.is_empty() {
             return true;
         }
-        let info = |i: usize| {
-            let c = &copies[i];
-            (
-                c.to.as_raw() as usize,
-                c.from.as_raw() as usize,
-                c.at,
-                c.offset,
-                c.len,
-                c.class as usize,
-            )
-        };
+        let info = |i: usize| copy_info(&copies[i]);
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
         let count = runs.len();
         if count == 0 {
@@ -16113,16 +16170,14 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
+        let runs = copy_stream::prepare(copies.len(), |i| copy_info(&copies[i]), || copy_runs(copies));
+        self.copy_send_runs(number, copies, runs);
+    }
+
+    fn copy_send_runs(&self, number: u64, copies: &[CopyRef<'_>], mut runs: copy_stream::Runs) {
         crate::record_stats::requested(copies.len());
-        if copies.is_empty() {
-            return;
-        }
         let opt = crate::perf_flags::opt_copy_batch();
-        let info = |i: usize| {
-            let c = &copies[i];
-            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
-        };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let info = |i: usize| copy_info(&copies[i]);
         let count = runs.len();
         if count == 0 {
             return;
@@ -16243,10 +16298,9 @@ impl Host {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
-        if value <= waited[queue] {
+        if !advance_copy_wait(&mut waited, queue, value) {
             return;
         }
-        waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         let reached = unsafe { self.copy_fence.GetCompletedValue() };
@@ -18430,22 +18484,18 @@ impl Host {
     }
 
     /// Before a send of the layer's to the graphics queue (title bytes,
-    /// textures, tile mappings, copies on the card): behind every compute
-    /// flight in the air, as what the title's shaders read through views
-    /// picked from a heap is not tracked. Counted as a send if `touches`
-    /// says a flight names what it writes, else as could not tell, by the
+    /// textures, tile mappings, copies on the card): behind the last possible
+    /// consumer. Heap indexing makes every shader a possible consumer.
+    /// Counted as a send if that flight names what it writes, else by the
     /// send's `kind` (a `SEND_` place of `crate::queues`). The send is
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-            let latest = live.last()?.0;
-            Some((latest, live.iter().any(|(_, t)| t.is_none_or(&touches))))
+            send_dependency(flights, waited, touches)
         });
-        if let Some(Some((latest, named))) = decided {
-            let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
-            if self.order(crate::queues::GRAPHICS, latest, why) && !named {
+        if let Some(Some((latest, why))) = decided {
+            if self.order(crate::queues::GRAPHICS, latest, why) && why == crate::queues::WHY_UNTOLD {
                 crate::queues::untold_send(kind);
             }
         }
@@ -18453,15 +18503,18 @@ impl Host {
 
     /// After a submission's sends to the graphics queue (if it made any):
     /// the graphics queue's fence is signalled behind them, and the value is
-    /// what every compute queue submission from here on goes behind
+    /// what later compute work goes behind
     /// ([`Host::compute_lists`]), whatever ran on the graphics queue after
-    /// it.
-    fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) {
+    /// it. Returns whether this submission owns such a send.
+    fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) -> bool {
         if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
-            return;
+            return false;
         }
         match self.signal(submitted, crate::queues::GRAPHICS) {
-            Ok(value) => self.sends_at.store(value, Ordering::Release),
+            Ok(value) => {
+                self.sends_at.store(value, Ordering::Release);
+                true
+            }
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
         }
     }
@@ -18579,7 +18632,7 @@ impl Host {
     /// a tie, then a setup list's, the sends', what both touch). `floor` is
     /// the graphics queue's fence value the title's waits put them behind
     /// ([`Host::title_ordered`]).
-    fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool) {
+    fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool, sent: bool) {
         use crate::queues::{COMPUTE, GRAPHICS};
         let mut need = (title, crate::queues::WHY_TITLE);
         let mut raise = |value: u64, why: usize| {
@@ -18590,7 +18643,11 @@ impl Host {
         if setup {
             raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
-        raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        // A send from this submission retires with it even if no list
+        // consumes it. Only earlier sends may be skipped.
+        if c.needs_sends(sent) {
+            raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        }
         let mut found = [0; 2];
         if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor)) {
             raise(shared, crate::queues::WHY_SHARED);
@@ -19689,6 +19746,7 @@ impl Host {
         // call where nothing has to come between, else on the queue now.
         let joined = pre.list.is_some()
             && joins_lists(late, queue, card.is_some(), self.has_flights(crate::queues::COMPUTE, 0));
+        let mut sent = false;
         if joined {
             if let Some((_, list)) = &pre.list {
                 crate::cardzones::layer_joined(list);
@@ -19699,7 +19757,7 @@ impl Host {
             self.sends_made.store(false, Ordering::Relaxed);
         } else {
             self.pre_send(this_submission, &mut pre);
-            self.sends_signal(&mut submitted, late);
+            sent = self.sends_signal(&mut submitted, late);
         }
         // The first place of `lists` that is sent.
         let first = usize::from(!joined);
@@ -19714,7 +19772,7 @@ impl Host {
                 if queue == crate::queues::GRAPHICS {
                     self.graphics_lists(&t, floor);
                 } else {
-                    self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
+                    self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup, sent);
                 }
                 Some(FlightTouch::Ready(t))
             } else if queue == crate::queues::GRAPHICS {
@@ -19731,7 +19789,7 @@ impl Host {
                 }
             } else if self.has_flights(crate::queues::GRAPHICS, floor) {
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
+                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup, sent);
                 Some(FlightTouch::Ready(t))
             } else {
                 self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup);
@@ -20360,6 +20418,11 @@ impl HostList {
         times.sort_by(|a, b| b.0.total_cmp(&a.0));
         times.truncate(n);
         times
+    }
+
+    /// A complete native stream containing only bindings and no work.
+    pub(crate) fn mark_binding_only(&self) {
+        self.recording().binding_only = true;
     }
 
     fn recording(&self) -> std::sync::MutexGuard<'_, Recording> {
@@ -33509,6 +33572,61 @@ mod lazy_touch_and_submit_tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    fn early_heap_range_proof_expires_with_each_drain() {
+        let version = |len, byte| heap_batch([(0, len, byte), (4, 4, byte)].into_iter());
+        assert_eq!(version(4, 1), (vec![1, 1], true));
+        assert_eq!(version(4, 2), (vec![2, 2], true));
+        assert_eq!(version(5, 3), (vec![3, 3], false));
+        assert!(!heap_batch([(u64::MAX, 1, ())].into_iter()).1);
+        assert!(!version(0, 4).1);
+    }
+
+    #[test]
+    fn behind_copies_tracks_each_queue_independently() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let mut waited = [0; 2];
+        assert!(advance_copy_wait(&mut waited, GRAPHICS, 7));
+        assert!(advance_copy_wait(&mut waited, COMPUTE, 7));
+        assert!(!advance_copy_wait(&mut waited, COMPUTE, 6));
+        assert!(!advance_copy_wait(&mut waited, COMPUTE, 7));
+        assert!(advance_copy_wait(&mut waited, COMPUTE, 9));
+        assert_eq!(waited, [7, 9]);
+    }
+
+    #[test]
+    fn send_wait_uses_last_possible_consumer() {
+        let idle = Touch { binding_only: true, ..Default::default() };
+        let shader = Touch::default();
+        assert!(shader.needs_sends(false));
+        assert!(idle.needs_sends(true));
+        assert!(!idle.needs_sends(false));
+        let flights = [(3, Some(&shader)), (5, Some(&idle))];
+        assert_eq!(send_dependency(&flights, 0, |_| false), Some((3, crate::queues::WHY_UNTOLD)));
+        assert_eq!(send_dependency(&flights, 3, |_| false), None);
+        assert_eq!(send_dependency(&flights, 3, |_| true), Some((5, crate::queues::WHY_SEND)));
+        assert_eq!(send_dependency(&[(7, None)], 0, |_| false), Some((7, crate::queues::WHY_UNTOLD)));
+    }
+
+    #[test]
+    fn shared_reads_and_disjoint_ranges_can_overlap() {
+        let mut a = Touch::default();
+        let mut b = Touch::default();
+        let read = TexUse { write: false, bracket: false };
+        a.textures.insert(4, read);
+        b.textures.insert(4, read);
+        a.reads.insert(8, vec![(2, 6)]);
+        b.writes.insert(8, vec![(6, 9)]);
+        assert!(!meet(&a, &b).order);
+        b.writes.insert(8, vec![(5, 9)]);
+        assert!(meet(&a, &b).ranges && meet(&b, &a).ranges);
+        b.writes.clear();
+        b.textures.insert(4, TexUse { write: true, ..read });
+        assert!(meet(&a, &b).textures && meet(&b, &a).textures);
+        a.textures.insert(4, TexUse { write: true, ..read });
+        assert!(meet(&a, &b).order);
+    }
+
+    #[test]
     fn sparse_tile_mappings_wait_only_before_unmaps() {
         let operations = |unmaps| {
             let calls = std::cell::RefCell::new(Vec::new());
@@ -33552,6 +33670,35 @@ mod lazy_touch_and_submit_tests {
         assert!(!meet(&none, &write).order);
         assert!(!meet(&read, &none).order);
         assert!(!meet(&none, &none).order);
+    }
+
+    #[test]
+    fn rt_accesses_invalidate_binding_only_proof() {
+        let [(read, _read_log), (write, _write_log)] =
+            std::array::from_fn(|_| pix_test_support::mock_host_list());
+        read.mark_binding_only();
+        read.note_rt_read();
+        write.mark_binding_only();
+        write.note_rt_write();
+
+        let notes = PreludeNotes::default();
+        let read_touch = Touch::of(&[&read], None, &notes, 0);
+        let write_touch = Touch::of(&[&write], None, &notes, 0);
+
+        assert!(read_touch.rt_read);
+        assert!(!read_touch.binding_only);
+        assert!(read_touch.needs_sends(false));
+        assert!(write_touch.rt_write);
+        assert!(!write_touch.binding_only);
+        assert!(write_touch.needs_sends(false));
+        assert_eq!(
+            send_dependency(&[(5, Some(&read_touch))], 0, |_| false),
+            Some((5, crate::queues::WHY_UNTOLD))
+        );
+        assert_eq!(
+            send_dependency(&[(7, Some(&write_touch))], 0, |_| false),
+            Some((7, crate::queues::WHY_UNTOLD))
+        );
     }
 
     #[test]
