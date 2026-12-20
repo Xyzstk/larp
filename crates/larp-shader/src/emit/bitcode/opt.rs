@@ -1161,7 +1161,9 @@ impl Module {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
                         let eff = effects.as_deref().expect("effects computed");
-                        reached = Some(self.drop_dead_insts(eff));
+                        let (live, shrank) = self.drop_dead_insts(eff);
+                        reached = Some(live);
+                        changed |= shrank;
                         dead_clean = true;
                     }
                     let simplified = self.simplify_cfg(reached);
@@ -1215,7 +1217,7 @@ impl Module {
         }
         // Run after LICM so a collapsed branch cannot trigger a preheader split.
         if passes & DIAMONDS != 0 {
-            self.fold_simple_diamonds();
+            self.fold_simple_diamonds(passes);
         }
         if passes & SINK != 0 {
             self.sink_to_lca();
@@ -1243,7 +1245,8 @@ impl Module {
     /// Only a closed diamond: each arm has one predecessor and the join has
     /// exactly those two incoming edges. Reuse the phi ids as selects, so all
     /// their users (including downstream phi edges) keep the same definitions.
-    fn fold_simple_diamonds(&mut self) {
+    fn fold_simple_diamonds(&mut self, passes: u32) {
+        let mut folded = false;
         const MAX_ARM_OPS: usize = 6;
         if self.blocks.len() < 4 {
             return;
@@ -1314,6 +1317,19 @@ impl Module {
             }
             self.blocks[entry].term = Some(Term::Br(join));
             incoming[join] = 1;
+            folded = true;
+        }
+        // Both arms now share a block. One scalar sweep sees common
+        // expressions from either arm and the newly formed selects.
+        let cleanup = passes & (FOLD | REUSE);
+        if folded && cleanup != 0 {
+            let effects = self.effects();
+            self.merge(cleanup, &effects, &mut None);
+            if passes & DEAD != 0 {
+                self.drop_dead_insts(&effects);
+                self.drop_unused_functions();
+                self.drop_unused_tables();
+            }
         }
     }
 
@@ -4347,7 +4363,22 @@ impl Module {
                 }
                 if class == Effect::Writes {
                     read.clear();
-                    read_raw.clear();
+                    // Group memory and shader outputs cannot alias a raw buffer.
+                    // Keep the mask-aware cache only. Lane operations, ordinary
+                    // loads and unknown writes still get a fresh epoch.
+                    let disjoint = read_raw.is_empty() || match &self.insts[i as usize].op {
+                        Op::Store(ptr, _) | Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, ..) =>
+                            matches!(self.types[self.type_of(*ptr).0 as usize], TypeDef::Ptr(_, 3)),
+                        Op::Call(f, _) => {
+                            let name = &self.funcs[*f as usize].name;
+                            ["dx.op.storeOutput.", "dx.op.storeVertexOutput.", "dx.op.storePrimitiveOutput."]
+                                .iter().any(|prefix| name.starts_with(prefix))
+                        }
+                        _ => false,
+                    };
+                    if !disjoint {
+                        read_raw.clear();
+                    }
                     alt_read.clear();
                 }
                 kept.push(i);
@@ -5489,8 +5520,8 @@ impl Module {
 
     /// Keeps the instructions with an effect, the branch conditions, and what
     /// they read, transitively; empties unreachable blocks and returns
-    /// reachability (leaving function/table cleanup to [`Self::optimise`]).
-    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+    /// reachability and whether any live block body shrank.
+    fn drop_dead_insts(&mut self, effects: &[Effect]) -> (Vec<bool>, bool) {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -5520,16 +5551,19 @@ impl Module {
                 mark(&mut live, &mut work, v)
             });
         }
+        let mut shrank = false;
         for (b, blk) in self.blocks.iter_mut().enumerate() {
             if reached[b] {
+                let old = blk.body.len();
                 blk.body.retain(|&i| live[i as usize]);
+                shrank |= old != blk.body.len();
                 blk.phis.retain(|&i| live[i as usize]);
             } else {
                 blk.body.clear();
                 blk.phis.clear();
             }
         }
-        reached
+        (reached, shrank)
     }
 
     /// Retypes `i32` PHI nodes whose only incoming edges and non-PHI uses are
@@ -6311,7 +6345,9 @@ mod tests {
                 }
                 let reached = if !dead_clean {
                     dead_clean = true;
-                    Some(fresh.drop_dead_insts(&effects))
+                    let (live, shrank) = fresh.drop_dead_insts(&effects);
+                    changed |= shrank;
+                    Some(live)
                 } else {
                     None
                 };
@@ -6330,7 +6366,7 @@ mod tests {
             }
             fresh.drop_unused_functions();
             fresh.drop_unused_tables();
-            fresh.fold_simple_diamonds();
+            fresh.fold_simple_diamonds(ALL);
             fresh.sink_to_lca();
             kept.single_latches();
             fresh.single_latches();
@@ -8747,6 +8783,82 @@ mod tests {
         assert!(k.m.is_provably_finite_f32(f_clamp, 6));
         assert!(k.m.is_provably_finite_f32(phi_acyc, 6), "acyclic finite PHI must be finite");
         assert!(!k.m.is_provably_finite_f32(phi_cyc, 6), "cyclic loop PHI must be rejected");
+    }
+
+    #[test]
+    fn raw_load_distance_and_disjoint_writes() {
+        use crate::emit::shader::Shader;
+        for (gap, expected) in [
+            ("24", 1), ("25", 1), ("tgsm", 1), ("export", 1),
+            ("barrier", 2), ("discard", 2), ("uav", 2),
+        ] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(SLOT_TABLES);
+            let zero = s.m.i32(0);
+            let four = s.m.i32(4);
+            let first = s.raw_buffer_load_i32(b, h, zero, 1, 4, true);
+            let x = s.m.extract(b, first, 0);
+            let distance = gap.parse::<usize>().ok();
+            match gap {
+                "tgsm" => {
+                    s.lds_dwords = 1;
+                    let lds = s.lds();
+                    let p = s.m.element(b, lds, zero);
+                    s.m.store(b, p, x);
+                }
+                "export" => { s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &[x]); }
+                "barrier" => { s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[four]); }
+                "discard" => { s.op(b, "discard", Attr::NoUnwind, s.t.void, 82, &[zero]); }
+                "uav" => { s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h, x]); }
+                _ => {
+                    for j in 2..distance.unwrap() {
+                        let k = s.m.i32(j as u32);
+                        s.m.bin(b, Bin::Add, x, k);
+                    }
+                }
+            }
+            let off = if distance.is_some() { four } else { zero };
+            let second = s.raw_buffer_load_i32(b, h, off, 1, 4, true);
+            let y = s.m.extract(b, second, 0);
+            s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &[x, y]);
+            s.m.terminate(b, Term::Ret);
+            if let Some(distance) = distance {
+                let body = &s.m.blocks[b].body;
+                let pos = |v| body.iter().position(|&i| i == inst_id(v)).unwrap();
+                assert_eq!(pos(second) - pos(first), distance);
+            }
+            s.m.optimise(LOADS | DEAD | FOLD);
+            let loads: Vec<_> = s.m.blocks[b].body.iter().filter_map(|&i| {
+                if let Op::Call(f, args) = &s.m.insts[i as usize].op
+                    && s.m.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32"
+                {
+                    return s.m.raw_load_mask(args);
+                }
+                None
+            }).collect();
+            assert_eq!(loads.len(), expected, "{gap}");
+            if distance.is_some() {
+                assert_eq!(loads, [3], "{gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn folded_diamond_merges_equal_arm_values() {
+        let Diamond { k: Kit { mut m, b, writes, .. }, x, y, then, other } = diamond();
+        let Some(Term::Br(join)) = m.blocks[then].term else { unreachable!() };
+        let left = m.bin(then, Bin::Add, x, y);
+        let right = m.bin(other, Bin::Add, x, y);
+        let ty = m.int(32);
+        let p = m.phi(join, ty);
+        m.set_phi(p, vec![(left, then), (right, other)]);
+        m.call(join, writes, vec![p, x]);
+        m.optimise(DIAMONDS | REUSE | FOLD | DEAD);
+        assert!(m.blocks[join].phis.is_empty());
+        assert_eq!(m.blocks[b].body.iter().filter(|&&i|
+            matches!(m.insts[i as usize].op, Op::Bin(Bin::Add, ..))).count(), 1);
+        assert_eq!(stores(&m, join)[0][0], left);
     }
 
     #[test]

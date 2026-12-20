@@ -219,7 +219,7 @@ pub(crate) mod pred {
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(crate) enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
@@ -1071,16 +1071,25 @@ impl Module {
     /// Provable power-of-2 byte alignment of an integer value `v`, capped at 16
     /// (returns one of `1, 2, 4, 8, 16`).
     pub(crate) fn known_align(&self, v: V, depth: u32) -> u32 {
-        let mut visiting = Vec::new();
-        self.known_align_inner(v, depth, &mut visiting)
+        self.known_align_inner(v, depth, &mut Vec::new()).min(16)
+    }
+
+    /// A naturally aligned span of up to sixteen dwords cannot cross
+    /// a 64 KiB directory page, even at the end of the address space.
+    pub(crate) fn single_page(&self, lo: V, words: u8) -> bool {
+        let bytes = 4 * u32::from(words);
+        if let Some((32, address)) = self.int_k(lo) {
+            return (address & 0xffff) + u64::from(bytes) <= 65536;
+        }
+        self.known_align_inner(lo, 12, &mut Vec::new()) >= bytes
     }
 
     fn known_align_inner(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> u32 {
         if let Some((_, k)) = self.int_k(v) {
             return if k == 0 {
-                16
+                64
             } else {
-                1u32 << k.trailing_zeros().min(4)
+                1u32 << k.trailing_zeros().min(6)
             };
         }
         if depth == 0 {
@@ -1093,9 +1102,9 @@ impl Module {
         match &self.insts[idx as usize].op {
             Op::Bin(Bin::Shl, x, y) => match self.int_k(*y) {
                 Some((_, s)) => {
-                    let s = (s.min(4)) as u32;
+                    let s = (s.min(6)) as u32;
                     let base = self.known_align_inner(*x, next, visiting);
-                    (base << s).min(16)
+                    (base << s).min(64)
                 }
                 None => self.known_align_inner(*x, next, visiting),
             },
@@ -1108,7 +1117,7 @@ impl Module {
             Op::Bin(Bin::Mul, x, y) => {
                 let a = self.known_align_inner(*x, next, visiting);
                 let b = self.known_align_inner(*y, next, visiting);
-                a.saturating_mul(b).min(16)
+                a.saturating_mul(b).min(64)
             }
             Op::Select(_, x, y) => self
                 .known_align_inner(*x, next, visiting)
@@ -1118,7 +1127,7 @@ impl Module {
                     return 1;
                 }
                 visiting.push(idx);
-                let mut best = 16u32;
+                let mut best = 64u32;
                 for &(val, _) in inc {
                     best = best.min(self.known_align_inner(val, next, visiting));
                     if best <= 1 {
@@ -2015,6 +2024,113 @@ impl Module {
             self.globals[n as usize].init = Some(i);
         }
         g
+    }
+
+    /// Split the completed entry prologue only after all entry values have
+    /// been emitted. The original atomic's users now see the reconverged phi.
+    pub fn guard_wave_counter(&mut self, ptr: V, old: V, reserve: V) -> Result<(), &'static str> {
+        let V::Inst(id) = old else {
+            return Err("wave counter reservation is not an instruction");
+        };
+        let Some(entry) = self.blocks.first() else {
+            return Err("module has no entry block");
+        };
+        let Some(init) = entry.body.iter().position(|&i| matches!(self.insts[i as usize].op,
+            Op::Store(p, _) if p == ptr))
+        else {
+            return Err("wave counter initialization missing from entry block");
+        };
+        let Some(rel_at) = entry.body[init + 1..].iter().position(|&i| i == id) else {
+            return Err("wave counter reservation missing after initialization");
+        };
+        let at = init + 1 + rel_at;
+        let body = &mut self.blocks[0].body;
+        let mut rest = body.split_off(init);
+        let tail = rest.split_off(at - init + 1);
+        rest.pop();
+        let store = rest.remove(0);
+        let clear = self.new_block();
+        let sync = self.new_block();
+        let take = self.new_block();
+        let join = self.new_block();
+        let zero = self.i32(0);
+        let ty = self.int(32);
+        let ft = self.func_ty(ty, vec![ty]);
+        self.ptr(ft);
+        let f = self.function("dx.op.flattenedThreadIdInGroup.i32", ft, Some(Attr::ReadNone), false);
+        let code = self.i32(96);
+        let thread = self.call(0, f, vec![code]);
+        let leader = self.cmp(0, pred::EQ, thread, zero);
+        self.blocks[join].term = self.blocks[0].term.take();
+        self.terminate(0, Term::CondBr(leader, clear, sync));
+        self.blocks[clear].body.push(store);
+        self.terminate(clear, Term::Br(sync));
+        self.blocks[sync].body = rest;
+        self.terminate(sync, Term::CondBr(reserve, take, join));
+        let op = self.insts[id as usize].op.clone();
+        let ticket = self.push(take, ty, op);
+        self.terminate(take, Term::Br(join));
+        for &next in successors(self.blocks[join].term).iter() {
+            for &i in &self.blocks[next].phis {
+                if let Op::Phi(edges) = &mut self.insts[i as usize].op {
+                    for (_, from) in edges {
+                        if *from == 0 {
+                            *from = join;
+                        }
+                    }
+                }
+            }
+        }
+        self.insts[id as usize].op = Op::Phi(vec![(zero, sync), (ticket, take)]);
+        self.blocks[join].phis.push(id);
+        self.blocks[join].body = tail;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_body(&self, b: usize) -> &[u32] {
+        &self.blocks[b].body
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_phis(&self, b: usize) -> &[u32] {
+        &self.blocks[b].phis
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inst_op(&self, i: u32) -> &Op {
+        &self.insts[i as usize].op
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dx_op_code(&self, i: u32) -> Option<i64> {
+        match &self.insts[i as usize].op {
+            Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.") => {
+                args.first().and_then(|&a| self.int_k(a)).map(|(_, code)| code as i64)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn barrier_modes(&self) -> Vec<u32> {
+        let mut modes = Vec::new();
+        for block in &self.blocks {
+            for &i in &block.body {
+                if self.dx_op_code(i) == Some(80)
+                    && let Op::Call(_, args) = &self.insts[i as usize].op
+                    && let Some((_, m)) = args.get(1).and_then(|&a| self.int_k(a))
+                {
+                    modes.push(m as u32);
+                }
+            }
+        }
+        modes
     }
 
     pub fn new_block(&mut self) -> usize {
