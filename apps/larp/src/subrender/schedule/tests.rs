@@ -1749,7 +1749,7 @@ fn light_workers_publish_before_exit_and_release_on_early_return() {
                                 assert_eq!(ACTIVE.get().dil, (early != Some(A1)).then_some(1));
                             }
                             C => assert!(f.a1_done || f.rt1_ready),
-                            B => assert!(f.a2_done || f.rt4_ready),
+                            B => assert!(f.a2_done || (f.rt4_ready && f.past_46)),
                             _ => {}
                         }
                     }
@@ -1758,7 +1758,10 @@ fn light_workers_publish_before_exit_and_release_on_early_return() {
                     }
                     match part {
                         A1 => active.rt_complete(1),
-                        A2 => active.rt_complete(4),
+                        A2 => {
+                            active.rt_complete(4);
+                            active.publish(|f| f.past_46 = true);
+                        }
                         _ => {
                             send.send(part).unwrap();
                             return;

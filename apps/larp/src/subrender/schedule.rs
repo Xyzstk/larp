@@ -28,8 +28,22 @@ fn supported(hash: &str, run: usize) -> bool {
         && run == 0x043C_38A0
 }
 
-pub(super) fn requested(hash: &str, run: usize) -> bool {
-    supported(hash, run) && enabled(std::env::var_os(SWITCH).as_deref())
+pub(super) fn requested(hash: &str, run: usize, base: usize) -> bool {
+    if !supported(hash, run) || !enabled(std::env::var_os(SWITCH).as_deref()) {
+        return false;
+    }
+    // Check before planning any detours. The scheduler cannot undo a partial install.
+    if !patches::mirror_matches(|rva, len| {
+        // SAFETY: recording_threads supplies the mapped retail image selected above,
+        // before any hook is installed. All ranges are in its code section.
+        unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }
+    }) {
+        tracing::warn!(
+            "recording threads: mirror upload code differs, continuing without the scheduler"
+        );
+        return false;
+    }
+    true
 }
 
 // The title starts after installation. The aligned x64 load in the call
@@ -261,6 +275,8 @@ struct Frame {
     extra: [usize; 4],
     water_ready: bool,
     past_46: bool,
+    // State::generation tags this slot along with the past_46 signal.
+    mirror: Option<patches::MirrorWeights>,
     dil: Option<u8>,
     rt1_ready: bool,
     rt4_ready: bool,
@@ -273,7 +289,7 @@ impl Frame {
         match part {
             Part::A2 => self.a1_done || (self.rt1_ready && self.dil.is_some()),
             Part::C => self.rt1_ready || self.a1_done,
-            Part::B => self.past_46 && (self.rt4_ready || self.a2_done),
+            Part::B => (self.rt4_ready && self.past_46) || self.a2_done,
             Part::WaterB => self.water_ready,
             _ => true,
         }
@@ -704,12 +720,21 @@ impl Active {
     }
 
     fn wait(self, ready: impl Fn(&Frame) -> bool) -> Option<u8> {
+        self.wait_for(ready, |f| if f.rt1_ready { f.dil } else { None })
+    }
+
+    // Consume a publication under the same generation check as the wait.
+    fn wait_for<T>(
+        self,
+        ready: impl Fn(&Frame) -> bool,
+        consume: impl FnOnce(&mut Frame) -> Option<T>,
+    ) -> Option<T> {
         let mut s = state();
         while self.generation == s.generation && !ready(&s.frame) {
             s = READY.wait(s).unwrap_or_else(|e| e.into_inner());
         }
-        if self.generation == s.generation && s.frame.rt1_ready {
-            s.frame.dil
+        if self.generation == s.generation {
+            consume(&mut s.frame)
         } else {
             None
         }
@@ -726,7 +751,7 @@ impl Active {
                 self.wait(|f| f.rt1_ready || f.a1_done);
             }
             Part::B => {
-                self.wait(|f| f.rt4_ready || f.a2_done);
+                self.wait(|f| f.ready_to_hoist(Part::B));
             }
             Part::WaterA => self.publish(|f| f.water_ready = true),
             Part::WaterB => {

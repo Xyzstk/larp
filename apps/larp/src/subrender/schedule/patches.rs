@@ -20,6 +20,46 @@ const LOCK: usize = 0x04E9_B640;
 const EVENT: usize = 0x5930;
 const EXEC: usize = 0x043C_4370;
 const HISTORY: usize = 0x0329_8510;
+const MIRROR_SITE: usize = 0x025E_852E;
+const MIRROR_UPLOAD: usize = 0x04E3_D460;
+const NOTIFY: usize = 0x04DA_8E20;
+const CBV_TABLE: usize = 0x5540;
+const CBV_FLAGS: usize = 0x70C0;
+const GRAPHICS_CONTEXT: usize = 0x12A8;
+const MIRROR_BYTES: usize = 48;
+
+// Check the stack source and length, upload call, notify and slot clear, plus
+// both wrappers through their tail jumps. call_site rechecks the call at install.
+const MIRROR_CODE: [(usize, &[u8]); 3] = [
+    (
+        0x025E_851B,
+        &[
+            0x4C, 0x8D, 0x44, 0x24, 0x20, 0x41, 0xB9, 0x30, 0x00, 0x00, 0x00, 0x89, 0xF2, 0xC1,
+            0xEB, 0x02, 0x48, 0x89, 0xF9, 0xE8, 0x2D, 0x4F, 0x85, 0x02, 0x48, 0x89, 0xF9, 0x89,
+            0xF2, 0x49, 0x89, 0xC0, 0xE8, 0xE0, 0x08, 0x7C, 0x02, 0x66, 0xC7, 0x84, 0x5F, 0xC0,
+            0x70, 0x00, 0x00, 0x00, 0x00,
+        ],
+    ),
+    (
+        MIRROR_UPLOAD,
+        &[
+            0x48, 0x81, 0xC1, 0x80, 0x27, 0x01, 0x00, 0xE9, 0x54, 0xA4, 0x1F, 0xFB,
+        ],
+    ),
+    (
+        NOTIFY,
+        &[
+            0x0F, 0xB7, 0xD2, 0x41, 0xB1, 0x01, 0xC1, 0xEA, 0x02, 0xE9, 0xE2, 0xDC, 0x25, 0xFB,
+        ],
+    ),
+];
+
+/// Returns whether the mapped caller and both helpers match the retail ABI.
+pub(super) fn mirror_matches<'a>(mut read: impl FnMut(usize, usize) -> &'a [u8]) -> bool {
+    MIRROR_CODE
+        .iter()
+        .all(|&(rva, bytes)| read(rva, bytes.len()) == bytes)
+}
 
 unsafe extern "C" {
     fn larp_light_begin();
@@ -54,6 +94,7 @@ fn calls(
         (0x015B_4CE2, LOCK_RT, first_rt as *const ()),
         (0x015B_4E0F, DIL_CALL, larp_light_dil as *const ()),
         (0x015B_5120, DEPTH, larp_light_depth as *const ()),
+        (MIRROR_SITE, MIRROR_UPLOAD, mirror_upload as *const ()),
         (0x015B_5787, LOCK_RT, first_rt as *const ()),
         (0x015B_58AE, MARKER, past_46 as *const ()),
         (0x015B_5C66, MARKER, larp_light_49 as *const ()),
@@ -137,15 +178,12 @@ unsafe fn bind_cbv(base: usize, ctx: usize, id_rva: usize, cbv_rva: usize) {
         }
         let slot = (id >> 2) as usize;
         let cbv = base + cbv_rva;
-        let cell = (ctx + 0x5540 + slot * 8) as *mut usize;
+        let cell = (ctx + CBV_TABLE + slot * 8) as *mut usize;
         if cell.read() != cbv {
             cell.write(cbv);
             let dirty = (ctx + 0x20) as *mut u64;
             dirty.write(dirty.read() | (0x1000u64 << (id & 3)));
-            let notify: extern "system" fn(usize, u32, u32) =
-                std::mem::transmute(base + 0x04DA_8E20);
-            notify(ctx, id, 0);
-            *((ctx + 0x70C0 + slot * 2) as *mut u16) = 0;
+            notify_cbv(ctx, id, 0, std::mem::transmute(base + NOTIFY));
         }
     }
 }
@@ -161,7 +199,7 @@ unsafe fn bind_part(base: usize, part: Part, object: usize) {
     // The viewport array is grown for the added index bytes before hooks go live.
     unsafe {
         let block = tls();
-        let ctx = *((block + 0x12A8) as *const usize);
+        let ctx = *((block + GRAPHICS_CONTEXT) as *const usize);
         if part != Part::WaterB {
             *((block + 0x973) as *mut u8) = 1;
             *((block + 0x974) as *mut u32) = 0;
@@ -225,6 +263,75 @@ extern "system" fn first_rt(ctx: usize, index: u32) -> u64 {
     result
 }
 
+type Upload = extern "system" fn(usize, u32, *const u8, usize) -> usize;
+type Notify = extern "system" fn(usize, u32, usize);
+
+/// # Safety
+/// The worker owns ctx, id indexes its global CBV tables and notify is the
+/// retail setter. data is zero for a static CBV or this context's upload.
+unsafe fn notify_cbv(ctx: usize, id: u32, data: usize, notify: Notify) {
+    notify(ctx, id, data);
+    let slot = (id >> 2) as usize;
+    // SAFETY: the caller guarantees a live context and a valid slot.
+    unsafe { ((ctx + CBV_FLAGS + slot * 2) as *mut u16).write(0) };
+}
+
+/// The setup at 0x015B_5532 and resolve at 0x015B_621B use different
+/// contexts. Only the constants can cross workers, never the upload pointer.
+#[derive(Debug)]
+pub(super) struct MirrorWeights {
+    id: u32,
+    bytes: [u8; MIRROR_BYTES],
+}
+
+impl MirrorWeights {
+    fn capture(active: Active, id: u32, src: &[u8]) {
+        if !matches!(active.part, Part::A1 | Part::A2)
+            || id == 0
+            || (id >> 2) as usize >= (CBV_FLAGS - CBV_TABLE) / size_of::<usize>()
+        {
+            return;
+        }
+        let Ok(bytes) = src.try_into() else { return };
+        let mut s = state();
+        if active.generation == s.generation && !s.frame.past_46 {
+            s.frame.mirror = Some(Self { id, bytes });
+        }
+    }
+
+    fn take(active: Active) -> Option<Self> {
+        if active.part != Part::B {
+            return None;
+        }
+        let mut s = state();
+        if active.generation == s.generation {
+            s.frame.mirror.take()
+        } else {
+            None
+        }
+    }
+
+    /// # Safety
+    /// ctx is B's live graphics context. upload and notify implement the
+    /// checked retail ABI and copy the constants before returning.
+    unsafe fn bind(self, ctx: usize, upload: Upload, notify: Notify) {
+        let data = upload(ctx, self.id, self.bytes.as_ptr(), self.bytes.len());
+        // SAFETY: capture checked the slot and the allocation belongs to ctx.
+        unsafe { notify_cbv(ctx, self.id, data, notify) };
+    }
+}
+
+extern "system" fn mirror_upload(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
+    let active = ACTIVE.get();
+    if active.part != Part::Whole && len == MIRROR_BYTES && !src.is_null() {
+        // SAFETY: the verified caller supplies the initialized block at rsp + 0x20.
+        MirrorWeights::capture(active, id, unsafe { std::slice::from_raw_parts(src, len) });
+    }
+    // SAFETY: call_site verified this target and we forward the original arguments.
+    let original: Upload = unsafe { std::mem::transmute(image() + MIRROR_UPLOAD) };
+    original(ctx, id, src, len)
+}
+
 extern "system" fn past_46(ctx: usize, id: u32) -> u64 {
     if ACTIVE.get().part == Part::A2 {
         ACTIVE.get().publish(|f| f.past_46 = true);
@@ -236,8 +343,21 @@ extern "system" fn past_46(ctx: usize, id: u32) -> u64 {
 }
 
 extern "system" fn history(a: usize, b: usize, c: usize, d: usize) -> u64 {
-    if ACTIVE.get().part == Part::B {
-        ACTIVE.get().wait(|f| f.past_46);
+    if let Some(weights) = MirrorWeights::take(ACTIVE.get())
+        && let Some(block) = larp_loader::title_tls_block()
+    {
+        // SAFETY: B runs with the same live worker TLS layout as bind_part.
+        // Both retail wrappers were checked before the scheduler was installed.
+        unsafe {
+            let ctx = *((block + GRAPHICS_CONTEXT) as *const usize);
+            if ctx != 0 {
+                weights.bind(
+                    ctx,
+                    std::mem::transmute(image() + MIRROR_UPLOAD),
+                    std::mem::transmute(image() + NOTIFY),
+                );
+            }
+        }
     }
     // SAFETY: this is the original history call with all four register arguments.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
@@ -621,6 +741,189 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mirror_preflight_rejects_each_changed_byte() {
+        let [(start, caller), (upload, _), (notify, _)] = MIRROR_CODE;
+        assert_eq!(
+            (start, upload, notify),
+            (0x025E_851B, 0x04E3_D460, 0x04DA_8E20)
+        );
+        assert_eq!(start + caller.len(), 0x025E_854A);
+        let site = 0x025E_852E - start;
+        assert_eq!(&caller[site..site + 5], &[0xE8, 0x2D, 0x4F, 0x85, 0x02]);
+        for (offset, target) in [(site, upload), (site + 13, notify)] {
+            assert_eq!(caller[offset], 0xE8);
+            let rel = i32::from_le_bytes(caller[offset + 1..offset + 5].try_into().unwrap());
+            assert_eq!(
+                (start + offset + 5).wrapping_add_signed(rel as isize),
+                target
+            );
+        }
+        for (site, bytes) in MIRROR_CODE {
+            let verify = |data: &[u8]| {
+                mirror_matches(|rva, len| {
+                    if rva == site {
+                        &data[..len]
+                    } else {
+                        MIRROR_CODE.iter().find(|c| c.0 == rva).unwrap().1
+                    }
+                })
+            };
+            let mut data = bytes.to_vec();
+            assert!(verify(&data));
+            for i in 0..data.len() {
+                data[i] ^= 1;
+                assert!(!verify(&data), "site {site:#x}, byte {i}");
+                data[i] ^= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn mirror_weights_capture_before_past_46_and_reach_b_once() {
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        for producer in [Part::A1, Part::A2] {
+            reset_frame(Frame::default(), false);
+            let generation = state().generation;
+            let active = |part| Active {
+                part,
+                generation,
+                dil: None,
+            };
+            let mut src = std::array::from_fn::<_, 48, _>(|i| i as u8);
+            let original = src;
+            MirrorWeights::capture(active(producer), 9, &src);
+            src.fill(0);
+            for other in [Part::Whole, Part::B, Part::C, Part::WaterA, Part::WaterB] {
+                MirrorWeights::capture(active(other), 10, &src);
+            }
+            for id in [0, 3520, u32::MAX] {
+                MirrorWeights::capture(active(producer), id, &src);
+            }
+            MirrorWeights::capture(active(producer), 11, &src[..47]);
+            active(Part::A2).publish(|f| f.past_46 = true);
+            MirrorWeights::capture(active(producer), 12, &src);
+            assert!(MirrorWeights::take(active(producer)).is_none());
+            let weights = MirrorWeights::take(active(Part::B)).unwrap();
+            assert_eq!(weights.id, 9);
+            assert_eq!(weights.bytes, original);
+            assert!(MirrorWeights::take(active(Part::B)).is_none());
+        }
+        reset_frame(Frame::default(), false);
+    }
+
+    #[test]
+    fn mirror_weights_skip_empty_frames_and_stale_workers() {
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        let next = || {
+            reset_frame(Frame::default(), false);
+            let generation = state().generation;
+            [Part::A2, Part::B].map(|part| Active {
+                part,
+                generation,
+                dil: None,
+            })
+        };
+        let [old_a, old_b] = next();
+        MirrorWeights::capture(old_a, 9, &[1; 48]);
+        old_a.publish(|f| f.past_46 = true);
+        // B skipped the resolve, and no mirror was visible in the next frame.
+        let [a, b] = next();
+        a.publish(|f| f.past_46 = true);
+        assert!(MirrorWeights::take(b).is_none());
+
+        let [a, b] = next();
+        MirrorWeights::capture(a, 10, &[2; 48]);
+        MirrorWeights::capture(old_a, 11, &[3; 48]);
+        a.publish(|f| f.past_46 = true);
+        assert!(MirrorWeights::take(old_b).is_none());
+        assert_eq!(MirrorWeights::take(b).unwrap().bytes, [2; 48]);
+        reset_frame(Frame::default(), false);
+    }
+
+    fn check_b_handoff(fallback: bool) {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        reset_frame(Frame::default(), false);
+        let generation = state().generation;
+        let [a2, b] = [Part::A2, Part::B].map(|part| Active {
+            part,
+            generation,
+            dil: None,
+        });
+        a2.publish(|f| {
+            f.a1_done = true;
+            f.rt4_ready = !fallback;
+        });
+        let exit = a2.enter();
+        assert!(!state().frame.ready_to_hoist(Part::B));
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _exit = b.enter();
+            let weights = MirrorWeights::take(b);
+            assert!(MirrorWeights::take(b).is_none());
+            tx.send(weights).unwrap();
+        });
+        MirrorWeights::capture(a2, 9, &[7; 48]);
+        let mut exit = Some(exit);
+        if fallback {
+            drop(exit.take());
+        } else {
+            a2.publish(|f| f.past_46 = true);
+        }
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(exit);
+        reset_frame(Frame::default(), false);
+        worker.join().unwrap();
+        let weights = result.expect("B completes after publication").unwrap();
+        assert_eq!((weights.id, weights.bytes), (9, [7; 48]));
+    }
+
+    #[test]
+    fn part_b_waits_for_past_46_at_enter_even_after_early_rt4_ready() {
+        check_b_handoff(false);
+    }
+
+    #[test]
+    fn part_b_unblocks_on_a2_exit_fallback_and_consumes_weights() {
+        check_b_handoff(true);
+    }
+
+    #[test]
+    fn mirror_rebind_notifies_with_the_new_pointer_and_clears_only_its_slot() {
+        extern "system" fn upload(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
+            // SAFETY: the fixture reserves 64 aligned bytes for the trace and payload.
+            unsafe {
+                (ctx as *mut u32).write(id);
+                if len == 48 {
+                    std::ptr::copy_nonoverlapping(src, (ctx + 16) as *mut u8, len);
+                }
+            }
+            ctx + 16
+        }
+        extern "system" fn notify(ctx: usize, id: u32, data: usize) {
+            // SAFETY: these aligned trace fields belong to the fixture below.
+            unsafe {
+                ((ctx + 4) as *mut u32).write(id);
+                ((ctx + 8) as *mut usize).write(data);
+            }
+        }
+        let mut context = vec![u64::MAX; 0x7100 / 8];
+        let ctx = context.as_mut_ptr() as usize;
+        let weights = MirrorWeights {
+            id: 9,
+            bytes: [0xAB; 48],
+        };
+        // SAFETY: context covers the trace and slot 2, and both callbacks are synchronous.
+        unsafe { weights.bind(ctx, upload, notify) };
+        assert_eq!(context[0], 9 | (9 << 32));
+        assert_eq!(context[1], (ctx + 16) as u64);
+        assert_eq!(&context[2..8], &[0xABAB_ABAB_ABAB_ABAB; 6]);
+        assert_eq!(context[0x70C0 / 8], 0xFFFF_0000_FFFF_FFFF);
+    }
+
+    #[test]
     fn dil_publishes_only_for_a1_and_depth_keeps_the_first_value() {
         let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
         reset_frame(Frame::default(), false);
@@ -732,6 +1035,7 @@ mod tests {
             (0x015B_4CE2, 0x03D1_D5F9),
             (0x015B_4E0F, 0x03A2_373C),
             (0x015B_5120, 0x03B1_7A4B),
+            (0x025E_852E, 0x0285_4F2D),
             (0x015B_5787, 0x03D1_CB54),
             (0x015B_58AE, 0xFEDB_419D),
             (0x015B_5C66, 0xFEDB_3DE5),

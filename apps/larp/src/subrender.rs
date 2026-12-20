@@ -790,7 +790,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
     let most = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8);
     let text = std::env::var("LARP_SUBRENDER_WORKERS").ok();
     let threads = asked(most, text.as_deref(), larp_hle::modules::placement::fast_core_count);
-    let scheduled = schedule::requested(blake3_hex, s.run_phases);
+    let scheduled = schedule::requested(blake3_hex, s.run_phases, base);
     let async_compute = larp_core::switch::asked("LARP_ASYNC_COMPUTE");
     let plan = Plan::new(threads, scheduled, async_compute);
     // A missing TLS index or failed expansion leaves the built-in runner intact. Only apply the
