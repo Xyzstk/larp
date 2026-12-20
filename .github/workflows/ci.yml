@@ -130,7 +130,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           # A pull request needs its history for the file list below.
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
 
       # A pull request runs these tests only when it changes what they cover
@@ -142,8 +142,9 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             BASE="${{ github.event.pull_request.base.sha }}"
             HEAD="${{ github.event.pull_request.head.sha }}"
-            COVERED=$(git diff --name-only "$BASE" "$HEAD" | grep -E '^(linux/|tools/|\.github/)' || true)
-            if [ -z "$COVERED" ]; then
+            if ! CHANGED=$(git diff --name-only "$BASE" "$HEAD"); then
+              echo "Could not list the changed files: running everything."
+            elif ! grep -qE '^(linux/|tools/|\.github/)' <<< "$CHANGED"; then
               echo "No change under linux/, tools/ or .github/: skipping."
               run=false
             fi
