@@ -17,6 +17,12 @@
 // feeds the translator's cache key (`crate::sources`).
 larp_core::agility_for_tests!();
 
+// The checked instruction encoder lives with the shared test support
+// (`tests/support/`), outside `src/`: declared here, in a module only
+// tests compile, it never enters the translator's cache key.
+#[path = "../../tests/support/gfx10_encoder.rs"]
+mod test_encoder;
+
 /// `(Q, r)`: `Q = floor(a * 2^32 / d)` as the translation computes it in
 /// 32 bits, `d = 2^w - 1`, and the remainder of `a * (2^32 mod d)` by `d`.
 fn quotient(a: u32, w: u32) -> (u32, u32) {
@@ -1437,6 +1443,7 @@ pub(super) mod gpu {
 
     mod host_float_tests {
         use super::*;
+        use crate::emit::buffer_tests::test_encoder::{Src, Vgpr, vop2 as build_vop2};
 
         struct ResetFloatBits(Option<u32>);
         impl Drop for ResetFloatBits {
@@ -1513,7 +1520,7 @@ pub(super) mod gpu {
         #[test]
         fn bitmask_isolates_each_fast_path_in_emitted_dxil() {
             // 1. FMax/FMin: only bit 0 changes emitted DXIL.
-            let max_body = [vop2(0x10, 0, 2, vgpr(1))];
+            let max_body = [build_vop2(0x10, Vgpr(0), Src::Vgpr(1), Vgpr(2)).unwrap()];
             let dxil_0 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
             let dxil_1 = with_float_bits(1, || build_valu_cs(&max_body).dxil);
             let dxil_2 = with_float_bits(2, || build_valu_cs(&max_body).dxil);
@@ -1523,7 +1530,7 @@ pub(super) mod gpu {
             assert_eq!(dxil_0, dxil_4, "bit 2 must not affect v_max_f32 lowering");
 
             // 2. legacy_mul (dynamic): bit 1 only optimizes constant factors; two dynamic operands stay unchanged.
-            let mul_body = [vop2(0x07, 0, 2, vgpr(1))];
+            let mul_body = [build_vop2(0x07, Vgpr(0), Src::Vgpr(1), Vgpr(2)).unwrap()];
             let m0 = with_float_bits(0, || build_valu_cs(&mul_body).dxil);
             let m1 = with_float_bits(1, || build_valu_cs(&mul_body).dxil);
             let m2 = with_float_bits(2, || build_valu_cs(&mul_body).dxil);
@@ -1535,7 +1542,7 @@ pub(super) mod gpu {
             // 3. legacy_mul with inline normal constant vs subnormal literal:
             // normal constant skips its own zero check; subnormal literal must NOT.
             let sub_const_body = [vop2(0x07, 0, 1, 0xFF), 0x0000_0001];
-            let norm_const_body = [vop2(0x07, 0, 1, 244)]; // 2.0 inline float
+            let norm_const_body = [build_vop2(0x07, Vgpr(0), Src::Const(244), Vgpr(1)).unwrap()]; // 2.0 inline float
             let sub_dxil = with_float_bits(2, || build_valu_cs(&sub_const_body).dxil);
             let norm_base = with_float_bits(0, || build_valu_cs(&norm_const_body).dxil);
             let norm_dxil = with_float_bits(2, || build_valu_cs(&norm_const_body).dxil);
@@ -1584,7 +1591,7 @@ pub(super) mod gpu {
                 }
             }
             for (op, name) in [(0x10u32, "v_max_f32"), (0x0F, "v_min_f32")] {
-                let body = [vop2(op, 0, 2, vgpr(1))];
+                let body = [build_vop2(op, Vgpr(0), Src::Vgpr(1), Vgpr(2)).unwrap()];
                 let base = eval_shader(0, &body, &cases);
                 let fast = eval_shader(1, &body, &cases);
                 for ((label_b, b_res), (label_f, f_res)) in base.iter().zip(fast.iter()) {
@@ -1663,7 +1670,7 @@ pub(super) mod gpu {
                     pair_cases.push([a, b, 0, 0]);
                 }
             }
-            let dyn_body = [vop2(0x07, 0, 2, vgpr(1))];
+            let dyn_body = [build_vop2(0x07, Vgpr(0), Src::Vgpr(1), Vgpr(2)).unwrap()];
             let base = eval_shader(0, &dyn_body, &pair_cases);
             let fast = eval_shader(2, &dyn_body, &pair_cases);
             for ((label_b, b_res), (label_f, f_res)) in base.iter().zip(fast.iter()) {
@@ -2058,9 +2065,9 @@ pub(super) mod gpu {
         fn all_bitmask_combinations_match_baseline_on_combined_shader() {
             // Exercises v_max_f32, v_min_f32, v_mul_legacy_f32, and med3(x, -1.0, 1.0) together.
             let body = [
-                vop2(0x10, 5, 2, vgpr(1)), // v5 = max(v1, v2)
-                vop2(0x0F, 6, 2, vgpr(1)), // v6 = min(v1, v2)
-                vop2(0x07, 7, 6, vgpr(5)), // v7 = legacy_mul(v5, v6)
+                build_vop2(0x10, Vgpr(5), Src::Vgpr(1), Vgpr(2)).unwrap(), // v5 = max(v1, v2)
+                build_vop2(0x0F, Vgpr(6), Src::Vgpr(1), Vgpr(2)).unwrap(), // v6 = min(v1, v2)
+                build_vop2(0x07, Vgpr(7), Src::Vgpr(5), Vgpr(6)).unwrap(), // v7 = legacy_mul(v5, v6)
                 vop3_med3(0, vgpr(7), 243, 242)[0], // v0 = med3(v7, -1.0, 1.0)
                 vop3_med3(0, vgpr(7), 243, 242)[1],
             ];
@@ -2100,7 +2107,7 @@ pub(super) mod gpu {
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, true), 0b111);
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101, true), 0b101);
 
-            let max_body = [vop2(0x10, 0, 2, vgpr(1))];
+            let max_body = [build_vop2(0x10, Vgpr(0), Src::Vgpr(1), Vgpr(2)).unwrap()];
             let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
             let base_w32 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
             let non_nv_w32 = with_float_bits(
