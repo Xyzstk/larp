@@ -182,6 +182,9 @@ struct HudlessState<T> {
     drawn: Option<(T, [u32; 2])>,
     /// Where `drawn` came from (the frame without the interface only).
     kind: Option<Bare>,
+    /// Last logged `Bare` source kind; persists across per-frame `kind` resets so
+    /// steady-state frames do not spam `Streamline: HUD-less source kind`.
+    logged_kind: Option<Bare>,
 }
 
 type Hudless = HudlessState<ID3D12Resource>;
@@ -204,7 +207,24 @@ impl<T: Clone> HudlessState<T> {
             generation: 0,
             drawn: None,
             kind: None,
+            logged_kind: None,
         }
+    }
+
+    /// Clears the current frame's drawable texture and kind while keeping
+    /// `logged_kind` intact so steady-state frames do not re-log.
+    fn clear_frame(&mut self) -> Option<(T, [u32; 2])> {
+        self.kind = None;
+        self.drawn.take()
+    }
+
+    /// Records a newly drawn HUD-less frame, returning whether `bare` changed
+    /// since the last logged kind and any displaced texture to drop off-lock.
+    fn record_drawn(&mut self, bare: Bare, target: T, size: [u32; 2]) -> (bool, Option<(T, [u32; 2])>) {
+        let log = self.logged_kind != Some(bare);
+        self.logged_kind = Some(bare);
+        self.kind = Some(bare);
+        (log, self.drawn.replace((target, size)))
     }
 
     fn check_completed_value(&mut self, val: u64) -> Option<u64> {
@@ -395,8 +415,7 @@ fn query_fence_values(fence: Option<&ID3D12Fence>) -> (u64, Option<u64>) {
 fn clear_and_age_unlocked(mutex: &Mutex<Hudless>) {
     let (old_drawn, fence_snap) = {
         let mut held = mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let old_drawn = held.drawn.take();
-        held.kind = None;
+        let old_drawn = held.clear_frame();
         let snap = (!held.device_removed && !held.retired.is_empty()).then(|| held.fence.clone());
         (old_drawn, snap)
     };
@@ -489,8 +508,7 @@ fn acquire_ring_texture(
     let (completed, present_completed) = query_fence_values(Some(&fence));
     let (plan, old_drawn, dropped) = {
         let mut held = mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let old_drawn = held.drawn.take();
-        held.kind = None;
+        let old_drawn = held.clear_frame();
         let dropped = held.age_retired_at(completed, present_completed);
         let plan = if held.check_completed_value(completed).is_none() {
             RingPlan::Unavailable
@@ -739,11 +757,11 @@ fn record_hudless(
             held.pending_sources.push(source);
         }
         if drawn {
-            if held.kind != Some(bare) {
+            let (log, prev) = held.record_drawn(bare, target, size);
+            if log {
                 tracing::info!(?bare, ?size, format = out.0, "Streamline: HUD-less source kind");
             }
-            held.kind = Some(bare);
-            held.drawn.replace((target, size))
+            prev
         } else {
             None
         }
@@ -4418,6 +4436,36 @@ pub(super) mod tests {
         });
         assert!(matches!(out, SwitchOutcome::Accepted { recompose: false, .. }));
         assert!(refused_state.recompose_refused);
+    }
+
+    #[test]
+    fn hudless_logged_kind_persists_across_frame_clears() {
+        let mut state: HudlessState<u32> = HudlessState::new();
+        let size = [2560, 1440];
+        let mut logged = Vec::new();
+        for (i, bare) in [Bare::Scene, Bare::Scene, Bare::Whole, Bare::Whole, Bare::Scene]
+            .into_iter()
+            .enumerate()
+        {
+            // Both production frame resets clear `drawn` and `kind` before recording.
+            let _ = state.clear_frame();
+            assert!(state.drawn.is_none());
+            assert_eq!(state.kind, None);
+            let _ = state.clear_frame();
+            let (should_log, displaced) = state.record_drawn(bare, i as u32 + 1, size);
+            assert!(displaced.is_none());
+            assert_eq!(state.kind, Some(bare));
+            logged.push(should_log);
+        }
+        assert_eq!(logged, vec![true, false, true, false, true]);
+
+        // A skipped frame clears drawable state and preserves the previous logged kind.
+        let displaced = state.clear_frame();
+        assert_eq!(displaced, Some((5, size)));
+        assert!(state.drawn.is_none());
+        assert_eq!(state.kind, None);
+        let (should_log, _) = state.record_drawn(Bare::Scene, 6, size);
+        assert!(!should_log);
     }
 }
 
