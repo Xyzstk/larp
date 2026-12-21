@@ -1,0 +1,994 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The screens driven headless: keyboard-only onboarding and Home, the accessibility
+//! tree of every page in both looks, text scaling, and the footer links.
+
+mod common;
+
+use common::scratch;
+use eframe::egui::{self, Key, Modifiers};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use larpcity_launcher::core::config::{AppDirs, Config, Theme};
+use larpcity_launcher::core::gpu::GpuInfo;
+use larpcity_launcher::core::net::Net;
+use larpcity_launcher::demo;
+use larpcity_launcher::ui::Shell;
+use larpcity_launcher::ui::app::{App, NoticeKind, Page};
+use std::time::{Duration, Instant};
+
+type H = Harness<'static, Shell>;
+
+fn harness(app: App, size: [f32; 2]) -> H {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(size[0], size[1]))
+        .build_state(|ctx, shell: &mut Shell| shell.ui(ctx), Shell::new(app));
+    h.run_steps(3);
+    h
+}
+
+/// A launcher over the made-up setup, already past onboarding.
+fn demo_app(tag: &str) -> App {
+    let d = demo::build(&scratch(tag).join("demo"));
+    let mut cfg = Config::load(&d.dirs);
+    cfg.onboarded = true;
+    cfg.save(&d.dirs).unwrap();
+    let mut app = App::new(d.dirs, Net::new(false), GpuInfo::default());
+    app.dry_open = true;
+    app
+}
+
+/// Role and spoken name of the control that has keyboard focus.
+fn focused(h: &H) -> Option<(egui::accesskit::Role, String)> {
+    h.root()
+        .query_all_by(|n| n.is_focused() && n.role() != egui::accesskit::Role::Window)
+        .next()
+        .map(|n| {
+            let node = n.accesskit_node();
+            (
+                node.role(),
+                node.label().or_else(|| node.value()).unwrap_or_default(),
+            )
+        })
+}
+
+fn press(h: &mut H, key: Key) {
+    h.key_press(key);
+    h.run_steps(3);
+}
+
+/// Presses Tab until the focused control's name contains `name`; the names passed on the way.
+fn tab_to(h: &mut H, name: &str) -> Vec<String> {
+    let mut seen = Vec::new();
+    for _ in 0..120 {
+        press(h, Key::Tab);
+        let label = focused(h).map(|f| f.1).unwrap_or_default();
+        if label.contains(name) {
+            return seen;
+        }
+        seen.push(label);
+    }
+    panic!("Tab never reached {name:?}; it passed {seen:?}");
+}
+
+fn has(h: &H, text: &str) -> bool {
+    h.query_all_by_label_contains(text).next().is_some()
+}
+
+/// Whether "Start without any mods" does anything on this system: LARP's Linux start
+/// script does not pass the switch on, and the launcher says so instead of writing it.
+fn no_mods_is_used(h: &H) -> bool {
+    let setting = larpcity_launcher::core::settings_schema::Setting::by_key("LARP_NO_MODS");
+    h.state().app.setting_unused(setting.unwrap()).is_none()
+}
+
+/// Clicks the control named `name` after scrolling it into view: on a long page a
+/// click only lands on what is on screen.
+fn click_in_view(h: &mut H, name: &str) {
+    h.get_by_label(name).scroll_to_me();
+    h.run_steps(24);
+    h.get_by_label(name).click();
+    h.run_steps(3);
+}
+
+#[test]
+fn onboarding_and_home_with_the_keyboard_only() {
+    let home = scratch("ui-keys");
+    let d = demo::build(&home.join("demo"));
+    // A first start: nothing chosen yet, but a Larp folder is known (as when bundled in the zip).
+    let dirs = AppDirs {
+        root: home.join("first-start"),
+    };
+    Config {
+        larp_root: d.larp_root.to_string_lossy().into_owned(),
+        ..Config::default()
+    }
+    .save(&dirs)
+    .unwrap();
+    let mut app = App::new(dirs, Net::new(false), GpuInfo::default());
+    app.dry_open = true;
+    let mut h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, "Select Your Game Folder") && has(&h, "Step 1 of 3"));
+
+    // Step 1: the folder can be typed; the dialog button is not the only way.
+    let before = tab_to(&mut h, "Or type the folder path");
+    assert!(before.iter().any(|l| l == "Choose Folder"), "{before:?}");
+    assert!(
+        before.iter().all(|l| !l.is_empty()),
+        "every stop on the way has a name: {before:?}"
+    );
+    h.event(egui::Event::Text("Z:\\no such folder".into()));
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().app.onboarding_step, 0);
+    assert!(has(&h, "Problem:"), "a wrong folder is explained in words");
+    h.state_mut().app.path_input.clear();
+    tab_to(&mut h, "Or type the folder path");
+    h.event(egui::Event::Text(d.game_dir.to_string_lossy().into_owned()));
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    assert_eq!(
+        h.state().app.onboarding_step,
+        1,
+        "{:?}",
+        h.state().app.onboarding_error
+    );
+    assert!(
+        has(&h, demo::TITLE),
+        "the title comes from the game's own manifest"
+    );
+    assert!(has(&h, "Step 2 of 3") && has(&h, "Default · data") && has(&h, "Default · cache"));
+
+    // Step 2 and 3.
+    tab_to(&mut h, "Continue");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().app.onboarding_step, 2);
+    assert!(has(&h, "Choose Your Look"));
+    tab_to(&mut h, "Light");
+    assert_eq!(focused(&h).unwrap().0, egui::accesskit::Role::RadioButton);
+    press(&mut h, Key::Space);
+    assert_eq!(h.state().app.cfg.theme, Theme::Light);
+    assert!(
+        has(&h, "Light, selected"),
+        "the choice is in the card's name, not only in its outline"
+    );
+    tab_to(&mut h, "Dark");
+    press(&mut h, Key::Space);
+    assert_eq!(h.state().app.cfg.theme, Theme::Dark);
+    tab_to(&mut h, "Get Started");
+    press(&mut h, Key::Enter);
+    assert!(h.state().app.cfg.onboarded);
+    assert_eq!(h.state().app.page, Page::Home);
+    assert!(
+        Config::load(&h.state().app.dirs).onboarded,
+        "saved for the next start"
+    );
+
+    // Home: tabs, then PLAY. The "game" is the demo's stand-in script.
+    assert!(has(&h, "CURRENT GAME") && has(&h, demo::TITLE) && has(&h, "Sessions Played"));
+    let before = tab_to(&mut h, "PLAY");
+    assert!(
+        before.iter().all(|l| !l.is_empty()),
+        "every stop before PLAY has a name: {before:?}"
+    );
+    for tab in ["Home", "Mods", "Achievements", "Settings", "Console"] {
+        assert!(
+            before.iter().any(|l| l.ends_with(tab)),
+            "{tab} is reachable: {before:?}"
+        );
+    }
+    press(&mut h, Key::Enter);
+    assert!(
+        h.state().app.running.is_some() || h.state().app.last_session.is_some(),
+        "{:?}",
+        h.state().app.notices
+    );
+    let start = Instant::now();
+    while h.state().app.last_session.is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the stand-in did not end"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        h.run_steps(1);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        h.state()
+            .app
+            .console
+            .snapshot()
+            .iter()
+            .any(|l| l.contains("stand-in, no game is started"))
+    );
+
+    // Ctrl+K: search, arrow keys, Enter, Escape.
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    h.key_press_modifiers(ctrl, Key::K);
+    h.run_steps(3);
+    assert!(h.state().app.search_open);
+    assert_eq!(
+        focused(&h).map(|f| f.0),
+        Some(egui::accesskit::Role::TextInput),
+        "typing goes straight into the search field"
+    );
+    h.event(egui::Event::Text("console".into()));
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    assert!(!h.state().app.search_open);
+    assert_eq!(h.state().app.page, Page::Console);
+    h.key_press_modifiers(ctrl, Key::K);
+    h.run_steps(3);
+    h.event(egui::Event::Text("frame gen".into()));
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    assert_eq!(
+        h.state().app.page,
+        Page::Settings,
+        "a setting found by search opens Settings at that row"
+    );
+    h.key_press_modifiers(ctrl, Key::K);
+    h.run_steps(3);
+    assert!(h.state().app.search_open);
+    press(&mut h, Key::Escape);
+    assert!(!h.state().app.search_open, "Escape closes the search");
+}
+
+#[test]
+fn every_control_on_every_page_has_a_name() {
+    use egui::accesskit::Role;
+    let mut h = harness(demo_app("ui-names"), [1400.0, 800.0]);
+    let interactive = [
+        Role::Button,
+        Role::CheckBox,
+        Role::RadioButton,
+        Role::ComboBox,
+        Role::TextInput,
+        Role::MultilineTextInput,
+        Role::Link,
+        Role::Slider,
+        Role::SpinButton,
+    ];
+    let mut summary = String::new();
+    let mut shown = std::collections::BTreeSet::new();
+    // Collected and reported together, so one run shows everything there is to fix.
+    let mut problems = std::collections::BTreeSet::new();
+    for theme in [Theme::Dark, Theme::Light] {
+        for page in [
+            Page::Home,
+            Page::Mods,
+            Page::Achievements,
+            Page::Settings,
+            Page::Console,
+            Page::Versions,
+            Page::About,
+        ] {
+            {
+                let app = &mut h.state_mut().app;
+                app.cfg.theme = theme;
+                app.page = page;
+                app.notices.clear();
+                app.notify(NoticeKind::Error, "Example problem");
+            }
+            h.run_steps(3);
+            let (mut controls, mut nodes) = (0, 0);
+            for node in h.root().query_all_by(|_| true) {
+                nodes += 1;
+                let n = node.accesskit_node();
+                shown.extend(n.label().unwrap_or_default().chars());
+                if interactive.contains(&n.role()) {
+                    controls += 1;
+                    let name = n.label().unwrap_or_default();
+                    if name.trim().is_empty() {
+                        problems.insert(format!("{page:?}: a {:?} without a name", n.role()));
+                    }
+                }
+            }
+            if controls < 8 {
+                problems.insert(format!("{page:?} exposes only {controls} controls"));
+            }
+            if !has(&h, "Problem:") {
+                problems.insert(format!(
+                    "{page:?}: a message does not carry its kind as a word"
+                ));
+            }
+            // The whole page by keyboard: one full round of Tab only ever lands on named controls.
+            let mut stops = 0;
+            let mut first = None;
+            for _ in 0..400 {
+                press(&mut h, Key::Tab);
+                let Some((role, name)) = focused(&h) else {
+                    continue;
+                };
+                if name.trim().is_empty() {
+                    problems.insert(format!("{page:?}: Tab stops on a {role:?} without a name"));
+                    continue;
+                }
+                if first.as_ref() == Some(&(role, name.clone())) && stops > 2 {
+                    break;
+                }
+                first.get_or_insert((role, name));
+                stops += 1;
+            }
+            summary.push_str(&format!(
+                "{theme:?} {page:?}: {nodes} nodes, {controls} named controls, {stops} Tab stops\n"
+            ));
+        }
+    }
+    // Onboarding, each step.
+    h.state_mut().app.cfg.onboarded = false;
+    for step in 0..3 {
+        h.state_mut().app.onboarding_step = step;
+        h.run_steps(3);
+        let mut controls = 0;
+        for node in h.root().query_all_by(|_| true) {
+            let n = node.accesskit_node();
+            shown.extend(n.label().unwrap_or_default().chars());
+            if interactive.contains(&n.role()) {
+                controls += 1;
+                if n.label().unwrap_or_default().trim().is_empty() {
+                    problems.insert(format!(
+                        "onboarding step {step}: a {:?} without a name",
+                        n.role()
+                    ));
+                }
+            }
+        }
+        summary.push_str(&format!(
+            "Onboarding step {}: {controls} named controls\n",
+            step + 1
+        ));
+    }
+    // Every character on screen exists in the bundled fonts: no empty boxes for icons.
+    let font = egui::FontId::proportional(14.0);
+    let missing: String = shown
+        .iter()
+        .filter(|c| !c.is_control() && !h.ctx.fonts_mut(|f| f.has_glyph(&font, **c)))
+        .collect();
+    if !missing.is_empty() {
+        problems.insert(format!("no glyph in the bundled fonts for: {missing:?}"));
+    }
+    assert!(shown.len() > 60);
+    std::fs::write(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("accessibility-summary.txt"),
+        summary,
+    )
+    .unwrap();
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn pages_survive_large_text_and_a_small_window() {
+    let mut h = harness(demo_app("ui-scale"), [860.0, 560.0]);
+    for scale in [0.8, 1.0, 2.0] {
+        h.state_mut().app.cfg.text_scale = scale;
+        h.state_mut().app.cfg.reduced_motion = scale > 1.5;
+        for page in [
+            Page::Home,
+            Page::Mods,
+            Page::Achievements,
+            Page::Settings,
+            Page::Console,
+            Page::Versions,
+            Page::About,
+        ] {
+            h.state_mut().app.page = page;
+            h.run_steps(3);
+            assert!(
+                has(&h, "Support on Ko-fi"),
+                "{page:?} at {scale}: the footer stays"
+            );
+        }
+        for step in 0..3 {
+            h.state_mut().app.cfg.onboarded = false;
+            h.state_mut().app.onboarding_step = step;
+            h.run_steps(3);
+            assert!(has(&h, &format!("Step {} of 3", step + 1)));
+        }
+        h.state_mut().app.cfg.onboarded = true;
+    }
+    assert_eq!(
+        h.ctx.zoom_factor(),
+        2.0,
+        "the text size setting scales the whole interface"
+    );
+}
+
+#[test]
+fn footer_links_settings_and_mods() {
+    let mut h = harness(demo_app("ui-links"), [1400.0, 800.0]);
+    h.get_by_label_contains("Support on Ko-fi").click();
+    h.run_steps(3);
+    h.get_by_label_contains("Website").click();
+    h.run_steps(3);
+    h.get_by_label_contains("Join Fluxer").click();
+    h.run_steps(3);
+    assert_eq!(
+        h.state().app.opened,
+        [
+            "https://ko-fi.com/gamingwithhomie",
+            "https://larpcity.xyz/",
+            larpcity_launcher::FLUXER_INVITE
+        ]
+    );
+
+    // About repeats both links and credits the people whose work this builds on.
+    h.get_by_label("About").click();
+    h.run_steps(3);
+    assert_eq!(h.state().app.page, Page::About);
+    assert_eq!(h.query_all_by_label_contains("Support on Ko-fi").count(), 2);
+    assert!(has(&h, "https://ko-fi.com/gamingwithhomie") && has(&h, "https://larpcity.xyz/"));
+    assert!(has(&h, "Hi_Voltag3") && has(&h, "owsware") && has(&h, "No telemetry"));
+
+    // Mods: a switch per mod; screen readers get its state with its name.
+    h.state_mut().app.page = Page::Mods;
+    h.run_steps(3);
+    let switched_on = |h: &H, name: &str| {
+        h.get_by_label(name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+    };
+    assert!(switched_on(&h, "PhotoMode.dll") && !switched_on(&h, "OldTweak.dll"));
+    h.get_by_label("PhotoMode.dll").click();
+    h.run_steps(3);
+    assert!(
+        !h.state()
+            .app
+            .mods
+            .iter()
+            .find(|m| m.name == "PhotoMode.dll")
+            .unwrap()
+            .enabled
+    );
+    if no_mods_is_used(&h) {
+        h.get_by_label("Start without any mods").click();
+        h.run_steps(3);
+        assert_eq!(h.state().app.env.get("LARP_NO_MODS").as_deref(), Some("1"));
+    } else {
+        assert!(has(&h, "Not used by the Linux build"));
+    }
+
+    // Settings: accessibility switches, Discord off until asked for, no update address.
+    h.state_mut().app.page = Page::Settings;
+    h.run_steps(3);
+    assert!(!h.state().app.cfg.discord_presence && h.state().app.cfg.update_url.is_empty());
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Reduce motion")
+        .click();
+    h.run_steps(3);
+    assert!(h.state().app.cfg.reduced_motion);
+    h.get_by_label("Light").click();
+    h.run_steps(3);
+    assert_eq!(h.state().app.cfg.theme, Theme::Light);
+    // On Linux the experimental switches are ones its start script does not pass
+    // on, so they carry that tag instead.
+    assert!(
+        has(&h, "[Experimental]") || (cfg!(target_os = "linux") && has(&h, "[Not on Linux]")),
+        "risky switches are marked in words"
+    );
+    assert!(
+        Config::load(&h.state().app.dirs).reduced_motion,
+        "choices are saved at once"
+    );
+}
+
+/// What LARP's Linux start script does not read is shown switched off, with the
+/// reason. The system is a field of the app, so this is checked on any system.
+#[test]
+fn linux_shows_what_its_start_script_does_not_read() {
+    use larpcity_launcher::core::Os;
+    use larpcity_launcher::core::settings_schema::Setting;
+    let mut app = demo_app("ui-linux");
+    app.os = Os::Linux;
+    app.reload_files();
+    app.page = Page::Mods;
+    let mut h = harness(app, [1400.0, 800.0]);
+    let disabled = |h: &H, name: &str| {
+        let mut named = h.query_all_by_label(name).peekable();
+        assert!(named.peek().is_some(), "nothing is named {name:?}");
+        named.any(|n| n.accesskit_node().is_disabled())
+    };
+
+    // Mods: the switch is there, cannot be used, and says why.
+    assert!(has(&h, "Not used by the Linux build of LARP."));
+    assert!(disabled(&h, "Start without any mods"));
+    assert!(!has(&h, "makes LARP skip all three"));
+    h.get_by_label("Start without any mods").click();
+    h.run_steps(3);
+    assert_eq!(h.state().app.env.get("LARP_NO_MODS"), None);
+    assert!(!disabled(&h, "Refresh"));
+
+    // Settings: a switch it does not pass on is marked in words and cannot be
+    // changed; one it does pass on is as on Windows.
+    h.state_mut().app.page = Page::Settings;
+    h.run_steps(3);
+    assert!(has(&h, "[Not on Linux]"));
+    assert!(disabled(
+        &h,
+        Setting::by_key("LARP_SAFE_MODE").unwrap().label
+    ));
+    assert!(!disabled(
+        &h,
+        Setting::by_key("LARP_UPSCALER").unwrap().label
+    ));
+    assert!(disabled(&h, "Input preset"));
+}
+
+#[test]
+fn the_scroll_bar_is_a_named_keyboard_control() {
+    use egui::accesskit::Role;
+    // A small window with large text: Home has to scroll even with its banner at
+    // the lowest.
+    let mut app = demo_app("ui-scroll");
+    app.cfg.text_scale = 1.5;
+    let mut h = harness(app, [1000.0, 600.0]);
+    let before = tab_to(&mut h, "Page scroll bar");
+    assert!(
+        before.iter().any(|n| n.contains("PLAY")),
+        "the page comes before its scroll bar: {before:?}"
+    );
+    assert_eq!(focused(&h).unwrap().0, Role::ScrollBar);
+    let value = |h: &H| {
+        let node = h
+            .root()
+            .query_all_by(|n| n.is_focused() && n.role() == Role::ScrollBar)
+            .next()
+            .expect("the scroll bar keeps keyboard focus");
+        let n = node.accesskit_node();
+        (n.numeric_value().unwrap(), n.max_numeric_value().unwrap())
+    };
+    press(&mut h, Key::Home);
+    assert_eq!(value(&h).0, 0.0);
+    press(&mut h, Key::End);
+    let (at, max) = value(&h);
+    assert!(
+        max > 0.0 && at == max,
+        "End goes to the bottom: {at} of {max}"
+    );
+    press(&mut h, Key::ArrowUp);
+    let (at, max) = value(&h);
+    assert!(
+        at < max,
+        "Up scrolls back and focus stays on the bar: {at} of {max}"
+    );
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(value(&h).0, max);
+    // The footer follows the page in Tab order.
+    press(&mut h, Key::Tab);
+    assert!(focused(&h).unwrap().1.contains("Support on Ko-fi"));
+}
+
+#[test]
+fn focus_rings_are_for_the_keyboard() {
+    use larpcity_launcher::ui::theme;
+    let mut h = harness(demo_app("ui-focus"), [1400.0, 800.0]);
+    assert!(
+        !theme::focus_visible(&h.ctx) && focused(&h).is_none(),
+        "nothing is ringed at start-up"
+    );
+    press(&mut h, Key::Tab);
+    assert!(theme::focus_visible(&h.ctx) && focused(&h).is_some());
+    // A real mouse click on a tab: it works, and it leaves no ring behind.
+    // (The first "Mods" is the tab; Home has a shortcut of the same name.)
+    let at = h.get_all_by_label("Mods").next().unwrap().rect().center();
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(2);
+    }
+    assert_eq!(h.state().app.page, Page::Mods);
+    assert!(!theme::focus_visible(&h.ctx));
+    assert!(
+        focused(&h).is_none(),
+        "a clicked button does not keep the focus: {:?}",
+        focused(&h)
+    );
+    // The keyboard brings the rings back.
+    press(&mut h, Key::Tab);
+    assert!(theme::focus_visible(&h.ctx) && focused(&h).is_some());
+}
+
+#[test]
+fn messages_leave_by_themselves_but_problems_stay() {
+    let mut h = harness(demo_app("ui-toasts"), [1400.0, 800.0]);
+    {
+        let app = &mut h.state_mut().app;
+        app.notify(
+            NoticeKind::Info,
+            "The game closed after less than a minute.",
+        );
+        app.notify(NoticeKind::Success, "Saved.");
+        app.notify(NoticeKind::Error, "Example problem");
+    }
+    h.run_steps(3);
+    assert!(has(&h, "Note:") && has(&h, "Done:") && has(&h, "Problem:"));
+    for n in &mut h.state_mut().app.notices {
+        n.shown -= Duration::from_secs(30);
+    }
+    h.run_steps(3);
+    assert!(!has(&h, "Note:") && !has(&h, "Done:"), "old notes are gone");
+    assert!(has(&h, "Problem:"), "a problem waits for Dismiss");
+    assert!(
+        h.state()
+            .app
+            .console
+            .snapshot()
+            .iter()
+            .any(|l| l.contains("less than a minute")),
+        "what left is still in the Console"
+    );
+    h.get_by_label("Dismiss").click();
+    h.run_steps(3);
+    assert!(!has(&h, "Problem:"));
+}
+
+#[test]
+fn find_it_for_me_and_dropped_mods() {
+    let home = scratch("ui-find");
+    let d = demo::build(&home.join("demo"));
+    let dirs = AppDirs {
+        root: home.join("first-start"),
+    };
+    Config {
+        larp_root: d.larp_root.to_string_lossy().into_owned(),
+        ..Config::default()
+    }
+    .save(&dirs)
+    .unwrap();
+    let mut app = App::new(dirs, Net::new(false), GpuInfo::default());
+    app.dry_open = true;
+    // An empty place first, then the demo's folder, which holds one game.
+    app.search_roots = Some(vec![home.join("nothing-here")]);
+    let mut h = harness(app, [1400.0, 800.0]);
+    h.get_by_label("Find it for me").click();
+    h.run_steps(3);
+    assert_eq!(h.state().app.onboarding_step, 0);
+    assert!(has(&h, "Problem: No game was found"));
+    h.state_mut().app.search_roots = Some(vec![d.home.clone()]);
+    h.get_by_label("Find it for me").click();
+    h.run_steps(3);
+    assert_eq!(h.state().app.onboarding_step, 1);
+    assert_eq!(
+        h.state().app.cfg.game_dir,
+        d.game_dir.to_string_lossy().into_owned()
+    );
+    assert!(has(&h, demo::TITLE));
+
+    // Typing a path says at once whether the manifest is there.
+    h.state_mut().app.onboarding_step = 0;
+    h.run_steps(3);
+    assert!(has(&h, "appxmanifest.xml found"));
+    h.state_mut().app.path_input = home.to_string_lossy().into_owned();
+    h.run_steps(3);
+    assert!(has(&h, "appxmanifest.xml not found here"));
+
+    // Mods page: a file dropped on the window is copied in; another kind is refused.
+    {
+        let app = &mut h.state_mut().app;
+        app.cfg.onboarded = true;
+        app.page = Page::Mods;
+    }
+    h.run_steps(3);
+    let dropped = home.join("NewMod.asi");
+    std::fs::write(&dropped, b"mod").unwrap();
+    std::fs::write(home.join("notes.txt"), b"text").unwrap();
+    for file in ["NewMod.asi", "notes.txt"] {
+        h.input_mut().dropped_files.push(egui::DroppedFile {
+            path: Some(home.join(file)),
+            ..Default::default()
+        });
+    }
+    h.run_steps(3);
+    assert!(d.larp_root.join("mods").join("NewMod.asi").is_file());
+    assert!(!d.larp_root.join("mods").join("notes.txt").exists());
+    assert!(has(&h, "NewMod.asi") && has(&h, "Problem:") && has(&h, "Done:"));
+    // With no mods the page says so, and says how to add one.
+    h.state_mut().app.mods.clear();
+    h.run_steps(2);
+    assert!(has(&h, "No mods yet") && has(&h, "Drop .dll or .asi files here"));
+}
+
+#[test]
+fn mods_of_all_three_folders_and_the_script_hook() {
+    use egui::accesskit::{Role, Toggled};
+    use larpcity_launcher::core::mods::Place;
+    let home = scratch("ui-three");
+    let d = demo::build(&home.join("demo"));
+    let mut cfg = Config::load(&d.dirs);
+    cfg.onboarded = true;
+    cfg.save(&d.dirs).unwrap();
+    let mut app = App::new(d.dirs.clone(), Net::new(false), GpuInfo::default());
+    app.dry_open = true;
+    // The demo has a stand-in for the mods folder in the player's profile; a mod
+    // beside larp.exe is added here.
+    std::fs::create_dir_all(d.larp_root.join("bin/mods")).unwrap();
+    std::fs::write(d.larp_root.join("bin/mods/BesideExe.asi"), b"mod").unwrap();
+    app.reload_files();
+    app.page = Page::Mods;
+    let mut h = harness(app, [1400.0, 800.0]);
+
+    // Every folder LARP reads is listed, each mod under its own, in LARP's order.
+    let listed: Vec<String> = h
+        .state()
+        .app
+        .mods
+        .iter()
+        .map(|m| format!("{:?} {}", m.place, m.name))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "Larp ExampleTrainer.asi",
+            "Larp OldTweak.dll",
+            "Larp PhotoMode.dll",
+            "Bin BesideExe.asi",
+            "Profile MyOwnMod.asi",
+            "Profile PhotoMode.dll",
+        ]
+    );
+    let switched_on =
+        |h: &H, name: &str| h.get_by_label(name).accesskit_node().toggled() == Some(Toggled::True);
+    // Each folder is named as this system writes it.
+    let (in_larp, in_bin, in_profile) = (
+        Place::Larp.label(),
+        Place::Bin.label(),
+        Place::Profile.label(),
+    );
+    let beside_exe = format!("BesideExe.asi in {in_bin}");
+    let my_own = format!("MyOwnMod.asi in {in_profile}");
+    assert!(switched_on(&h, "PhotoMode.dll"));
+    assert!(switched_on(&h, &beside_exe));
+    assert!(switched_on(&h, &my_own));
+    assert!(switched_on(&h, &format!("PhotoMode.dll in {in_profile}")));
+    for place in Place::ALL {
+        assert!(
+            has(&h, &format!("Open folder {}", place.label())),
+            "{place:?} has its heading and its button"
+        );
+    }
+    assert!(
+        has(
+            &h,
+            &format!("Not loaded: {in_larp} has a file of the same name")
+        ),
+        "a namesake in an earlier folder is said to win"
+    );
+
+    // Off works where the file is, in each folder.
+    click_in_view(&mut h, &my_own);
+    assert!(d.profile_mods.join("MyOwnMod.asi.off").is_file());
+    click_in_view(&mut h, &beside_exe);
+    assert!(d.larp_root.join("bin/mods/BesideExe.asi.off").is_file());
+    click_in_view(&mut h, "PhotoMode.dll");
+    assert!(d.larp_root.join("mods/PhotoMode.dll.off").is_file());
+    assert!(
+        !has(&h, "Not loaded:"),
+        "with the first copy off, the profile's copy is the one LARP loads"
+    );
+
+    // A dropped file goes to the folder chosen, and never beside a namesake elsewhere.
+    assert_eq!(h.state().app.drop_target(), Place::Larp);
+    let radio = format!("Add dropped files to {in_profile}");
+    h.get_by_role_and_label(Role::RadioButton, &radio)
+        .scroll_to_me();
+    h.run_steps(24);
+    h.get_by_role_and_label(Role::RadioButton, &radio).click();
+    h.run_steps(3);
+    assert_eq!(h.state().app.cfg.mods_drop, Place::Profile);
+    assert_eq!(Config::load(&d.dirs).mods_drop, Place::Profile);
+    for file in ["Dropped.asi", "ExampleTrainer.asi"] {
+        std::fs::write(home.join(file), b"mod").unwrap();
+        h.input_mut().dropped_files.push(egui::DroppedFile {
+            path: Some(home.join(file)),
+            ..Default::default()
+        });
+    }
+    h.run_steps(3);
+    assert!(d.profile_mods.join("Dropped.asi").is_file());
+    assert!(!d.larp_root.join("mods/Dropped.asi").exists());
+    assert!(!d.profile_mods.join("ExampleTrainer.asi").exists());
+    assert!(has(&h, &format!("already in {in_larp}")));
+    assert!(has(&h, &format!("Dropped.asi to {in_profile}")));
+
+    // The script hook beside larp.exe has a row of its own and an honest note.
+    assert!(has(&h, "Script hook installed in bin\\"));
+    assert!(has(&h, "xinput1_4.dll is beside larp.exe") && has(&h, "does not switch it off"));
+    // "Start without any mods" is one switch for all three folders: nothing is
+    // renamed for it, and the hook is exactly as it was.
+    // (LARP's Linux start script does not pass the switch on: there it is shown
+    // switched off, with the reason.)
+    if no_mods_is_used(&h) {
+        click_in_view(&mut h, "Start without any mods");
+        assert_eq!(h.state().app.env.get("LARP_NO_MODS").as_deref(), Some("1"));
+    } else {
+        assert!(has(&h, "Not used by the Linux build"));
+    }
+    assert!(d.profile_mods.join("Dropped.asi").is_file());
+    assert!(d.profile_mods.join("PhotoMode.dll").is_file());
+    assert!(d.larp_root.join("mods/ExampleTrainer.asi").is_file());
+    assert_eq!(
+        std::fs::read(d.larp_root.join("bin/xinput1_4.dll"))
+            .unwrap()
+            .len(),
+        9_000
+    );
+    assert!(d.larp_root.join("bin/plugins/ExamplePlugin.asi").is_file());
+    assert!(d.larp_root.join("bin/scripts/example.luau").is_file());
+    assert!(has(&h, "Script hook installed in bin\\"));
+}
+
+#[test]
+fn browse_mods_links_each_have_a_name() {
+    use egui::accesskit::Role;
+    use larpcity_launcher::core::catalog;
+    let mut h = harness(demo_app("ui-browse"), [1400.0, 800.0]);
+    h.state_mut().app.page = Page::Mods;
+    h.run_steps(3);
+    assert!(
+        !has(&h, "Open page"),
+        "the links are on the tab of their own"
+    );
+    h.get_by_label("Browse mods").click();
+    h.run_steps(3);
+
+    let list = catalog::built_in();
+    assert!(list.mods.len() >= 30 && list.problems().is_empty());
+    let (mut links, mut unnamed) = (Vec::new(), Vec::new());
+    for node in h.root().query_all_by(|_| true) {
+        let n = node.accesskit_node();
+        let name = n.label().unwrap_or_default().to_string();
+        if n.role() == Role::Button {
+            if name.trim().is_empty() {
+                unnamed.push(format!("{:?}", n.role()));
+            }
+            if name.starts_with("Open page") {
+                links.push(name);
+            }
+        }
+    }
+    assert!(unnamed.is_empty(), "{unnamed:?}");
+    // One button an entry, and each says which mod's page it opens.
+    let mut expected: Vec<String> = list
+        .mods
+        .iter()
+        .map(|m| format!("Open page: {}", m.name))
+        .collect();
+    links.sort();
+    expected.sort();
+    assert_eq!(links, expected);
+
+    // Every category and entry is on the page in its own words.
+    for (category, entries) in list.by_category() {
+        assert!(has(&h, &category.to_uppercase()), "{category}");
+        for m in entries {
+            assert!(has(&h, &m.about), "{}", m.name);
+            assert!(has(&h, &format!("by {}", m.author)), "{}", m.name);
+            assert!(has(&h, &format!("Licence: {}.", m.licence)), "{}", m.name);
+        }
+    }
+    assert!(has(&h, "does not download, install or check"));
+    assert!(has(&h, "-Menu None") && has(&h, "For single-player use."));
+
+    // A button hands the author's page to the browser, and that is all it does.
+    click_in_view(&mut h, "Open page: Kerosene");
+    click_in_view(&mut h, "Open page: x3GPS");
+    assert_eq!(
+        h.state().app.opened,
+        [
+            "https://github.com/ACDevkit/Kerosene",
+            "https://github.com/Alexr03/x3GPS"
+        ]
+    );
+    // By keyboard as well.
+    tab_to(&mut h, "Open page: ViceHook");
+    press(&mut h, Key::Enter);
+    assert_eq!(
+        h.state().app.opened.last().map(String::as_str),
+        Some("https://github.com/0x000NULL/vicehook")
+    );
+    assert_eq!(h.state().app.opened.len(), 3);
+
+    // Back to what is installed; the search box reaches the list too.
+    click_in_view(&mut h, "Installed mods");
+    assert!(has(&h, "Open mods folder") && !has(&h, "Open page"));
+    h.state_mut()
+        .app
+        .run_action(larpcity_launcher::ui::app::Action::BrowseMods);
+    h.run_steps(3);
+    assert!(has(&h, "Open page: Kerosene"));
+}
+
+#[test]
+fn home_fits_its_row_at_every_size() {
+    for (size, scale) in [
+        ([1400.0, 800.0], 1.0),
+        ([1280.0, 720.0], 1.0),
+        ([1024.0, 640.0], 1.0),
+        ([1400.0, 800.0], 1.5),
+        ([1024.0, 640.0], 1.5),
+    ] {
+        let mut app = demo_app(&format!("ui-fit-{}-{}", size[0], scale * 100.0));
+        app.cfg.text_scale = scale;
+        let mut h = harness(app, size);
+        h.run_steps(3);
+        // Nodes report physical pixels; the window is measured in points.
+        let window = h.ctx.content_rect() * h.ctx.pixels_per_point();
+        // Nothing interactive on Home or Settings hangs out of the window sideways.
+        for page in [Page::Home, Page::Settings] {
+            h.state_mut().app.page = page;
+            h.run_steps(3);
+            for node in h.root().query_all_by(|n| {
+                matches!(
+                    n.role(),
+                    egui::accesskit::Role::Button
+                        | egui::accesskit::Role::ComboBox
+                        | egui::accesskit::Role::CheckBox
+                        | egui::accesskit::Role::TextInput
+                )
+            }) {
+                let r = node.rect();
+                assert!(
+                    r.left() >= window.left() - 1.0 && r.right() <= window.right() + 1.0,
+                    "{page:?} at {size:?} x {scale}: {:?} spans {:.0}..{:.0} of {:.0}",
+                    node.accesskit_node().label(),
+                    r.left(),
+                    r.right(),
+                    window.right()
+                );
+            }
+        }
+        h.state_mut().app.page = Page::Home;
+        h.run_steps(4);
+        assert!(has(&h, "View all"), "the strip links to the full list");
+        // At the usual text size the banner gives way, so the achievements row is whole
+        // above the footer without scrolling.
+        if scale == 1.0 {
+            let footer = h
+                .get_all_by_label_contains("Support on Ko-fi")
+                .next()
+                .unwrap()
+                .rect()
+                .top();
+            let card = h
+                .get_all_by_label_contains("Achievement 1")
+                .map(|n| n.rect().bottom())
+                .fold(0.0, f32::max);
+            assert!(
+                card > 0.0 && card < footer,
+                "at {size:?} the achievements row ends at {card:.0}, the footer starts at {footer:.0}"
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_links_mark_the_section_in_view() {
+    use egui::accesskit::{Role, Toggled};
+    let mut h = harness(demo_app("ui-sections"), [1400.0, 800.0]);
+    h.state_mut().app.page = Page::Settings;
+    h.run_steps(3);
+    let marked = |h: &H, name: &str| {
+        h.get_by_role_and_label(Role::Button, name)
+            .accesskit_node()
+            .toggled()
+            == Some(Toggled::True)
+    };
+    assert!(marked(&h, "Look") && !marked(&h, "Display"));
+    // A link scrolls to its section and takes the mark.
+    h.get_by_role_and_label(Role::Button, "Display").click();
+    h.run_steps(40);
+    assert!(marked(&h, "Display") && !marked(&h, "Look"));
+    // Without the choice, the place on the page says the same.
+    h.state_mut().app.section_pick = None;
+    h.run_steps(3);
+    assert_eq!(h.state().app.section_in_view, Some("Display"));
+    // A short section at the end cannot reach the top; chosen by its link it is marked.
+    h.get_by_role_and_label(Role::Button, "Discord").click();
+    h.run_steps(40);
+    assert!(marked(&h, "Discord") && !marked(&h, "Display"));
+}

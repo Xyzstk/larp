@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Settings, as one grid: a label column with the explanation under each label, and
+//! the control to its right. Jump links at the top lead to the sections.
+
+use super::folder_rows;
+use crate::core::config::Theme;
+use crate::core::larp::InputPreset;
+use crate::core::settings_schema::{self, Kind, Setting};
+use crate::core::timefmt;
+use crate::ui::app::{Action, App, Confirm, NoticeKind, Pick};
+use crate::ui::theme::Palette;
+use crate::ui::widgets::{self as w, CONTROL_WIDTH};
+use eframe::egui::{self, Align, CornerRadius, Key, Stroke, StrokeKind, Ui};
+
+const TEXT_SIZES: [u32; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
+
+/// How long Settings keeps scrolling to a setting found by search, and how long the
+/// outline around it stays.
+const FIND_SCROLL: std::time::Duration = std::time::Duration::from_millis(350);
+const FIND_MARK: std::time::Duration = std::time::Duration::from_secs(4);
+/// The longest a jump to a section takes to scroll.
+const JUMP_TIME: std::time::Duration = std::time::Duration::from_millis(700);
+
+const LOOK: &str = "Look and accessibility";
+const GAME: &str = "Game and folders";
+const SAVES: &str = "Save backups";
+const SOURCES: &str = "Release sources";
+const DISCORD: &str = "Discord rich presence";
+const LAUNCHER: &str = "Launcher updates and links";
+
+/// The short name of a section on its jump link.
+fn short(section: &'static str) -> &'static str {
+    match section {
+        LOOK => "Look",
+        GAME => "Game & folders",
+        settings_schema::GROUP_UPSCALING => "Upscaling",
+        settings_schema::GROUP_MODS => "Mods & safety",
+        settings_schema::GROUP_CONTROLS => "Controls",
+        SAVES => "Saves",
+        SOURCES => "Sources",
+        DISCORD => "Discord",
+        LAUNCHER => "Updates & links",
+        other => other,
+    }
+}
+
+/// A section title that a jump link can scroll to.
+fn section(ui: &mut Ui, app: &mut App, p: &Palette, name: &'static str) {
+    let resp = w::heading(ui, p, name);
+    if app.jump_to == Some(name) {
+        // A little air between the links and the title.
+        ui.scroll_to_rect(resp.rect.expand2(egui::vec2(0.0, 12.0)), Some(Align::TOP));
+    }
+    // For the mark on the jump links: the section in view is the last one whose
+    // title has passed the upper third of the page.
+    let view = ui.clip_rect();
+    if resp.rect.top() <= view.top() + view.height() * 0.35 {
+        app.section_seen = Some(name);
+    }
+    // The short sections at the end never get that far up, so one chosen by its
+    // link keeps the mark for as long as its title is on screen.
+    if app.section_pick == Some(name)
+        && !view.intersects(resp.rect)
+        && app.jump_asked.elapsed() > JUMP_TIME
+    {
+        app.section_pick = None;
+    }
+}
+
+/// An on/off row of the grid: the switch says "On" or "Off" beside it.
+fn switch_row(ui: &mut Ui, p: &Palette, label: &str, help: &str, value: &mut bool) -> bool {
+    w::field(ui, p, label, "", help, "", |ui, _| {
+        let caption = if *value { "On" } else { "Off" };
+        w::toggle(ui, p, value, label, caption).changed()
+    })
+    .1
+}
+
+/// A text row of the grid. `true` when the field was left, which is when it is saved.
+fn text_row(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    help: &str,
+    hint: &str,
+    text: &mut String,
+) -> bool {
+    w::field(ui, p, label, "", help, "", |ui, id| {
+        ui.add(w::edit(text, CONTROL_WIDTH).hint_text(hint))
+            .labelled_by(id)
+            .lost_focus()
+    })
+    .1
+}
+
+fn setting_row(ui: &mut Ui, app: &mut App, p: &Palette, setting: &'static Setting) {
+    let current = app.setting_value(setting);
+    // A switch LARP's Linux start script does not pass on is shown, switched off,
+    // with the reason in place of its explanation.
+    let unused = app.setting_unused(setting);
+    let tag = match (unused, setting.experimental) {
+        (Some(_), _) => "[Not on Linux]",
+        (None, true) => "[Experimental]",
+        (None, false) => "",
+    };
+    // The name of the line in the file is for those who edit by hand: it is in the tooltip.
+    let tip = format!("{} (LARP's default: {})", setting.key, setting.default);
+    let (resp, ()) = w::field(
+        ui,
+        p,
+        setting.label,
+        tag,
+        unused.unwrap_or(setting.help),
+        &tip,
+        |ui, label| {
+            if unused.is_some() {
+                ui.disable();
+            }
+            match setting.kind {
+                Kind::Choice(options) => {
+                    let mut pick: Option<Option<&str>> = None;
+                    egui::ComboBox::from_id_salt(setting.key)
+                        .width(CONTROL_WIDTH)
+                        .selected_text(setting.describe(current.as_deref()))
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    current.is_none(),
+                                    format!("Default ({})", setting.default),
+                                )
+                                .clicked()
+                            {
+                                pick = Some(None);
+                            }
+                            for (value, text) in options {
+                                if ui
+                                    .selectable_label(current.as_deref() == Some(*value), *text)
+                                    .clicked()
+                                {
+                                    pick = Some(Some(*value));
+                                }
+                            }
+                        })
+                        .response
+                        .labelled_by(label);
+                    if let Some(value) = pick {
+                        app.set_setting(setting, value);
+                    }
+                }
+                Kind::Text { hint, .. } => {
+                    ui.horizontal(|ui| {
+                        let text = app
+                            .edits
+                            .entry(setting.key)
+                            .or_insert_with(|| current.clone().unwrap_or_default());
+                        let edit = ui
+                            .add(w::edit(text, CONTROL_WIDTH - 148.0).hint_text(hint))
+                            .labelled_by(label);
+                        let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let value = text.trim().to_owned();
+                        if ui.button("Apply").clicked() || entered {
+                            app.set_setting(setting, (!value.is_empty()).then_some(value.as_str()));
+                        }
+                        if current.is_some()
+                            && w::text_button(ui, "Default")
+                                .on_hover_text(format!(
+                                    "Remove the line; LARP then uses {}",
+                                    setting.default
+                                ))
+                                .clicked()
+                        {
+                            app.set_setting(setting, None);
+                            app.edits.remove(setting.key);
+                        }
+                    });
+                }
+            }
+        },
+    );
+    if app.scroll_to == Some(setting.key) {
+        // The first frames of a page are still settling: scroll until they have.
+        if app.scroll_asked.elapsed() < FIND_SCROLL {
+            resp.scroll_to_me(Some(Align::Center));
+        }
+        ui.painter().rect_stroke(
+            resp.rect.expand(4.0),
+            CornerRadius::same(8),
+            Stroke::new(2.0_f32, p.accent_text),
+            StrokeKind::Outside,
+        );
+    }
+}
+
+/// The page's title and the links to its sections. They stay in place above the
+/// scrolling part, and the link of the section in view is marked.
+pub fn links(ui: &mut Ui, app: &mut App, p: &Palette) {
+    let strip = egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 24,
+            right: 24,
+            top: 16,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // A low window keeps the links only; the tab above already says "Settings".
+            if ui.ctx().content_rect().height() >= 520.0 {
+                ui.heading("Settings");
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                let mut sections = vec![LOOK, GAME];
+                sections.extend(settings_schema::groups().iter().copied());
+                sections.extend([SAVES, SOURCES, DISCORD, LAUNCHER]);
+                let current = app.section_in_view.unwrap_or(LOOK);
+                for name in sections {
+                    if w::nav_tab(ui, p, current == name, "", short(name), short(name))
+                        .on_hover_text(format!("Go to {name}"))
+                        .clicked()
+                    {
+                        app.jump_to = Some(name);
+                        app.jump_asked = std::time::Instant::now();
+                        app.section_pick = Some(name);
+                    }
+                }
+            });
+        });
+    let edge = strip.response.rect;
+    ui.painter().hline(
+        edge.x_range(),
+        edge.bottom(),
+        Stroke::new(1.0_f32, p.border.gamma_multiply(0.35)),
+    );
+    if app.scroll_to.is_some() {
+        app.section_pick = None;
+    }
+}
+
+pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
+    let groups = settings_schema::groups();
+
+    section(ui, app, p, LOOK);
+    w::field(ui, p, "Look", "", "", "", |ui, _| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            for (look, name) in [(Theme::Dark, "Dark"), (Theme::Light, "Light")] {
+                if ui.radio_value(&mut app.cfg.theme, look, name).changed() {
+                    app.save_cfg();
+                }
+            }
+        });
+    });
+    w::field(
+        ui,
+        p,
+        "Text size",
+        "",
+        "Scales the whole window.",
+        "",
+        |ui, label| {
+            let now = (app.cfg.text_scale * 100.0).round() as u32;
+            egui::ComboBox::from_id_salt("text-size")
+                .width(CONTROL_WIDTH)
+                .selected_text(format!("{now} %"))
+                .show_ui(ui, |ui| {
+                    for size in TEXT_SIZES {
+                        if ui
+                            .selectable_label(now == size, format!("{size} %"))
+                            .clicked()
+                        {
+                            app.cfg.text_scale = size as f32 / 100.0;
+                            app.save_cfg();
+                        }
+                    }
+                })
+                .response
+                .labelled_by(label);
+        },
+    );
+    if switch_row(
+        ui,
+        p,
+        "Reduce motion",
+        "No animations.",
+        &mut app.cfg.reduced_motion,
+    ) {
+        app.save_cfg();
+    }
+    if switch_row(
+        ui,
+        p,
+        "Use the system title bar",
+        "Takes effect at the next start.",
+        &mut app.cfg.system_title_bar,
+    ) {
+        app.save_cfg();
+    }
+    w::field(
+        ui,
+        p,
+        "Banner picture",
+        "",
+        "The picture at the top of Home. Only its path is remembered; nothing is copied.",
+        "",
+        |ui, _| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Change banner…").clicked() {
+                    app.pick_folder(Pick::Banner);
+                }
+                if app.cfg.banner.is_empty() {
+                    w::muted(ui, p, "The game's own picture");
+                } else {
+                    if w::text_button(ui, "Use the game's own picture").clicked() {
+                        app.cfg.banner.clear();
+                        app.save_cfg();
+                    }
+                    w::muted(ui, p, app.cfg.banner.clone());
+                }
+            });
+        },
+    );
+
+    section(ui, app, p, GAME);
+    w::field(
+        ui,
+        p,
+        "Game folder",
+        "",
+        "The folder with appxmanifest.xml and the game's executable.",
+        "",
+        |ui, label| {
+            ui.horizontal_wrapped(|ui| {
+                // The end of a path is the telling part: the field takes the room
+                // there is, and the whole path is in its tooltip.
+                let width = (ui.available_width() - 184.0).clamp(CONTROL_WIDTH, 640.0);
+                let edit = ui
+                    .add(w::edit(&mut app.path_input, width).hint_text("D:\\Games\\MyGame"))
+                    .labelled_by(label);
+                if !app.path_input.is_empty() {
+                    edit.on_hover_text(app.path_input.clone());
+                }
+                if ui.button("Apply").clicked() {
+                    let dir = app.path_input.clone();
+                    if app.choose_game_dir(&dir) {
+                        app.notify(NoticeKind::Success, "Game folder set.");
+                    } else if let Some(e) = app.onboarding_error.take() {
+                        app.notify(NoticeKind::Error, e);
+                    }
+                }
+                if ui.button("Browse…").clicked() {
+                    app.pick_folder(Pick::Game);
+                }
+            });
+        },
+    );
+    folder_rows(ui, app, p);
+    ui.add_space(8.0);
+    w::field(
+        ui,
+        p,
+        "Larp folder",
+        "",
+        "Where LARP itself is installed.",
+        "",
+        |ui, _| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Open").clicked() {
+                    app.run_action(Action::OpenLarp);
+                }
+                if ui.button("Use another Larp folder…").clicked() {
+                    app.pick_folder(Pick::LarpRoot);
+                }
+                w::muted(ui, p, app.larp_root().display().to_string());
+            });
+        },
+    );
+    if switch_row(
+        ui,
+        p,
+        "Keep the game's intro video",
+        "Off skips it at every start.",
+        &mut app.cfg.keep_intro,
+    ) {
+        app.save_cfg();
+    }
+    w::field(
+        ui,
+        p,
+        "Input preset",
+        if app.input_presets_used() {
+            ""
+        } else {
+            "[Not on Linux]"
+        },
+        if app.input_presets_used() {
+            "Sets the same switches as LARP's own keyboard and gamepad launchers."
+        } else {
+            settings_schema::NOT_ON_LINUX
+        },
+        "",
+        |ui, label| {
+            if !app.input_presets_used() {
+                ui.disable();
+            }
+            let now = InputPreset::detect(&app.env);
+            egui::ComboBox::from_id_salt("input-preset")
+                .width(CONTROL_WIDTH)
+                .selected_text(now.map_or("Custom (set by hand)", InputPreset::label))
+                .show_ui(ui, |ui| {
+                    for preset in InputPreset::ALL {
+                        if ui
+                            .selectable_label(now == Some(preset), preset.label())
+                            .clicked()
+                        {
+                            app.apply_input_preset(preset);
+                        }
+                    }
+                })
+                .response
+                .labelled_by(label);
+        },
+    );
+
+    for (_, why) in app.unreadable.clone() {
+        ui.label(egui::RichText::new(format!("Problem: {why}")).color(p.danger));
+    }
+    for group in groups {
+        section(ui, app, p, group);
+        let settings: Vec<&'static Setting> = settings_schema::SETTINGS
+            .iter()
+            .filter(|s| s.group == group)
+            .collect();
+        // A file the launcher must not write (controls.ini before the game made one)
+        // shows why, with its rows disabled.
+        let blocked = app.write_blocked(settings[0].target);
+        if let Some(why) = &blocked {
+            w::muted(ui, p, format!("Note: {why}"));
+            ui.add_space(8.0);
+        }
+        ui.add_enabled_ui(blocked.is_none(), |ui| {
+            for setting in settings {
+                setting_row(ui, app, p, setting);
+            }
+        });
+    }
+    // The mark around a setting found by search goes away by itself.
+    if app.scroll_to.is_some() {
+        if app.scroll_asked.elapsed() > FIND_MARK {
+            app.scroll_to = None;
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Reset LARP settings to defaults").clicked() {
+            app.confirm = Some(Confirm::ResetSettings);
+        }
+        w::muted(
+            ui,
+            p,
+            "Removes only the lines this page manages; anything else in user.env, options.ini and controls.ini stays, key bindings included.",
+        );
+    });
+
+    section(ui, app, p, SAVES);
+    w::field(
+        ui,
+        p,
+        "Back up saves",
+        "",
+        "A zip of every profile's saves and storage folders. The name is optional.",
+        "",
+        |ui, _| {
+            ui.horizontal_wrapped(|ui| {
+                w::labelled_edit(ui, "Name", &mut app.backup_label, "before-update", 160.0);
+                if ui.button("Back up saves now").clicked() {
+                    app.backup_saves();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Open saves folder").clicked() {
+                    app.run_action(Action::OpenSaves);
+                }
+                if ui.button("Open backups folder").clicked() {
+                    let dir = app.dirs.save_backups();
+                    app.open_folder(&dir);
+                }
+            });
+        },
+    );
+    if app.backups.is_empty() {
+        w::muted(ui, p, "No backups yet.");
+    }
+    let mut restore = None;
+    for b in app.backups.iter().take(12) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(&b.name);
+            w::muted(
+                ui,
+                p,
+                format!(
+                    "{} · {}",
+                    timefmt::date_time(b.modified_unix),
+                    timefmt::size(b.size)
+                ),
+            );
+            if ui
+                .button("Restore")
+                .on_hover_text(format!("Restore {}", b.name))
+                .clicked()
+            {
+                restore = Some(b.path.clone());
+            }
+        });
+    }
+    if let Some(path) = restore {
+        app.confirm = Some(Confirm::RestoreSaves(path));
+    }
+
+    section(ui, app, p, SOURCES);
+    w::muted(
+        ui,
+        p,
+        "Where LARP versions are looked up, tried in order. Only https:// addresses are used and every download must match its published SHA-256.",
+    );
+    ui.add_space(8.0);
+    let mut remove = None;
+    for (i, s) in app.cfg.sources.iter().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(s);
+            if app.cfg.sources.len() > 1
+                && w::text_button(ui, "Remove")
+                    .on_hover_text(format!("Remove {s}"))
+                    .clicked()
+            {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        app.cfg.sources.remove(i);
+        app.save_cfg();
+    }
+    w::field(ui, p, "Add a source", "", "", "", |ui, label| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                w::edit(&mut app.source_input, CONTROL_WIDTH)
+                    .hint_text("https://host/owner/repository"),
+            )
+            .labelled_by(label);
+            if ui.button("Add").clicked() {
+                match crate::core::releases::Source::parse(&app.source_input, &app.net) {
+                    Ok(src) => {
+                        app.cfg.sources.push(src.url);
+                        app.source_input.clear();
+                        app.save_cfg();
+                    }
+                    Err(e) => app.notify(NoticeKind::Error, e),
+                }
+            }
+        });
+    });
+    if switch_row(
+        ui,
+        p,
+        "Show pre-release versions",
+        "Release candidates appear in Versions.",
+        &mut app.cfg.show_prereleases,
+    ) {
+        app.save_cfg();
+    }
+
+    section(ui, app, p, DISCORD);
+    if switch_row(
+        ui,
+        p,
+        "Show that I am playing in Discord",
+        "Off unless you turn it on.",
+        &mut app.cfg.discord_presence,
+    ) {
+        app.save_cfg();
+    }
+    let mut save = false;
+    ui.add_enabled_ui(app.cfg.discord_presence, |ui| {
+        save |= text_row(
+            ui,
+            p,
+            "Discord application ID",
+            "The application the activity is shown under.",
+            "digits",
+            &mut app.cfg.discord_client_id,
+        );
+        save |= switch_row(
+            ui,
+            p,
+            "Include the game's title",
+            "Read from your game folder.",
+            &mut app.cfg.discord_show_title,
+        );
+    });
+
+    section(ui, app, p, LAUNCHER);
+    save |= text_row(
+        ui,
+        p,
+        "Update check address",
+        "The launcher only tells you when a newer version exists; it never downloads or replaces itself. Empty: nothing is checked.",
+        "https://… (empty: off)",
+        &mut app.cfg.update_url,
+    );
+    save |= text_row(
+        ui,
+        p,
+        "Fluxer invite link",
+        "Empty: the Join Fluxer button is hidden.",
+        "https://…",
+        &mut app.cfg.fluxer_invite,
+    );
+    if save {
+        app.save_cfg();
+    }
+    app.jump_to = None;
+    let seen = app.section_seen.take();
+    let now = app.section_pick.or(seen).or(Some(LOOK));
+    if now != app.section_in_view {
+        app.section_in_view = now;
+        ui.ctx().request_repaint();
+    }
+}

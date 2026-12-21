@@ -1,0 +1,330 @@
+{
+  "about": "Links to mods made by other people, for the Browse tab of the Mods page. Links only: the launcher downloads and installs none of them. Every address is the author's own page on one of the hosts listed here.",
+  "hosts": ["github.com"],
+  "categories": [
+    "Script hooks and loaders",
+    "Quality of life",
+    "Graphics",
+    "Interface and HUD",
+    "Controllers and input",
+    "Performance and diagnostics",
+    "Camera",
+    "Gameplay",
+    "Audio",
+    "Subtitles",
+    "Trainers and mod menus"
+  ],
+  "mods": [
+    {
+      "name": "ViceHook",
+      "author": "0x000NULL",
+      "url": "https://github.com/0x000NULL/vicehook",
+      "category": "Script hooks and loaders",
+      "licence": "MIT",
+      "about": "Script hook and loader for .asi and Lua plugins. Many mods listed here need it.",
+      "note": "Its installer offers to add a mod menu. For a plain install choose none: install.bat -Menu None"
+    },
+    {
+      "name": "VISE",
+      "author": "letilav0",
+      "url": "https://github.com/letilav0/VISE",
+      "category": "Script hooks and loaders",
+      "licence": "MIT",
+      "about": "Script extender: Luau scripts, C and C++ plugins, data and texture overrides.",
+      "note": "Its installer offers a menu choice: pick None in Install-VISE.cmd for a plain install. It installs beside larp.exe, so \"Start without any mods\" does not switch it off."
+    },
+    {
+      "name": "x3GPS",
+      "author": "Alexr03",
+      "url": "https://github.com/Alexr03/x3GPS",
+      "category": "Quality of life",
+      "licence": "MIT",
+      "about": "Better GPS navigation: chevrons on the road and routing."
+    },
+    {
+      "name": "Rotating Quicksave",
+      "author": "JiggsNephron",
+      "url": "https://github.com/JiggsNephron/rotating-quicksave",
+      "category": "Quality of life",
+      "licence": "GPL-3.0",
+      "about": "Quicksave on F6, optional timed autosave and a rotating save history.",
+      "note": "It writes to the save folder: back up your saves first."
+    },
+    {
+      "name": "NativeQuit",
+      "author": "0xAuro",
+      "url": "https://github.com/0xAuro/NativeQuit",
+      "category": "Quality of life",
+      "licence": "GPL-3.0",
+      "needs": "VISE",
+      "about": "Adds Quit Game to the pause menu, with a confirmation."
+    },
+    {
+      "name": "CompletionistVI",
+      "author": "bigFloofster",
+      "url": "https://github.com/bigFloofster/completionistVI",
+      "category": "Quality of life",
+      "licence": "MIT",
+      "needs": "VISE",
+      "about": "In-game completion menu: what is left, where it is, and a route."
+    },
+    {
+      "name": "Persistent Cars",
+      "author": "affifuddin-hazam",
+      "url": "https://github.com/affifuddin-hazam/persistent-cars",
+      "category": "Quality of life",
+      "licence": "GPL-3.0",
+      "needs": "ViceHook",
+      "about": "Kept cars come back to your safehouse with their parts."
+    },
+    {
+      "name": "hdr-larp",
+      "author": "sov87",
+      "url": "https://github.com/sov87/hdr-larp",
+      "category": "Graphics",
+      "licence": "GPL-3.0",
+      "needs": "ReShade 6.8 or newer with add-on support",
+      "about": "ReShade add-on that turns on and fixes HDR10 and scRGB output."
+    },
+    {
+      "name": "No Filter",
+      "author": "keiranross",
+      "url": "https://github.com/keiranross/nofilter",
+      "category": "Graphics",
+      "licence": "GPL-3.0",
+      "needs": "VISE",
+      "about": "Removes the screen vignette and the yellow-green tint, each with its own switch."
+    },
+    {
+      "name": "VIbrant",
+      "author": "properrrr",
+      "url": "https://github.com/properrrr/VIbrant",
+      "category": "Graphics",
+      "licence": "GPL-3.0",
+      "needs": "VISE",
+      "about": "Emergency-light patterns, light spill on the surroundings and siren control."
+    },
+    {
+      "name": "VI-CopBlips",
+      "author": "IkBrian",
+      "url": "https://github.com/IkBrian/VI-CopBlips",
+      "category": "Interface and HUD",
+      "licence": "MIT",
+      "about": "Puts police dots back on the minimap.",
+      "note": "It comes as two builds. Install only one of them."
+    },
+    {
+      "name": "SumoNoir Achievements",
+      "author": "Sumo1433",
+      "url": "https://github.com/Sumo1433/SumoNoir-Achievements",
+      "category": "Interface and HUD",
+      "licence": "MIT (code)",
+      "about": "Unlock notices, a progress list and a completion checklist in the game."
+    },
+    {
+      "name": "Local Achievements",
+      "author": "Kindeeer",
+      "url": "https://github.com/Kindeeer/local-achievements",
+      "category": "Interface and HUD",
+      "licence": "GPL-3.0",
+      "about": "Achievements, a completion checklist and a map with photos of places."
+    },
+    {
+      "name": "Meritline",
+      "author": "iamdopamine",
+      "url": "https://github.com/iamdopamine/Meritline",
+      "category": "Interface and HUD",
+      "licence": "No licence stated",
+      "about": "Achievement overlay.",
+      "note": "It updates itself from its own releases page."
+    },
+    {
+      "name": "Side Mission Markers",
+      "author": "Peron4TheWin",
+      "url": "https://github.com/Peron4TheWin/SideMissionMarkers",
+      "category": "Interface and HUD",
+      "licence": "MIT",
+      "needs": "ViceHook",
+      "about": "Side-mission markers with description cards on the map."
+    },
+    {
+      "name": "ImpulseTriggersVI",
+      "author": "okone1995",
+      "url": "https://github.com/okone1995/ImpulseTriggersVI",
+      "category": "Controllers and input",
+      "licence": "GPL-3.0",
+      "about": "Xbox controller impulse-trigger haptics for braking, traction, gear shifts and impacts."
+    },
+    {
+      "name": "gVIro Aim",
+      "author": "SixEyedVixen",
+      "url": "https://github.com/SixEyedVixen/gVIro-Aim",
+      "category": "Controllers and input",
+      "licence": "GPL-3.0",
+      "about": "Gyro aiming and tilt steering for DualShock 4, DualSense and other motion controllers."
+    },
+    {
+      "name": "WheelFFB",
+      "author": "gorys4121",
+      "url": "https://github.com/gorys4121/Larp-FFB-mod",
+      "category": "Controllers and input",
+      "licence": "No licence stated",
+      "about": "Steering wheel, pedals, H-shifter, force feedback and a cockpit camera."
+    },
+    {
+      "name": "ViceCrash",
+      "author": "PEVsufferer",
+      "url": "https://github.com/PEVsufferer/ViceCrash",
+      "category": "Performance and diagnostics",
+      "licence": "GPL-3.0",
+      "about": "Crash catcher that names the faulting mod, with a viewer for graphics-device crash reports."
+    },
+    {
+      "name": "ViceMon",
+      "author": "PEVsufferer",
+      "url": "https://github.com/PEVsufferer/ViceMon",
+      "category": "Performance and diagnostics",
+      "licence": "GPL-3.0",
+      "about": "Frame-pacing and video-memory overlay, with benchmark logs as CSV."
+    },
+    {
+      "name": "fp-drivecam",
+      "author": "reqlay",
+      "url": "https://github.com/reqlay/fp-drivecam",
+      "category": "Camera",
+      "licence": "MIT",
+      "about": "Dynamic first-person driving camera."
+    },
+    {
+      "name": "Simple Camera",
+      "author": "crxhvrd",
+      "url": "https://github.com/crxhvrd/simplecameraVI",
+      "category": "Camera",
+      "licence": "MIT",
+      "needs": "ViceHook or VISE",
+      "about": "Camera tweaks: field of view and offsets."
+    },
+    {
+      "name": "ViceCam",
+      "author": "PEVsufferer",
+      "url": "https://github.com/PEVsufferer/ViceCam",
+      "category": "Camera",
+      "licence": "GPL-3.0",
+      "about": "Free camera, saved photo positions and scripted benchmark tours."
+    },
+    {
+      "name": "x3Inferno",
+      "author": "Alexr03",
+      "url": "https://github.com/Alexr03/x3Inferno",
+      "category": "Gameplay",
+      "licence": "MIT",
+      "about": "Better aircraft crash effects."
+    },
+    {
+      "name": "Help Me!",
+      "author": "keiranross",
+      "url": "https://github.com/keiranross/HelpMe",
+      "category": "Gameplay",
+      "licence": "GPL-3.0",
+      "needs": "VISE",
+      "about": "Call police, fire or an ambulance from the in-game phone."
+    },
+    {
+      "name": "Sorry Officer!",
+      "author": "keiranross",
+      "url": "https://github.com/keiranross/SorryOfficer",
+      "category": "Gameplay",
+      "licence": "GPL-3.0",
+      "needs": "VISE",
+      "about": "Police pull you over for speeding and for running red lights."
+    },
+    {
+      "name": "lightbar",
+      "author": "keiranross",
+      "url": "https://github.com/keiranross/lightbar",
+      "category": "Gameplay",
+      "licence": "GPL-3.0",
+      "needs": "VISE",
+      "about": "Staged emergency lights and siren on police vehicles."
+    },
+    {
+      "name": "Real Garages VI",
+      "author": "korpsicle",
+      "url": "https://github.com/korpsicle/real-garages-vi",
+      "category": "Gameplay",
+      "licence": "MIT",
+      "needs": "VISE and its phone-kit plugin",
+      "about": "Buy lots and garages through a company system."
+    },
+    {
+      "name": "Fight Club VI",
+      "author": "eyedeuh",
+      "url": "https://github.com/eyedeuh/Fight-Club-VI",
+      "category": "Gameplay",
+      "licence": "All rights reserved",
+      "needs": "ViceHook",
+      "about": "Underground fight nights with a title belt."
+    },
+    {
+      "name": "Spotify Radio",
+      "author": "alexguale0508",
+      "url": "https://github.com/alexguale0508/LARP-SpotifyRadio",
+      "category": "Audio",
+      "licence": "GPL-3.0",
+      "needs": "ViceHook or VISE",
+      "about": "Spotify, YouTube Music and local files as an in-game radio station, with spatial audio.",
+      "note": "It installs through its own setup program."
+    },
+    {
+      "name": "KeepHeadphones",
+      "author": "realdegrees",
+      "url": "https://github.com/realdegrees/KeepHeadphones",
+      "category": "Audio",
+      "licence": "MIT",
+      "needs": "VISE",
+      "about": "Keeps headphones on in vehicles that have a radio."
+    },
+    {
+      "name": "VolumeTiers",
+      "author": "realdegrees",
+      "url": "https://github.com/realdegrees/VolumeTiers",
+      "category": "Audio",
+      "licence": "MIT",
+      "needs": "VISE",
+      "about": "Low, medium and high volume for radios and headphones."
+    },
+    {
+      "name": "Radio Volume Control",
+      "author": "SpurgtFuglen",
+      "url": "https://github.com/SpurgtFuglen/Radio-Volume-Control",
+      "category": "Audio",
+      "licence": "MIT",
+      "about": "Volume control for the car radio.",
+      "note": "It installs as winmm.dll beside larp.exe. Only one mod can use that file name."
+    },
+    {
+      "name": "radio-subs",
+      "author": "Kronik19",
+      "url": "https://github.com/Kronik19/radio-subs",
+      "category": "Subtitles",
+      "licence": "GPL-3.0",
+      "about": "Subtitles for radio talk shows."
+    },
+    {
+      "name": "GameSub Overlay",
+      "author": "jimokulou2-ops",
+      "url": "https://github.com/jimokulou2-ops/gamesub-overlay",
+      "category": "Subtitles",
+      "licence": "GPL-3.0",
+      "about": "Subtitles found by matching the game's audio. A separate program, not a mod file."
+    },
+    {
+      "name": "Kerosene",
+      "author": "ACDevkit",
+      "url": "https://github.com/ACDevkit/Kerosene",
+      "category": "Trainers and mod menus",
+      "licence": "MIT",
+      "about": "Trainer and mod menu. For single-player use."
+    }
+  ]
+}

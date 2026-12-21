@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*"]
+exclude = ["apps/launcher"]
 
 [workspace.package]
 version = "0.1.0"

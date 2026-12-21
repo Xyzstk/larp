@@ -1,0 +1,986 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! End to end, against a made-up install and a local HTTP server that serves fixture
+//! releases: list, download (interrupted and resumed), checksum, install, update that
+//! keeps the player's files, rollback, start and stop of a stand-in "game", log
+//! report, update notice. No real release server and no real game are involved.
+
+mod common;
+
+use common::{Server, read, scratch};
+use larpcity_launcher::core::config::{AppDirs, Config, ConsoleProfile};
+use larpcity_launcher::core::gpu::{Adapter, GpuInfo, Vendor};
+use larpcity_launcher::core::net::Net;
+use larpcity_launcher::core::releases::Flavor;
+use larpcity_launcher::core::ziputil::ZipBuilder;
+use larpcity_launcher::core::{Os, download, install, larp};
+use larpcity_launcher::demo;
+use larpcity_launcher::ui::app::{App, NoticeKind, Page};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+fn nvidia() -> GpuInfo {
+    GpuInfo::from_adapters(vec![Adapter {
+        name: "Example RTX".into(),
+        vendor: Vendor::Nvidia,
+        vram: 12 << 30,
+        driver: "1.0".into(),
+    }])
+}
+
+/// The asset-name infix of the build this machine's tests install.
+fn infix() -> &'static str {
+    match Os::current() {
+        Os::Windows => "windows",
+        Os::Linux => "linux",
+    }
+}
+fn flavor() -> Flavor {
+    match Os::current() {
+        Os::Windows => Flavor::Nvidia,
+        Os::Linux => Flavor::Linux,
+    }
+}
+
+/// A release package like LARP's, whose "game" is a script: the X profile prints and
+/// ends, the S profile ticks until it is stopped.
+fn package(dir: &Path, tag: &str, kind: &str, padding: usize) -> PathBuf {
+    let name = format!("larp-{tag}-{}-{kind}.zip", infix());
+    let mut zip = ZipBuilder::create(&dir.join(&name)).unwrap();
+    let x = "@echo off\r\necho stand-in launcher TAG profile x %*\r\nset /p GD=<\"%~dp0game-dir.txt\"\r\necho game folder: %GD%\r\nexit /b 0\r\n".replace("TAG", tag);
+    let s = "@echo off\r\necho stand-in launcher profile s\r\n:again\r\necho tick>>\"%~dp0logs\\ticks.txt\"\r\nping -n 2 127.0.0.1 >nul\r\ngoto again\r\n";
+    let sh = "#!/usr/bin/env bash\nroot=\"$(cd \"$(dirname \"$0\")/..\" && pwd)\"\ncase \" $* \" in *\" series-s \"*)\n  echo \"stand-in launcher profile s\"\n  while true; do echo tick >> \"$root/logs/ticks.txt\"; sleep 1; done\n;; esac\necho \"stand-in launcher TAG profile x $*\"\necho \"game folder: $(head -n1 \"$root/game-dir.txt\")\"\n".replace("TAG", tag);
+    zip.add_bytes(
+        "Larp/bin/larp.exe",
+        format!("placeholder for {tag}, never run").as_bytes(),
+    )
+    .unwrap();
+    zip.add_bytes("Larp/series-x.cmd", x.as_bytes()).unwrap();
+    zip.add_bytes("Larp/series-s.cmd", s.as_bytes()).unwrap();
+    zip.add_bytes("Larp/linux/run.sh", sh.as_bytes()).unwrap();
+    zip.add_bytes(
+        "Larp/BUILD.txt",
+        format!("LarpCity {tag} - fixture ({kind})\r\n").as_bytes(),
+    )
+    .unwrap();
+    zip.add_bytes(
+        "Larp/options.ini",
+        b"frame_rate = 60\r\nstream_budget = default\r\n",
+    )
+    .unwrap();
+    zip.add_bytes("Larp/user.env", b"# packaged example\r\n")
+        .unwrap();
+    zip.add_bytes("Larp/logs/readme.txt", b"logs go here")
+        .unwrap();
+    if kind == "FULL" {
+        // Incompressible filler so the transfer takes more than one read.
+        let mut filler = Vec::with_capacity(padding);
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        while filler.len() < padding {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            filler.extend_from_slice(&state.to_le_bytes());
+        }
+        zip.add_bytes("Larp/bin/filler.bin", &filler).unwrap();
+    }
+    if tag.contains("9.1") {
+        zip.add_bytes("Larp/bin/new-in-9.1.dll", b"added by the update")
+            .unwrap();
+    }
+    zip.finish().unwrap()
+}
+
+struct Fixture {
+    server: Server,
+    home: PathBuf,
+    app: App,
+    root: PathBuf,
+}
+
+fn release_json(server: &Server, tag: &str, pre: bool, date: &str, names: &[&str]) -> String {
+    let assets: Vec<String> = names
+        .iter()
+        .map(|n| {
+            format!(
+                "{{\"name\":\"{n}\",\"size\":{},\"browser_download_url\":\"{}\"}}",
+                0,
+                server.url(&format!("/dl/{tag}/{n}"))
+            )
+        })
+        .collect();
+    format!(
+        "{{\"tag_name\":\"{tag}\",\"name\":\"LarpCity {tag}\",\"draft\":false,\"prerelease\":{pre},\"published_at\":\"{date}T10:00:00Z\",\"html_url\":\"\",\"assets\":[{}]}}",
+        assets.join(",")
+    )
+}
+
+fn setup(tag: &str) -> Fixture {
+    let home = scratch(tag);
+    let server = Server::start();
+    let files = home.join("served");
+    std::fs::create_dir_all(&files).unwrap();
+    let mut sums = String::new();
+    let mut publish = |release: &str, path: PathBuf, listed: bool, tamper: bool| -> String {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let mut bytes = std::fs::read(&path).unwrap();
+        if listed {
+            sums.push_str(&format!(
+                "{}  {name}\n",
+                download::sha256_file(&path).unwrap()
+            ));
+        }
+        if tamper {
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xFF; // What is served differs from what the checksum list promises.
+        }
+        server.route(&format!("/dl/{release}/{name}"), bytes);
+        name
+    };
+    let full_900 = publish(
+        "v9.0.0",
+        package(&files, "v9.0.0", "FULL", 600_000),
+        true,
+        false,
+    );
+    let full_910 = publish(
+        "v9.1.0-rc.1",
+        package(&files, "v9.1.0-rc.1", "FULL", 600_000),
+        true,
+        false,
+    );
+    let upd_910 = publish(
+        "v9.1.0-rc.1",
+        package(&files, "v9.1.0-rc.1", "UPDATE", 0),
+        true,
+        false,
+    );
+    let bad = publish(
+        "v9.0.1",
+        package(&files, "v9.0.1", "FULL", 50_000),
+        true,
+        true,
+    );
+    let unlisted = publish(
+        "v9.0.2",
+        package(&files, "v9.0.2", "FULL", 50_000),
+        false,
+        false,
+    );
+    // A package whose archive tries to write outside the install folder, with a correct checksum.
+    let evil_path = files.join(format!("larp-v9.0.3-{}-FULL.zip", infix()));
+    let mut evil = ZipBuilder::create(&evil_path).unwrap();
+    evil.add_bytes("Larp/bin/larp.exe", b"placeholder").unwrap();
+    evil.add_bytes("Larp/linux/run.sh", b"#!/bin/sh\n").unwrap();
+    evil.add_bytes("Larp/../../escaped.txt", b"should never be written")
+        .unwrap();
+    evil.finish().unwrap();
+    let evil = publish("v9.0.3", evil_path, true, false);
+    for release in ["v9.0.0", "v9.1.0-rc.1", "v9.0.1", "v9.0.2", "v9.0.3"] {
+        server.route(&format!("/dl/{release}/SHA256SUMS.txt"), sums.clone());
+    }
+    let list = format!(
+        "[{},{},{},{},{}]",
+        release_json(
+            &server,
+            "v9.1.0-rc.1",
+            true,
+            "2026-12-10",
+            &[&full_910, &upd_910, "SHA256SUMS.txt"]
+        ),
+        release_json(
+            &server,
+            "v9.0.3",
+            false,
+            "2026-12-04",
+            &[&evil, "SHA256SUMS.txt"]
+        ),
+        release_json(
+            &server,
+            "v9.0.2",
+            false,
+            "2026-12-03",
+            &[&unlisted, "SHA256SUMS.txt"]
+        ),
+        release_json(
+            &server,
+            "v9.0.1",
+            false,
+            "2026-12-02",
+            &[&bad, "SHA256SUMS.txt"]
+        ),
+        release_json(
+            &server,
+            "v9.0.0",
+            false,
+            "2026-12-01",
+            &[&full_900, "SHA256SUMS.txt"]
+        ),
+    );
+    server.route_json(
+        "/api/v1/repos/larpcity/larp/releases?limit=30",
+        &list,
+        "\"list-1\"",
+    );
+
+    // The made-up game folder comes from the demo builder; LARP itself is not installed yet.
+    let d = demo::build(&home.join("demo"));
+    let dirs = AppDirs {
+        root: home.join("launcher-home"),
+    };
+    let root = home.join("install").join("Larp");
+    let cfg = Config {
+        game_dir: d.game_dir.to_string_lossy().into_owned(),
+        larp_root: root.to_string_lossy().into_owned(),
+        sources: vec![server.url("/larpcity/larp")],
+        onboarded: true,
+        ..Config::default()
+    };
+    cfg.save(&dirs).unwrap();
+    let mut app = App::new(dirs, Net::new(true), nvidia());
+    app.dry_open = true;
+    Fixture {
+        server,
+        home,
+        app,
+        root,
+    }
+}
+
+fn wait(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    loop {
+        app.poll();
+        if done(app) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "timed out waiting for {what}; notices: {:?}",
+            app.notices
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn install(f: &mut Fixture, tag: &str) -> String {
+    let release = f
+        .app
+        .offered()
+        .into_iter()
+        .find(|r| r.tag == tag)
+        .unwrap_or_else(|| panic!("{tag} is not offered"));
+    f.app.notices.clear();
+    f.app.install(release, flavor(), false);
+    wait(&mut f.app, "the install", |a| a.task.is_none());
+    f.app
+        .notices
+        .last()
+        .map(|n| n.text.clone())
+        .unwrap_or_default()
+}
+
+fn last_kind(app: &App) -> NoticeKind {
+    app.notices.last().expect("a notice").kind
+}
+
+#[test]
+fn install_update_rollback_and_play() {
+    let mut f = setup("flow");
+    assert!(!f.app.larp_installed());
+    assert!(
+        f.app.can_play().is_err(),
+        "nothing to play before LARP is installed"
+    );
+
+    // --- the release list, fetched once, then answered from the cache and by 304
+    f.app.refresh_releases(false);
+    wait(&mut f.app, "the release list", |a| a.releases.is_some());
+    assert!(
+        f.app.releases_note.starts_with("List updated from"),
+        "{}",
+        f.app.releases_note
+    );
+    let tags: Vec<String> = f.app.offered().iter().map(|r| r.tag.clone()).collect();
+    assert_eq!(
+        tags,
+        ["v9.1.0-rc.1", "v9.0.3", "v9.0.2", "v9.0.1", "v9.0.0"],
+        "newest first, pre-release included by default"
+    );
+    f.app.cfg.show_prereleases = false;
+    assert!(!f.app.offered().iter().any(|r| r.prerelease));
+    f.app.cfg.show_prereleases = true;
+    f.app.refresh_releases(false);
+    wait(&mut f.app, "the cached list", |a| {
+        a.releases_note.starts_with("List from")
+    });
+    assert_eq!(
+        f.server.hits_for("/api/v1/").len(),
+        1,
+        "a fresh cache means no request at all"
+    );
+    f.app.refresh_releases(true);
+    wait(&mut f.app, "the conditional request", |a| {
+        a.releases_note.starts_with("Nothing new")
+    });
+    let api = f.server.hits_for("/api/v1/");
+    assert_eq!(
+        (api.len(), api[1].status, api[1].if_none_match.as_deref()),
+        (2, 304, Some("\"list-1\""))
+    );
+
+    // --- first install: the connection drops part-way, the second try resumes
+    f.server.cut_next("v9.0.0-", 200_000);
+    let message = install(&mut f, "v9.0.0");
+    assert_eq!(last_kind(&f.app), NoticeKind::Error, "{message}");
+    assert!(message.contains("Start it again to continue"), "{message}");
+    assert!(
+        !f.app.larp_installed(),
+        "a partial download installs nothing"
+    );
+    let message = install(&mut f, "v9.0.0");
+    assert_eq!(last_kind(&f.app), NoticeKind::Success, "{message}");
+    assert!(
+        message.contains("v9.0.0 is installed") && message.contains("checksum matched"),
+        "{message}"
+    );
+    let zip_hits = f.server.hits_for("/dl/v9.0.0/larp-");
+    assert_eq!(zip_hits.len(), 2);
+    assert_eq!(
+        zip_hits[1].status, 206,
+        "the second request continued the first"
+    );
+    assert!(
+        zip_hits[1]
+            .range
+            .as_deref()
+            .is_some_and(|r| r.starts_with("bytes=") && r != "bytes=0-"),
+        "{:?}",
+        zip_hits[1].range
+    );
+    assert!(f.app.larp_installed());
+    assert_eq!(f.app.larp_version().as_deref(), Some("v9.0.0"));
+    assert!(read(&f.root.join("BUILD.txt")).contains("v9.0.0"));
+    assert_eq!(
+        install::read_record(&f.root).unwrap().flavor,
+        Some(flavor())
+    );
+    assert_eq!(
+        larp::read_game_dir(&f.root).unwrap(),
+        PathBuf::from(&f.app.cfg.game_dir),
+        "game-dir.txt is written at install"
+    );
+    assert!(
+        !std::fs::read(f.root.join("game-dir.txt"))
+            .unwrap()
+            .starts_with(&[0xEF, 0xBB, 0xBF]),
+        "no byte-order mark"
+    );
+    assert!(
+        !f.root
+            .parent()
+            .unwrap()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("staging")),
+        "the staging folder is gone"
+    );
+
+    // --- downloads that must be refused
+    let message = install(&mut f, "v9.0.1");
+    assert!(
+        message.contains("does not match its published SHA-256"),
+        "{message}"
+    );
+    let message = install(&mut f, "v9.0.2");
+    assert!(
+        message.contains("no published SHA-256 checksum"),
+        "{message}"
+    );
+    assert!(
+        f.server.hits_for("/dl/v9.0.2/larp-").is_empty(),
+        "a file without a checksum is not even downloaded"
+    );
+    let message = install(&mut f, "v9.0.3");
+    assert_eq!(last_kind(&f.app), NoticeKind::Error, "{message}");
+    assert!(
+        !f.home.join("install").join("escaped.txt").exists()
+            && !f.home.join("escaped.txt").exists(),
+        "{message}"
+    );
+    assert_eq!(
+        f.app.larp_version().as_deref(),
+        Some("v9.0.0"),
+        "three refused packages changed nothing"
+    );
+    assert!(read(&f.root.join("BUILD.txt")).contains("v9.0.0"));
+    let leftovers: Vec<String> = f
+        .app
+        .dirs
+        .downloads()
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !leftovers.iter().any(|n| n.contains("v9.0.1")),
+        "the mismatching file was deleted: {leftovers:?}"
+    );
+
+    // --- the player's own files, then an update that must keep them
+    // The switches are in user.env in the Larp folder; on Linux in the player's own
+    // launch.ini, which is outside it.
+    let env_file = f.app.places().env_file;
+    let mine = match Os::current() {
+        Os::Windows => "# mine\r\nLARP_FRAME_GENERATION=2x\r\n",
+        Os::Linux => "; mine\nLARP_FRAME_GENERATION = 2x\n",
+    };
+    std::fs::create_dir_all(env_file.parent().unwrap()).unwrap();
+    std::fs::write(&env_file, mine).unwrap();
+    std::fs::write(f.root.join("options.ini"), "frame_rate = 40\r\n").unwrap();
+    for (rel, text) in [
+        ("data/0A1B/saves/slot.bin", "my save"),
+        ("data/0A1B/storage/cloud.bin", "my storage"),
+        ("cache/shaders/blob.bin", "compiled shaders"),
+        ("mods/Mine.asi", "a mod"),
+    ] {
+        std::fs::create_dir_all(f.root.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(f.root.join(rel), text).unwrap();
+    }
+    let message = install(&mut f, "v9.1.0-rc.1");
+    assert_eq!(last_kind(&f.app), NoticeKind::Success, "{message}");
+    assert_eq!(
+        f.server.hits_for("-UPDATE.zip").len(),
+        1,
+        "the small update package is used when the same build is installed"
+    );
+    assert_eq!(
+        f.server
+            .hits_for("v9.1.0-rc.1-")
+            .iter()
+            .filter(|h| h.path.contains("FULL"))
+            .count(),
+        0
+    );
+    assert_eq!(f.app.larp_version().as_deref(), Some("v9.1.0-rc.1"));
+    assert!(f.root.join("bin/new-in-9.1.dll").is_file());
+    assert_eq!(read(&env_file), mine);
+    assert_eq!(read(&f.root.join("options.ini")), "frame_rate = 40\r\n");
+    assert_eq!(
+        read(&f.root.join("cache/shaders/blob.bin")),
+        "compiled shaders",
+        "the cache survives an update"
+    );
+    assert_eq!(read(&f.root.join("data/0A1B/saves/slot.bin")), "my save");
+    assert_eq!(read(&f.root.join("mods/Mine.asi")), "a mod");
+    assert_eq!(
+        f.app.env.get("LARP_FRAME_GENERATION").as_deref(),
+        Some("2x"),
+        "the settings page shows the kept file"
+    );
+
+    // --- rollback
+    assert_eq!(install::rollback_target(&f.root).as_deref(), Some("v9.0.0"));
+    f.app.rollback();
+    assert_eq!(last_kind(&f.app), NoticeKind::Success);
+    assert_eq!(f.app.larp_version().as_deref(), Some("v9.0.0"));
+    assert!(read(&f.root.join("BUILD.txt")).contains("v9.0.0"));
+    assert!(
+        !f.root.join("bin/new-in-9.1.dll").exists(),
+        "files the update added are removed again"
+    );
+    assert_eq!(read(&f.root.join("data/0A1B/saves/slot.bin")), "my save");
+    assert_eq!(
+        read(&f.root.join("cache/shaders/blob.bin")),
+        "compiled shaders"
+    );
+    assert!(
+        install::rollback_target(&f.root).is_none(),
+        "one step back only"
+    );
+
+    // --- play: the X profile's stand-in prints and ends
+    assert!(f.app.can_play().is_ok(), "{:?}", f.app.can_play());
+    let sessions = f.app.stats.count();
+    f.app.cfg.profile = ConsoleProfile::SeriesX;
+    f.app.play();
+    assert!(f.app.running.is_some(), "{:?}", f.app.notices);
+    wait(&mut f.app, "the stand-in to end", |a| a.running.is_none());
+    std::thread::sleep(Duration::from_millis(200)); // the output reader threads
+    let console = f.app.console.snapshot().join("\n");
+    assert!(
+        console.contains("stand-in launcher v9.0.0 profile x"),
+        "{console}"
+    );
+    assert!(
+        console.contains(&format!("game folder: {}", f.app.cfg.game_dir)),
+        "{console}"
+    );
+    assert_eq!(f.app.stats.count(), sessions + 1, "the session is recorded");
+    assert_eq!(f.app.last_session.as_ref().unwrap().exit_code, 0);
+
+    // --- stop: the S profile's stand-in runs until the launcher stops its process tree
+    f.app.cfg.profile = ConsoleProfile::SeriesS;
+    f.app.play();
+    let ticks = f.root.join("logs/ticks.txt");
+    let started = Instant::now();
+    while !ticks.is_file() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the stand-in never started: {:?}",
+            f.app.console.snapshot()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(f.app.poll(), "still running");
+    assert!(f.app.can_play().is_err(), "no second copy while one runs");
+    f.app.stop();
+    wait(&mut f.app, "the stop", |a| a.running.is_none());
+    // The player asked for it: it is not said or recorded as a crash.
+    let said = f.app.notices.last().expect("a message about the stop");
+    assert!(
+        said.kind == NoticeKind::Info && said.text.starts_with("Stopped after"),
+        "{:?}",
+        f.app.notices
+    );
+    assert_eq!(f.app.last_session.as_ref().unwrap().exit_code, 0);
+    std::thread::sleep(Duration::from_millis(500));
+    let size = std::fs::metadata(&ticks).unwrap().len();
+    std::thread::sleep(Duration::from_millis(3200));
+    assert_eq!(
+        std::fs::metadata(&ticks).unwrap().len(),
+        size,
+        "nothing of the stopped process tree is still writing"
+    );
+
+    // --- settings written where LARP reads them, not passed through the environment
+    use larpcity_launcher::core::settings_schema::Setting;
+    f.app
+        .set_setting(Setting::by_key("LARP_UPSCALER").unwrap(), Some("fsr"));
+    assert_eq!(
+        read(&env_file),
+        match Os::current() {
+            Os::Windows => "# mine\r\nLARP_FRAME_GENERATION=2x\r\nLARP_UPSCALER=fsr\r\n",
+            Os::Linux => "; mine\nLARP_FRAME_GENERATION = 2x\nLARP_UPSCALER = fsr\n",
+        }
+    );
+    assert_eq!(f.app.env.get("LARP_UPSCALER").as_deref(), Some("fsr"));
+    // A switch LARP's Linux start script does not pass on is refused there with the
+    // reason, not written where it would do nothing.
+    let no_mods = Setting::by_key("LARP_NO_MODS").unwrap();
+    f.app.set_setting(no_mods, Some("1"));
+    match Os::current() {
+        Os::Windows => assert_eq!(f.app.env.get("LARP_NO_MODS").as_deref(), Some("1")),
+        Os::Linux => {
+            assert_eq!(f.app.env.get("LARP_NO_MODS"), None);
+            assert!(
+                f.app
+                    .notices
+                    .last()
+                    .unwrap()
+                    .text
+                    .contains("Not used by the Linux build"),
+                "{:?}",
+                f.app.notices
+            );
+        }
+    }
+
+    // --- one-click report, with personal paths replaced
+    f.app.collect_logs();
+    wait(&mut f.app, "the report", |a| {
+        a.notices
+            .iter()
+            .any(|n| n.text.starts_with("Report written"))
+    });
+    let report = f
+        .app
+        .dirs
+        .reports()
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "zip"))
+        .expect("a report zip");
+    let out = f.home.join("report-unpacked");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    larpcity_launcher::core::ziputil::extract(&report, &out, None, &|_, _| {}, &cancel).unwrap();
+    let console_copy = read(&out.join("launcher-console.txt"));
+    assert!(
+        !console_copy.contains(&f.app.cfg.game_dir),
+        "the game folder is replaced in the report: {console_copy}"
+    );
+    assert!(console_copy.contains("game folder: <"), "{console_copy}");
+    assert!(out.join("system-info.txt").is_file() && out.join("BUILD.txt").is_file());
+    assert!(
+        !walk(&out)
+            .iter()
+            .any(|p| p.contains("slot.bin") || p.contains("saves")),
+        "saves never go into a report"
+    );
+    assert_eq!(
+        f.app.opened.last().map(PathBuf::from),
+        Some(f.app.dirs.reports()),
+        "the report's folder is shown"
+    );
+}
+
+fn walk(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().is_dir() {
+            out.extend(walk(&e.path()));
+        } else {
+            out.push(e.path().to_string_lossy().replace('\\', "/"));
+        }
+    }
+    out
+}
+
+#[test]
+fn network_policy_and_update_notice() {
+    let mut f = setup("policy");
+    let net = Net::new(true);
+    // Plain HTTP is refused for anything but the test server, before any connection is made.
+    assert!(
+        Net::new(false)
+            .get_text(
+                &f.server
+                    .url("/api/v1/repos/larpcity/larp/releases?limit=30"),
+                1000
+            )
+            .unwrap_err()
+            .contains("Only https://")
+    );
+    assert!(f.server.hits().is_empty(), "the refused request never left");
+    // A redirect to a place the policy does not allow is not followed.
+    f.server.redirect("/hop", "http://192.0.2.1/elsewhere");
+    let err = net.get_text(&f.server.url("/hop"), 1000).unwrap_err();
+    assert!(err.contains("Only https://"), "{err}");
+    // A release source that is not https is ignored with a reason.
+    f.app.net = Net::new(false);
+    f.app.refresh_releases(true);
+    wait(&mut f.app, "the refusal", |a| !a.notices.is_empty());
+    assert!(
+        f.app.notices[0].text.contains("Only https://"),
+        "{:?}",
+        f.app.notices
+    );
+    assert!(f.app.releases.is_none());
+    f.app.net = net;
+    f.app.notices.clear();
+
+    // No address configured: nothing is requested.
+    assert!(f.app.cfg.update_url.is_empty(), "off by default");
+    let before = f.server.hits().len();
+    f.app.check_update();
+    assert!(
+        f.app
+            .notices
+            .last()
+            .unwrap()
+            .text
+            .contains("nothing was checked")
+    );
+    assert_eq!(f.server.hits().len(), before);
+
+    // Configured: one small request, a notice, and nothing downloaded or replaced.
+    f.server.route_json("/launcher.json", "{\"version\":\"99.0.0\",\"url\":\"https://larpcity.xyz/launcher\",\"notes\":\"Example notes\",\"download\":\"http://192.0.2.1/setup.exe\"}", "\"u1\"");
+    f.app.cfg.update_url = f.server.url("/launcher.json");
+    f.app.check_update();
+    wait(&mut f.app, "the update answer", |a| a.update.is_some());
+    let info = f.app.update.clone().unwrap();
+    assert_eq!(
+        (info.version.as_str(), info.page_url.as_deref()),
+        ("99.0.0", Some("https://larpcity.xyz/launcher"))
+    );
+    assert_eq!(
+        f.server.hits().len(),
+        before + 1,
+        "exactly one request; the launcher never fetches a new copy of itself"
+    );
+    assert!(
+        f.app.opened.is_empty(),
+        "and nothing is opened until the player asks"
+    );
+    f.server.route_json(
+        "/launcher.json",
+        &format!("{{\"version\":\"{}\"}}", larpcity_launcher::APP_VERSION),
+        "\"u2\"",
+    );
+    f.app.update = None;
+    f.app.check_update();
+    wait(&mut f.app, "the second answer", |a| {
+        a.notices.iter().any(|n| n.text.contains("up to date"))
+    });
+    assert!(f.app.update.is_none());
+
+    // Links: only https pages are ever handed to the system.
+    f.app.open_url("file:///C:/Windows/System32/calc.exe");
+    f.app.open_url("https://larpcity.xyz/ & calc");
+    f.app.open_url(larpcity_launcher::KOFI_URL);
+    assert_eq!(f.app.opened, [larpcity_launcher::KOFI_URL]);
+    f.app.page = Page::Home;
+}
+
+#[test]
+fn tests_and_the_demo_keep_to_their_own_folder() {
+    use larpcity_launcher::core::settings_schema::Setting;
+    let home = scratch("own-folder");
+    let d = demo::build(&home.join("demo"));
+    let mut app = App::new(d.dirs.clone(), Net::new(true), nvidia());
+    app.dry_open = true;
+    // The player it runs as is a made-up one, and every file of theirs is in the demo.
+    assert!(!app.user.is_real());
+    let at = app.places();
+    for path in [&at.env_file, &at.data, &at.cache, &at.play_log]
+        .into_iter()
+        .chain(&at.linux_env)
+        .chain(&at.profile_mods)
+        .chain(&at.wine_prefix)
+    {
+        assert!(path.starts_with(&d.home), "{}", path.display());
+    }
+    assert_eq!(at.profile_mods.as_ref(), Some(&d.profile_mods));
+    // What the demo shows is its own stand-in for them.
+    assert_eq!(app.env.get("LARP_FRAME_GENERATION").as_deref(), Some("2x"));
+    assert!(
+        at.data
+            .join(demo::PROFILE)
+            .join("saves/0001/slot.bin")
+            .is_file()
+    );
+    assert!(at.play_log.is_file());
+    assert!(app.mods.iter().any(|m| m.name == "MyOwnMod.asi"));
+    // And what is changed in it is written there.
+    app.set_setting(Setting::by_key("LARP_UPSCALER").unwrap(), Some("fsr"));
+    assert!(read(&at.env_file).contains("LARP_UPSCALER"));
+    assert!(read(&at.env_file).contains("LARP_FRAME_GENERATION"));
+    // A demo folder opened again is the same one.
+    let again = demo::existing(&d.home).expect("the demo is there");
+    assert_eq!(again.profile_mods, d.profile_mods);
+}
+
+/// The Linux rules, tried on any system: the made-up player's folders are only
+/// joined to, so nothing here needs Linux.
+#[test]
+fn on_linux_a_setting_goes_to_the_file_the_start_script_reads() {
+    use larpcity_launcher::core::settings_schema::Setting;
+    let home = scratch("linux-settings");
+    let d = demo::build(&home.join("demo"));
+    let mut app = App::new(d.dirs.clone(), Net::new(true), nvidia());
+    app.dry_open = true;
+    app.os = Os::Linux;
+    app.reload_files();
+    let at = app.places();
+    let linux_env = at.linux_env.clone().expect("linux.env has a place");
+    assert!(at.env_file.ends_with(".config/larp/launch.ini"));
+    assert!(linux_env.ends_with(".config/larp/linux.env"));
+    assert!(at.data.ends_with(".local/share/larp/data"));
+    assert!(at.play_log.ends_with(".local/share/larp/play.log"));
+    assert!(at.cache.ends_with(".cache/larp"));
+    for path in [&at.env_file, &linux_env, &at.data, &at.cache, &at.play_log] {
+        assert!(path.starts_with(&d.home), "{}", path.display());
+    }
+
+    // A switch the start script passes on is written to launch.ini, in its form.
+    app.set_setting(Setting::by_key("LARP_UPSCALER").unwrap(), Some("fsr"));
+    assert!(
+        read(&at.env_file).contains("LARP_UPSCALER = fsr\n"),
+        "{:?}",
+        read(&at.env_file)
+    );
+    // One it does not pass on is refused with the reason, and written nowhere.
+    let no_mods = Setting::by_key("LARP_NO_MODS").unwrap();
+    assert!(app.setting_unused(no_mods).is_some());
+    app.set_setting(no_mods, Some("1"));
+    assert_eq!(last_kind(&app), NoticeKind::Error);
+    assert!(
+        app.notices
+            .last()
+            .unwrap()
+            .text
+            .contains("Not used by the Linux build")
+    );
+    assert!(!read(&at.env_file).contains("LARP_NO_MODS"));
+    assert!(!linux_env.exists());
+    assert_eq!(app.setting_value(no_mods), None);
+
+    // A folder of the player's goes to linux.env, as larp.exe is given it, and
+    // the launcher then looks for the saves there.
+    app.cfg.saves_dir = "/home/alex/my saves".to_owned();
+    app.apply_data_dirs();
+    assert_eq!(
+        read(&linux_env),
+        "LARP_DATA_DIR='Z:\\home\\alex\\my saves'\n"
+    );
+    assert!(!read(&at.env_file).contains("LARP_DATA_DIR"));
+    assert_eq!(app.data_dir(), PathBuf::from("/home/alex/my saves"));
+    // Back to the default: the line is taken out again.
+    app.cfg.saves_dir.clear();
+    app.apply_data_dirs();
+    assert!(!read(&linux_env).contains("LARP_DATA_DIR"));
+    assert!(app.data_dir().ends_with(".local/share/larp/data"));
+}
+
+#[test]
+fn settings_and_statistics_that_cannot_be_read_are_not_written_over() {
+    let home = scratch("own-files-kept");
+    let d = demo::build(&home.join("demo"));
+    let (config, stats) = (d.dirs.config_file(), d.dirs.stats_file());
+    let aside = larpcity_launcher::core::config::set_aside_name;
+    assert!(read(&stats).contains("sessions"), "the demo has statistics");
+
+    // Not what the launcher wrote (edited by hand, a disk fault): the player is
+    // told, and the file as it was is kept before the defaults are saved.
+    std::fs::write(&config, "{ \"game_dir\": \"D:/Games/Title\", oops").unwrap();
+    std::fs::write(&stats, "{ \"sessions\": [ oops").unwrap();
+    let mut app = App::new(d.dirs.clone(), Net::new(true), nvidia());
+    let said: Vec<&str> = app.notices.iter().map(|n| n.text.as_str()).collect();
+    assert!(
+        app.notices.iter().all(|n| n.kind == NoticeKind::Error)
+            && said.iter().any(|t| t.contains("settings")
+                && t.contains("could not be understood")
+                && t.contains("config.unreadable.json"))
+            && said.iter().any(|t| t.contains("statistics")
+                && t.contains("could not be understood")
+                && t.contains("stats.unreadable.json")),
+        "{said:?}"
+    );
+    assert!(!app.settings_frozen && !app.stats_frozen);
+    assert_eq!(
+        read(&aside(&config)),
+        "{ \"game_dir\": \"D:/Games/Title\", oops"
+    );
+    assert_eq!(read(&aside(&stats)), "{ \"sessions\": [ oops");
+    app.cfg.reduced_motion = true;
+    app.save_cfg();
+    assert!(Config::load(&d.dirs).reduced_motion);
+
+    // There and not readable at all (a folder of that name cannot be read as a
+    // file on any system): the defaults are used and nothing is saved over it.
+    for file in [&config, &stats] {
+        std::fs::remove_file(file).unwrap();
+        std::fs::create_dir_all(file.join("kept")).unwrap();
+    }
+    let mut app = App::new(d.dirs.clone(), Net::new(true), nvidia());
+    assert!(app.settings_frozen && app.stats_frozen);
+    let said: Vec<&str> = app.notices.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(
+        said.iter()
+            .all(|t| t.contains("could not be read") && t.contains("changes are not saved")),
+        "{said:?}"
+    );
+    assert_eq!(app.cfg, Config::default());
+    app.cfg.reduced_motion = true;
+    app.save_cfg();
+    assert_eq!(app.notices.len(), 2, "no save was tried: {:?}", app.notices);
+    for file in [&config, &stats] {
+        assert!(file.join("kept").is_dir());
+        assert!(!file.with_extension("tmp").exists());
+    }
+}
+
+#[test]
+fn saves_backup_and_restore_through_the_app() {
+    let home = scratch("saves");
+    let d = demo::build(&home.join("demo"));
+    let mut app = App::new(
+        AppDirs {
+            root: d.dirs.root.clone(),
+        },
+        Net::new(true),
+        nvidia(),
+    );
+    app.dry_open = true;
+    let profile = app.data_dir().join(demo::PROFILE);
+    app.backup_label = "before test".into();
+    app.backup_saves();
+    assert_eq!(app.backups.len(), 1, "{:?}", app.notices);
+    let first = app.backups[0].path.clone();
+    // The player loses progress, then restores: saves and storage come back together.
+    std::fs::write(profile.join("saves/0001/slot.bin"), b"overwritten").unwrap();
+    std::fs::remove_dir_all(profile.join("storage")).unwrap();
+    app.restore_saves(&first);
+    assert_eq!(last_kind(&app), NoticeKind::Success, "{:?}", app.notices);
+    assert_eq!(read(&profile.join("saves/0001/slot.bin")), "demo save");
+    assert_eq!(
+        read(&profile.join("storage/settings/user.cfg")),
+        "demo storage"
+    );
+    assert_eq!(
+        app.backups.len(),
+        2,
+        "what was there before the restore was backed up first"
+    );
+    assert!(
+        app.backups
+            .iter()
+            .any(|b| b.name.contains("before-restore")),
+        "{:?}",
+        app.backups
+    );
+    // Mods: disabling renames, never deletes.
+    let photo = app
+        .mods
+        .iter()
+        .find(|m| m.name == "PhotoMode.dll")
+        .unwrap()
+        .clone();
+    larpcity_launcher::core::mods::set_enabled(&photo, false).unwrap();
+    app.reload_files();
+    assert!(d.larp_root.join("mods/PhotoMode.dll.off").is_file());
+    assert!(
+        !app.mods
+            .iter()
+            .find(|m| m.name == "PhotoMode.dll")
+            .unwrap()
+            .enabled
+    );
+
+    // controls.ini belongs to the game's own menu: the launcher never creates one,
+    // and in an existing one it changes only the line asked for.
+    use larpcity_launcher::core::settings_schema::Setting;
+    let profile_setting = Setting::by_key("profile").unwrap();
+    let controls = d.larp_root.join("controls.ini");
+    app.set_setting(profile_setting, Some("modern"));
+    assert_eq!(last_kind(&app), NoticeKind::Error);
+    assert!(!controls.exists(), "no controls.ini is invented");
+    std::fs::write(
+        &controls,
+        "; my keys\r\nprofile = classic\r\nmove_up = W, UP\r\n",
+    )
+    .unwrap();
+    app.reload_files();
+    app.set_setting(profile_setting, Some("modern"));
+    assert_eq!(
+        read(&controls),
+        "; my keys\r\nprofile = modern\r\nmove_up = W, UP\r\n"
+    );
+    // A settings file the launcher cannot read as text is left exactly as it is.
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(
+            "frame_rate = 40\r\n"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        )
+        .collect();
+    std::fs::write(d.larp_root.join("options.ini"), &utf16).unwrap();
+    app.reload_files();
+    app.set_setting(Setting::by_key("frame_rate").unwrap(), Some("30"));
+    assert_eq!(last_kind(&app), NoticeKind::Error);
+    app.reset_settings();
+    assert_eq!(
+        std::fs::read(d.larp_root.join("options.ini")).unwrap(),
+        utf16
+    );
+    assert_eq!(
+        read(&controls),
+        "; my keys\r\nmove_up = W, UP\r\n",
+        "a reset removes managed lines and keeps bindings"
+    );
+}

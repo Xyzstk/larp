@@ -1,0 +1,123 @@
+# LarpCity Launcher
+
+The launcher is an optional window in front of the same files the `.cmd` launchers use. It sets up LARP, keeps it up to date, edits its settings and starts the game. Everything it does can still be done by hand as described in [Setup and quickstart](setup-and-quickstart.md); the launcher changes no file format and adds no service.
+
+Its source is in `apps/launcher`. It is built on Voltage's (Hi_Voltag3) launcher design, with the interface and logos by owsware.
+
+## First start
+
+1. **Select Your Game Folder.** Choose the folder that holds `appxmanifest.xml` and the game's executable, or type its path and press Enter; the line under the field says whether the manifest is there. **Find it for me** looks in the `XboxGames` folder of each drive and takes the game it finds (or lists them when there are several). The launcher reads the game's name, version, icon and banner from that folder to show them; it copies nothing out of it.
+2. **Saves and Cache.** Keep the defaults (`data` and `cache` inside the Larp folder) or choose other folders. The compiled shader cache is several GB, so a fast drive with room helps.
+3. **Choose Your Look.** Light or dark. This and the text size can be changed later in Settings.
+
+If the launcher is started from inside an unpacked LARP release (it sits in the `Larp` folder or beside it), it uses that copy. Otherwise it offers to download LARP on the Versions page.
+
+## Home
+
+- **PLAY** starts the profile chosen under **Console**: Series X or Series S. It runs LARP's own `series-x.cmd` or `series-s.cmd` (on Linux `linux/run.sh`), exactly as a double-click would. While the game runs the button reads **STOP**, which ends the game and whatever it started, and nothing else; afterwards the launcher says "Stopped", not that the game failed.
+- **Playtime**, **Last Played**, **Sessions Played**, **Longest Session** and **Average FPS** come from LARP's `playtime.txt`, from `logs\play.log` and from the sessions the launcher saw. Average FPS counts only frames of the 3D scene, not menus and loading screens.
+- **Achievements** shows the progress LARP recorded on this PC: as many as fit in a row, and **View all** for the rest.
+- The banner is the picture your game's manifest names. Right-click it, or use **Banner picture** in Settings, to choose another picture of your own; only its path is remembered.
+
+## Versions
+
+The launcher reads your graphics card once and offers the build for it:
+
+| Card | Package |
+|---|---|
+| NVIDIA | `larp-<version>-windows-FULL.zip` |
+| AMD | `larp-<version>-windows-amd-FULL.zip` |
+| Intel Arc | `larp-<version>-windows-arc-FULL.zip` |
+| Linux | `larp-<version>-linux-FULL.zip` |
+
+With a built-in and a separate card in one PC, the separate card decides. If no card is recognised, every build is listed and "Build for" lets you choose.
+
+- **Install / Switch to / Repair** download the package, check it against the release's `SHA256SUMS.txt`, and only then unpack it. A package whose checksum is missing or wrong is refused and deleted. An interrupted download continues where it stopped.
+- An **update** replaces program files only. Your `data`, `cache`, `logs`, `mods`, `user.env`, `user.ps1`, `options.ini`, `controls.ini`, `bindings.ini` and `game-dir.txt` stay as they are, so the shader cache is kept.
+- **Go back to <version>** returns the program files to what they were before the last install. One step is kept.
+- An install or a **Go back** that fails partway is undone as a whole: the files, the version shown and the earlier **Go back** stay as they were. If the launcher or the PC stops in the middle, the launcher settles it at its next start and before it installs, goes back or starts the game.
+- **Use an existing Larp folder** points the launcher at a copy you unpacked yourself.
+
+The release list is cached; the launcher asks the server only whether anything changed.
+
+## Settings
+
+Each switch of [Environment variables](environment-variables.md) that players use has a row, grouped as Display, Upscaling and frame generation, Performance, Input, Mods and safety, Diagnostics, and Controls file. The links under the page title jump to a section and show which one is in view; a row's tooltip names the line it writes. A change is written at once to the file LARP reads:
+
+| Setting | File |
+|---|---|
+| Frame rate target, streaming budget | `options.ini` |
+| Every `LARP_*` switch | `user.env` (Linux: `~/.config/larp/launch.ini`) |
+| Keyboard layout, mouse and driving options | `controls.ini`, only once the game has written one (change any control in F10 first). Key bindings in it are never touched. |
+
+Your comments, the order of your lines and the file's line endings are kept. **Default** removes a line so LARP's own default applies, and **Reset LARP settings to defaults** does that for every row while leaving lines the launcher does not manage. Switches that are not in every build are marked **[Experimental]**.
+
+**Input preset** sets the same switches as the keyboard and gamepad launchers in `docs/launchers`.
+
+Also in Settings: the look, text size (80 % to 200 %), reduce motion, the system title bar, the game folder, save and cache folders, save backups, release sources, Discord rich presence (off unless you turn it on) and the address for update notices (empty means the launcher never checks).
+
+## Saves
+
+**Back up saves now** writes a zip of every profile's `saves` and `storage` folders to the launcher's `save-backups` folder. **Restore** first backs up what is there now, then puts the chosen backup in place; the two folders always move together. If either cannot be replaced (the game is still open, for example), both are put back as they were. Should that fail as well, the message gives the full path of the backup made just before, and of the folder your saves were kept in.
+
+## Mods
+
+LARP loads `.dll` and `.asi` files from three folders, in this order: `Larp\mods`, `Larp\bin\mods` (beside `larp.exe`) and `%LOCALAPPDATA%\larp\mods`. A file name it has loaded from an earlier folder is skipped in a later one. The Mods page lists all three, folder by folder, each mod with a switch, and says so when a mod is not loaded because a namesake in an earlier folder is. Switching a mod off renames it to `<name>.off`, which LARP skips; switching it on renames it back.
+
+Files dropped on the page are copied into the folder you choose under **Dropped files go to**. A mod is never copied over or beside one of the same name in any of the three folders. **Start without any mods** writes `LARP_NO_MODS=1`, which covers all three folders, and renames nothing.
+
+A script hook installed as `xinput1_4.dll` beside `larp.exe` (with its `bin\plugins` and `bin\scripts` folders) is not part of that loader: Windows loads it when the game starts. The page shows it as **Script hook installed in bin\** and says that **Start without any mods** does not switch it off. The launcher never renames or removes it; use the hook's own uninstall steps.
+
+### Browse mods
+
+The **Browse mods** tab links to mods made by other people, by category, with the author, the licence, what each needs and a note where there is something to know first. **Open page** opens the author's own page in your browser. The launcher downloads, installs and ships none of them. Both script hooks offer a mod menu while installing; their entries say how to decline it.
+
+## Console and bug reports
+
+The Console page shows what LARP's launcher prints. **Collect logs for a bug report** writes one zip to the launcher's `reports` folder and opens that folder:
+
+- `logs\play.log` and the other logs, `BUILD.txt`, `options.ini`, `controls.ini`, `user.env`
+- each profile's `crashes.log`, `stalls.log` and `settings.ini`
+- system information: Windows version, processor, memory, graphics card and driver
+- the newest crash dump only if you tick the box (it is large and holds game memory)
+
+Your user name, home folder, PC name and game folder are replaced in every text file. Saves are never included. Look through the zip before attaching it to an issue.
+
+## Keyboard and screen readers
+
+| Key | Does |
+|---|---|
+| Tab, Shift+Tab | Next and previous control |
+| Enter or Space | Press the focused control |
+| Ctrl+K | Search pages, actions and settings |
+| Up, Down, Enter | Choose in the search list or a drop-down |
+| Esc | Close search or a dialog |
+| Page Up, Page Down | Scroll the page |
+| Up, Down, Home, End on a scroll bar | Scroll; a page that scrolls has its bar after its last control |
+
+Every control has a name for Narrator, NVDA and Orca. Focus rings show while you use the keyboard. Messages appear in the lower right corner and start with "Note", "Done" or "Problem", so nothing depends on colour; notes leave after a few seconds, problems stay until dismissed, and all of them are kept in the Console.
+
+## On Linux
+
+LARP on Linux is the Windows `larp.exe` run under Proton by `linux/run.sh`, and that script decides where things are (see [Linux](linux.md)). The launcher follows it:
+
+| What | Where |
+|---|---|
+| `LARP_*` switches from the Settings page | `~/.config/larp/launch.ini`. `run.sh` passes on only the switches it lists; the other rows are shown switched off and marked **[Not on Linux]**, among them **Start without any mods** and the input presets. |
+| Folder settings | `~/.config/larp/linux.env`, written as `larp.exe` is given the path (`Z:\home\...`). The launcher reads the plain `NAME=value` lines of that file and never runs it. |
+| Saves, cache, play log | `~/.local/share/larp/data`, `~/.cache/larp` and `~/.local/share/larp/play.log`, or where `LARP_HOME`, the `LARP_LINUX_*` variables, the `XDG_*` folders or `linux.env` put them. |
+| Mods | `Larp/mods`, `Larp/bin/mods`, and `AppData/Local/larp/mods` inside the Proton prefix. |
+
+**PLAY** runs `bash linux/run.sh <game> -- --console series-x` (or `series-s`), and adds `-- -skipToIIS` unless **Keep the game's intro video** is on. **STOP** asks the whole process group to end, gives `run.sh` up to five seconds to tidy up, then ends what is left. **Find it for me** looks in the `XboxGames` folder of each drive mounted under `/mnt`, `/media/<user>` and `/run/media/<user>`, and in `~/Games`.
+
+The launcher needs `libxkbcommon-x11` on X11 (it says so before opening its window if it is missing), `zenity` or `kdialog` for the folder dialog (the path can always be typed), and `xdg-open` to open links and folders.
+
+## Where the launcher keeps its own files
+
+Windows: `%LOCALAPPDATA%\LarpCity Launcher`. Linux: `~/.local/share/larpcity-launcher`. Set `LARPCITY_LAUNCHER_HOME` to use another folder. Deleting that folder removes everything the launcher wrote, except a LARP copy you pointed it at.
+
+## What it does not do
+
+- It has no telemetry and no account, and installs no service, scheduled task or autostart entry.
+- It never updates itself. With an update address configured it shows a notice with a link.
+- It contains no game files and cannot obtain any. You need your own copy of the game, as for LARP itself.

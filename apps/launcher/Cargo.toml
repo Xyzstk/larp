@@ -1,0 +1,56 @@
+[package]
+name = "larpcity-launcher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Sets up, updates and starts LARP (LarpCity)"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A package of its own, outside the LARP workspace, so the UI toolkit's dependency
+# tree stays out of the main Cargo.lock and the required CI jobs.
+[workspace]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+type_complexity = "allow"
+
+[lib]
+name = "larpcity_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "larpcity-launcher"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+roxmltree = "0.20"
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.15", default-features = false }
+winreg = "0.55"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemInformation"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+egui_kittest = { version = "0.33", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -242,7 +242,7 @@ jobs:
               release=false
               BASE="${{ github.event.pull_request.base.sha }}"
               HEAD="${{ github.event.pull_request.head.sha }}"
-              NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+              NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|apps/launcher/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
               if [ -z "$NON_DOCS" ]; then
                 echo "Docs/locales-only PR detected: skipping the Rust steps."
                 code_changed=false
@@ -323,6 +323,75 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # The launcher (apps/launcher) is a package of its own, outside the workspace,
+  # so the jobs above never build it, and a change only under apps/launcher/
+  # skips their Rust steps. These two jobs test it instead, and only when it or
+  # this file changes: the check runs on a small Linux runner so that other
+  # pull requests do not take a Windows runner for it.
+  launcher-changes:
+    name: Launcher change check
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    runs-on: [self-hosted, larp-linux-fast]
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether the launcher is tested
+        id: filter
+        run: |
+          run=true BASE=
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              BASE="${{ github.event.pull_request.base.sha }}"
+              HEAD="${{ github.event.pull_request.head.sha }}" ;;
+            merge_group)
+              BASE="${{ github.event.merge_group.base_sha }}"
+              HEAD="${{ github.event.merge_group.head_sha }}" ;;
+          esac
+          if [ -n "$BASE" ]; then
+            if ! CHANGED=$(git diff --name-only "$BASE" "$HEAD"); then
+              echo "Could not list the changed files: testing the launcher."
+            elif ! grep -qE '^(apps/launcher/|\.github/workflows/ci\.yml$)' <<< "$CHANGED"; then
+              echo "No change under apps/launcher/ or to this workflow: skipping."
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  launcher:
+    name: Launcher Build & Tests (Windows)
+    needs: launcher-changes
+    if: needs.launcher-changes.outputs.run == 'true'
+    runs-on: [self-hosted, "${{ github.event_name == 'merge_group' && 'larp-win-mq' || 'larp-win' }}"]
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      # Its own folder beside the workspace's, so the two builds never clean
+      # each other's files.
+      - name: Use a per-runner build folder outside the workspace
+        shell: bash
+        run: |
+          dir="C:/cargo-target/${RUNNER_NAME:?}-launcher"
+          mkdir -p "$dir"
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
+
+      - name: Run the launcher's tests
+        run: cargo test --locked --manifest-path apps/launcher/Cargo.toml
+
   # Builds the workspace's Windows test binaries on Linux (cargo-xwin) and runs
   # them under Wine. Runs beside the Windows job, not after it (no `needs:`).
   # Not on a push to main: the merge queue has run this on the same commit.
@@ -379,7 +448,7 @@ jobs:
           fi
           BASE="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
-          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|apps/launcher/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
           if [ -z "$NON_DOCS" ]; then
             echo "code_changed=false" >> "$GITHUB_OUTPUT"
           else
