@@ -3747,9 +3747,16 @@ impl<T> Picks<T> {
     /// changed its outer endpoints.
     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
         let snapshot = self.published.get_or_insert_with(|| {
-            let built: Vec<_> =
-                self.spans.values().map(|span| (span.shadow.clone(), span.min_from, span.max_to)).collect();
-            std::sync::Arc::from(built)
+            // A range gives Arc's collector a trusted length, so it can fill
+            // the slice directly under HEAP_PICKS. Collecting map values
+            // directly still stages through a Vec on the pinned toolchain.
+            let mut spans = self.spans.values();
+            (0..spans.len())
+                .map(|_| {
+                    let span = spans.next().expect("exact number of spans in the borrowed map");
+                    (span.shadow.clone(), span.min_from, span.max_to)
+                })
+                .collect()
         });
         snapshot.clone()
     }
@@ -12344,6 +12351,51 @@ mod picks_tests {
             }
         }
         by_id.into_iter().map(|(id, (f, t))| (id, f, t)).collect()
+    }
+
+    #[test]
+    fn published_spans_rebuild_keeps_map_order_after_removals() {
+        let mut picks = Picks::<u32>::default();
+        assert!(picks.published_spans().is_empty());
+        for i in 0..128 {
+            picks.update(i, Some(Picked {
+                window: false, copy: Some((Arc::new(i), 4, 12)), watch: (4, 12), entry: None,
+            }));
+        }
+        let before = picks.published_spans();
+        for i in (0..128).step_by(2) {
+            picks.update(i, None);
+        }
+        let after = picks.published_spans();
+        assert_eq!(before.len(), 128);
+        assert_eq!(after.len(), 64);
+        for ((copy, from, to), span) in after.iter().zip(picks.spans.values()) {
+            assert!(Arc::ptr_eq(copy, &span.shadow));
+            assert_eq!((*from, *to), (span.min_from, span.max_to));
+        }
+    }
+
+    /// cargo test --release -p larp-gpu --lib published_spans_rebuild_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn published_spans_rebuild_cost() {
+        let mut picks = Picks::<u32>::default();
+        for i in 0..6400 {
+            super::join_span(&mut picks.spans, &(Arc::new(i), 4, 12));
+        }
+        let mut times = Vec::new();
+        for _ in 0..16 {
+            let start = std::time::Instant::now();
+            for _ in 0..16 {
+                picks.published = None;
+                std::hint::black_box(picks.published_spans());
+            }
+            times.push(start.elapsed().as_nanos() / 16);
+        }
+        assert_eq!(picks.published_spans().len(), 6400);
+        times.remove(0);
+        times.sort_unstable();
+        eprintln!("6400 spans ns min/median/max {} {} {}", times[0], times[7], times[14]);
     }
 
     #[test]
