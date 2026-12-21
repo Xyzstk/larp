@@ -25,11 +25,12 @@
 //! (`crate::cardmem::pack_copies`); elsewhere every copy is made committed
 //! as before. A copy that cannot be placed is made committed too.
 //!
-//! Lock order: [`FILLING`] is taken with no lock of `crate::shadow`'s held,
-//! and under it only the host device is called, to make a heap.
+//! Heap creation is serialized, but the filling lock is dropped before any
+//! call to the host device. Threads waiting for a new heap sleep on its
+//! condition variable instead of holding the lock.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Heap, ID3D12Resource};
 
@@ -88,12 +89,114 @@ pub(crate) fn wants(size: u64) -> bool {
 const _: () = assert!(MOST % STEP == 0);
 
 /// The heap being filled.
-struct Filling {
-    heap: ID3D12Heap,
+struct Filling<H> {
+    heap: H,
     cutter: Cutter,
 }
 
-static FILLING: Mutex<Option<Filling>> = Mutex::new(None);
+struct FillingState<H> {
+    current: Option<Filling<H>>,
+    creating: bool,
+}
+
+struct Allocator<H> {
+    state: Mutex<FillingState<H>>,
+    ready: Condvar,
+}
+
+impl<H: Clone> Allocator<H> {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(FillingState {
+                current: None,
+                creating: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Reserves a place, making one heap at a time and never holding the
+    /// filling lock while `make` calls the host device.
+    fn place(&self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64)> {
+        if !packed(size) {
+            return None;
+        }
+        let mut make = Some(make);
+        loop {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = state.current.as_mut()
+                && let Some(offset) = f.cutter.cut(size)
+            {
+                return Some((f.heap.clone(), offset));
+            }
+            if state.creating {
+                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                drop(state);
+                continue;
+            }
+
+            // This thread owns heap creation. Waiters sleep without holding
+            // the lock; a failed creation wakes them to retry the fallback.
+            state.creating = true;
+            drop(state);
+            let creating = Creating {
+                allocator: self,
+                active: true,
+            };
+            let make = make.take()?;
+            let made = make().and_then(|heap| {
+                let mut cutter = Cutter::default();
+                let offset = cutter.cut(size)?;
+                Some((heap, cutter, offset))
+            });
+
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((heap, cutter, offset)) = made else {
+                creating.finish(&mut state);
+                return None;
+            };
+            let old = state.current.replace(Filling {
+                heap: heap.clone(),
+                cutter,
+            });
+            creating.finish(&mut state);
+            drop(state);
+            // The last COM reference may be released here; never under the
+            // filling lock.
+            drop(old);
+            return Some((heap, offset));
+        }
+    }
+}
+
+struct Creating<'a, H> {
+    allocator: &'a Allocator<H>,
+    active: bool,
+}
+
+impl<H> Creating<'_, H> {
+    fn finish(mut self, state: &mut FillingState<H>) {
+        state.creating = false;
+        self.active = false;
+        self.allocator.ready.notify_all();
+    }
+}
+
+impl<H> Drop for Creating<'_, H> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self
+                .allocator
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.creating = false;
+            self.allocator.ready.notify_all();
+        }
+    }
+}
+
+static FILLING: Allocator<ID3D12Heap> = Allocator::new();
 
 /// Copies placed in heaps here, heaps made, and copies made committed for a
 /// place refused.
@@ -104,39 +207,36 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 /// A place for a copy of `size` bytes: a heap and the offset in it. A new
 /// heap where the one being filled has no room.
 fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
-    let mut filling = FILLING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(f) = filling.as_mut()
-        && let Some(offset) = f.cutter.cut(size)
-    {
-        return Some((f.heap.clone(), offset));
-    }
-    let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB)?;
-    crate::host::name(&heap, || "small host copies, a heap of them".to_owned());
-    if HEAPS.fetch_add(1, Relaxed) == 0 {
-        tracing::info!(
-            slab = SLAB,
-            most = MOST,
-            "host copies: copies of up to {} KiB packed into heaps of {} KiB of the card's memory they share \
-             (an AMD card with a budget under 10 GB on Windows, or LARP_PACK_COPIES=1)",
-            MOST >> 10,
-            SLAB >> 10
-        );
-    }
-    let mut cutter = Cutter::default();
-    let offset = cutter.cut(size)?;
-    *filling = Some(Filling { heap: heap.clone(), cutter });
-    Some((heap, offset))
+    FILLING.place(size, || {
+        let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB)?;
+        crate::host::name(&heap, || "small host copies, a heap of them".to_owned());
+        if HEAPS.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                slab = SLAB,
+                most = MOST,
+                "host copies: copies of up to {} KiB packed into heaps of {} KiB of the card's memory they share \
+                 (an AMD card with a budget under 10 GB on Windows, or LARP_PACK_COPIES=1)",
+                MOST >> 10,
+                SLAB >> 10
+            );
+        }
+        Some(heap)
+    })
 }
 
 /// The buffer of a copy of `size` bytes, placed by `make` in a heap shared
 /// with other copies at the offset given, where copies are packed
 /// (`crate::cardmem::pack_copies`) and it is small enough. `None` where it
 /// is not packed: the caller makes it committed.
-pub(crate) fn buffer(size: u64, make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+pub(crate) fn buffer(
+    size: u64,
+    make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
     if !packed(size) || !crate::cardmem::pack_copies() {
         return None;
     }
-    let placed = place(size).and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
+    let placed = place(size)
+        .and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
     match placed {
         Some(_) => PLACED.fetch_add(1, Relaxed),
         None => REFUSED.fetch_add(1, Relaxed),
@@ -148,7 +248,11 @@ pub(crate) fn buffer(size: u64, make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID
 /// copies' lines).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn counts() -> [u64; 3] {
-    [PLACED.load(Relaxed), HEAPS.load(Relaxed), REFUSED.load(Relaxed)]
+    [
+        PLACED.load(Relaxed),
+        HEAPS.load(Relaxed),
+        REFUSED.load(Relaxed),
+    ]
 }
 
 /// `buffer`, placed in `heap`, holds it until the host destroys it.
@@ -156,7 +260,8 @@ pub(crate) fn counts() -> [u64; 3] {
 /// buffer go and makes the copy committed.
 fn hold(buffer: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
     // {3C7B1E52-9A40-4F0D-8B6E-2D5A91C0F7A3}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x3c7b1e52_9a40_4f0d_8b6e_2d5a91c0f7a3);
+    const KEY: windows::core::GUID =
+        windows::core::GUID::from_u128(0x3c7b1e52_9a40_4f0d_8b6e_2d5a91c0f7a3);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the buffer.
     match unsafe { buffer.SetPrivateDataInterface(&KEY, heap) } {
@@ -224,7 +329,11 @@ mod tests {
             let mut c = Cutter::default();
             assert_eq!(c.cut(K64), Some(0));
             assert_eq!(c.cut(size), None, "{size:#x}");
-            assert_eq!(c.cut(K64), Some(K64), "a refused size leaves the heap as it was");
+            assert_eq!(
+                c.cut(K64),
+                Some(K64),
+                "a refused size leaves the heap as it was"
+            );
         }
     }
 
@@ -237,5 +346,112 @@ mod tests {
         assert!(wants_for(MOST, true));
         assert!(!wants_for(MOST + 1, true));
         assert!(!wants_for(SLAB, true));
+    }
+}
+
+#[cfg(test)]
+mod allocator_tests {
+    use super::{Allocator, SLAB};
+    use std::sync::{
+        Arc, Barrier, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::thread;
+
+    const K64: u64 = 64 << 10;
+    const PER_HEAP: usize = (SLAB / K64) as usize;
+
+    #[derive(Clone)]
+    struct DropProbe {
+        allocator: Weak<Allocator<DropProbe>>,
+        dropped_while_locked: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            if let Some(allocator) = self.allocator.upgrade()
+                && allocator.state.try_lock().is_err()
+            {
+                self.dropped_while_locked.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn host_creation_and_old_heap_release_happen_outside_the_lock() {
+        let allocator = Arc::new(Allocator::<DropProbe>::new());
+        let dropped_while_locked = Arc::new(AtomicBool::new(false));
+
+        // The fifth copy rolls over the first heap. Both creation of the new
+        // heap and release of the allocator's old heap reference must be
+        // outside the filling mutex.
+        for _ in 0..=PER_HEAP {
+            let allocator_ref = Arc::clone(&allocator);
+            let dropped_ref = Arc::clone(&dropped_while_locked);
+            let (heap, _) = allocator
+                .place(K64, || {
+                    assert!(allocator_ref.state.try_lock().is_ok());
+                    Some(DropProbe {
+                        allocator: Arc::downgrade(&allocator_ref),
+                        dropped_while_locked: dropped_ref,
+                    })
+                })
+                .expect("a 64 KiB copy fits in a fresh heap");
+            drop(heap);
+        }
+
+        assert!(!dropped_while_locked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn concurrent_copies_share_exactly_four_slots_per_heap() {
+        const THREADS: usize = 8;
+        let allocator = Arc::new(Allocator::<usize>::new());
+        let created = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(THREADS));
+
+        let workers = (0..THREADS)
+            .map(|_| {
+                let allocator = Arc::clone(&allocator);
+                let created = Arc::clone(&created);
+                let start = Arc::clone(&start);
+                thread::spawn(move || {
+                    start.wait();
+                    allocator
+                        .place(K64, || Some(created.fetch_add(1, Ordering::Relaxed)))
+                        .expect("a 64 KiB copy fits in a fresh heap")
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let mut places = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("copy allocator worker"))
+            .collect::<Vec<_>>();
+        places.sort_unstable();
+
+        let mut expected = Vec::new();
+        for heap in 0..(THREADS / PER_HEAP) {
+            for slot in 0..PER_HEAP {
+                expected.push((heap, slot as u64 * K64));
+            }
+        }
+        assert_eq!(created.load(Ordering::Relaxed), THREADS / PER_HEAP);
+        assert_eq!(places, expected);
+    }
+
+    #[test]
+    fn failed_heap_creation_does_not_leave_allocator_stuck() {
+        let allocator = Allocator::<usize>::new();
+        assert!(allocator.place(K64, || None).is_none());
+        assert!(
+            !allocator
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .creating
+        );
+
+        assert_eq!(allocator.place(K64, || Some(42)), Some((42, 0)));
     }
 }
