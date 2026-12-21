@@ -344,6 +344,61 @@ struct Name {
 /// brought it.
 type Hashes = BTreeMap<(u32, u32), (u64, Kind, bool)>;
 
+fn piece_bounds(layout: &larp_formats::texture::Layout, new: (u32, u32)) -> (std::ops::Range<u32>, u32) {
+    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    (new.0..new.1.min(layout.desc.mips), slices)
+}
+
+/// Small changes need at most one word of coverage. Keep the sparse
+/// representation for larger arrays without allocating for absent pieces.
+enum DonePieces {
+    Inline { first: u32, slices: u32, missing: u64 },
+    Many(BTreeSet<(u32, u32)>),
+}
+
+impl DonePieces {
+    fn new(levels: std::ops::Range<u32>, slices: u32) -> Self {
+        let count = u64::from(levels.end.saturating_sub(levels.start)) * u64::from(slices);
+        if count > 64 {
+            return Self::Many(BTreeSet::new());
+        }
+        let missing = if count == 64 { u64::MAX } else { (1u64 << count) - 1 };
+        Self::Inline { first: levels.start, slices, missing }
+    }
+
+    fn extend(&mut self, pieces: Vec<(u32, u32)>) {
+        match self {
+            Self::Inline { first, slices, missing } => {
+                for (level, slice) in pieces {
+                    if level < *first || slice >= *slices {
+                        continue;
+                    }
+                    // Out-of-range levels have no bit set. Never wrap a
+                    // shifted level onto a lower bit, even on malformed input.
+                    let bit = u64::from(level - *first) * u64::from(*slices) + u64::from(slice);
+                    if bit < 64 {
+                        *missing &= !(1u64 << bit);
+                    }
+                }
+            }
+            Self::Many(done) => done.extend(pieces),
+        }
+    }
+
+    fn missing(&self, levels: std::ops::Range<u32>, slices: u32) -> usize {
+        match self {
+            Self::Inline { missing, .. } => missing.count_ones() as usize,
+            Self::Many(done) => {
+                // Distinct pairs only. A shifted layout may contribute
+                // pieces outside the original change's level interval.
+                let expected = levels.len() * slices as usize;
+                let present = done.iter().filter(|(level, slice)| levels.contains(level) && *slice < slices).count();
+                expected - present
+            }
+        }
+    }
+}
+
 /// A change of a handle's level set ([`hand_out`], [`set_levels`]).
 struct Change {
     /// Its number in the handle's changes.
@@ -361,7 +416,7 @@ struct Change {
     open: u32,
     issued: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    done: DonePieces,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -919,6 +974,13 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     let id = r.next_change;
     r.next_change += 1;
     r.target = first;
+    let done = match &shape {
+        Some(shape) => {
+            let (levels, slices) = piece_bounds(shape.layout(), new);
+            DonePieces::new(levels, slices)
+        }
+        None => DonePieces::new(0..0, 0),
+    };
     r.changes.push_back(Change {
         id,
         first,
@@ -927,7 +989,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done,
         name,
         found,
         found_hashes,
@@ -1858,11 +1920,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     let layout = shape.layout();
-    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let (levels, slices) = piece_bounds(layout, c.new);
+    let missing = c.done.missing(levels, slices);
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -4610,6 +4669,46 @@ mod upload_image_tests {
     use super::*;
 
     #[test]
+    fn piece_coverage_matches_the_level_slice_grid_across_reads() {
+        for (start, end, slices) in [(7, 3, 5), (1, 2, 0), (3, 4, 1), (2, 8, 6), (4, 12, 8), (2, 7, 13)] {
+            let levels = start..end;
+            let mut pieces = DonePieces::new(levels.clone(), slices);
+            let mut seen = BTreeSet::new();
+            let mut check = |batch: Vec<(u32, u32)>| {
+                seen.extend(batch.iter().copied());
+                pieces.extend(batch);
+                let expected = levels.clone()
+                    .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+                    .filter(|pair| !seen.contains(pair))
+                    .count();
+                assert_eq!(pieces.missing(levels.clone(), slices), expected);
+            };
+            check(vec![(0, 0), (start, slices), (end, 0), (u32::MAX, 0)]);
+            for level in levels.clone().rev() {
+                check((0..slices).rev().map(|slice| (level, slice)).collect());
+                check(vec![(level, 0), (level, 0)]);
+            }
+        }
+    }
+
+    /// cargo test -p larp-gpu --lib mip_piece_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "CPU microbenchmark"]
+    fn mip_piece_cost() {
+        for (n, slices) in [(12, 1), (6, 6), (8, 8), (12, 64)] {
+            let input: Vec<_> = (0..slices).flat_map(|s| (0..n).map(move |l| (l, s))).collect();
+            let cases = vec![input; 512];
+            let start = std::time::Instant::now();
+            for batch in cases {
+                let mut pieces = DonePieces::new(0..n, slices);
+                pieces.extend(batch);
+                assert_eq!(std::hint::black_box(pieces.missing(0..n, slices)), 0);
+            }
+            eprintln!("{n} levels, {slices} slices, 512 changes {:?}", start.elapsed());
+        }
+    }
+
+    #[test]
     fn detile_output_reservation_skips_disabled_and_absent_outputs() {
         fn part(i: usize) -> super::DetilePart {
             (
@@ -5208,14 +5307,19 @@ mod upload_image_tests {
 /// handle lives and when it lies inside one of the chunks and the arena;
 /// the thread's notes go here whatever they were.
 pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    const SMALL: usize = 4096;
     let notes = NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
     if notes.is_empty() {
         return Vec::new();
     }
-    let live: Vec<bool> = with_mips(|m| notes.iter().map(|&(h, ..)| record(m, h).is_ok_and(|r| r.loaded.is_some())).collect());
-    let mut ranges = Vec::with_capacity(notes.len());
-    for (&(_, at, len), live) in notes.iter().zip(live) {
+    // Consume each handle into its liveness snapshot in the same-sized
+    // note buffer. Keep arena and chunk checks outside the handles lock.
+    let checked: Vec<_> = with_mips(|m| {
+        notes.into_iter().map(|(h, at, len)| {
+            (record(m, h).is_ok_and(|r| r.loaded.is_some()), at, len)
+        }).collect()
+    });
+    let mut ranges = Vec::with_capacity(checked.len());
+    for (live, at, len) in checked {
         if !crate::pager::in_arena(at, len.max(1)) {
             add(OUTSIDE_ARENA, 1);
             add(OUTSIDE_BYTES, len as u64);
@@ -5227,25 +5331,76 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
         }
         ranges.push((at, at + len));
     }
+    add(SHARED_BYTES, whole_placed_pages(&mut ranges) as u64);
+    ranges
+}
+
+/// Join before rounding so adjacent textures can cover a page together.
+/// Return the bytes left on shared pages, counting overlaps only once.
+fn whole_placed_pages(ranges: &mut Vec<(usize, usize)>) -> usize {
+    const SMALL: usize = 4096;
     ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match merged.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
+    ranges.dedup_by(|next, prev| {
+        if next.0 > prev.1 {
+            return false;
+        }
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+    let mut shared = 0;
+    ranges.retain_mut(|(a, b)| {
+        let noted = *b - *a;
+        let Some(start) = a.checked_next_multiple_of(SMALL) else {
+            shared += noted;
+            return false;
+        };
+        *a = start;
+        *b = *b / SMALL * SMALL;
+        shared += noted - b.saturating_sub(*a);
+        *a < *b
+    });
+    shared
+}
+
+#[cfg(test)]
+mod placed_page_tests {
+    use super::whole_placed_pages;
+
+    #[test]
+    fn adjacent_textures_cover_whole_pages_but_a_one_byte_gap_keeps_a_page_live() {
+        let mut spans = vec![
+            (8194, 12288), (3000, 8193), (0, 100), (16384, 20480),
+            (100, 3000), (500, 550), (3000, 8193), (20480, 20480),
+        ];
+        let original = spans.as_ptr();
+        assert_eq!(whole_placed_pages(&mut spans), 4095);
+        assert_eq!(spans, [(0, 8192), (16384, 20480)]);
+        assert_eq!(spans.as_ptr(), original);
+    }
+
+    #[test]
+    fn partial_tail_cannot_round_past_the_address_space() {
+        let mut spans = vec![(usize::MAX - 2, usize::MAX), (1, 4096)];
+        assert_eq!(whole_placed_pages(&mut spans), 4097);
+        assert!(spans.is_empty());
+        assert_eq!(whole_placed_pages(&mut spans), 0);
+    }
+
+    /// cargo test -p larp-gpu --lib placed_page_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "CPU microbenchmark"]
+    fn placed_page_cost() {
+        for stride in [2048, 8192] {
+            let input: Vec<_> = (0..2048).rev().map(|i| (i * stride, i * stride + 4096)).collect();
+            let mut cases = vec![input; 128];
+            let start = std::time::Instant::now();
+            for spans in &mut cases {
+                std::hint::black_box(whole_placed_pages(spans));
+            }
+            eprintln!("128 batches stride={stride} {:?}", start.elapsed());
+            std::hint::black_box(cases);
         }
     }
-    let noted: usize = merged.iter().map(|&(a, b)| b - a).sum();
-    let pages: Vec<(usize, usize)> = merged
-        .into_iter()
-        .filter_map(|(a, b)| {
-            let (a, b) = (a.next_multiple_of(SMALL), b / SMALL * SMALL);
-            (a < b).then_some((a, b))
-        })
-        .collect();
-    let given: usize = pages.iter().map(|&(a, b)| b - a).sum();
-    add(SHARED_BYTES, (noted - given) as u64);
-    pages
 }
 
 /// Bytes of loaded textures' pages given up since the start ([`given_up`]),
