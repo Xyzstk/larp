@@ -525,6 +525,107 @@ impl ReadPool {
     }
 }
 
+// Copy ops keep their subresource indices until Host::mips_send records them.
+// Recycle only after the Op drops; never wait for this pool because that Drop
+// can run under MIPS/OPS, and never acquire MIPS while holding the pool.
+#[derive(Default)]
+struct CopyPool(Mutex<Vec<Vec<(u32, u32)>>>);
+
+static COPY_POOL: CopyPool = CopyPool(Mutex::new(Vec::new()));
+
+impl CopyPool {
+    const LIMIT: usize = 1 << 20;
+    const SLOTS: usize = 16;
+    const MAX_CAPACITY: usize = 8_192;
+
+    fn take(&self, capacity: usize) -> Vec<(u32, u32)> {
+        let reused = self.0.try_lock().ok().and_then(|mut pool| {
+            let i = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, values)| values.capacity() >= capacity)
+                .min_by_key(|(_, values)| values.capacity())
+                .map(|(i, _)| i)?;
+            Some(pool.swap_remove(i))
+        });
+        let mut values = reused.unwrap_or_default();
+        values.clear();
+        if values.capacity() < capacity {
+            values.reserve_exact(capacity);
+        }
+        values
+    }
+
+    fn recycle(
+        &self,
+        mut values: Vec<(u32, u32)>,
+        pressure: crate::commit_pressure::CommitPressure,
+    ) {
+        values.clear();
+        let Ok(mut pool) = self.0.try_lock() else { return };
+        if pressure != crate::commit_pressure::CommitPressure::Normal {
+            let idle = std::mem::take(&mut *pool);
+            drop(pool);
+            drop(idle);
+            drop(values);
+        } else {
+            let bytes = values.capacity().saturating_mul(std::mem::size_of::<(u32, u32)>());
+            let used = pool.iter().fold(0usize, |total, values| {
+                total.saturating_add(
+                    values.capacity().saturating_mul(std::mem::size_of::<(u32, u32)>()),
+                )
+            });
+            if values.capacity() != 0 && values.capacity() <= Self::MAX_CAPACITY
+                && pool.len() < Self::SLOTS
+                && bytes <= Self::LIMIT.saturating_sub(used)
+            {
+                pool.push(values);
+            } else {
+                drop(pool);
+                drop(values);
+            }
+        }
+    }
+}
+
+pub(crate) struct CopySubresources(Vec<(u32, u32)>);
+
+impl CopySubresources {
+    fn with_capacity(capacity: usize) -> Self {
+        Self(COPY_POOL.take(capacity))
+    }
+
+    fn push(&mut self, subresource: (u32, u32)) {
+        self.0.push(subresource);
+    }
+}
+
+impl std::ops::Deref for CopySubresources {
+    type Target = [(u32, u32)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a CopySubresources {
+    type Item = &'a (u32, u32);
+    type IntoIter = std::slice::Iter<'a, (u32, u32)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl Drop for CopySubresources {
+    fn drop(&mut self) {
+        COPY_POOL.recycle(
+            std::mem::take(&mut self.0),
+            crate::commit_pressure::current(),
+        );
+    }
+}
+
 /// A transient buffer's bytes, reusable only after the last reference: the
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
@@ -644,7 +745,11 @@ pub(crate) enum Op {
     },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
-    Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
+    Copy {
+        from: Arc<Hosted>,
+        into: Arc<Hosted>,
+        subresources: CopySubresources,
+    },
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
@@ -1895,6 +2000,16 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     }
 }
 
+/// Upper bound for the old/new subresource pairs copied when replacing a
+/// complete mip grid. Partial grids stay incremental to avoid sparse reserves.
+fn copy_subresource_capacity(whole: bool, levels: usize, slices: u32) -> usize {
+    if whole {
+        levels.checked_mul(slices as usize).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
 /// handle shows from now on, and the drain makes the slots showing the
@@ -1944,7 +2059,22 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         match &r.shown {
             Some((_, old_shape, old)) => {
                 whole &= r.shown_whole;
-                let mut subresources = Vec::new();
+                let copy_levels = if whole {
+                    kept.iter()
+                        .filter(|&&level| {
+                            subresource(old_shape, old, level, 0).is_some()
+                                && subresource(&shape, &hosted, level, 0).is_some()
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                let copy_slices = slices.min(old_shape.layout().slices);
+                let mut subresources = CopySubresources::with_capacity(copy_subresource_capacity(
+                    whole,
+                    copy_levels,
+                    copy_slices,
+                ));
                 let mut lacking = 0;
                 for &level in &kept {
                     for slice in 0..slices {
@@ -4706,6 +4836,117 @@ mod upload_image_tests {
             }
             eprintln!("{n} levels, {slices} slices, 512 changes {:?}", start.elapsed());
         }
+    }
+
+    #[test]
+    fn copy_subresource_capacity_reserves_only_complete_mip_grids() {
+        assert_eq!(super::copy_subresource_capacity(true, 6, 6), 36);
+        assert_eq!(super::copy_subresource_capacity(false, 6, 6), 0);
+        assert_eq!(super::copy_subresource_capacity(true, 0, 6), 0);
+        assert_eq!(super::copy_subresource_capacity(true, usize::MAX, 2), 0);
+    }
+
+    #[test]
+    fn copy_subresource_pool_reuses_and_clears_buffers() {
+        let pool = super::CopyPool::default();
+        let mut first = pool.take(36);
+        first.extend((0..36).map(|i| (i, i)));
+        let pointer = first.as_ptr();
+        pool.recycle(first, crate::commit_pressure::CommitPressure::Normal);
+
+        let second = pool.take(36);
+        assert_eq!(second.as_ptr(), pointer);
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn copy_subresource_pool_prefers_smallest_fit() {
+        let pool = super::CopyPool::default();
+        let small = Vec::with_capacity(36);
+        let small_pointer = small.as_ptr();
+        pool.recycle(small, crate::commit_pressure::CommitPressure::Normal);
+
+        let large = Vec::with_capacity(72);
+        let large_pointer = large.as_ptr();
+        pool.recycle(large, crate::commit_pressure::CommitPressure::Normal);
+
+        let reused = pool.take(36);
+        assert_eq!(reused.as_ptr(), small_pointer);
+        assert_ne!(reused.as_ptr(), large_pointer);
+    }
+
+    #[test]
+    fn copy_subresource_pool_is_nonblocking_bounded_and_pressure_aware() {
+        let pool = super::CopyPool::default();
+        let guard = pool.0.lock().unwrap();
+        let values = pool.take(36);
+        assert!(values.capacity() >= 36);
+        pool.recycle(values, crate::commit_pressure::CommitPressure::Normal);
+        drop(guard);
+        assert!(pool.0.lock().unwrap().is_empty());
+
+        pool.recycle(Vec::new(), crate::commit_pressure::CommitPressure::Normal);
+        assert!(pool.0.lock().unwrap().is_empty());
+
+        let oversized = Vec::with_capacity(super::CopyPool::MAX_CAPACITY + 1);
+        pool.recycle(oversized, crate::commit_pressure::CommitPressure::Normal);
+        assert!(pool.0.lock().unwrap().is_empty());
+
+        let values = pool.take(36);
+        pool.recycle(values, crate::commit_pressure::CommitPressure::Normal);
+        assert_eq!(pool.0.lock().unwrap().len(), 1);
+        let values = Vec::with_capacity(36);
+        pool.recycle(values, crate::commit_pressure::CommitPressure::Critical);
+        assert!(pool.0.lock().unwrap().is_empty());
+    }
+
+    /// cargo test -p larp-gpu --lib mip_copy_subresource_pool_benchmark -- --ignored --nocapture
+    #[test]
+    #[ignore = "CPU allocation microbenchmark"]
+    fn mip_copy_subresource_pool_benchmark() {
+        const ITERATIONS: usize = 10_000;
+        const LEVELS: usize = 6;
+        const SLICES: u32 = 6;
+        let count = super::copy_subresource_capacity(true, LEVELS, SLICES);
+        let pool = super::CopyPool::default();
+        let mut baseline_growths = 0;
+        let mut pooled_growths = 0;
+        let mut pooled_reuses = 0;
+        let mut previous_pointer = None;
+
+        for _ in 0..ITERATIONS {
+            let mut baseline = Vec::<(u32, u32)>::new();
+            for i in 0..count {
+                let before = baseline.capacity();
+                baseline.push((i as u32, i as u32));
+                baseline_growths += usize::from(baseline.capacity() != before);
+            }
+
+            let mut pooled = pool.take(count);
+            let pointer = pooled.as_ptr();
+            if previous_pointer == Some(pointer) {
+                pooled_reuses += 1;
+            } else {
+                previous_pointer = Some(pointer);
+            }
+            for i in 0..count {
+                let before = pooled.capacity();
+                pooled.push((i as u32, i as u32));
+                pooled_growths += usize::from(pooled.capacity() != before);
+            }
+            pool.recycle(pooled, crate::commit_pressure::CommitPressure::Normal);
+            std::hint::black_box(baseline);
+        }
+
+        let pooled_allocations = ITERATIONS - pooled_reuses;
+        assert!(baseline_growths > pooled_allocations);
+        assert_eq!(pooled_growths, 0);
+        assert_eq!(pooled_reuses, ITERATIONS - 1);
+        eprintln!(
+            "{count}-subresource copy, {ITERATIONS} iterations: baseline growth allocations \
+             {baseline_growths}; pooled buffer allocations {pooled_allocations}; reuses \
+             {pooled_reuses}; pooled push growths {pooled_growths}"
+        );
     }
 
     #[test]
