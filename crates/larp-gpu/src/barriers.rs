@@ -529,14 +529,17 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 
 /// Include queue compatibility even for subresources that need no transition.
 pub(crate) fn bracket_for_queue(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>, bool) {
-    let mut there = Vec::new();
-    let mut back = Vec::new();
+    let mut layouts = texture.layouts();
     let mut compute = true;
-    for (sub, layout) in texture.layouts() {
+    // Readable ranges still constrain the queue. Filter the snapshot in
+    // place so both outputs have an exact size without repeating holds.
+    layouts.retain(|&(_, layout)| {
         compute &= compute_layout(layout);
-        if holds(layout, access) {
-            continue;
-        }
+        !holds(layout, access)
+    });
+    let mut there = Vec::with_capacity(layouts.len());
+    let mut back = Vec::with_capacity(layouts.len());
+    for (sub, layout) in layouts {
         let [to, from] = around(&texture.texture, sub, layout, access);
         there.push(to);
         back.push(from);

@@ -4472,6 +4472,66 @@ pub(crate) mod copyback_tests {
     }
 
     #[test]
+    fn bracket_snapshot_preserves_queue_and_pairs() {
+        use crate::barriers::{ACCESS_COPY_SOURCE, WHOLE, bracket_for_queue};
+        let mut texture = Arc::into_inner(host_texture()).expect("fresh fixture");
+        texture.shape = [4, 1, 1];
+        texture.stated(WHOLE, 19);
+        let (to, back, compute) = bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
+        assert!(!compute);
+        assert_eq!((to.capacity(), back.capacity()), (0, 0));
+
+        for i in [3, 1] {
+            texture.stated([i, 0, 0, 0, 0, 0], 8);
+        }
+        let (to, back, compute) = bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
+        assert!(!compute, "readable direct ranges still constrain the queue");
+        assert_eq!((to.len(), back.len()), (2, 2));
+        for (i, (a, b)) in [1, 3].into_iter().zip(to.iter().zip(&back)) {
+            assert_eq!(a.sub, [i, 0, 0, 0, 0, 0]);
+            assert_eq!(a.sub, b.sub);
+            assert_eq!((a.layout, b.layout), ([8, 7], [7, 8]));
+        }
+        assert_eq!((to.capacity(), back.capacity()), (2, 2));
+
+        texture.stated(WHOLE, 8);
+        let (to, back, compute) = bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
+        assert!(compute);
+        assert_eq!((to.len(), back.len()), (1, 1));
+        assert_eq!((to[0].sub, back[0].sub), (WHOLE, WHOLE));
+        assert_eq!((to[0].layout, back[0].layout), ([8, 7], [7, 8]));
+    }
+
+    /// cargo test -p larp-gpu --lib bracket_snapshot_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "synthetic texture barrier benchmark"]
+    fn bracket_snapshot_cost() {
+        use crate::barriers::{ACCESS_COPY_SOURCE, WHOLE, bracket_for_queue};
+        let mut texture = Arc::into_inner(host_texture()).expect("fresh fixture");
+        texture.shape = [1, 32, 1];
+        for n in [0, 1, 16, 32] {
+            texture.stated(WHOLE, 7);
+            // Keep distinct layouts even at both extremes to prevent
+            // collapsing the fixture to a single whole-texture range.
+            for i in 0..n {
+                texture.stated([i, 0, 0, 0, 0, 0], if i == 0 { 6 } else { 8 });
+            }
+            if n == 0 {
+                texture.stated([0; 6], 19);
+            }
+            assert_eq!(texture.layouts().len(), 32);
+            let run = || bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
+            let (to, back, compute) = run();
+            assert_eq!((to.len(), back.len(), compute), (n as usize, n as usize, n != 0));
+            let start = std::time::Instant::now();
+            for _ in 0..1000 {
+                std::hint::black_box(run());
+            }
+            eprintln!("{n} transitions, 1000 brackets in {:?}", start.elapsed());
+        }
+    }
+
+    #[test]
     fn reaper_handle_texture_charges_only_the_last_owner() {
         use crate::host::{GivesBack, ReleasePayload};
         const SIZE: u64 = 128 << 20;
