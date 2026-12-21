@@ -1676,10 +1676,12 @@ struct GenSpans {
 // in ascending, disjoint spans. Different buffers may be interleaved.
 // Bound the scan's per-item work and keep the existing planner for all
 // other cases, including empty and overflowing spans.
-fn ordered_copies(items: &[(usize, u64, u64, u32)]) -> bool {
+fn ordered_copies(n: usize, get: &impl Fn(usize) -> (usize, u64, u64)) -> bool {
     let mut ends = [(0usize, 0u64); 8];
     let mut used = 0;
-    for &(id, at, end, _) in items {
+    for i in 0..n {
+        let (id, at, len) = get(i);
+        let end = at.saturating_add(len);
         if end <= at || end == u64::MAX {
             return false;
         }
@@ -1706,6 +1708,12 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     if n == 1 {
         return vec![vec![0]];
     }
+    // Interleaved destinations can miss copy_stream's linear path but
+    // still need only one run. Prove this before growing thread-local
+    // scratch. On failure the planner rereads the inspected prefix.
+    if n >= 16 && ordered_copies(n, &get) {
+        return vec![(0..n).collect()];
+    }
     thread_local! {
         static COPY_RUNS_SCRATCH: std::cell::RefCell<(
             Vec<(usize, u64, u64, u32)>,
@@ -1726,9 +1734,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     COPY_RUNS_SCRATCH.with(|cell| {
         let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
         items.clear();
-        if items.capacity() < n {
-            items.reserve(n - items.capacity());
-        }
+        items.reserve(n);
         let mut any_zero = false;
         for i in 0..n {
             let (to, at, len) = get(i);
@@ -1736,9 +1742,6 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 any_zero = true;
             }
             items.push((to, at, at.saturating_add(len), i as u32));
-        }
-        if n >= 16 && ordered_copies(items) {
-            return vec![(0..n).collect()];
         }
         // Sort by (buffer, start offset) so overlapping intervals on the same
         // buffer are contiguous connected components.
@@ -2214,10 +2217,7 @@ mod copy_runs_tests {
     fn ordered_copies_preserve_interleaved_destinations_and_reject_ambiguity() {
         let mut batch: Vec<_> = (0..128u64).map(|i| ((i % 8) as usize, i / 8 * 4, 4)).collect();
         let check = |batch: &[(usize, u64, u64)], ordered| {
-            let items: Vec<_> = batch.iter().enumerate()
-                .map(|(i, &(id, at, len))| (id, at, at.saturating_add(len), i as u32))
-                .collect();
-            assert_eq!(ordered_copies(&items), ordered);
+            assert_eq!(ordered_copies(batch.len(), &|i| batch[i]), ordered);
             assert_eq!(copy_runs_core(batch.len(), |i| batch[i]), copy_runs_ref(batch));
         };
         check(&batch, true);
@@ -2226,7 +2226,30 @@ mod copy_runs_tests {
             check(&batch, false);
             batch.pop();
         }
-        assert!(!ordered_copies(&[(0, u64::MAX - 1, u64::MAX, 0)]));
+        for len in [1, 2] {
+            assert!(!ordered_copies(1, &|_| (0, u64::MAX - 1, len)));
+        }
+    }
+
+    /// cargo test -p larp-gpu --lib interleaved_copy_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "CPU microbenchmark"]
+    fn interleaved_copy_cost() {
+        for n in [128usize, 16_384] {
+            let mut batch: Vec<_> = (0..n).map(|i| (i % 4, (i / 4) as u64 * 4, 4)).collect();
+            for late_conflict in [false, true] {
+                if late_conflict {
+                    batch[n - 1] = batch[3];
+                }
+                let input = std::hint::black_box(&batch);
+                assert_eq!(copy_runs_core(n, |i| input[i]), copy_runs_ref(input));
+                let start = std::time::Instant::now();
+                for _ in 0..65_536 / n {
+                    std::hint::black_box(copy_runs_core(n, |i| input[i]));
+                }
+                eprintln!("n={n} late_conflict={late_conflict} 65536 copies {:?}", start.elapsed());
+            }
+        }
     }
 
     #[test]
