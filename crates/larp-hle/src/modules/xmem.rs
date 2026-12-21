@@ -1729,6 +1729,36 @@ fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
     })
 }
 
+// Reuse the per-call `shown` snapshot instead of allocating a Vec for every
+// scatter mapping call. Keep scratch only for requests up to this limit so an
+// unusually large batch does not pin a large buffer for the thread lifetime.
+const SCATTER_SHOWN_RETAIN_LIMIT: usize = 1 << 17;
+thread_local! {
+    static SCATTER_SHOWN: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with reusable per-thread storage for the scatter `shown` snapshot.
+/// A nested call falls back to temporary storage rather than panicking or
+/// overwriting the outer call's snapshot.
+fn with_scatter_shown<R>(n: usize, f: impl FnOnce(&mut Vec<bool>) -> R) -> R {
+    if n > SCATTER_SHOWN_RETAIN_LIMIT {
+        let mut shown = vec![false; n];
+        return f(&mut shown);
+    }
+    SCATTER_SHOWN.with(|scratch| match scratch.try_borrow_mut() {
+        Ok(mut shown) => {
+            shown.clear();
+            shown.resize(n, false);
+            f(&mut shown)
+        }
+        Err(_) => {
+            let mut shown = vec![false; n];
+            f(&mut shown)
+        }
+    })
+}
+
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
 pub extern "system" fn XMemMapPhysicalPagesScatter(
@@ -1787,38 +1817,41 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // Pages shown already where the title maps them stay out of the runs
     // (a run with one of them inside would be taken away and mapped again
     // whole, a gap over a page that does not change).
-    let shown: Vec<bool> = {
-        let physical = physical();
-        (0..n)
-            .map(|i| {
-                // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
-            })
-            .collect()
-    };
-    let mut i = 0;
-    while i < n {
-        if shown[i] {
-            larp_gpu::mapping_note(3, 1);
-            i += 1;
-            continue;
-        }
-        let mut run = 1;
-        while i + run < n
-            && !shown[i + run]
-            && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
-            && clear(i + run) == clear(i)
+    with_scatter_shown(n, |shown| {
         {
-            run += 1;
+            let physical = physical();
+            for i in 0..n {
+                // SAFETY: inside the title's `n` pages.
+                shown[i] = !clear(i)
+                    && shown_already(&physical, address(i) as usize, unsafe {
+                        std::slice::from_raw_parts(pages.add(i), 1)
+                    });
+            }
         }
-        // SAFETY: inside the title's `n` pages.
-        let page = if clear(i) { std::ptr::null() } else { unsafe { pages.add(i) } };
-        if XMemMapPhysicalPages(address(i), run, page).is_null() {
-            return 0;
+        let mut i = 0;
+        while i < n {
+            if shown[i] {
+                larp_gpu::mapping_note(3, 1);
+                i += 1;
+                continue;
+            }
+            let mut run = 1;
+            while i + run < n
+                && !shown[i + run]
+                && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
+                && clear(i + run) == clear(i)
+            {
+                run += 1;
+            }
+            // SAFETY: inside the title's `n` pages.
+            let page = if clear(i) { std::ptr::null() } else { unsafe { pages.add(i) } };
+            if XMemMapPhysicalPages(address(i), run, page).is_null() {
+                return 0;
+            }
+            i += run;
         }
-        i += run;
-    }
-    1
+        1
+    })
 }
 
 /// Whether the section pages shown by a fresh mapping are already committed.
@@ -3299,6 +3332,44 @@ mod tests {
 
     fn physical_bytes_guard() -> MutexGuard<'static, ()> {
         PHYSICAL_BYTES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn scatter_shown_scratch_reuses_capacity_after_warmup() {
+        let first_capacity = with_scatter_shown(32, |shown| {
+            assert_eq!(shown.len(), 32);
+            shown[0] = true;
+            shown.capacity()
+        });
+        let second_capacity = with_scatter_shown(16, |shown| {
+            assert_eq!(shown.len(), 16);
+            assert!(!shown[0], "a reused snapshot is cleared");
+            shown.capacity()
+        });
+        assert_eq!(first_capacity, second_capacity, "steady-size calls reuse storage");
+    }
+
+    #[test]
+    fn scatter_shown_scratch_reentrant_call_uses_temporary_storage() {
+        with_scatter_shown(4, |outer| {
+            outer[0] = true;
+            with_scatter_shown(2, |inner| {
+                assert_eq!(inner.len(), 2);
+                assert!(!inner[0]);
+                inner[0] = true;
+            });
+            assert!(outer[0], "a nested call must not overwrite the outer snapshot");
+        });
+    }
+
+    #[test]
+    fn scatter_shown_scratch_does_not_retain_oversized_requests() {
+        let before = SCATTER_SHOWN.with(|scratch| scratch.borrow().capacity());
+        with_scatter_shown(SCATTER_SHOWN_RETAIN_LIMIT + 1, |shown| {
+            assert_eq!(shown.len(), SCATTER_SHOWN_RETAIN_LIMIT + 1);
+        });
+        let after = SCATTER_SHOWN.with(|scratch| scratch.borrow().capacity());
+        assert_eq!(after, before, "large requests use temporary storage");
     }
 
     #[test]
