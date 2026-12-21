@@ -9861,6 +9861,31 @@ impl State {
         }
         if kind == DISPATCH {
             order_compute_output(list, p);
+            if max == 1
+                && count.is_none()
+                && parts.is_none()
+                && crate::rr::active()
+                && list.rr.is_graphics()
+                && p.stages
+                    .first()
+                    .is_some_and(|s| s.shader.hash == crate::rr::hit::SPATIAL_FILTER_HASH)
+                && let [Root::Table(scene), Root::Table(refl), ..] =
+                    self.roots_ref(true).as_slice()
+                && *scene != 0
+                && *refl != 0
+                && let Some(depth_slot) = scene.checked_add(752 * 4)
+                && let Some(hit_slot) = refl.checked_add(16 * 4)
+                && let Some(owners_slot) = refl.checked_add(32 * 4)
+                && let Some(View::Shader(depth, _)) = crate::descriptor::view(depth_slot)
+                && let Some(View::Shader(hit, _)) = crate::descriptor::view(hit_slot)
+                && let Some(View::Shader(owners, _)) = crate::descriptor::view(owners_slot)
+            {
+                let frame = crate::frame::current();
+                if let Some(route) = crate::rr::hit::note(list, hit, owners, depth, frame) {
+                    list.rr.note_hit(route);
+                    self.after_foreign(list);
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);

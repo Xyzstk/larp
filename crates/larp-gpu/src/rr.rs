@@ -44,6 +44,7 @@
 
 mod convert;
 pub(crate) mod gbuffer;
+pub(crate) mod hit;
 
 use std::fmt::Write as _;
 use std::sync::atomic::AtomicU64;
@@ -184,6 +185,7 @@ fn start_again() {
 /// Lets go of what frames left behind: the G-buffer passes found and the
 /// guides. Lists that used the guides keep them until they have run.
 pub(crate) fn forget() {
+    hit::forget();
     reset_guides(None);
     release_targets();
 }
@@ -701,6 +703,7 @@ pub(crate) struct Guides {
     pub(crate) diffuse_albedo: ID3D12Resource,
     pub(crate) specular_albedo: ID3D12Resource,
     pub(crate) normals_roughness: ID3D12Resource,
+    pub(crate) specular_hit_distance: Option<ID3D12Resource>,
 }
 
 /// What ray reconstruction keeps of one recording of a host list
@@ -720,6 +723,10 @@ pub(crate) struct OnList {
     /// alone.
     noted: AtomicBool,
     gbuffer: Mutex<gbuffer::OnList>,
+    /// `hits` holds reflection tile snapshots recorded on this list, published
+    /// into `hit::submitted` only when this list is submitted.
+    hit_noted: AtomicBool,
+    hits: Mutex<Vec<hit::Route>>,
     /// Whether the list holds a conversion, and where it runs
     /// (`CONVERSION_*`): recorded in the list (`CONVERSION_INLINE`) or left to
     /// its submission (`CONVERSION_PRELUDE`).
@@ -747,6 +754,10 @@ impl OnList {
         if self.graphics.load(Relaxed) {
             self.noting().drew(pass, frame, recording_id);
         }
+    }
+
+    pub(crate) fn is_graphics(&self) -> bool {
+        self.graphics.load(Relaxed)
     }
 
     /// The list bound the pass without a target it needs: no pass drawn
@@ -830,14 +841,42 @@ impl OnList {
 
     /// Whether the list must run for what it holds of ray reconstruction's.
     pub(crate) fn has_work(&self) -> bool {
-        self.noted.load(Relaxed) || self.has_conversion()
+        self.noted.load(Relaxed) || self.hit_noted.load(Relaxed) || self.has_conversion()
     }
 
     /// The recording goes, and what it did to the pass and left to its
     /// submission with it: not submitted, it is no other list's.
+    pub(crate) fn note_hit(&self, route: hit::Route) {
+        if self.graphics.load(Relaxed) {
+            self.hits.lock().unwrap_or_else(|e| e.into_inner()).push(route);
+            self.hit_noted.store(true, Release);
+        }
+    }
+
+    pub(crate) fn hit_events(&self) -> Option<Vec<hit::Route>> {
+        self.hit_noted
+            .load(Acquire)
+            .then(|| self.hits.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    pub(crate) fn take_hits(&self) {
+        if self.hit_noted.swap(false, Relaxed) {
+            self.hits.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    fn own_hit_tile(&self, frame: u64, render: [u32; 2]) -> Option<hit::HitTile> {
+        if !self.hit_noted.load(Relaxed) {
+            return None;
+        }
+        let guard = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        hit::take_from_slice(&guard, frame, render, None)
+    }
+
     pub(crate) fn clear(&self) {
         self.graphics.store(false, Relaxed);
         self.take_gbuffer();
+        self.take_hits();
         // Its last release is host calls: none under the lock.
         let left = self.left().take();
         drop(left);
@@ -848,6 +887,7 @@ impl OnList {
 /// What [`preflight`] found for a frame, for [`gather`] in the same list:
 /// the pass, its three targets, held, and how each is read.
 pub(crate) struct Sources {
+    hit_room: Option<u64>,
     bound: gbuffer::Bound,
     held: [HeldTexture; gbuffer::READ],
     reads: convert::Reads,
@@ -947,6 +987,7 @@ fn readable(
         textures: held.each_ref().map(|h| h.host.clone()),
         views: [albedo, view(NORMALS)?.0, view(SPECULAR)?.0],
         decode_srgb,
+        hit: None,
     };
     Ok((held, reads))
 }
@@ -1128,8 +1169,9 @@ pub(crate) fn preflight(
     let (held, reads) = readable(&bound.targets, render)?;
     place_in(list, &held, drawn_here)?;
     budget?;
-    convert::admit(render, headroom, frame)?;
+    let hit_room = convert::admit(render, headroom, frame)?;
     Ok(Sources {
+        hit_room,
         bound,
         held,
         reads,
@@ -1163,14 +1205,36 @@ pub(crate) fn gather(
         // (The specular albedo is then made at one view angle for every pixel.)
         NO_CAMERA.fetch_add(1, Relaxed);
     }
-    let pass = convert::Pass {
-        render: sources.render,
-        frame: sources.frame,
-        reads: &sources.reads,
-        camera,
+    let mut reads = sources.reads.clone();
+    // `gbuffer::Bound` does not carry the depth texture identity, so pass `None`
+    // and rely on `hit` selection to fail closed if multiple depth surfaces or
+    // routes exist for the same frame (e.g. a second view of the same size).
+    let attach_hit = |list: &HostList, tile: hit::HitTile, target: &mut convert::Reads| {
+        let [dist_tex, owners_tex] = &tile.pair.textures;
+        if let Ok(distance_view) = convert::read_view(
+            dist_tex,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT.0 as u32,
+            tile.grid,
+        ) && let Ok(owners_view) = convert::read_view(
+            owners_tex,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT.0 as u32,
+            tile.grid,
+        ) {
+            list.hold(Box::new(Arc::clone(&tile.pair)));
+            target.hit = Some(convert::HitRead {
+                distance: dist_tex.clone(),
+                distance_view,
+                owners: owners_tex.clone(),
+                owners_view,
+                half_res: tile.half_res,
+            });
+        }
     };
-    let guides = match place {
+    let (guides, specular_hit_distance) = match place {
         Place::Inline(from) => {
+            if let Some(tile) = list.rr.own_hit_tile(sources.frame, sources.render) {
+                attach_hit(list, tile, &mut reads);
+            }
             let mut brackets = convert::Brackets::default();
             for ((target, h), from) in sources.bound.targets.iter().zip(&sources.held).zip(from) {
                 if let Some(layout) = from {
@@ -1182,7 +1246,14 @@ pub(crate) fn gather(
                     NON_PIXEL_SHADER_RESOURCE,
                 );
             }
-            let guides = convert::record(list, state, &pass, &brackets)?;
+            let pass = convert::Pass {
+                hit_room: sources.hit_room,
+                render: sources.render,
+                frame: sources.frame,
+                reads: &reads,
+                camera,
+            };
+            let (guides, hit_out) = convert::record(list, state, &pass, &brackets)?;
             // Taken to another layout and back: no read of another queue's may
             // run beside it, though the list writes none of them.
             for (h, from) in sources.held.iter().zip(from) {
@@ -1191,22 +1262,34 @@ pub(crate) fn gather(
                 }
             }
             list.rr.note_inline_conversion();
-            guides
+            (guides, hit_out)
         }
         Place::Prelude | Place::PreludeGivenAway => {
             // Asked for here, where the frame can still go without.
             if !list.has_rr_side() {
                 return Err(Fallback::Conversion);
             }
-            let prelude = convert::ahead(list, &pass, sources.bound, history.clone())?;
+            // Do NOT bake a potentially unsubmitted snapshot into `prelude.reads.hit`
+            // at record time; `rr::settle` selects a submitted exact-frame snapshot
+            // right before the prelude side-list executes.
+            let want_hit = hit::has_route_for(sources.render, sources.frame);
+            let pass = convert::Pass {
+                hit_room: sources.hit_room,
+                render: sources.render,
+                frame: sources.frame,
+                reads: &reads,
+                camera,
+            };
+            let prelude = convert::ahead(list, &pass, sources.bound, history.clone(), want_hit)?;
             let guides = prelude.guides();
+            let hit_out = if want_hit { prelude.hit_guide() } else { None };
             // (The targets are not named as a use of the list's: it is none,
             // and the layouts inside the list stay the title's.)
             list.rr.set_prelude(prelude);
             if place == Place::PreludeGivenAway {
                 LEFT_GIVEN_AWAY.fetch_add(1, Relaxed);
             }
-            guides
+            (guides, hit_out)
         }
     };
     let [diffuse_albedo, specular_albedo, normals_roughness] = guides;
@@ -1214,6 +1297,7 @@ pub(crate) fn gather(
         diffuse_albedo,
         specular_albedo,
         normals_roughness,
+        specular_hit_distance,
     })
 }
 
@@ -1257,9 +1341,9 @@ fn reconcile(
 pub(crate) fn settle(list: &HostList, prelude: &Prelude) -> Result<Source, Fallback> {
     let render = prelude.render();
     let found = gbuffer::latest_submitted_for(render);
-    match reconcile(found, &prelude.picked, prelude.frame)? {
+    let mut source = match reconcile(found, &prelude.picked, prelude.frame)? {
         // Held since the recording.
-        Latest::Picked => Source::of(prelude.reads.clone()),
+        Latest::Picked => Source::of(prelude.reads.clone())?,
         Latest::Another(pass) => {
             let (_, reads) = readable(&pass.targets, render)?;
             // Reject any replacement target that the dispatch list had already
@@ -1278,9 +1362,36 @@ pub(crate) fn settle(list: &HostList, prelude: &Prelude) -> Result<Source, Fallb
                 list.keep(&texture.texture);
             }
             list.hold(Box::new(source.held().clone()));
-            Ok(source)
+            source
+        }
+    };
+    // Select only an already-submitted exact-frame reflection snapshot at
+    // submission time so the prelude never reads before the copy runs.
+    source.set_hit(None);
+    if prelude.hit_guide().is_some()
+        && let Some(tile) = hit::take_submitted(prelude.frame, render, None)
+    {
+        let [dist_tex, owners_tex] = &tile.pair.textures;
+        if let Ok(distance_view) = convert::read_view(
+            dist_tex,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT.0 as u32,
+            tile.grid,
+        ) && let Ok(owners_view) = convert::read_view(
+            owners_tex,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT.0 as u32,
+            tile.grid,
+        ) {
+            list.hold(Box::new(Arc::clone(&tile.pair)));
+            source.set_hit(Some(convert::HitRead {
+                distance: dist_tex.clone(),
+                distance_view,
+                owners: owners_tex.clone(),
+                owners_view,
+                half_res: tile.half_res,
+            }));
         }
     }
+    Ok(source)
 }
 
 /// The tests that read or set this module's state take turns, and leave ray

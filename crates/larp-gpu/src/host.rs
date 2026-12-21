@@ -20186,6 +20186,11 @@ impl Host {
                 if let Some(passes) = list.rr.gbuffer_events() {
                     crate::rr::gbuffer::submitted(&passes, this_submission);
                 }
+                if crate::rr::active()
+                    && let Some(hits) = list.rr.hit_events()
+                {
+                    crate::rr::hit::submitted(&hits);
+                }
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and

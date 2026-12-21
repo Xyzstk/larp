@@ -2409,9 +2409,18 @@ fn evaluate_guided(
     let (result, reset) = mask.around(list, |mask_given| {
         evaluate(ngx, feature, list.list.as_raw(), dispatch, reset, inputs, |map| {
             let guide = |r: &ID3D12Resource| r.as_raw();
+            let hit_distance = if matrices.is_some() {
+                guides
+                    .specular_hit_distance
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), guide)
+            } else {
+                std::ptr::null_mut()
+            };
             rr_parameters(
                 map,
                 [guide(&guides.diffuse_albedo), guide(&guides.specular_albedo), guide(&guides.normals_roughness)],
+                hit_distance,
                 matrices.as_ref(),
                 mask_given,
             );
@@ -2433,11 +2442,17 @@ fn evaluate_guided(
 type Matrices = ([[f32; 4]; 4], [[f32; 4]; 4]);
 
 /// Sets the parameters ray reconstruction takes: its guides (diffuse albedo,
-/// specular albedo, normals with the roughness in `.w`), the camera's
-/// `matrices`, which must live until the evaluation, and the title's reactive
-/// mask ([`set_mask`]). Every input not given is set to null: the map is kept
-/// from frame to frame.
-fn rr_parameters(map: &Map, guides: [*mut c_void; 3], matrices: Option<&Matrices>, mask: *mut c_void) {
+/// specular albedo, normals with the roughness in `.w`), optional specular hit
+/// distance, the camera's `matrices`, which must live until the evaluation,
+/// and the title's reactive mask ([`set_mask`]). Every input not given is set
+/// to null: the map is kept from frame to frame.
+fn rr_parameters(
+    map: &Map,
+    guides: [*mut c_void; 3],
+    hit_distance: *mut c_void,
+    matrices: Option<&Matrices>,
+    mask: *mut c_void,
+) {
     let null = std::ptr::null_mut();
     let [diffuse_albedo, specular_albedo, normals_roughness] = guides;
     map.set_resource(c"DLSS.Input.DiffuseAlbedo", diffuse_albedo);
@@ -2446,7 +2461,8 @@ fn rr_parameters(map: &Map, guides: [*mut c_void; 3], matrices: Option<&Matrices
     // (In the normals' `.w`: `DLSS.Roughness.Mode`.)
     map.set_resource(c"GBuffer.Roughness", null);
     map.set_resource(c"GBuffer.SpecularMvec", null);
-    map.set_resource(c"DLSSD.SpecularHitDistance", null);
+    let hit_distance = if matrices.is_some() { hit_distance } else { null };
+    map.set_resource(c"DLSSD.SpecularHitDistance", hit_distance);
     set_mask(map, mask);
     let (world_to_view, view_to_clip): (*const c_void, *const c_void) = match matrices {
         Some((world_to_view, view_to_clip)) => (world_to_view.as_ptr().cast(), view_to_clip.as_ptr().cast()),
@@ -3648,7 +3664,12 @@ mod tests {
         let feature_b = ensure_feature(&ngx, &ctx_b, &ctx_b.rr, &list, &mut state, asked_b).0.expect("feature B");
         let guide = crate::resource::copyback_tests::resource_interface;
         let guides =
-            crate::rr::Guides { diffuse_albedo: guide(), specular_albedo: guide(), normals_roughness: guide() };
+            crate::rr::Guides {
+                diffuse_albedo: guide(),
+                specular_albedo: guide(),
+                normals_roughness: guide(),
+                specular_hit_distance: None,
+            };
         let mut reset = |ctx: &super::Context, feature: &super::Feature, dispatch, title_reset| {
             let pass = super::Pass { title_reset, ..pass(&ngx, ctx, &list, dispatch) };
             let done = super::evaluate_guided(&pass, &mut state, feature, &guides, None, &NO_MASK);
@@ -3679,17 +3700,20 @@ mod tests {
         let at = |n: usize| std::ptr::without_provenance_mut(n);
         map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", at(0x99));
         let camera = ([[1.0; 4]; 4], [[2.0; 4]; 4]);
-        super::rr_parameters(&map, [at(1), at(2), at(3)], Some(&camera), std::ptr::null_mut());
+        super::rr_parameters(&map, [at(1), at(2), at(3)], at(4), Some(&camera), std::ptr::null_mut());
         assert_eq!(fake::given("DLSS.Input.Bias.Current.Color.Mask"), Some(0));
         assert_eq!(fake::given("DLSS.Input.DiffuseAlbedo"), Some(1));
         assert_eq!(fake::given("DLSS.Input.SpecularAlbedo"), Some(2));
         assert_eq!(fake::given("GBuffer.Normals"), Some(3));
-        for name in ["GBuffer.Roughness", "GBuffer.SpecularMvec", "DLSSD.SpecularHitDistance"] {
+        assert_eq!(fake::given("DLSSD.SpecularHitDistance"), Some(4));
+        for name in ["GBuffer.Roughness", "GBuffer.SpecularMvec"] {
             assert_eq!(fake::given(name), Some(0), "{name}");
         }
         assert_eq!(fake::given("WorldToViewMatrix"), Some(camera.0.as_ptr() as u64));
         assert_eq!(fake::given("ViewToClipMatrix"), Some(camera.1.as_ptr() as u64));
-        super::rr_parameters(&map, [at(1), at(2), at(3)], None, at(0x55));
+        // Without camera matrices, DLSS-RR requires SpecularHitDistance to be null.
+        super::rr_parameters(&map, [at(1), at(2), at(3)], at(4), None, at(0x55));
+        assert_eq!(fake::given("DLSSD.SpecularHitDistance"), Some(0));
         assert_eq!([fake::given("WorldToViewMatrix"), fake::given("ViewToClipMatrix")], [Some(0); 2]);
         assert_eq!(fake::given("DLSS.Input.Bias.Current.Color.Mask"), Some(0x55), "a mask given is set");
         for name in ["DLSS.Input.Bias.Current.Color.Subrect.Base.X", "DLSS.Input.Bias.Current.Color.Subrect.Base.Y"] {
@@ -3706,8 +3730,12 @@ mod tests {
         let asked = pass.asked(FeatureKind::RayReconstruction);
         let feature = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked).0.expect("a feature");
         let guide = crate::resource::copyback_tests::resource_interface;
-        let guides =
-            crate::rr::Guides { diffuse_albedo: guide(), specular_albedo: guide(), normals_roughness: guide() };
+        let guides = crate::rr::Guides {
+            diffuse_albedo: guide(),
+            specular_albedo: guide(),
+            normals_roughness: guide(),
+            specular_hit_distance: None,
+        };
         let host = std::ptr::without_provenance_mut(0x77);
         let readable = super::Mask { host: Some(host), usage: MaskUse::AsIs, ..NO_MASK };
         let unreadable = super::Mask { host: Some(host), usage: MaskUse::Left, ..NO_MASK };
