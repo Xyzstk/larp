@@ -224,10 +224,35 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
+}
+
+fn should_reclaim_idle(strength: f32, upscaler: u32) -> bool {
+    strength <= 0.0 || upscaler != crate::dlss::DLSS
+}
+
+/// Releases the full-resolution NIS copy texture (`Pool::Sharpen`) once
+/// sharpening is turned off or DLSS is no longer active. `record` attaches
+/// the texture to its recording command list via `list.keep(&copy)`, and
+/// `host::retire_references` defers COM release past in-flight submissions.
+pub(crate) fn reclaim_idle() {
+    if !should_reclaim_idle(strength(), crate::dlss::upscaler()) {
+        return;
+    }
+    let Some(pass) = PASS.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let Ok(mut copy) = pass.copy.try_lock() else {
+        return;
+    };
+    if let Some(tex) = copy.take() {
+        drop(copy);
+        crate::host::retire_references(vec![tex]);
+    }
 }
 
 impl Pass {
@@ -513,4 +538,18 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reclaim_idle_triggers_when_sharpening_off_or_dlss_inactive() {
+        assert!(!should_reclaim_idle(0.2, crate::dlss::DLSS));
+        assert!(should_reclaim_idle(0.0, crate::dlss::DLSS));
+        assert!(should_reclaim_idle(-0.1, crate::dlss::DLSS));
+        assert!(should_reclaim_idle(0.2, crate::dlss::FSR));
+        assert!(should_reclaim_idle(0.2, 0));
+    }
 }

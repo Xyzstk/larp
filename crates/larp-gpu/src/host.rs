@@ -2610,6 +2610,7 @@ fn sweep() {
     crate::texevents::trim_uploads(finished, now);
     crate::slfg::reclaim_idle_rings();
     crate::hudless::reclaim_idle_textures();
+    crate::sharpen::reclaim_idle();
     trim_card_work(now);
 }
 
