@@ -538,18 +538,40 @@ const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
     ("texture_detail", "2 levels down"),
 ];
 const PERFORMANCE_BACKUP_MARKER: &str = "performance_preset_backup";
+const PERFORMANCE_BACKUP_ACTIVE: &str = "1";
+// Leave the backup itself visible to older readers; finish Restore before
+// downgrading, since those readers do not enforce the pending-recovery guard.
+const PERFORMANCE_RESTORE_PENDING: &str = "performance_preset_restore_pending";
+
+fn performance_restore_pending(s: &State) -> bool {
+    performance_backup_available(s)
+        && menu::value(s, PERFORMANCE_RESTORE_PENDING).as_deref() == Some("1")
+}
 
 fn performance_backup_key(key: &str) -> String {
     format!("{PERFORMANCE_BACKUP_MARKER}_{key}")
 }
 
+fn saved_performance_pick(s: &State, key: &str) -> Option<(usize, super::Pick)> {
+    let value = menu::value(s, &performance_backup_key(key))?;
+    let index = s.opts.iter().position(|o| o.def.key == key)?;
+    Some((index, super::parse(s.opts[index].def, &value)?))
+}
+
 pub(super) fn performance_backup_available(s: &State) -> bool {
-    menu::value(s, PERFORMANCE_BACKUP_MARKER).as_deref() == Some("1")
+    menu::value(s, PERFORMANCE_BACKUP_MARKER).as_deref() == Some(PERFORMANCE_BACKUP_ACTIVE)
+        && PERFORMANCE_SETTINGS.iter().any(|&(key, _)| saved_performance_pick(s, key).is_some())
 }
 
 /// Apply only the two graphics options with a documented, direct performance
 /// trade-off. Save their previous values in menu_style.ini for later restore.
 pub(super) fn apply_performance_preset(s: &mut State) {
+    if performance_restore_pending(s) {
+        s.menu.note = Some(
+            larp_core::i18n::text("look.preset.performance.restore_pending").to_owned(),
+        );
+        return;
+    }
     let had_backup = performance_backup_available(s);
     let targets: Vec<(usize, &str, super::Pick)> = PERFORMANCE_SETTINGS
         .iter()
@@ -580,22 +602,40 @@ pub(super) fn apply_performance_preset(s: &mut State) {
                 (performance_backup_key(key), previous)
             })
             .collect();
-        menu::set_values(
+        if let Err(e) = menu::set_values(
             s,
             backups
                 .iter()
                 .map(|(key, value)| (key.as_str(), Some(value.as_str())))
-                .chain(std::iter::once((PERFORMANCE_BACKUP_MARKER, Some("1")))),
-        );
+                // Older builds can clear the backup but leave a pending flag
+                // they do not recognize. Never carry it into a fresh snapshot.
+                .chain([
+                    (PERFORMANCE_BACKUP_MARKER, Some(PERFORMANCE_BACKUP_ACTIVE)),
+                    (PERFORMANCE_RESTORE_PENDING, None),
+                ]),
+        ) {
+            performance_save_failed(s, e);
+            return;
+        }
     }
 
-    menu::change_many(
+    if let Err(e) = menu::change_many(
         s,
         targets
             .into_iter()
             .map(|(index, _, value)| (index, value)),
-    );
+    ) {
+        performance_save_failed(s, e);
+        return;
+    }
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.applied").to_owned());
+}
+
+fn performance_save_failed(s: &mut State, error: std::io::Error) {
+    s.menu.note = Some(larp_core::i18n::format(
+        "look.preset.performance.save_failed",
+        &[&error.to_string()],
+    ));
 }
 
 /// Restore the exact values captured before the first preset application.
@@ -605,27 +645,42 @@ pub(super) fn restore_performance_preset(s: &mut State) {
         return;
     }
 
+    // Journal the restore before changing either settings on disk or in
+    // memory. During an interrupted restore, Apply must not reuse this
+    // snapshot as though the preset were still active.
+    if !performance_restore_pending(s)
+        && let Err(e) = menu::set_values(
+            s,
+            [(PERFORMANCE_RESTORE_PENDING, Some("1"))],
+        )
+    {
+        performance_save_failed(s, e);
+        return;
+    }
+
     let previous: Vec<(usize, super::Pick)> = PERFORMANCE_SETTINGS
         .iter()
-        .filter_map(|&(key, _)| {
-            let value = menu::value(s, &performance_backup_key(key))?;
-            let index = s.opts.iter().position(|o| o.def.key == key)?;
-            Some((index, super::parse(s.opts[index].def, &value)?))
-        })
+        .filter_map(|&(key, _)| saved_performance_pick(s, key))
         .collect();
 
-    menu::change_many(s, previous);
+    if let Err(e) = menu::change_many(s, previous) {
+        performance_save_failed(s, e);
+        return;
+    }
     let clear_keys: Vec<String> = PERFORMANCE_SETTINGS
         .iter()
         .map(|&(key, _)| performance_backup_key(key))
         .collect();
-    menu::set_values(
+    if let Err(e) = menu::set_values(
         s,
         clear_keys
             .iter()
             .map(|key| (key.as_str(), None))
-            .chain(std::iter::once((PERFORMANCE_BACKUP_MARKER, None))),
-    );
+            .chain([(PERFORMANCE_BACKUP_MARKER, None), (PERFORMANCE_RESTORE_PENDING, None)]),
+    ) {
+        performance_save_failed(s, e);
+        return;
+    }
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
 }
 
@@ -1426,6 +1481,11 @@ mod tests {
         let path = dir.join("settings.ini");
         let defaults = super::super::file::default_text();
         std::fs::write(&path, &defaults).expect("write default settings for performance preset test");
+        batch_test_state_from_disk(path, &defaults)
+    }
+
+    fn batch_test_state_from_disk(path: std::path::PathBuf, text: &str) -> State {
+        let file = super::super::file::File::parse(text);
         let opts = larp_game::settings::SETTINGS
             .iter()
             .map(|def| {
@@ -1434,7 +1494,8 @@ mod tests {
                 let def = Box::leak(Box::new(test_def));
                 super::super::Opt {
                     def,
-                    wanted: None,
+                    wanted: file.entries().filter(|entry| entry.key == def.key).last()
+                        .and_then(|entry| super::super::parse(def, entry.value)).flatten(),
                     running: None,
                     queued: None,
                     title: None,
@@ -1444,13 +1505,155 @@ mod tests {
             .collect();
         State {
             path,
-            file: super::super::file::File::parse(&defaults),
+            file,
             opts,
             menu: super::super::menu::Menu::default(),
             manager: None,
             live: false,
             applied: false,
         }
+    }
+
+    #[test]
+    fn performance_restore_keeps_backup_until_both_writes_succeed() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is before the Unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "larp-performance-restore-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut s = batch_test_state(&dir);
+        apply_performance_preset(&mut s);
+        let menu = super::super::menu_path(&s.path);
+        let settings_copy = dir.join("settings.saved");
+        let menu_copy = dir.join("menu.saved");
+        let index = s.opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
+        let applied = s.opts[index].wanted;
+        let backup = std::fs::read(&menu).unwrap();
+        let success = larp_core::i18n::text("look.preset.performance.restored");
+
+        // The first journal write cannot replace a directory. Restore must
+        // abort without writing settings or advancing the in-memory phase.
+        let applied_file = std::fs::read(&s.path).unwrap();
+        std::fs::rename(&menu, &menu_copy).unwrap();
+        std::fs::create_dir(&menu).unwrap();
+        super::super::reset_save_count();
+        restore_performance_preset(&mut s);
+        assert_eq!(super::super::save_count(), 1);
+        assert!(performance_backup_available(&s));
+        assert!(!performance_restore_pending(&s));
+        assert_eq!(s.opts[index].wanted, applied);
+        assert_eq!(std::fs::read(&s.path).unwrap(), applied_file);
+        assert_eq!(std::fs::read(&menu_copy).unwrap(), backup);
+        assert!(s.menu.note.as_deref().is_some_and(|note| note != success));
+        std::fs::remove_dir(&menu).unwrap();
+        std::fs::rename(&menu_copy, &menu).unwrap();
+
+        // A directory cannot be replaced by the freshly written regular file.
+        std::fs::rename(&s.path, &settings_copy).unwrap();
+        std::fs::create_dir(&s.path).unwrap();
+        restore_performance_preset(&mut s);
+        assert!(performance_backup_available(&s));
+        let restoring = std::fs::read_to_string(&menu).unwrap();
+        assert_ne!(restoring.as_bytes(), backup);
+        assert!(restoring.contains("performance_preset_backup = 1"));
+        assert!(restoring.contains("performance_preset_restore_pending = 1"));
+        assert_eq!(s.opts[index].wanted, applied);
+        assert!(s.menu.note.as_deref().is_some_and(|note| note != success));
+        std::fs::remove_dir(&s.path).unwrap();
+        std::fs::rename(&settings_copy, &s.path).unwrap();
+
+        // Settings can save while backup cleanup fails. Keep the cached
+        // backup too, so another restore click retries the cleanup.
+        std::fs::rename(&menu, &menu_copy).unwrap();
+        std::fs::create_dir(&menu).unwrap();
+        restore_performance_preset(&mut s);
+        assert!(performance_backup_available(&s));
+        assert_ne!(s.opts[index].wanted, applied);
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("upscaler_mode = default"));
+        assert!(s.menu.note.as_deref().is_some_and(|note| note != success));
+        std::fs::remove_dir(&menu).unwrap();
+        std::fs::rename(&menu_copy, &menu).unwrap();
+
+        // Simulate reopening the menu with no in-memory state, then make an
+        // ordinary manual graphics edit. Apply must not use the old snapshot.
+        let restored = std::fs::read_to_string(&s.path).unwrap();
+        s = batch_test_state_from_disk(s.path.clone(), &restored);
+        assert!(performance_backup_available(&s));
+        assert!(performance_restore_pending(&s));
+        menu::change(&mut s, index, applied);
+        let edited = std::fs::read(&s.path).unwrap();
+        assert_ne!(edited, restored.as_bytes());
+        super::super::reset_save_count();
+        apply_performance_preset(&mut s);
+        assert_eq!(super::super::save_count(), 0);
+        assert_eq!(std::fs::read(&s.path).unwrap(), edited);
+        assert_eq!(s.opts[index].wanted, applied);
+        assert_eq!(
+            s.menu.note.as_deref(),
+            Some(larp_core::i18n::text("look.preset.performance.restore_pending"))
+        );
+
+        restore_performance_preset(&mut s);
+        assert!(!performance_backup_available(&s));
+        let cleared = std::fs::read_to_string(&menu).unwrap();
+        assert!(!cleared.contains(PERFORMANCE_BACKUP_MARKER));
+        assert!(!cleared.contains(PERFORMANCE_RESTORE_PENDING));
+        assert_eq!(s.menu.note.as_deref(), Some(success));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn orphan_restore_marker_does_not_block_a_fresh_preset_after_downgrade() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is before the Unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "larp-performance-downgrade-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut s = batch_test_state(&dir);
+        apply_performance_preset(&mut s);
+        let menu = super::super::menu_path(&s.path);
+        let index = s.opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
+        let preset = s.opts[index].wanted;
+        menu::set_values(&mut s, [(PERFORMANCE_RESTORE_PENDING, Some("1"))]).unwrap();
+        assert!(performance_restore_pending(&s));
+
+        // The older build restored the settings and removed only the legacy
+        // backup keys. Its menu writer retained the unknown pending flag.
+        let previous: Vec<_> = PERFORMANCE_SETTINGS.iter().filter_map(|&(key, _)| saved_performance_pick(&s, key)).collect();
+        menu::change_many(&mut s, previous).unwrap();
+        let keys: Vec<_> = PERFORMANCE_SETTINGS.iter().map(|&(key, _)| performance_backup_key(key)).collect();
+        menu::set_values(
+            &mut s,
+            keys.iter().map(|key| (key.as_str(), None))
+                .chain([(PERFORMANCE_BACKUP_MARKER, None)]),
+        ).unwrap();
+        assert!(std::fs::read_to_string(&menu).unwrap().contains(PERFORMANCE_RESTORE_PENDING));
+        let settings = std::fs::read_to_string(&s.path).unwrap();
+        s = batch_test_state_from_disk(s.path.clone(), &settings);
+        assert!(!performance_backup_available(&s));
+        assert!(!performance_restore_pending(&s));
+
+        let custom = (0..s.opts[index].def.choices.len()).map(Some)
+            .find(|&pick| pick != preset).expect("a different valid value");
+        menu::change(&mut s, index, custom);
+        super::super::reset_save_count();
+        apply_performance_preset(&mut s);
+        assert_eq!(super::super::save_count(), 2, "one fresh backup and one preset write");
+        assert_eq!(s.opts[index].wanted, preset);
+        assert!(performance_backup_available(&s));
+        assert!(!performance_restore_pending(&s));
+        assert!(!std::fs::read_to_string(&menu).unwrap().contains(PERFORMANCE_RESTORE_PENDING));
+
+        restore_performance_preset(&mut s);
+        assert_eq!(s.opts[index].wanted, custom);
+        assert!(!performance_backup_available(&s));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1480,12 +1683,15 @@ mod tests {
             .expect("read saved performance preset backup");
         assert!(menu.contains("performance_preset_backup = 1"));
 
+        // An ordinary still-active preset remains restorable after reopening.
+        s = batch_test_state_from_disk(s.path.clone(), &applied);
+        assert!(performance_backup_available(&s));
         super::super::reset_save_count();
         restore_performance_preset(&mut s);
         assert_eq!(
             super::super::save_count(),
-            2,
-            "restoring the preset writes settings.ini and menu_style.ini once each"
+            3,
+            "restoring journals and clears the backup around one settings.ini write"
         );
         assert!(!performance_backup_available(&s));
         let restored = std::fs::read_to_string(&s.path).expect("read restored performance settings");

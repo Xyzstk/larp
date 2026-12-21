@@ -4,6 +4,7 @@
 
 use larp_game::settings::{Page, SETTINGS, Setting, When};
 
+#[derive(Clone)]
 pub(super) struct File {
     lines: Vec<String>,
 }

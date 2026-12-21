@@ -210,11 +210,10 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
-/// Several values of the menu's own file set (`None`: taken out), written together.
-pub(super) fn set_values<'a>(
-    s: &mut State,
+fn edited_menu_values<'a>(
+    s: &State,
     updates: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
-) {
+) -> (std::collections::BTreeMap<String, String>, String) {
     let mut v = values(s);
     for (key, to) in updates {
         match to {
@@ -222,16 +221,28 @@ pub(super) fn set_values<'a>(
             None => v.remove(key),
         };
     }
-    let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
+    let text = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
+    (v, text)
+}
+
+/// Writes preset backup edits before publishing them in the menu.
+pub(super) fn set_values<'a>(
+    s: &mut State,
+    updates: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> std::io::Result<()> {
+    let (v, text) = edited_menu_values(s, updates);
+    save(&super::menu_path(&s.path), &text)?;
     s.menu.values = Some(v);
-    if let Err(e) = save(&super::menu_path(&s.path), &text) {
-        println!("settings       menu: menu file not written ({e})");
-    }
+    Ok(())
 }
 
 /// A value of the menu's own file set (`None`: taken out) and the file written.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
-    set_values(s, std::iter::once((key, to)));
+    let (v, text) = edited_menu_values(s, [(key, to)]);
+    s.menu.values = Some(v);
+    if let Err(e) = save(&super::menu_path(&s.path), &text) {
+        println!("settings       menu: menu file not written ({e})");
+    }
 }
 
 /// Whether the classic panel is shown: only when the menu file asks for it.
@@ -1007,34 +1018,34 @@ fn stage_opt_change(
     }
 }
 
-/// Applies several option changes and writes the settings file once.
+/// Writes a preset's settings once, then applies its live/startup changes.
 pub(super) fn change_many(
     s: &mut State,
     changes: impl IntoIterator<Item = (usize, Pick)>,
-) -> usize {
-    let live = s.live;
-    let changes = changes.into_iter();
-    let mut changed = Vec::with_capacity(changes.size_hint().0);
-    for (o, to) in changes {
-        let opt = &mut s.opts[o];
-        if opt.wanted == to {
-            continue;
-        }
-        let (was, key) = (opt.text(opt.wanted), opt.def.key);
-        let when = stage_opt_change(opt, &mut s.file, live, to);
-        changed.push((key, was, opt.text(to), when));
-    }
+) -> std::io::Result<usize> {
+    let changed: Vec<_> = changes
+        .into_iter()
+        .filter(|&(o, to)| s.opts[o].wanted != to)
+        .collect();
     if changed.is_empty() {
-        return 0;
+        return Ok(0);
     }
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
-    for (key, was, now, when) in &changed {
-        println!("settings       menu: {key} {was} -> {now}, {when}; {saved}");
+    let mut file = s.file.clone();
+    for &(o, to) in &changed {
+        let def = s.opts[o].def;
+        file.set(def.key, to.map_or("default", |i| def.choices[i].text), def.page);
     }
-    changed.len()
+    save(&s.path, &file.text())?;
+    for &(o, to) in &changed {
+        let opt = &mut s.opts[o];
+        let (was, key) = (opt.text(opt.wanted), opt.def.key);
+        let when = stage_opt_change(opt, &mut s.file, s.live, to);
+        println!(
+            "settings       menu: {key} {was} -> {}, {when}; written to {}",
+            opt.text(to), s.path.display()
+        );
+    }
+    Ok(changed.len())
 }
 
 /// The file's value of option `o` becomes `to`: written once and applied
@@ -1906,7 +1917,8 @@ mod batch_tests {
                 ("backup_b", Some("high")),
                 ("backup", Some("1")),
             ],
-        );
+        )
+        .expect("save backup settings");
         assert_eq!(super::super::save_count(), 1);
         assert_eq!(value(&s, "backup_a").as_deref(), Some("default"));
         assert_eq!(value(&s, "backup_b").as_deref(), Some("high"));
@@ -1915,7 +1927,8 @@ mod batch_tests {
         assert!(menu_text.contains("backup_a = default"));
 
         super::super::reset_save_count();
-        set_values(&mut s, [("backup_a", None), ("backup_b", None), ("backup", None)]);
+        set_values(&mut s, [("backup_a", None), ("backup_b", None), ("backup", None)])
+            .expect("clear backup settings");
         assert_eq!(super::super::save_count(), 1);
         assert_eq!(value(&s, "backup_a"), None);
 
@@ -1927,14 +1940,14 @@ mod batch_tests {
         let pick = super::super::parse(s.opts[index].def, "0.5")
             .expect("0.5 is a supported object detail distance");
         super::super::reset_save_count();
-        assert_eq!(change_many(&mut s, [(index, pick)]), 1);
+        assert_eq!(change_many(&mut s, [(index, pick)]).expect("save settings"), 1);
         assert_eq!(super::super::save_count(), 1);
         assert_eq!(s.opts[index].wanted, pick);
         let settings_text = std::fs::read_to_string(&s.path).expect("read batched game settings");
         assert!(settings_text.contains("object_detail_distance = 0.5"));
 
         super::super::reset_save_count();
-        assert_eq!(change_many(&mut s, [(index, pick)]), 0);
+        assert_eq!(change_many(&mut s, [(index, pick)]).expect("save settings"), 0);
         assert_eq!(super::super::save_count(), 0);
         std::fs::remove_dir_all(&dir).expect("remove settings batch test directory");
     }
