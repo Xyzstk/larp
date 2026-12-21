@@ -13477,6 +13477,28 @@ impl Touch {
     }
 }
 
+/// Materialize each matching flight once in line order under the line lock.
+/// Short queues need only 128 bytes of stack. Spill on the ninth match,
+/// without reserving space for unrelated items on the line.
+fn with_flight_slice<'a, R>(
+    mut flights: impl Iterator<Item = (u64, Option<&'a Touch>)>,
+    f: impl FnOnce(&[(u64, Option<&'a Touch>)]) -> R,
+) -> Option<R> {
+    let mut inline = [flights.next()?; 8];
+    for i in 1..inline.len() {
+        let Some(flight) = flights.next() else {
+            return Some(f(&inline[..i]));
+        };
+        inline[i] = flight;
+    }
+    let Some(next) = flights.next() else { return Some(f(&inline)) };
+    let mut all = Vec::with_capacity(2 * inline.len());
+    all.extend_from_slice(&inline);
+    all.push(next);
+    all.extend(flights);
+    Some(f(&all))
+}
+
 // The newest possible consumer orders every older one. A missing Touch
 // is unknown, and an explicit dependency always wins over a stream proof.
 fn send_dependency(
@@ -17403,10 +17425,10 @@ impl Host {
         // the queue is held, which the line's lock must not be taken under.
         let air = self
             .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-                let latest = live.last()?.0;
+                let mut latest = None;
                 let mut named: Option<FastSet<usize>> = Some(FastSet::default());
-                for (_, t) in &live {
+                for (value, t) in flights.iter().filter(|f| f.0 > waited) {
+                    latest = Some(*value);
                     match (t, named.as_mut()) {
                         (Some(t), Some(n)) => n.extend(
                             t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
@@ -17414,7 +17436,7 @@ impl Host {
                         _ => named = None,
                     }
                 }
-                Some((latest, named))
+                Some((latest?, named))
             })
             .flatten();
         // With the relay: the order of the queue is held from here until
@@ -18852,18 +18874,13 @@ impl Host {
             return None;
         }
         let line = line();
-        let flights: Vec<(u64, Option<&Touch>)> = line
-            .line
-            .iter()
-            .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor && flight.fence <= latest => Some((flight.fence, flight.touch_ref())),
-                _ => None,
-            })
-            .collect();
-        if flights.is_empty() {
-            return None;
-        }
-        Some(f(&flights, waited))
+        let flights = line.line.iter().filter_map(|item| match item {
+            Late::Run(flight) if flight.queue == of && flight.fence > floor && flight.fence <= latest => {
+                Some((flight.fence, flight.touch_ref()))
+            }
+            _ => None,
+        });
+        with_flight_slice(flights, |slice| f(slice, waited))
     }
 
     /// Before a send of the layer's to the graphics queue (title bytes,
@@ -34057,6 +34074,65 @@ mod lazy_touch_and_submit_tests {
         assert!(!advance_copy_wait(&mut waited, COMPUTE, 7));
         assert!(advance_copy_wait(&mut waited, COMPUTE, 9));
         assert_eq!(waited, [7, 9]);
+    }
+
+    #[test]
+    fn flight_slice_materializes_once_and_keeps_unknowns_across_spill() {
+        let idle = Touch { binding_only: true, ..Default::default() };
+        for n in [0u64, 1, 7, 8, 9, 16, 17, 127] {
+            let mut visits = 0;
+            let flights = (1..=n).map(|value| {
+                visits += 1;
+                (value, (value != 8).then_some(&idle))
+            });
+            let result = with_flight_slice(flights, |slice| {
+                assert!(!slice.is_empty());
+                assert_eq!(slice.len() as u64, n);
+                for (i, &(value, touch)) in slice.iter().enumerate() {
+                    assert_eq!(value, i as u64 + 1);
+                    assert_eq!(touch.is_some(), value != 8);
+                }
+                send_dependency(slice, 0, |_| false)
+            });
+            assert_eq!(visits, n);
+            assert_eq!(result, (n != 0).then_some((n >= 8).then_some((8, crate::queues::WHY_UNTOLD))));
+        }
+    }
+
+    /// cargo test --release -p larp-gpu --lib flight_slice_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn flight_slice_cost() {
+        use std::hint::black_box;
+
+        let idle = Touch { binding_only: true, ..Default::default() };
+        for n in [0u64, 1, 4, 8, 9, 16, 64, 256] {
+            let data = (0..n + 3).map(|i| (i, Some(&idle))).collect::<Vec<_>>();
+            let reps = 1_000_000 / (n + 4);
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..16 {
+                for k in [round % 2, 1 - round % 2] {
+                    let start = std::time::Instant::now();
+                    for _ in 0..reps {
+                        let flights = black_box(&data).iter().copied().filter(|(i, _)| *i > 2);
+                        let check = |slice: &[(u64, Option<&Touch>)]| send_dependency(black_box(slice), 0, |_| false);
+                        black_box(if k == 0 {
+                            let all = flights.collect::<Vec<_>>();
+                            (!all.is_empty()).then(|| check(&all))
+                        } else {
+                            with_flight_slice(flights, check)
+                        });
+                    }
+                    if round > 0 {
+                        samples[k].push(start.elapsed().as_nanos() / u128::from(reps));
+                    }
+                }
+            }
+            for (k, times) in samples.iter_mut().enumerate() {
+                times.sort_unstable();
+                eprintln!("{n} flights path {k} ns min/median/max {} {} {}", times[0], times[7], times[14]);
+            }
+        }
     }
 
     #[test]
