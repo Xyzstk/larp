@@ -2445,13 +2445,22 @@ impl<T> Default for Picks<T> {
     }
 }
 
+/// Until a second distinct view arrives the cached bounds are the only
+/// endpoints. Keep their multiplicity without allocating two trees.
+enum SpanCounts {
+    Same(u32),
+    Distinct {
+        starts: std::collections::BTreeMap<u64, u32>,
+        ends: std::collections::BTreeMap<u64, u32>,
+    },
+}
+
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
 struct Span<T = crate::shadow::Shadow> {
     shadow: std::sync::Arc<T>,
-    from: std::collections::BTreeMap<u64, u32>,
-    to: std::collections::BTreeMap<u64, u32>,
+    counts: SpanCounts,
     min_from: u64,
     max_to: u64,
 }
@@ -2462,26 +2471,49 @@ impl<T> Span<T> {
     }
 
     fn add(&mut self, from: u64, to: u64) {
-        *self.from.entry(from).or_default() += 1;
-        *self.to.entry(to).or_default() += 1;
+        let same = (from, to) == self.covers();
+        if let SpanCounts::Same(n) = &mut self.counts {
+            if same {
+                *n += 1;
+                return;
+            }
+            self.counts = SpanCounts::Distinct {
+                starts: [(self.min_from, *n)].into(),
+                ends: [(self.max_to, *n)].into(),
+            };
+        }
+        if let SpanCounts::Distinct { starts, ends } = &mut self.counts {
+            *starts.entry(from).or_default() += 1;
+            *ends.entry(to).or_default() += 1;
+        }
         self.min_from = self.min_from.min(from);
         self.max_to = self.max_to.max(to);
     }
 
-    /// The other ends are looked up only when the outermost goes.
-    fn remove(&mut self, from: u64, to: u64) {
-        if Self::uncount(&mut self.from, from)
+    /// Whether the last view left. Only look up a new bound when the
+    /// outermost goes. Keep promoted trees until the span leaves the map.
+    fn remove(&mut self, from: u64, to: u64) -> bool {
+        let (starts, ends) = match &mut self.counts {
+            SpanCounts::Same(n) => {
+                debug_assert_eq!((self.min_from, self.max_to), (from, to));
+                *n -= 1;
+                return *n == 0;
+            }
+            SpanCounts::Distinct { starts, ends } => (starts, ends),
+        };
+        if Self::uncount(starts, from)
             && from == self.min_from
-            && let Some((&next, _)) = self.from.first_key_value()
+            && let Some((&next, _)) = starts.first_key_value()
         {
             self.min_from = next;
         }
-        if Self::uncount(&mut self.to, to)
+        if Self::uncount(ends, to)
             && to == self.max_to
-            && let Some((&next, _)) = self.to.last_key_value()
+            && let Some((&next, _)) = ends.last_key_value()
         {
             self.max_to = next;
         }
+        starts.is_empty()
     }
 
     /// One view fewer has an end at `at`; whether none has now.
@@ -2513,8 +2545,7 @@ fn join_span<T>(spans: &mut Spans<T>, (shadow, from, to): &(std::sync::Arc<T>, u
         Entry::Vacant(none) => {
             none.insert(Span {
                 shadow: shadow.clone(),
-                from: [(*from, 1)].into(),
-                to: [(*to, 1)].into(),
+                counts: SpanCounts::Same(1),
                 min_from: *from,
                 max_to: *to,
             });
@@ -2528,8 +2559,7 @@ fn leave_span<T>(spans: &mut Spans<T>, (shadow, from, to): &(std::sync::Arc<T>, 
     let key = std::sync::Arc::as_ptr(shadow) as usize;
     let Some(span) = spans.get_mut(&key) else { return false };
     let before = span.covers();
-    span.remove(*from, *to);
-    if span.from.is_empty() {
+    if span.remove(*from, *to) {
         spans.remove(&key);
         return true;
     }
@@ -12884,7 +12914,13 @@ mod picks_tests {
         let spans = picks
             .spans
             .values()
-            .map(|span| (*span.shadow, (ends(&span.from), ends(&span.to), span.min_from, span.max_to)))
+            .map(|span| {
+                let (from, to) = match &span.counts {
+                    super::SpanCounts::Same(n) => (vec![(span.min_from, *n)], vec![(span.max_to, *n)]),
+                    super::SpanCounts::Distinct { starts, ends: last } => (ends(starts), ends(last)),
+                };
+                (*span.shadow, (from, to, span.min_from, span.max_to))
+            })
             .collect();
         (picks.by_entry.iter().copied().collect(), watches, spans, picks.views)
     }
@@ -12919,6 +12955,55 @@ mod picks_tests {
             })
             .collect();
         (by_entry, watches, spans, views)
+    }
+
+    #[test]
+    fn span_counts_keep_duplicates_when_one_endpoint_changes() {
+        use super::{SpanCounts, Spans, join_span, leave_span};
+
+        let mut spans = Spans::default();
+        let view = (Arc::new(1u32), 8, 24);
+        let key = Arc::as_ptr(&view.0) as usize;
+        assert!(join_span(&mut spans, &view));
+        assert!(!join_span(&mut spans, &view));
+        assert!(matches!(spans[&key].counts, SpanCounts::Same(2)));
+        let inner = (view.0.clone(), 12, 24);
+        assert!(!join_span(&mut spans, &inner));
+        assert!(!leave_span(&mut spans, &view));
+        assert_eq!(spans[&key].covers(), (8, 24));
+        assert!(leave_span(&mut spans, &view));
+        assert_eq!(spans[&key].covers(), (12, 24));
+        assert!(leave_span(&mut spans, &inner));
+        assert!(spans.is_empty());
+        assert!(join_span(&mut spans, &inner));
+        assert!(leave_span(&mut spans, &inner));
+        assert!(spans.is_empty());
+    }
+
+    // cargo test --release -p larp-gpu --lib span_counts_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn span_counts_cost() {
+        let owners = (0..6400u32).map(Arc::new).collect::<Vec<_>>();
+        for (views, repeat) in [(1, false), (4, true), (2, false), (12, false)] {
+            let mut times = Vec::with_capacity(15);
+            for pass in 0..16 {
+                let start = std::time::Instant::now();
+                let mut spans = super::Spans::with_capacity_and_hasher(owners.len(), Default::default());
+                for i in 0..views {
+                    let from = if repeat { 0 } else { i };
+                    for owner in &owners {
+                        super::join_span(&mut spans, &(owner.clone(), from, from + 64));
+                    }
+                }
+                drop(std::hint::black_box(spans));
+                if pass != 0 {
+                    times.push(start.elapsed());
+                }
+            }
+            times.sort_unstable();
+            eprintln!("{views} views repeat={repeat} min/median/max {:?} {:?} {:?}", times[0], times[7], times[14]);
+        }
     }
 
     #[test]
@@ -13050,7 +13135,13 @@ mod picks_tests {
             let rebuilt: Vec<(Arc<u32>, u64, u64)> = picks
                 .spans
                 .values()
-                .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
+                .filter_map(|span| {
+                    let (from, to) = match &span.counts {
+                        super::SpanCounts::Same(_) => span.covers(),
+                        super::SpanCounts::Distinct { starts, ends } => (*starts.keys().next()?, *ends.keys().next_back()?),
+                    };
+                    Some((span.shadow.clone(), from, to))
+                })
                 .collect();
             std::hint::black_box(&rebuilt);
         }
