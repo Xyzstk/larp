@@ -445,12 +445,29 @@ fn stacks_at_kill() -> bool {
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether [`report_unhandled`] ran in this process.
+static UNHANDLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an unhandled exception was reported in this process: by the
+/// filter installed here ([`report_crashes`]) or by the one that stands in
+/// front of the title's own, as both report through [`report_unhandled`].
+/// Never reset: a run that went on after such a report still counts as one
+/// that crashed.
+pub fn unhandled_reported() -> bool {
+    UNHANDLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// For an unhandled-exception filter: reports the exception that is about
-/// to end the process, and appends it to the crash log.
+/// to end the process, and appends it to the crash log. From then on
+/// [`unhandled_reported`] is true.
 ///
 /// # Safety
-/// `info` comes from the system, for an exception being dispatched.
+/// `info` is null or comes from the system, for an exception being
+/// dispatched on this thread. Null still marks the process as having
+/// reported one; the report then says the pointers were null, and a dump,
+/// if one is set up, is written without the exception's details.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    UNHANDLED.store(true, std::sync::atomic::Ordering::Release);
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
     // SAFETY: as above.

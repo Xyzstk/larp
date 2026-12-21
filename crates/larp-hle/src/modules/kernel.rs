@@ -293,9 +293,29 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code and the caller, then exits on the host.
+/// the code and the caller, runs the orderly-shutdown hooks, then exits on
+/// the host.
+///
+/// The title ending itself is a clean end, whatever its code, as `run`
+/// returning is: the host's exit never returns to `run`, so the hooks
+/// (removing the crash marker among them) run here, before the host's exit
+/// ends the other threads, and the next start is a normal one. After an
+/// unhandled exception was reported, a run may still end through here (the
+/// title's own filter, or the handler around its entry point): that run
+/// crashed, so the hooks are left out and the marker stays. The report is
+/// the loader's (`larp_loader::unhandled_reported`), which the filter in
+/// place before the title sets one and the one in front of the title's own
+/// both reach. It is never taken back: a title that goes on after such a
+/// report and quits later gets one Safe Mode start it did not need.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
+    // Caught: a panic must not unwind out of this `extern "C"` function,
+    // and the title still exits with its own code.
+    if !host::unhandled_reported()
+        && std::panic::catch_unwind(super::lifecycle::run_orderly_shutdown_hooks).is_err()
+    {
+        tracing::warn!("title exit: an orderly-shutdown step panicked; the title still exits");
+    }
     super::gameinput::shutdown();
     crate::playtime::checkpoint();
     host::exit(code)
@@ -918,6 +938,10 @@ mod host {
     pub(super) fn report_unhandled(info: *const c_void) {
         // SAFETY: the system's exception pointers, passed to the filter.
         unsafe { larp_loader::report_unhandled(info.cast()) };
+    }
+
+    pub(super) fn unhandled_reported() -> bool {
+        larp_loader::unhandled_reported()
     }
 
     pub(super) fn note_title_output(line: &str) {

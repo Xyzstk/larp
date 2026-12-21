@@ -73,6 +73,7 @@ pub mod zeroloops;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    unhandled_reported,
 };
 pub use crash_dump::crash_dump_helper;
 pub use after::call_after;

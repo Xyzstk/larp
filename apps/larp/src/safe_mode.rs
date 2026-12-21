@@ -982,6 +982,54 @@ mod tests {
     }
 
     #[test]
+    fn the_titles_own_exit_clears_the_marker_whatever_its_code() {
+        // The title's CRT `exit` never returns to `run`, so the clear after
+        // `run` is skipped: the real title-facing exit runs in a child, with
+        // its own shutdown hooks. A plain process exit is the control, and
+        // leaves the marker; so does the title's exit after an unhandled
+        // exception was reported, whichever filter reported it: both go
+        // through the loader's report, called here as a filter calls it
+        // (null pointers are reported as such and nothing is dumped).
+        let exe = std::env::current_exe().unwrap();
+        if let Some(cache) = std::env::var_os("TEST_TITLE_EXIT_MARKER_DIR") {
+            let cache = PathBuf::from(cache);
+            let marker = CrashMarker::new(&cache, &exe).unwrap();
+            marker.arm_for_run();
+            assert!(marker.path.exists());
+            if cache.ends_with("killed") {
+                std::process::exit(17);
+            }
+            if cache.ends_with("crashed") {
+                // SAFETY: the report takes null exception pointers.
+                unsafe { larp_loader::report_unhandled(std::ptr::null()) };
+                larp_hle::modules::kernel::exit(29);
+            }
+            // Not 3: a C runtime abort ends the process with that code.
+            larp_hle::modules::kernel::exit(23);
+        }
+
+        let dir = Scratch::new("title-exit");
+        // (case, the child's exit code, whether the marker is left)
+        let cases = [("killed", 17, true), ("crashed", 29, true), ("title-exit", 23, false)];
+        for (case, code, left) in cases {
+            let cache = dir.path().join(case);
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "safe_mode::tests::the_titles_own_exit_clears_the_marker_whatever_its_code",
+                ])
+                .env("TEST_TITLE_EXIT_MARKER_DIR", &cache)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(code), "{case}: the child's exit code");
+            assert!(cache.is_dir(), "{case}: the child armed the marker");
+            let next = CrashMarker::new(&cache, &exe).unwrap();
+            assert_eq!(next.path.exists(), left, "{case}: marker left behind");
+            assert_eq!(next.take_previous(), left, "{case}: next start is Safe Mode");
+        }
+    }
+
+    #[test]
     fn a_forced_termination_asks_for_exactly_one_safe_start() {
         let dir = Scratch::new("killed");
         let exe = write_exe(dir.path(), b"build 1");
