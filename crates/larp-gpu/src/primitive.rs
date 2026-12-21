@@ -27,10 +27,13 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
         .zip(dst.chunks_exact_mut(6 * stride))
     {
         let v = |i: usize| &rect[i * stride..(i + 1) * stride];
-        for (slot, i) in [0, 1, 2, 0, 2].into_iter().enumerate() {
-            out[slot * stride..(slot + 1) * stride].copy_from_slice(v(i));
-        }
-        let fourth = &mut out[5 * stride..];
+        // Keep the first triangle in one contiguous copy, then add the two
+        // repeated corners. The last vertex starts as v0 so unsupported and
+        // out-of-stride components retain the title's first value.
+        out[..3 * stride].copy_from_slice(rect);
+        out[3 * stride..4 * stride].copy_from_slice(v(0));
+        out[4 * stride..5 * stride].copy_from_slice(v(2));
+        let fourth = &mut out[5 * stride..6 * stride];
         fourth.copy_from_slice(v(0));
         for &(offset, format) in elements {
             let at = offset as usize;
@@ -38,17 +41,21 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
                 continue;
             };
             // Only the components inside the vertex: the rest belong to the
-            // next one.
-            let inside = stride.saturating_sub(at) / kind.bytes();
-            for c in 0..n.min(inside) {
-                let get = |i: usize| kind.read(&v(i)[at..], c);
-                let value = get(0) + get(2) - get(1);
-                kind.write(&mut fourth[at..], c, value);
+            // next one. Dispatch once per element, not once per component.
+            let count = n.min(stride.saturating_sub(at) / kind.bytes());
+            if count == 0 {
+                continue;
             }
+            kind.expand(
+                &v(0)[at..],
+                &v(1)[at..],
+                &v(2)[at..],
+                &mut fourth[at..],
+                count,
+            );
         }
     }
 }
-
 #[derive(Clone, Copy)]
 enum Kind {
     F32,
@@ -83,26 +90,52 @@ impl Kind {
         }
     }
 
-    fn read(self, at: &[u8], c: usize) -> f32 {
-        let b = &at[c * self.bytes()..];
+    #[inline]
+    fn expand(self, first: &[u8], second: &[u8], third: &[u8], fourth: &mut [u8], count: usize) {
         match self {
-            Kind::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            Kind::F16 => half_to_f32(u16::from_le_bytes([b[0], b[1]])),
-            Kind::Unorm16 => f32::from(u16::from_le_bytes([b[0], b[1]])) / 65535.0,
-            Kind::Unorm8 => f32::from(b[0]) / 255.0,
-        }
-    }
-
-    fn write(self, at: &mut [u8], c: usize, v: f32) {
-        let n = self.bytes();
-        let b = &mut at[c * n..(c + 1) * n];
-        match self {
-            Kind::F32 => b.copy_from_slice(&v.to_le_bytes()),
-            Kind::F16 => b.copy_from_slice(&f32_to_half(v).to_le_bytes()),
-            Kind::Unorm16 => {
-                b.copy_from_slice(&((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes())
+            Kind::F32 => {
+                for c in 0..count {
+                    let at = c * 4;
+                    let read = |vertex: &[u8]| {
+                        f32::from_le_bytes([
+                            vertex[at],
+                            vertex[at + 1],
+                            vertex[at + 2],
+                            vertex[at + 3],
+                        ])
+                    };
+                    let value = read(first) + read(third) - read(second);
+                    fourth[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                }
             }
-            Kind::Unorm8 => b[0] = (v.clamp(0.0, 1.0) * 255.0).round() as u8,
+            Kind::F16 => {
+                for c in 0..count {
+                    let at = c * 2;
+                    let read = |vertex: &[u8]| {
+                        half_to_f32(u16::from_le_bytes([vertex[at], vertex[at + 1]]))
+                    };
+                    let value = read(first) + read(third) - read(second);
+                    fourth[at..at + 2].copy_from_slice(&f32_to_half(value).to_le_bytes());
+                }
+            }
+            Kind::Unorm16 => {
+                for c in 0..count {
+                    let at = c * 2;
+                    let read = |vertex: &[u8]| {
+                        f32::from(u16::from_le_bytes([vertex[at], vertex[at + 1]])) / 65535.0
+                    };
+                    let value = read(first) + read(third) - read(second);
+                    let value = (value.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                    fourth[at..at + 2].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            Kind::Unorm8 => {
+                for c in 0..count {
+                    let read = |vertex: &[u8]| f32::from(vertex[c]) / 255.0;
+                    let value = read(first) + read(third) - read(second);
+                    fourth[c] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
         }
     }
 }
@@ -182,5 +215,104 @@ mod tests {
         assert!(half_to_f32(f32_to_half(f32::NAN)).is_nan());
         assert_eq!(f32_to_half(f32::INFINITY), 0x7c00);
         assert_eq!(f32_to_half(f32::NEG_INFINITY), 0xfc00);
+    }
+
+    #[test]
+    fn rectangle_expansion_preserves_vertices_and_converts_supported_formats() {
+        const STRIDE: usize = 56;
+
+        fn put_f32s(dst: &mut [u8], at: usize, values: &[f32]) {
+            for (i, value) in values.iter().enumerate() {
+                dst[at + i * 4..at + (i + 1) * 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        fn put_f16s(dst: &mut [u8], at: usize, values: &[f32]) {
+            for (i, value) in values.iter().enumerate() {
+                dst[at + i * 2..at + (i + 1) * 2]
+                    .copy_from_slice(&super::f32_to_half(*value).to_le_bytes());
+            }
+        }
+        fn put_u16s(dst: &mut [u8], at: usize, values: &[u16]) {
+            for (i, value) in values.iter().enumerate() {
+                dst[at + i * 2..at + (i + 1) * 2].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        fn put_u8s(dst: &mut [u8], at: usize, values: &[u8]) {
+            dst[at..at + values.len()].copy_from_slice(values);
+        }
+
+        let mut src = vec![0xa5; 3 * STRIDE];
+        // Non-arithmetic values ensure the test detects a missing interpolation.
+        let f32s = [
+            [1.0_f32, 2.0, 3.0, 4.0],
+            [5.0_f32, 6.0, 7.0, 8.0],
+            [13.0_f32, 10.0, 19.0, 12.0],
+        ];
+        let f16s = f32s;
+        let unorm16s = [
+            [10_000_u16, 20_000, 30_000, 40_000],
+            [20_000_u16, 30_000, 40_000, 50_000],
+            [50_000_u16, 25_000, 60_000, 55_000],
+        ];
+        let unorm8s = [
+            [10_u8, 20, 30, 40],
+            [20_u8, 30, 40, 50],
+            [50_u8, 25, 60, 55],
+        ];
+        let f32x2 = [[1.0_f32, 2.0], [5.0_f32, 6.0], [13.0_f32, 10.0]];
+        let partial = [1.0_f32, 5.0, 13.0];
+        let unknown = [
+            [0x11_u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            [0x99_u8, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x10],
+            [0x21_u8, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98],
+        ];
+
+        for vertex in 0..3 {
+            let at = vertex * STRIDE;
+            put_f32s(&mut src[at..], 0, &f32s[vertex]);
+            put_f16s(&mut src[at..], 16, &f16s[vertex]);
+            put_u16s(&mut src[at..], 24, &unorm16s[vertex]);
+            put_u8s(&mut src[at..], 32, &unorm8s[vertex]);
+            put_f32s(&mut src[at..], 36, &f32x2[vertex]);
+            put_f32s(&mut src[at..], 52, &[partial[vertex]]);
+            put_u8s(&mut src[at..], 44, &unknown[vertex]);
+        }
+
+        let elements = [
+            (0, 2),         // F32x4.
+            (16, 10),       // F16x4.
+            (24, 11),       // UNORM16x4.
+            (32, 28),       // UNORM8x4.
+            (36, 16),       // F32x2.
+            (52, 2),        // Only one F32 component fits at this offset.
+            (44, u32::MAX), // Unknown format preserves v0's sentinel bytes.
+            (60, 2),        // A wholly out-of-stride element is ignored.
+        ];
+        let mut dst = vec![0; 6 * STRIDE];
+        super::expand_rects(&src, &mut dst, STRIDE, &elements);
+
+        assert_eq!(&dst[..3 * STRIDE], &src[..3 * STRIDE]);
+        assert_eq!(&dst[3 * STRIDE..4 * STRIDE], &src[..STRIDE]);
+        assert_eq!(&dst[4 * STRIDE..5 * STRIDE], &src[2 * STRIDE..3 * STRIDE]);
+
+        let fourth = &dst[5 * STRIDE..];
+        let read_f32 = |at: usize| {
+            f32::from_le_bytes([fourth[at], fourth[at + 1], fourth[at + 2], fourth[at + 3]])
+        };
+        assert_eq!(
+            [read_f32(0), read_f32(4), read_f32(8), read_f32(12)],
+            [9.0, 6.0, 15.0, 8.0]
+        );
+        let halfs = std::array::from_fn::<_, 4, _>(|c| {
+            super::half_to_f32(u16::from_le_bytes([fourth[16 + c * 2], fourth[17 + c * 2]]))
+        });
+        assert_eq!(halfs, [9.0, 6.0, 15.0, 8.0]);
+        let unorm16 = std::array::from_fn::<_, 4, _>(|c| {
+            u16::from_le_bytes([fourth[24 + c * 2], fourth[25 + c * 2]])
+        });
+        assert_eq!(unorm16, [40_000, 15_000, 50_000, 45_000]);
+        assert_eq!(&fourth[32..36], &[40, 15, 50, 45]);
+        assert_eq!([read_f32(36), read_f32(40), read_f32(52)], [9.0, 6.0, 9.0]);
+        assert_eq!(&fourth[44..52], &src[44..52]);
     }
 }
