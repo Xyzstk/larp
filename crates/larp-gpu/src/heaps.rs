@@ -78,6 +78,101 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// Minimum effective card-memory budget to retain idle 128 MiB spare heaps.
 const SPARE_BUDGET_MIN: u64 = 10 << 30;
+
+#[cfg(feature = "diagnostics")]
+/// Temporary measurement switch; set `LARP_LOG_GEOMETRY_HEAPS=1` in a diagnostics build.
+static GEOMETRY_HEAP_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+#[cfg(feature = "diagnostics")]
+fn geometry_heap_log_enabled_in(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn geometry_heap_log_enabled() -> bool {
+    *GEOMETRY_HEAP_LOG.get_or_init(|| {
+        let value = std::env::var("LARP_LOG_GEOMETRY_HEAPS").ok();
+        geometry_heap_log_enabled_in(value.as_deref())
+    })
+}
+
+/// Emit one opt-in snapshot at a geometry backing-heap decision. This deliberately
+/// samples DXGI and D3D12MA only when the diagnostics switch is enabled.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+pub(crate) struct GeometryHeapEvent {
+    pub(crate) event: &'static str,
+    pub(crate) pool: crate::hostmem::Pool,
+    pub(crate) kind: Kind,
+    pub(crate) requested_bytes: u64,
+    pub(crate) chunk_bytes: Option<u64>,
+    pub(crate) created_heap_bytes: u64,
+    pub(crate) outcome: &'static str,
+    pub(crate) recovered: bool,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) vram_bytes: Option<u64>,
+    pub(crate) ram_bytes: Option<u64>,
+    pub(crate) hresult_code: Option<i32>,
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn geometry_heap_log_event(event: GeometryHeapEvent) {
+    if !geometry_heap_log_enabled() {
+        return;
+    }
+
+    let GeometryHeapEvent {
+        event,
+        pool,
+        kind,
+        requested_bytes,
+        chunk_bytes,
+        created_heap_bytes,
+        outcome,
+        recovered,
+        reason,
+        vram_bytes,
+        ram_bytes,
+        hresult_code,
+    } = event;
+    let local = crate::cardmem::snapshot().map(|s| s.local);
+    let local_budget_bytes = local.as_ref().map(|s| s.budget);
+    let local_used_bytes = local.as_ref().map(|s| s.used);
+    let local_headroom_bytes = local.as_ref().map(|s| s.budget.saturating_sub(s.used));
+    let local_target_headroom_bytes =
+        local.as_ref().map(|s| s.target().saturating_sub(s.used));
+
+    let account = crate::hostmem::now();
+    let place = crate::hostmem::Place::Card;
+    let geometry_pool_bytes =
+        account.pools[crate::hostmem::Pool::Geometry as usize][place as usize];
+    let card_heap_free_bytes = account.free[place as usize];
+    let pending_card_bytes = crate::admission::pending_bytes(place);
+
+    tracing::info!(
+        target: "larp::geometry_heap",
+        event,
+        pool = pool.name(),
+        kind = kind as usize,
+        requested_bytes,
+        chunk_bytes = ?chunk_bytes,
+        heap_size_bytes = HEAP,
+        created_heap_bytes,
+        outcome,
+        recovered,
+        reason = ?reason,
+        vram_bytes = ?vram_bytes,
+        ram_bytes = ?ram_bytes,
+        local_budget_bytes = ?local_budget_bytes,
+        local_used_bytes = ?local_used_bytes,
+        local_headroom_bytes = ?local_headroom_bytes,
+        local_target_headroom_bytes = ?local_target_headroom_bytes,
+        pending_card_bytes,
+        geometry_pool_bytes,
+        card_heap_free_bytes,
+        hresult_code = ?hresult_code,
+        "geometry heaps: backing heap telemetry"
+    );
+}
 /// Treat the last 5% of DXGI non-local (shared) memory as headroom before
 /// parking idle host-visible spare heaps, matching `cardmem`'s shared margin.
 const NON_LOCAL_MARGIN_DIVISOR: u64 = 20;
@@ -672,9 +767,16 @@ where
 }
 
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+) -> Option<(ID3D12Heap, usize, u64)> {
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = pool;
     let gated = gated(kind);
-    let taken = take_from_pool_with(
+    let taken = match take_from_pool_with(
         len,
         gated,
         || PoolKindGuard {
@@ -687,12 +789,57 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             // has been continuously idle for at least `SPARE_IDLE` and is disallowed
             // by `cardmem`. Lock order: `POOLS` is not held here; `sweep_idle` samples
             // `cardmem::snapshot()` and drops heaps strictly outside `POOLS`.
-            sweep_idle(&POOLS, Instant::now(), Some(kind), current_spare_budget, release);
+            sweep_idle(
+                &POOLS,
+                Instant::now(),
+                Some(kind),
+                current_spare_budget,
+                release,
+            );
             make_heap(device, kind, attempt).map(HostHeap)
         },
         |pool| pool.wants_ahead_with(crate::host::now_ms(), crate::ahead::may_make),
         || crate::ahead::ask(upload_heap_ahead),
-    )?;
+    ) {
+        Some(taken) => taken,
+        None => {
+            #[cfg(feature = "diagnostics")]
+            if pool == crate::hostmem::Pool::Geometry {
+                geometry_heap_log_event(GeometryHeapEvent {
+                    event: "heap_take",
+                    pool,
+                    kind,
+                    requested_bytes: len,
+                    chunk_bytes: None,
+                    created_heap_bytes: 0,
+                    outcome: "refused",
+                    recovered: false,
+                    reason: Some("no free heap or creation paused"),
+                    vram_bytes: None,
+                    ram_bytes: None,
+                    hresult_code: None,
+                });
+            }
+            return None;
+        }
+    };
+    #[cfg(feature = "diagnostics")]
+    if pool == crate::hostmem::Pool::Geometry {
+        geometry_heap_log_event(GeometryHeapEvent {
+            event: "heap_take",
+            pool,
+            kind,
+            requested_bytes: len,
+            chunk_bytes: None,
+            created_heap_bytes: if taken.made_inline { HEAP } else { 0 },
+            outcome: if taken.made_inline { "created" } else { "reused" },
+            recovered: taken.recovered,
+            reason: None,
+            vram_bytes: None,
+            ram_bytes: None,
+            hresult_code: None,
+        });
+    }
     if gated && taken.made_inline {
         crate::ahead::made(crate::ahead::What::Heap, false);
     }
@@ -1168,7 +1315,9 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    place_buffer(device, kind, pool, size, state, flags, |len| take(device, kind, len))
+    place_buffer(device, kind, pool, size, state, flags, |len| {
+        take(device, kind, pool, len)
+    })
 }
 
 /// Places an uninitialized buffer in an existing card heap, without waiting
@@ -1269,6 +1418,8 @@ pub(crate) struct Tiles {
     len: u64,
     kind: Kind,
     pool: crate::hostmem::Pool,
+    #[cfg(feature = "diagnostics")]
+    fence_retired: bool,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -1277,6 +1428,12 @@ unsafe impl Send for Tiles {}
 unsafe impl Sync for Tiles {}
 
 impl Tiles {
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn mark_fence_retired(&mut self) {
+        self.fence_retired = self.pool == crate::hostmem::Pool::Geometry
+            && geometry_heap_log_enabled();
+    }
+
     /// The heap it lies in.
     pub(crate) fn heap(&self) -> &ID3D12Heap {
         &self.heap
@@ -1290,6 +1447,17 @@ impl Tiles {
 
 impl Drop for Tiles {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        if self.fence_retired {
+            tracing::info!(
+                target: "larp::geometry_heap",
+                event = "fence_release",
+                pool = "geometry",
+                released_tile_bytes = self.len,
+
+                "geometry heaps: backing tile bytes released after submission fence"
+            );
+        }
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
         put_back(self.kind, self.number, self.at, self.len);
     }
@@ -1298,13 +1466,44 @@ impl Drop for Tiles {
 /// A piece of `len` bytes (whole 64 KiB tiles, at most the largest piece a buffer is cut from)
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
-pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
+pub(crate) fn tiles(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+) -> Option<Tiles> {
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+        #[cfg(feature = "diagnostics")]
+        if pool == crate::hostmem::Pool::Geometry {
+            geometry_heap_log_event(GeometryHeapEvent {
+                event: "heap_take",
+                pool,
+                kind,
+                requested_bytes: len,
+                chunk_bytes: None,
+                created_heap_bytes: 0,
+                outcome: "refused_invalid_piece_size",
+                recovered: false,
+                reason: Some("piece must be non-zero, 64 KiB aligned and <= 32 MiB"),
+                vram_bytes: None,
+                ram_bytes: None,
+                hresult_code: None,
+            });
+        }
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = take(device, kind, pool, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    Some(Tiles {
+        heap,
+        number,
+        at,
+        len,
+        kind,
+        pool,
+        #[cfg(feature = "diagnostics")]
+        fence_retired: false,
+    })
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
@@ -1325,6 +1524,16 @@ mod tests {
     use super::*;
 
     const OOM: Option<HRESULT> = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+
+    #[test]
+    #[cfg(feature = "diagnostics")]
+    fn geometry_heap_log_switch_is_opt_in() {
+        assert!(!geometry_heap_log_enabled_in(None));
+        assert!(!geometry_heap_log_enabled_in(Some("0")));
+        assert!(!geometry_heap_log_enabled_in(Some("true")));
+        assert!(geometry_heap_log_enabled_in(Some("1")));
+        assert!(geometry_heap_log_enabled_in(Some(" 1 ")));
+    }
 
     #[test]
     fn card_split_requires_an_explicit_one() {

@@ -350,6 +350,31 @@ fn geometry_whole_fits(dedicated_vram: u64, physical_ram: u64) -> bool {
     dedicated_vram >= GEOMETRY_WHOLE_VRAM && physical_ram >= GEOMETRY_WHOLE_RAM
 }
 
+#[cfg(feature = "diagnostics")]
+fn log_geometry_fallback(
+    size: u64,
+    chunk: u64,
+    reason: &'static str,
+    vram: u64,
+    ram: u64,
+    hresult_code: Option<i32>,
+) {
+    crate::heaps::geometry_heap_log_event(crate::heaps::GeometryHeapEvent {
+        event: "sparse_fallback",
+        pool: crate::hostmem::Pool::Geometry,
+        kind: crate::heaps::Kind::Card,
+        requested_bytes: size,
+        chunk_bytes: Some(chunk),
+        created_heap_bytes: 0,
+        outcome: "whole_buffer",
+        recovered: false,
+        reason: Some(reason),
+        vram_bytes: Some(vram),
+        ram_bytes: Some(ram),
+        hresult_code,
+    });
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -370,6 +395,15 @@ impl Sparse {
             (0, 0)
         };
         if class == Class::Geometry && geometry_whole_fits(vram, ram) {
+            #[cfg(feature = "diagnostics")]
+            log_geometry_fallback(
+                size,
+                chunk,
+                "vram_and_ram_threshold",
+                vram,
+                ram,
+                None,
+            );
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::info!(
@@ -382,10 +416,45 @@ impl Sparse {
             return None;
         }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+            #[cfg(feature = "diagnostics")]
+            if class == Class::Geometry {
+                log_geometry_fallback(
+                    size,
+                    chunk,
+                    "unsupported_tier_or_invalid_chunk",
+                    vram,
+                    ram,
+                    None,
+                );
+            }
             return None;
         }
-        let width = round_up_to_chunk(size, chunk)?;
+        let Some(width) = round_up_to_chunk(size, chunk) else {
+            #[cfg(feature = "diagnostics")]
+            if class == Class::Geometry {
+                log_geometry_fallback(
+                    size,
+                    chunk,
+                    "size_round_up_failed",
+                    vram,
+                    ram,
+                    None,
+                );
+            }
+            return None;
+        };
         if width / chunk > u64::from(u32::MAX) {
+            #[cfg(feature = "diagnostics")]
+            if class == Class::Geometry {
+                log_geometry_fallback(
+                    size,
+                    chunk,
+                    "tile_count_exceeds_u32",
+                    vram,
+                    ram,
+                    None,
+                );
+            }
             return None;
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -403,12 +472,45 @@ impl Sparse {
         // SAFETY: plain creation of a buffer.
         let r = unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) };
         let Some(resource) = r.as_ref().ok().and(made) else {
+            let error = r.err().map(|error| error.code().0);
+            #[cfg(feature = "diagnostics")]
+            if class == Class::Geometry {
+                log_geometry_fallback(
+                    size,
+                    chunk,
+                    "reserved_resource_create_failed",
+                    vram,
+                    ram,
+                    error,
+                );
+            }
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
-                tracing::warn!(error = ?r.err(), size, "a reserved buffer could not be made: made whole instead (said once)");
+                tracing::warn!(
+                    hresult_code = ?error,
+                    size_bytes = size,
+                    "geometry sparse: reserved buffer creation failed; using whole buffer (said once)"
+                );
             });
             return None;
         };
+        #[cfg(feature = "diagnostics")]
+        if class == Class::Geometry {
+            crate::heaps::geometry_heap_log_event(crate::heaps::GeometryHeapEvent {
+                event: "sparse_reserved",
+                pool: crate::hostmem::Pool::Geometry,
+                kind: crate::heaps::Kind::Card,
+                requested_bytes: size,
+                chunk_bytes: Some(chunk),
+                created_heap_bytes: 0,
+                outcome: "reserved",
+                recovered: false,
+                reason: None,
+                vram_bytes: Some(vram),
+                ram_bytes: Some(ram),
+                hresult_code: None,
+            });
+        }
         // Said only once a reserved buffer exists, so it never contradicts a
         // whole buffer made for another reason (tier, `LARP_WINE_NO_SPARSE`,
         // `LARP_RT_WHOLE`, a failed creation).
@@ -825,6 +927,12 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
+        #[cfg(feature = "diagnostics")]
+        if crate::heaps::geometry_heap_log_enabled() {
+            for tiles in &mut back {
+                tiles.mark_fence_retired();
+            }
+        }
         crate::host::retire((ended, back));
     }
 }
