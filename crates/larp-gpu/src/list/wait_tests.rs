@@ -322,6 +322,9 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 #[test]
 #[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
 fn wait32_mask_on_guest_queues() {
+    // libtest says "1 passed" for a skip too: only RAN shows the cases ran.
+    const NO_DEVICE: &str = "skipping: no D3D12 device with enhanced barriers";
+    const RAN: &str = "wait32 mask: every case ran on two host queues";
     let _guard = WaitTestGuard::enter();
     // Routing is cached process-wide. The gate must hold the real compute
     // queue while graphics submits, even when the parent shares one queue.
@@ -373,13 +376,21 @@ fn wait32_mask_on_guest_queues() {
                     status.success() && stdout.contains("test result: ok. 1 passed;"),
                     "{stdout}\n{stderr}"
                 );
+                if stdout.contains(NO_DEVICE) {
+                    println!("{NO_DEVICE} (two-queue child process)");
+                    return;
+                }
+                assert!(
+                    stdout.contains(RAN),
+                    "the two-queue child passed without running every case:\n{stdout}\n{stderr}"
+                );
             }
             None => panic!("two-queue wait test subprocess timed out after 30s:\n{stdout}\n{stderr}"),
         }
         return;
     }
     let Some(host) = host() else {
-        println!("skipping: no D3D12 device with enhanced barriers");
+        println!("{NO_DEVICE}");
         return;
     };
     let debug = crate::barriers::scope_hardware_test::Callback::strict(host);
@@ -441,6 +452,7 @@ fn wait32_mask_on_guest_queues() {
     if let Some(callback) = debug {
         callback.assert_no_warnings();
     }
+    println!("{RAN}");
 }
 
 #[test]
