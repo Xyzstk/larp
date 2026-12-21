@@ -12,7 +12,8 @@ trap 'rm -rf "$tmp"; [[ -z "$fsr_target_dir" ]] || rm -rf "$fsr_target_dir"' EXI
 
 mkdir -p "$tmp/package/linux" "$tmp/package/bin" "$tmp/proton" "$tmp/fsr"
 cp "$linux_dir/run.sh" "$linux_dir/common.sh" "$tmp/package/linux/"
-touch "$tmp/package/bin/larp.exe" "$tmp/game.exe" "$tmp/proton/proton"
+printf 'binary fixture\n' > "$tmp/package/bin/larp.exe"
+touch "$tmp/game.exe" "$tmp/proton/proton"
 
 # The live-filesystem subcheck needs a symlink target directory that the
 # Pressure Vessel path filter keeps (paths under /tmp, /home, /var and the

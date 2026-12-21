@@ -23,9 +23,11 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 def _classify_members(
     entries: list[zipfile.ZipInfo],
-) -> tuple[list[str], list[zipfile.ZipInfo]]:
-    """Partition unsafe names and safe Linux shell scripts in archive order."""
+) -> tuple[list[str], list[str], list[zipfile.ZipInfo]]:
+    """Collect unsafe paths, duplicate paths and Linux shell scripts."""
     unsafe: list[str] = []
+    duplicates: list[str] = []
+    seen: set[PurePosixPath] = set()
     scripts: list[zipfile.ZipInfo] = []
     for item in entries:
         name = item.filename
@@ -42,9 +44,13 @@ def _classify_members(
             or ".." in posix_path.parts
         ):
             unsafe.append(name)
-        elif not name.endswith("/") and posix_path.suffix == ".sh" and "linux" in posix_path.parts:
+            continue
+        if posix_path in seen:
+            duplicates.append(name)
+        seen.add(posix_path)
+        if not name.endswith("/") and posix_path.suffix == ".sh" and "linux" in posix_path.parts:
             scripts.append(item)
-    return unsafe, scripts
+    return unsafe, duplicates, scripts
 
 
 def check_archive(archive: Path) -> list[str]:
@@ -52,12 +58,14 @@ def check_archive(archive: Path) -> list[str]:
     problems: list[str] = []
     with zipfile.ZipFile(archive) as source:
         entries = source.infolist()
-        unsafe, scripts = _classify_members(entries)
+        unsafe, duplicates, scripts = _classify_members(entries)
         if unsafe:
             return [
                 f"{name}: unsafe ZIP member path; refusing to process"
                 for name in unsafe
             ]
+        if duplicates:
+            return [f"{name}: duplicate ZIP member path; refusing to process" for name in duplicates]
         if not scripts:
             return ["no linux/*.sh entries found; is this a Linux release ZIP?"]
 
@@ -82,11 +90,16 @@ def fix_archive(archive: Path) -> int:
     try:
         with zipfile.ZipFile(archive) as source:
             entries = source.infolist()
-            unsafe, scripts = _classify_members(entries)
+            unsafe, duplicates, scripts = _classify_members(entries)
             if unsafe:
                 raise ValueError(
                     "refusing to rewrite archive with unsafe ZIP member paths: "
                     + ", ".join(unsafe)
+                )
+            if duplicates:
+                raise ValueError(
+                    "refusing to rewrite archive with duplicate ZIP member paths: "
+                    + ", ".join(duplicates)
                 )
             if not scripts:
                 raise ValueError("no linux/*.sh entries found; refusing to rewrite the archive")

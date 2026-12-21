@@ -159,7 +159,8 @@ PKG="$WORK/package"
 mkdir -p "$PKG/linux" "$PKG/bin" "$PKG/proton"
 cp "$TESTS_DIR/../run.sh" "$PKG/linux/run.sh"
 cp "$COMMON_SH" "$PKG/linux/common.sh"
-touch "$PKG/bin/larp.exe" "$PKG/proton/proton" "$PKG/game.exe"
+printf 'binary fixture\n' > "$PKG/bin/larp.exe"
+touch "$PKG/proton/proton" "$PKG/game.exe"
 
 # The diagnostic on a throwaway package: run.sh prints LARP_PRELOAD_THREADS as
 # `${LARP_PRELOAD_THREADS:-}`, so an unset switch prints empty instead of

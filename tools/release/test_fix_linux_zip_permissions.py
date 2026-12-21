@@ -163,6 +163,24 @@ class LinuxZipPermissionsTests(unittest.TestCase):
 
             self.assertEqual(path.read_bytes(), original)
 
+    def test_ambiguous_member_paths_are_rejected_before_repair(self) -> None:
+        for second_name in ("Larp/linux/setup.sh", "Larp/linux/./setup.sh"):
+            with self.subTest(second_name=second_name), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "release.zip"
+                self.make_archive(path)
+                with zipfile.ZipFile(path, "a") as archive:
+                    if second_name == "Larp/linux/setup.sh":
+                        with self.assertWarns(UserWarning):
+                            archive.writestr(second_name, b"duplicate\n")
+                    else:
+                        archive.writestr(second_name, b"alternate spelling\n")
+                original = path.read_bytes()
+
+                self.assertTrue(any("duplicate ZIP member path" in problem for problem in check_archive(path)))
+                with self.assertRaisesRegex(ValueError, "duplicate ZIP member path"):
+                    fix_archive(path)
+                self.assertEqual(path.read_bytes(), original)
+
     def test_fix_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "release.zip"

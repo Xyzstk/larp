@@ -9,7 +9,8 @@ trap 'rm -rf "$work" "$prefix"' EXIT
 package="$work/test package"
 mkdir -p "$package/linux" "$package/bin" "$work/proton" "$work/helpers" "$work/session logs"
 cp "$linux_dir/"{common,run}.sh "$package/linux/"
-touch "$package/bin/larp.exe" "$work/proton/proton"
+printf 'binary fixture\n' > "$package/bin/larp.exe"
+touch "$work/proton/proton"
 cat > "$work/helpers/umu-run" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$@" "$LARP_DATA_DIR" "$PROTONPATH" > "$TRACE"

@@ -60,6 +60,9 @@ if [[ -n "${CP_LOG:-}" ]]; then
   printf 'finished copies during cp: %s\n' \
     "$(cd "$base" && find . -mindepth 1 -maxdepth 1 ! -name 'staging.*' | tr '\n' ' ')" >> "$CP_LOG"
 fi
+if [[ -n "${CP_REWRITE:-}" && "$1" == "$CP_REWRITE" ]]; then
+  printf '{ outputs = { self }: { updated = true; }; }\n' > "$1"
+fi
 PATH="${PATH#*:}" exec cp "$@"
 EOF
 
@@ -199,6 +202,17 @@ assert_eq "copy fails: nix is not run" "no" \
   "$([[ -e "$WORK/log-cp-fails/subcommand" ]] && echo yes || echo no)"
 assert_eq "copy fails: nothing is left in the cache" "" \
   "$(cd "$WORK/cp-fails/nix-flake" 2>/dev/null && find . -mindepth 1)"
+
+# An edit while copying the flake must not publish the new bytes under the
+# old cache key or run the development shell from it.
+RACE="$WORK/race"
+mkdir -p "$RACE"
+printf '{ outputs = { self }: { }; }\n' > "$RACE/flake.nix"
+out="$(reexec "$RACE" log-copy-edited "LARP_LINUX_CACHE=$WORK/copy-edited" "CP_REWRITE=$RACE/flake.nix")"
+assert_eq "a source edit during copy prevents publication" "returned 1|no" \
+  "$out|$([[ -e "$WORK/log-copy-edited/subcommand" ]] && echo yes || echo no)"
+assert_eq "an edited source leaves no cache snapshot" "" \
+  "$(find "$WORK/copy-edited/nix-flake" -mindepth 1)"
 
 # The files cannot be hashed, or there are none: no dev shell, and a reason.
 out="$(reexec "$CHECKOUT" log-sha-fails SHA256SUM_FAIL=1)"

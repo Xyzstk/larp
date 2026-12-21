@@ -12,7 +12,8 @@ trap 'rm -rf "$tmp"' EXIT
 
 mkdir -p "$tmp/package/linux" "$tmp/package/bin" "$tmp/proton" "$tmp/dlss" "$tmp/fsr"
 cp "$linux_dir/run.sh" "$linux_dir/common.sh" "$tmp/package/linux/"
-touch "$tmp/package/bin/larp.exe" "$tmp/game.exe" "$tmp/proton/proton" \
+printf 'binary fixture\n' > "$tmp/package/bin/larp.exe"
+touch "$tmp/game.exe" "$tmp/proton/proton" \
   "$tmp/dlss/nvngx_dlss.dll" "$tmp/fsr/amd_fidelityfx_loader_dx12.dll"
 
 print_env() {

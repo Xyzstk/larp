@@ -143,12 +143,16 @@ if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
 fi
 
 LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe"
-if [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/bin/larp.exe" ]]; then
+if [[ ( ! -f "$LARP_EXE" || ! -s "$LARP_EXE" ) && -f "$REPO_ROOT/bin/larp.exe" ]]; then
   # Release package layout: prebuilt binary beside the linux/ folder.
   LARP_EXE="$REPO_ROOT/bin/larp.exe"
 fi
-if [[ ! -f "$LARP_EXE" ]]; then
-  printf 'error: larp.exe not found at %s\n' "$LARP_EXE" >&2
+if [[ ! -f "$LARP_EXE" || ! -s "$LARP_EXE" ]]; then
+  if [[ -f "$LARP_EXE" ]]; then
+    printf 'error: larp.exe is empty at %s\n' "$LARP_EXE" >&2
+  else
+    printf 'error: larp.exe not found at %s\n' "$LARP_EXE" >&2
+  fi
   printf 'Build it first with: %s/build.sh%s, or use a release package (bin/larp.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
   exit 1
 fi
@@ -444,16 +448,6 @@ for arg in "${RUN_ARGS[@]}"; do
 done
 
 BATCH_FILE="$(mktemp -p "$LARP_LINUX_CACHE" larp-launch.XXXXXX.cmd)"
-BATCH_WIN="$(larp_to_wine_path "$BATCH_FILE")"
-
-cat > "$BATCH_FILE" <<EOF
-@echo off
-"$LARP_EXE_WIN" ${BATCH_ARGS[*]} > "$LOG_WIN" 2>&1
-set LARP_RC=%ERRORLEVEL%
-echo [larp exited with code %LARP_RC%] >> "$LOG_WIN"
-exit /b %LARP_RC%
-EOF
-
 TAIL_PID=""
 cleanup() {
   larp_inhibit_idle_stop
@@ -464,6 +458,17 @@ cleanup() {
   rm -f "$BATCH_FILE"
 }
 trap cleanup EXIT
+
+# From here on, failure building the batch must remove it too.
+BATCH_WIN="$(larp_to_wine_path "$BATCH_FILE")"
+
+cat > "$BATCH_FILE" <<EOF
+@echo off
+"$LARP_EXE_WIN" ${BATCH_ARGS[*]} > "$LOG_WIN" 2>&1
+set LARP_RC=%ERRORLEVEL%
+echo [larp exited with code %LARP_RC%] >> "$LOG_WIN"
+exit /b %LARP_RC%
+EOF
 
 if [[ "$NO_TAIL" -eq 0 ]]; then
   tail -n +1 -f "$LARP_LINUX_LOG" &

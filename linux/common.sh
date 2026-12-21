@@ -1136,6 +1136,14 @@ larp_reexec_in_nix() {
         return 1
       fi
     done
+    # The checkout may change between hashing and copying. Never publish
+    # a staged snapshot under a cache key for different bytes.
+    local staged_sums
+    if ! staged_sums="$(cd "$staging" && sha256sum "${files[@]}")" || [[ "$staged_sums" != "$sums" ]]; then
+      printf 'warning: the staged flake files do not match %s; not entering nix develop.\n' "$repo_root" >&2
+      rm -rf "$staging"
+      return 1
+    fi
     # Fails when another script got there first; its copy is the same.
     mv -T "$staging" "$flake_dir" 2>/dev/null || rm -rf "$staging"
     [[ -d "$flake_dir" ]] || return 1
