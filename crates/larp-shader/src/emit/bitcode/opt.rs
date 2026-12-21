@@ -9763,9 +9763,14 @@ mod tests {
         let ter_i32_ty = k.m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
         k.m.ptr(ter_i32_ty);
         let ter_i32 = k.m.function("dx.op.tertiary.i32", ter_i32_ty, Some(Attr::ReadNone), false);
-        let op51 = k.m.i32(51);
-        let ubfe6 = k.m.call(k.b, ter_i32, vec![op51, k6, k4, x]);
-        let ubfe0 = k.m.call(k.b, ter_i32, vec![op51, k0, k4, x]);
+        assert_eq!((super::super::IBFE, super::super::UBFE), (51, 52));
+        let signed = k.m.i32(super::super::IBFE);
+        let unsigned = k.m.i32(super::super::UBFE);
+        let ibfe6 = k.m.call(k.b, ter_i32, vec![signed, k6, k4, x]);
+        let ubfe6 = k.m.call(k.b, ter_i32, vec![unsigned, k6, k4, x]);
+        let ubfe0 = k.m.call(k.b, ter_i32, vec![unsigned, k0, k4, x]);
+        // A negative signed field can produce all ones.
+        assert_eq!(k.m.known_u32_max(ibfe6, 12), u32::MAX);
         let shl24 = k.m.bin(k.b, Bin::Shl, x, k24);
         let shl_lshr = k.m.bin(k.b, Bin::LShr, shl24, k24);
         assert_eq!(k.m.known_u32_max(ubfe6, 12), 63);

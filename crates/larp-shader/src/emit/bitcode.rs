@@ -11,6 +11,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub mod opt;
 mod pairs;
 
+#[cfg(test)]
+const IBFE: u32 = 51;
+const UBFE: u32 = 52;
+
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
 #[derive(Default)]
@@ -1032,9 +1036,9 @@ impl Module {
                     }
                 } else if name == "dx.op.tertiary.i32"
                     && args.len() == 4
-                    && self.int_value(args[0]) == Some(51)
+                    && self.int_value(args[0]) == Some(i64::from(UBFE))
                 {
-                    // Ubfe (51): unsigned bitfield extract of `width` bits.
+                    // Only Ubfe zero-extends the field. Ibfe can sign-extend to all ones.
                     match self.int_k(args[1]) {
                         Some((_, 0)) => 0,
                         Some((_, w)) if w < 32 => (1u32 << (w as u32)) - 1,
