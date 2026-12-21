@@ -7,6 +7,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -151,6 +152,47 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+thread_local! {
+    /// Last original WndProc used on this window thread. Win32 dispatches a
+    /// window's procedure on its owning thread; `hook` runs on the creator
+    /// thread and WM_NCDESTROY clears the entry there too. Most messages target
+    /// the same HWND, so this avoids the process-wide map lock on the hot path.
+    static LAST_TITLE_PROC: Cell<Option<(usize, isize)>> = const { Cell::new(None) };
+}
+
+fn remember_title_proc(hwnd: HWND, proc: isize) {
+    let key = hwnd as usize;
+    TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, proc);
+    LAST_TITLE_PROC.with(|last| last.set(Some((key, proc))));
+}
+
+fn forget_title_proc(hwnd: HWND) -> Option<isize> {
+    let key = hwnd as usize;
+    let removed = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    LAST_TITLE_PROC.with(|last| {
+        if last.get().is_some_and(|(cached_hwnd, _)| cached_hwnd == key) {
+            last.set(None);
+        }
+    });
+    removed
+}
+
+fn title_proc(hwnd: HWND) -> Option<isize> {
+    let key = hwnd as usize;
+    LAST_TITLE_PROC.with(|last| {
+        if let Some((cached_hwnd, proc)) = last.get() {
+            if cached_hwnd == key {
+                return Some(proc);
+            }
+        }
+        let proc = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
+        if let Some(proc) = proc {
+            last.set(Some((key, proc)));
+        }
+        proc
+    })
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -258,17 +300,11 @@ fn hook(hwnd: HWND) {
         if previous == 0 || previous == ours {
             return;
         }
-        TITLE_PROCS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(hwnd as usize, previous);
+        remember_title_proc(hwnd, previous);
         SetLastError(0);
         let replaced = wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours);
         if replaced == 0 && GetLastError() != 0 {
-            TITLE_PROCS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(hwnd as usize));
+            forget_title_proc(hwnd);
             tracing::warn!(
                 hwnd = hwnd as usize,
                 error = %std::io::Error::last_os_error(),
@@ -277,10 +313,7 @@ fn hook(hwnd: HWND) {
             return;
         }
         if replaced != 0 && replaced != previous && replaced != ours {
-            TITLE_PROCS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(hwnd as usize, replaced);
+            remember_title_proc(hwnd, replaced);
         }
         let brush = wm::GetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND);
         tracing::debug!(
@@ -358,13 +391,10 @@ extern "system" fn window_proc(
         // DefWindowProc asks the parent first and honors its cursor only on TRUE.
         return isize::from(message == wm::WM_SETCURSOR);
     }
-    let title = {
-        let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
-        if message == wm::WM_NCDESTROY {
-            procs.remove(&(hwnd as usize))
-        } else {
-            procs.get(&(hwnd as usize)).copied()
-        }
+    let title = if message == wm::WM_NCDESTROY {
+        forget_title_proc(hwnd)
+    } else {
+        title_proc(hwnd)
     };
     if message == wm::WM_NCDESTROY {
         // Retire the presentation window if this is it (a compare-exchange
@@ -722,7 +752,7 @@ mod wndproc_tests {
         // SAFETY: valid HWND we own.
         assert_ne!(unsafe { wm::DestroyWindow(hwnd) }, 0);
         assert!(
-            !TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(hwnd as usize)),
+            title_proc(hwnd).is_none(),
             "WM_NCDESTROY must remove the TITLE_PROCS entry"
         );
 
@@ -1011,11 +1041,7 @@ mod erase_tests {
                 window_proc as *const () as isize,
                 "the layer's CreateWindowExW hooked the window"
             );
-            let title = TITLE_PROCS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&(hwnd as usize))
-                .copied()
+            let title = title_proc(hwnd)
                 .expect("the title's own procedure is kept for forwarding");
             assert_eq!(title, default_proc as *const () as isize);
             let screen = GetDC(hwnd);
@@ -1221,17 +1247,36 @@ mod title_window_hook_tests {
             assert_eq!(wm::IsWindow(helper), 0);
             assert!(!title_ending());
             assert!(!larp_gpu::is_noted_title_window(helper));
-            assert!(
-                !TITLE_PROCS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&(helper as usize))
-            );
+            assert!(title_proc(helper).is_none());
             assert!(larp_gpu::is_noted_title_window(presentation));
             assert!(larp_gpu::is_title_window(presentation));
 
             assert_ne!(wm::DestroyWindow(presentation), 0);
             assert!(!larp_gpu::is_noted_title_window(presentation));
         }
+    }
+}
+
+#[cfg(test)]
+mod title_proc_cache_tests {
+    use super::*;
+
+    #[test]
+    fn last_window_cache_switches_and_invalidates() {
+        // Synthetic HWND values cannot collide with real windows in this test process.
+        let first = (usize::MAX - 0x101) as HWND;
+        let second = (usize::MAX - 0x102) as HWND;
+
+        remember_title_proc(first, 0x1111);
+        remember_title_proc(second, 0x2222);
+
+        assert_eq!(title_proc(second), Some(0x2222));
+        assert_eq!(title_proc(first), Some(0x1111));
+        assert_eq!(title_proc(first), Some(0x1111));
+
+        assert_eq!(forget_title_proc(first), Some(0x1111));
+        assert_eq!(title_proc(first), None);
+        assert_eq!(title_proc(second), Some(0x2222));
+        assert_eq!(forget_title_proc(second), Some(0x2222));
     }
 }

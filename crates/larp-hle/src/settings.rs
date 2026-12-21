@@ -803,7 +803,24 @@ pub fn console_from_command_line(given: bool) {
 
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    SAVE_COUNT.with(|count| count.set(count.get() + 1));
     save_ini_with(path, text, |temp, destination| std::fs::rename(temp, destination))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SAVE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_save_count() {
+    SAVE_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn save_count() -> usize {
+    SAVE_COUNT.with(std::cell::Cell::get)
 }
 
 /// Publishes a complete INI file using the caller's replacement or first-save policy.

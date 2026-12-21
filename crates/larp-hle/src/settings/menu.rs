@@ -210,18 +210,28 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
-/// A value of the menu's own file set (`None`: taken out) and the file written.
-pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+/// Several values of the menu's own file set (`None`: taken out), written together.
+pub(super) fn set_values<'a>(
+    s: &mut State,
+    updates: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) {
     let mut v = values(s);
-    match to {
-        Some(to) => v.insert(key.to_owned(), to.to_owned()),
-        None => v.remove(key),
-    };
+    for (key, to) in updates {
+        match to {
+            Some(to) => v.insert(key.to_owned(), to.to_owned()),
+            None => v.remove(key),
+        };
+    }
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
         println!("settings       menu: menu file not written ({e})");
     }
+}
+
+/// A value of the menu's own file set (`None`: taken out) and the file written.
+pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+    set_values(s, std::iter::once((key, to)));
 }
 
 /// Whether the classic panel is shown: only when the menu file asks for it.
@@ -962,23 +972,17 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
-/// The file's value of option `o` becomes `to`: written to the file at
-/// once, and given to the title at once or at the next start.
-pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    if opt.wanted == to {
-        return;
-    }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
+fn stage_opt_change(
+    opt: &mut super::Opt,
+    file: &mut super::file::File,
+    live: bool,
+    to: Pick,
+) -> String {
+    let def = opt.def;
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
-    let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    file.set(def.key, text, def.page);
+    match opt.when(live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -1000,12 +1004,57 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             .to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
+    }
+}
+
+/// Applies several option changes and writes the settings file once.
+pub(super) fn change_many(
+    s: &mut State,
+    changes: impl IntoIterator<Item = (usize, Pick)>,
+) -> usize {
+    let live = s.live;
+    let changes = changes.into_iter();
+    let mut changed = Vec::with_capacity(changes.size_hint().0);
+    for (o, to) in changes {
+        let opt = &mut s.opts[o];
+        if opt.wanted == to {
+            continue;
+        }
+        let (was, key) = (opt.text(opt.wanted), opt.def.key);
+        let when = stage_opt_change(opt, &mut s.file, live, to);
+        changed.push((key, was, opt.text(to), when));
+    }
+    if changed.is_empty() {
+        return 0;
+    }
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+    for (key, was, now, when) in &changed {
+        println!("settings       menu: {key} {was} -> {now}, {when}; {saved}");
+    }
+    changed.len()
+}
+
+/// The file's value of option `o` becomes `to`: written once and applied
+/// to the title now or at its next start.
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    let opt = &s.opts[o];
+    if opt.wanted == to {
+        return;
+    }
+    let was = opt.text(opt.wanted);
+    let key = opt.def.key;
+    let live = s.live;
+    let when = stage_opt_change(&mut s.opts[o], &mut s.file, live, to);
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
+        "settings       menu: {key} {was} -> {}, {when}; {saved}",
+        s.opts[o].text(to)
     );
 }
 
@@ -1802,5 +1851,91 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+}
+
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn test_state(dir: &std::path::Path) -> State {
+        std::fs::create_dir_all(dir).expect("create settings batch test directory");
+        let path = dir.join("settings.ini");
+        let defaults = super::super::file::default_text();
+        std::fs::write(&path, &defaults).expect("write default settings for batch test");
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        State {
+            path,
+            file: super::super::file::File::parse(&defaults),
+            opts,
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn batched_menu_and_setting_changes_each_write_once() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is before the Unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "larp-settings-batch-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut s = test_state(&dir);
+
+        super::super::reset_save_count();
+        set_values(
+            &mut s,
+            [
+                ("backup_a", Some("default")),
+                ("backup_b", Some("high")),
+                ("backup", Some("1")),
+            ],
+        );
+        assert_eq!(super::super::save_count(), 1);
+        assert_eq!(value(&s, "backup_a").as_deref(), Some("default"));
+        assert_eq!(value(&s, "backup_b").as_deref(), Some("high"));
+        let menu_text = std::fs::read_to_string(super::super::menu_path(&s.path))
+            .expect("read batched menu settings");
+        assert!(menu_text.contains("backup_a = default"));
+
+        super::super::reset_save_count();
+        set_values(&mut s, [("backup_a", None), ("backup_b", None), ("backup", None)]);
+        assert_eq!(super::super::save_count(), 1);
+        assert_eq!(value(&s, "backup_a"), None);
+
+        let index = s
+            .opts
+            .iter()
+            .position(|o| o.def.key == "object_detail_distance")
+            .expect("object_detail_distance setting is registered");
+        let pick = super::super::parse(s.opts[index].def, "0.5")
+            .expect("0.5 is a supported object detail distance");
+        super::super::reset_save_count();
+        assert_eq!(change_many(&mut s, [(index, pick)]), 1);
+        assert_eq!(super::super::save_count(), 1);
+        assert_eq!(s.opts[index].wanted, pick);
+        let settings_text = std::fs::read_to_string(&s.path).expect("read batched game settings");
+        assert!(settings_text.contains("object_detail_distance = 0.5"));
+
+        super::super::reset_save_count();
+        assert_eq!(change_many(&mut s, [(index, pick)]), 0);
+        assert_eq!(super::super::save_count(), 0);
+        std::fs::remove_dir_all(&dir).expect("remove settings batch test directory");
     }
 }

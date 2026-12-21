@@ -569,20 +569,32 @@ pub(super) fn apply_performance_preset(s: &mut State) {
     }
 
     if !had_backup {
-        for &(index, key, _) in &targets {
-            let opt = &s.opts[index];
-            let previous = opt.wanted.map_or_else(
-                || "default".to_owned(),
-                |i| opt.def.choices[i].text.to_owned(),
-            );
-            menu::set_value(s, &performance_backup_key(key), Some(&previous));
-        }
-        menu::set_value(s, PERFORMANCE_BACKUP_MARKER, Some("1"));
+        let backups: Vec<(String, String)> = targets
+            .iter()
+            .map(|&(index, key, _)| {
+                let opt = &s.opts[index];
+                let previous = opt.wanted.map_or_else(
+                    || "default".to_owned(),
+                    |i| opt.def.choices[i].text.to_owned(),
+                );
+                (performance_backup_key(key), previous)
+            })
+            .collect();
+        menu::set_values(
+            s,
+            backups
+                .iter()
+                .map(|(key, value)| (key.as_str(), Some(value.as_str())))
+                .chain(std::iter::once((PERFORMANCE_BACKUP_MARKER, Some("1")))),
+        );
     }
 
-    for (index, _, value) in targets {
-        menu::change(s, index, value);
-    }
+    menu::change_many(
+        s,
+        targets
+            .into_iter()
+            .map(|(index, _, value)| (index, value)),
+    );
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.applied").to_owned());
 }
 
@@ -602,13 +614,18 @@ pub(super) fn restore_performance_preset(s: &mut State) {
         })
         .collect();
 
-    for (index, value) in previous {
-        menu::change(s, index, value);
-    }
-    for &(key, _) in PERFORMANCE_SETTINGS {
-        menu::set_value(s, &performance_backup_key(key), None);
-    }
-    menu::set_value(s, PERFORMANCE_BACKUP_MARKER, None);
+    menu::change_many(s, previous);
+    let clear_keys: Vec<String> = PERFORMANCE_SETTINGS
+        .iter()
+        .map(|&(key, _)| performance_backup_key(key))
+        .collect();
+    menu::set_values(
+        s,
+        clear_keys
+            .iter()
+            .map(|key| (key.as_str(), None))
+            .chain(std::iter::once((PERFORMANCE_BACKUP_MARKER, None))),
+    );
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
 }
 
@@ -1403,4 +1420,82 @@ mod tests {
         assert!(is_fixed);
         assert_eq!(shown, "streamline");
     }
+
+    fn batch_test_state(dir: &std::path::Path) -> State {
+        std::fs::create_dir_all(dir).expect("create performance preset test directory");
+        let path = dir.join("settings.ini");
+        let defaults = super::super::file::default_text();
+        std::fs::write(&path, &defaults).expect("write default settings for performance preset test");
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| {
+                let mut test_def = *def;
+                test_def.when = larp_game::settings::When::Start("batch persistence test");
+                let def = Box::leak(Box::new(test_def));
+                super::super::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                }
+            })
+            .collect();
+        State {
+            path,
+            file: super::super::file::File::parse(&defaults),
+            opts,
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn performance_preset_batches_persistence() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is before the Unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "larp-performance-preset-batch-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut s = batch_test_state(&dir);
+
+        super::super::reset_save_count();
+        apply_performance_preset(&mut s);
+        assert_eq!(
+            super::super::save_count(),
+            2,
+            "applying the preset writes settings.ini and menu_style.ini once each"
+        );
+        assert!(performance_backup_available(&s));
+        let applied = std::fs::read_to_string(&s.path).expect("read applied performance settings");
+        assert!(applied.contains("upscaler_mode = ultra performance"));
+        assert!(applied.contains("texture_detail = 2 levels down"));
+        let menu = std::fs::read_to_string(super::super::menu_path(&s.path))
+            .expect("read saved performance preset backup");
+        assert!(menu.contains("performance_preset_backup = 1"));
+
+        super::super::reset_save_count();
+        restore_performance_preset(&mut s);
+        assert_eq!(
+            super::super::save_count(),
+            2,
+            "restoring the preset writes settings.ini and menu_style.ini once each"
+        );
+        assert!(!performance_backup_available(&s));
+        let restored = std::fs::read_to_string(&s.path).expect("read restored performance settings");
+        assert!(restored.contains("upscaler_mode = default"));
+        assert!(restored.contains("texture_detail = default"));
+        let menu = std::fs::read_to_string(super::super::menu_path(&s.path))
+            .expect("read cleared performance preset backup");
+        assert!(!menu.contains("performance_preset_backup"));
+
+        std::fs::remove_dir_all(&dir).expect("remove performance preset test directory");
+    }
+
 }
