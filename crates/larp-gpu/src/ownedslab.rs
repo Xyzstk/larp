@@ -130,11 +130,13 @@ fn may_grow(live: u64, kept: u64, size: u64) -> bool {
             .saturating_add(SLACK)
 }
 
-/// The heap placed in now, and its next free offset.
+/// The heap placed in now, its next free offset, and whether a previous
+/// idle sweep already saw it drained (hysteresis against 1 s churn).
 struct Now<H> {
     heap: H,
     next: u64,
     book: Arc<Book>,
+    drained_once: bool,
 }
 
 /// The heaps copies are placed in, of `H` (a host heap; a stand-in in the
@@ -152,6 +154,7 @@ impl<H: Clone> Slabs<H> {
         let n = self.now.as_mut()?;
         let (at, end) = fit(n.next, bytes)?;
         n.next = end;
+        n.drained_once = false;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: n.book.clone(),
@@ -256,6 +259,7 @@ fn place_in_with<H: Clone>(
         heap,
         next: 0,
         book: Arc::new(Book { counts }),
+        drained_once: false,
     });
     let result = s.try_fit(bytes);
     drop(s);
@@ -276,31 +280,42 @@ fn place_in<H: Clone>(
     place_in_with(slabs, size, || true, make)
 }
 
-/// Detaches the current heap of `slabs` if no live copy still references it,
-/// returning it so the caller can drop or retire it strictly outside the mutex.
-/// Skips if the mutex is currently held by a recording thread.
+/// Detaches the current heap of `slabs` once no live copy references it,
+/// returning it so the caller can drop or retire it strictly outside the
+/// mutex. A drained slab that still has room for at least one [`ALIGN`]
+/// placement is retained for one grace sweep (detached on the second
+/// consecutive idle sweep) to avoid creating and zeroing a fresh 16 MiB heap
+/// on every ~1 s `host::sweep` when small copies come and go. An exhausted
+/// slab (`fit(next, ALIGN).is_none()`) can never be reused and is detached on
+/// the first idle sweep. Skips if the mutex is currently held by a recording
+/// thread.
 fn take_drained<H>(slabs: &Mutex<Slabs<H>>) -> Option<H> {
     let mut s = match slabs.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
-    if s.now
-        .as_ref()
-        .is_some_and(|n| Arc::strong_count(&n.book) == 1)
-    {
-        s.now.take().map(|Now { heap, book, .. }| {
-            drop(book);
-            heap
-        })
-    } else {
-        None
+    let Some(n) = s.now.as_mut() else {
+        return None;
+    };
+    if Arc::strong_count(&n.book) != 1 {
+        n.drained_once = false;
+        return None;
     }
+    if fit(n.next, ALIGN).is_some() && !n.drained_once {
+        n.drained_once = true;
+        return None;
+    }
+    s.now.take().map(|Now { heap, book, .. }| {
+        drop(book);
+        heap
+    })
 }
 
-/// Releases any drained current slab heap whose copies have all been dropped,
-/// handing the COM heap release to the background retirement thread so
-/// `host::sweep` never blocks submission on a 16 MiB kernel heap destruction.
+/// Releases any drained current slab heap that is either exhausted or has
+/// stayed idle across two consecutive sweeps, handing the COM heap release to
+/// the background retirement thread so `host::sweep` never blocks submission
+/// on a 16 MiB kernel heap destruction.
 pub(crate) fn trim_idle() {
     if let Some(heap) = take_drained(&DEFAULT_SLABS) {
         crate::host::retire_release(HEAP as usize, heap);
@@ -1432,13 +1447,103 @@ mod tests {
             assert!(take_drained(&slabs).is_none());
         }
 
-        // Once uncontended, take_drained detaches the drained slab so the caller drops it off-lock.
+        // First uncontended drained sweep retains the slab (one-sweep hysteresis).
+        assert!(take_drained(&slabs).is_none());
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // Second consecutive drained sweep detaches the slab so the caller drops it off-lock.
         let detached = take_drained(&slabs);
         assert!(detached.is_some());
         assert_eq!(c.kept.load(Relaxed), 0);
         drop(detached);
         assert!(dropped.load(Relaxed) >= 1);
         assert_eq!(unlocked.load(Relaxed), dropped.load(Relaxed));
+        assert!(take_drained(&slabs).is_none());
+    }
+
+    #[test]
+    fn take_drained_retains_for_one_sweep_and_resets_hysteresis_on_reuse() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let made = AtomicUsize::new(0);
+
+        let a = place_in(&slabs, ALIGN, || {
+            made.fetch_add(1, Relaxed);
+            Some(1)
+        })
+        .unwrap();
+        assert_eq!(made.load(Relaxed), 1);
+        drop(a);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // First drained sweep marks the slab idle once and retains it.
+        assert!(take_drained(&slabs).is_none());
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // Reusing the retained slab (even if released before the next sweep)
+        // resets the idle hysteresis without creating a replacement heap.
+        let b = place_in(&slabs, ALIGN, || {
+            made.fetch_add(1, Relaxed);
+            Some(2)
+        })
+        .unwrap();
+        assert_eq!((b.0, b.1), (1, ALIGN));
+        assert_eq!(made.load(Relaxed), 1);
+        drop(b);
+
+        // The next drained sweep sees a freshly drained slab, so it retains again.
+        assert!(take_drained(&slabs).is_none());
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // Only a second consecutive drained sweep without intervening reuse detaches it.
+        assert_eq!(take_drained(&slabs), Some(1));
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert!(take_drained(&slabs).is_none());
+    }
+
+    #[test]
+    fn take_drained_detaches_exhausted_slab_on_first_sweep() {
+        const ONE_MIB: u64 = 1024 * 1024;
+        let c = counts();
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
+            counts: c,
+            now: None,
+        }));
+        let made = AtomicUsize::new(0);
+
+        for i in 0..16 {
+            let placed = place_in(&slabs, ONE_MIB, || {
+                let id = made.fetch_add(1, Relaxed);
+                Some(DropProbe {
+                    id,
+                    drops: Arc::clone(&drops),
+                    slabs: Arc::downgrade(&slabs),
+                })
+            })
+            .unwrap();
+            assert_eq!(placed.0.id, 0);
+            assert_eq!(placed.1, i * ONE_MIB);
+            drop(placed);
+        }
+
+        assert_eq!(made.load(Relaxed), 1);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(slabs.lock().unwrap().now.as_ref().unwrap().next, HEAP);
+
+        // Exhausted slab (`next == HEAP`, `fit(next, ALIGN).is_none()`) cannot
+        // serve any future placement and must detach on the first idle sweep.
+        let detached = take_drained(&slabs);
+        assert!(detached.is_some());
+        assert_eq!(c.kept.load(Relaxed), 0);
+        let drops_before = drops.lock().unwrap()[0];
+        drop(detached);
+        assert_eq!(drops.lock().unwrap()[0], drops_before + 1);
         assert!(take_drained(&slabs).is_none());
     }
 }
