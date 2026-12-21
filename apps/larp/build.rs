@@ -73,8 +73,18 @@ mod shader_sources;
 #[path = "build_support/dxc_path.rs"]
 mod dxc_path;
 use shader_sources::source_files;
+#[path = "build_support/pgo.rs"]
+mod pgo;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(larp_pgo_generate)");
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").ok();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").ok();
+    let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+    if pgo::training_hook(target_os.as_deref(), target_env.as_deref(), flags.as_deref()) {
+        println!("cargo:rustc-cfg=larp_pgo_generate");
+    }
     println!("cargo:rerun-if-changed=build.rs");
     source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -211,17 +221,17 @@ fn compile(
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+#[path = "build_support/dxc_jobs.rs"]
+mod dxc_jobs;
+
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
-/// near 260 MB on the largest (3 MiB) source and near 110 MB on
-/// `191ecaed66eea3b1`, so the default four workers stay near 1 GB. (#249 is the
-/// driver's compiler at runtime, not dxc.)
+/// near 260 MB on the largest (3 MiB) source, so the default four workers
+/// stay near 1 GB. Cargo's budget can lower that limit, including -j1.
 fn parallel_jobs() -> usize {
-    if let Ok(val) = std::env::var("LARP_DXC_JOBS")
-        && let Ok(n) = val.trim().parse::<usize>()
-    {
-        return n.clamp(1, 16);
-    }
-    std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let cargo_jobs = std::env::var("NUM_JOBS").ok();
+    let override_jobs = std::env::var("LARP_DXC_JOBS").ok();
+    dxc_jobs::count(cores, cargo_jobs.as_deref(), override_jobs.as_deref())
 }
 
 /// The define of a replacement's build for an Intel card under Windows (`intel/`).
@@ -239,6 +249,7 @@ fn replacements() -> Vec<String> {
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
+    println!("cargo:rerun-if-env-changed=NUM_JOBS");
     // The compiler is an input too: a newer dxc can emit different DXIL, and
     // an output kept from the old one would never be rebuilt. The compiler's
     // file is watched (`dxc` finds the one a bare name has on the path, and

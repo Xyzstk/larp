@@ -664,6 +664,20 @@ fn main() -> Result<()> {
             }
             #[cfg(feature = "diagnostics")]
             larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(larp_tracy::flush));
+            #[cfg(larp_pgo_generate)]
+            if execute {
+                larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
+                    unsafe extern "C" {
+                        fn __llvm_profile_write_file() -> i32;
+                    }
+                    // SAFETY: build.rs emits this cfg only if Cargo passes
+                    // -Cprofile-generate, which links this LLVM runtime symbol.
+                    let status = unsafe { __llvm_profile_write_file() };
+                    if status != 0 {
+                        tracing::warn!(status, "PGO: could not write the training profile");
+                    }
+                }));
+            }
             let result = run::run(
                 &exe,
                 unimplemented,

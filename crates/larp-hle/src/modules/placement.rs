@@ -186,6 +186,23 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
 /// lowest-numbered domain is picked when it can provide all console
 /// processors; otherwise the union is kept.
 fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64 {
+    // Default mode takes the union; neither order nor duplicate records matter.
+    if !one_domain {
+        let mut largest = 0;
+        let mut union = 0;
+        for &(size, mask) in caches {
+            let eligible = mask & fast;
+            if eligible == 0 || size < largest {
+                continue;
+            }
+            if size > largest {
+                largest = size;
+                union = 0;
+            }
+            union |= eligible;
+        }
+        return union;
+    }
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
@@ -202,8 +219,7 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if one_domain
-        && masks.len() > 1
+    if masks.len() > 1
         && let Some(mask) = masks
             .iter()
             .copied()
@@ -1149,6 +1165,13 @@ mod tests {
         assert_eq!(preload(&cores[..1], &[a, b]), (0, 0));
         assert_eq!(preload(&[(0, FIRST | SECOND)], &[a, b]), (0, 0));
         assert_eq!(preload(&[(0, FIRST), (0, SECOND), (0, 1)], &[a, b]), (0, 0));
+    }
+
+    #[test]
+    fn fast_mode_unions_only_eligible_largest_domains() {
+        let caches = [(32, 0x03), (64, 0x1c), (128, 0xc0), (64, 0x70), (64, 0x1c)];
+        assert_eq!(largest_cache_mask(&caches, 0x3f, false), 0x3c);
+        assert_eq!(largest_cache_mask(&caches, 0, false), 0);
     }
 
     #[test]
