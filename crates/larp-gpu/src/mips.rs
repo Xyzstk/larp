@@ -1991,6 +1991,13 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
     })
 }
 
+// A smaller first index requests finer levels. Never publish a hole in
+// place of a complete coarser chain. A later change may still cover the
+// gap or drop the fine levels, so keep the title's requested target.
+fn keep_previous_chain(previous: Option<u32>, first: u32, complete: bool) -> bool {
+    !complete && previous.is_some_and(|old| first < old)
+}
+
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
@@ -2104,6 +2111,13 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 });
             }
         }
+    }
+    let previous = r.shown.as_ref().filter(|_| r.shown_whole).map(|(first, ..)| *first);
+    if keep_previous_chain(previous, c.first, whole) {
+        // The upload queue owns its references. Release our last hold
+        // outside MIPS just as the store does for an evicted texture.
+        store.deferred.push(hosted);
+        return;
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
@@ -4797,6 +4811,69 @@ mod upload_image_tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn incomplete_upgrade_preserves_the_store_hold_and_defers_the_unused_texture() {
+        let key = [3, 0, 0, 0, 256, 0, 256, 0x2_0001, 28, 1, 0, 0, 0, 0];
+        let old = Hosted::with_drop_probe(|| {});
+        let old_shape = crate::texevents::handle_shape(&key, 1).expect("coarse chain");
+        let name = Name { path: 1, index: 3, first: 1 };
+        let mut store = Store::default();
+        assert!(store.enter(name, key, &old, None));
+        let mut r = Record {
+            range: Range {
+                kind: Kind::Whole, texinfo: 0, class: 0, desc: key, first: 1, size: 0,
+                cpu_read: false, shifted: false, content: None,
+            },
+            key,
+            shown: Some((1, old_shape, old.clone())),
+            shown_name: Some(name),
+            shown_whole: true,
+            shown_hashes: None,
+            target: 0,
+            changes: VecDeque::new(),
+            next_change: 2,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        };
+        let candidate = Hosted::with_drop_probe(|| {});
+        let weak = Arc::downgrade(&candidate);
+        r.changes.push_back(Change {
+            id: 1, first: 0, new: (0, 1),
+            shape: Some(crate::texevents::handle_shape(&key, 0).expect("full layout")),
+            hosted: Some(candidate), open: 0, issued: true, done: DonePieces::new(0..1, 1),
+            name: None, found: false, found_hashes: None, hashes: Hashes::new(),
+        });
+        advance(&mut store, HANDLE | 0xffe9 << 24 | 1, &mut r);
+        assert!(r.changes.is_empty());
+        assert_eq!(r.target, 0);
+        assert!(r.shown_whole);
+        assert_eq!(r.shown_name, Some(name));
+        assert!(Arc::ptr_eq(&r.shown.as_ref().expect("still shown").2, &old));
+        assert_eq!(store.by_name[&name].users, 1);
+        assert!(weak.upgrade().is_some());
+        store.deferred.clear();
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn an_incomplete_upgrade_keeps_a_complete_mip_chain() {
+        for slices in [2, 40] {
+            let mut done = DonePieces::new(0..2, slices);
+            done.extend((0..2).flat_map(|l| (0..slices).map(move |s| (l, s))).skip(1).collect());
+            let complete = done.missing(0..2, slices) == 0;
+            assert!(keep_previous_chain(Some(2), 0, complete));
+            assert!(!keep_previous_chain(None, 0, complete));
+            assert!(!keep_previous_chain(Some(2), 3, complete));
+            assert!(!keep_previous_chain(Some(2), 2, complete));
+            done.extend(vec![(0, 0)]);
+            assert!(!keep_previous_chain(Some(2), 0, done.missing(0..2, slices) == 0));
+        }
+        // A missing intermediate level can also invalidate a later upgrade
+        // even if all of that later change's incoming pieces landed.
+        assert!(keep_previous_chain(Some(3), 1, false));
+    }
 
     #[test]
     fn piece_coverage_matches_the_level_slice_grid_across_reads() {
