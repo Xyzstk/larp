@@ -59,9 +59,10 @@
 //   its descriptor table s5 +0x40 (0x38); readfirstlane 0x5C), the word _702 the path picks from
 //   cb +0x2C4 (s28 or s29 by s66 = (s13 == 1), 0x2D0, 0x308-0x374; readfirstlane 0x398) and the
 //   mask _742 (0xC5 or 0xD5 by s12 = (s13 == 2), 0x2DC-0x304, 0x390, 0x430; readfirstlane 0x46C).
-//   Of the three left, two are the title's: the loops after the paths that add each bin's count of
-//   lanes once a wave (WaveReadLaneFirst of the lane's bin, WaveActiveSum, WaveActiveBallot; console
-//   0xB7F0-0xB8FC and 0xB950-0xBA5C) pass data between lanes. The third, the translation's lane id
+//   Of the three left, two are the title's: the per-bin atomic counts at the end (originally
+//   WaveReadLaneFirst/WaveActiveSum/WaveActiveBallot loops; console 0xB7F0-0xB8FC and 0xB950-0xBA5C)
+//   are grouped with WaveMatch + countbits from each bin's lowest matching lane to pass counts
+//   between lanes. The third, the translation's lane id
 //   _165 from the first lane's thread index (the console compares its v0 at 0x6C), has a thread id
 //   for its root and stays;
 // - the translation's exact float forms are the host's plain form where the listing shows the two give the
@@ -1858,10 +1859,7 @@ void comp_main()
                                                         uint _16110 = asuint(_16107.x);
                                                         uint _16120 = min((_213 + _16110), NULL_SLOT);
                                                         uint _16125 = min((asuint(_16107.y) + (_16066 & 65535u)), 2147483584u) >> 2u;
-                                                        uint _16127 = rt_pool.Load(rq1_tri + 12u);
-                                                        uint _16130 = rt_pool.Load(rq1_tri + 12u + 4u);
-                                                        uint _16133 = rt_pool.Load(rq1_tri + 12u + 8u);
-                                                        float3 _16135 = asfloat(uint3(_16127, _16130, _16133));
+                                                        float3 _16135 = asfloat(rt_pool.Load3(rq1_tri + 12u));
                                                         float _16136 = _16135.x;
                                                         float _16138 = _16135.y;
                                                         float _16140 = _16135.z;
@@ -1871,10 +1869,7 @@ void comp_main()
                                                         uint _16159 = asuint(_16156.x);
                                                         uint _16169 = min((_213 + _16159), NULL_SLOT);
                                                         uint _16174 = min((asuint(_16156.y) + (_16075 & 65535u)), 2147483584u) >> 2u;
-                                                        uint _16176 = rt_pool.Load(rq1_tri + 0u);
-                                                        uint _16179 = rt_pool.Load(rq1_tri + 0u + 4u);
-                                                        uint _16182 = rt_pool.Load(rq1_tri + 0u + 8u);
-                                                        float3 _16184 = asfloat(uint3(_16176, _16179, _16182));
+                                                        float3 _16184 = asfloat(rt_pool.Load3(rq1_tri + 0u));
                                                         float _16185 = _16184.x;
                                                         float _16187 = _16184.y;
                                                         float _16189 = _16184.z;
@@ -4672,10 +4667,7 @@ void comp_main()
                                                                 uint _23755 = asuint(_23752.x);
                                                                 uint _23765 = min((_213 + _23755), NULL_SLOT);
                                                                 uint _23770 = min((asuint(_23752.y) + (_23718 & 65535u)), 2147483584u) >> 2u;
-                                                                uint _23772 = rt_pool.Load(rq25_tri + 12u);
-                                                                uint _23775 = rt_pool.Load(rq25_tri + 12u + 4u);
-                                                                uint _23778 = rt_pool.Load(rq25_tri + 12u + 8u);
-                                                                float3 _23780 = asfloat(uint3(_23772, _23775, _23778));
+                                                                float3 _23780 = asfloat(rt_pool.Load3(rq25_tri + 12u));
                                                                 float _23781 = _23780.x;
                                                                 float _23783 = _23780.y;
                                                                 float _23785 = _23780.z;
@@ -4686,10 +4678,7 @@ void comp_main()
                                                                 uint _23812 = asuint(_23809.x);
                                                                 uint _23822 = min((_213 + _23812), NULL_SLOT);
                                                                 uint _23827 = min((asuint(_23809.y) + (_23727 & 65535u)), 2147483584u) >> 2u;
-                                                                uint _23829 = rt_pool.Load(rq25_tri + 0u);
-                                                                uint _23832 = rt_pool.Load(rq25_tri + 0u + 4u);
-                                                                uint _23835 = rt_pool.Load(rq25_tri + 0u + 8u);
-                                                                float3 _23837 = asfloat(uint3(_23829, _23832, _23835));
+                                                                float3 _23837 = asfloat(rt_pool.Load3(rq25_tri + 0u));
                                                                 float _23838 = _23837.x;
                                                                 float _23840 = _23837.y;
                                                                 float _23842 = _23837.z;
@@ -6523,10 +6512,7 @@ void comp_main()
                                                         uint _4517 = asuint(_4514.x);
                                                         uint _4527 = min((_213 + _4517), NULL_SLOT);
                                                         uint _4532 = min((asuint(_4514.y) + (_4473 & 65535u)), 2147483584u) >> 2u;
-                                                        uint _4534 = rt_pool.Load(rq3_tri + 12u);
-                                                        uint _4537 = rt_pool.Load(rq3_tri + 12u + 4u);
-                                                        uint _4540 = rt_pool.Load(rq3_tri + 12u + 8u);
-                                                        float3 _4542 = asfloat(uint3(_4534, _4537, _4540));
+                                                        float3 _4542 = asfloat(rt_pool.Load3(rq3_tri + 12u));
                                                         float _4543 = _4542.x;
                                                         float _4545 = _4542.y;
                                                         float _4547 = _4542.z;
@@ -6536,10 +6522,7 @@ void comp_main()
                                                         uint _4566 = asuint(_4563.x);
                                                         uint _4576 = min((_213 + _4566), NULL_SLOT);
                                                         uint _4581 = min((asuint(_4563.y) + (_4482 & 65535u)), 2147483584u) >> 2u;
-                                                        uint _4583 = rt_pool.Load(rq3_tri + 0u);
-                                                        uint _4586 = rt_pool.Load(rq3_tri + 0u + 4u);
-                                                        uint _4589 = rt_pool.Load(rq3_tri + 0u + 8u);
-                                                        float3 _4591 = asfloat(uint3(_4583, _4586, _4589));
+                                                        float3 _4591 = asfloat(rt_pool.Load3(rq3_tri + 0u));
                                                         float _4592 = _4591.x;
                                                         float _4594 = _4591.y;
                                                         float _4596 = _4591.z;
@@ -9243,10 +9226,7 @@ void comp_main()
                                                                 uint _11838 = asuint(_11835.x);
                                                                 uint _11848 = min((_213 + _11838), NULL_SLOT);
                                                                 uint _11853 = min((asuint(_11835.y) + (_11794 & 65535u)), 2147483584u) >> 2u;
-                                                                uint _11855 = rt_pool.Load(rq46_tri + 12u);
-                                                                uint _11858 = rt_pool.Load(rq46_tri + 12u + 4u);
-                                                                uint _11861 = rt_pool.Load(rq46_tri + 12u + 8u);
-                                                                float3 _11863 = asfloat(uint3(_11855, _11858, _11861));
+                                                                float3 _11863 = asfloat(rt_pool.Load3(rq46_tri + 12u));
                                                                 float _11864 = _11863.x;
                                                                 float _11866 = _11863.y;
                                                                 float _11868 = _11863.z;
@@ -9256,10 +9236,7 @@ void comp_main()
                                                                 uint _11887 = asuint(_11884.x);
                                                                 uint _11897 = min((_213 + _11887), NULL_SLOT);
                                                                 uint _11902 = min((asuint(_11884.y) + (_11803 & 65535u)), 2147483584u) >> 2u;
-                                                                uint _11904 = rt_pool.Load(rq46_tri + 0u);
-                                                                uint _11907 = rt_pool.Load(rq46_tri + 0u + 4u);
-                                                                uint _11910 = rt_pool.Load(rq46_tri + 0u + 8u);
-                                                                float3 _11912 = asfloat(uint3(_11904, _11907, _11910));
+                                                                float3 _11912 = asfloat(rt_pool.Load3(rq46_tri + 0u));
                                                                 float _11913 = _11912.x;
                                                                 float _11915 = _11912.y;
                                                                 float _11917 = _11912.z;
@@ -11971,93 +11948,25 @@ void comp_main()
         _29450 = 65535u;
         _29451 = 65535u;
     }
-    uint _29460;
-    uint _29457 = 0u;
-    uint _29459 = 1u;
-    bool _29461;
-    for (;;)
+    uint mask352 = WaveMatch(_29451).x;
+    if (_29451 != 65535u && WaveGetLaneIndex() == firstbitlow(mask352))
     {
-        _29461 = 0u != _29459;
-        if (_29461)
-        {
-            uint _29462 = WaveReadLaneFirst(_29451);
-            bool _29463 = 65535u != _29451;
-            bool _29464 = _29462 == _29451;
-            if (!(_29463 ? (!_29464) : true))
-            {
-                bool _29467 = _29463 && _29464;
-                uint _29469 = WaveActiveSum(uint(_29467));
-                if (firstbitlow(WaveActiveBallot(_29467).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _29492;
-                    uint tl_171_352 = _50.Load<uint>(((((_171 + 352u) >> 5u) << 2u) >> 2u) * 4 + 0);
-                    uint s_171_352 = min(tl_171_352, NULL_SLOT);
-                    RWByteAddressBuffer h_uav_raw_171_352 = heap_uav_raw(s_171_352);
-                    uint sh_171_352 = view_shifts.Load<uint>(min(s_171_352, 2097151u) * 4);
-                    h_uav_raw_171_352.InterlockedAdd(shifted_by(sh_171_352, (min((_29462 * 4u), 2147483584u) >> 2u) * 4 + 0), _29469, _29492);
-                }
-            }
-            _29460 = 1u ^ uint(_29464);
-        }
-        else
-        {
-            _29460 = 0u;
-        }
-        uint _29458 = _29457 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _29460).x) != 0u) && (_29458 < 4096u))
-        {
-            _29457 = _29458;
-            _29459 = _29460;
-            continue;
-        }
-        else
-        {
-            break;
-        }
+        uint _29492;
+        uint tl_171_352 = _50.Load<uint>(((((_171 + 352u) >> 5u) << 2u) >> 2u) * 4 + 0);
+        uint s_171_352 = min(tl_171_352, NULL_SLOT);
+        RWByteAddressBuffer h_uav_raw_171_352 = heap_uav_raw(s_171_352);
+        uint sh_171_352 = view_shifts.Load<uint>(min(s_171_352, 2097151u) * 4);
+        h_uav_raw_171_352.InterlockedAdd(shifted_by(sh_171_352, (min((_29451 * 4u), 2147483584u) >> 2u) * 4 + 0), countbits(mask352), _29492);
     }
-    uint _29510;
-    uint _29507 = 0u;
-    uint _29509 = 1u;
-    bool _29511;
-    for (;;)
+    uint mask480 = WaveMatch(_29450).x;
+    if (_29450 != 65535u && WaveGetLaneIndex() == firstbitlow(mask480))
     {
-        _29511 = 0u != _29509;
-        if (_29511)
-        {
-            uint _29512 = WaveReadLaneFirst(_29450);
-            bool _29513 = 65535u != _29450;
-            bool _29514 = _29512 == _29450;
-            if (!(_29513 ? (!_29514) : true))
-            {
-                bool _29517 = _29513 && _29514;
-                uint _29519 = WaveActiveSum(uint(_29517));
-                if (firstbitlow(WaveActiveBallot(_29517).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _29542;
-                    uint tl_171_480 = _50.Load<uint>(((((_171 + 480u) >> 5u) << 2u) >> 2u) * 4 + 0);
-                    uint s_171_480 = min(tl_171_480, NULL_SLOT);
-                    RWByteAddressBuffer h_uav_raw_171_480 = heap_uav_raw(s_171_480);
-                    uint sh_171_480 = view_shifts.Load<uint>(min(s_171_480, 2097151u) * 4);
-                    h_uav_raw_171_480.InterlockedAdd(shifted_by(sh_171_480, (min((_29512 * 4u), 2147483584u) >> 2u) * 4 + 0), _29519, _29542);
-                }
-            }
-            _29510 = 1u ^ uint(_29514);
-        }
-        else
-        {
-            _29510 = 0u;
-        }
-        uint _29508 = _29507 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _29510).x) != 0u) && (_29508 < 4096u))
-        {
-            _29507 = _29508;
-            _29509 = _29510;
-            continue;
-        }
-        else
-        {
-            break;
-        }
+        uint _29542;
+        uint tl_171_480 = _50.Load<uint>(((((_171 + 480u) >> 5u) << 2u) >> 2u) * 4 + 0);
+        uint s_171_480 = min(tl_171_480, NULL_SLOT);
+        RWByteAddressBuffer h_uav_raw_171_480 = heap_uav_raw(s_171_480);
+        uint sh_171_480 = view_shifts.Load<uint>(min(s_171_480, 2097151u) * 4);
+        h_uav_raw_171_480.InterlockedAdd(shifted_by(sh_171_480, (min((_29450 * 4u), 2147483584u) >> 2u) * 4 + 0), countbits(mask480), _29542);
     }
 }
 

@@ -48,9 +48,10 @@
 //   group of 32, one wave), which the translation built from the first lane's index and kept only above bit 5 (0 in a
 //   group of 32); and the probe-list word _103, read at an index that is the same for the whole wave
 //   (`buffer_load_format_x` at 0x38, descriptor s[0:3], index v5 = s8 at 0x24) and taken into s6 by the console
-//   (`v_readfirstlane_b32` at 0x48). Stays: the first-lane read, the sum and the ballot of the loop at the end, the
-//   title's add of each bin's count once per wave (`v_readfirstlane_b32 s9, v16` at 0x4f90, the DPP sum after it,
-//   `buffer_atomic_add` from the first lane): the bin (_3652 here) differs between lanes.
+//   (`v_readfirstlane_b32` at 0x48). Stays: the cross-lane per-bin count at the end, the title's add
+//   of each bin's count once per wave (originally `v_readfirstlane_b32 s9, v16` at 0x4f90, the DPP
+//   sum after it, and `buffer_atomic_add` from the first lane; grouped here with WaveMatch +
+//   countbits from each bin's lowest matching lane): the bin (_3652 here) differs between lanes.
 // - Floats. Nothing changed: the translation handles NaN and infinity around no min, max or conversion here. What
 //   stays, and why: the select before each min and max (`v_min_f32` at 0x350, 0x2030, 0x2ac0, 0x3694, 0x409c;
 //   `v_max_f32` at 0x4558, 0x4610, 0x46cc, 0x476c) takes the console's sign of a zero where both operands are zero,
@@ -4100,46 +4101,13 @@ void comp_main()
     uint slot_T5_100 = table_lists.Load<uint>(((_79 + 256u) >> 5u) << 2u);
     uint view_T5_100 = min(slot_T5_100, NULL_SLOT);
     uint shift_T5_100 = view_shifts.Load<uint>((min((min(slot_T5_100, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
-    uint _3680;
-    uint _3677 = 0u;
-    uint _3679 = 1u;
-    bool _3681;
-    for (;;)
+    uint matches = WaveMatch(_3652).x;
+    if (_3652 != 65535u && WaveGetLaneIndex() == firstbitlow(matches))
     {
-        _3681 = 0u != _3679;
-        if (_3681)
-        {
-            uint _3682 = WaveReadLaneFirst(_3652);
-            bool _3683 = _3682 == _3652;
-            if (!(_3653 ? (!_3683) : true))
-            {
-                bool _3686 = _3653 && _3683;
-                uint _3688 = WaveActiveSum(uint(_3686));
-                if (firstbitlow(WaveActiveBallot(_3686).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _3700 = _3682 * 4u;
-                    uint _3714 = _3700 + shift_T5_100;
-                    uint _3723;
-                    heap_RWByteAddressBuffer(view_T5_100).InterlockedAdd((min(((_3714 < shift_T5_100) ? _3700 : _3714), 2147483584u) >> 2u) * 4 + 0, _3688, _3723);
-                }
-            }
-            _3680 = 1u ^ uint(_3683);
-        }
-        else
-        {
-            _3680 = 0u;
-        }
-        uint _3678 = _3677 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _3680).x) != 0u) && (_3678 < 4096u))
-        {
-            _3677 = _3678;
-            _3679 = _3680;
-            continue;
-        }
-        else
-        {
-            break;
-        }
+        uint _3700 = _3652 * 4u;
+        uint _3714 = _3700 + shift_T5_100;
+        uint _3723;
+        heap_RWByteAddressBuffer(view_T5_100).InterlockedAdd((min(((_3714 < shift_T5_100) ? _3700 : _3714), 2147483584u) >> 2u) * 4 + 0, countbits(matches), _3723);
     }
 }
 
