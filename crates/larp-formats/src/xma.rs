@@ -11,6 +11,7 @@
 //! under GPL-3.0-or-later) restricted to what XMA needs: at most two
 //! channels, four subframe sizes (512 down to 128), no LFE channel.
 
+mod pcm;
 mod tables;
 
 use std::sync::OnceLock;
@@ -1115,20 +1116,11 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        out.reserve(FRAME_SAMPLES * self.channels);
-        if self.channels == 2 {
-            for (&l, &r) in self.ch[0].out[..FRAME_SAMPLES]
-                .iter()
-                .zip(&self.ch[1].out[..FRAME_SAMPLES])
-            {
-                out.push(to_i16(l));
-                out.push(to_i16(r));
-            }
-        } else {
-            for &s in &self.ch[0].out[..FRAME_SAMPLES] {
-                out.push(to_i16(s));
-            }
-        }
+        pcm::append(
+            &self.ch[0].out[..FRAME_SAMPLES],
+            (self.channels == 2).then_some(&self.ch[1].out[..FRAME_SAMPLES]),
+            out,
+        );
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
@@ -1177,11 +1169,12 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
-        for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        let half = FRAME_SAMPLES / 2;
+        pcm::append(
+            &self.ch[0].out[..half],
+            (self.channels == 2).then_some(&self.ch[1].out[..half]),
+            out,
+        );
         self.reset();
     }
 
