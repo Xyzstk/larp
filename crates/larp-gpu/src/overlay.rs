@@ -366,7 +366,8 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
     s
 }
 
-/// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom.
+/// A panel drawn in rows from top to bottom. Painted panels can supply
+/// RGBA alone, leaving the RGB vector empty.
 pub(crate) struct Picture {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -602,6 +603,27 @@ fn half(v: f32) -> u16 {
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
+    // SAFETY: the caller provides full writable rows for this picture and texel.
+    unsafe {
+        if picture.pixels.is_empty() && let Some(rgba) = &picture.rgba {
+            encode_rows(picture, rgba, texel, to, pitch);
+        } else {
+            encode_rows(picture, &picture.pixels, texel, to, pitch);
+        }
+    }
+}
+
+/// Encodes RGB or RGBA rows as opaque texels for the solid copy path.
+///
+/// # Safety
+/// Same destination requirements as [`encode`].
+unsafe fn encode_rows<const N: usize>(
+    picture: &Picture,
+    pixels: &[[u8; N]],
+    texel: Texel,
+    to: *mut u8,
+    pitch: usize,
+) {
     // Each input channel is a byte. Convert its 256 possible values only once.
     static LINEAR: std::sync::LazyLock<[u16; 256]> = std::sync::LazyLock::new(|| {
         std::array::from_fn(|i| {
@@ -610,10 +632,11 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
         })
     });
     for y in 0..picture.height as usize {
-        let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
+        let row = &pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
-        for (x, &[r, g, b]) in row.iter().enumerate() {
+        for (x, pixel) in row.iter().enumerate() {
+            let [r, g, b] = [pixel[0], pixel[1], pixel[2]];
             // SAFETY: as above; `x` is below the width.
             unsafe {
                 match texel {
@@ -1055,12 +1078,9 @@ mod copy {
             if width == 0 || height == 0 || pixels.len() != width.checked_mul(height)? as usize {
                 return None;
             }
-            let rgb = if o.mode == Mode::Blend {
-                Vec::new()
-            } else {
-                pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect()
-            };
-            Some((Picture { width, height, pixels: rgb, rgba: Some(pixels) }, 0))
+            // Both paths can use the painter's RGBA rows directly. Keep
+            // alpha through resampling and discard it only for solid output.
+            Some((Picture { width, height, pixels: Vec::new(), rgba: Some(pixels) }, 0))
         };
         let (picture, inset) = match &*job.content {
             Content::Panel(panel) => {
@@ -1615,6 +1635,25 @@ mod copy {
             let solid = render(&j).unwrap();
             assert_eq!(&solid.bytes[..4], &[5, 6, 7, 255]);
             assert_eq!(solid.pitch, 256);
+        }
+
+        /// cargo test -p larp-gpu --lib solid_panel_cost -- --ignored --nocapture
+        #[test]
+        #[ignore = "CPU microbenchmark"]
+        fn solid_panel_cost() {
+            let mut j = job();
+            j.output.mode = Mode::Solid;
+            j.content = Arc::new(Content::Painted(Arc::new(|_, _| {
+                Some((288, 192, vec![[5, 6, 7, 42]; 288 * 192]))
+            })));
+            for scale in [4096, 3072] {
+                j.output.squeeze = (scale, 4096);
+                let start = Instant::now();
+                for _ in 0..32 {
+                    std::hint::black_box(render(&j).unwrap());
+                }
+                eprintln!("scale={scale} 32 solid panels {:?}", start.elapsed());
+            }
         }
 
         fn target() -> Target {
@@ -2313,6 +2352,31 @@ mod tests {
 
     fn columns(row: &Row) -> Vec<u16> {
         row.spans.iter().map(|s| s.column).collect()
+    }
+
+    #[test]
+    fn solid_painted_rows_match_rgb_with_and_without_squeezing() {
+        use super::{Picture, Texel, encode, squeeze};
+        let rgba: Vec<_> = (0..35u8).map(|i| [i, 255 - i, i * 5, i * 7]).collect();
+        for (fx, fy) in [(1.0, 1.0), (0.7, 1.0), (1.0, 0.6), (0.7, 0.6)] {
+            let painted = squeeze(Picture { width: 7, height: 5, pixels: Vec::new(), rgba: Some(rgba.clone()) }, fx, fy);
+            let rgb = Picture {
+                width: painted.width,
+                height: painted.height,
+                pixels: painted.rgba.as_ref().unwrap().iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
+                rgba: None,
+            };
+            for texel in [Texel::Rgba8, Texel::Bgra8, Texel::Rgb10a2, Texel::Rgba16f] {
+                let pitch = rgb.width as usize * texel.bytes() + 7;
+                let encoded = |picture| {
+                    let mut out = vec![0xa5; 1 + pitch * rgb.height as usize];
+                    // SAFETY: both inputs have the same dimensions, with full writable rows after the prefix.
+                    unsafe { encode(picture, texel, out.as_mut_ptr().add(1), pitch) };
+                    out
+                };
+                assert_eq!(encoded(&painted), encoded(&rgb));
+            }
+        }
     }
 
     #[test]
