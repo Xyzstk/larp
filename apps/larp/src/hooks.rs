@@ -1891,7 +1891,7 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
     let chunks = unsafe { physical_chunks(map) };
-    larp_hle::streamed::placed(pager_windows(), &chunks);
+    larp_hle::streamed::placed_owned(pager_windows(), chunks);
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,

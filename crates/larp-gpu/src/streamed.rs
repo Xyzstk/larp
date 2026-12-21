@@ -215,6 +215,10 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
 #[cfg(feature = "diagnostics")]
 static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+fn retain_placed_chunks(chunks: &mut Vec<(usize, usize)>) {
+    chunks.retain(|&(title, size)| title != 0 && size != 0);
+}
+
 /// The title placed a resource whose physical chunks are `chunks`
 /// (address in window A as its map names it, bytes): each is final from
 /// now on, with a new generation, in place of any final range it overlaps.
@@ -240,7 +244,26 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[0].fetch_add(1, Relaxed);
-    let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
+    let chunks = chunks
+        .iter()
+        .copied()
+        .filter(|&(title, size)| title != 0 && size != 0)
+        .collect();
+    placed_filtered(windows, chunks);
+}
+
+/// Takes ownership of the caller's chunk list so filtering reuses its
+/// allocation. Prefer this when the caller already owns the physical chunks.
+pub fn placed_owned(windows: Windows, mut chunks: Vec<(usize, usize)>) {
+    let _zone = larp_tracy::zone_fine!("streamed: chunks placed");
+    note_windows(windows);
+    #[cfg(feature = "diagnostics")]
+    TOLD[0].fetch_add(1, Relaxed);
+    retain_placed_chunks(&mut chunks);
+    placed_filtered(windows, chunks);
+}
+
+fn placed_filtered(windows: Windows, chunks: Vec<(usize, usize)>) {
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
     crate::mips::placed_arena_textures(&chunks);
@@ -430,6 +453,18 @@ mod tests {
     use std::sync::{Arc, Barrier, atomic::AtomicBool};
 
     use super::*;
+
+    #[test]
+    fn placed_chunk_filter_reuses_the_owned_allocation() {
+        let mut chunks = Vec::with_capacity(8);
+        chunks.extend([(0, 0x1000), (0x1000, 0), (0x2000, 0x1000), (0x3000, 0x2000)]);
+        let capacity = chunks.capacity();
+
+        retain_placed_chunks(&mut chunks);
+
+        assert_eq!(chunks.as_slice(), &[(0x2000, 0x1000), (0x3000, 0x2000)]);
+        assert_eq!(chunks.capacity(), capacity);
+    }
 
     #[test]
     fn window_slot_initial_publish_dedup_alias_and_clear() {
