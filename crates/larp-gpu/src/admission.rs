@@ -698,7 +698,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let barrier = Arc::new(Barrier::new(9));
 
-        let mut workers = Vec::new();
+        let mut workers = Vec::with_capacity(8);
         for tid in 0..8usize {
             let tracker = Arc::clone(&tracker);
             let true_used = Arc::clone(&true_used);
