@@ -2341,9 +2341,9 @@ struct RrInputs {
 /// for anything (a menu without a G-buffer makes no feature); the feature,
 /// which the list holds from its making on; the guides; the evaluation. A
 /// feature NGX refused is known first of all, so it keeps no guides. The
-/// title's reactive mask is neither moved nor given: ray reconstruction's
-/// models take none.
-fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs) -> Upscaled {
+/// title's reactive `mask` is given as super resolution is given it: ray
+/// reconstruction takes the same bias of the current frame.
+fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, mask: &Mask) -> Upscaled {
     let Pass { ngx, ctx, list, ref inputs, .. } = *pass;
     let without = |why, recorded| {
         crate::rr::fell_back(why);
@@ -2371,7 +2371,7 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs) -
         Ok(guides) => guides,
         Err(why) => return without(why, made_here),
     };
-    evaluate_guided(pass, state, &feature, &guides, view)
+    evaluate_guided(pass, state, &feature, &guides, view, mask)
 }
 
 /// Computes the `Reset` flag for one RR evaluation of `feature`, consuming
@@ -2391,26 +2391,31 @@ fn guided_reset(token: &crate::rr::HistoryToken, title_reset: bool) -> bool {
 }
 
 /// Evaluates ray reconstruction's `feature` for `pass` with the frame's
-/// `guides` and the dispatch's camera where it is known (`view`).
+/// `guides`, the dispatch's camera where it is known (`view`) and the
+/// title's reactive `mask`.
 fn evaluate_guided(
     pass: &Pass,
     state: &mut crate::draw::State,
     feature: &Feature,
     guides: &crate::rr::Guides,
     view: Option<crate::dlssfg::DispatchView>,
+    mask: &Mask,
 ) -> Upscaled {
     let Pass { ngx, ctx, list, dispatch, title_reset, ref inputs, .. } = *pass;
     // Read by NGX at the evaluation: alive on this stack until it returns.
     let matrices = view.map(|v| (v.world_to_view, v.view_to_clip));
     crate::cardzones::own(list, CARD_UPSCALING);
     let reset = guided_reset(&feature.rr_history, title_reset);
-    let (result, reset) = evaluate(ngx, feature, list.list.as_raw(), dispatch, reset, inputs, |map| {
-        let guide = |r: &ID3D12Resource| r.as_raw();
-        rr_parameters(
-            map,
-            [guide(&guides.diffuse_albedo), guide(&guides.specular_albedo), guide(&guides.normals_roughness)],
-            matrices.as_ref(),
-        );
+    let (result, reset) = mask.around(list, |mask_given| {
+        evaluate(ngx, feature, list.list.as_raw(), dispatch, reset, inputs, |map| {
+            let guide = |r: &ID3D12Resource| r.as_raw();
+            rr_parameters(
+                map,
+                [guide(&guides.diffuse_albedo), guide(&guides.specular_albedo), guide(&guides.normals_roughness)],
+                matrices.as_ref(),
+                mask_given,
+            );
+        })
     });
     // NGX left the list in a state of its own.
     state.after_foreign(list);
@@ -2427,11 +2432,12 @@ fn evaluate_guided(
 /// A camera's world to view and view to clip matrices, row by row.
 type Matrices = ([[f32; 4]; 4], [[f32; 4]; 4]);
 
-/// Sets the parameters ray reconstruction alone takes: its guides (diffuse
-/// albedo, specular albedo, normals with the roughness in `.w`) and the
-/// camera's `matrices`, which must live until the evaluation. Every input not
-/// given is set to null: the map is kept from frame to frame.
-fn rr_parameters(map: &Map, guides: [*mut c_void; 3], matrices: Option<&Matrices>) {
+/// Sets the parameters ray reconstruction takes: its guides (diffuse albedo,
+/// specular albedo, normals with the roughness in `.w`), the camera's
+/// `matrices`, which must live until the evaluation, and the title's reactive
+/// mask ([`set_mask`]). Every input not given is set to null: the map is kept
+/// from frame to frame.
+fn rr_parameters(map: &Map, guides: [*mut c_void; 3], matrices: Option<&Matrices>, mask: *mut c_void) {
     let null = std::ptr::null_mut();
     let [diffuse_albedo, specular_albedo, normals_roughness] = guides;
     map.set_resource(c"DLSS.Input.DiffuseAlbedo", diffuse_albedo);
@@ -2441,7 +2447,7 @@ fn rr_parameters(map: &Map, guides: [*mut c_void; 3], matrices: Option<&Matrices
     map.set_resource(c"GBuffer.Roughness", null);
     map.set_resource(c"GBuffer.SpecularMvec", null);
     map.set_resource(c"DLSSD.SpecularHitDistance", null);
-    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", null);
+    set_mask(map, mask);
     let (world_to_view, view_to_clip): (*const c_void, *const c_void) = match matrices {
         Some((world_to_view, view_to_clip)) => (world_to_view.as_ptr().cast(), view_to_clip.as_ptr().cast()),
         None => (std::ptr::null(), std::ptr::null()),
@@ -2459,16 +2465,17 @@ struct Reactive {
     title_out: This,
 }
 
-/// Whether super resolution is given the title's reactive mask
-/// (`LARP_DLSS_BIAS_MASK`): on unless the switch says `0`, `off`, `false` or
-/// `no`, so a player can rule the mask out when something smears or ghosts.
-/// Read once on first use; runtime only (`crate::pipeline::manifest`).
+/// Whether DLSS is given the title's reactive mask (`LARP_DLSS_BIAS_MASK`),
+/// super resolution and ray reconstruction alike: on unless the switch says
+/// `0`, `off`, `false` or `no`, so a player can rule the mask out when
+/// something smears or ghosts. Read once on first use; runtime only
+/// (`crate::pipeline::manifest`).
 fn bias_mask_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = bias_mask_wanted(std::env::var("LARP_DLSS_BIAS_MASK").ok().as_deref());
         if !on {
-            tracing::info!("DLSS: the title's reactive mask is not given to super resolution (LARP_DLSS_BIAS_MASK)");
+            tracing::info!("DLSS: the title's reactive mask is not given to the upscaler (LARP_DLSS_BIAS_MASK)");
         }
         on
     })
@@ -2479,7 +2486,7 @@ fn bias_mask_wanted(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// The NGX parameter super resolution reads the reactive mask from.
+/// The NGX parameter both features read the reactive mask from.
 const BIAS_MASK: &std::ffi::CStr = c"DLSS.Input.Bias.Current.Color.Mask";
 
 /// The reactive mask's copy, host texture and use, where `wanted`
@@ -2506,32 +2513,80 @@ fn bind_mask(mask: MaskUse, host_mask: Option<*mut c_void>, mut set: impl FnMut(
     set(BIAS_MASK, given);
 }
 
-/// Upscales `pass` with super resolution, given the title's reactive mask.
-fn super_resolve(pass: &Pass, state: &mut crate::draw::State, reactive: &Reactive) -> Upscaled {
-    let Pass { ngx, ctx, list, dispatch, title_reset, ref inputs, .. } = *pass;
-    let &Reactive { mask: reactive, stated, ref title_inputs, title_out } = reactive;
-    let wanted = bias_mask_on();
-    // Disabling the mask must skip its placed-view copy and host lookup too;
-    // otherwise NGX ignores it but the GPU still pays for preparing it.
-    let (placed, host_mask, mask) = prepare_mask(
-        wanted,
-        // Copies into placed views must precede moving the mask around evaluation.
-        || (place(list, reactive), crate::resource::host_resource(reactive).map(ID3D12Resource::as_raw)),
-        |placed, has_host| mask_use(reactive, stated, placed, has_host, title_inputs, title_out),
-    );
-    if wanted && mask == MaskUse::Left && !reactive.is_null() {
-        #[cfg(feature = "diagnostics")]
-        MISSING_REACTIVE.fetch_add(1, Relaxed);
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::warn!(
-                host_copy = host_mask.is_some(),
-                out_of_date = placed == Placed::Stale,
-                is_the_output = reactive == title_out,
-                "DLSS: the reactive mask the title named cannot be read and is left out (said once)"
-            );
+/// The title's reactive mask as an evaluation of either feature takes it:
+/// worked out once a dispatch ([`Mask::of`]), after its inputs and before
+/// anything of the evaluation's is recorded.
+struct Mask {
+    resource: This,
+    placed: Placed,
+    /// Its host texture.
+    host: Option<*mut c_void>,
+    usage: MaskUse,
+}
+
+impl Mask {
+    /// The mask the title names in a dispatch, where [`bias_mask_on`]: its
+    /// copy is brought up to date if it is a placed view ([`place`]), the last
+    /// of the copies into placed views, so all of them stand before it is
+    /// moved, which is around the evaluation alone. One the title named that
+    /// cannot be read is counted and said once. Off, nothing is placed,
+    /// looked up or moved ([`prepare_mask`]).
+    fn of(list: &crate::host::HostList, reactive: &Reactive) -> Mask {
+        let &Reactive { mask: resource, stated, ref title_inputs, title_out } = reactive;
+        let wanted = bias_mask_on();
+        let (placed, host, usage) = prepare_mask(
+            wanted,
+            || (place(list, resource), crate::resource::host_resource(resource).map(ID3D12Resource::as_raw)),
+            |placed, has_host| mask_use(resource, stated, placed, has_host, title_inputs, title_out),
+        );
+        if wanted && usage == MaskUse::Left && !resource.is_null() {
+            #[cfg(feature = "diagnostics")]
+            MISSING_REACTIVE.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    host_copy = host.is_some(),
+                    out_of_date = placed == Placed::Stale,
+                    is_the_output = resource == title_out,
+                    "DLSS: the reactive mask the title named cannot be read and is left out (said once)"
+                );
+            }
         }
+        Mask { resource, placed, host, usage }
     }
+
+    /// Runs an evaluation on `list` (`evaluate`, given the mask for NGX: null
+    /// where none is given) with the mask moved around it as
+    /// [`with_mask_moved`] says, so the title's own barriers find it where the
+    /// title left it.
+    fn around<R>(&self, list: &crate::host::HostList, evaluate: impl FnOnce(*mut c_void) -> R) -> R {
+        if matches!(self.usage, MaskUse::Moved { .. }) {
+            note_moved_mask(list, self.usage, crate::resource::host_copy(self.resource).as_ref());
+        }
+        let move_mask = |from, to| crate::barriers::title_transition(list, self.resource as usize, u32::MAX, from, to);
+        with_mask_moved(self.usage, move_mask, || {
+            if self.usage != MaskUse::Left {
+                read_by_shaders(list, self.resource, self.placed);
+            }
+            let mut given = std::ptr::null_mut();
+            bind_mask(self.usage, self.host, |_, mask| given = mask);
+            evaluate(given)
+        })
+    }
+}
+
+/// Sets the reactive mask an evaluation is given, `mask`, read from its top
+/// left: null where none is given, so the map (kept from frame to frame)
+/// never holds an earlier frame's mask.
+fn set_mask(map: &Map, mask: *mut c_void) {
+    map.set_resource(BIAS_MASK, mask);
+    map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
+    map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
+}
+
+/// Upscales `pass` with super resolution, given the title's reactive `mask`.
+fn super_resolve(pass: &Pass, state: &mut crate::draw::State, mask: &Mask) -> Upscaled {
+    let Pass { ngx, ctx, list, dispatch, title_reset, ref inputs, .. } = *pass;
     let (feature, made_here) =
         ensure_feature(ngx, ctx, &ctx.sr, list, state, pass.asked(FeatureKind::SuperResolution));
     let Some(feature) = feature else {
@@ -2541,19 +2596,8 @@ fn super_resolve(pass: &Pass, state: &mut crate::draw::State, reactive: &Reactiv
         ctx.sr_remade.fetch_add(1, Relaxed);
     }
     crate::cardzones::own(list, CARD_UPSCALING);
-    if matches!(mask, MaskUse::Moved { .. }) {
-        note_moved_mask(list, mask, crate::resource::host_copy(reactive).as_ref());
-    }
-    let move_mask = |from, to| crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, to);
-    let (result, reset) = with_mask_moved(mask, move_mask, || {
-        if mask != MaskUse::Left {
-            read_by_shaders(list, reactive, placed);
-        }
-        evaluate(ngx, &feature, list.list.as_raw(), dispatch, title_reset, inputs, |map| {
-            bind_mask(mask, host_mask, |name, value| map.set_resource(name, value));
-            map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
-            map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
-        })
+    let (result, reset) = mask.around(list, |mask_given| {
+        evaluate(ngx, &feature, list.list.as_raw(), dispatch, title_reset, inputs, |map| set_mask(map, mask_given))
     });
     // NGX left the list in a state of its own.
     state.after_foreign(list);
@@ -2820,24 +2864,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             upscale,
             auto_exposure: ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none(),
         };
+        let mask = Mask::of(list, &Reactive { mask: reactive, stated: reactive_state, title_inputs, title_out });
         // Ray reconstruction where it runs; super resolution where it does
         // not, or the frame goes without it.
-        let mut done = rr.as_ref().map_or(Upscaled::default(), |rr| ray_reconstruct(&pass, state, rr));
-        if done.reset.is_some() {
+        let mut done = rr.as_ref().map_or(Upscaled::default(), |rr| ray_reconstruct(&pass, state, rr, &mask));
+        let by_rr = done.reset.is_some();
+        if by_rr {
             crate::rr::note_used();
             after_ray_reconstruction(ctx, rr.as_ref().and_then(|rr| rr.headroom));
         } else {
             ctx.rr_streak.store(0, Relaxed);
-            let reactive = Reactive { mask: reactive, stated: reactive_state, title_inputs, title_out };
             let recorded = done.recorded;
-            done = super_resolve(&pass, state, &reactive);
+            done = super_resolve(&pass, state, &mask);
             done.recorded |= recorded;
         }
         if let Some(reset) = done.reset {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0, by_rr);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -3460,8 +3505,8 @@ mod tests {
         super::RrInputs { list_kind, frame: 10, headroom: None, planes: [0.1, 0.0], fov: 1.0, depth_inverted: true }
     }
 
-    const NO_MASK: super::Reactive =
-        super::Reactive { mask: std::ptr::null(), stated: 0, title_inputs: [std::ptr::null(); 4], title_out: std::ptr::null() };
+    const NO_MASK: super::Mask =
+        super::Mask { resource: std::ptr::null(), placed: Placed::No, host: None, usage: MaskUse::Left };
 
     #[test]
     fn a_gap_over_one_second_resets_only_the_next_dlss_evaluation() {
@@ -3512,9 +3557,9 @@ mod tests {
         let before = [alone.fell_back(no_gbuffer), alone.fell_back(queue)];
         let pass = pass(&ngx, &ctx, &list, 1);
         let nothing = super::Upscaled { reset: None, recorded: false };
-        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0))), nothing);
+        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0)), &NO_MASK), nothing);
         // A compute queue's list (type 2).
-        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(2))), nothing);
+        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(2)), &NO_MASK), nothing);
         assert_eq!([alone.fell_back(no_gbuffer), alone.fell_back(queue)], before.map(|n| n + 1));
         assert!(fake::created().is_empty(), "a feature was made for a frame without guides");
         assert!(matches!(*ctx.rr.lock().unwrap(), Slot::Empty));
@@ -3539,7 +3584,7 @@ mod tests {
         let refused = crate::rr::Fallback::Refused;
         let before = alone.fell_back(refused);
         let nothing = super::Upscaled { reset: None, recorded: false };
-        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0))), nothing);
+        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0)), &NO_MASK), nothing);
         assert_eq!(alone.fell_back(refused), before + 1, "told before the guides are looked for");
         assert_eq!(super::super_resolve(&pass, &mut state, &NO_MASK).reset, Some(true));
         assert_eq!(fake::created(), [RR, SR]);
@@ -3561,7 +3606,7 @@ mod tests {
             crate::rr::Guides { diffuse_albedo: guide(), specular_albedo: guide(), normals_roughness: guide() };
         let mut reset = |ctx: &super::Context, feature: &super::Feature, dispatch, title_reset| {
             let pass = super::Pass { title_reset, ..pass(&ngx, ctx, &list, dispatch) };
-            let done = super::evaluate_guided(&pass, &mut state, feature, &guides, None);
+            let done = super::evaluate_guided(&pass, &mut state, feature, &guides, None, &NO_MASK);
             assert_eq!(done.reset.map(u64::from), fake::given("Reset"), "what NGX is given is what is told");
             done.reset
         };
@@ -3589,7 +3634,7 @@ mod tests {
         let at = |n: usize| std::ptr::without_provenance_mut(n);
         map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", at(0x99));
         let camera = ([[1.0; 4]; 4], [[2.0; 4]; 4]);
-        super::rr_parameters(&map, [at(1), at(2), at(3)], Some(&camera));
+        super::rr_parameters(&map, [at(1), at(2), at(3)], Some(&camera), std::ptr::null_mut());
         assert_eq!(fake::given("DLSS.Input.Bias.Current.Color.Mask"), Some(0));
         assert_eq!(fake::given("DLSS.Input.DiffuseAlbedo"), Some(1));
         assert_eq!(fake::given("DLSS.Input.SpecularAlbedo"), Some(2));
@@ -3599,8 +3644,42 @@ mod tests {
         }
         assert_eq!(fake::given("WorldToViewMatrix"), Some(camera.0.as_ptr() as u64));
         assert_eq!(fake::given("ViewToClipMatrix"), Some(camera.1.as_ptr() as u64));
-        super::rr_parameters(&map, [at(1), at(2), at(3)], None);
+        super::rr_parameters(&map, [at(1), at(2), at(3)], None, at(0x55));
         assert_eq!([fake::given("WorldToViewMatrix"), fake::given("ViewToClipMatrix")], [Some(0); 2]);
+        assert_eq!(fake::given("DLSS.Input.Bias.Current.Color.Mask"), Some(0x55), "a mask given is set");
+        for name in ["DLSS.Input.Bias.Current.Color.Subrect.Base.X", "DLSS.Input.Bias.Current.Color.Subrect.Base.Y"] {
+            assert_eq!(fake::given(name), Some(0), "{name}: read from its top left");
+        }
+    }
+
+    #[test]
+    fn ray_reconstruction_is_given_the_reactive_mask_super_resolution_is_given() {
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let pass = pass(&ngx, &ctx, &list, 1);
+        let asked = pass.asked(FeatureKind::RayReconstruction);
+        let feature = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked).0.expect("a feature");
+        let guide = crate::resource::copyback_tests::resource_interface;
+        let guides =
+            crate::rr::Guides { diffuse_albedo: guide(), specular_albedo: guide(), normals_roughness: guide() };
+        let host = std::ptr::without_provenance_mut(0x77);
+        let readable = super::Mask { host: Some(host), usage: MaskUse::AsIs, ..NO_MASK };
+        let unreadable = super::Mask { host: Some(host), usage: MaskUse::Left, ..NO_MASK };
+        let mask = || fake::given("DLSS.Input.Bias.Current.Color.Mask");
+        let mut guided = |mask: &super::Mask| {
+            super::evaluate_guided(&pass, &mut state, &feature, &guides, None, mask).reset.is_some()
+        };
+        assert!(guided(&readable));
+        assert_eq!(mask(), Some(0x77), "ray reconstruction is given the mask");
+        assert!(guided(&unreadable));
+        assert_eq!(mask(), Some(0), "one left out is not given, and the frame before's is not kept");
+        assert!(guided(&readable));
+        assert!(guided(&NO_MASK));
+        assert_eq!(mask(), Some(0), "none named");
+        // Super resolution, positive control: the same mask, the same parameter.
+        assert!(super::super_resolve(&pass, &mut state, &readable).reset.is_some());
+        assert_eq!(mask(), Some(0x77), "super resolution is given the mask");
     }
 
     #[test]

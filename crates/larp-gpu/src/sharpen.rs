@@ -3,7 +3,9 @@
 //! its own RCAS, given the strength in its dispatch (`crate::fsr`); DLSS
 //! has no sharpening of its own, so an NVIDIA Image Scaling pass of ours in
 //! its sharpen-only mode runs on DLSS's output, in the title's list where
-//! the dispatch stands. With the title's own upscaler nothing is sharpened.
+//! the dispatch stands. With the title's own upscaler nothing is sharpened,
+//! nor is DLSS's picture while Ray Reconstruction runs (`crate::rr`): NVIDIA
+//! advises no added sharpening with it ([`sharpens`]).
 //!
 //! The title sharpens neither: its FidelityFX dispatch asks for none (the
 //! FSR object's sharpness, 0 from its constructor), and its own sharpening
@@ -101,8 +103,8 @@ const FIRST: [u32; 6] = [0; 6];
 
 /// Why the pass was given up for the run.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
-/// The frame of the last DLSS evaluation ([`record`]; 0: none yet) and
-/// whether it was HDR.
+/// The frame of the last DLSS evaluation [`record`] may sharpen (0: none
+/// yet) and whether it was HDR.
 static LAST_DLSS: AtomicU64 = AtomicU64::new(0);
 static HDR: AtomicBool = AtomicBool::new(false);
 /// Passes recorded since the last report; copies of the output made since
@@ -231,16 +233,17 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
         .as_ref()
 }
 
-fn should_reclaim_idle(strength: f32, upscaler: u32) -> bool {
-    strength <= 0.0 || upscaler != crate::dlss::DLSS
+fn should_reclaim_idle(strength: f32, upscaler: u32, rr_running: bool) -> bool {
+    strength <= 0.0 || upscaler != crate::dlss::DLSS || rr_running
 }
 
 /// Releases the full-resolution NIS copy texture (`Pool::Sharpen`) once
-/// sharpening is turned off or DLSS is no longer active. `record` attaches
+/// sharpening is turned off, DLSS is no longer active or Ray Reconstruction
+/// runs ([`sharpens`]: nothing is sharpened then). `record` attaches
 /// the texture to its recording command list via `list.keep(&copy)`, and
 /// `host::retire_references` defers COM release past in-flight submissions.
 pub(crate) fn reclaim_idle() {
-    if !should_reclaim_idle(strength(), crate::dlss::upscaler()) {
+    if !should_reclaim_idle(strength(), crate::dlss::upscaler(), crate::rr::running()) {
         return;
     }
     let Some(pass) = PASS.get().and_then(Option::as_ref) else {
@@ -428,12 +431,25 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
+/// Whether a frame DLSS upscaled is sharpened: not one Ray Reconstruction
+/// upscaled (`by_rr`), since NVIDIA advises no added sharpening with it,
+/// nor one super resolution answers while Ray Reconstruction runs
+/// (`rr_running`), so the picture does not change sharpness from one frame
+/// to the next when a single frame goes without it.
+fn sharpens(by_rr: bool, rr_running: bool) -> bool {
+    !by_rr && !rr_running
+}
+
 /// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
-/// writing `output` (the host texture of the title's output) in linear HDR
-/// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
-/// pass is recorded behind it (module comment), and the title's state is
-/// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+/// by Ray Reconstruction if `by_rr`, writing `output` (the host texture of
+/// the title's output) in linear HDR (`hdr`, the context's FFX_HDR) or not:
+/// where a strength is asked and [`sharpens`] says so, the pass is recorded
+/// behind it (module comment), and the title's state is set again by its
+/// next draw or dispatch.
+pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool, by_rr: bool) {
+    if !sharpens(by_rr, crate::rr::running()) {
+        return;
+    }
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
@@ -510,6 +526,7 @@ pub fn status() -> String {
         return larp_core::i18n::format("status.sharpen_nis_failed", &[why]);
     }
     match crate::dlss::upscaler() {
+        crate::dlss::DLSS if crate::rr::running() => larp_core::i18n::text("status.sharpen_off_rr").to_owned(),
         crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
             let mode = if HDR.load(Relaxed) {
                 larp_core::i18n::text("status.sharpen_mode_hdr")
@@ -545,11 +562,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_super_resolution_frames_outside_ray_reconstruction_are_sharpened() {
+        assert!(sharpens(false, false), "super resolution alone");
+        assert!(!sharpens(true, true), "a frame ray reconstruction upscaled");
+        assert!(!sharpens(true, false), "the first frame ray reconstruction upscaled");
+        assert!(!sharpens(false, true), "one frame without it between frames with it");
+    }
+
+    #[test]
     fn reclaim_idle_triggers_when_sharpening_off_or_dlss_inactive() {
-        assert!(!should_reclaim_idle(0.2, crate::dlss::DLSS));
-        assert!(should_reclaim_idle(0.0, crate::dlss::DLSS));
-        assert!(should_reclaim_idle(-0.1, crate::dlss::DLSS));
-        assert!(should_reclaim_idle(0.2, crate::dlss::FSR));
-        assert!(should_reclaim_idle(0.2, 0));
+        assert!(!should_reclaim_idle(0.2, crate::dlss::DLSS, false));
+        assert!(should_reclaim_idle(0.0, crate::dlss::DLSS, false));
+        assert!(should_reclaim_idle(-0.1, crate::dlss::DLSS, false));
+        assert!(should_reclaim_idle(0.2, crate::dlss::FSR, false));
+        assert!(should_reclaim_idle(0.2, 0, false));
+        assert!(should_reclaim_idle(0.2, crate::dlss::DLSS, true), "nothing is sharpened while ray reconstruction runs");
     }
 }

@@ -847,6 +847,7 @@
         "status.sharpen_nis_failed": "NVIDIA Image Scaling fehlgeschlagen: {0}.",
         "status.sharpen_nis_mode": "NVIDIA Image Scaling auf DLSS-Bild ({0}).",
         "status.sharpen_off": "Aus.",
+        "status.sharpen_off_rr": "Aus, solange Ray Reconstruction läuft; NVIDIA rät davon ab, dabei zusätzlich zu schärfen.",
         "status.sharpen_title_unsupported": "Der eigene Upscaler des Titels wird nicht geschärft.",
         "status.taken_next_start": "Wird beim nächsten Start übernommen.",
         "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt",

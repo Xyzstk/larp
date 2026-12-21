@@ -846,6 +846,7 @@
         "status.sharpen_nis_failed": "NVIDIA Image Scaling 失敗：{0}。",
         "status.sharpen_nis_mode": "在 DLSS 畫面上啟用 NVIDIA Image Scaling（{0}）。",
         "status.sharpen_off": "已關閉。",
+        "status.sharpen_off_rr": "光線重建執行時已關閉；NVIDIA 建議不要再額外銳化。",
         "status.sharpen_title_unsupported": "遊戲內建超分不支援銳化。",
         "status.taken_next_start": "將在下次啟動時生效。",
         "status.texture_drop_inactive": "未生效：目前版本未接管遊戲的紋理分級選擇",

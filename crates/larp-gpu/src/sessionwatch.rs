@@ -25,6 +25,10 @@
 //!   A cutscene drawn by the world's own passes with no cut to black is not
 //!   a break by this test; the minute's lines cover it.
 //!
+//! With the minute's line goes ray reconstruction's (`crate::rr::minute_line`)
+//! while it is asked for: how many frames it upscaled and why frames went
+//! without it.
+//!
 //! The figures are read only when a line needs them ([`Watch::feed`]'s
 //! `figures`), so a second with no line costs a few float operations.
 //! `LARP_SESSION_WATCH=0` (or `off`, `false`, `no`) writes none.
@@ -507,7 +511,7 @@ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
         draws,
     };
     let mut prefetched: Option<Vec<Figure>> = None;
-    let lines = loop {
+    let (lines, minute) = loop {
         let mut w = WATCH
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -517,7 +521,8 @@ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
             prefetched = Some(figures());
             continue;
         }
-        break watch.feed(sample, &mut || {
+        let minutes = watch.minutes;
+        let lines = watch.feed(sample, &mut || {
             if let Some(cached) = prefetched.as_ref() {
                 cached.clone()
             } else {
@@ -525,12 +530,16 @@ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
                 figures()
             }
         });
+        break (lines, watch.minutes != minutes);
     };
     for line in lines {
         match line {
             Line::Info(l) => tracing::info!("{l}"),
             Line::Warn(l) => tracing::warn!("{l}"),
         }
+    }
+    if let Some(line) = minute.then(crate::rr::minute_line).flatten() {
+        tracing::info!("{line}");
     }
 }
 

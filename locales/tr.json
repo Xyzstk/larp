@@ -844,6 +844,7 @@
         "status.sharpen_nis_failed": "NVIDIA Image Scaling başarısız: {0}.",
         "status.sharpen_nis_mode": "DLSS görüntüsünde NVIDIA Image Scaling ({0}).",
         "status.sharpen_off": "Kapalı.",
+        "status.sharpen_off_rr": "Ray Reconstruction çalışırken kapalı; NVIDIA onunla ek keskinleştirme önermez.",
         "status.sharpen_title_unsupported": "Oyunun kendi ölçekleyicisi keskinleştirilmez.",
         "status.taken_next_start": "Sonraki başlatmada uygulanır.",
         "status.texture_drop_inactive": "etkin değil: bu sürümde oyunun doku seviye seçimi devralınmadı",

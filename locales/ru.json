@@ -841,6 +841,7 @@
     "status.sharpen_nis_failed": "Ошибка NVIDIA Image Scaling: {0}.",
     "status.sharpen_nis_mode": "NVIDIA Image Scaling поверх DLSS ({0}).",
     "status.sharpen_off": "Выкл.",
+    "status.sharpen_off_rr": "Выкл., пока работает Ray Reconstruction; NVIDIA не советует добавлять с ним резкость.",
     "status.sharpen_title_unsupported": "Родной апскейлер игры не поддерживает резкость.",
     "status.taken_next_start": "Применится при следующем запуске.",
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",

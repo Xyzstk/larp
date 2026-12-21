@@ -845,6 +845,7 @@
         "status.sharpen_nis_failed": "NVIDIA Image Scaling falló: {0}.",
         "status.sharpen_nis_mode": "NVIDIA Image Scaling sobre la imagen de DLSS ({0}).",
         "status.sharpen_off": "No.",
+        "status.sharpen_off_rr": "Desactivada mientras Ray Reconstruction está activo; NVIDIA desaconseja añadir nitidez con él.",
         "status.sharpen_title_unsupported": "El escalador del juego no recibe nitidez.",
         "status.taken_next_start": "Se aplica en el próximo inicio.",
         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",

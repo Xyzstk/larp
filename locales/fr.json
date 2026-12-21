@@ -847,6 +847,7 @@
         "status.sharpen_nis_failed": "Échec NVIDIA Image Scaling : {0}.",
         "status.sharpen_nis_mode": "NVIDIA Image Scaling sur l'image DLSS ({0}).",
         "status.sharpen_off": "Désactivé.",
+        "status.sharpen_off_rr": "Désactivé tant que Ray Reconstruction est actif ; NVIDIA déconseille d'y ajouter de la netteté.",
         "status.sharpen_title_unsupported": "L'upscaler du titre n'est pas affiné.",
         "status.taken_next_start": "Pris en compte au prochain démarrage.",
         "status.texture_drop_inactive": "inactif : choix de bande du titre non remplacé dans cette version",
