@@ -8,7 +8,9 @@ Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-scre
 
 Copy the `.bat` files from this folder into the root of your `Larp\` folder, then:
 
-Each play launcher leaves `LARP_CACHE_DIR` unset by default so `larp.exe` can place derived caches beside the configured game folder (`<game-dir-name>.larp-cache`, falling back to `%LOCALAPPDATA%\larp\cache` when unavailable or read-only); an inherited explicit `LARP_CACHE_DIR` still wins. Persistent data defaults to the runtime's `data\` folder, while an inherited explicit `LARP_DATA_DIR` still wins.
+Each play launcher leaves `LARP_CACHE_DIR` unset by default so `larp.exe` can place derived caches beside the configured game folder (`<game-dir-name>.larp-cache`, falling back to `%LOCALAPPDATA%\larp\cache` when unavailable or read-only); an inherited explicit `LARP_CACHE_DIR` still wins. Persistent data defaults to the runtime's `data\` folder, while an inherited explicit `LARP_DATA_DIR` still wins. (The package's own `series-s.cmd` / `series-x.cmd` use `Larp\cache` instead.)
+
+Every play launcher also sets `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH` and `LARP_FSR_PATH` to the folders in `bin\`, starts borderless (`LARP_DISPLAY_MODE=borderless`), and sets `LARP_PRELOAD_THREADS=high`, which replaces larp's automatic pipeline worker count (three quarters of the logical processors instead of a count lowered for the PC's memory). Unlike `series-s.cmd` / `series-x.cmd`, they do not pass `-skipToIIS`, so the intro video plays.
 
 1. **`1-Select-Game-Folder.bat`** — opens a folder picker for the directory containing `game_scarlett_master.exe` and writes `game-dir.txt`.
    - *Creating `game-dir.txt` by hand:* put the full path of the game folder on the first line and save the file as UTF-8 without a BOM (Notepad: **UTF-8**, not *UTF-8 with BOM* or *ANSI*), the same way the folder picker writes it. With another encoding, letters outside English (e.g. Cyrillic) can be misread, and older copies of these launchers reject any path saved with a BOM.
@@ -19,9 +21,9 @@ Each play launcher leaves `LARP_CACHE_DIR` unset by default so `larp.exe` can pl
 | Launcher | Profile | Input Mode | On-Screen Prompts | Notes |
 |---|---|---|---|---|
 | `3-Play-SeriesS-KBM.bat` / `3-Play-SeriesX-KBM.bat` | Series S / X | `LARP_CONTROLS=mnk` | PC key caps (`LARP_PROMPTS=keys`) | Direct 1:1 mouse (`LARP_MOUSE_CAMERA=direct`), `LARP_KEYBOARD_DRIVING=1`, `LARP_VEHICLE_AUTO_CENTER=0`, uses `controls.ini` |
-| `4-Play-SeriesS-Gamepad-Xbox.bat` / `4-Play-SeriesX-Gamepad-Xbox.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox (`A/B/X/Y`, `LARP_PROMPTS=xbox`) | Pure gamepad mode, mouse cursor stays free |
-| `5-Play-SeriesS-Gamepad-PS.bat` / `5-Play-SeriesX-Gamepad-PS.bat` | Series S / X | `LARP_CONTROLS=pad` | PlayStation (`LARP_PROMPTS=playstation`) | Native DualSense / DualShock 4 over USB & Bluetooth (no DS4Windows needed) + `LARP_DS_TRIGGERS=1` adaptive triggers |
-| `6-Play-Safe-Mode.bat` | Series S (Safe Mode fallback) | unset (auto) | unset (auto) | Crash recovery: starts normally, then relaunches once with `LARP_SAFE_MODE=1` if the first run exits non-zero. Prints the logs to attach to a report. Safe Mode suppresses larp's mod/MFG loading, not every DLL Windows can load; a `winmm.dll` proxy beside `larp.exe` can still be pulled in by NVIDIA's API. |
+| `4-Play-SeriesS-Gamepad-Xbox.bat` / `4-Play-SeriesX-Gamepad-Xbox.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox (`A/B/X/Y`, `LARP_PROMPTS=xbox`) | Pure gamepad mode, mouse cursor stays free, `LARP_KEYBOARD_DRIVING=0` |
+| `5-Play-SeriesS-Gamepad-PS.bat` / `5-Play-SeriesX-Gamepad-PS.bat` | Series S / X | `LARP_CONTROLS=pad` | PlayStation (`LARP_PROMPTS=playstation`) | Native DualSense / DualShock 4 over USB & Bluetooth (no DS4Windows needed) + `LARP_DS_TRIGGERS=1` adaptive triggers, `LARP_KEYBOARD_DRIVING=0` |
+| `6-Play-Safe-Mode.bat` | first run: the F10 choice, else Series X; Safe Mode retry: Series S | unset (auto) | unset (auto) | Crash recovery: starts normally, then relaunches once with `LARP_SAFE_MODE=1` if the first run exits non-zero. Prints the logs to attach to a report. Safe Mode suppresses larp's mod/MFG loading, not every DLL Windows can load; a `winmm.dll` proxy beside `larp.exe` can still be pulled in by NVIDIA's API. |
 
 To check the retry behaviour without starting the game, run `pwsh -NoProfile -ExecutionPolicy Bypass -File docs/launchers/safe-mode.tests.ps1`. It copies the launcher into a temporary runtime with a mock `bin\larp.exe` and checks a clean exit, a controlled non-zero retry, both attempt logs, and that `cache\pipelines` is unchanged.
 
@@ -31,7 +33,7 @@ RTX 40 (Ada) and RTX 50 (Blackwell) GPUs use `larp`'s built-in MFG unlocker (`LA
 
 If you use a third-party `MFGUnlocker.dll` or `winmm.dll` (for example on RTX 20/30 alongside NVIDIA Streamline DLLs in `bin\streamline\`):
 
-1. **Auto-discovery (recommended):** Place `MFGUnlocker.dll` or `winmm.dll` in `Larp\mfg\`, `Larp\bin\mfg\`, or `%LOCALAPPDATA%\larp\mfg-unlocker\`, and enable `LARP_MFG_UNLOCKER=1` (or `F10` -> **MFG Unlocker**).
+1. **Auto-discovery (recommended):** Place `MFGUnlocker.dll` or `winmm.dll` in `Larp\mfg\`, `Larp\bin\mfg\`, or `%LOCALAPPDATA%\larp\mfg-unlocker\`, and enable `LARP_MFG_UNLOCKER=1` (or `F10` -> **MFG Unlocker**). From v1.4-rc.1 an MFG Unlocker in `Larp\mfg\` or `Larp\bin\mfg\` is recognised by its version resource and used without that switch; `LARP_MFG_UNLOCKER=0` keeps it out.
 2. **Custom folder via `LARP_MFG_UNLOCKER_DLL`:** If you place the DLL at `Larp\bin\mfg-unlocker\MFGUnlocker.dll`, use a launcher-relative path rather than a hardcoded drive letter:
    - In `user.ps1` in the `Larp` folder (copy `user.example.ps1` to make it; updates keep it, while they replace `bin\launch.ps1`):
      ```powershell

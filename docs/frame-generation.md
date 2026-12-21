@@ -4,7 +4,7 @@ larp generates frames itself (F10 → **Frame generation** and **Frame generator
 
 The OptiScaler + MFG Unlocker method for larp was worked out and tested by **maraciuca** and **ProcyonVan** (Fluxer thread *Frame Generation Method | MFG Unlocker & Optiscaler*, pack: [chelugrasu/larpcity_mfg](https://github.com/chelugrasu/larpcity_mfg)). Thank you both.
 
-From v1.4.0 the Windows NVIDIA package includes NVIDIA Streamline in `Larp\bin\streamline\` (NVIDIA's signed production DLLs, unchanged, with NVIDIA's licence texts beside them), as it already includes NVIDIA's DLSS models in `bin\dlss\`. larp does not ship OptiScaler, Intel's XeSS binaries or MFG Unlocker (which carries program data derived from Intel's XeSS SDK): each comes from its own source under its own terms. Get each from the place named below.
+From v1.4-rc.2 the Windows NVIDIA package includes NVIDIA Streamline in `Larp\bin\streamline\` (NVIDIA's signed production DLLs, unchanged, with NVIDIA's licence texts beside them), as it already includes NVIDIA's DLSS models in `bin\dlss\`. larp does not ship OptiScaler, Intel's XeSS binaries or MFG Unlocker (which carries program data derived from Intel's XeSS SDK): each comes from its own source under its own terms. Get each from the place named below.
 
 ## 1. What works without adding anything
 
@@ -31,7 +31,7 @@ Close the game first. Everything goes into `Larp\bin\` (the folder of `larp.exe`
 
 1. **OptiScaler 0.9.5 or newer** — <https://github.com/optiscaler/OptiScaler/releases> (GPL-3.0). Copy the archive's contents into `Larp\bin\` (its DLLs, `OptiScaler.ini`, the `D3D12_Optiscaler\` and `Licenses\` folders), then rename `OptiScaler.dll` to **`dxgi.dll`**. The files this setup uses are `dxgi.dll`, `OptiScaler.ini`, and Intel's `libxess_fg.dll` and `libxell.dll`. You do not need its setup script.
 2. **MFG Unlocker 1.7.3 or newer** — <https://github.com/dashdogy/MFG-Unlocker/releases>. Copy `MFGUnlocker.dll`, renamed to **`winmm.dll`**. It is unsigned; security software may ask about it.
-3. **NVIDIA Streamline 2.14 or newer** — already in **`Larp\bin\streamline\`** from v1.4.0 on (Windows NVIDIA package): nothing to download. On an older package, or one without that folder, take `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll` and `sl.pcl.dll` from <https://github.com/NVIDIA-RTX/Streamline/releases> (NVIDIA's signed production DLLs; larp checks the signature).
+3. **NVIDIA Streamline 2.14 or newer** — already in **`Larp\bin\streamline\`** from v1.4-rc.2 on (Windows NVIDIA package): nothing to download. On an older package, or one without that folder, take `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll` and `sl.pcl.dll` from <https://github.com/NVIDIA-RTX/Streamline/releases> (NVIDIA's signed production DLLs; larp checks the signature).
 
 The pack also puts a newer `nvngx_dlss.dll` (DLSS 310.9.16, from <https://github.com/NVIDIA/DLSS>) beside `larp.exe`. larp's own DLSS model is the one in `bin\dlss\`; whether OptiScaler needs a copy beside it has not been tested here, so copy it too if DLSS does not come up.
 
@@ -61,20 +61,22 @@ Start at 2x. Leave `[DLSS] RenderPresetOverride` at `auto` (see *Known issues*).
 2. Load a save. On the main menu and loading screens no frames are generated.
 3. Insert opens OptiScaler's menu (the unlocker's panel is in it). The multiplier is OptiScaler's and the unlocker's to set: `InterpolationCount`, their menu, or with the unlocker's "follow" mode larp's F10 multiplier.
 
-From this build on, larp finds the two tools by their version resource at start and does the rest itself:
+From v1.4-rc.1 on, larp finds the two tools by their version resource at start and does the rest itself:
 
 - MFG Unlocker in `bin\` (as `winmm.dll`), `bin\mfg\` or `Larp\mfg\` is used without turning on **MFG Unlocker** in F10, and F10 then offers up to 6x.
 - With OptiScaler answering for DLSS-G (`FGInput=dlssg` or `nukems`, `Enabled=true`), the Streamline backend is picked. `play.log` says `frame generation: Streamline backend picked for OptiScaler`, and names any Streamline file that is missing.
 - The F10 frame generation status says whose frames they are.
 
-On v1.3.0 and older, also turn on F10 → Frames → **MFG Unlocker** (under *Compatibility mods*) and set **Frame generation pacing** to Streamline.
+On v1.3.1 and older, also turn on F10 → Frames → **MFG Unlocker** (under *Compatibility mods*) and set **Frame generation pacing** to Streamline.
 
-To keep larp from doing this, put one of these in `Larp\user.ps1` where your build has that file (updates keep it), else in `Larp\bin\launch.ps1`:
+To keep larp from doing this, put one of these in `Larp\user.ps1` (updates keep it; copy `user.example.ps1` to make it), or the same names as `NAME=value` lines in `Larp\user.env`; on an older package without either, in `Larp\bin\launch.ps1`:
 
 ```powershell
-$env:LARP_MFG_UNLOCKER = '0'    # do not use an unlocker found in larp's folder
+$env:LARP_MFG_UNLOCKER = '0'    # do not pick an unlocker in larp's folders by itself
 $env:LARP_FG_BACKEND   = 'ngx'  # keep larp's own frame generation path
 ```
+
+`LARP_MFG_UNLOCKER=0` stops only that automatic pick. The unlocker set up above as `Larp\bin\winmm.dll` is still loaded at start, as any `winmm.dll` beside `larp.exe` is. To run without it, for example to see whether a crash happens without it: quit the game, clear `LARP_MFG_UNLOCKER_DLL` if you set it, move that `winmm.dll` to a folder outside `Larp\`, and start again. Leave Windows' own `winmm.dll` (in `C:\Windows\System32`) where it is. The `winmm.dll:` line in `play.log` then says `(Windows' own, ...)`, not `(proxy beside larp, ...)`.
 
 ### Removing it
 
@@ -86,7 +88,7 @@ Delete from `Larp\bin\`: `dxgi.dll`, `winmm.dll`, `OptiScaler.ini`, `libxess_fg.
 - **Surfaces shimmer or flicker after installing a pack.** Some packs' `OptiScaler.ini` force a DLSS preset (`[DLSS] RenderPresetOverride = true`, `RenderPresetForAll = 1`). Set `RenderPresetOverride = auto`. larp warns about this line in `play.log`.
 - **Black, wrong or late textures, stutter.** XeFG, OptiScaler and DLSS all take video memory that larp's streaming budget does not know about. On an 8 GB card lower the stream budget by about 1 GB, use 2x or 3x, and DLSS Balanced or Performance. 16 GB of system memory is tight as well.
 - **"DLSS frame generation could not start on this GPU" (#4478).** That is MFG Unlocker's own message: its DLSS-G start failed on an RTX 20/30 card and it holds frame generation off. Without OptiScaler it has no other route. Add OptiScaler as above, or set the frame generator to FSR. larp now says this at start and in F10 when frame generation is on and nothing is generated.
-- **Nothing above 2x in F10.** On v1.3.0 and older this is **MFG Unlocker** (F10 → Frames) being off (importing a settings file without it, or resetting the menu): the unlocker's `winmm.dll` is loaded all the same, but larp holds DLSS at what the card gives. From this build on the unlocker is known by its file. If one of the tools' own files was edited, put the original back.
+- **Nothing above 2x in F10.** On v1.3.1 and older this is **MFG Unlocker** (F10 → Frames) being off (importing a settings file without it, or resetting the menu): the unlocker's `winmm.dll` is loaded all the same, but larp holds DLSS at what the card gives. From v1.4-rc.1 on the unlocker is known by its file. If one of the tools' own files was edited, put the original back.
 - **An FPS counter disappears when it is moved out of the top left corner.** Reported once and not traced yet (it is not established whether it was OptiScaler's counter, the unlocker's or larp's F9 panel). Leave the position at its default.
 - **`nv-profile --mb`** sets the NVIDIA driver's shader heap for larp. It has nothing to do with frame generation and is not needed for this.
 - **Generated frames are not free.** They do not lower input delay; 5x on a card that renders 20 frames a second still answers like 20.
