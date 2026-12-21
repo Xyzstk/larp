@@ -1458,6 +1458,42 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
+/// Visit joined exact reads minus the sorted, disjoint intervals from
+/// Pending::overlaps_clamped. A writer may cover several separate reads,
+/// so consume it only once its end is behind the cursor.
+fn visit_exact_free(
+    ranges: &[(usize, usize)],
+    busy: &[(usize, usize)],
+    mut visit: impl FnMut(usize, usize),
+) -> usize {
+    let mut skipped = 0;
+    let mut i = 0;
+    for &(mut at, end) in ranges {
+        while let Some(&(lo, hi)) = busy.get(i) {
+            if hi <= at {
+                i += 1;
+                continue;
+            }
+            if lo >= end {
+                break;
+            }
+            if at < lo {
+                visit(at, lo);
+                at = lo;
+            }
+            skipped += hi.min(end) - at;
+            at = hi;
+            if at >= end {
+                break;
+            }
+        }
+        if at < end {
+            visit(at, end);
+        }
+    }
+    skipped
+}
+
 /// The pieces a shadow copy may read, if taken ranges must be excluded.
 #[inline]
 fn copy_parts(
@@ -4665,30 +4701,29 @@ impl Shadow {
             return (0, 0, 0);
         };
         let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
         let mut copied = 0;
-        for &(lo, hi) in &free {
+        let skipped = visit_exact_free(&ranges, &busy, |lo, hi| {
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
             let once = |a: usize, b: usize| {
                 crate::regions::why(a, b, crate::regions::Why::Final);
                 self.copy(a, b)
             };
-            let plain = match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
+            let by_size = |a, b| {
+                crate::regions::why(a, b, crate::regions::Why::BySize);
+                self.copy(a, b)
+            };
+            match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
                 Some((plain, bytes)) => {
                     copied += bytes;
-                    plain
+                    for (a, b) in plain {
+                        copied += by_size(a, b);
+                    }
                 }
-                None => vec![(lo, hi)],
-            };
-            for (a, b) in plain {
-                crate::regions::why(a, b, crate::regions::Why::BySize);
-                copied += self.copy(a, b);
+                None => copied += by_size(lo, hi),
             }
-        }
-        let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
-        let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
-        (ranges.len(), copied, asked - free_bytes)
+        });
+        (ranges.len(), copied, skipped)
     }
 
     /// `ranges` of title memory cut to the buffer, in order, those that
@@ -7475,6 +7510,43 @@ mod tests {
         }
         assert_eq!(&gpu[..], [vec![9; 4], vec![2; 8], vec![3; 8], vec![1; 4],
             vec![9; 8], vec![4; 4], vec![9; 28]].concat());
+    }
+
+    #[test]
+    fn exact_free_keeps_writers_across_gaps_and_counts_only_requested_bytes() {
+        let reads = [(2, 6), (8, 10), (12, 24), (28, 32)];
+        let busy = [(0, 2), (4, 14), (16, 18), (19, 20), (24, 28), (32, 50)];
+        let mut free = Vec::new();
+        let skipped = visit_exact_free(&reads, &busy, |a, b| free.push((a, b)));
+        assert_eq!(free, [(2, 4), (14, 16), (18, 19), (20, 24), (28, 32)]);
+        assert_eq!(skipped, 9);
+        assert_eq!(visit_exact_free(&reads, &[(0, 40)], |_, _| unreachable!()), 22);
+        free.clear();
+        assert_eq!(visit_exact_free(&reads, &[], |a, b| free.push((a, b))), 0);
+        assert_eq!(free, reads);
+    }
+
+    // cargo test --release -p larp-gpu --lib exact_free_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn exact_free_cost() {
+        use std::hint::black_box;
+
+        let reads: Vec<_> = (0..1024).map(|i| (8 * i, 8 * i + 6)).collect();
+        let busy: Vec<_> = (0..256).map(|i| (32 * i + 3, 32 * i + 11)).collect();
+        let mut times = Vec::new();
+        for pass in 0..16 {
+            let start = std::time::Instant::now();
+            let skipped = visit_exact_free(black_box(&reads), black_box(&busy), |a, b| {
+                black_box((a, b));
+            });
+            assert_eq!(skipped, 256 * 6);
+            if pass != 0 {
+                times.push(start.elapsed());
+            }
+        }
+        times.sort_unstable();
+        eprintln!("1024 exact reads min/median/max {:?} {:?} {:?}", times[0], times[7], times[14]);
     }
 
     #[test]
