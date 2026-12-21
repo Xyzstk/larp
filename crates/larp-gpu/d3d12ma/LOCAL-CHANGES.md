@@ -33,6 +33,13 @@ drain selection under the existing lock. `Pool::LarpState`, `LarpSparse` and
 is tried after other blocks, before growing. Emptying or reusing it clears the mark.
 The existing empty block release policy still applies.
 
+## Do not refill a retiring block first
+
+Track leaving bytes per block under the pool lock. Prefer partially occupied
+blocks with surviving pieces, then wholly retiring blocks, empty blocks and
+explicit drains. Every pass uses normal placement and alignment checks.
+Leaving bytes remain allocated until Free. No resource is relocated.
+
 ## Keeping empty blocks is a switch
 
 `Allocator::LarpSetKeepEmptyBlocks` (per allocator, off by default; `larp_d3d12ma_set_keep_empty` in `shim.cpp`) turns the behaviour above on. The layer turns it on for an Intel adapter only. Off, `BlockVector::Free` is upstream's: at most one completely empty block, the others deleted as they empty or when the budget is exceeded.

@@ -1234,6 +1234,24 @@ mod spare_tests {
         drop((third, c, d));
         trim_test_allocator(allocator.0, 0);
         assert_eq!(heaps_and_empty(allocator.0), [0, 0]);
+
+        // Identical free space. Without a preference the first block wins.
+        let (first, second, third) = (place(), place(), place());
+        let pending = Placement::of(&first).expect("retiring piece");
+        let live = Placement::of(&third).expect("surviving piece");
+        assert_ne!(pending.heap(), live.heap());
+        drop(second);
+        assert!(pending.leaving() && pending.leaving());
+        let packed = place();
+        assert_eq!(Placement::of(&packed).expect("packed").heap(), live.heap());
+        let fallback = place();
+        assert_eq!(Placement::of(&fallback).expect("fallback").heap(), pending.heap());
+        assert_eq!(heaps_and_empty(allocator.0), [2, 0]);
+        drop((pending, first));
+        assert_eq!(pool_state(&allocator)[0][1], 0);
+        drop((live, third, packed, fallback));
+        trim_test_allocator(allocator.0, 0);
+        assert_eq!(heaps_and_empty(allocator.0), [0, 0]);
     }
 }
 

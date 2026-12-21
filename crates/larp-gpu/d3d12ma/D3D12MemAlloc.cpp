@@ -5516,6 +5516,8 @@ public:
 
     // larp: GetTickCount64() (ms) at which the block last became empty. Kept by BlockVector.
     UINT64 m_EmptySinceMs;
+    // Protected by the block vector lock. A pending piece still owns its bytes.
+    UINT64 m_LarpRetiring = 0;
     bool m_LarpDraining = false; // larp: allocate here last until empty or reused.
 
     // 'algorithm' should be one of the *_ALGORITHM_* flags in enums POOL_FLAGS or VIRTUAL_BLOCK_FLAGS
@@ -8750,6 +8752,7 @@ void BlockVector::LarpLeaving(Allocation* piece)
     {
         piece->m_Placed.leaving = true;
         m_LarpPending += piece->GetSize();
+        piece->m_Placed.block->m_LarpRetiring += piece->GetSize();
     }
 }
 
@@ -8757,7 +8760,12 @@ void BlockVector::LarpReturned(Allocation* piece, NormalBlock* block)
 {
     ++m_LarpRevision;
     m_LarpTaken -= piece->GetSize();
-    if (piece->m_Placed.leaving) m_LarpPending -= piece->GetSize();
+    if (piece->m_Placed.leaving)
+    {
+        D3D12MA_ASSERT(block->m_LarpRetiring >= piece->GetSize());
+        block->m_LarpRetiring -= piece->GetSize();
+        m_LarpPending -= piece->GetSize();
+    }
     if (block->m_LarpDraining && block->m_pMetadata->IsEmpty())
     {
         block->m_LarpDraining = false;
@@ -9139,14 +9147,32 @@ HRESULT BlockVector::AllocatePage(
         (m_Blocks.size() < m_MaxBlockCount);
 
     // 1. Search existing allocations. larp: try draining blocks last, before growing.
-    for (unsigned pass = 0; pass <= (m_LarpDraining != 0 ? 1u : 0u); ++pass)
+    // Among ordinary blocks leave a wholly retiring block alone if another
+    // occupied block fits. Reuse it before opening an empty block. Explicit
+    // drains still come last. In the common case a single scan suffices.
+    unsigned remaining = 1;
+    for (unsigned pass = 0; remaining; ++pass)
     {
+        if (!(remaining & (1u << pass))) continue;
+        remaining &= ~(1u << pass);
         // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
         for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
-            if (pCurrBlock->m_LarpDraining != (pass != 0)) continue; // larp
+            unsigned priority = 0;
+            if (pCurrBlock->m_LarpDraining)
+                priority = 3;
+            else if (m_LarpPending != 0)
+            {
+                const UINT64 retiring = pCurrBlock->m_LarpRetiring;
+                if (retiring && retiring == pCurrBlock->GetSize() - pCurrBlock->m_pMetadata->GetSumFreeSize())
+                    priority = 1;
+                else if (m_EmptyBlockCount && pCurrBlock->m_pMetadata->IsEmpty())
+                    priority = 2;
+            }
+            if (priority > pass) remaining |= 1u << priority;
+            if (pass != priority) continue;
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,
