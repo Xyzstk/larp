@@ -1501,6 +1501,20 @@ struct Detiled {
     hashes: Vec<((u32, u32), u64)>,
 }
 
+type DetilePart = (u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64);
+
+/// Reserve the result vectors from the exact parts that survived layout checks.
+fn reserve_detile_outputs(d: &mut Detiled, parts: &[DetilePart], hashes: bool, cpu: bool) {
+    d.done.reserve(parts.len());
+    if hashes {
+        d.hashes.reserve(parts.len());
+    }
+    if cpu {
+        d.cpu
+            .reserve(parts.iter().filter(|part| part.0 == 0).count());
+    }
+}
+
 /// A hash of a piece detiled into upload memory at `data` (its footprint's
 /// offset from there): the bytes of its rows, not the rows' padding.
 ///
@@ -1678,7 +1692,13 @@ fn detile(
     let slices = if three_d { 0..1 } else if whole { 0..layout.slices } else { read_slices(layout, offset, end) };
     let levels = new.0.max(shift)..new.1.min(layout.desc.mips + shift);
     // Keep each slice contiguous, in the same order as the upload copies.
-    let mut parts = Vec::new();
+    // Whole reads visit every slice/mip pair, so size this list once. Partial
+    // reads can cover only a small subset and keep the incremental path.
+    let mut parts: Vec<DetilePart> = if whole {
+        Vec::with_capacity(slices.len().saturating_mul(levels.len()))
+    } else {
+        Vec::new()
+    };
     let mut total = 0u64;
     for slice in slices {
         for level in levels.clone() {
@@ -1713,6 +1733,7 @@ fn detile(
         add(NO_UPLOAD, 1);
         return d;
     };
+    reserve_detile_outputs(&mut d, &parts, hashes, cpu);
     let mut copies = Vec::with_capacity(parts.len());
     let mut detile_parts = Vec::with_capacity(levels.len());
     for these in parts.chunk_by(|a, b| a.1 == b.1) {
@@ -4494,7 +4515,148 @@ mod upload_row_tests {
 
 #[cfg(test)]
 mod upload_image_tests {
+    /// Run with `cargo test -p larp-gpu --lib detile_output_vector_growth_benchmark -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual allocation microbenchmark"]
+    fn detile_output_vector_growth_benchmark() {
+        fn growth<T>(v: &mut Vec<T>, n: usize, mut item: impl FnMut(usize) -> T) -> usize {
+            let mut count = 0;
+            let mut cap = v.capacity();
+            for i in 0..n {
+                v.push(item(i));
+                if v.capacity() != cap {
+                    count += 1;
+                    cap = v.capacity();
+                }
+            }
+            count
+        }
+
+        fn part(i: usize) -> super::DetilePart {
+            (
+                if i < 3 { 0 } else { 1 },
+                i as u32,
+                0,
+                super::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+                1,
+                0,
+            )
+        }
+
+        let mut baseline = [0usize; 4];
+        let mut reserved_initial = [0usize; 4];
+        let mut reserved_followup = [0usize; 4];
+        for _ in 0..10_000 {
+            let mut parts = Vec::new();
+            baseline[0] += growth(&mut parts, 36, part);
+            let mut d = super::Detiled {
+                upload: None,
+                base: std::ptr::null(),
+                done: Vec::new(),
+                misplaced: false,
+                cpu: Vec::new(),
+                hashes: Vec::new(),
+            };
+            baseline[1] += growth(&mut d.done, 36, |i| (i as u32, 0));
+            baseline[2] += growth(&mut d.hashes, 36, |i| ((i as u32, 0), 0));
+            baseline[3] += growth(&mut d.cpu, 3, |i| (i as u32, Vec::new()));
+            std::hint::black_box((parts, d));
+
+            let mut parts = Vec::new();
+            let before = parts.capacity();
+            parts.reserve(36);
+            reserved_initial[0] += usize::from(parts.capacity() != before);
+            reserved_followup[0] += growth(&mut parts, 36, part);
+
+            let mut d = super::Detiled {
+                upload: None,
+                base: std::ptr::null(),
+                done: Vec::new(),
+                misplaced: false,
+                cpu: Vec::new(),
+                hashes: Vec::new(),
+            };
+            let before_done = d.done.capacity();
+            let before_hashes = d.hashes.capacity();
+            let before_cpu = d.cpu.capacity();
+            super::reserve_detile_outputs(&mut d, &parts, true, true);
+            reserved_initial[1] += usize::from(d.done.capacity() != before_done);
+            reserved_initial[2] += usize::from(d.hashes.capacity() != before_hashes);
+            reserved_initial[3] += usize::from(d.cpu.capacity() != before_cpu);
+
+            reserved_followup[1] += growth(&mut d.done, 36, |i| (i as u32, 0));
+            reserved_followup[2] += growth(&mut d.hashes, 36, |i| ((i as u32, 0), 0));
+            reserved_followup[3] += growth(&mut d.cpu, 3, |i| (i as u32, Vec::new()));
+            std::hint::black_box((parts, d));
+        }
+
+        assert!(
+            baseline
+                .iter()
+                .zip(reserved_initial)
+                .all(|(before, initial)| *before >= initial),
+            "initial reservations must not create more capacity changes than incremental growth"
+        );
+        assert_eq!(
+            reserved_followup, [0; 4],
+            "no populated vector may grow after reservation"
+        );
+        eprintln!(
+            "36-part whole read, 10,000 iterations: baseline growths {baseline:?}; \
+             observed initial capacity changes {reserved_initial:?}; \
+             post-reservation growths {reserved_followup:?}"
+        );
+    }
     use super::*;
+
+    #[test]
+    fn detile_output_reservation_skips_disabled_and_absent_outputs() {
+        fn part(i: usize) -> super::DetilePart {
+            (
+                if i < 3 { 0 } else { 1 },
+                i as u32,
+                0,
+                super::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+                1,
+                0,
+            )
+        }
+
+        let parts: Vec<_> = (0..36).map(part).collect();
+        let mut disabled = super::Detiled {
+            upload: None,
+            base: std::ptr::null(),
+            done: Vec::new(),
+            misplaced: false,
+            cpu: Vec::new(),
+            hashes: Vec::new(),
+        };
+        super::reserve_detile_outputs(&mut disabled, &parts, false, false);
+        assert!(disabled.done.capacity() >= parts.len());
+        assert_eq!(disabled.hashes.capacity(), 0);
+        assert_eq!(disabled.cpu.capacity(), 0);
+
+        let shifted: Vec<_> = (0..36)
+            .map(|i| {
+                let mut part = part(i);
+                part.0 += 1;
+                part
+            })
+            .collect();
+        let mut no_level_zero = super::Detiled {
+            upload: None,
+            base: std::ptr::null(),
+            done: Vec::new(),
+            misplaced: false,
+            cpu: Vec::new(),
+            hashes: Vec::new(),
+        };
+        super::reserve_detile_outputs(&mut no_level_zero, &shifted, true, true);
+        assert!(no_level_zero.done.capacity() >= shifted.len());
+        assert!(no_level_zero.hashes.capacity() >= shifted.len());
+        assert_eq!(no_level_zero.cpu.capacity(), 0);
+    }
+
 
     #[test]
     #[ignore = "requires a D3D12 host"]
