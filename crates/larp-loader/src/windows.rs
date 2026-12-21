@@ -495,8 +495,9 @@ impl LoadedImage {
             .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)))?;
         let slot = (self.base() + entry.iat_slot_rva as usize) as *const u64;
         // SAFETY: the parser only yields slots inside the image, which are
-        // readable once mapped.
-        Some((entry.iat_slot_rva, unsafe { slot.read_volatile() } as usize))
+        // readable once mapped. The helper preserves volatile access when unaligned.
+        let value = unsafe { read_volatile_u64(slot) };
+        Some((entry.iat_slot_rva, value as usize))
     }
 
     /// Puts `hook` in the IAT slot [`Self::bound_import`] finds, once
@@ -578,26 +579,26 @@ impl LoadedImage {
         unsafe { write_slot(slot, rva, pointer) }
     }
 
-    /// Protects and restores each slot on its own: import tables can sit in
-    /// sections with different protections (delay-load tables in `.didat`).
+    /// Protects each page covered by an IAT slot independently: an import
+    /// slot can straddle two pages whose original protections differ.
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
-        for &(rva, address) in slots {
-            let slot = (self.base() + rva as usize) as *mut u64;
-            let mut old = 0;
-            // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-                bail!(
-                    "VirtualProtect(IAT slot {rva:#x}) failed: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
-            let mut ignored = 0;
-            // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
-        }
-        Ok(())
+        write_iat_slots_with_protection(
+            self.base(),
+            slots,
+            |address, len, protection, old| {
+                // SAFETY: the parser only yields slots inside the mapped image.
+                if unsafe { VirtualProtect(address as *const c_void, len, protection, old) } == 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            },
+            |address, value| {
+                // SAFETY: the slot is in the image; the helper made every page
+                // it covers writable and handles unaligned slots.
+                unsafe { write_volatile_u64(address as *mut u64, value) }
+            },
+        )
     }
 
     /// Calls the image's TLS callbacks with `reason` (e.g. `DLL_PROCESS_ATTACH`).
@@ -743,6 +744,107 @@ pub enum SlotError {
     NotCode { rva: u32 },
     #[error("the page of the slot at {rva:#x} could not be made writable: {error}")]
     Unwritable { rva: u32, error: std::io::Error },
+}
+
+// Windows x64 uses 4 KiB pages.
+const IAT_PAGE_SIZE: usize = 0x1000;
+
+/// Write IAT slots while preserving the original protection of every page
+/// touched by each slot. A single VirtualProtect over a cross-page slot only
+/// reports the first page's old protection.
+fn write_iat_slots_with_protection<P, W>(
+    base: usize,
+    slots: &[(u32, usize)],
+    mut protect: P,
+    mut write: W,
+) -> Result<()>
+where
+    P: FnMut(usize, usize, u32, &mut u32) -> std::io::Result<()>,
+    W: FnMut(usize, u64),
+{
+    let slot_size = std::mem::size_of::<u64>();
+    for &(rva, address) in slots {
+        let slot = base
+            .checked_add(rva as usize)
+            .ok_or_else(|| anyhow::anyhow!("IAT slot {rva:#x} address overflow"))?;
+        let first_len = (IAT_PAGE_SIZE - (slot & (IAT_PAGE_SIZE - 1))).min(slot_size);
+        let second_len = slot_size - first_len;
+        let second_addr =
+            if second_len == 0 {
+                None
+            } else {
+                Some(slot.checked_add(first_len).ok_or_else(|| {
+                    anyhow::anyhow!("cross-page IAT slot {rva:#x} address overflow")
+                })?)
+            };
+
+        let mut old_first = 0;
+        if let Err(error) = protect(slot, first_len, PAGE_READWRITE, &mut old_first) {
+            bail!("VirtualProtect(IAT slot {rva:#x}) failed: {error}");
+        }
+
+        let Some(second_addr) = second_addr else {
+            write(slot, address as u64);
+            // Preserve main's existing best-effort restore semantics.
+            let mut ignored = 0;
+            let _ = protect(slot, first_len, old_first, &mut ignored);
+            continue;
+        };
+
+        let mut old_second = 0;
+        if let Err(error) = protect(second_addr, second_len, PAGE_READWRITE, &mut old_second) {
+            // The first page was changed, but no write has happened yet.
+            let mut ignored = 0;
+            let _ = protect(slot, first_len, old_first, &mut ignored);
+            bail!("VirtualProtect(IAT slot {rva:#x}, second page) failed: {error}");
+        }
+
+        write(slot, address as u64);
+
+        // Attempt both restores even if one fails, matching main's current
+        // best-effort behavior after a successful IAT write.
+        let mut ignored = 0;
+        let _ = protect(second_addr, second_len, old_second, &mut ignored);
+        let mut ignored = 0;
+        let _ = protect(slot, first_len, old_first, &mut ignored);
+    }
+    Ok(())
+}
+
+/// Read a mapped IAT entry without weakening volatile semantics for unaligned slots.
+///
+/// # Safety
+/// The slot must point to eight readable bytes.
+unsafe fn read_volatile_u64(slot: *const u64) -> u64 {
+    if (slot as usize).is_multiple_of(std::mem::align_of::<u64>()) {
+        // SAFETY: the caller guarantees eight readable bytes and this branch checks alignment.
+        unsafe { slot.read_volatile() }
+    } else {
+        let mut bytes = [0u8; std::mem::size_of::<u64>()];
+        let source = slot.cast::<u8>();
+        for (offset, byte) in bytes.iter_mut().enumerate() {
+            // SAFETY: the caller guarantees the full eight-byte range is readable; u8 is aligned to 1.
+            *byte = unsafe { source.add(offset).read_volatile() };
+        }
+        u64::from_ne_bytes(bytes)
+    }
+}
+
+/// Write a mapped IAT entry without weakening volatile semantics for unaligned slots.
+///
+/// # Safety
+/// The slot must point to eight writable bytes.
+unsafe fn write_volatile_u64(slot: *mut u64, value: u64) {
+    if (slot as usize).is_multiple_of(std::mem::align_of::<u64>()) {
+        // SAFETY: the caller guarantees eight writable bytes and this branch checks alignment.
+        unsafe { slot.write_volatile(value) };
+    } else {
+        let destination = slot.cast::<u8>();
+        for (offset, byte) in value.to_ne_bytes().into_iter().enumerate() {
+            // SAFETY: the caller guarantees the full eight-byte range is writable; u8 is aligned to 1.
+            unsafe { destination.add(offset).write_volatile(byte) };
+        }
+    }
 }
 
 unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), SlotError> {
@@ -1026,5 +1128,181 @@ mod tests {
         file_symlink(&title.join("own.dll"), &title.join("alias.dll")).expect("inner link");
         let alias = title_dll_file(&title, "alias.dll").expect("alias.dll");
         assert_eq!(alias, Some(title.join("alias.dll")));
+    }
+
+    struct PageAllocation(*mut std::ffi::c_void);
+
+    impl Drop for PageAllocation {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: this guard owns the allocation returned by VirtualAlloc.
+            unsafe {
+                let _ = VirtualFree(self.0, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    #[test]
+    fn write_slots_crossing_page_restores_each_pages_protection() {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_READONLY,
+            VirtualAlloc, VirtualProtect, VirtualQuery,
+        };
+
+        // SAFETY: this test owns two committed pages and uses an unaligned
+        // 8-byte IAT slot that deliberately crosses their boundary.
+        unsafe {
+            let mem = VirtualAlloc(
+                std::ptr::null(),
+                0x2000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READONLY,
+            );
+            assert!(!mem.is_null());
+            let _allocation = PageAllocation(mem);
+            let base = mem as usize;
+
+            let mut old = 0;
+            assert_ne!(
+                VirtualProtect(
+                    (base + 0x1000) as *const c_void,
+                    0x1000,
+                    PAGE_EXECUTE_READ,
+                    &mut old,
+                ),
+                0
+            );
+
+            let mut calls = 0usize;
+            super::write_iat_slots_with_protection(
+                base,
+                &[(0xFFC, 0x1234_5678_9ABC_DEF0)],
+                |address, len, protection, old| {
+                    calls += 1;
+                    // SAFETY: the helper only passes ranges inside this test's committed pages.
+                    if VirtualProtect(address as *const c_void, len, protection, old) == 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |address, value| {
+                    // SAFETY: write_iat_slots_with_protection made both pages writable.
+                    super::write_volatile_u64(address as *mut u64, value);
+                },
+            )
+            .expect("cross-page IAT slot must be writable");
+
+            assert_eq!(calls, 4, "each page needs its own protect/restore pair");
+            assert_eq!(
+                super::read_volatile_u64((base + 0xFFC) as *const u64),
+                0x1234_5678_9ABC_DEF0
+            );
+
+            let mut first: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            let mut second: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(
+                VirtualQuery(
+                    mem,
+                    &mut first,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                ),
+                0
+            );
+            assert_ne!(
+                VirtualQuery(
+                    (base + 0x1000) as *const c_void,
+                    &mut second,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                ),
+                0
+            );
+            assert_eq!(first.Protect, PAGE_READONLY);
+            assert_eq!(second.Protect, PAGE_EXECUTE_READ);
+        }
+    }
+
+    #[test]
+    fn write_slots_second_page_protect_failure_restores_first_page() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        let base = 0x1000usize;
+        let mut calls = Vec::new();
+        let mut writes = 0usize;
+        let result = super::write_iat_slots_with_protection(
+            base,
+            &[(0xFFC, 0x1234)],
+            |address, len, protection, old| {
+                calls.push((address, len, protection));
+                match calls.len() {
+                    1 => {
+                        *old = PAGE_READONLY;
+                        Ok(())
+                    }
+                    2 => Err(std::io::Error::from_raw_os_error(5)),
+                    3 => {
+                        *old = 0;
+                        Ok(())
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            |_, _| writes += 1,
+        );
+
+        assert!(result.is_err());
+        assert_eq!(
+            writes, 0,
+            "the slot must not be written after page two fails"
+        );
+        assert_eq!(
+            calls,
+            vec![
+                (base + 0xFFC, 4, super::PAGE_READWRITE),
+                (base + 0x1000, 4, super::PAGE_READWRITE),
+                (base + 0xFFC, 4, PAGE_READONLY),
+            ]
+        );
+    }
+
+    #[test]
+    fn write_slots_restore_other_page_after_one_restore_fails() {
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_READONLY};
+
+        let base = 0x1000usize;
+        let mut calls = Vec::new();
+        let mut writes = 0usize;
+        let result = super::write_iat_slots_with_protection(
+            base,
+            &[(0xFFC, 0x1234)],
+            |address, len, protection, old| {
+                calls.push((address, len, protection));
+                match calls.len() {
+                    1 => {
+                        *old = PAGE_READONLY;
+                        Ok(())
+                    }
+                    2 => {
+                        *old = PAGE_EXECUTE_READ;
+                        Ok(())
+                    }
+                    3 => Err(std::io::Error::from_raw_os_error(5)),
+                    4 => {
+                        *old = 0;
+                        Ok(())
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            |_, _| writes += 1,
+        );
+
+        // Restore failures are intentionally best-effort, as in main.
+        assert!(result.is_ok());
+        assert_eq!(writes, 1);
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[2], (base + 0x1000, 4, PAGE_EXECUTE_READ));
+        assert_eq!(calls[3], (base + 0xFFC, 4, PAGE_READONLY));
     }
 }
