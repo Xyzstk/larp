@@ -1255,14 +1255,20 @@ fn pooled_zero_clears() {
 /// The title places its pool again while view slots still show members of
 /// the one before: a slot whose view has ended lets go of its resource, one
 /// whose view is live goes on showing it, and the old heap goes with the
-/// last of them. Slots that show anything else are left as they are.
+/// last of them. Its heap is evicted only after a look that follows the
+/// release of the last of them. Slots that show anything else are left as
+/// they are.
 #[test]
-#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+#[ignore = "requires hardware D3D12 enhanced barriers; run in isolation, with LARP_D3D12_DEBUG=1 for the debug layer's checks"]
 fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     use crate::{descriptor, hostmem};
     // Read once, at the first host copy in a pool. (Run in isolation.)
     unsafe { std::env::set_var("LARP_ALIAS_SHARE", "1") };
-    let host = host().expect("D3D12 host with enhanced barriers");
+    let Some(host) = host() else {
+        eprintln!("skipped: no D3D12 host with enhanced barriers here");
+        return;
+    };
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
     const HALF: usize = 64 << 20;
     // Never given back: the title's memory outlives its resources.
     let room = std::alloc::Layout::from_size_align(2 * HALF, 64 << 10).unwrap();
@@ -1305,8 +1311,15 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     // Listened to from here: the layer reports the size of the host's view
     // heap, past what D3D12 promises and taken by the driver.
     static ERROR: AtomicI32 = AtomicI32::new(-1);
-    let callback = Callback::listen(host, &ERROR)
-        .expect("enable LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    let callback = Callback::listen(host, &ERROR);
+    assert!(
+        !larp_core::switch::on("LARP_D3D12_DEBUG") || callback.is_some(),
+        "install Windows Graphics Tools for debug validation"
+    );
+    if callback.is_none() {
+        eprintln!("D3D12 debug layer off: its checks are skipped (LARP_D3D12_DEBUG=1 turns them on)");
+    }
+    let assert_clean = || callback.iter().for_each(Callback::assert_clean);
     let show = |slot: u32, texture: &TitleTexture| {
         descriptor::create_srv(null(), texture.guest(), null(), views.handle(slot).unwrap());
         assert_eq!(
@@ -1361,7 +1374,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     list.close();
     host.execute(&[&list]);
     drop(list);
-    callback.assert_clean();
+    assert_clean();
 
     drop(ended);
     place_pool(base, 2);
@@ -1386,7 +1399,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     list.close();
     host.execute(&[&list]);
     drop(list);
-    callback.assert_clean();
+    assert_clean();
     let white = 0x3C00;
     assert!(
         texels.iter().all(|&t| t == white),
@@ -1410,14 +1423,35 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     still(LIVE, &live);
     assert_eq!(shared(), 2 * one);
 
-    // The title releases it: its view ends, and the heap goes.
+    // The title releases it: its view ends, but slot LIVE still shows it
+    // until a look makes the slot again, so its heap stays resident.
+    let (handed, evicted) = crate::poolheap::evictions();
     drop(live);
+    assert_eq!(
+        crate::poolheap::evictions(),
+        (handed, evicted),
+        "(handed to retirement, evicted): the old heap at the release, before a look let go of slot {LIVE}"
+    );
     host.let_replaced_pools_go_at(later + 10_000);
     assert_eq!(slots.kept_by(LIVE), None);
+    assert_eq!(
+        crate::poolheap::evictions().0,
+        handed + 1,
+        "the old heap is handed to retirement by the look after the release"
+    );
+    // The driver call is the worker's: wait for it, bounded.
+    let waiting = std::time::Instant::now();
+    while crate::poolheap::evictions().1 == evicted {
+        assert!(
+            waiting.elapsed() < std::time::Duration::from_secs(10),
+            "the old heap was not evicted within 10 s of its retirement"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     host.let_replaced_pools_go_at(later + 20_000);
     assert_eq!(shared(), one);
     still(ALONE, &alone);
     still(NEXT, &next);
     assert!(next.1.pooled());
-    callback.assert_clean();
+    assert_clean();
 }

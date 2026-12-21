@@ -3352,15 +3352,22 @@ impl Drop for Resource {
                 twin.retire();
             }
         }
-        if let Backing::Address(at) = self.backing {
-            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
-        }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
             );
+        }
+        // After the tables above: this release may bring a look at the slots
+        // of a replaced pool layout, on any thread, and that look asks the
+        // shadow table whether a slot still shows this buffer's copy
+        // (`crate::descriptor`'s `still_shows`). Told first, the look could
+        // find the buffer still registered, keep the slot and hand the heap
+        // to eviction. A texture left its table at its last release
+        // ([`unlist`]), before this drop.
+        if let Backing::Address(at) = self.backing {
+            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         // The title's last Release of an object at a loaded handle: the
         // object names the handle no longer (its host copy, the handle's
@@ -4594,6 +4601,39 @@ pub(crate) mod copyback_tests {
         })));
         drop(released);
         assert!(BEFORE_TEXTURE_RETIRE.take().is_none(), "texture retirement was never reached");
+    }
+
+    /// A look at the slots of a replaced pool layout asks the shadow table
+    /// whether a slot still shows a buffer's copy, and the release of the
+    /// layout's last title object brings such a look on any thread: the
+    /// buffer has left that table by the time the pool hears of its release.
+    #[test]
+    fn a_released_buffer_leaves_the_shadow_table_before_the_pool_hears_of_it() {
+        const LEN: usize = 4096;
+        let at = Box::leak(vec![0u8; LEN].into_boxed_slice()).as_mut_ptr();
+        let mut desc = copyable_footprints_tests::tex2d_desc(28, 1, 1, 1, 1);
+        desc.dimension = BUFFER;
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        let buffer = new_resource(desc, heap, 0, Backing::Address(at), 0, std::ptr::null(), &[]);
+        let object = std::ptr::from_ref(&*buffer) as usize;
+        crate::shadow::register(object, at as u64, LEN as u64);
+        // Control: while it lives the table answers for its range.
+        assert!(crate::shadow::meets_registered(at as usize, LEN));
+        let heard = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let count = heard.clone();
+        crate::poolheap::ON_GONE.set(Some(Box::new(move |gone, address| {
+            if (gone, address) != (object, at as usize) {
+                return;
+            }
+            assert!(
+                !crate::shadow::meets_registered(at as usize, LEN),
+                "the pool heard of the release while the shadow table still had the buffer"
+            );
+            count.set(count.get() + 1);
+        })));
+        drop(buffer);
+        crate::poolheap::ON_GONE.set(None);
+        assert_eq!(heard.get(), 1, "the pool hears of the release once");
     }
 }
 
