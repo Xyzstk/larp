@@ -981,10 +981,11 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills). Returns whether any lane has
+    /// submitted reads still waiting.
+    fn submit(&mut self, id: u64) -> bool {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return self.lanes.values().any(|lane| !lane.reads.is_empty());
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -996,7 +997,7 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return self.lanes.values().any(|lane| !lane.reads.is_empty());
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
@@ -1014,7 +1015,9 @@ impl Lanes {
             }
         }
         lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        let waiting = self.lanes.values().map(|l| l.reads.len()).sum();
+        stats::depth(waiting);
+        waiting != 0
     }
 }
 
@@ -1363,11 +1366,24 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut lanes = scheduler.lock();
-    let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
-    tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    scheduler.submit_explicit(id);
+}
+
+impl Scheduler {
+    /// Explicit submit always processes status entries, but only signals
+    /// workers when there is a submitted read they could start.
+    fn submit_explicit(&self, id: u64) -> bool {
+        let mut lanes = self.lock();
+        let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
+        tracing::trace!(commands = pending, "dstorage: submit");
+        let wake = lanes.submit(id);
+        // Workers take the same lock before they inspect the predicate.
+        drop(lanes);
+        if wake {
+            self.work.notify_all();
+        }
+        wake
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1618,28 +1634,30 @@ struct ScratchBuf {
 }
 
 impl ScratchBuf {
-    fn take(slot: ScratchSlot, len: usize) -> Self {
-        if len == 0 {
-            return Self {
-                buf: Vec::new(),
-                len: 0,
-                slot,
-            };
+    fn take(slot: ScratchSlot, len: usize) -> Result<Self, std::collections::TryReserveError> {
+        Self::take_with(slot, len, Vec::try_reserve_exact)
+    }
+
+    fn take_with(
+        slot: ScratchSlot,
+        len: usize,
+        reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        let buf = if (1..=SCRATCH_RETAIN_CAP).contains(&len) {
+            slot.with(std::mem::take)
+        } else {
+            Vec::new()
+        };
+        // Own the taken buffer before growing it so a failed reservation
+        // returns the warm allocation through the usual Drop path.
+        let mut scratch = Self { buf, len: 0, slot };
+        if scratch.buf.len() < len {
+            let extra = len - scratch.buf.len();
+            reserve(&mut scratch.buf, extra)?;
+            scratch.buf.resize(len, 0);
         }
-        if len > SCRATCH_RETAIN_CAP {
-            return Self {
-                buf: vec![0; len],
-                len,
-                slot,
-            };
-        }
-        let mut buf = slot.with(std::mem::take);
-        if buf.len() < len {
-            // Avoid amortized doubling past SCRATCH_RETAIN_CAP when growing a warm buffer.
-            buf.reserve_exact(len - buf.len());
-            buf.resize(len, 0);
-        }
-        Self { buf, len, slot }
+        scratch.len = len;
+        Ok(scratch)
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -1711,7 +1729,8 @@ fn unpacked_source(
     let source =
         read_source(request).map_err(|hr| fail(request, file, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = ScratchBuf::take(ScratchSlot::Packed, request.intermediate_size as usize);
+        let mut packed = ScratchBuf::take(ScratchSlot::Packed, request.intermediate_size as usize)
+            .map_err(|_| fail(request, file, E_OUTOFMEMORY, "allocating packed scratch"))?;
         let n =
             inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, file, hr, "zlib"))?;
         packed.truncate(n);
@@ -1822,7 +1841,7 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 fn read_file_bytes(request: &Request) -> Result<ScratchBuf, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(ScratchBuf::take(ScratchSlot::Read, 0));
+        return ScratchBuf::take(ScratchSlot::Read, 0).map_err(|_| E_OUTOFMEMORY);
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1834,7 +1853,7 @@ fn read_file_bytes(request: &Request) -> Result<ScratchBuf, HRESULT> {
     {
         return Err(END_OF_FILE);
     }
-    let mut bytes = ScratchBuf::take(ScratchSlot::Read, size);
+    let mut bytes = ScratchBuf::take(ScratchSlot::Read, size).map_err(|_| E_OUTOFMEMORY)?;
     // Test-only pause after allocation; the probe retains its lifetime guard
     // in worker TLS until the enclosing execute call has finished.
     #[cfg(test)]
@@ -2760,6 +2779,40 @@ mod queue_tests {
     }
 
     #[test]
+    fn explicit_submit_skips_idle_wakes_but_handles_status_and_cross_lane_backlog() {
+        let array = status_array_for_test(2);
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(0, 8));
+        let scheduler = Scheduler {
+            lanes: Mutex::new(lanes),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+            workers_started: AtomicUsize::new(0),
+        };
+
+        assert!(!scheduler.submit_explicit(1));
+        scheduler.lock().lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 0));
+        assert!(!scheduler.submit_explicit(1));
+        assert_eq!(status_result(array, 0), S_OK);
+
+        {
+            let mut lanes = scheduler.lock();
+            let lane = lanes.lanes.get_mut(&2).unwrap();
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+            lane.unsubmitted.push(test_status(array, 1));
+        }
+        assert!(scheduler.submit_explicit(2));
+        assert!(scheduler.submit_explicit(1));
+        let job = scheduler.lock().start().expect("submitted read");
+        assert!(!scheduler.submit_explicit(1));
+        assert_eq!(status_result(array, 1), E_PENDING);
+        scheduler.lock().finish(&job, Ok(()));
+        assert_eq!(status_result(array, 1), S_OK);
+        release(array);
+    }
+
+    #[test]
     fn repeated_submit_preserves_status_boundaries_and_releases_status_ownership() {
         let array = status_array_for_test(2);
         let mut lanes = test_lanes(32 << 20);
@@ -3572,33 +3625,33 @@ mod queue_tests {
             workers_started: AtomicUsize::new(1),
         };
         let large = 1 << 20;
-        drop(ScratchBuf::take(ScratchSlot::Read, large));
-        drop(ScratchBuf::take(ScratchSlot::Packed, large));
+        drop(ScratchBuf::take(ScratchSlot::Read, large).unwrap());
+        drop(ScratchBuf::take(ScratchSlot::Packed, large).unwrap());
         store::with_reader_scratch(|buf| *buf = vec![0; large]);
         assert!(has_large_scratch());
         drop(scheduler.wait_for_work(scheduler.lock(), std::time::Duration::ZERO));
         assert!(!has_large_scratch());
         visit_scratch(|buf| assert_eq!(buf.capacity(), 0));
 
-        let small = ScratchBuf::take(ScratchSlot::Read, 4096);
+        let small = ScratchBuf::take(ScratchSlot::Read, 4096).unwrap();
         let ptr = small.as_ptr();
         drop(small);
         assert!(!has_large_scratch());
-        drop(ScratchBuf::take(ScratchSlot::Packed, large));
+        drop(ScratchBuf::take(ScratchSlot::Packed, large).unwrap());
         assert!(has_large_scratch());
         drop(scheduler.wait_for_work(scheduler.lock(), std::time::Duration::ZERO));
-        assert_eq!(ScratchBuf::take(ScratchSlot::Read, 4096).as_ptr(), ptr);
+        assert_eq!(ScratchBuf::take(ScratchSlot::Read, 4096).unwrap().as_ptr(), ptr);
         assert!(!has_large_scratch());
     }
 
     #[test]
     fn tls_scratch_reuses_bounded_allocation_and_hides_stale_tail() {
-        let mut first = ScratchBuf::take(ScratchSlot::Read, 4096);
+        let mut first = ScratchBuf::take(ScratchSlot::Read, 4096).unwrap();
         let first_ptr = first.as_ptr();
         first.as_mut_slice().fill(0x5A);
         drop(first);
 
-        let mut second = ScratchBuf::take(ScratchSlot::Read, 1024);
+        let mut second = ScratchBuf::take(ScratchSlot::Read, 1024).unwrap();
         assert_eq!(second.as_ptr(), first_ptr, "steady read should reuse TLS buffer");
         assert_eq!(second.len(), 1024);
         second.truncate(128);
@@ -3606,8 +3659,8 @@ mod queue_tests {
         drop(second);
 
         // Concurrent distinct slots must never collide on RefCell borrow.
-        let mut read_slot = ScratchBuf::take(ScratchSlot::Read, 256);
-        let mut packed_slot = ScratchBuf::take(ScratchSlot::Packed, 512);
+        let mut read_slot = ScratchBuf::take(ScratchSlot::Read, 256).unwrap();
+        let mut packed_slot = ScratchBuf::take(ScratchSlot::Packed, 512).unwrap();
         read_slot.as_mut_slice().fill(1);
         packed_slot.as_mut_slice().fill(2);
         assert_eq!(read_slot.len(), 256);
@@ -3616,17 +3669,35 @@ mod queue_tests {
         drop(packed_slot);
 
         // Oversized outliers above SCRATCH_RETAIN_CAP must drop instead of pinning TLS memory.
-        let outlier = ScratchBuf::take(ScratchSlot::Read, SCRATCH_RETAIN_CAP + 4096);
+        let outlier = ScratchBuf::take(ScratchSlot::Read, SCRATCH_RETAIN_CAP + 4096).unwrap();
         assert!(outlier.buf.capacity() > SCRATCH_RETAIN_CAP);
         drop(outlier);
 
-        let reused = ScratchBuf::take(ScratchSlot::Read, 256);
+        let reused = ScratchBuf::take(ScratchSlot::Read, 256).unwrap();
         assert_eq!(
             reused.as_ptr(),
             first_ptr,
             "retained bounded buffer must remain after outlier drop"
         );
         assert!(reused.buf.capacity() <= SCRATCH_RETAIN_CAP);
+    }
+
+    #[test]
+    fn scratch_reservation_failure_preserves_the_warm_read_buffer() {
+        let slot = ScratchSlot::Read;
+        slot.with(|cached| *cached = Vec::new());
+        let scratch = ScratchBuf::take(slot, 16).unwrap();
+        let pointer = scratch.as_ptr();
+        drop(scratch);
+        let failed = ScratchBuf::take_with(slot, 32, |buf, extra| {
+            assert_eq!(buf.len(), 16);
+            assert_eq!(extra, 16);
+            Vec::<u8>::new().try_reserve_exact(usize::MAX)
+        });
+        assert!(failed.is_err());
+        let reused = ScratchBuf::take(slot, 16).unwrap();
+        assert_eq!(reused.as_ptr(), pointer);
+        assert_eq!(&*reused, &[0; 16]);
     }
 
     #[test]
