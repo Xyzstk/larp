@@ -344,7 +344,17 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
     )
 }
 
+// Limit these replacements to wave32 profiles until runtime equivalence is verified on AMD wave64.
+const WAVE32_ONLY_COMPUTE: &[&str] = &["940c2635dc1312f4"];
+
+fn wave_profile_allowed(hash: &str, stage: &str, host_wave32: bool) -> bool {
+    host_wave32 || stage != "compute" || !WAVE32_ONLY_COMPUTE.contains(&hash)
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
+    if !wave_profile_allowed(hash, stage, larp_shader::emit::host_uses_wave32()) {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     files().get(&(hash, stage)).map(|file| host_build(file, committed_guard()))
@@ -1830,6 +1840,20 @@ mod tests {
 
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn final_gather_compute_requires_wave32() {
+        assert!(super::wave_profile_allowed("940c2635dc1312f4", "compute", true));
+        assert!(!super::wave_profile_allowed("940c2635dc1312f4", "compute", false));
+    }
+
+    #[test]
+    fn other_compute_programs_and_stages_allow_both_wave_profiles() {
+        for wave32 in [false, true] {
+            assert!(super::wave_profile_allowed("191ecaed66eea3b1", "compute", wave32));
+            assert!(super::wave_profile_allowed("940c2635dc1312f4", "pixel", wave32));
+        }
+    }
 
     fn plain_file(path: PathBuf) -> File {
         File {
