@@ -95,16 +95,24 @@ A new `COMMENT` review does **not** clear an earlier `CHANGES_REQUESTED` review 
 
 ### Who can do what
 - **Any reviewer:** re-review the exact head, account for their previous findings, and post the remaining gate. Outside contributors should supply the review ID, fixed head and resolution summary when requesting maintainer action; they need not have triage access to do useful review work.
-- **A reviewer with dismissal permission, or an authorized maintainer:** dismiss a resolved review, subject to the repository's review-dismissal restrictions. Do not assume that posting a review grants permission to dismiss it.
+- **A reviewer with dismissal permission, or an authorized maintainer:** dismiss a resolved review, subject to the repository's restrictions. A PR author may dismiss only under the documented fixed-review handoff below and only with existing dismissal permission. Neither authorship nor posting a review grants that permission.
 - **Someone with triage access or higher:** synchronize labels. Other contributors should request the label transition rather than attempt it or claim it occurred.
 
 ### Distinguish the remaining gate
 Use `REQUEST-CHANGES` (`CHANGES_REQUESTED` on GitHub) for unresolved author-actionable findings, including evidence the author must supply. Use `COMMENT`, not `APPROVE`, for maintainer-policy or external hardware/soak holds with no outstanding author action. Name that remaining gate explicitly.
 
+### Hand off a pending re-review
+
+- After addressing the blocking findings, the author replies to each finding with the fix, verification and exact head SHA, then requests re-review from the original reviewer.
+- Once the author posts that evidence, a different applicable Code Owner may take over immediately; there is no waiting period and the original reviewer can also take it. Record who takes the re-review in the PR thread so reviewers do not duplicate work. A handoff does not expire or clear any blocker.
+- The receiving Code Owner must be independent of the author and verify each blocking finding against the current head, recording what was fixed and what remains. A newer approval, elapsed time or a green CI result alone does not clear a change request.
+- **Author dismissal after a fix:** If a new head addresses every blocker in a specific old review and the author has dismissal permission, the author may dismiss that review without waiting for the original reviewer. First post a fix-and-verification reply for every blocker and re-check the live head and review ID. Record the old review and reviewed SHA, current head, and evidence in the dismissal reason. Leave same-head, disputed, unanswered, or unverified blockers active; if in doubt, hand off for independent review before dismissing. Authors without permission request maintainer action.
+- Dismissal is bookkeeping, not approval: a qualifying independent Code Owner must still verify the fixes on the current head and give the required approval. Do not bypass required CI, thread resolution, or Merge Queue gates. Do not auto-dismiss based on a push or an unrelated approval.
+
 ### Retire only a verified, resolved review
 1. Read all reviews and comments and re-review the **exact current head SHA**. Map every blocking finding from your earlier review to a verified fix or an outstanding item. If any remains unresolved, keep that change request active and state what remains.
 2. If all your blocking findings are fixed, identify your earlier review by reviewer, review ID and reviewed commit. Immediately before dismissal, re-fetch the head and reviews; if the head changed, re-review it first. A newer `COMMENT` alone is never evidence that the earlier findings are resolved.
-3. With the necessary permission, dismiss **only your own resolved** `CHANGES_REQUESTED` review, recording the fixed head and resolved findings in the reason. Otherwise, ask a maintainer to dismiss that exact review with that reason; do not silently treat it as cleared. A maintainer acting on that request must verify the resolution first, not dismiss unrelated reviewers' decisions to make the aggregate state green.
+3. With the necessary permission, dismiss **only your own resolved** `CHANGES_REQUESTED` review (except for the documented author handoff above), recording the fixed head and resolved findings in the reason. Otherwise, ask a maintainer to dismiss that exact review with that reason; do not silently treat it as cleared. A maintainer acting on that request must verify the resolution first, not dismiss unrelated reviewers' decisions to make the aggregate state green.
 4. Submit a fresh `COMMENT` review on the verified head naming the remaining external gate, not `APPROVE` while required evidence is missing. Re-fetch the reviews to verify the dismissal and the new review. If dismissal is still awaiting a maintainer, say so; the new comment does not supersede it. Another active change request still blocks the PR.
 
 ### Synchronize labels without clearing other gates
