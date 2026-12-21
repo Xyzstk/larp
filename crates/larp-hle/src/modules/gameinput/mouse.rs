@@ -3003,6 +3003,11 @@ fn reset_look_filter() {
 pub(super) fn discard_motion() {
     RAW_MOTION.store(0, Ordering::Relaxed);
     reset_puzzle_motion();
+    // Pool aiming also drains its store when aiming starts or stops, but that
+    // runs on the title's input update, which need not run before the mouse
+    // comes back.
+    POOL_DX.store(0, Ordering::Relaxed);
+    POOL_DY.store(0, Ordering::Relaxed);
     ACTION_PRESSED.store(0, Ordering::Relaxed);
     TRIGGER_PRESSED.store(0, Ordering::Relaxed);
     WHEEL_PAD_DX.store(0, Ordering::Relaxed);
@@ -9516,6 +9521,21 @@ mod tests {
         discard_motion();
         assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
         *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev;
+    }
+
+    #[test]
+    fn discard_motion_drops_pending_pool_aim_motion() {
+        let _guard = test_lock();
+        // Control: without a reset the store hands out both axes as added.
+        POOL_DX.store(7, Ordering::Relaxed);
+        POOL_DY.store(-3, Ordering::Relaxed);
+        assert_eq!(pool_motion(), (7, -3));
+        // Motion gathered before the mouse was let go must not move the
+        // next aim, even when no aiming change drained it in between.
+        POOL_DX.store(40, Ordering::Relaxed);
+        POOL_DY.store(-25, Ordering::Relaxed);
+        discard_motion();
+        assert_eq!(pool_motion(), (0, 0), "discard_motion left pool-aim motion pending");
     }
 
     #[test]
