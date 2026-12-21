@@ -2265,8 +2265,15 @@ fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
 /// is, so its discard has made the texture's metadata valid before copies
 /// that each write a part of it ([`zero_boxes`]). The first waits for
 /// everything: what used the memory last may be any member of the pool.
-fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
-    let (mut there, mut back) = (Vec::<Texture>::new(), Vec::new());
+/// The before-copy vector is cleared and the restore vector is appended to, so
+/// the caller can reuse its per-thread scratch buffers.
+fn copied_batch(
+    textures: &[Texture],
+    copied: &[usize],
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+) {
+    there.clear();
     for &i in copied {
         let Some(last) = chain_end(textures, i) else { continue };
         let t = textures[last];
@@ -2288,7 +2295,6 @@ fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Te
             ..t
         });
     }
-    (there, back)
 }
 
 /// A picked entry that waits for nothing (the title waits for the memory's
@@ -2361,10 +2367,9 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         let desc = unsafe { texture.GetDesc() };
         Some(clear_view_ranges(&desc, t.sub))
     }));
-    // The batches live in this thread's scratch across calls: no call
-    // allocates for its clears, the largest a call has needed is kept
-    // ([`BatchScratch`]). A call that copies zeros makes those two batches
-    // anew ([`copied_batch`]).
+    // The batches live in this thread's scratch across calls. After the
+    // largest call has warmed it, clears and copied-zero barriers reuse
+    // their capacity.
     SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let scratch = scratch.get_or_insert_with(BatchScratch::new);
@@ -2390,15 +2395,14 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         if !read.copied.is_empty()
             && let Some(zeros) = zero_texels()
         {
-            let (there, back) = copied_batch(&read.textures, &read.copied);
-            if !there.is_empty() {
-                record(&list.list7, &[], &there);
-                for t in &there {
+            copied_batch(&read.textures, &read.copied, &mut scratch.first, &mut scratch.then);
+            if !scratch.first.is_empty() {
+                record(&list.list7, &[], &scratch.first);
+                for t in &scratch.first {
                     // SAFETY: as above.
                     let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
                     copy_zeros(&list.list7, texture, t.sub, zeros);
                 }
-                scratch.then.extend(back);
             }
         }
         if !scratch.then.is_empty() {
@@ -2418,9 +2422,9 @@ fn zero_textures(list: &HostList, read: &mut Read) {
     });
 }
 
-// This thread's scratch for [`zeroed_batch`], kept across calls and grown
-// to the largest a call has needed: the batches are cleared and reused, so
-// a call on the recording thread's barrier path allocates nothing.
+// This thread's scratch for zeroed and copied barrier batches, kept across
+// calls and grown to the largest call; after warm-up, the recording path
+// reuses those capacities.
 thread_local! {
     static SCRATCH: std::cell::RefCell<Option<BatchScratch>> = const { std::cell::RefCell::new(None) };
 }
@@ -4998,7 +5002,8 @@ mod tests {
             [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
         ]);
         assert_eq!(then.iter().map(|t| t.resource as usize).collect::<Vec<_>>(), [0x2000]);
-        let (there, back) = copied_batch(&textures, &[0, 2]);
+        let (mut there, mut back) = (Vec::new(), Vec::new());
+        copied_batch(&textures, &[0, 2], &mut there, &mut back);
         assert_eq!(there.iter().map(|t| t.resource as usize).collect::<Vec<_>>(), [0x2000]);
         assert_eq!(back.len(), 1);
     }
@@ -5015,7 +5020,8 @@ mod tests {
             ranged(0x2000, WHOLE, LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ, 0),
             tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, 1),
         ];
-        let (there, back) = copied_batch(&textures, &[0, 2, 4]);
+        let (mut there, mut back) = (Vec::new(), Vec::new());
+        copied_batch(&textures, &[0, 2, 4], &mut there, &mut back);
         assert_eq!((there.len(), back.len()), (1, 1));
         let (there, back) = (there[0], back[0]);
         assert_eq!((there.resource as usize, back.resource as usize), (0x1000, 0x1000));
@@ -5025,6 +5031,42 @@ mod tests {
         assert_eq!((there.flags, back.flags), (0, 0), "the zeros are not discarded");
     }
 
+    /// The copied barriers use the per-thread buffers already warmed by the
+    /// zeroed batch: the before-copy vector is cleared, while restore barriers
+    /// append after the zeroed entries already in the second batch.
+    #[test]
+    fn copied_batches_reuse_scratch_after_warmup() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+        ];
+        let restore = tex(0x3000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 0);
+        let mut scratch = BatchScratch::new();
+
+        scratch.split(textures.len(), 1);
+        scratch.then.push(restore);
+        scratch.first.push(restore);
+        copied_batch(&textures, &[0, 1], &mut scratch.first, &mut scratch.then);
+        assert_eq!(scratch.first.len(), 2);
+        assert_ne!(scratch.first[0].resource as usize, 0x3000);
+        assert_eq!(scratch.then.len(), 3);
+        assert_eq!(scratch.then[0].resource as usize, 0x3000);
+        let first_ptr = scratch.first.as_ptr();
+        let then_ptr = scratch.then.as_ptr();
+        let first_capacity = scratch.first.capacity();
+        let then_capacity = scratch.then.capacity();
+
+        scratch.split(textures.len(), 1);
+        scratch.then.push(restore);
+        scratch.first.push(restore);
+        copied_batch(&textures, &[0, 1], &mut scratch.first, &mut scratch.then);
+        assert_eq!(scratch.then.len(), 3);
+        assert_eq!(scratch.then[0].resource as usize, 0x3000);
+        assert_eq!(scratch.first.as_ptr(), first_ptr);
+        assert_eq!(scratch.then.as_ptr(), then_ptr);
+        assert_eq!(scratch.first.capacity(), first_capacity);
+        assert_eq!(scratch.then.capacity(), then_capacity);
+    }
     /// Zeros wait for the memory's last use where the title's entry waits
     /// for nothing; a wait the title states stays as it is.
     #[test]
