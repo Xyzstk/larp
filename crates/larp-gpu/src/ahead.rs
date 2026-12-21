@@ -718,8 +718,8 @@ impl WorkerQueue {
     fn new(cap: usize) -> Self {
         Self {
             state: Mutex::new(WorkerQueueState {
-                items: VecDeque::new(),
-                queued_keys: Vec::new(),
+                items: VecDeque::with_capacity(cap),
+                queued_keys: Vec::with_capacity(cap),
                 closed: false,
             }),
             cv: Condvar::new(),
