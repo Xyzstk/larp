@@ -57,11 +57,16 @@ pub(crate) fn is_endpoint(url: &str) -> bool {
     if !host.eq_ignore_ascii_case("achievements.xboxlive.com") || path.contains(['?', '#']) {
         return false;
     }
-    let parts: Vec<&str> = path.split('/').collect();
-    matches!(
-        parts.as_slice(),
-        ["", "users", user, "achievements", scid, "update"] if !user.is_empty() && !scid.is_empty()
-    )
+    let Some(user_and_scid) = path.strip_prefix("/users/") else {
+        return false;
+    };
+    let Some((user, scid_and_suffix)) = user_and_scid.split_once("/achievements/") else {
+        return false;
+    };
+    let Some(scid) = scid_and_suffix.strip_suffix("/update") else {
+        return false;
+    };
+    !user.is_empty() && !user.contains('/') && !scid.is_empty() && !scid.contains('/')
 }
 
 /// Whether a token request is the achievements progress update: `POST` to
@@ -559,6 +564,11 @@ mod tests {
         assert!(!is_update("POST", ""));
         assert!(!is_update("POST", "https:/"));
         assert!(!is_update("POST", "https://é"));
+        assert!(!is_update(
+            "POST",
+            &URL.replace("xuid(1234)", "xuid(1234)/extra")
+        ));
+        assert!(!is_update("POST", &URL.replace("/update", "/extra/update")));
     }
 
     #[test]

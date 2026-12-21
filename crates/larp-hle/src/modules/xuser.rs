@@ -4,11 +4,12 @@
 //! input device is associated with the user (there are none, `gameinput`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{c_char, c_void};
+use std::borrow::Cow;
+use std::ffi::{CStr, c_char, c_void};
 
 use super::xasync::{self, AsyncBlock, ProviderData};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, token,
 };
 
 /// The user provider.
@@ -227,12 +228,29 @@ extern "system" fn token_async(
     body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let method = text(method).unwrap_or_default();
-    let url = text(url).unwrap_or_default();
-    tracing::debug!(url, "token and signature: offline");
+    let method = if method.is_null() {
+        Cow::Borrowed("")
+    } else {
+        // SAFETY: the title passes a NUL-terminated method string or null.
+        unsafe { CStr::from_ptr(method) }.to_string_lossy()
+    };
+    let url = if url.is_null() {
+        Cow::Borrowed("")
+    } else {
+        // SAFETY: the title passes a NUL-terminated URL string or null.
+        unsafe { CStr::from_ptr(url) }.to_string_lossy()
+    };
+    tracing::debug!(%url, "token and signature: offline");
+    // The endpoint check is shared by the update and unsupported-method paths.
+    let endpoint = if method == "POST" {
+        crate::achievements::is_update(&method, &url)
+    } else {
+        crate::achievements::is_endpoint(&url)
+    };
     // An achievements progress update carries the progress in its body
     // (`crate::achievements`); the reply to the title stays the same.
-    if crate::achievements::is_update(&method, &url)
+    if method == "POST"
+        && endpoint
         && !body.is_null()
         && (1..=crate::achievements::MAX_BODY).contains(&body_size)
     {
@@ -240,8 +258,8 @@ extern "system" fn token_async(
         // call; it is only read, and only here.
         let body = unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) };
         crate::achievements::noted_update(body);
-    } else if crate::achievements::is_endpoint(&url) {
-        tracing::debug!(method, body_size, "achievements: update not read");
+    } else if endpoint {
+        tracing::debug!(%method, body_size, "achievements: update not read");
     }
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
