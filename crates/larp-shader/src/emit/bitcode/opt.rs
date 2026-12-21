@@ -689,9 +689,12 @@ pub(super) fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
         Some(Attr::ReadNone) => Effect::Pure,
-        // A shader cannot write a constant buffer or resize a resource.
+        // A shader cannot write a constant buffer, resize a resource or
+        // change its lane's number.
         Some(Attr::ReadOnly)
-            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
+            if name.starts_with("cbufferLoadLegacy")
+                || name.starts_with("getDimensions")
+                || name == "waveGetLaneIndex" =>
         {
             Effect::Pure
         }
@@ -1137,6 +1140,7 @@ impl Module {
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
+                    changed |= self.fold_uniform_wave_reads();
                 }
                 if passes & GUARDED != 0 {
                     changed |= self.simplify_guarded_uses();
@@ -3986,8 +3990,8 @@ impl Module {
     /// kinds already.
     fn heap_index_kinds(&self) -> Vec<u8> {
         let mut kinds = vec![0u8; self.insts.len()];
-        for inst in &self.insts {
-            let Op::Call(f, args) = &inst.op else { continue };
+        for &i in self.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.body)) {
+            let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
             if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
                 continue;
             }
@@ -4914,6 +4918,317 @@ impl Module {
             }
         }
         changed
+    }
+
+    /// `x` where `v` is the first lane's read (`dx.op.waveReadLaneFirst.*`) of `x`.
+    fn first_lane_of(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        match &args[..] {
+            &[op, x]
+                if self.funcs[*f as usize]
+                    .name
+                    .starts_with("dx.op.waveReadLaneFirst.")
+                    && self.int_k(op) == Some((32, 118)) =>
+            {
+                Some(x)
+            }
+            _ => None,
+        }
+    }
+
+    /// Per instruction, whether it is a `createHandleFromHeap` feeding a `getDimensions`
+    /// query (directly or through `annotateHandle`, `Phi`, or `Select`). Such handles retain
+    /// their non-uniform mark to avoid AMD `amdxc64` crashes and preserve `heap_index_kinds`
+    /// separation.
+    fn sized_heap_handles(&self) -> Vec<bool> {
+        let mut sized = vec![false; self.insts.len()];
+        let mut visited = vec![false; self.insts.len()];
+        let mut work = Vec::new();
+        for &i in self.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.body)) {
+            let Op::Call(f, args) = &self.insts[i as usize].op else {
+                continue;
+            };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.getDimensions") {
+                continue;
+            }
+            if let Some(V::Inst(hi)) = args.get(1).copied()
+                && !visited[hi as usize]
+            {
+                visited[hi as usize] = true;
+                work.push(hi);
+            }
+        }
+        while let Some(hi) = work.pop() {
+            match &self.insts[hi as usize].op {
+                Op::Call(g, a) => match self.funcs[*g as usize].name.as_str() {
+                    "dx.op.annotateHandle" => {
+                        if let Some(V::Inst(src)) = a.get(1).copied()
+                            && !visited[src as usize]
+                        {
+                            visited[src as usize] = true;
+                            work.push(src);
+                        }
+                    }
+                    "dx.op.createHandleFromHeap" => {
+                        sized[hi as usize] = true;
+                    }
+                    _ => {}
+                },
+                Op::Phi(incoming) => {
+                    for &(v, _) in incoming {
+                        if let V::Inst(src) = v
+                            && !visited[src as usize]
+                        {
+                            visited[src as usize] = true;
+                            work.push(src);
+                        }
+                    }
+                }
+                Op::Select(_, t, f) => {
+                    for &v in [t, f] {
+                        if let V::Inst(src) = v
+                            && !visited[src as usize]
+                        {
+                            visited[src as usize] = true;
+                            work.push(src);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        sized
+    }
+
+    /// Fixed-point wave-uniformity analysis across the dominator tree and natural loops.
+    /// Returns `None` if the reachable CFG is irreducible (contains a non-back-edge cycle),
+    /// so wave-uniform folding never mis-analyzes irreducible loops.
+    fn wave_uniform(&self) -> Option<WaveUniform<'_>> {
+        let n = self.blocks.len();
+        let tree = self.dominator_tree();
+        let mut idom = vec![usize::MAX; n];
+        idom[0] = 0;
+        for &b in &tree.order {
+            for &c in &tree.children[b] {
+                idom[c] = b;
+            }
+        }
+        let mut block_of = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                block_of[i as usize] = b;
+            }
+        }
+        let uni = block_of.iter().map(|&b| b != usize::MAX).collect();
+        let mut u = WaveUniform {
+            m: self,
+            block_of,
+            preds: tree.preds,
+            idom,
+            loops: Vec::new(),
+            parted: Vec::new(),
+            uni,
+        };
+        // Hecht-Ullman reducibility check: the reachable CFG is reducible iff
+        // removing all dominator back-edges leaves a DAG.
+        let mut color = vec![0u8; n]; // 0 = unvisited, 1 = on stack, 2 = done
+        let mut dfs: Vec<(usize, usize)> = Vec::new();
+        for &start in &tree.order {
+            if color[start] != 0 {
+                continue;
+            }
+            color[start] = 1;
+            dfs.push((start, 0));
+            while let Some((cur, idx)) = dfs.last_mut() {
+                let b = *cur;
+                let succs: [Option<usize>; 2] = match self.blocks[b].term {
+                    Some(Term::Br(t)) => [Some(t), None],
+                    Some(Term::CondBr(_, t, f)) => [Some(t), Some(f)],
+                    _ => [None, None],
+                };
+                if *idx < 2 {
+                    let s_opt = succs[*idx];
+                    *idx += 1;
+                    if let Some(s) = s_opt
+                        && !u.dominates(s, b)
+                    {
+                        if color[s] == 1 {
+                            return None;
+                        }
+                        if color[s] == 0 {
+                            color[s] = 1;
+                            dfs.push((s, 0));
+                        }
+                    }
+                } else {
+                    color[b] = 2;
+                    dfs.pop();
+                }
+            }
+        }
+        for &h in &tree.order {
+            let latches: Vec<usize> = u.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| u.dominates(h, p))
+                .collect();
+            if latches.is_empty() {
+                continue;
+            }
+            let mut body = vec![false; n];
+            body[h] = true;
+            let mut stack = latches;
+            while let Some(x) = stack.pop() {
+                if !body[x] {
+                    body[x] = true;
+                    stack.extend(&u.preds[x]);
+                }
+            }
+            u.loops.push(body);
+        }
+        u.parted = vec![false; u.loops.len()];
+        loop {
+            let mut changed = false;
+            for i in 0..self.insts.len() {
+                if u.uni[i] && !u.op(i as u32) {
+                    u.uni[i] = false;
+                    changed = true;
+                }
+            }
+            for l in 0..u.loops.len() {
+                if !u.parted[l] && (0..n).any(|x| u.loops[l][x] && u.lane_branch(x).is_some()) {
+                    u.parted[l] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Some(u);
+            }
+        }
+    }
+
+    /// [`FOLD`]: folds `waveReadLaneFirst(x)` to `x` when `x` is wave-uniform, and clears
+    /// redundant `nonUniformIndex` marks on non-sized `createHandleFromHeap` calls with
+    /// wave-uniform indices (preserving `heap_index_kinds` separation whenever an index
+    /// also feeds a retained non-uniform handle).
+    fn fold_uniform_wave_reads(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let (repl, heap) = {
+            let Some(u) = self.wave_uniform() else {
+                return false;
+            };
+            let sized = self.sized_heap_handles();
+            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+            // Track heap handles whose nonUniformIndex flag must be retained because they
+            // reach a Phi/Select (merging handles across potentially divergent control flow)
+            // or are used in a block where their index is not wave-uniform (e.g. leaving a
+            // parted loop).
+            let mut handle_users: Vec<Vec<u32>> = vec![Vec::new(); self.insts.len()];
+            for (i, &b) in u.block_of.iter().enumerate() {
+                if b == usize::MAX {
+                    continue;
+                }
+                for_each_operand(&self.insts[i].op, |v| {
+                    if let V::Inst(src) = v {
+                        handle_users[src as usize].push(i as u32);
+                    }
+                });
+            }
+            let handle_escapes = |h_id: usize, index: V| -> bool {
+                let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                let mut work = vec![h_id];
+                seen.insert(h_id);
+                while let Some(cur) = work.pop() {
+                    for &uid in &handle_users[cur] {
+                        let u_idx = uid as usize;
+                        let ub = u.block_of[u_idx];
+                        if ub == usize::MAX || !u.is_u(index, ub) {
+                            return true;
+                        }
+                        match &self.insts[u_idx].op {
+                            Op::Phi(_) | Op::Select(_, _, _) => return true,
+                            Op::Call(g, _)
+                                if self.funcs[*g as usize].name == "dx.op.annotateHandle" =>
+                            {
+                                if seen.insert(u_idx) {
+                                    work.push(u_idx);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                false
+            };
+
+            let mut cand_heap: Vec<(usize, V)> = Vec::new();
+            let mut kept_raw: Vec<V> = Vec::new();
+            for (i, &b) in u.block_of.iter().enumerate() {
+                if b == usize::MAX {
+                    continue;
+                }
+                let Op::Call(f, args) = &self.insts[i].op else {
+                    continue;
+                };
+                if let Some(x) = self.first_lane_of(V::Inst(i as u32))
+                    && u.is_u(x, b)
+                {
+                    repl[i] = Some(x);
+                } else if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    && let &[_, index, _, per_lane] = &args[..]
+                    && !matches!(self.int_k(per_lane), Some((_, 0)))
+                {
+                    if self.int_k(per_lane) == Some((1, 1))
+                        && !sized[i]
+                        && u.is_u(index, b)
+                        && !handle_escapes(i, index)
+                    {
+                        cand_heap.push((i, index));
+                    } else {
+                        kept_raw.push(index);
+                    }
+                }
+            }
+            let kept_non_uniform_indices: std::collections::HashSet<V> = kept_raw
+                .into_iter()
+                .map(|index| resolve(&repl, index))
+                .collect();
+            let heap: Vec<usize> = cand_heap
+                .into_iter()
+                .filter(|&(_, index)| !kept_non_uniform_indices.contains(&resolve(&repl, index)))
+                .map(|(i, _)| i)
+                .collect();
+            (repl, heap)
+        };
+        if !heap.is_empty() {
+            let no = self.bool(false);
+            for &i in &heap {
+                if let Op::Call(_, args) = &mut self.insts[i].op {
+                    args[3] = no;
+                }
+            }
+        }
+        if repl.iter().all(Option::is_none) {
+            return !heap.is_empty();
+        }
+        let (blocks, insts) = (&mut self.blocks, &mut self.insts);
+        for blk in blocks.iter_mut() {
+            blk.body.retain(|&i| repl[i as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        for blk in blocks.iter() {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
@@ -6337,6 +6652,7 @@ mod tests {
                 changed |= fresh.merge(ALL, &effects, &mut None);
                 changed |= fresh.coalesce_raw_loads(&effects);
                 changed |= fresh.retype_float_phis();
+                changed |= fresh.fold_uniform_wave_reads();
                 changed |= fresh.simplify_guarded_uses();
                 let pruned = fresh.prune();
                 changed |= pruned;
@@ -13355,5 +13671,420 @@ mod legacy_mul_fold_tests {
             s.m.optimise(FOLD | DEAD);
             assert_eq!(count_selects(&s.m), 1, "guard lost for divisor {d:?}");
         }
+    }
+}
+
+struct WaveUniform<'a> {
+    m: &'a Module,
+    block_of: Vec<usize>,
+    preds: Vec<Vec<usize>>,
+    idom: Vec<usize>,
+    loops: Vec<Vec<bool>>,
+    parted: Vec<bool>,
+    uni: Vec<bool>,
+}
+
+impl WaveUniform<'_> {
+    fn dominates(&self, a: usize, mut b: usize) -> bool {
+        loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 || self.idom[b] == usize::MAX {
+                return false;
+            }
+            b = self.idom[b];
+        }
+    }
+
+    fn is_u(&self, v: V, at: usize) -> bool {
+        match v {
+            V::Inst(i) => {
+                let b = self.block_of[i as usize];
+                self.uni[i as usize]
+                    && !(self.loops.iter().zip(&self.parted))
+                        .any(|(l, &p)| p && l[b] && !l[at])
+            }
+            V::Const(k) => !matches!(self.m.consts[k as usize].1, Const::Undef),
+            _ => true,
+        }
+    }
+
+    fn lane_branch(&self, x: usize) -> Option<(usize, usize)> {
+        match self.m.blocks[x].term {
+            Some(Term::CondBr(c, t, f)) if t != f && !self.is_u(c, x) => Some((t, f)),
+            _ => None,
+        }
+    }
+
+    fn op(&self, i: u32) -> bool {
+        let at = self.block_of[i as usize];
+        let u = |v: V| self.is_u(v, at);
+        match &self.m.insts[i as usize].op {
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) => u(*a) && u(*b),
+            Op::Cast(_, v) | Op::Extract(v, _) => u(*v),
+            Op::Select(c, t, f) => {
+                u(*t)
+                    && u(*f)
+                    && (u(*c)
+                        || self.m.first_lane_of(*t) == Some(*f)
+                        || self.m.first_lane_of(*f) == Some(*t))
+            }
+            Op::Phi(incoming) => self.join(at, incoming),
+            Op::Call(f, args) => {
+                let name = self.m.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                let arg = |n: usize| args.get(n).is_some_and(|&a| u(a));
+                if [
+                    "groupId.",
+                    "waveReadLaneFirst.",
+                    "waveActiveAllEqual.",
+                    "waveActiveOp.",
+                    "waveActiveBit.",
+                ]
+                .iter()
+                .any(|p| name.starts_with(p))
+                    || matches!(
+                        name,
+                        "waveAnyTrue" | "waveAllTrue" | "waveActiveBallot"
+                    )
+                {
+                    true
+                } else if name == "createHandleFromBinding" {
+                    arg(1) && arg(2)
+                } else if name.starts_with("cbufferLoadLegacy.") {
+                    arg(1) && arg(2)
+                } else if name == "createHandleFromHeap" {
+                    arg(1) && arg(2)
+                } else if name == "annotateHandle" {
+                    arg(1)
+                } else if name.starts_with("unary.") {
+                    // Only lane-local scalar math opcodes (6..=30); screen-space derivatives
+                    // (DerivCoarse/Fine 83..=86) read inactive quad neighbours and are not uniform.
+                    args.first()
+                        .and_then(|&a| self.m.int_k(a))
+                        .is_some_and(|(_, op)| (6..=30).contains(&op))
+                        && args.iter().all(|&a| u(a))
+                } else if [
+                    "unaryBits.",
+                    "binary.",
+                    "tertiary.",
+                    "isSpecialFloat.",
+                    "dot",
+                ]
+                .iter()
+                .any(|p| name.starts_with(p))
+                {
+                    args.iter().all(|&a| u(a))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn join(&self, b: usize, incoming: &[(V, usize)]) -> bool {
+        if b == 0
+            || !incoming
+                .iter()
+                .all(|&(v, p)| self.idom[p] != usize::MAX && self.is_u(v, p))
+        {
+            return false;
+        }
+        // Any predecessor inside a parted loop that does not contain `b` can exit on
+        // different iterations for different lanes, making the exit phi lane-varying.
+        if incoming.iter().any(|&(_, p)| {
+            self.loops
+                .iter()
+                .zip(&self.parted)
+                .any(|(l, &parted)| parted && l[p] && !l[b])
+        }) {
+            return false;
+        }
+        let n = self.m.blocks.len();
+        let mut seen = vec![false; n];
+        let mut leaves = vec![false; n];
+        let mut region = Vec::new();
+        for &(_, pred) in incoming {
+            let stop = if self.dominates(b, pred) {
+                b
+            } else {
+                self.idom[b]
+            };
+            for &x in &region {
+                seen[x] = false;
+                leaves[x] = false;
+            }
+            region.clear();
+            region.push(pred);
+            seen[pred] = true;
+            let mut stack = vec![pred];
+            while let Some(x) = stack.pop() {
+                if x == stop {
+                    continue;
+                }
+                if x == 0 {
+                    return false;
+                }
+                for &p in &self.preds[x] {
+                    if !seen[p] {
+                        seen[p] = true;
+                        region.push(p);
+                        stack.push(p);
+                    }
+                }
+            }
+            let mut more = true;
+            while more {
+                more = false;
+                for &x in &region {
+                    if x == pred || x == stop || leaves[x] {
+                        continue;
+                    }
+                    let out = successors(self.m.blocks[x].term).iter().any(|&s| {
+                        !seen[s]
+                            || (stop == b && s == stop)
+                            || (s != pred && s != stop && leaves[s])
+                    });
+                    if out {
+                        leaves[x] = true;
+                        more = true;
+                    }
+                }
+            }
+            for &x in &region {
+                let Some((t, f)) = self.lane_branch(x) else {
+                    continue;
+                };
+                if x == pred
+                    || x == stop
+                    || !seen[t]
+                    || !seen[f]
+                    || (stop == b && (t == stop || f == stop))
+                    || leaves[t]
+                    || leaves[f]
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod wave_uniform_fold_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    #[test]
+    fn folds_wave_read_lane_first_of_uniform_group_id_and_keeps_varying_thread_id() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let gid = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let first_gid = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[gid]);
+        let first_tid = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+        let sum = s.m.bin(b, Bin::Add, first_gid, first_tid);
+        let h = s.root_uav_handle(0);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let undef = s.m.undef(i32t);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h, zero, undef, sum, undef, undef, undef, mask, align]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(FOLD | DEAD);
+        let remaining_first: usize = s.m.blocks.iter().flat_map(|blk| blk.body.iter()).filter(|&&id| {
+            matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
+        }).count();
+        assert_eq!(remaining_first, 1, "uniform groupId waveReadLaneFirst must fold, varying threadId must stay");
+    }
+
+    #[test]
+    fn clears_non_uniform_on_load_handle_but_keeps_get_dimensions_handle_marked() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let gid = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+        let one = s.m.i32(1);
+        let idx_size = s.m.bin(b, Bin::Add, gid, one);
+        let no = s.m.bool(false);
+        let yes = s.m.bool(true);
+        let h_load = s.op(b, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[gid, no, yes]);
+        let h_size = s.op(b, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[idx_size, no, yes]);
+        let dims_ty = s.m.named_struct("dx.types.Dimensions", vec![i32t, i32t, i32t, i32t]);
+        let dims = s.op(b, "getDimensions", Attr::ReadOnly, dims_ty, 72, &[h_size, zero]);
+        let w = s.m.extract(b, dims, 0);
+        let load = s.raw_buffer_load_i32(b, h_load, zero, 1, 4, true);
+        let v = s.m.extract(b, load, 0);
+        let sum = s.m.bin(b, Bin::Add, w, v);
+        let out_h = s.root_uav_handle(0);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let undef = s.m.undef(i32t);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out_h, zero, undef, sum, undef, undef, undef, mask, align]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(ALL);
+        let mut load_non_uni = None;
+        let mut size_non_uni = None;
+        for &id in s.m.blocks.iter().flat_map(|blk| blk.body.iter()) {
+            if let Op::Call(f, args) = &s.m.insts[id as usize].op
+                && s.m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+            {
+                let mark = s.m.int_k(args[3]) == Some((1, 1));
+                if args[1] == gid {
+                    load_non_uni = Some(mark);
+                } else {
+                    size_non_uni = Some(mark);
+                }
+            }
+        }
+        assert_eq!(load_non_uni, Some(false), "uniform load heap handle should clear nonUniformIndex");
+        assert_eq!(size_non_uni, Some(true), "getDimensions heap handle must keep nonUniformIndex");
+    }
+
+    #[test]
+    fn keeps_undef_deriv_and_shared_sized_index_non_uniform() {
+        // 1. waveReadLaneFirst(undef) must NOT fold to undef.
+        // 2. waveReadLaneFirst(DerivFineX(uniform)) must NOT fold (reads inactive quad lanes).
+        // 3. When a load handle shares its SSA index with a getDimensions handle, both keep
+        //    nonUniformIndex=true to preserve heap_index_kinds separation for amdxc64.
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let f32t = s.t.f32;
+        let zero = s.m.i32(0);
+        let undef_i = s.m.undef(i32t);
+        let first_undef = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[undef_i]);
+        let gid = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+        let gid_f = s.m.cast(b, Cast::SiToFp, gid, f32t);
+        let deriv = s.op(b, "unary.f32", Attr::ReadNone, f32t, 85, &[gid_f]); // DerivFineX
+        let first_deriv = s.op(b, "waveReadLaneFirst.f32", Attr::NoUnwind, f32t, 118, &[deriv]);
+        let first_deriv_i = s.m.cast(b, Cast::Bitcast, first_deriv, i32t);
+
+        let no = s.m.bool(false);
+        let yes = s.m.bool(true);
+        let h_load = s.op(b, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[gid, no, yes]);
+        let h_size = s.op(b, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[gid, no, yes]);
+        let dims_ty = s.m.named_struct("dx.types.Dimensions", vec![i32t, i32t, i32t, i32t]);
+        let dims = s.op(b, "getDimensions", Attr::ReadOnly, dims_ty, 72, &[h_size, zero]);
+        let w = s.m.extract(b, dims, 0);
+        let load = s.raw_buffer_load_i32(b, h_load, zero, 1, 4, true);
+        let v = s.m.extract(b, load, 0);
+        let s1 = s.m.bin(b, Bin::Add, first_undef, first_deriv_i);
+        let s2 = s.m.bin(b, Bin::Add, w, v);
+        let sum = s.m.bin(b, Bin::Add, s1, s2);
+        let out_h = s.root_uav_handle(0);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out_h, zero, undef_i, sum, undef_i, undef_i, undef_i, mask, align]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(FOLD | DEAD);
+        let remaining_first: usize = s.m.blocks.iter().flat_map(|blk| blk.body.iter()).filter(|&&id| {
+            matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst."))
+        }).count();
+        assert_eq!(remaining_first, 2, "neither undef nor DerivFineX waveReadLaneFirst may fold");
+
+        let mut heap_marks = Vec::new();
+        for &id in s.m.blocks.iter().flat_map(|blk| blk.body.iter()) {
+            if let Op::Call(f, args) = &s.m.insts[id as usize].op
+                && s.m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+            {
+                heap_marks.push(s.m.int_k(args[3]) == Some((1, 1)));
+            }
+        }
+        assert!(!heap_marks.is_empty() && heap_marks.iter().all(|&m| m), "shared index with getDimensions must keep nonUniformIndex=true: {heap_marks:?}");
+    }
+
+    #[test]
+    fn parted_loop_exit_phi_keeps_wave_read_lane_first() {
+        // Waterfall loop: lanes leave H -> B1 -> E on different iterations, so exit phi `p`
+        // is lane-varying even though `x` is uniform inside each iteration and B1's branch is uniform.
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let h = s.m.new_block();
+        let b1 = s.m.new_block();
+        let exit = s.m.new_block();
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let limit = s.m.i32(64);
+        let tid = s.op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        s.m.terminate(entry, Term::Br(h));
+
+        let x = s.op(h, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+        let eq = s.m.cmp(h, pred::EQ, tid, x);
+        s.m.terminate(h, Term::CondBr(eq, b1, h));
+
+        let lt = s.m.cmp(b1, pred::IULT, x, limit);
+        s.m.terminate(b1, Term::CondBr(lt, exit, h));
+
+        let p = s.m.phi(exit, i32t);
+        s.m.set_phi(p, vec![(x, b1)]);
+        let y = s.op(exit, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[p]);
+        let out_h = s.root_uav_handle(0);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let undef = s.m.undef(i32t);
+        s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out_h, zero, undef, y, undef, undef, undef, mask, align]);
+        s.m.terminate(exit, Term::Ret);
+
+        s.m.optimise(FOLD | DEAD);
+        let exit_first: usize = s.m.blocks[exit].body.iter().filter(|&&id| {
+            matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
+        }).count();
+        assert_eq!(exit_first, 1, "waveReadLaneFirst on parted-loop exit phi must not fold");
+    }
+
+    #[test]
+    fn handle_phi_across_divergent_branch_keeps_non_uniform() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let b1 = s.m.new_block();
+        let b2 = s.m.new_block();
+        let join = s.m.new_block();
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let two = s.m.i32(2);
+        let no = s.m.bool(false);
+        let yes = s.m.bool(true);
+        let tid = s.op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let cond = s.m.cmp(entry, pred::EQ, tid, zero);
+        s.m.terminate(entry, Term::CondBr(cond, b1, b2));
+
+        let h1 = s.op(b1, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[one, no, yes]);
+        s.m.terminate(b1, Term::Br(join));
+
+        let h2 = s.op(b2, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[two, no, yes]);
+        s.m.terminate(b2, Term::Br(join));
+
+        let h_phi = s.m.phi(join, s.t.handle);
+        s.m.set_phi(h_phi, vec![(h1, b1), (h2, b2)]);
+        let load = s.raw_buffer_load_i32(join, h_phi, zero, 1, 4, true);
+        let v = s.m.extract(join, load, 0);
+        let out_h = s.root_uav_handle(0);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let undef = s.m.undef(i32t);
+        s.op(join, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out_h, zero, undef, v, undef, undef, undef, mask, align]);
+        s.m.terminate(join, Term::Ret);
+
+        s.m.optimise(FOLD | DEAD);
+        let marks: Vec<bool> = s.m.blocks.iter().flat_map(|blk| blk.body.iter()).filter_map(|&id| {
+            if let Op::Call(f, args) = &s.m.insts[id as usize].op
+                && s.m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+            {
+                Some(s.m.int_k(args[3]) == Some((1, 1)))
+            } else {
+                None
+            }
+        }).collect();
+        assert_eq!(marks, vec![true, true], "handles merged by Phi across divergent branch must keep nonUniformIndex=true");
     }
 }
