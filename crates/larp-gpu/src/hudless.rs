@@ -358,6 +358,28 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     first
 }
 
+/// Releases the four HUD-less capture textures once frame generation is off and
+/// no pending or submitted copies still reference them.
+pub(crate) fn reclaim_idle_textures() {
+    if wanted() {
+        return;
+    }
+    let Ok(mut slot) = HUD_TEXTURES.try_lock() else { return };
+    if slot.is_none() {
+        return;
+    }
+    let Ok(pending) = HUD_PENDING.try_lock() else { return };
+    let Ok(submitted) = HUD_SUBMITTED.try_lock() else { return };
+    if !pending.is_empty() || !submitted.is_empty() {
+        return;
+    }
+    let old = slot.take();
+    drop((submitted, pending, slot));
+    if let Some(old) = old {
+        crate::host::retire_references(old.textures.into());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

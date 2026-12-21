@@ -307,6 +307,37 @@ impl<T: Clone> HudlessState<T> {
         self.pending_slot = Some(idx);
         self.ring[idx].texture.clone()
     }
+
+    /// Moves all ring slots into `retired` when no draw/signal is in flight so
+    /// idle Frame Generation rings can be freed once their GPU fences pass.
+    fn retire_idle_ring(&mut self) -> Option<(Option<(T, [u32; 2])>, Option<ID3D12Fence>)> {
+        if self.device_removed
+            || self.pending_slot.is_some()
+            || !self.pending_sources.is_empty()
+            || !self.quarantined_sources.is_empty()
+        {
+            return None;
+        }
+        let had_ring = !self.ring.is_empty();
+        if had_ring {
+            let old: Vec<_> = self
+                .ring
+                .drain(..)
+                .map(|s| (s.texture, s.busy_until, s.present_busy_until))
+                .collect();
+            self.retired.extend(old);
+            self.size = [0, 0];
+            self.format = 0;
+            self.next = 0;
+            self.generation = self.generation.saturating_add(1);
+        }
+        let old_drawn = self.drawn.take();
+        self.kind = None;
+        if !had_ring && old_drawn.is_none() && self.retired.is_empty() {
+            return None;
+        }
+        Some((old_drawn, self.fence.clone()))
+    }
 }
 
 impl Hudless {
@@ -341,10 +372,16 @@ impl Hudless {
                 &mut made,
             )
         };
-        ok.ok().and(made).or_else(|| {
-            tracing::warn!("Streamline: no texture for {what}");
-            None
-        })
+        ok.ok()
+            .and(made)
+            .map(|tex| {
+                crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &tex);
+                tex
+            })
+            .or_else(|| {
+                tracing::warn!("Streamline: no texture for {what}");
+                None
+            })
     }
 }
 
@@ -371,6 +408,28 @@ fn clear_and_age_unlocked(mutex: &Mutex<Hudless>) {
         held.age_retired_at(completed, present_completed)
     };
     drop(dropped);
+}
+
+fn reclaim_ring_if_idle(mutex: &Mutex<Hudless>) {
+    let Ok(mut held) = mutex.try_lock() else { return };
+    let Some((old_drawn, fence_opt)) = held.retire_idle_ring() else { return };
+    drop(held);
+    drop(old_drawn);
+    let (completed, present_completed) = query_fence_values(fence_opt.as_ref());
+    let Ok(mut held) = mutex.try_lock() else { return };
+    let dropped = held.age_retired_at(completed, present_completed);
+    drop(held);
+    drop(dropped);
+}
+
+/// Retires and reclaims idle Streamline HUDLESS/UI ring textures once Frame
+/// Generation is disabled and their graphics/present fences have completed.
+pub(crate) fn reclaim_idle_rings() {
+    if crate::hudless::wanted() {
+        return;
+    }
+    reclaim_ring_if_idle(&HUDLESS);
+    reclaim_ring_if_idle(&UI);
 }
 
 fn ensure_fence_unlocked(mutex: &Mutex<Hudless>, host: &crate::host::Host) -> Option<ID3D12Fence> {
@@ -1049,6 +1108,43 @@ fn prepare_signal_state_monotonically_advances_and_survives_rebuild_before_finis
     state.needs_recovery_signal = true;
     let (_, _, val3) = state.prepare_signal_state(val1).expect("recovery 3");
     assert_eq!((val2, val3), (2, 3));
+}
+
+#[cfg(test)]
+#[test]
+fn retire_idle_ring_defers_drop_until_fences_complete_and_skips_active_draws() {
+    use std::sync::Arc;
+    let mut state: HudlessState<Arc<&'static str>> = HudlessState::new();
+    let tex = Arc::new("hudless_ring_tex");
+    let weak = Arc::downgrade(&tex);
+    state.ring.push(RingSlot { texture: tex, busy_until: 5, present_busy_until: 9 });
+    state.size = [3840, 2160];
+    state.format = 10;
+
+    // While a draw is pending, retiring must be skipped.
+    state.pending_slot = Some(0);
+    assert!(state.retire_idle_ring().is_none());
+    assert_eq!(state.ring.len(), 1);
+    state.pending_slot = None;
+
+    // Once idle, slots move to retired, metadata resets, and generation advances.
+    let before_gen = state.generation;
+    assert!(state.retire_idle_ring().is_some());
+    assert!(state.ring.is_empty());
+    assert_eq!(state.size, [0, 0]);
+    assert_eq!(state.format, 0);
+    assert_eq!(state.generation, before_gen.wrapping_add(1));
+    assert!(weak.upgrade().is_some(), "resource must stay alive while fences are pending");
+
+    // Still busy on present fence -> kept.
+    assert!(state.age_retired_at(5, Some(8)).is_empty());
+    assert!(weak.upgrade().is_some());
+
+    // Both fences completed -> returned for unlocked drop.
+    let dropped = state.age_retired_at(5, Some(9));
+    assert_eq!(dropped.len(), 1);
+    drop(dropped);
+    assert!(weak.upgrade().is_none());
 }
 
 /// The frame without the interface drawn for the present about to be made,
@@ -2308,6 +2404,8 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
 pub(crate) fn swap_chain_retired() {
     OWN_PRESENT_ACTIVE.store(false, Release);
     clear_token_cache();
+    reclaim_ring_if_idle(&HUDLESS);
+    reclaim_ring_if_idle(&UI);
 }
 
 // Streamline recycles its ring of tokens, reusing only the most recent

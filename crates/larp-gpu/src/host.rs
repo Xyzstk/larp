@@ -2585,6 +2585,8 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
     crate::pieces::trim_uploads(finished, now);
     crate::texevents::trim_uploads(finished, now);
+    crate::slfg::reclaim_idle_rings();
+    crate::hudless::reclaim_idle_textures();
     trim_card_work(now);
 }
 
