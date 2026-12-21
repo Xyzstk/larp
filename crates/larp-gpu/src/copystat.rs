@@ -218,6 +218,8 @@ pub(crate) enum C {
     /// ones over the pool's count or bytes.
     HostListsNotRun,
     HostListsOver,
+    /// Recycled draw states rejected by the retained-capacity budget.
+    SpareStatesOver,
     /// Parts of held submissions that ran while the part behind them could
     /// have run with them (its waits were met already).
     PartsTogether,
@@ -1364,7 +1366,7 @@ pub(crate) fn log(frames: f64) {
          putting them back; {:.1} held \
          submissions run at the present with their waits not met; waits for memory values: \
          {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms, {:.0} dropped at their landing as not run by their \
-         submission and {:.0} as over the idle pool's bounds; {:.0} parts of held submissions \
+         submission and {:.0} as over the idle pool's bounds; {:.0} spare draw states over their byte budget; {:.0} parts of held submissions \
          ran alone that the next part could have run with",
         ms(c[C::UntilRecordUs as usize]),
         ms(c[C::UntilSubmitUs as usize]),
@@ -1380,6 +1382,7 @@ pub(crate) fn log(frames: f64) {
         c[C::HostListNs as usize] / 1e6,
         c[C::HostListsNotRun as usize],
         c[C::HostListsOver as usize],
+        c[C::SpareStatesOver as usize],
         c[C::PartsTogether as usize],
     );
     // What is copied whole, largest first: memory nobody tells us about.

@@ -803,20 +803,55 @@ fn maybe_cut(this: This, units: u32) {
     }
 }
 
+/// Maximum estimated payload retained by one recycled draw state.
+const SPARE_STATE_PAYLOAD_BYTES_MOST: usize = 256 << 20;
+/// Maximum estimated payload retained by all recycled draw states.
+const SPARE_STATES_PAYLOAD_BYTES_MOST: usize = 1 << 30;
+
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+/// Pool of cleared draw states retained for reuse within the byte and count budgets.
+#[derive(Default)]
+struct SpareStates {
+    states: Vec<(crate::draw::State, usize)>,
+    payload_bytes: usize,
+}
+
+impl SpareStates {
+    fn keep(&mut self, state: crate::draw::State, bytes: usize) -> Result<(), crate::draw::State> {
+        if self.states.len() >= IDLE_MOST.0
+            || bytes > SPARE_STATE_PAYLOAD_BYTES_MOST
+            || self.payload_bytes.saturating_add(bytes) > SPARE_STATES_PAYLOAD_BYTES_MOST
+        {
+            return Err(state);
+        }
+        self.payload_bytes = self.payload_bytes.saturating_add(bytes);
+        self.states.push((state, bytes));
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<crate::draw::State> {
+        let (state, bytes) = self.states.pop()?;
+        self.payload_bytes = self.payload_bytes.saturating_sub(bytes);
+        Some(state)
+    }
+}
+
+static SPARE_STATES: std::sync::Mutex<SpareStates> = std::sync::Mutex::new(SpareStates {
+    states: Vec::new(),
+    payload_bytes: 0,
+});
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
-    pop_spare_or_default(&SPARE_STATES)
+    pop_spare_or_default(&SPARE_STATES, SpareStates::pop)
 }
 
-fn pop_spare_or_default<T: Default>(states: &std::sync::Mutex<Vec<T>>) -> T {
+fn pop_spare_or_default<P, T: Default>(pool: &std::sync::Mutex<P>, pop: impl FnOnce(&mut P) -> Option<T>) -> T {
     // Drop the pool lock before initializing a state on a cache miss.
-    let spare = states.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    let spare = pop(&mut *pool.lock().unwrap_or_else(|e| e.into_inner()));
     spare.unwrap_or_default()
 }
 
@@ -833,8 +868,70 @@ fn spare_state_default_runs_without_the_pool_lock() {
     }
 
     POOL.lock().unwrap().push(Probe(1));
-    assert_eq!(pop_spare_or_default(&POOL).0, 1, "reuse the spare if present");
-    assert_eq!(pop_spare_or_default(&POOL).0, 0, "initialize only when empty");
+    assert_eq!(pop_spare_or_default(&POOL, Vec::pop).0, 1, "reuse the spare if present");
+    assert_eq!(pop_spare_or_default(&POOL, Vec::pop).0, 0, "initialize only when empty");
+}
+
+/// Keep a batch. Estimate and drop states outside
+/// the mutex because dropping a state may release host resources.
+///
+/// A short look at the pool first bounds the work: states beyond the free
+/// slot count are dropped without being sized, and the sizes go into a
+/// `usize` vector, so no state is moved until it is kept or dropped.
+fn keep_spare_states(states: Vec<crate::draw::State>) {
+    let _rejected = keep_spare_states_in(&SPARE_STATES, states, crate::draw::State::estimated_payload_bytes);
+    #[cfg(feature = "diagnostics")]
+    if _rejected != 0 {
+        crate::copystat::add(
+            crate::copystat::C::SpareStatesOver,
+            u64::try_from(_rejected).unwrap_or(u64::MAX),
+        );
+    }
+}
+
+fn keep_spare_states_in(
+    pool: &std::sync::Mutex<SpareStates>,
+    mut states: Vec<crate::draw::State>,
+    estimate: impl FnMut(&crate::draw::State) -> usize,
+) -> usize {
+    if states.is_empty() {
+        return 0;
+    }
+    let room = {
+        let spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        IDLE_MOST.0.saturating_sub(spare.states.len())
+    };
+    let over = states.len().saturating_sub(room);
+    // Drop the tail in place after releasing the pool, without moving it into
+    // another vector (even when the pool has no room).
+    states.truncate(room);
+    if states.is_empty() {
+        return over;
+    }
+    let sizes: Vec<usize> = states.iter().map(estimate).collect();
+    let mut rejected = Vec::new();
+    let mut to_keep = states.into_iter().zip(sizes);
+    {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        for (state, bytes) in &mut to_keep {
+            if let Err(state) = spare.keep(state, bytes) {
+                rejected.push(state);
+            }
+        }
+    }
+    over + rejected.len()
+}
+
+/// The single-state path avoids allocating a temporary batch vector.
+fn keep_spare_state(state: crate::draw::State) {
+    let bytes = state.estimated_payload_bytes();
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(state) = spare.keep(state, bytes) {
+        drop(spare);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::SpareStatesOver, 1);
+        drop(state);
+    }
 }
 
 fn native_kind(compute: bool) -> usize {
@@ -904,6 +1001,8 @@ pub(crate) fn recycle_into(
     evicted: &mut crate::host::RecycledBindBuffers,
 ) {
     let keep_all = keep_command_memory();
+    // The spare-state byte budget remains active even in keep mode: this pool
+    // retains cleared scratch capacity, not command memory.
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -931,16 +1030,7 @@ pub(crate) fn recycle_into(
             to_idle.push((host, bytes));
             projected += 1;
         }
-        if !states.is_empty() {
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            for state in states {
-                if spare.len() < IDLE_MOST.0 {
-                    spare.push(state);
-                } else {
-                    break;
-                }
-            }
-        }
+        keep_spare_states(states);
         if !to_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             for (host, bytes) in to_idle {
@@ -961,10 +1051,7 @@ pub(crate) fn recycle_into(
         if let Some(mut state) = _state {
             state.flush_scratch(&host);
             state.clear_for_recycle();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
-                spare.push(state);
-            }
+            keep_spare_state(state);
         }
         drop(_uploads);
         if !keep_all && !ran.contains(&i) {
@@ -7330,5 +7417,83 @@ mod spec_guard_tests {
                 expected.len(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod spare_states_tests {
+    use super::*;
+
+    #[test]
+    fn spare_state_pool_enforces_per_state_and_global_payload_budgets() {
+        let mut pool = SpareStates::default();
+        assert!(
+            pool.keep(
+                crate::draw::State::default(),
+                SPARE_STATE_PAYLOAD_BYTES_MOST + 1
+            )
+            .is_err()
+        );
+        assert_eq!(pool.payload_bytes, 0);
+
+        for _ in 0..4 {
+            assert!(
+                pool.keep(crate::draw::State::default(), SPARE_STATE_PAYLOAD_BYTES_MOST)
+                    .is_ok()
+            );
+        }
+        assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
+        assert!(pool.keep(crate::draw::State::default(), 1).is_err());
+        assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
+
+        assert!(pool.pop().is_some());
+        assert_eq!(
+            pool.payload_bytes,
+            SPARE_STATES_PAYLOAD_BYTES_MOST - SPARE_STATE_PAYLOAD_BYTES_MOST
+        );
+    }
+
+    #[test]
+    fn spare_state_batch_limits_sizing_and_rechecks_bytes() {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+
+        for (slots, bytes, kept, rejected) in [
+            (0, 0, 0, 64),
+            (1, 0, 1, 63),
+            (1, SPARE_STATES_PAYLOAD_BYTES_MOST, 0, 64),
+        ] {
+            let mut initial = SpareStates::default();
+            let mut remaining = bytes;
+            for _ in 0..IDLE_MOST.0 - slots {
+                let charge = remaining.min(SPARE_STATE_PAYLOAD_BYTES_MOST);
+                assert!(initial.keep(crate::draw::State::default(), charge).is_ok());
+                remaining -= charge;
+            }
+            assert_eq!(remaining, 0, "test initializes the aggregate budget through keep");
+            let pool = Mutex::new(initial);
+            let estimates = Cell::new(0);
+            let states = (0..64).map(|_| crate::draw::State::default()).collect();
+            let dropped = keep_spare_states_in(&pool, states, |_| {
+                assert!(pool.try_lock().is_ok(), "estimate must run outside the pool lock");
+                estimates.set(estimates.get() + 1);
+                16
+            });
+            assert_eq!(estimates.get(), slots);
+            assert_eq!(dropped, rejected);
+            let pool = pool.into_inner().expect("test pool lock");
+            assert_eq!(pool.states.len(), IDLE_MOST.0 - slots + kept);
+            assert_eq!(pool.payload_bytes, bytes + 16 * kept);
+        }
+    }
+
+    #[test]
+    fn spare_state_pool_enforces_count_limit() {
+        let mut pool = SpareStates::default();
+        for _ in 0..IDLE_MOST.0 {
+            assert!(pool.keep(crate::draw::State::default(), 0).is_ok());
+        }
+        assert_eq!(pool.states.len(), IDLE_MOST.0);
+        assert!(pool.keep(crate::draw::State::default(), 0).is_err());
     }
 }
