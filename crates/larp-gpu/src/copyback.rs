@@ -242,7 +242,6 @@ pub(crate) fn behind(
     moved: &mut Vec<usize>,
 ) -> Option<Behind> {
     let last = runs.last()?;
-    let mut scope = Vec::new();
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
@@ -250,6 +249,10 @@ pub(crate) fn behind(
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }
+    // `sources` has one entry for each distinct kept texture. Reserve the
+    // kept upper bound so the common one-source-per-texture case does not
+    // grow geometrically while collecting barrier metadata.
+    let mut scope = Vec::with_capacity(kept.len());
     let frame = crate::frame::current();
     // Every host texture copied, once; deduplicate in-place without a second Vec.
     // Behind the runs' lists each is in the layouts they leave it in
