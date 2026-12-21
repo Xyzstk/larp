@@ -2828,15 +2828,29 @@ const LET_GO_WHAT: &str = "a texture let go at a held slot's null";
 #[cfg(feature = "diagnostics")]
 const LET_GO_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f15);
 
+/// Bounded sibling-slot summary used by diagnostics.
+#[cfg(feature = "diagnostics")]
+pub(crate) struct SiblingSlots {
+    pub(crate) count: usize,
+    pub(crate) first: [u32; 8],
+    pub(crate) first_len: usize,
+}
+
 /// Diagnostics ([`LET_GO`]): the host slot `slot` of the title slot at
 /// `handle` is made null while the title's pool has not the slot back, and
 /// lets go of `texture`, which it showed (the caller holds `texture` by a
 /// reference of its own beside the slot's). `others`: the other slots of
 /// the heap that keep the texture, how many and the first of them; asked
 /// only when something beside the slot holds it, and at most
-/// [`LET_GO_LOOKS`] times a frame (it walks the heap's slots).
+/// `LET_GO_LOOKS` times a frame (it walks the heap's slots).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn let_go_at_null(texture: &ID3D12Resource, slot: u32, handle: u64, showed: &str, others: impl FnOnce() -> (usize, Vec<u32>)) {
+pub(crate) fn let_go_at_null(
+    texture: &ID3D12Resource,
+    slot: u32,
+    handle: u64,
+    showed: &str,
+    others: impl FnOnce() -> SiblingSlots,
+) {
     /// The walks of the heap a frame, and the lines since the start.
     const LET_GO_LOOKS: u64 = 8;
     const LET_GO_SAID: u64 = 4000;
@@ -2864,8 +2878,12 @@ pub(crate) fn let_go_at_null(texture: &ID3D12Resource, slot: u32, handle: u64, s
             looks.1 <= LET_GO_LOOKS
         };
         if look {
-            let (n, first) = others();
-            format!("{n} {first:?}")
+            let siblings = others();
+            format!(
+                "{} {:?}",
+                siblings.count,
+                &siblings.first[..siblings.first_len.min(siblings.first.len())]
+            )
         } else {
             "not looked for (the frame's walks are spent)".to_string()
         }

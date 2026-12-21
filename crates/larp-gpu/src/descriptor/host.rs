@@ -24,6 +24,68 @@ use crate::host::host;
 mod stripes;
 use stripes::{Stripes, mode_from};
 
+#[cfg(feature = "diagnostics")]
+fn sibling_slots<T>(
+    kept: &[Mutex<Option<T>>],
+    index: u32,
+    mut same: impl FnMut(&T) -> bool,
+) -> crate::host::SiblingSlots {
+    let mut first = [0u32; 8];
+    let mut count = 0;
+    for (i, slot) in kept.iter().enumerate() {
+        if i != index as usize
+            && slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|kept| same(kept))
+        {
+            if count < first.len() {
+                first[count] = i as u32;
+            }
+            count += 1;
+        }
+    }
+    crate::host::SiblingSlots {
+        count,
+        first,
+        first_len: count.min(first.len()),
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod sibling_slots_tests {
+    use super::sibling_slots;
+    use std::sync::Mutex;
+
+    #[test]
+    fn zero_siblings_reports_zero_matches() {
+        let kept = (0..5).map(|i| Mutex::new(Some(i))).collect::<Vec<_>>();
+        let slots = sibling_slots(&kept, 2, |value| *value == usize::MAX);
+        assert_eq!(slots.count, 0);
+        assert_eq!(slots.first_len, 0);
+        assert_eq!(slots.first, [0; 8]);
+    }
+
+    #[test]
+    fn eight_siblings_are_reported_in_slot_order() {
+        let kept = (0..9).map(|_| Mutex::new(Some(42))).collect::<Vec<_>>();
+        let slots = sibling_slots(&kept, 4, |value| *value == 42);
+        assert_eq!(slots.count, 8);
+        assert_eq!(slots.first_len, 8);
+        assert_eq!(slots.first, [0, 1, 2, 3, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn nine_siblings_count_all_but_report_only_the_first_eight() {
+        let kept = (0..10).map(|_| Mutex::new(Some(42))).collect::<Vec<_>>();
+        let slots = sibling_slots(&kept, 4, |value| *value == 42);
+        assert_eq!(slots.count, 9);
+        assert_eq!(slots.first_len, 8);
+        assert_eq!(slots.first, [0, 1, 2, 3, 5, 6, 7, 8]);
+    }
+}
+
 /// Only live buffer slots need a shadow. Store it under the same stripe
 /// as the slot's record key, including slots first mirrored outside a pass.
 #[repr(align(64))]
@@ -2928,19 +2990,7 @@ impl HostHeap {
                     if let (Some(showed), Some(texture)) = (showed, kept) {
                         crate::host::let_go_at_null(&texture, index, handle, &showed, || {
                             use windows::core::Interface;
-                            let mut first = Vec::new();
-                            let mut n = 0;
-                            for (i, k) in self.kept.iter().enumerate() {
-                                if i != index as usize
-                                    && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
-                                {
-                                    n += 1;
-                                    if first.len() < 8 {
-                                        first.push(i as u32);
-                                    }
-                                }
-                            }
-                            (n, first)
+                            sibling_slots(self.kept.as_slice(), index, |kept| kept.as_raw() == texture.as_raw())
                         });
                     }
                 }
@@ -3471,19 +3521,7 @@ impl HostHeap {
             if let (Some(showed), Some(texture)) = (showed, kept) {
                 crate::host::let_go_at_null(&texture, index, handle, &showed, || {
                     use windows::core::Interface;
-                    let mut first = Vec::new();
-                    let mut n = 0;
-                    for (i, k) in self.kept.iter().enumerate() {
-                        if i != index as usize
-                            && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
-                        {
-                            n += 1;
-                            if first.len() < 8 {
-                                first.push(i as u32);
-                            }
-                        }
-                    }
-                    (n, first)
+                    sibling_slots(self.kept.as_slice(), index, |kept| kept.as_raw() == texture.as_raw())
                 });
             }
         }
