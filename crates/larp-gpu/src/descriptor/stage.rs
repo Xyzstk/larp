@@ -2928,7 +2928,7 @@ mod tests {
         let set = FrameSet::new();
         set.add(heap, Framed {
             view: View::Placed(false, placed, [0; 16]), slot: 1, index: heap.base + 1,
-            range: (0, 256), stamp: 0, resolved: None, why: 0,
+            range: (0, 256), stamp: 0, resolved: None, store_ready: false, why: 0,
         }, Some(buffer.clone()));
         drop(set);
         assert!(heap.free.lock().unwrap().is_empty());
