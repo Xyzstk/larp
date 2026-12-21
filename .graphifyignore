@@ -1,29 +1,73 @@
-# Local/build outputs and temporary agent worktrees
-# Keep tracked runtime source, tests, shaders, and platform code available.
+# Deliberately small hosted Graphify Free starting slice.
+# The other runtime modules, shaders, data and tests remain in the repository.
+# Reopen each required parent before reopening files inside it.
+/*
+!/README.md
+
+!/apps/
+/apps/*
+!/apps/larp/
+/apps/larp/*
+!/apps/larp/src/
+/apps/larp/src/*
+!/apps/larp/src/main.rs
+!/apps/larp/src/run.rs
+!/apps/larp/src/safe_mode.rs
+!/apps/larp/src/hooks.rs
+
+!/crates/
+/crates/*
+!/crates/larp-gpu/
+!/crates/larp-hle/
+
+/crates/larp-gpu/*
+!/crates/larp-gpu/src/
+/crates/larp-gpu/src/*
+!/crates/larp-gpu/src/lib.rs
+!/crates/larp-gpu/src/host.rs
+!/crates/larp-gpu/src/host/
+!/crates/larp-gpu/src/mips.rs
+!/crates/larp-gpu/src/mips/
+!/crates/larp-gpu/src/pager.rs
+!/crates/larp-gpu/src/queue.rs
+!/crates/larp-gpu/src/texevents.rs
+!/crates/larp-gpu/src/texture.rs
+!/crates/larp-gpu/src/cardmem.rs
+!/crates/larp-gpu/src/texheap.rs
+!/crates/larp-gpu/src/heaps.rs
+
+/crates/larp-hle/*
+!/crates/larp-hle/src/
+/crates/larp-hle/src/*
+!/crates/larp-hle/src/lib.rs
+!/crates/larp-hle/src/modules/
+/crates/larp-hle/src/modules/*
+!/crates/larp-hle/src/modules/dstorage.rs
+!/crates/larp-hle/src/modules/dstorage/
+!/crates/larp-hle/src/modules/gameinput.rs
+!/crates/larp-hle/src/modules/gameinput/
+
+# Standalone tests/benchmarks in otherwise included directories.
+# Inline #[cfg(test)] modules in production files cannot be excluded here.
+/crates/larp-gpu/src/host/card_before_tests.rs
+/crates/larp-gpu/src/host/compare_landing_tests.rs
+/crates/larp-gpu/src/host/safe_stamp_tests.rs
+/crates/larp-gpu/src/host/wait_test_support.rs
+/crates/larp-hle/src/modules/dstorage/submit_bench.rs
+
+# Preserve local artifact exclusions inside any reopened source subtree.
 target/
 .worktrees/
 Temp/
 graphify-out/
-
-# Local assistant/tool state
 .agents/
 .codex/
-
-# Common generated/dependency directories when present in a checkout
 node_modules/
 __pycache__/
 .pytest_cache/
 .vscode/
 .idea/
-
-# Large local artifacts that should never be part of the code graph
 *.dmp
 *.core
 *.trace
 *.heap
-
-# Repository-support content not needed for runtime/code relationship analysis
-.github/
-docs/
-locales/
-tools/
