@@ -2614,11 +2614,7 @@ mod let_go_tests {
             front
         });
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while held(&recording.inner).queued == 0 {
-            assert!(std::time::Instant::now() < deadline, "the deferred prefix is handed over");
-            std::thread::yield_now();
-        }
+        wait_until_queued(&recording, "the deferred prefix is handed over");
         {
             let inner = held(&recording.inner);
             assert_eq!(inner.queued, prefix);
@@ -2768,6 +2764,17 @@ mod let_go_tests {
         assert!(gone.upgrade().is_none(), "barrier overflow recording is dropped");
     }
 
+    /// Waits until `recording` has words queued, for at most 30 s, then
+    /// panics with `what`. The lock is taken only for each look, never
+    /// held across the yield.
+    fn wait_until_queued(recording: &Recording, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while held(&recording.inner).queued == 0 {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::yield_now();
+        }
+    }
+
     fn check_large_call(deferred: bool) {
         let _pausing = held(&PAUSING);
         const GROUPS: usize = 4;
@@ -2795,8 +2802,11 @@ mod let_go_tests {
             })
         };
         let first_op = |r: &Recording| held(&r.inner).chunks.front().map(|c| c[0] & 0xffff);
-        assert!(done.recv_timeout(Duration::from_millis(300)).is_err(), "the big call waits");
         let prefix = if deferred { BACKLOG - 3 } else { 3 };
+        // The prefix is handed over before the big call waits, but a loaded
+        // runner (Wine) may not have got that far in the 300 ms below.
+        wait_until_queued(&recording, "the prefix is handed over");
+        assert!(done.recv_timeout(Duration::from_millis(300)).is_err(), "the big call waits");
         assert_eq!(held(&recording.inner).queued, prefix, "and is not copied yet");
         assert_eq!(first_op(&recording), Some(Plain::COPY_RESOURCE as u64));
         // The first chunk is taken and held in translation: none waits.
@@ -2806,11 +2816,7 @@ mod let_go_tests {
             std::thread::spawn(move || recording.run())
         };
         inside_rx.recv_timeout(Duration::from_secs(30)).expect("the worker takes the first chunk");
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while held(&recording.inner).queued == 0 {
-            assert!(std::time::Instant::now() < deadline, "the big call is copied once there is room");
-            std::thread::yield_now();
-        }
+        wait_until_queued(&recording, "the big call is copied once there is room");
         assert_eq!(held(&recording.inner).queued, need, "it alone waits");
         assert_eq!(first_op(&recording), Some(BARRIER_GROUPS));
         assert!(done.recv_timeout(Duration::from_millis(300)).is_err(), "writing down waits for it too");
