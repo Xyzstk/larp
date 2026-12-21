@@ -5,6 +5,7 @@ pub(super) type Info = (usize, usize, u64, u64, u64, usize);
 
 pub(super) enum Runs {
     Direct(usize),
+    Descending(usize),
     Indexed(Vec<Vec<usize>>),
 }
 
@@ -32,6 +33,10 @@ pub(super) fn prepare(
 ) -> Runs {
     if linear(n, &info) {
         Runs::Direct(n)
+    } else if n >= 2 && linear(n, &|i| info(n - 1 - i)) {
+        // The same proof in reverse gives the exact order of the indexed
+        // batch sort. Positive, disjoint spans cannot tie on (dst, src, at).
+        Runs::Descending(n)
     } else {
         Runs::Indexed(fallback())
     }
@@ -40,7 +45,7 @@ pub(super) fn prepare(
 impl Runs {
     pub(super) fn len(&self) -> usize {
         match self {
-            Self::Direct(_) => 1,
+            Self::Direct(_) | Self::Descending(_) => 1,
             Self::Indexed(r) => r.len(),
         }
     }
@@ -53,6 +58,8 @@ impl Runs {
     ) {
         match self {
             Self::Direct(n) => send(0..*n, info, batch, copy),
+            Self::Descending(n) if batch => send((0..*n).rev(), info, true, copy),
+            Self::Descending(n) => send(0..*n, info, false, copy),
             Self::Indexed(r) => emit(&mut r[k], info, batch, copy),
         }
     }
@@ -125,6 +132,41 @@ mod tests {
                 ops
             })
             .collect()
+    }
+
+    #[test]
+    fn descending_batches_need_no_index_and_preserve_unbatched_order() {
+        let mut v: Vec<Info> = (0..128usize)
+            .rev()
+            .map(|i| (i / 64, i / 32, i as u64 * 8, i as u64 * 8, 8, i / 16))
+            .collect();
+        let plan = prepare(v.len(), |i| v[i], || panic!("disjoint reverse run allocated indices"));
+        assert_eq!(plan.len(), 1);
+        for batch in [false, true] {
+            assert_eq!(sequence(&v, true, batch), sequence(&v, false, batch));
+        }
+        // A source change cannot hide an overlapping destination.
+        v[32].2 = v[31].2;
+        assert_eq!(sequence(&v, true, true), sequence(&v, false, true));
+    }
+
+    /// cargo test -p larp-gpu --lib descending_copy_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "CPU microbenchmark"]
+    fn descending_copy_cost() {
+        let mut v: Vec<Info> = (0..4096).rev().map(|i| (1, 2, i * 4, i * 4, 4, 0)).collect();
+        for reverse in [true, false] {
+            let input = std::hint::black_box(&v);
+            let start = std::time::Instant::now();
+            for _ in 0..256 {
+                let mut plan = prepare(input.len(), |i| input[i], || {
+                    super::super::copy_runs_core(input.len(), |i| (input[i].0, input[i].2, input[i].4))
+                });
+                plan.emit(0, |i| input[i], true, |i, n| { std::hint::black_box((i, n)); });
+            }
+            eprintln!("reverse={reverse} 256 runs {:?}", start.elapsed());
+            v.reverse();
+        }
     }
 
     #[test]

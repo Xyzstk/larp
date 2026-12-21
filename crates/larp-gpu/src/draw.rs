@@ -6672,7 +6672,7 @@ impl State {
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
         }
         let groups = [x, y, z];
-        let ([x, y, z], cut) = clamp_direct_dispatch(groups, group_base(p).is_some());
+        let ([x, y, z], cut) = clamp_direct_dispatch(groups, p.group_base.is_some());
         if cut {
             once!(
                 asked = format_args!("{}x{}x{}", groups[0], groups[1], groups[2]),
@@ -6691,7 +6691,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
+        match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -9533,7 +9533,7 @@ impl State {
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that, else as made.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
+            p.group_base
         } else {
             None
         };
@@ -9792,25 +9792,6 @@ fn split_report(frames: f64) {
         over as f64 / frames,
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
     );
-}
-
-/// Where a compute pipeline's program takes the number of its first thread
-/// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of
-/// its user data and the dword in it.
-fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
-    let stage = p.stages.first().filter(|_| p.compute)?;
-    group_base_in(stage.user_data, &stage.translated().host)
-}
-
-/// [`group_base`] of a compute stage whose user data are the root constants at
-/// `user_data` (`(parameter, dwords)`) and whose translation is `host`: the
-/// parameter, and the dword the translation reads the group base from (its
-/// place: the console layout's, or the dense one's).
-fn group_base_in(user_data: Option<(u32, u32)>, host: &larp_shader::emit::HostShader) -> Option<(u32, u32)> {
-    let (param, _) = user_data?;
-    let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
-    let word = host.user_data.iter().find(|u| u.root == base)?;
-    Some((param, word.index))
 }
 
 /// The word at `entry` of the list a bind built for the table at root
@@ -13176,14 +13157,17 @@ mod dense_user_data_tests {
         // root constant at user data 6.
         let base = RootType::Other(USER_GROUP_BASE);
         let console = compute(vec![user(6, RootType::Constants, 0, 6), user(12, base, 0, 0)]);
-        assert_eq!(super::group_base_in(Some((2, console.user_data_dwords())), &console), Some((2, 12)));
+        assert_eq!(crate::pipeline::host::group_base_in(Some((2, console.user_data_dwords())), &console), Some((2, 12)));
         let dense = compute(vec![user(1, RootType::Constants, 0, 6), user(0, base, 0, 0)]);
         assert_eq!(dense.user_data_dwords(), 4);
-        assert_eq!(super::group_base_in(Some((2, 4)), &dense), Some((2, 0)));
+        assert_eq!(crate::pipeline::host::group_base_in(Some((2, 4)), &dense), Some((2, 0)));
         // A program that reads no group base, or no user data: no part sets one.
         let none = compute(vec![user(0, RootType::Constants, 0, 6)]);
-        assert_eq!(super::group_base_in(Some((2, 4)), &none), None);
-        assert_eq!(super::group_base_in(None, &dense), None);
+        assert_eq!(crate::pipeline::host::group_base_in(Some((2, 4)), &none), None);
+        assert_eq!(crate::pipeline::host::group_base_in(None, &dense), None);
+        // A fallback/replacement can move the group-base word within the same root parameter.
+        let relocated = compute(vec![user(0, RootType::Constants, 0, 6), user(3, base, 0, 0)]);
+        assert_eq!(crate::pipeline::host::group_base_in(Some((2, 4)), &relocated), Some((2, 3)));
     }
 
     #[test]

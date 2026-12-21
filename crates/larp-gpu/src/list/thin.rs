@@ -175,7 +175,11 @@ impl Front {
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
+        let needs_words = self.closed && self.words.capacity() == 0;
         self.leave();
+        if needs_words {
+            self.words = take_words();
+        }
         let recording = Arc::new(Recording::new(kind));
         self.classify_whole = native_compute(kind);
         self.recording = Some(recording);
@@ -210,7 +214,8 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        // Close performs the final handoff after marking the front closed.
+        if self.words.len() >= chunk() && op != CLOSE {
             self.hand_over();
         }
     }
@@ -276,8 +281,12 @@ impl Front {
             recording.keep_up(self.words.len());
         }
         self.classify_whole = false;
-        let fresh = held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(chunk() + 256));
-        let words = std::mem::replace(&mut self.words, fresh);
+        let words = if self.closed {
+            // No writer can append until Begin opens the next recording.
+            std::mem::take(&mut self.words)
+        } else {
+            std::mem::replace(&mut self.words, take_words())
+        };
         if !self.retained.refs.is_empty() {
             held(&recording.retained).append(&mut self.retained.refs);
         }
@@ -345,6 +354,10 @@ impl Pool {
             self.streams.push(s);
         }
     }
+}
+
+fn take_words() -> Vec<u64> {
+    held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(chunk() + 256))
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
@@ -2197,6 +2210,41 @@ const MINE: [(usize, *const ()); 56] = [
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    #[test]
+    fn closing_thin_front_does_not_keep_a_replacement_buffer() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().expect("begin created a recording");
+        // Keep the worker away; inspect the exact stream queued for it.
+        held(&recording.inner).scheduled = true;
+        front.close();
+        assert_eq!(held(&recording.inner).chunks[0].as_slice(), &[RESET | (1 << 16), 0, CLOSE]);
+        assert_eq!(front.words.capacity(), 0, "a closed front cannot record into a spare");
+        front.begin(0, std::ptr::null());
+        assert_eq!(front.words.as_slice(), &[RESET | (1 << 16), 0]);
+    }
+
+    #[test]
+    fn closing_thin_front_at_exact_chunk_does_not_take_a_replacement_buffer() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().expect("begin created a recording");
+        held(&recording.inner).scheduled = true;
+
+        while front.words.len() + 3 < chunk() {
+            front.put(Plain::COPY_RESOURCE as u64, &[0, 0]);
+        }
+        assert_eq!(front.words.len(), chunk() - 1);
+        let mut expected = front.words.clone();
+        expected.push(CLOSE);
+
+        front.close();
+        assert_eq!(front.words.capacity(), 0);
+        let inner = held(&recording.inner);
+        assert_eq!(inner.chunks.len(), 1);
+        assert_eq!(inner.chunks[0], expected);
+    }
 
     #[test]
     fn the_pool_keeps_at_most_its_bytes() {

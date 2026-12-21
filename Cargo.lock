@@ -280,6 +280,7 @@ dependencies = [
  "larp-shader",
  "larp-tracy",
  "loom",
+ "smallvec",
  "tracing",
  "windows",
  "windows-sys",

@@ -454,7 +454,7 @@ pub(crate) struct Stage {
     /// its replacement was refused by host PSO creation.
     pub(super) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Plan,
+    pub(crate) plan: Arc<Plan>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -513,7 +513,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -643,6 +643,8 @@ fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
+    /// Root parameter and dword for the translated compute stage's first group index.
+    pub(crate) group_base: Option<(u32, u32)>,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
@@ -673,6 +675,17 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+/// Group-base binding of a compute stage whose user data are the root constants at
+/// `user_data` (`(parameter, dwords)`) and whose translation is `host`: the
+/// parameter, and the dword the translation reads the group base from (its
+/// place: the console layout's, or the dense one's).
+pub(crate) fn group_base_in(user_data: Option<(u32, u32)>, host: &larp_shader::emit::HostShader) -> Option<(u32, u32)> {
+    let (param, _) = user_data?;
+    let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+    let word = host.user_data.iter().find(|u| u.root == base)?;
+    Some((param, word.index))
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -951,7 +964,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                plan: Plan::of(translated),
+                plan: translated.binding_plan(),
                 fallback,
             };
             let dwords = t.user_data_dwords();
@@ -1131,8 +1144,10 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let group_base = bound.first().and_then(|stage| group_base_in(stage.user_data, &stage.translated().host));
             return Ok(HostPipeline {
                 compute: true,
+                group_base,
                 mesh: false,
                 pso,
                 root,
@@ -1197,6 +1212,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Ok(HostPipeline {
                 compute: false,
+                group_base: None,
                 mesh: true,
                 pso,
                 root,
@@ -1350,6 +1366,7 @@ impl HostPipeline {
         );
         Ok(HostPipeline {
             compute: false,
+            group_base: None,
             mesh: false,
             pso,
             root,
@@ -2234,6 +2251,7 @@ mod replacement_fallback_tests {
             diag: None,
             threads: None,
             replaced,
+            binding_plan: Default::default(),
         }
     }
 

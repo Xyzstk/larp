@@ -811,7 +811,30 @@ static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mute
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+    pop_spare_or_default(&SPARE_STATES)
+}
+
+fn pop_spare_or_default<T: Default>(states: &std::sync::Mutex<Vec<T>>) -> T {
+    // Drop the pool lock before initializing a state on a cache miss.
+    let spare = states.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    spare.unwrap_or_default()
+}
+
+#[test]
+fn spare_state_default_runs_without_the_pool_lock() {
+    struct Probe(u8);
+    static POOL: std::sync::Mutex<Vec<Probe>> = std::sync::Mutex::new(Vec::new());
+
+    impl Default for Probe {
+        fn default() -> Self {
+            assert!(POOL.try_lock().is_ok(), "a miss must release its pool lock first");
+            Self(0)
+        }
+    }
+
+    POOL.lock().unwrap().push(Probe(1));
+    assert_eq!(pop_spare_or_default(&POOL).0, 1, "reuse the spare if present");
+    assert_eq!(pop_spare_or_default(&POOL).0, 0, "initialize only when empty");
 }
 
 fn native_kind(compute: bool) -> usize {
@@ -2117,6 +2140,15 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Most legacy batches fit inline. Spill unusually large batches without
+/// reordering the barriers or retaining scratch after the native call.
+fn legacy_barrier_records(
+    barriers: &[Barrier],
+    translate: impl FnMut(&Barrier) -> Option<Barrier>,
+) -> smallvec::SmallVec<[Barrier; 8]> {
+    barriers.iter().filter_map(translate).collect()
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -2128,10 +2160,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         crate::barriers::flush(list);
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host = legacy_barrier_records(barriers, |b| host_barrier(list, b));
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -5420,8 +5449,23 @@ mod pix_table_tests {
 
 #[cfg(test)]
 mod legacy_barrier_tests {
-    use super::{Barrier, LegacyBarrierHost, This, resolve_legacy_barrier};
+    use super::{Barrier, LegacyBarrierHost, This, UAV_BARRIER, legacy_barrier_records, resolve_legacy_barrier};
     use std::sync::Arc;
+
+    #[test]
+    fn legacy_barrier_storage_preserves_order_when_inline_and_when_spilled() {
+        let title: [Barrier; 18] = std::array::from_fn(|i| Barrier { second: i as u64, ..UAV_BARRIER });
+        for (input, spill) in [(&title[..0], false), (&title[..14], false), (&title[..16], true)] {
+            let mut out = legacy_barrier_records(input, |b| (b.second % 2 == 0).then_some(*b));
+            out.push(UAV_BARRIER);
+            assert_eq!(out.spilled(), spill);
+            assert_eq!(out.len(), input.len().div_ceil(2) + 1);
+            for (i, b) in out[..out.len() - 1].iter().enumerate() {
+                assert_eq!(b.second, (i * 2) as u64);
+            }
+            assert_eq!(out.last().expect("appended UAV").kind, UAV_BARRIER.kind);
+        }
+    }
 
     #[test]
     fn uav_barrier_on_depth_twin_retains_twin_and_rewrites_pointer() {

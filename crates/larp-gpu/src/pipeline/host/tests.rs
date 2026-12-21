@@ -654,6 +654,7 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
         diag: None,
         threads: None,
         replaced: false,
+        binding_plan: Default::default(),
     };
     for (stage, _) in STAGES {
         let words = super::Plan::of(&translated(dense(stage, 8)));
@@ -665,4 +666,100 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
         let neither = super::Plan::of(&translated(dense(stage, 2)));
         assert!(!neither.words && !neither.lists, "{stage:?}");
     }
+}
+
+#[test]
+fn live_pipeline_variants_share_their_translation_plan_without_pinning_it() {
+    use std::sync::{Arc, Barrier};
+
+    fn translated(n: u32, half_dwords: &[u32]) -> super::super::Translated {
+        let mut host = dense(larp_shader::HwStage::Cs, n);
+        host.half_views = half_dwords.iter().map(|&dword| (1, dword)).collect();
+        host.slot_views = vec![(1, 65)];
+        super::super::Translated {
+            code: super::super::Code::take(&mut host),
+            host,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            depth_first: false,
+            diag: None,
+            threads: None,
+            replaced: false,
+            binding_plan: Default::default(),
+        }
+    }
+
+    let shader = super::super::Shader::for_test(
+        "compute",
+        "binding-plan-sharing",
+        translated(8, &[17, 8, 17]),
+        Some(translated(2, &[33])),
+    );
+    let prepare = |fallback| {
+        let translated = if fallback {
+            shader.translate_unreplaced(false).expect("fixture fallback")
+        } else {
+            shader.translated().expect("fixture normal translation")
+        };
+        super::Stage {
+            shader: Arc::clone(&shader),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            fallback,
+            plan: translated.binding_plan(),
+        }
+    };
+
+    // Retain every stage until all workers finish. Even if the cold work is
+    // serialized by the OS, all of their published plans must overlap.
+    const WORKERS: usize = 8;
+    let start = Barrier::new(WORKERS);
+    let mut stages = std::thread::scope(|scope| {
+        let prepare = &prepare;
+        let start = &start;
+        (0..WORKERS)
+            .map(|_| scope.spawn(move || {
+                start.wait();
+                prepare(false)
+            }))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|join| join.join().expect("concurrent plan"))
+            .collect::<Vec<_>>()
+    });
+    let last = stages.pop().expect("a live stage");
+    assert!(stages.iter().all(|stage| Arc::ptr_eq(&stage.plan, &last.plan)));
+
+    let fallback = prepare(true);
+    assert!(!Arc::ptr_eq(&last.plan, &fallback.plan));
+    assert!(!fallback.plan.words && !fallback.plan.lists);
+    assert_eq!(fallback.plan.tables[0].halves, [4]);
+
+    let check_normal = |plan: &super::Plan| {
+        assert!(plan.words && plan.lists);
+        assert_eq!(plan.tables.len(), 1);
+        let table = &plan.tables[0];
+        assert_eq!(table.slot, 1);
+        assert_eq!(table.half_dwords, [17, 8, 17]);
+        assert_eq!(table.halves, [1, 2]);
+        assert_eq!(table.slot_bits, [0, 2]);
+    };
+    check_normal(&last.plan);
+    let old = Arc::downgrade(&last.plan);
+    drop(stages);
+    assert_eq!(old.strong_count(), 1);
+    drop(last);
+    assert!(old.upgrade().is_none(), "shader and fallback do not pin the normal plan");
+    assert_eq!(fallback.plan.tables[0].halves, [4]);
+
+    let rebuilt = prepare(false);
+    check_normal(&rebuilt.plan);
+    assert!(!old.ptr_eq(&Arc::downgrade(&rebuilt.plan)));
 }

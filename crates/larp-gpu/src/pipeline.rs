@@ -180,6 +180,30 @@ pub(crate) struct Translated {
     pub(crate) diag: Option<(u32, [u32; 3])>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    binding_plan: Mutex<std::sync::Weak<host::Plan>>,
+}
+
+impl Translated {
+    /// Share the immutable plan while a host stage uses it. The weak cache
+    /// does not keep the plan's vectors alive after the last stage drops.
+    fn binding_plan(&self) -> Arc<host::Plan> {
+        let cached = self.binding_plan.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        if let Some(plan) = cached {
+            return plan;
+        }
+
+        // Building the plan can allocate. Do it without the leaf lock and
+        // recheck on publish in case another pipeline won the race.
+        let made = Arc::new(host::Plan::of(self));
+        let mut cached = self.binding_plan.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(plan) = cached.upgrade() {
+            return plan;
+        }
+        let old = std::mem::replace(&mut *cached, Arc::downgrade(&made));
+        drop(cached);
+        drop(old);
+        made
+    }
 }
 
 /// A translation's host code (DXIL), kept apart from the rest of its
@@ -800,6 +824,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         depth_first: false,
         diag: None,
         replaced: false,
+        binding_plan: Mutex::default(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -879,6 +904,7 @@ fn translated_from_meta(
         depth_first: meta.depth_first,
         diag: meta.diag,
         replaced: false,
+        binding_plan: Mutex::default(),
     }
 }
 
@@ -1735,6 +1761,7 @@ mod dxil_eviction_tests {
             depth_first: false,
             diag: None,
             replaced,
+            binding_plan: Mutex::default(),
         }
     }
 

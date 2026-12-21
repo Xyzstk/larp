@@ -705,19 +705,22 @@ fn merge_interval(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
         }
         return;
     }
-    parts.push((a, b));
-    parts.sort_unstable();
-    let mut write = 0usize;
-    for read in 1..parts.len() {
-        let (x, y) = parts[read];
-        if x <= parts[write].1 {
-            parts[write].1 = parts[write].1.max(y);
-        } else {
-            write += 1;
-            parts[write] = (x, y);
-        }
+    merge_out_of_order(parts, a, b);
+}
+
+// Keep the larger fallback out of the sequential append path.
+#[inline(never)]
+fn merge_out_of_order(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    // Disjoint, sorted runs have increasing starts and ends. Touching
+    // endpoints are included in the replacement window.
+    let first = parts.partition_point(|&(_, end)| end < a);
+    let end = first + parts[first..].partition_point(|&(start, _)| start <= b);
+    if first == end {
+        parts.insert(first, (a, b));
+    } else {
+        parts[first] = (a.min(parts[first].0), b.max(parts[end - 1].1));
+        drop(parts.drain(first + 1..end));
     }
-    parts.truncate(write + 1);
 }
 
 /// Calls `emit(x, y)` for each sub-range of `[a, b)` not covered by sorted,
@@ -1475,6 +1478,19 @@ mod tests {
         reference.remove(&0x8800);
         check(&idx, &reference);
         assert!(!idx.may_meet(0x0, usize::MAX));
+    }
+
+    #[test]
+    fn interval_insert_bridges_touching_neighbors_without_changing_other_runs() {
+        let mut parts = vec![(3, 5), (10, 20), (30, 40), (50, 60), (70, 80)];
+        merge_interval(&mut parts, 20, 50);
+        assert_eq!(parts, [(3, 5), (10, 60), (70, 80)]);
+        merge_interval(&mut parts, 67, 69);
+        assert_eq!(parts, [(3, 5), (10, 60), (67, 69), (70, 80)]);
+        merge_interval(&mut parts, 0, 3);
+        assert_eq!(parts, [(0, 5), (10, 60), (67, 69), (70, 80)]);
+        merge_interval(&mut parts, 22, 23);
+        assert_eq!(parts, [(0, 5), (10, 60), (67, 69), (70, 80)]);
     }
 
     #[test]

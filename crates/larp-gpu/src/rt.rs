@@ -2548,6 +2548,19 @@ fn recording_job(job: &Job, clear: impl FnOnce(u64)) -> bool {
     !job.refused
 }
 
+const BUILD_SCRATCH_INLINE: usize = 16;
+type BuildScratches = smallvec::SmallVec<[u64; BUILD_SCRATCH_INLINE]>;
+
+fn collect_build_scratches(addresses: impl ExactSizeIterator<Item = u64>) -> BuildScratches {
+    if addresses.len() <= BUILD_SCRATCH_INLINE {
+        addresses.collect()
+    } else {
+        // Preserve the Vec collection path for large batches; the SmallVec
+        // takes over its allocation rather than growing an inline list.
+        BuildScratches::from_vec(addresses.collect())
+    }
+}
+
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
 /// the title's asks for compacted sizes (the descriptions' post-build information) are
 /// answered from the host structures.
@@ -2560,9 +2573,9 @@ fn read_build_batch_with(
     base: u64,
     count: usize,
     read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
-) -> (Vec<u64>, Vec<(usize, u64, Result<Header, Refusal>, Vec<u64>)>) {
+) -> (BuildScratches, Vec<(usize, u64, Result<Header, Refusal>, Vec<u64>)>) {
     if count == 0 || base == 0 {
-        return (Vec::new(), Vec::new());
+        return (BuildScratches::new(), Vec::new());
     }
     // Batch-read all 80-byte build descriptions in one call when contiguous and readable;
     // fall back to per-entry reads if the batch spans an unreadable boundary.
@@ -2574,17 +2587,16 @@ fn read_build_batch_with(
             let mut raw = vec![RawBuildDesc::default(); count];
             read_slice_with(base, &mut raw, read_bytes).then_some(raw)
         });
-    let scratches: Vec<u64> = match &batch {
-        Some(raw) => raw.iter().map(|r| r.prefix.scratch).collect(),
-        None => (0..count as u64)
-            .map(|i| {
-                i.checked_mul(80)
-                    .and_then(|off| base.checked_add(off))
-                    .and_then(|d| d.checked_add(0x28))
-                    .and_then(|a| read_with::<u64>(a, read_bytes))
-                    .unwrap_or(0)
-            })
-            .collect(),
+    let scratches = match &batch {
+        Some(raw) => collect_build_scratches(raw.iter().map(|r| r.prefix.scratch)),
+        None => collect_build_scratches((0..count).map(|i| {
+            (i as u64)
+                .checked_mul(80)
+                .and_then(|off| base.checked_add(off))
+                .and_then(|d| d.checked_add(0x28))
+                .and_then(|a| read_with::<u64>(a, read_bytes))
+                .unwrap_or(0)
+        })),
     };
     let mut entries = Vec::with_capacity(count);
     for i in 0..count {
@@ -9685,6 +9697,17 @@ mod batched_read_tests {
         post_asks_from_with, read_build_batch_with, read_rehydrate_batch_with,
     };
 
+    #[test]
+    fn short_build_batches_keep_order_and_unreadable_scratch_slots_inline() {
+        for count in [0, 1, 16, 17, 64] {
+            let input = |i| if i % 3 == 0 { 0 } else { 0x1000 * (i as u64 + 1) };
+            let scratches = super::collect_build_scratches((0..count).map(input));
+            let expected: Vec<_> = (0..count).map(input).collect();
+            assert_eq!(scratches.as_slice(), expected.as_slice());
+            assert_eq!(scratches.spilled(), count > 16);
+        }
+    }
+
     fn bounded_reader<'a>(base: u64, backing: &'a [u8]) -> impl FnMut(u64, &mut [u8]) -> bool + 'a {
         move |at, dst| {
             let Some(off) = at.checked_sub(base) else { return false };
@@ -10081,7 +10104,7 @@ mod batched_read_tests {
                 || bounded_reader(POST_BASE, &pb_backing)(at, dst)
         };
         let (scratches, entries) = read_build_batch_with(BASE, 2, &mut combined_reader);
-        assert_eq!(scratches, vec![0xA000, 0xB000]);
+        assert_eq!(scratches.as_slice(), [0xA000, 0xB000]);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].0, 0);
         assert_eq!(entries[0].1, 0x1111_0000);
@@ -10095,7 +10118,7 @@ mod batched_read_tests {
         // Case B: 32-byte partial prefix (dest + 24-byte inputs readable, post/scratch unreadable).
         let (scratches_short, entries_short) =
             read_build_batch_with(BASE, 1, &mut bounded_reader(BASE, &e0[..32]));
-        assert_eq!(scratches_short, vec![0]);
+        assert_eq!(scratches_short.as_slice(), [0]);
         assert_eq!(entries_short.len(), 1);
         assert_eq!(entries_short[0].1, 0x1111_0000);
         assert_eq!(entries_short[0].2, Ok(Header { top: false, flags: 5, count: 4, descs: 0x5555_0000 }));
