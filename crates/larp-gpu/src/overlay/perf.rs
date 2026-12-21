@@ -21,6 +21,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 // Both F9 modes sample every frame and refresh the picture twice a second.
 const REFRESH: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Samples reserved for one minute at up to 500 frames per second. Higher
+/// rates can still grow the deque without shortening the retained window.
+pub(super) const MINUTE_SAMPLES: usize = 32_768;
+
 pub(super) fn refresh_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     last.is_none_or(|at| now.duration_since(at) >= REFRESH)
 }
@@ -390,16 +394,7 @@ mod sampler {
         }
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.session != session(t)) {
-            *held = Some(Sampler {
-                session: session(t),
-                last: now,
-                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
-                refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                columns: COLUMNS,
-            });
+            *held = Some(Sampler::new(session(t), now));
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
@@ -600,6 +595,19 @@ mod sampler {
     }
 
     impl Sampler {
+        fn new(session: u32, now: Instant) -> Self {
+            Self {
+                session,
+                last: now,
+                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
+                minute: VecDeque::with_capacity(super::MINUTE_SAMPLES),
+                minute_ms: 0.0,
+                refreshed: None,
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                columns: COLUMNS,
+            }
+        }
+
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
@@ -738,7 +746,87 @@ mod sampler {
 
     #[cfg(test)]
     mod tests {
-        use super::{PresentCount, memory_usage_text};
+        use super::{PresentCount, Sampler, memory_usage_text};
+
+        #[test]
+        fn sampler_reserves_a_minute_without_growth_at_500_fps() {
+            let mut sampler = Sampler::new(0, std::time::Instant::now());
+            let capacity = sampler.minute.capacity();
+            assert!(capacity >= super::super::MINUTE_SAMPLES);
+            for _ in 0..super::super::MINUTE_SAMPLES {
+                sampler.minute.push_back(1.0);
+            }
+            assert_eq!(sampler.minute.capacity(), capacity);
+        }
+
+        /// Run with:
+        /// cargo test --release -p larp-gpu --lib minute_history_reserve_throughput -- --ignored --nocapture.
+        #[test]
+        #[ignore = "manual allocation-growth benchmark"]
+        fn minute_history_reserve_throughput() {
+            use std::hint::black_box;
+            use std::time::Instant;
+
+            const ROUNDS: usize = 7;
+            const RUNS: usize = 10;
+            let mut dynamic = Vec::with_capacity(ROUNDS);
+            let mut preallocated = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                let order = if round % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                };
+                for reserve in order {
+                    let start = Instant::now();
+                    for _ in 0..RUNS {
+                        let mut samples = if reserve {
+                            std::collections::VecDeque::with_capacity(super::super::MINUTE_SAMPLES)
+                        } else {
+                            std::collections::VecDeque::new()
+                        };
+                        for i in 0..super::super::MINUTE_SAMPLES {
+                            samples.push_back((black_box(i as f64), black_box(i as f32)));
+                        }
+                        black_box(samples);
+                    }
+                    if reserve {
+                        preallocated.push(start.elapsed());
+                    } else {
+                        dynamic.push(start.elapsed());
+                    }
+                }
+            }
+            dynamic.sort_unstable();
+            preallocated.sort_unstable();
+            fn growths(reserve: bool) -> usize {
+                let mut samples = if reserve {
+                    std::collections::VecDeque::with_capacity(super::super::MINUTE_SAMPLES)
+                } else {
+                    std::collections::VecDeque::new()
+                };
+                let mut previous = samples.capacity();
+                let mut growths = 0;
+                for i in 0..super::super::MINUTE_SAMPLES {
+                    samples.push_back((i as f64, i as f32));
+                    if samples.capacity() != previous {
+                        growths += 1;
+                        previous = samples.capacity();
+                    }
+                }
+                growths
+            }
+            eprintln!(
+                "dynamic median: {:?}; preallocated median: {:?}",
+                dynamic[ROUNDS / 2],
+                preallocated[ROUNDS / 2],
+            );
+            eprintln!(
+                "capacity growths per history: dynamic={}, preallocated={}",
+                growths(false),
+                growths(true),
+            );
+        }
 
         #[test]
         fn two_refreshes_span_one_second_of_present_counts() {

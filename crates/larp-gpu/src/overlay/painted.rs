@@ -33,6 +33,18 @@ struct Recorder {
     last_frame: Option<Instant>,
 }
 
+impl Recorder {
+    fn new(presents: super::perf::PresentCount) -> Self {
+        Self {
+            start: Instant::now(),
+            minute: VecDeque::with_capacity(super::perf::MINUTE_SAMPLES),
+            counts: (presents, 0.0, 0),
+            last_paint: None,
+            last_frame: None,
+        }
+    }
+}
+
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 
 /// One of the title's frames reached the host's present, while the small panel shows.
@@ -43,13 +55,7 @@ pub(super) fn frame(presents: super::perf::PresentCount) {
     if super::perf::size() != super::perf::Size::Small {
         return;
     }
-    let r = held.get_or_insert_with(|| Recorder {
-        start: Instant::now(),
-        minute: VecDeque::new(),
-        counts: (presents, 0.0, 0),
-        last_paint: None,
-        last_frame: None,
-    });
+    let r = held.get_or_insert_with(|| Recorder::new(presents));
     let at = Instant::now();
     let now = at.duration_since(r.start).as_secs_f64() * 1000.0;
     // (The time since the last frame: none at the first.)
@@ -165,6 +171,17 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorder_reserves_a_minute_without_growth_at_500_fps() {
+        let mut recorder = Recorder::new(super::super::perf::PresentCount::Layer(0));
+        let capacity = recorder.minute.capacity();
+        assert!(capacity >= super::super::perf::MINUTE_SAMPLES);
+        for _ in 0..super::super::perf::MINUTE_SAMPLES {
+            recorder.minute.push_back((0.0, 1.0));
+        }
+        assert_eq!(recorder.minute.capacity(), capacity);
+    }
 
     /// A recorder with `frames` counted frames in its last minute, as 10 ms ones.
     fn recorder_with(frames: usize) -> Recorder {
