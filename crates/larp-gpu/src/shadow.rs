@@ -1503,6 +1503,9 @@ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in one run).
 fn pooled(n: usize) -> Vec<u8> {
+    if n > SNAPSHOT_POOL_KEPT {
+        return Vec::with_capacity(n);
+    }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
     let fit = pool
@@ -1511,10 +1514,9 @@ fn pooled(n: usize) -> Vec<u8> {
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
+    let taken = fit.map(|i| pool.swap_remove(i));
+    drop(pool);
+    let mut v = taken.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
@@ -1527,18 +1529,30 @@ const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
 /// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
 /// [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
+    return_snapshot(&POOL, v);
+}
+
+fn return_snapshot(buffers: &Mutex<Vec<Vec<u8>>>, v: Vec<u8>) {
     if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
         return;
     }
-    let dropped = {
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    // At most nine candidates, and the largest always fits on its own.
+    // Declare before the guard so evictions are freed after unlocking.
+    let mut dropped = [const { Vec::new() }; 8];
+    {
+        let mut pool = buffers.lock().unwrap_or_else(|e| e.into_inner());
+        // A full pool is still sorted: taking a buffer reduces its length.
+        // Stable sorting would discard the newcomer on an equal capacity.
+        if pool.len() == 8 && pool[7].capacity() >= v.capacity() {
+            return;
+        }
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-        let mut dropped = if pool.len() > 8 {
-            pool.drain(8..).collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+        let mut count = 0;
+        if pool.len() > 8 {
+            dropped[count] = pool.remove(8);
+            count += 1;
+        }
         let mut total = 0usize;
         let mut i = 0;
         while i < pool.len() {
@@ -1547,12 +1561,11 @@ fn give_back(v: Vec<u8>) {
                 total = next;
                 i += 1;
             } else {
-                dropped.push(pool.remove(i));
+                dropped[count] = pool.remove(i);
+                count += 1;
             }
         }
-        dropped
-    };
-    drop(dropped);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -1787,7 +1800,7 @@ pub(crate) fn take_snapshots() {
     let _timed = crate::copystat::deep_checks().then(|| Timed(std::time::Instant::now(), 9));
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide(copy_jobs(snaps));
+    copy_snapshots(snaps);
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
@@ -1851,28 +1864,42 @@ fn locked<T>(m: &Mutex<T>, slot: usize) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
-/// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
-/// bytes each: long ones cut, short ones together.
-fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+/// Copy the ranges noted by [`Shadow::writing_many`] before submission.
+/// A batch fitting in one job already runs on the caller in [`wide`].
+fn copy_snapshots(copies: Vec<(usize, usize, usize)>) {
+    let copy = |(src, dst, len): (usize, usize, usize)| {
+        if len != 0 {
+            // SAFETY: writing_many carves disjoint snapshot destinations
+            // separate from the source mappings. Both stay live until
+            // copy_back_done, after this submission's copies have finished.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+    };
+    if copies.iter().try_fold(WIDE_JOB, |room, &(_, _, len)| room.checked_sub(len)).is_some() {
+        copies.into_iter().for_each(copy);
+        return;
+    }
+
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
     let flush = |group: &mut Vec<(usize, usize, usize)>, jobs: &mut Vec<Job>| {
         let group = std::mem::take(group);
         if !group.is_empty() {
-            jobs.push(Box::new(move || {
-                for (src, dst, len) in group {
-                    // SAFETY: the caller's ranges: a host copy's mapping and
-                    // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
-                }
-            }));
+            jobs.push(Box::new(move || group.into_iter().for_each(copy)));
         }
     };
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
             let n = (WIDE_JOB - bytes).min(len - at);
+            // A whole job from one range needs no group allocation.
+            if n == WIDE_JOB {
+                let part = (src + at, dst + at, n);
+                jobs.push(Box::new(move || copy(part)));
+                at += n;
+                continue;
+            }
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
@@ -1883,7 +1910,7 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
         }
     }
     flush(&mut group, &mut jobs);
-    jobs
+    wide(jobs);
 }
 
 /// For each of `work` (a copy not in the card's memory
@@ -1923,6 +1950,38 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+    let compare = |(data, before, start, from, to): (usize, usize, usize, usize, usize)| {
+        let mut pieces = Vec::new();
+        let mut at = from;
+        while at < to {
+            let n = (PIECE - (start + at) % PIECE).min(to - at);
+            // SAFETY: inside the copy's mapping and its snapshot
+            // (which holds the copy's bytes at the copy's offsets);
+            // nothing writes either while a submission's results
+            // are compared.
+            let (now, old) = unsafe {
+                (
+                    std::slice::from_raw_parts((data + at) as *const u8, n),
+                    std::slice::from_raw_parts((before + at) as *const u8, n),
+                )
+            };
+            if now != old {
+                pieces.push((at, n));
+            }
+            at += n;
+        }
+        pieces
+    };
+
+    // A single job already runs on the caller in `wide`. Keep that path
+    // local and produce each scan's result directly, including empty scans.
+    let fits = scans.iter().try_fold(WIDE_JOB, |room, &(_, _, _, from, to)| {
+        room.checked_sub(to.saturating_sub(from))
+    });
+    if fits.is_some() {
+        return scans.into_iter().map(compare).collect();
+    }
+
     // What a job finds: (which scan, its place among that scan's jobs, the
     // pieces).
     type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
@@ -1941,25 +2000,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         jobs.push(Box::new(move || {
             let mut mine: Found = Vec::with_capacity(group.len());
             for (data, before, start, from, to, which, place) in group {
-                let mut pieces = Vec::new();
-                let mut at = from;
-                while at < to {
-                    let n = (PIECE - (start + at) % PIECE).min(to - at);
-                    // SAFETY: inside the copy's mapping and its snapshot
-                    // (which holds the copy's bytes at the copy's offsets);
-                    // nothing writes either while a submission's results
-                    // are compared.
-                    let (now, old) = unsafe {
-                        (
-                            std::slice::from_raw_parts((data + at) as *const u8, n),
-                            std::slice::from_raw_parts((before + at) as *const u8, n),
-                        )
-                    };
-                    if now != old {
-                        pieces.push((at, n));
-                    }
-                    at += n;
-                }
+                let pieces = compare((data, before, start, from, to));
                 mine.push((which, place, pieces));
             }
             found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
@@ -1994,7 +2035,11 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
     for (which, _, pieces) in found {
-        out[which].extend(pieces);
+        if out[which].is_empty() {
+            out[which] = pieces;
+        } else {
+            out[which].extend(pieces);
+        }
     }
     out
 }
@@ -7109,6 +7154,104 @@ pub(crate) fn near(va: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn find_pieces_preserves_offsets_on_either_side_of_one_job() {
+        let old = vec![0u8; WIDE_JOB + PIECE];
+        let mut now = old.clone();
+        let base = 17;
+        let edge = PIECE - base;
+        now[edge - 1] = 1;
+        now[edge] = 2;
+        now[WIDE_JOB] = 3;
+        let (a, b) = (now.as_ptr() as usize, old.as_ptr() as usize);
+        assert!(find_pieces(Vec::new()).is_empty());
+        for len in [WIDE_JOB - 1, WIDE_JOB, WIDE_JOB + 1] {
+            let scans = vec![(0, 0, 0, 0, 0), (a, b, base, 0, len), (a, b, 0, 3, 3)];
+            let mut expected = vec![(0, edge), (edge, PIECE)];
+            if len > WIDE_JOB {
+                expected.push((WIDE_JOB - base, base + 1));
+            }
+            assert_eq!(find_pieces(scans), [vec![], expected, vec![]]);
+        }
+        let scans = vec![(a, b, base, edge - 1, edge + 1), (a, b, 0, 0, 1)];
+        assert_eq!(find_pieces(scans), [vec![(edge - 1, 1), (edge, 1)], vec![]]);
+    }
+
+    /// cargo test --release -p larp-gpu --lib find_pieces_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn find_pieces_cost() {
+        use std::hint::black_box;
+
+        let old = vec![0u8; WIDE_JOB + PIECE];
+        let mut now = old.clone();
+        now[3] = 1;
+        let (a, b) = (now.as_ptr() as usize, old.as_ptr() as usize);
+        for (n, len) in [(1, 32), (32, 64), (1, PIECE), (16, PIECE), (1, WIDE_JOB + 1)] {
+            let scans = (0..n).map(|i| (a, b, i, 0, len)).collect::<Vec<_>>();
+            let reps = (20_000_000 / (n * len)).clamp(10, 10_000);
+            let mut times = Vec::new();
+            for _ in 0..16 {
+                let inputs = vec![scans.clone(); reps];
+                let start = std::time::Instant::now();
+                for input in inputs {
+                    black_box(find_pieces(black_box(input)));
+                }
+                times.push(start.elapsed().as_nanos() / reps as u128);
+            }
+            times.remove(0);
+            times.sort_unstable();
+            eprintln!("{n} x {len} ns min/median/max {} {} {}", times[0], times[7], times[14]);
+        }
+    }
+
+    #[test]
+    fn snapshot_copies_preserve_gaps_and_split_across_full_jobs() {
+        let src = (0..4 * WIDE_JOB).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        for lengths in [[0, 0, 0], [1, WIDE_JOB - 1, 0], [WIDE_JOB, 1, 0], [17, 3 * WIDE_JOB, 31]] {
+            let mut dst = vec![255; src.len()];
+            let mut expected = dst.clone();
+            let mut copies = vec![(0, 0, 0)];
+            let mut at = 1;
+            for len in lengths {
+                copies.push((src.as_ptr() as usize + at, dst.as_mut_ptr() as usize + at, len));
+                expected[at..at + len].copy_from_slice(&src[at..at + len]);
+                at += len + 7;
+            }
+            copy_snapshots(copies);
+            assert_eq!(dst.iter().zip(&expected).position(|(a, b)| a != b), None, "{lengths:?}");
+        }
+    }
+
+    /// cargo test --release -p larp-gpu --lib snapshot_copies_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn snapshot_copies_cost() {
+        use std::hint::black_box;
+
+        for (n, len) in [(1, 32), (32, 64), (1, PIECE), (16, PIECE), (1, WIDE_JOB + 1), (1, 8 * WIDE_JOB)] {
+            let src = vec![7u8; n * len];
+            let mut dst = vec![0u8; n * len];
+            let (a, b) = (src.as_ptr() as usize, dst.as_mut_ptr() as usize);
+            let parts = (0..n).map(|i| (a + i * len, b + i * len, len)).collect::<Vec<_>>();
+            let reps = (20_000_000 / (n * len)).clamp(4, 10_000);
+            let mut times = Vec::new();
+            for _ in 0..16 {
+                let inputs = vec![parts.clone(); reps];
+                let start = std::time::Instant::now();
+                for input in inputs {
+                    copy_snapshots(black_box(input));
+                    black_box(&dst);
+                }
+                times.push(start.elapsed().as_nanos() / reps as u128);
+            }
+            assert_eq!(dst, src);
+            times.remove(0);
+            times.sort_unstable();
+            eprintln!("{n} x {len} ns min/median/max {} {} {}", times[0], times[7], times[14]);
+        }
+    }
+
     fn readback_source(start: u64) -> Arc<Shadow> {
         let buffer = crate::host::pix_test_support::mock_resource();
         Arc::new(Shadow::new(buffer, std::ptr::null_mut(), 0, start, CARD_LEAST))
@@ -7637,6 +7780,46 @@ mod tests {
             None
         });
         assert!(committed && none.is_none(), "past the largest piece the copy is the committed one");
+    }
+
+    #[test]
+    fn snapshot_pool_preserves_ties_and_can_evict_all_eight() {
+        let buffers = Mutex::new(Vec::new());
+        for marker in 0..8 {
+            return_snapshot(&buffers, vec![marker]);
+        }
+        return_snapshot(&buffers, vec![8]);
+        {
+            let pool = buffers.lock().unwrap();
+            assert_eq!(pool.iter().map(|v| v[0]).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>());
+        }
+        return_snapshot(&buffers, Vec::with_capacity(SNAPSHOT_POOL_KEPT));
+        let pool = buffers.lock().unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].capacity(), SNAPSHOT_POOL_KEPT);
+    }
+
+    // cargo test --release -p larp-gpu --lib snapshot_pool_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn snapshot_pool_cost() {
+        let buffers = Mutex::new(Vec::new());
+        for _ in 0..8 {
+            return_snapshot(&buffers, Vec::with_capacity(1024));
+        }
+        let mut times = Vec::new();
+        for pass in 0..16 {
+            let input: Vec<_> = (0..10000).map(|_| Vec::with_capacity(1024)).collect();
+            let start = std::time::Instant::now();
+            for v in input {
+                return_snapshot(&buffers, std::hint::black_box(v));
+            }
+            if pass != 0 {
+                times.push(start.elapsed());
+            }
+        }
+        times.sort_unstable();
+        eprintln!("10k full pool returns min/median/max {:?} {:?} {:?}", times[0], times[7], times[14]);
     }
 
     #[test]

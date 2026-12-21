@@ -12968,6 +12968,55 @@ mod retirement_tests {
     }
 
     #[test]
+    fn landing_writes_borrows_one_writer_and_merges_by_identity() {
+        use std::borrow::Cow;
+        use std::sync::Arc;
+
+        let a = Arc::new(1);
+        let b = Arc::new(1);
+        let first = [(a.clone(), vec![(3, 5), (7, 9)])];
+        let second = [(b.clone(), vec![(3, 5)]), (a.clone(), vec![(7, 9), (2, 4)])];
+        assert!(landing_writes::<i32>(std::iter::empty()).is_empty());
+        let one = landing_writes([&[][..], &first, &[]].into_iter());
+        assert!(matches!(one, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(one.as_ptr(), first.as_ptr()));
+        let both = landing_writes([&first[..], &[], &second].into_iter());
+        assert_eq!(both.len(), 2);
+        assert!(Arc::ptr_eq(&both[0].0, &a));
+        assert!(Arc::ptr_eq(&both[1].0, &b));
+        assert_eq!(both[0].1, [(3, 5), (7, 9), (2, 4)]);
+        assert_eq!(both[1].1, [(3, 5)]);
+        assert_eq!(first[0].1, [(3, 5), (7, 9)]);
+    }
+
+    /// cargo test --release -p larp-gpu --lib landing_writes_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn landing_writes_cost() {
+        use std::hint::black_box;
+        use std::sync::Arc;
+
+        let shadows = (0..512).map(Arc::new).collect::<Vec<_>>();
+        for (n, writers) in [(1, 1), (128, 1), (512, 1), (128, 2), (128, 4)] {
+            let batches = (0..writers)
+                .map(|j| shadows[..n].iter().map(|s| (s.clone(), vec![(j, 8), (10, 32)])).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            let reps = 10_000 / (n * writers);
+            let mut times = Vec::new();
+            for _ in 0..16 {
+                let start = std::time::Instant::now();
+                for _ in 0..reps {
+                    black_box(landing_writes(black_box(&batches).iter().map(Vec::as_slice)));
+                }
+                times.push(start.elapsed().as_nanos() / reps as u128);
+            }
+            times.remove(0);
+            times.sort_unstable();
+            eprintln!("{writers} x {n} ns min/median/max {} {} {}", times[0], times[7], times[14]);
+        }
+    }
+
+    #[test]
     fn flights_in_items_keeps_every_flight_in_line_order() {
         let write = || Late::Write(0, crate::queue::Written::Value(7), 4, 40);
         let items = [
@@ -13064,7 +13113,33 @@ const LATE_MOST: usize = 256;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
-type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+type Declared<T = crate::shadow::Shadow> = (std::sync::Arc<T>, Vec<(usize, usize)>);
+
+/// Each flight's [`declared_writes`] already groups ranges by shadow. Borrow
+/// the first nonempty batch until another flight actually has writes to merge.
+/// The flights keep the snapshots alive through [`relay_hand_back`].
+fn landing_writes<'a, T: 'a>(
+    batches: impl Iterator<Item = &'a [Declared<T>]>,
+) -> std::borrow::Cow<'a, [Declared<T>]> {
+    let mut batches = batches.filter(|batch| !batch.is_empty());
+    let mut back = std::borrow::Cow::Borrowed(batches.next().unwrap_or_default());
+    for batch in batches {
+        let all = back.to_mut();
+        for (shadow, ranges) in batch {
+            match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+                Some((_, merged)) => {
+                    for range in ranges {
+                        if !merged.contains(range) {
+                            merged.push(*range);
+                        }
+                    }
+                }
+                None => all.push((shadow.clone(), ranges.clone())),
+            }
+        }
+    }
+    back
+}
 
 /// Per host copy, ranges (address, end) a submission's card copies wrote
 /// from another host copy ([`refresh_late`]), and that copy: kept closed
@@ -14653,7 +14728,53 @@ fn join_copy_ranges(
 
 #[cfg(test)]
 mod flight_range_tests {
-    use super::{join_copy_ranges, join_ranges};
+    use super::{join_copy_ranges, join_ranges, write_spans};
+
+    #[test]
+    fn write_spans_borrows_one_and_never_joins_across_shadows_or_gaps() {
+        let mut scratch = Vec::new();
+        let single = [(8, 11)];
+        for relay in [true, false] {
+            assert_eq!(write_spans(&single, &mut scratch, relay).as_ptr(), single.as_ptr());
+            let first = [(30, 40), (10, 20), (12, 14), (3, 10), (30, 40)];
+            assert_eq!(write_spans(&first, &mut scratch, relay), [(3, 20), (30, 40)]);
+            let storage = scratch.as_ptr();
+            assert!(write_spans(&[], &mut scratch, relay).is_empty());
+            assert_eq!(write_spans(&[(21, 22), (20, 21)], &mut scratch, relay), [(20, 22)]);
+            assert_eq!(scratch.as_ptr(), storage);
+        }
+        assert!(write_spans(&[(4, 4)], &mut scratch, true).is_empty());
+        assert!(write_spans(&[(4, 4), (7, 3)], &mut scratch, true).is_empty());
+        assert_eq!(write_spans(&[(4, 4)], &mut scratch, false), [(4, 4)]);
+    }
+
+    /// cargo test --release -p larp-gpu --lib write_spans_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn write_spans_cost() {
+        use std::hint::black_box;
+
+        for relay in [false, true] {
+            for (n, m) in [(128, 1), (128, 4), (128, 32), (1, 512)] {
+                let data = vec![(0..m).rev().map(|j| (j, j + 2)).collect::<Vec<_>>(); n];
+                let reps = 100_000 / (n * m);
+                let mut times = Vec::new();
+                for _ in 0..16 {
+                    let start = std::time::Instant::now();
+                    for _ in 0..reps {
+                        let mut scratch = Vec::new();
+                        for declared in black_box(&data) {
+                            black_box(write_spans(declared, &mut scratch, relay));
+                        }
+                    }
+                    times.push(start.elapsed().as_nanos() / reps as u128);
+                }
+                times.remove(0);
+                times.sort_unstable();
+                eprintln!("relay {relay} {n} x {m} ns min/median/max {} {} {}", times[0], times[7], times[14]);
+            }
+        }
+    }
 
     #[test]
     fn extending_flights_keeps_storage_and_separates_owners() {
@@ -15311,6 +15432,29 @@ fn relay_worker() {
     }
 }
 
+/// Join overlapping or touching writes without bridging gaps in a snapshot.
+/// A single range can be borrowed. Reuse the sorting buffer across shadows
+/// in this batch only. The relay has always filtered empty or reversed ranges.
+fn write_spans<'a>(
+    declared: &'a [(usize, usize)],
+    scratch: &'a mut Vec<(usize, usize)>,
+    relay: bool,
+) -> &'a [(usize, usize)] {
+    match declared {
+        [(start, end)] if relay && start >= end => &[],
+        [] | [_] => declared,
+        _ => {
+            scratch.clear();
+            scratch.extend_from_slice(declared);
+            if relay {
+                scratch.retain(|(start, end)| start < end);
+            }
+            *scratch = crate::shadow::joined(std::mem::take(scratch));
+            scratch
+        }
+    }
+}
+
 /// [`late`]: what shaders wrote to the declared ranges `back` of copies
 /// in the PC's memory goes into title memory. As [`hand_back`], each byte
 /// once, the pieces that differ found on several threads; but the merge is
@@ -15319,17 +15463,19 @@ fn relay_worker() {
 fn relay_hand_back(back: &[Declared]) {
     let _zone = larp_tracy::zone!("relay: hand back what shaders wrote");
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    let mut scratch = Vec::new();
     for (shadow, declared) in back {
         if shadow.carded() {
             continue;
         }
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        join_ranges(&mut spans, declared.iter().copied());
-        for &(from, to) in &spans {
+        let spans = write_spans(declared, &mut scratch, true);
+        for &(from, to) in spans {
             shadow.relay_compared(from, to - from);
         }
-        work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+        work.extend(spans.iter().map(|&(from, to)| (shadow.clone(), from, to)));
     }
+    drop(scratch);
+
     if work.is_empty() {
         return;
     }
@@ -15732,22 +15878,17 @@ fn hand_back(back: &[Declared]) {
     // touch are joined: what lies between two was not given to shaders
     // (the snapshot does not hold it).
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    let mut scratch = Vec::new();
     for (shadow, declared) in back {
         if shadow.carded() {
             // Done before (`Host::card_back`).
             continue;
         }
-        let mut sorted = declared.clone();
-        sorted.sort_unstable();
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        for (from, to) in sorted {
-            match spans.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => spans.push((from, to)),
-            }
-        }
-        work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+        let spans = write_spans(declared, &mut scratch, false);
+        work.extend(spans.iter().map(|&(from, to)| (shadow.clone(), from, to)));
     }
+    drop(scratch);
+
     #[cfg(feature = "diagnostics")]
     let scanning = std::time::Instant::now();
     let found = crate::shadow::find_all(&work);
@@ -18307,21 +18448,7 @@ impl Host {
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
-                let mut back: Vec<Declared> = Vec::new();
-                for flight in &flights {
-                    for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
-                                    }
-                                }
-                            }
-                            None => back.push((shadow.clone(), ranges.clone())),
-                        }
-                    }
-                }
+                let back = landing_writes(flights.iter().map(|flight| flight.back.as_slice()));
                 relay_hand_back(&back);
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
