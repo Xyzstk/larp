@@ -24,6 +24,7 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+use crate::shadow::joined;
 use crate::tablefill::Described;
 
 /// A root argument as the title set it.
@@ -3749,23 +3750,6 @@ impl<T> Picks<T> {
     }
 }
 
-/// `ranges` in order, those that meet joined.
-fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    ranges.sort_unstable();
-    let mut write = 0;
-    for read in 0..ranges.len() {
-        let (start, end) = ranges[read];
-        if write > 0 && start <= ranges[write - 1].1 {
-            ranges[write - 1].1 = ranges[write - 1].1.max(end);
-        } else {
-            ranges[write] = (start, end);
-            write += 1;
-        }
-    }
-    ranges.truncate(write);
-    ranges
-}
-
 #[cfg(test)]
 mod joined_in_place_tests {
     use super::joined;
@@ -3791,7 +3775,7 @@ mod joined_in_place_tests {
 
     #[test]
     fn joins_empty_ranges_without_allocating() {
-        let ranges = Vec::new();
+        let ranges = Vec::<(u64, u64)>::new();
         let joined = joined(ranges);
         assert!(joined.is_empty());
     }

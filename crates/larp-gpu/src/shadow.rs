@@ -388,10 +388,74 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
+type WatchWrites = Vec<(usize, u64)>;
+
 thread_local! {
-    /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
-    /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
-    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable write-watch results, with no borrow held during a refresh.
+    static WATCH_SCRATCH: std::cell::Cell<WatchWrites> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+fn with_watch_scratch<T>(f: impl FnOnce(&mut WatchWrites) -> T) -> T {
+    struct Scratch<'a> {
+        home: &'a std::cell::Cell<WatchWrites>,
+        writes: WatchWrites,
+    }
+
+    impl Drop for Scratch<'_> {
+        fn drop(&mut self) {
+            use crate::host::Reuse as _;
+            self.writes.reuse();
+            self.home.set(std::mem::take(&mut self.writes));
+        }
+    }
+
+    WATCH_SCRATCH.with(|home| {
+        // Nesting gets a separate buffer; Drop returns this one empty and
+        // does not retain capacity above the shared scratch budget.
+        let mut scratch = Scratch { home, writes: home.take() };
+        f(&mut scratch.writes)
+    })
+}
+
+#[cfg(test)]
+mod watch_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn nested_and_unwinding_refreshes_leave_empty_scratch() {
+        let marker = (17, 42);
+        with_watch_scratch(|outer| {
+            outer.push(marker);
+            with_watch_scratch(|inner| {
+                assert!(inner.is_empty());
+                inner.push((23, 99));
+            });
+            assert_eq!(outer.as_slice(), &[marker]);
+        });
+        with_watch_scratch(|writes| {
+            assert!(writes.is_empty());
+            assert!(writes.capacity() >= 1);
+        });
+        let result = std::panic::catch_unwind(|| {
+            with_watch_scratch(|writes| {
+                writes.push(marker);
+                panic!("exercise scratch cleanup");
+            });
+        });
+        assert!(result.is_err());
+        with_watch_scratch(|writes| assert!(writes.is_empty()));
+    }
+
+    #[test]
+    fn an_exceptionally_large_refresh_releases_its_scratch_capacity() {
+        let limit = crate::host::KEEP_BYTES;
+        let entries = limit / std::mem::size_of::<(usize, u64)>() + 1;
+        with_watch_scratch(|writes| {
+            writes.reserve_exact(entries);
+            assert!(writes.capacity() * std::mem::size_of::<(usize, u64)>() > limit);
+        });
+        with_watch_scratch(|writes| assert_eq!(writes.capacity(), 0));
+    }
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -726,16 +790,20 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 }
 
 /// Ranges in order, those that overlap or touch as one.
-pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn joined<T: Copy + Ord>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut write = 0;
+    for read in 0..ranges.len() {
+        let (start, end) = ranges[read];
+        if write > 0 && start <= ranges[write - 1].1 {
+            ranges[write - 1].1 = ranges[write - 1].1.max(end);
+        } else {
+            ranges[write] = (start, end);
+            write += 1;
         }
     }
-    out
+    ranges.truncate(write);
+    ranges
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -4068,9 +4136,8 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
-                let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(a, e, &mut written)?;
+            let Some((now, stale)) = with_watch_scratch(|written| {
+                let now = crate::watch::writes_into(a, e, written)?;
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 let stale: Vec<usize> = written
                     .iter()
@@ -4285,9 +4352,8 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                let copied_opt = WATCH_SCRATCH.with(|cell| {
-                    let mut written = cell.borrow_mut();
-                    let now = crate::watch::writes_into(first, last, &mut written)?;
+                let copied_opt = with_watch_scratch(|written| {
+                    let now = crate::watch::writes_into(first, last, written)?;
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -4296,7 +4362,7 @@ impl Shadow {
                         crate::regions::asked(first, us);
                         crate::askwhy::asked(first, last, us);
                     }
-                    let copied = self.copy_stale_pieces(&group, span, now, &written);
+                    let copied = self.copy_stale_pieces(&group, span, now, written);
                     Some(copied)
                 });
                 if let Some(copied) = copied_opt {
@@ -4378,9 +4444,8 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            let copied_opt = WATCH_SCRATCH.with(|cell| {
-                let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(from, to, &mut written)?;
+            let copied_opt = with_watch_scratch(|written| {
+                let now = crate::watch::writes_into(from, to, written)?;
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4389,7 +4454,7 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                Some(self.copy_stale(from, to, now, &written))
+                Some(self.copy_stale(from, to, now, written))
             });
             if let Some(copied) = copied_opt {
                 #[cfg(feature = "diagnostics")]
@@ -7033,6 +7098,51 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn readback_source(start: u64) -> Arc<Shadow> {
+        let buffer = crate::host::pix_test_support::mock_resource();
+        Arc::new(Shadow::new(buffer, std::ptr::null_mut(), 0, start, CARD_LEAST))
+    }
+
+    #[test]
+    fn readback_snapshot_preserves_ranges_order_and_independence() {
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        assert!(list.readback_writes().is_none());
+        let a = readback_source(0);
+        let b = readback_source(CARD_LEAST);
+        list.note_readback(&a, 8, 4);
+        let mut old = list.readback_writes().unwrap();
+        list.note_readback(&b, CARD_LEAST as usize, 2);
+        list.note_readback(&a, 4, 4);
+        assert_eq!(old.next().unwrap().ranges, [(8, 12)]);
+        assert!(old.next().is_none());
+        let mut both = list.readback_writes().unwrap();
+        let head = both.next().unwrap();
+        assert!(Arc::ptr_eq(&head.shadow, &a));
+        assert_eq!(head.ranges, [(4, 12)]);
+        let tail = both.next().unwrap();
+        assert!(Arc::ptr_eq(&tail.shadow, &b));
+        assert_eq!(tail.ranges, [(CARD_LEAST as usize, CARD_LEAST as usize + 2)]);
+        assert!(both.next().is_none());
+    }
+
+    /// cargo test -p larp-gpu --lib readback_snapshot_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "CPU microbenchmark"]
+    fn readback_snapshot_cost() {
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        for n in 0..=2 {
+            if n > 0 {
+                let start = n * CARD_LEAST;
+                list.note_readback(&readback_source(start), start as usize, 4);
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..100_000 {
+                drop(std::hint::black_box(list.readback_writes()));
+            }
+            eprintln!("{n} objects: {:?} for 100k snapshots", start.elapsed());
+        }
+    }
 
     #[test]
     fn failed_upload_reads_force_full_recovery_on_a_disjoint_close() {

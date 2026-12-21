@@ -77,6 +77,12 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+const PRESSURE_IDLE_US: u64 = 500_000;
+
+/// Use the shorter grace period only when streaming pressure is severe.
+fn idle_expired(age: u64, pressure: impl FnOnce() -> u32) -> bool {
+    age >= IDLE_US || (age >= PRESSURE_IDLE_US && pressure() >= 3)
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -758,8 +764,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let mut pressure = None;
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            // Sample pressure at most once, only for entries whose age needs it.
+            if !idle_expired(now.saturating_sub(at), || *pressure.get_or_insert_with(crate::cardmem::pressure_level)) {
                 break;
             }
             idle.pop_front();
@@ -1035,6 +1043,16 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn sparse_idle_grace_shortens_only_at_severe_pressure() {
+        use super::idle_expired;
+        assert!(!idle_expired(499_999, || panic!("idle chunk too young to sample pressure")));
+        assert!(!idle_expired(500_000, || 2));
+        assert!(idle_expired(500_000, || 3));
+        assert!(!idle_expired(1_999_999, || 0));
+        assert!(idle_expired(2_000_000, || panic!("grace expired regardless of pressure")));
     }
 
     #[test]

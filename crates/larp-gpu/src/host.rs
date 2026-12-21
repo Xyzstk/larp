@@ -14583,18 +14583,25 @@ fn touches_other(
             .any(|&(owner, a, b)| owner != copy && a < to && b > from)
 }
 
-/// `ranges` with `more`, in order, joined where they overlap or touch.
+/// Extend the already joined flight ranges, skipping submissions with no writes.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    let before = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
+    if before == 0 {
+        trim_flight_ranges(ranges);
     }
-    *ranges = out;
+    if ranges.len() != before {
+        *ranges = crate::shadow::joined(std::mem::take(ranges));
+    }
+}
+
+/// On a rebuild, release excess storage if the inputs fill less than
+/// half the allocation. An incremental update only sees the compacted
+/// ranges and would repeatedly shrink overlapping workloads.
+fn trim_flight_ranges<T>(ranges: &mut Vec<T>) {
+    if ranges.len() < ranges.capacity() / 2 {
+        ranges.shrink_to_fit();
+    }
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -14602,16 +14609,74 @@ fn join_copy_ranges(
     ranges: &mut Vec<(usize, usize, usize)>,
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
+    let before = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
+    if before == 0 {
+        trim_flight_ranges(ranges);
+    }
+    if ranges.len() == before {
+        return;
+    }
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    ranges.dedup_by(|next, last| {
+        if next.0 != last.0 || next.1 > last.2 {
+            return false;
+        }
+        last.2 = last.2.max(next.2);
+        true
+    });
+}
+
+#[cfg(test)]
+mod flight_range_tests {
+    use super::{join_copy_ranges, join_ranges};
+
+    #[test]
+    fn extending_flights_keeps_storage_and_separates_owners() {
+        let mut all = Vec::with_capacity(8);
+        let mut copies = Vec::with_capacity(8);
+        let storage = (all.as_ptr(), copies.as_ptr());
+        let input = [(2, 8, 10), (1, 2, 8), (2, 1, 4), (2, 2, 3), (3, 5, 5), (1, 9, 6)];
+        join_ranges(&mut all, input.map(|(_, a, b)| (a, b)));
+        join_copy_ranges(&mut copies, input);
+        assert_eq!(all, [(1, 10)]);
+        assert_eq!(copies, [(1, 2, 8), (2, 1, 4), (2, 8, 10)]);
+        assert_eq!((all.as_ptr(), copies.as_ptr()), storage);
+        join_ranges(&mut all, []);
+        assert_eq!(all.capacity(), 8, "an empty extension is not a rebuild");
+
+        join_copy_ranges(&mut copies, [(2, 4, 8)]);
+        join_copy_ranges(&mut copies, []);
+        assert_eq!(copies, [(1, 2, 8), (2, 1, 10)]);
+        all.clear();
+        copies.clear();
+        join_ranges(&mut all, []);
+        join_copy_ranges(&mut copies, []);
+        assert_eq!((all.capacity(), copies.capacity()), (0, 0));
+    }
+
+    /// cargo test -p larp-gpu --lib flight_range_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "synthetic flight range benchmark"]
+    fn flight_range_cost() {
+        for (n, stride) in [16, 128, 1024].into_iter().flat_map(|n| [(n, 1), (n, 3)]) {
+            let mut all = Vec::new();
+            let mut copies = Vec::new();
+            let start = std::time::Instant::now();
+            for _ in 0..256 {
+                all.clear();
+                copies.clear();
+                let spans = (0..n).rev().map(|i| (stride * i, stride * i + 2));
+                join_ranges(&mut all, spans.clone());
+                join_copy_ranges(&mut copies, spans.map(|(a, b)| (a % 2, a, b)));
+                join_ranges(&mut all, []);
+                join_copy_ranges(&mut copies, []);
+                std::hint::black_box((&all, &copies));
+            }
+            assert_eq!((all.len(), copies.len()), if stride == 1 { (1, 2) } else { (n, n) });
+            eprintln!("256 flights of {n} ranges at stride {stride} and empty extensions in {:?}", start.elapsed());
         }
     }
-    *ranges = out;
 }
 
 /// Whether anything is in the air.
@@ -22300,11 +22365,15 @@ impl HostList {
 
     /// For `crate::copyback`: the readback objects' ranges the list
     /// declared written since its reset ([`HostList::note_readback`]).
-    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
+    pub(crate) fn readback_writes(&self) -> Option<impl Iterator<Item = crate::copyback::readbacks::Writes>> {
         if !self.has_readback_writes.load(Ordering::Relaxed) {
-            return Vec::new();
+            return None;
         }
-        self.deferred().readbacks.clone()
+        // Snapshot under the lock, then group outside it. A single declaration
+        // needs storage for its ranges but no outer allocation.
+        let deferred = self.deferred();
+        let (first, rest) = deferred.readbacks.split_first()?;
+        Some(std::iter::once(first.clone()).chain(rest.to_vec()))
     }
 
     /// For `crate::copyback`: copies of readback objects recorded behind

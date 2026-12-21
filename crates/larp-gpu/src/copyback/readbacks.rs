@@ -513,8 +513,9 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     let mut tracked = true;
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
     for run in runs {
-        for Writes { shadow, mut ranges } in run.readback_writes() {
-            let Some(rb) = shadow.readback().cloned() else {
+        let Some(entries) = run.readback_writes() else { continue };
+        for Writes { shadow, mut ranges } in entries {
+            let Some(rb) = shadow.readback() else {
                 tracked = false;
                 continue;
             };
@@ -528,21 +529,16 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             if ranges.is_empty() {
                 continue;
             }
-            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
+            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, rb)) {
                 Some((_, previous, merged)) => {
                     // Joining guest ranges loses producer identity if generations differ.
                     tracked &= Arc::ptr_eq(previous, &shadow);
                     merged.extend(ranges);
                 }
                 None => {
-                    // A submission commonly contributes one readback object
-                    // per run. Reserve lazily after the first real write so
-                    // empty or fully filtered submissions still allocate
-                    // nothing, while the usual case avoids vector growth.
-                    if writes.is_empty() {
-                        writes.reserve(runs.len());
-                    }
-                    writes.push((rb, shadow, ranges));
+                    // Many runs can share a generation or declare no writes.
+                    // Grow only for distinct objects that survive clipping.
+                    writes.push((rb.clone(), shadow, ranges));
                 }
             }
         }

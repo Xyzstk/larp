@@ -424,6 +424,12 @@ impl<B: Clone> RingCore<B> {
                 released.push(slot.take().expect("slot checked Some").buffer);
             }
         }
+        // Only discard the absent suffix: queued cuts and pins keep the
+        // indices of all live arenas, and the next install still takes the
+        // first hole (or appends at that same index if it was in the suffix).
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
+        }
         released
     }
 
@@ -1610,6 +1616,40 @@ mod tests {
                 let start = row * 256;
                 assert!(own_buf[start..start + row_bytes].iter().all(|&b| b == 0x3C));
             }
+        }
+    }
+
+    #[test]
+    fn trim_compacts_only_the_absent_tail_and_preserves_cut_indices() {
+        let mut r = make_ring(512);
+        let mut queued = super::Arena::new(1, std::ptr::null_mut());
+        queued.waiting = 1;
+        let mut current = super::Arena::new(3, std::ptr::null_mut());
+        current.used = TEST_ARENA;
+        current.sent_in = 100;
+        let mut expired = super::Arena::new(4, std::ptr::null_mut());
+        expired.idle_since = Some(0);
+        r.arenas = vec![None, Some(queued), None, Some(current), Some(expired), None];
+        r.current = Some(3);
+
+        assert_eq!(r.trim(10, IDLE_MS), [4]);
+        assert_eq!(r.arenas.len(), 4);
+        assert!(r.arenas[0].is_none() && r.arenas[2].is_none());
+        assert_eq!(r.current, Some(3));
+        assert_eq!((r.arenas[1].as_ref().unwrap().buffer, r.arenas[1].as_ref().unwrap().waiting), (1, 1));
+        r.taken(Some(1), 100);
+        assert_eq!(r.arenas[1].as_ref().unwrap().sent_in, 100);
+
+        let mut m0 = vec![0; TEST_ARENA as usize];
+        let mut m2 = vec![0; TEST_ARENA as usize];
+        let mut m4 = vec![0; TEST_ARENA as usize];
+        for (index, id, memory) in [(0, 10, &mut m0), (2, 20, &mut m2), (4, 40, &mut m4)] {
+            let (cut, spare) = r.cut_with(TEST_OWN, arena(id, memory), || 10, false, false).ok().unwrap();
+            assert!(spare.is_none());
+            assert_eq!(cut.arena, Some(index));
+            assert_eq!(cut.buffer, id);
+            let second = r.cut(TEST_OWN, || 10, false).ok().unwrap();
+            assert_eq!((second.arena, second.offset), (Some(index), 512));
         }
     }
 
