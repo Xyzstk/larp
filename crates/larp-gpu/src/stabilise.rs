@@ -566,6 +566,16 @@ pub(crate) fn skipped() {
     HISTORY.lock().unwrap_or_else(|e| e.into_inner()).last = None;
 }
 
+/// Takes a descriptor slot, restarting temporal history when every slot is
+/// still held by an in-flight command list.
+fn acquire_slot(ring: &Mutex<RingState<RING>>) -> Option<(usize, Arc<()>)> {
+    let slot = ring.lock().unwrap_or_else(|e| e.into_inner()).acquire();
+    if slot.is_none() {
+        skipped();
+    }
+    slot
+}
+
 /// The motion vectors' grid (the render size, or the output's for
 /// display-resolution vectors) and what takes a vector, as the title writes
 /// it, to an offset in UV towards the last frame: the scale over the grid
@@ -664,7 +674,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
     let size = [desc.Width as u32, desc.Height];
     let Some((textures, made)) = textures(device, size, desc.Format) else { return };
     LAST_PASS.store(crate::frame::current(), Relaxed);
-    let Some((slot, token)) = pass.ring.lock().unwrap_or_else(|e| e.into_inner()).acquire() else {
+    let Some((slot, token)) = acquire_slot(&pass.ring) else {
         // The history is not written this frame: the next pass restarts it.
         #[cfg(feature = "diagnostics")]
         counts::RING_FULL.fetch_add(1, Relaxed);
@@ -898,6 +908,24 @@ mod tests {
         HISTORY.lock().unwrap().last = seen(9, 0x1000);
         skipped();
         assert_eq!(HISTORY.lock().unwrap().last, None);
+        let ring = Mutex::new(RingState::<RING>::new());
+        let held = {
+            let mut ring = ring.lock().unwrap();
+            (0..RING)
+                .map(|_| ring.acquire().expect("a free slot"))
+                .collect::<Vec<_>>()
+        };
+        HISTORY.lock().unwrap().last = seen(9, 0x1000);
+        assert!(
+            acquire_slot(&ring).is_none(),
+            "all descriptor slots remain in flight"
+        );
+        assert_eq!(
+            HISTORY.lock().unwrap().last,
+            None,
+            "a dropped pass must restart history"
+        );
+        drop(held);
         HISTORY.lock().unwrap().last = seen(9, 0x1000);
         ask(Mode::Off);
         assert_eq!(HISTORY.lock().unwrap().last, None);
