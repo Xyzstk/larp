@@ -14,8 +14,12 @@
 //! `index.bin`, one fixed record per entry (key, where its data record
 //! starts, its lengths, the decoded bytes' CRC-32, the record's own CRC-32),
 //! written after the data record. Both start with the store's identity: a
-//! magic and the BLAKE3 of the store's format, the BCPack decoder's source
-//! and tables, and this module's sources; another identity empties both.
+//! magic and the BLAKE3 of the store's format ([`FORMAT`]) and the BCPack
+//! decoder's identity (`larp_formats::bcpack::IDENTITY`: the exactly pinned
+//! decoder crate's version and the tables); another identity empties both.
+//! Neither this module's sources nor the stages before the decoder are
+//! hashed: a change to what a key means or to the bytes those stages give
+//! the decoder raises [`FORMAT`] by hand ([`identity`]).
 //! At the start the index is read whole: a record whose CRC fails or that
 //! points past the data is ignored, a torn record at the end and data no
 //! record names (a run killed while writing) are cut off. A hit reads the
@@ -276,8 +280,8 @@ pub(crate) fn open(dir: PathBuf) {
     }
 }
 
-/// The store's identity: its format and the decoder (its source and
-/// tables), which fix an entry's bytes. A change to what a key means or
+/// The store's identity: its format and the decoder (its pinned crate
+/// version and its tables), which fix an entry's bytes. A change to what a key means or
 /// to the stages before the decoder (`super::unpacked_source`) raises
 /// [`FORMAT`].
 fn identity() -> [u8; 32] {
