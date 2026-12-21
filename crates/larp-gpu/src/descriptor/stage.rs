@@ -428,11 +428,18 @@ impl Order {
     /// stamp is already below every live list's serial.
     fn retire_batch(&mut self, ended: impl IntoIterator<Item = Ended>) -> Vec<Ended> {
         let stamp = self.serial;
-        for ended in ended {
+        let ended = ended.into_iter().inspect(|ended| {
             count(match ended {
                 Ended::Kept(_) => N::EndedViews,
                 Ended::Set(_) => N::EndedSets,
             });
+        });
+        // Nothing can hold this batch back or precede it. Collecting directly
+        // also lets a sweep hand its Vec through without copying the views.
+        if self.live.is_empty() && self.ended.is_empty() && stamp < u64::MAX {
+            return ended.collect();
+        }
+        for ended in ended {
             self.ended.push_back((stamp, ended));
         }
         self.ready()
@@ -442,13 +449,19 @@ impl Order {
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
         let oldest = self.live.first().copied().unwrap_or(u64::MAX);
-        let mut ready = Vec::new();
-        while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
-            if let Some((_, ended)) = self.ended.pop_front() {
-                ready.push(ended);
-            }
+        if self.ended.front().is_none_or(|(stamp, _)| *stamp >= oldest) {
+            return Vec::new();
         }
-        ready
+        // Stamps are ordered. Drain an exact-sized prefix so even a whole
+        // sweep needs only one allocation while ORDER is held.
+        let n = if self.ended.back().is_some_and(|(stamp, _)| *stamp < oldest) {
+            self.ended.len()
+        } else if self.ended.get(1).is_some_and(|(stamp, _)| *stamp >= oldest) {
+            1
+        } else {
+            self.ended.partition_point(|(stamp, _)| *stamp < oldest)
+        };
+        self.ended.drain(..n).map(|(_, ended)| ended).collect()
     }
 }
 
@@ -3011,6 +3024,83 @@ mod tests {
         assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 2);
         assert_eq!(retired.len(), 2);
         assert_eq!(cursor.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn stage_ready_preserves_fifo_and_waits_at_equal_serial() {
+        let name = "stage_ready_preserves_fifo_and_waits_at_equal_serial";
+        crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+            let mut order = Order {
+                serial: 1,
+                live: BTreeSet::new(),
+                ended: VecDeque::with_capacity(4),
+            };
+            let view = |key| Ended::Kept(fake_kept(key, None));
+            let keys = |ready: Vec<Ended>| {
+                ready
+                    .iter()
+                    .map(|e| match e {
+                        Ended::Kept(k) => k.key,
+                        Ended::Set(_) => unreachable!(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(keys(order.retire_batch(vec![view(0)])), [0]);
+            order.live.insert(1);
+            assert!(order.retire_batch([view(1), view(2), view(3)]).is_empty());
+            order.serial = 2;
+            order.live.insert(2);
+            assert!(order.retire_batch([view(4)]).is_empty());
+            order.live.remove(&1);
+            assert_eq!(keys(order.ready()), [1, 2, 3]);
+            assert!(order.retire_batch([view(5)]).is_empty());
+            order.serial = 3;
+            order.live.insert(3);
+            assert!(order.retire_batch([view(6)]).is_empty());
+            order.live.remove(&2);
+            assert_eq!(keys(order.ready()), [4, 5]);
+            order.live.remove(&3);
+            assert_eq!(keys(order.ready()), [6]);
+            assert!(order.ended.is_empty());
+        });
+    }
+
+    /// cargo test --release -p larp-gpu --lib stage_ready_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn stage_ready_cost() {
+        for (n, wait) in [(4096, false), (65537, true)] {
+            let mut samples = Vec::new();
+            for _ in 0..16 {
+                let mut order = Order {
+                    serial: 1,
+                    live: BTreeSet::new(),
+                    ended: VecDeque::new(),
+                };
+                let mut batch = (0..n)
+                    .map(|_| Ended::Set(SetInner::default()))
+                    .collect::<Vec<_>>();
+                if wait {
+                    order.live.insert(1);
+                    assert!(order.retire_batch(std::mem::take(&mut batch)).is_empty());
+                    order.live.clear();
+                }
+                let start = std::time::Instant::now();
+                let ready = std::hint::black_box(if wait {
+                    order.ready()
+                } else {
+                    order.retire_batch(batch)
+                });
+                samples.push(start.elapsed());
+                assert_eq!(ready.len(), n);
+            }
+            samples.remove(0);
+            samples.sort_unstable();
+            eprintln!(
+                "{n} waiting={wait} min/median/max {:?} {:?} {:?}",
+                samples[0], samples[7], samples[14]
+            );
+        }
     }
 
     #[test]
