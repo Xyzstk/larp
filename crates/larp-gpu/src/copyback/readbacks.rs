@@ -534,7 +534,16 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                     tracked &= Arc::ptr_eq(previous, &shadow);
                     merged.extend(ranges);
                 }
-                None => writes.push((rb, shadow, ranges)),
+                None => {
+                    // A submission commonly contributes one readback object
+                    // per run. Reserve lazily after the first real write so
+                    // empty or fully filtered submissions still allocate
+                    // nothing, while the usual case avoids vector growth.
+                    if writes.is_empty() {
+                        writes.reserve(runs.len());
+                    }
+                    writes.push((rb, shadow, ranges));
+                }
             }
         }
     }
