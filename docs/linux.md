@@ -180,6 +180,8 @@ Set `LARP_LINUX_INHIBIT_IDLE=0` (environment or `linux.env`) to turn this off.
 
 After reproducing a problem, run `./linux/run.sh --zip-logs` with the same Linux configuration as the game. It collects the configured play log, settings, per-title crash logs, and `stalls.log` from `LARP_DATA_DIR` if the GPU stall reporter wrote it. Review the archive before sharing it.
 
+For a read-only runtime-folder check under Wine, run `umu-run larp.exe doctor` with the same Wine prefix and environment as the game; it reports the resolved replacement folder or, when none is found, the searched paths.
+
 If you run `larp.exe zip-logs` directly, set `LARP_DATA_DIR` to the same Wine path used during play to include that run’s `stalls.log`. The GPU stall reporter writes this file only when the variable is set. The launcher exports it for both play and collection.
 
 - **NVIDIA clothing stretches into flickering spikes.** Try prefixing your usual `./linux/run.sh` command with `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` for one run. If you already disable other extensions, keep those entries and add `VK_NV_raw_access_chains` to the list. On an RTX 5090 with `v1.3.1-linux-rc.3`, the spikes returned when the extension was re-enabled and disappeared again when disabled. [Same-scene comparisons in #4615](https://github.com/larpcity/larp/issues/4615#issuecomment-7580666968)

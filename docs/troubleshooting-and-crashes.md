@@ -121,8 +121,8 @@ These steps apply when the unhandled exception in `crashes.log` names `amdxc64.d
   - **Windows commit pressure:** press `Win+R`, run `SystemPropertiesPerformance.exe`, then open **Advanced > Virtual memory** and choose **System managed size** on an SSD with free space.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
-- **Cause:** You ran `larp.exe` outside the Larp runtime folder. (A source build run from `target\release\` finds `target\shader-replace` on its own; with a custom `CARGO_TARGET_DIR`, set `LARP_SHADER_REPLACE` to the repository's `target\shader-replace`.)
-- **Fix:** Copy `larp.exe` into your full Larp package's **`Larp\bin\`** folder (right beside `shader-replace\`, `dlss\`, and `fsr\`), and start the game via `series-s.cmd` or `series-x.cmd`. To run a source build's `target\release\larp.exe` in place, see [Running a source build in place](../README.md#running-a-source-build-in-place) for the other runtime files.
+- **Cause:** The runtime could not resolve a readable replacement-shader folder beside the executable or in its Cargo build tree. An explicit `LARP_SHADER_REPLACE` value takes precedence; a custom `CARGO_TARGET_DIR` usually needs that override.
+- **Fix:** Restore `Larp\bin\shader-replace\` inside the packaged executable's `bin\` directory, or set `LARP_SHADER_REPLACE` to a readable replacement folder. Run `larp.exe doctor` to see the resolved folder or, when none is found, the searched paths. For source builds, keep `target\shader-replace\` in place; with a custom `CARGO_TARGET_DIR`, point `LARP_SHADER_REPLACE` at that folder.
 
 ### E. Command Prompt Opens and Closes Immediately
 - **Cause:** Either `configure.cmd` was never run (`no game-dir.txt`), `game-dir.txt` points to the wrong folder (no `game_scarlett_master.exe`), `options.ini` has an invalid value (`frame_rate` only accepts `30`, `40`, or `60`), or you double-clicked `larp.exe` directly.

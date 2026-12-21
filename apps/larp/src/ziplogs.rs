@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 
 // Wine's Windows user can differ from the host account. Match the profile
 // directory itself, including mixed separators and escaped log paths.
-fn sanitize_text(input: &str) -> String {
+pub(crate) fn sanitize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut copied = 0;
     let sep = ['/', '\\'];
