@@ -8927,13 +8927,20 @@ impl State {
         Some(index)
     }
 
+    #[inline]
+    fn reset_singles(&mut self, heap_key: usize) {
+        if self.singles.0 != heap_key {
+            self.singles.0 = heap_key;
+            // The indices belong to the old heap; the Vec storage does not.
+            self.singles.1.clear();
+        }
+    }
+
     /// A single dynamic slot of the view heap `heap_key`
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
-        if self.singles.0 != heap_key {
-            self.singles = (heap_key, Vec::new());
-        }
+        self.reset_singles(heap_key);
         if let Some(index) = self.singles.1.pop() {
             return Some(index);
         }
@@ -10990,6 +10997,29 @@ mod tests {
         assert!(!step(false, false, false, false));
         assert!(!step(true, false, false, false));
         assert_eq!(group, 0);
+    }
+
+    #[test]
+    fn changing_single_heap_clears_indices_and_reuses_capacity() {
+        let mut state = State::default();
+        let free = usize::try_from(SINGLES_AT_ONCE - 1).unwrap();
+        state.singles.1.reserve_exact(free);
+        state.singles.1.extend(0..SINGLES_AT_ONCE - 1);
+        let capacity = state.singles.1.capacity();
+
+        state.reset_singles(1);
+        assert_eq!(state.singles.0, 1);
+        assert!(state.singles.1.is_empty());
+        assert_eq!(state.singles.1.capacity(), capacity);
+
+        state.singles.1.extend(0..SINGLES_AT_ONCE - 1);
+        assert_eq!(state.singles.1.capacity(), capacity);
+        state.reset_singles(1);
+        assert_eq!(state.singles.1.len(), free, "the same heap keeps its free slots");
+
+        state.reset_singles(2);
+        assert!(state.singles.1.is_empty(), "a different heap must not reuse old indices");
+        assert_eq!(state.singles.1.capacity(), capacity);
     }
 
     #[test]
