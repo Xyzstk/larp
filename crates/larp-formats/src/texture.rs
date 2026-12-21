@@ -423,6 +423,7 @@ impl Layout {
             Dimension::Tex1d => {
                 (1..=MAX_EXTENT).contains(&d.width)
                     && d.height == 1
+                    && d.block == 1 // BC blocks are 4x4 texels and aren't valid for 1D textures.
                     && (1..=MAX_ARRAY_SIZE).contains(&d.depth)
             }
             Dimension::Tex2d => {
@@ -2182,6 +2183,12 @@ mod tests {
             let d = desc(dimension, shape, 1, 4, 1, Swizzle::LINEAR);
             assert_eq!(Layout::new(&d), Err(Error::Invalid), "{d:?}");
         }
+    }
+
+    #[test]
+    fn rejects_1d_block_compressed_textures() {
+        let d = desc(Dimension::Tex1d, [64, 1, 1], 1, 16, 4, Swizzle::LINEAR);
+        assert_eq!(Layout::new(&d), Err(Error::Invalid));
     }
 
     #[test]
