@@ -1894,7 +1894,7 @@ fn auto_stream_budget_for_adapter(
         return AUTO_FLOOR;
     }
     let limit = if uma { figures.system } else { dedicated };
-    if limit == 0 || limit >= (10 << 30) {
+    if limit == 0 || limit >= crate::cardmem::SMALL_CARD {
         return 0;
     }
     let room = figures.budget.min(limit);

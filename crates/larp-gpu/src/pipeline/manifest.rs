@@ -412,6 +412,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // Whether the NVIDIA driver's mapped DXCache views are trimmed from our
     // working set (`crate::drivercache`): memory only.
     "LARP_DRIVER_CACHE_TRIM",
+    // The card's memory reserved for the process on a small card, opt-in
+    // (`crate::cardmem`): what the system keeps for it, not how a pipeline
+    // is made.
+    "LARP_VRAM_RESERVE",
     // HLE working-set accounting (`xmem`), movie-skip hooks (`bink`), audio
     // thread MMCSS (`audio`), frame-wait spinning (`frame`), and title
     // scheduler/float hints (`placement`, `kernel`): never reach GPU pipeline
@@ -1552,6 +1556,8 @@ mod tests {
             ("LARP_RESIDENCY_PRIORITY", "1"),
             ("LARP_RESIDENCY_ALIAS_POOL", "0"),
             ("LARP_RESIDENCY_ALIAS_POOL", "1"),
+            ("LARP_VRAM_RESERVE", "0"),
+            ("LARP_VRAM_RESERVE", "1"),
             ("LARP_TITLE_MEMORY", "process"),
             ("LARP_TITLE_MEMORY", "title"),
             ("LARP_SKIP_INTRO", "0"),
@@ -1575,6 +1581,7 @@ mod tests {
             "LARP_OPT_DRAW_BIND_2",
             "LARP_SESSION_WATCH_2",
             "LARP_SKIP_INTRO_2",
+            "LARP_VRAM_RESERVE_2",
             "LARP_SAFE_MODE",
         ] {
             let mut changed = base.clone();

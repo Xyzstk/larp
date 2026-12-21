@@ -349,6 +349,7 @@ fn look_state() -> Look {
     }
     let reading = *l;
     drop(l);
+    vram_reserve_look(host, reading.figures.map(|s| s.local));
     crate::texheap::keep_empty(spare_bytes(reading.figures, crate::texheap::empty_bytes()));
     reading
 }
@@ -422,6 +423,252 @@ pub(crate) fn figures_with_room_look() -> (Option<Figures>, u64) {
 /// budget and reset the allocation counters just to produce a report.
 pub(crate) fn last_figures() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures.map(|s| s.local)
+}
+
+/// A card under this much memory of its own is a small one: the automatic
+/// stream budget (`crate::pager`) and the card's memory reservation
+/// ([`vram_reserve_for`]) apply under it. 4, 6 and 8 GB cards, and a 10 GB
+/// card that reports a little under 10 GiB; not 12 GB cards and larger.
+pub(crate) const SMALL_CARD: u64 = 10 << 30;
+
+/// The card's memory a small card is told by: the card's own (`adapter`,
+/// `DedicatedVideoMemory`), or the launch's budget (`asked`, `--card-budget`,
+/// 0 for none) where that is lower or the card's is not known (0).
+fn card_memory_of(adapter: u64, asked: u64) -> u64 {
+    if asked != 0 && (adapter == 0 || asked < adapter) { asked } else { adapter }
+}
+
+/// `LARP_VRAM_RESERVE`: whether the process asks the system to keep its
+/// card memory, up to the layer's budget, as its own
+/// (`IDXGIAdapter3::SetVideoMemoryReservation`, `Host::reserve_video_memory`).
+/// Memory under the reservation is the last the system moves to the PC's
+/// memory when others want the card. On 8 GB cards one spike past the budget
+/// left frames 30-50% slower until the title was started again, with the use
+/// back under the budget: the system had moved memory of ours off the card
+/// and did not bring it back. Nothing of the picture, the pipelines or the
+/// layer's budgets changes. Settled once, at the first look with a host.
+///
+/// Opt-in ([`vram_reserve_for`]): the reservation is a hint for the process's
+/// least working set, so the system demotes other programs (the desktop
+/// included) first. Off by default until an A/B on an 8 GB card (or
+/// `--card-budget 7178`) shows frame times after a spike improve with no
+/// other program the worse for it.
+fn vram_reserve_on(host: &crate::host::Host) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let memory = card_memory_of(host.adapter_memory(), ASKED.load(Relaxed));
+        let uma = host.uma_classification();
+        let asked = larp_core::switch::asked("LARP_VRAM_RESERVE");
+        let on = vram_reserve_for(asked, uma, memory);
+        tracing::debug!(
+            on,
+            card_mb = memory >> 20,
+            integrated = ?uma,
+            asked = ?asked,
+            "card memory: reservation of the card's memory for this process (LARP_VRAM_RESERVE=1, opt-in, on \
+             discrete cards under {} MB of their own or of --card-budget)",
+            SMALL_CARD >> 20
+        );
+        on
+    })
+}
+
+/// Whether the reservation is made, with `LARP_VRAM_RESERVE` `asked`
+/// (`larp_core::switch::asked`), on a card whose memory is the PC's or not
+/// (`uma`) and with `memory` bytes of its own or of the launch's lower
+/// budget ([`card_memory_of`]; 0: not known). Off unless asked (`1`), and
+/// then only on a known discrete card (`Some(false)`) under [`SMALL_CARD`]:
+/// never on an integrated GPU (`Some(true)`), whose memory is the PC's, nor
+/// where that is not known. Unset and `0`: off.
+fn vram_reserve_for(asked: Option<bool>, uma: Option<bool>, memory: u64) -> bool {
+    asked == Some(true) && uma == Some(false) && memory != 0 && memory < SMALL_CARD
+}
+
+/// How often the reservation is looked at ([`vram_reserve_look`]) at most.
+const VRAM_RESERVE_EVERY: Duration = Duration::from_secs(1);
+/// The change that sets the reservation again ([`vram_reserve_due`]).
+const VRAM_RESERVE_STEP: u64 = 32 << 20;
+/// Refusals in a row after which the reservation is not asked again.
+const VRAM_RESERVE_TRIES: u32 = 5;
+
+/// What to reserve: the layer's `budget` ([`Figures::budget`], the system's
+/// or `--card-budget` where lower), at most what the system says can be
+/// reserved (AvailableForReservation is the maximum total, not additional
+/// headroom). CurrentReservation is reported separately.
+///
+/// The budget and not [`Figures::target`]: the margin under the budget
+/// (a thirty-second, at least [`MARGIN_LEAST`]) is for the runtime's and the
+/// driver's own memory, which is the process's too and is counted in its use,
+/// so it is not taken off again here. The reservation takes no memory, so
+/// nothing is taken off the target, the automatic stream budget or the
+/// heaps' keep for it either.
+fn vram_reserve_target(available: u64, budget: u64) -> u64 {
+    available.min(budget)
+}
+
+/// Whether the reservation is set again for `target`: none set yet (`set`),
+/// the target moved by [`VRAM_RESERVE_STEP`] since it was set, or the system
+/// holds (current) differs from the target by more than that much in either
+/// direction. A target of 0 (nothing can be reserved now) gives back a
+/// reservation this layer set (`SetVideoMemoryReservation(0)`), and is a no-op
+/// when it never set one.
+fn vram_reserve_due(target: u64, set: Option<u64>, current: u64) -> bool {
+    if target == 0 {
+        return set.is_some_and(|s| s != 0) || (set.is_some() && current != 0);
+    }
+    set.is_none_or(|s| s.abs_diff(target) >= VRAM_RESERVE_STEP)
+        || current.abs_diff(target) > VRAM_RESERVE_STEP
+}
+
+/// The line of a reservation of `target` bytes set: what the system then
+/// holds (`now`), what it could reserve, the layer's and the system's
+/// budgets, and what was held before.
+fn vram_reserve_line(target: u64, now: u64, available: u64, budget: u64, system: u64, before: u64) -> String {
+    format!(
+        "card memory: {} MB of the card's own reserved for this process (LARP_VRAM_RESERVE): asked {} MB, the system \
+         could reserve {} MB, budget {} MB (the system's {} MB), held before {} MB",
+        now >> 20,
+        target >> 20,
+        available >> 20,
+        budget >> 20,
+        system >> 20,
+        before >> 20
+    )
+}
+
+/// The reservation's state ([`vram_reserve_look`]).
+struct VramReserve {
+    /// The last look at it.
+    at: Option<Instant>,
+    /// What was last set.
+    set: Option<u64>,
+    /// Refusals in a row.
+    refused: u32,
+    /// Whether the info line was said.
+    said: bool,
+    /// Whether a look has claimed the next ask ([`vram_reserve_claim`]) and
+    /// not yet settled it, with the lock let go.
+    out: bool,
+}
+
+static VRAM_RESERVE: Mutex<VramReserve> =
+    Mutex::new(VramReserve { at: None, set: None, refused: 0, said: false, out: false });
+
+/// What a claimed look found once the lock was let go
+/// ([`vram_reserve_settle`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VramReserveOutcome {
+    /// Nothing was asked of the system.
+    Untouched,
+    /// The system set this reservation.
+    Set(u64),
+    /// The system refused.
+    Refused,
+}
+
+/// Claims the next ask under the lock. `None` while another look holds the
+/// claim, after [`VRAM_RESERVE_TRIES`] refusals in a row, or within
+/// [`VRAM_RESERVE_EVERY`] of the last claim; else the reservation last set,
+/// with the claim held until [`vram_reserve_settle`].
+fn vram_reserve_claim(r: &mut VramReserve, now: Instant) -> Option<Option<u64>> {
+    if r.out
+        || r.refused >= VRAM_RESERVE_TRIES
+        || r.at.is_some_and(|at| now.saturating_duration_since(at) < VRAM_RESERVE_EVERY)
+    {
+        return None;
+    }
+    (r.at, r.out) = (Some(now), true);
+    Some(r.set)
+}
+
+/// Publishes a claimed look's `outcome` and lets the claim go. Returns
+/// whether a set is the first to be said, and the refusals in a row.
+fn vram_reserve_settle(r: &mut VramReserve, outcome: VramReserveOutcome) -> (bool, u32) {
+    r.out = false;
+    let mut first = false;
+    match outcome {
+        VramReserveOutcome::Untouched => {}
+        VramReserveOutcome::Set(target) => {
+            first = !r.said;
+            (r.set, r.refused, r.said) = (Some(target), 0, true);
+        }
+        VramReserveOutcome::Refused => r.refused += 1,
+    }
+    (first, r.refused)
+}
+
+/// The reservation ([`vram_reserve_on`]) at a look with these `figures`,
+/// after the look's lock is let go; a caller that finds another in it goes
+/// on. At most once every [`VRAM_RESERVE_EVERY`]. The first reservation set
+/// is said at info, later changes at debug; the first refusal at warn.
+fn vram_reserve_look(host: &crate::host::Host, figures: Option<Figures>) {
+    let Some(f) = figures else { return };
+    if !vram_reserve_on(host) {
+        return;
+    }
+    let set = {
+        let mut r = match VRAM_RESERVE.try_lock() {
+            Ok(r) => r,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        match vram_reserve_claim(&mut r, Instant::now()) {
+            Some(set) => set,
+            None => return,
+        }
+    };
+    // The lock is let go before every call into DXGI (docs/agents/concurrency.md);
+    // the claim keeps another look from asking while this one is out.
+    let mut asked = None;
+    let outcome = match host.video_memory_groups() {
+        Some([[_, _, available, current], _]) => {
+            let target = vram_reserve_target(available, f.budget);
+            if vram_reserve_due(target, set, current) {
+                let result = host
+                    .reserve_video_memory(target)
+                    .map(|()| host.video_memory_groups().map_or(target, |[own, _]| own[3]));
+                let outcome = match result {
+                    Ok(_) => VramReserveOutcome::Set(target),
+                    Err(_) => VramReserveOutcome::Refused,
+                };
+                asked = Some((target, available, current, result));
+                outcome
+            } else {
+                VramReserveOutcome::Untouched
+            }
+        }
+        None => VramReserveOutcome::Untouched,
+    };
+    let (first, refused) = {
+        let mut r = VRAM_RESERVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        vram_reserve_settle(&mut r, outcome)
+    };
+    let Some((target, available, current, result)) = asked else { return };
+    match result {
+        Ok(now) => {
+            let line = vram_reserve_line(target, now, available, f.budget, f.system, current);
+            if first {
+                tracing::info!("{line}");
+            } else {
+                tracing::debug!("{line}");
+            }
+        }
+        Err(e) => {
+            let message = format!(
+                "card memory: the system refused to reserve {} MB of the card's own ({e}; it could reserve {} MB, {} MB \
+                 held), {} of {VRAM_RESERVE_TRIES} tries",
+                target >> 20,
+                available >> 20,
+                current >> 20,
+                refused
+            );
+            if refused == 1 {
+                tracing::warn!("{message}");
+            } else {
+                tracing::debug!("{message}");
+            }
+        }
+    }
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -3912,6 +4159,171 @@ mod tests {
             placed.load_acquire() & PLACED_UNITS_MASK,
             0,
             "HotPlaceReservation guard must also refund PLACED_SINCE on unwind inside hot_bytes"
+        );
+    }
+}
+
+#[cfg(test)]
+mod vram_reserve_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+
+    fn fresh() -> VramReserve {
+        VramReserve { at: None, set: None, refused: 0, said: false, out: false }
+    }
+
+    #[test]
+    fn a_claim_holds_off_other_looks_until_settled() {
+        let mut r = fresh();
+        let t0 = Instant::now();
+        assert_eq!(vram_reserve_claim(&mut r, t0), Some(None));
+        // Another look while the first is out with the lock let go: no second ask,
+        // even past the interval.
+        assert_eq!(vram_reserve_claim(&mut r, t0 + VRAM_RESERVE_EVERY * 3), None);
+        assert_eq!(vram_reserve_settle(&mut r, VramReserveOutcome::Set(7 * GB)), (true, 0));
+        let t1 = t0 + VRAM_RESERVE_EVERY * 3;
+        assert_eq!(vram_reserve_claim(&mut r, t1), Some(Some(7 * GB)));
+        // A look that asks nothing still lets the claim go.
+        assert_eq!(vram_reserve_settle(&mut r, VramReserveOutcome::Untouched), (false, 0));
+        let t2 = t1 + VRAM_RESERVE_EVERY;
+        assert_eq!(vram_reserve_claim(&mut r, t2), Some(Some(7 * GB)));
+        // Only the first set is said at info.
+        assert_eq!(vram_reserve_settle(&mut r, VramReserveOutcome::Set(6 * GB)), (false, 0));
+        assert_eq!(r.set, Some(6 * GB));
+    }
+
+    #[test]
+    fn claims_wait_out_the_interval_and_stop_after_the_refusals() {
+        let mut r = fresh();
+        let t0 = Instant::now();
+        assert!(vram_reserve_claim(&mut r, t0).is_some());
+        assert_eq!(vram_reserve_settle(&mut r, VramReserveOutcome::Refused), (false, 1));
+        assert_eq!(vram_reserve_claim(&mut r, t0 + VRAM_RESERVE_EVERY / 2), None);
+        for n in 2..=VRAM_RESERVE_TRIES {
+            let t = t0 + VRAM_RESERVE_EVERY * n;
+            assert!(vram_reserve_claim(&mut r, t).is_some(), "try {n}");
+            assert_eq!(vram_reserve_settle(&mut r, VramReserveOutcome::Refused), (false, n));
+        }
+        let late = t0 + VRAM_RESERVE_EVERY * (VRAM_RESERVE_TRIES + 5);
+        assert_eq!(vram_reserve_claim(&mut r, late), None);
+        assert!(!r.out);
+    }
+
+    /// `LARP_VRAM_RESERVE`'s value as the reader takes it.
+    fn asked(value: &str) -> Option<bool> {
+        larp_core::switch::asked_in("LARP_VRAM_RESERVE", Some(std::ffi::OsStr::new(value)))
+    }
+
+    #[test]
+    fn off_by_default_on_every_card() {
+        // What DXGI gives for 4, 6 and 8 GB cards, a 10 GB card that gives a
+        // little under 10 GiB, the 8 GB simulation on a 16 GB card, and larger cards.
+        for memory in [4 * GB, 6 * GB, 8176 * MB, 8 * GB, 10_067 * MB, card_memory_of(16 * GB, 7178 * MB), 16 * GB] {
+            for uma in [Some(false), Some(true), None] {
+                assert!(!vram_reserve_for(None, uma, memory), "{} MB {uma:?}", memory >> 20);
+                assert!(!vram_reserve_for(asked(""), uma, memory), "{} MB {uma:?}", memory >> 20);
+            }
+        }
+    }
+
+    #[test]
+    fn one_turns_it_on_for_a_small_discrete_card_only() {
+        for value in ["1", "on", " true ", "\"1\""] {
+            assert_eq!(asked(value), Some(true), "{value:?}");
+            for memory in [4 * GB, 6 * GB, 8176 * MB, 8 * GB, 10_067 * MB, card_memory_of(16 * GB, 7178 * MB)] {
+                assert!(vram_reserve_for(asked(value), Some(false), memory), "{value:?} {} MB", memory >> 20);
+            }
+            // 10 GiB and over, and a --card-budget over the card's own.
+            for memory in [SMALL_CARD, 11 * GB, 12 * GB, 16 * GB, 24 * GB, card_memory_of(16 * GB, 20 * GB)] {
+                assert!(!vram_reserve_for(asked(value), Some(false), memory), "{value:?} {} MB", memory >> 20);
+            }
+            // Memory not known, or not known to be the card's own.
+            assert!(!vram_reserve_for(asked(value), Some(false), 0));
+            assert!(!vram_reserve_for(asked(value), None, 8 * GB));
+        }
+    }
+
+    #[test]
+    fn integrated_gpus_never_reserve_whatever_is_asked() {
+        for value in [None, Some(true), Some(false)] {
+            assert!(!vram_reserve_for(value, Some(true), 512 * MB));
+            assert!(!vram_reserve_for(value, Some(true), 8 * GB));
+        }
+    }
+
+    #[test]
+    fn zero_turns_it_off() {
+        for value in ["0", " 0 ", "off", "False", "no", "\"0\""] {
+            assert_eq!(asked(value), Some(false), "{value:?}");
+            assert!(!vram_reserve_for(asked(value), Some(false), 8 * GB), "{value:?}");
+            assert!(!vram_reserve_for(asked(value), Some(false), card_memory_of(16 * GB, 7178 * MB)), "{value:?}");
+        }
+        // Not a switch word: the default (off) is kept.
+        assert!(!vram_reserve_for(asked("auto"), Some(false), 8 * GB));
+        assert!(!vram_reserve_for(asked("auto"), Some(false), 16 * GB));
+    }
+
+    #[test]
+    fn the_card_memory_is_the_launchs_budget_where_lower() {
+        assert_eq!(card_memory_of(16 * GB, 0), 16 * GB);
+        assert_eq!(card_memory_of(16 * GB, 7178 * MB), 7178 * MB);
+        assert_eq!(card_memory_of(8 * GB, 12 * GB), 8 * GB);
+        assert_eq!(card_memory_of(0, 7178 * MB), 7178 * MB);
+        assert_eq!(card_memory_of(0, 0), 0);
+    }
+
+    #[test]
+    fn the_reservation_is_the_layers_budget_at_most_what_the_system_can_reserve() {
+        // A real 8 GB card: the budget, or less where the system can reserve less.
+        assert_eq!(vram_reserve_target(7300 * MB, 7300 * MB), 7300 * MB);
+        assert_eq!(vram_reserve_target(3900 * MB, 7300 * MB), 3900 * MB);
+        // The simulation: --card-budget 7178 on a 16 GB card, by the figures' budget.
+        let f = Snapshot::from_video_memory([15_800 * MB, 2 * GB, 16 * GB, 0], 7178 * MB, Some(false)).local;
+        assert_eq!(vram_reserve_target(15_000 * MB, f.budget), 7178 * MB);
+        // The budget, not the target: the margin under it is not taken off again.
+        assert!(f.target() < f.budget);
+        assert_eq!(vram_reserve_target(u64::MAX, f.budget), f.budget);
+        // AvailableForReservation is the maximum total, even if an older reservation
+        // is higher; never send a value above it back to SetVideoMemoryReservation.
+        assert_eq!(vram_reserve_target(100 * MB, 7300 * MB), 100 * MB);
+        assert_eq!(vram_reserve_target(100 * MB, 7000 * MB), 100 * MB);
+        assert_eq!(vram_reserve_target(0, 7300 * MB), 0);
+    }
+
+    #[test]
+    fn the_reservation_is_set_again_on_a_change_of_32_mb_or_when_the_system_holds_less() {
+        assert!(vram_reserve_due(7178 * MB, None, 0));
+        // Nothing can be reserved: a no-op when this layer never set one...
+        assert!(!vram_reserve_due(0, None, 0));
+        assert!(!vram_reserve_due(0, None, 7178 * MB));
+        // ...and a release of one it set, until the system holds none.
+        assert!(vram_reserve_due(0, Some(7178 * MB), 7178 * MB));
+        assert!(vram_reserve_due(0, Some(7178 * MB), 0));
+        assert!(vram_reserve_due(0, Some(0), 7178 * MB));
+        assert!(!vram_reserve_due(0, Some(0), 0));
+        // Moved by less than 32 MB either way.
+        assert!(!vram_reserve_due(7178 * MB, Some(7178 * MB), 7178 * MB));
+        assert!(!vram_reserve_due(7200 * MB, Some(7178 * MB), 7178 * MB));
+        assert!(!vram_reserve_due(7150 * MB, Some(7178 * MB), 7178 * MB));
+        // Moved by 32 MB or more.
+        assert!(vram_reserve_due(7210 * MB, Some(7178 * MB), 7178 * MB));
+        assert!(vram_reserve_due(7146 * MB, Some(7178 * MB), 7178 * MB));
+        // Reconcile a reservation that differs in either direction.
+        assert!(vram_reserve_due(7178 * MB, Some(7178 * MB), 7146 * MB - 1));
+        assert!(!vram_reserve_due(7178 * MB, Some(7178 * MB), 7146 * MB));
+        assert!(!vram_reserve_due(7146 * MB, Some(7146 * MB), 7178 * MB));
+        assert!(vram_reserve_due(7146 * MB, Some(7146 * MB), 7178 * MB + 1));
+        assert!(!vram_reserve_due(7178 * MB, Some(7178 * MB), 7178 * MB));
+    }
+
+    #[test]
+    fn the_reservations_line_says_what_was_asked_and_what_the_system_holds() {
+        assert_eq!(
+            vram_reserve_line(7178 * MB, 7178 * MB, 8100 * MB, 7178 * MB, 15_800 * MB, 0),
+            "card memory: 7178 MB of the card's own reserved for this process (LARP_VRAM_RESERVE): asked 7178 MB, \
+             the system could reserve 8100 MB, budget 7178 MB (the system's 15800 MB), held before 0 MB"
         );
     }
 }
