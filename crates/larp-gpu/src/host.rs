@@ -2977,14 +2977,11 @@ impl ReleasePayload for Reference {
 /// keeping only sole-owner elements and summing their byte charge so the last
 /// duplicate reference in a batch observes itself as the sole owner.
 fn filter_shared_batch<T>(items: &mut Vec<T>, mut check: impl FnMut(&T) -> GivesBack) -> GivesBack {
-    let mut kept = Vec::new();
     let mut bytes = 0usize;
-    for item in std::mem::take(items) {
-        let charge = match check(&item) {
-            GivesBack::Nothing => {
-                drop(item);
-                continue;
-            }
+    // Drop each extracted reference before checking the next duplicate.
+    for shared in items.extract_if(.., |item| {
+        let charge = match check(item) {
+            GivesBack::Nothing => return true,
             GivesBack::Bytes(0) => UNKNOWN_ENTRY_BYTES,
             // Clamp each surviving item individually so small items never erase an
             // unknown/large item's charge when `reaper_entry_charge` sums the batch.
@@ -2993,12 +2990,18 @@ fn filter_shared_batch<T>(items: &mut Vec<T>, mut check: impl FnMut(&T) -> Gives
             GivesBack::Remaining { entries, bytes } => reaper_entry_charge(entries, bytes).1,
         };
         bytes = bytes.saturating_add(charge);
-        kept.push(item);
+        false
+    }) {
+        drop(shared);
     }
-    if kept.is_empty() {
+    if items.is_empty() {
+        *items = Vec::new();
         return GivesBack::Nothing;
     }
-    *items = kept;
+    // Avoid queuing a nearly empty allocation after a burst of shared refs.
+    if items.len() <= items.capacity() / 2 {
+        items.shrink_to_fit();
+    }
     GivesBack::Remaining {
         entries: items.len(),
         bytes,
@@ -28885,6 +28888,24 @@ mod execute_own_retirement_tests {
         assert_eq!(stats.queued_entries, 2);
         assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + SIZE);
         assert_eq!((ended.load(Ordering::SeqCst), held.load(Ordering::SeqCst)), (1, 0));
+    }
+
+    #[test]
+    fn shared_batch_reuses_dense_storage_and_releases_sparse_storage() {
+        let mut items: Vec<_> = (0..64).collect();
+        let storage = items.as_ptr();
+        let charged = filter_shared_batch(&mut items, |&i| {
+            if i % 4 == 0 { GivesBack::Nothing } else { GivesBack::Bytes(1) }
+        });
+        assert!(matches!(charged, GivesBack::Remaining { entries: 48, bytes } if bytes == 48 * MIN_ENTRY_BYTES));
+        assert_eq!(items.as_ptr(), storage);
+        assert!(items.iter().copied().eq((0..64).filter(|i| i % 4 != 0)));
+
+        filter_shared_batch(&mut items, |&i| if i == 63 { GivesBack::Bytes(0) } else { GivesBack::Nothing });
+        assert_eq!(items, [63]);
+        assert!(items.capacity() < 64);
+        assert!(matches!(filter_shared_batch(&mut items, |_| GivesBack::Nothing), GivesBack::Nothing));
+        assert_eq!(items.capacity(), 0);
     }
 
     struct FilteredTestBatch {
