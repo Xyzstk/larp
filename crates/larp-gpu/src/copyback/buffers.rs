@@ -447,8 +447,9 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<Back> {
         // Order: the map's lock, then each list's. Most textures the lists
         // wrote have no buffer: a host copy is counted up only for those
         // that have.
+        let reserve_hint = runs.len().min(kepts.by_resource.len());
         for run in runs {
-            run.for_each_wrote(|resource, copy| note_written(&kepts.by_resource, &mut work, resource, copy));
+            run.for_each_wrote(|resource, copy| note_written(&kepts.by_resource, &mut work, resource, copy, reserve_hint));
         }
         !kepts.first.is_empty()
     };
@@ -464,10 +465,21 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<Back> {
 /// A list wrote texture `resource`, whose host copy is `copy`: both join
 /// `work` if the texture has a buffer in `by_resource` that is not in it yet.
 /// `work` owns the host copy from here until the copy out of it has run.
-fn note_written(by_resource: &HashMap<usize, Arc<Kept>>, work: &mut Vec<Back>, resource: usize, copy: &Arc<HostTexture>) {
+fn note_written(
+    by_resource: &HashMap<usize, Arc<Kept>>,
+    work: &mut Vec<Back>,
+    resource: usize,
+    copy: &Arc<HostTexture>,
+    reserve_hint: usize,
+) {
     if let Some(k) = by_resource.get(&resource)
         && !work.iter().any(|Back(w, _, _)| Arc::ptr_eq(w, k))
     {
+        if work.is_empty() {
+            // Reserve only after the first matching resource so a submission
+            // with no host-backed writes remains allocation-free.
+            work.reserve(reserve_hint);
+        }
         work.push(Back(k.clone(), copy.clone(), UNSENT));
     }
 }
@@ -953,7 +965,7 @@ pub(crate) mod tests {
         let mut work = Vec::new();
         for list in lists {
             for &(resource, copy) in *list {
-                note_written(&by_resource, &mut work, resource, copy);
+                note_written(&by_resource, &mut work, resource, copy, lists.len().min(by_resource.len()));
             }
         }
         let texture = |k: &Arc<Kept>| buffers.iter().find(|(_, b)| Arc::ptr_eq(b, k)).expect("a buffer of the map").0;
