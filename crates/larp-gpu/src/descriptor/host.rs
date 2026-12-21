@@ -4177,6 +4177,47 @@ fn with_slack(count: u32, element: u64) -> u32 {
     count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
 }
 
+/// Advances a buffer view by a byte offset without allowing its element index to wrap.
+fn first_after_offset(first: u64, offset: u64, element: u64) -> Option<u64> {
+    if element == 0 || !offset.is_multiple_of(element) {
+        return None;
+    }
+    first.checked_add(offset / element)
+}
+
+#[cfg(test)]
+mod first_after_offset_tests {
+    use super::{DXGI_FORMAT_R32_TYPELESS, buffer_view_ok, first_after_offset};
+
+    #[test]
+    fn an_offset_cannot_wrap_a_buffer_view_into_a_valid_range() {
+        let first = u64::MAX - 1;
+        let offset = 8;
+        let element = 4;
+        let wrapped = first.wrapping_add(offset / element);
+
+        assert_eq!(wrapped, 0);
+        assert!(buffer_view_ok(
+            DXGI_FORMAT_R32_TYPELESS,
+            wrapped,
+            1,
+            0,
+            true,
+            4096,
+            false,
+        ));
+        assert_eq!(first_after_offset(first, offset, element), None);
+        assert_eq!(first_after_offset(u64::MAX - 1, 2, 1), None);
+    }
+
+    #[test]
+    fn an_offset_advances_only_by_aligned_elements() {
+        assert_eq!(first_after_offset(3, 16, 4), Some(7));
+        assert_eq!(first_after_offset(3, 3, 4), None);
+        assert_eq!(first_after_offset(3, 0, 0), None);
+    }
+}
+
 fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     let room = (width / element.max(1)).saturating_sub(first);
     match u32::try_from(room) {
@@ -4696,7 +4737,25 @@ fn buffer_srv_on(
             start = at;
             on_grid = Some((grid, bytes));
         }
-        buffer.FirstElement += start / element;
+        let Some(first) = first_after_offset(buffer.FirstElement, start, element) else {
+            once!(
+                first = buffer.FirstElement,
+                offset = start,
+                element,
+                "buffer view: element offset overflows, left null"
+            );
+            left_null(
+                w::REFUSED,
+                false,
+                address,
+                len,
+                element,
+                buffer.FirstElement,
+            );
+            null_buffer(w::REFUSED);
+            return Err(BufferFailure::Refused);
+        };
+        buffer.FirstElement = first;
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
@@ -4824,7 +4883,18 @@ fn buffer_uav(
             null_buffer(w::OFF_ELEMENT);
             return Err(BufferFailure::Refused);
         }
-        buffer.FirstElement += offset / element;
+        let Some(first) = first_after_offset(buffer.FirstElement, offset, element) else {
+            once!(
+                first = buffer.FirstElement,
+                offset,
+                element,
+                "unordered buffer view: element offset overflows, left null"
+            );
+            left_null(w::REFUSED, true, address, len, element, buffer.FirstElement);
+            null_buffer(w::REFUSED);
+            return Err(BufferFailure::Refused);
+        };
+        buffer.FirstElement = first;
     }
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
