@@ -1439,7 +1439,7 @@ unsafe fn write_to(
     if !ok {
         let error = std::io::Error::last_os_error();
         file.discard();
-        return Err(format!("MiniDumpWriteDump: {error}"));
+        return Err(write_error(&error));
     }
     match file.size() {
         Ok(size) if size > 0 => file.publish(size, folder),
@@ -1449,6 +1449,16 @@ unsafe fn write_to(
         }
         Err(e) => Err(format!("the dump's file could not be looked at ({e}); kept as {}", file.part.display())),
     }
+}
+
+/// The failure of a `MiniDumpWriteDump` call, as [`write_to`] returns it. The
+/// message is the system's, in its language, so the error's number is added
+/// as `(win32=<code>)`: the tests' retry of a partial copy matches that, not
+/// the words. It reaches the console and the crash log too (`larp: no memory
+/// dump: ...`), where the number names the failure in any language.
+fn write_error(error: &std::io::Error) -> String {
+    let code = error.raw_os_error().unwrap_or_default();
+    format!("MiniDumpWriteDump: {error} (win32={code})")
 }
 
 /// Deletes all but the newest `keep` of our dumps in `folder` (by name,
@@ -1525,12 +1535,85 @@ mod tests {
     /// Another process running this test binary, idle for two minutes,
     /// whose output says where its exception's pointers are.
     fn idle(output: std::process::Stdio) -> std::process::Child {
-        std::process::Command::new(std::env::current_exe().unwrap())
+        idle_with_marker(output, false)
+    }
+
+    fn idle_without_marker(output: std::process::Stdio) -> std::process::Child {
+        idle_with_marker(output, true)
+    }
+
+    fn idle_with_marker(output: std::process::Stdio, suppress_marker: bool) -> std::process::Child {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", "crash_dump::tests::idle_child", "--nocapture", "--test-threads=1"])
             .env("DUMP_IDLE_CHILD", "1")
-            .stdout(output)
-            .spawn()
-            .unwrap()
+            .stdout(output);
+        if suppress_marker {
+            command.env("DUMP_IDLE_CHILD_NO_MARKER", "1");
+        }
+        command.spawn().unwrap()
+    }
+
+    /// Reads the child's readiness line without allowing a broken child to hang the test suite.
+    fn wait_for_idle_marker(
+        child: &mut std::process::Child,
+        timeout: std::time::Duration,
+    ) -> Result<String, String> {
+        use std::io::BufRead;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "idle child stdout was not piped".to_owned())?;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            let mut stdout = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stdout.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = sender.send(Err("child closed stdout before reporting idle".to_owned()));
+                        return;
+                    }
+                    Ok(_) => {
+                        if let Some(at) = line.find("pointers ") {
+                            let _ = sender.send(Ok(line[at..].to_owned()));
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(format!("failed reading child stdout: {error}")));
+                        return;
+                    }
+                }
+            }
+        });
+
+        let received = receiver.recv_timeout(timeout);
+        if !matches!(&received, Ok(Ok(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let reader_result = reader.join();
+        match received {
+            Ok(Ok(line)) => {
+                reader_result.map_err(|_| "idle stdout reader thread panicked".to_owned())?;
+                Ok(line)
+            }
+            Ok(Err(error)) => {
+                let _ = reader_result;
+                Err(error)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = reader_result;
+                Err(format!("timed out after {timeout:?} waiting for child idle marker"))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = reader_result;
+                Err("idle stdout reader disconnected without a result".to_owned())
+            }
+        }
     }
 
     /// A handle on process `pid` with what the helper is handed.
@@ -1561,7 +1644,12 @@ mod tests {
         if ran_in_child() {
             return;
         }
-        let mut child = idle(std::process::Stdio::null());
+        // Only once the other process is idle: dumped while it still starts,
+        // it gains threads and modules between the two rounds, and what
+        // MiniDumpWriteDump opens for them is counted as left open.
+        let mut child = idle(std::process::Stdio::piped());
+        let _idle_line = wait_for_idle_marker(&mut child, std::time::Duration::from_secs(30))
+            .expect("the other process reports idle within 30 seconds");
         let dir = folder("failed");
         let earlier = dir.join("earlier.dmp");
         std::fs::write(&earlier, b"an earlier dump").unwrap();
@@ -1753,6 +1841,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// MiniDumpWriteDump reports the partial copy as an HRESULT
+    /// (`HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY)`, 0x8007012B), not the bare
+    /// Win32 code, so both forms count.
+    fn is_partial_copy_error(why: &str) -> bool {
+        let code = windows_sys::Win32::Foundation::ERROR_PARTIAL_COPY;
+        let hresult = (0x8007_0000 | (code & 0xffff)) as i32;
+        why.contains(&format!("(win32={code})")) || why.contains(&format!("(win32={hresult})"))
+    }
+
+    /// Attempts at a dump of this live process before a partial copy fails the test.
+    const DUMP_ATTEMPTS: usize = 5;
+
+    /// Runs `attempt` until it succeeds, fails with anything but a partial
+    /// copy, or has made [`DUMP_ATTEMPTS`]: the last result, and how many ran.
+    fn retry_partial_copy<T>(mut attempt: impl FnMut() -> Result<T, String>) -> (Result<T, String>, usize) {
+        let mut made = 0;
+        loop {
+            made += 1;
+            match attempt() {
+                Err(why) if is_partial_copy_error(&why) && made < DUMP_ATTEMPTS => {}
+                last => return (last, made),
+            }
+        }
+    }
+
+    /// Retries only the transient Windows partial-copy failure from a live-process dump.
+    fn dump_with_retries(worker: &Worker) -> (PathBuf, u64) {
+        // SAFETY: no exception pointers.
+        let (last, _) = retry_partial_copy(|| unsafe { worker.dump(GetCurrentThreadId(), std::ptr::null(), 60_000) });
+        last.unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    /// The failure [`write_to`] returns for `code`, as the dump worker passes it on.
+    fn failed_with(code: i32) -> String {
+        write_error(&std::io::Error::from_raw_os_error(code))
+    }
+
+    /// The partial copy in both forms: MiniDumpWriteDump really sets
+    /// `HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY)`, which the Win32 code alone misses.
+    fn partial_copies() -> [i32; 2] {
+        let code = windows_sys::Win32::Foundation::ERROR_PARTIAL_COPY;
+        [code as i32, (0x8007_0000 | (code & 0xffff)) as i32]
+    }
+
+    #[test]
+    fn a_partial_copy_is_retried_until_the_dump_succeeds() {
+        for code in partial_copies() {
+            let mut outcomes = vec![Err(failed_with(code)), Ok(7)].into_iter();
+            let (last, made) = retry_partial_copy(|| outcomes.next().unwrap());
+            assert_eq!((last, made), (Ok(7), 2), "code {code}");
+        }
+    }
+
+    #[test]
+    fn the_fifth_attempt_may_still_succeed() {
+        for code in partial_copies() {
+            let mut outcomes = vec![Err(failed_with(code)); 4].into_iter().chain([Ok(7)]);
+            let (last, made) = retry_partial_copy(|| outcomes.next().unwrap());
+            assert_eq!((last, made), (Ok(7), 5), "code {code}");
+        }
+    }
+
+    #[test]
+    fn any_other_failure_ends_the_dump_at_once() {
+        let denied = failed_with(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32);
+        let mut outcomes = vec![Err(denied.clone()), Ok(7)].into_iter();
+        let (last, made) = retry_partial_copy(|| outcomes.next().unwrap());
+        assert_eq!((last, made), (Err(denied), 1));
+    }
+
+    #[test]
+    fn a_partial_copy_that_lasts_fails_after_the_last_attempt() {
+        for code in partial_copies() {
+            let mut made = 0;
+            let (last, counted) = retry_partial_copy(|| -> Result<(), String> {
+                made += 1;
+                Err(failed_with(code))
+            });
+            // The number itself, not DUMP_ATTEMPTS: a lowered limit must fail here.
+            assert_eq!((made, counted), (5, 5), "code {code}");
+            assert_eq!(last, Err(failed_with(code)));
+        }
+    }
+
+    #[test]
+    fn partial_copy_retry_matches_error_code_not_message() {
+        // The words are the system's, in its language; only the number counts.
+        assert!(!is_partial_copy_error("MiniDumpWriteDump: Only part of a ReadProcessMemory operation"));
+        // HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY), written out rather than derived.
+        assert!(is_partial_copy_error("MiniDumpWriteDump: localized words (win32=-2147024597)"));
+        assert_eq!(0x8007_012B_u32 as i32, -2_147_024_597);
+    }
+
     /// On the parked thread, naming this one, as often as asked.
     #[test]
     fn writes_on_its_own_thread() {
@@ -1762,8 +1943,7 @@ mod tests {
         let dir = folder("thread");
         let worker = Worker::start(dir.clone(), Kind::Small, None).unwrap();
         for _ in 0..2 {
-            // SAFETY: no exception pointers.
-            let (path, _) = unsafe { worker.dump(GetCurrentThreadId(), std::ptr::null(), 60_000) }.unwrap();
+            let (path, _) = dump_with_retries(&worker);
             assert_eq!(&std::fs::read(&path).unwrap()[..4], b"MDMP");
             std::fs::remove_file(path).unwrap();
         }
@@ -2208,6 +2388,10 @@ mod tests {
         if std::env::var_os("DUMP_IDLE_CHILD").is_none() {
             return;
         }
+        if std::env::var_os("DUMP_IDLE_CHILD_NO_MARKER").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            return;
+        }
         let mut made = Made::new();
         let info = made.pointers();
         // SAFETY: no arguments.
@@ -2217,19 +2401,26 @@ mod tests {
         std::hint::black_box(&info);
     }
 
+    #[test]
+    fn idle_marker_wait_is_bounded() {
+        let mut child = idle_without_marker(std::process::Stdio::piped());
+        let started = std::time::Instant::now();
+        let error = wait_for_idle_marker(&mut child, std::time::Duration::from_millis(100))
+            .expect_err("a child that never reports idle must time out");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(child.try_wait().unwrap().is_some(), "timed-out child was not killed");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
     /// The helper's work once its request passed [`check`], from this
     /// process on another: a dump with the other's exception, read through
     /// its pointers there, into the file it was handed.
     #[test]
     fn writes_a_dump_from_outside() {
-        use std::io::BufRead;
         let mut child = idle(std::process::Stdio::piped());
-        let said = std::io::BufReader::new(child.stdout.take().unwrap())
-            .lines()
-            .map_while(Result::ok)
-            // (After the harness's `test … ... ` on the same line.)
-            .find_map(|l| l.find("pointers ").map(|at| l[at..].to_owned()))
-            .expect("the child says its pointers");
+        let said = wait_for_idle_marker(&mut child, std::time::Duration::from_secs(30))
+            .expect("the child reports its pointers within 30 seconds");
+
         let words: Vec<&str> = said.split_whitespace().collect();
         let pointers = usize::from_str_radix(words[1].trim_start_matches("0x"), 16).unwrap();
         let thread: u32 = words[3].parse().unwrap();
