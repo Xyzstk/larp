@@ -2611,6 +2611,7 @@ fn sweep() {
     crate::slfg::reclaim_idle_rings();
     crate::hudless::reclaim_idle_textures();
     crate::sharpen::reclaim_idle();
+    crate::stabilise::reclaim_idle();
     trim_card_work(now);
 }
 

@@ -41,6 +41,10 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// The stabiliser of DLSS super resolution's picture
+    /// (`larp_gpu::stabilise`): 0 off, 1 the notch, 2 the temporal part,
+    /// 3 both, 4 both with looser thresholds.
+    Stabilise,
     /// DLSS Ray Reconstruction in place of DLSS's upscaling
     /// (`larp_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
@@ -107,6 +111,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
+            Target::Stabilise => Some("on"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
@@ -138,6 +143,7 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Stabilise
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
@@ -480,6 +486,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "upscaler_stabilise",
+        page: Page::Picture,
+        label: "DLSS stabiliser",
+        about: "Takes the fine stipple left by the title's half-size ray-traced reflections and shadows out of DLSS's picture (the title's own TAA2 averages it away; DLSS keeps it as detail): notch takes out patterns that alternate every pixel at native render size, temporal blends a reprojected history in where pixels flicker, on (the default) does both, strong does both with looser thresholds and on moving pixels too. Not for Ray Reconstruction's frames, FSR or DittoSR.",
+        target: Target::Stabilise,
+        choices: &[c("off", 0.0), c("notch", 1.0), c("temporal", 2.0), c("on", 3.0), c("strong", 4.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_STABILISE"),
     },
     Setting {
         key: "ray_reconstruction",

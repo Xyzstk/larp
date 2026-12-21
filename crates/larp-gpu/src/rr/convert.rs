@@ -38,6 +38,7 @@ use crate::barriers::{
 };
 use crate::host::HostList;
 use crate::resource::HostTexture;
+use crate::ring::RingState;
 
 /// The pass: three reads of the title's targets (albedo, normals with
 /// gloss, specular), three writes of the guides.
@@ -385,37 +386,6 @@ fn under_pressure(headroom: Option<u64>) -> bool {
     headroom.is_some_and(|room| room < ROOM_TO_KEEP)
 }
 
-/// The ring's slots, each free while no list holds its token: the state
-/// [`RingState::acquire`] takes a slot from, testable without a device.
-struct RingState {
-    tokens: [Arc<()>; RING],
-    cursor: usize,
-}
-
-impl RingState {
-    fn new() -> Self {
-        RingState {
-            tokens: std::array::from_fn(|_| Arc::new(())),
-            cursor: 0,
-        }
-    }
-
-    /// The first free slot from the cursor on, and its token, which keeps
-    /// it taken until dropped; None when every slot is taken.
-    fn acquire(&mut self) -> Option<(usize, Arc<()>)> {
-        // Only this method clones a token, under the ring's lock: a count
-        // of one cannot rise behind the check.
-        let idx = (0..RING)
-            .map(|k| (self.cursor + k) % RING)
-            .find(|&i| Arc::strong_count(&self.tokens[i]) == 1)?;
-        // Acquire: pairs with Arc::drop's Release decrement on the thread that
-        // reset the last list using this slot.
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        self.cursor = (idx + 1) % RING;
-        Some((idx, Arc::clone(&self.tokens[idx])))
-    }
-}
-
 /// The guides (`T`) of a render size, as far as there are any.
 enum GuideSlot<T> {
     Empty,
@@ -614,7 +584,7 @@ struct Made {
     cpu: usize,
     gpu: u64,
     step: u32,
-    ring: Mutex<RingState>,
+    ring: Mutex<RingState<RING>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is behind its locks.
@@ -1454,38 +1424,6 @@ mod tests {
         // (NoV 1): bias (0.99044 - 1.28514) / 63.34218 < 0, so 0; scale
         // 3.3636163 / 3.22913 = 1.041647.
         assert!((model::env_brdf(0.04, 0.0, 1.0) - 0.04 * 1.041647).abs() < 1e-5);
-    }
-
-    #[test]
-    fn ring_slot_is_reused_only_after_its_list_releases_it() {
-        let mut ring = RingState::new();
-        let mut held: Vec<_> = (0..RING)
-            .map(|_| ring.acquire().expect("a free slot"))
-            .collect();
-        assert_eq!(
-            held.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-            (0..RING).collect::<Vec<_>>()
-        );
-        assert!(ring.acquire().is_none(), "every slot held");
-        let (freed, token) = held.remove(3);
-        drop(token); // its list was reset
-        let (reused, _reused_token) = ring.acquire().expect("the freed slot");
-        assert_eq!(reused, freed);
-        assert!(ring.acquire().is_none(), "the freed slot is held again");
-    }
-
-    #[test]
-    fn ring_exhaustion_is_reported_not_grown() {
-        let mut ring = RingState::new();
-        let held: Vec<_> = (0..RING)
-            .map(|_| ring.acquire().expect("a free slot"))
-            .collect();
-        for _ in 0..3 {
-            assert!(ring.acquire().is_none());
-        }
-        assert_eq!(ring.tokens.len(), RING);
-        drop(held);
-        assert!(ring.acquire().is_some(), "free again once the lists let go");
     }
 
     #[test]

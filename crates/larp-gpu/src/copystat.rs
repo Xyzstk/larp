@@ -1550,6 +1550,7 @@ pub(crate) fn log(frames: f64) {
     crate::bvh::report(frames);
     crate::dlss::report(frames);
     crate::sharpen::report(frames);
+    crate::stabilise::report(frames);
     crate::dlssfg::report(frames);
     crate::slfg::line(frames);
     crate::rt::report(frames);

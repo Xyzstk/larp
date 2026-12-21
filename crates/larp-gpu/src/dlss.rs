@@ -2608,6 +2608,16 @@ fn super_resolve(pass: &Pass, state: &mut crate::draw::State, mask: &Mask) -> Up
     Upscaled { reset: None, recorded: true }
 }
 
+/// Whether the stabiliser runs behind an evaluation: behind super
+/// resolution's picture, told by this dispatch alone (`by_rr`: ray
+/// reconstruction upscaled it). Not by [`crate::rr::running`], which stays
+/// true through up to seven frames in a row without it: a lone super
+/// resolution frame between frames of ray reconstruction's is stabilised as
+/// any other.
+fn stabilises(by_rr: bool) -> bool {
+    !by_rr
+}
+
 /// A dispatch was upscaled with ray reconstruction: every
 /// [`SR_RELEASE_AFTER`] of them in a row, super resolution's feature is let
 /// go where [`should_release_sr`] says so.
@@ -2882,7 +2892,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0, by_rr);
+            let hdr = ctx.flags & FFX_HDR != 0;
+            if !stabilises(by_rr) {
+                // Not for ray reconstruction's picture; the stabiliser's
+                // history starts again behind it.
+                crate::stabilise::skipped();
+            } else {
+                crate::stabilise::record(
+                    list,
+                    state,
+                    &crate::stabilise::Frame {
+                        output: out,
+                        vectors: pass.inputs.vectors,
+                        render,
+                        upscale,
+                        vectors_scale: scale,
+                        vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                        vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                        hdr,
+                        reset,
+                    },
+                );
+            }
+            crate::sharpen::record(list, state, out, hdr, by_rr);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -2944,7 +2976,7 @@ mod tests {
         BIAS_MASK, Context, FeatureKind, MaskUse, Placed, PreExposures, Shape, Slot, after_ray_reconstruction, default_preset,
         ensure_feature, feature_fits, feature_shape_for_create, find_or_make, fits_output, hint_preset,
         hold_ray_reconstruction, leave_ray_reconstruction, bind_mask, mask_use, parse_negate_jitter, parse_preset, perf_quality,
-        prepare_mask, preset_for_mode, retire, should_release_sr, with_mask_moved,
+        prepare_mask, preset_for_mode, retire, should_release_sr, stabilises, with_mask_moved,
     };
     use crate::ffx::History;
     use crate::mfg::Arch;
@@ -2962,6 +2994,19 @@ mod tests {
     const K: u32 = 11;
     const L: u32 = 12;
     const M: u32 = 13;
+
+    #[test]
+    fn a_lone_super_resolution_frame_after_ray_reconstruction_is_stabilised() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        crate::rr::note_used();
+        assert!(!stabilises(true), "a frame ray reconstruction upscaled");
+        // One frame falls back to super resolution: ray reconstruction is
+        // still said to run, but this frame is super resolution's.
+        crate::rr::fell_back(crate::rr::Fallback::Stale);
+        assert!(crate::rr::running());
+        assert!(stabilises(false), "the fallback frame");
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {

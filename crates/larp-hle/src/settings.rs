@@ -374,7 +374,7 @@ fn env_with(
         },
         Target::Reflex if text.trim() == "1" => Some(1.0),
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Stabilise | Target::Fov(_) | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -471,7 +471,7 @@ fn env_values(s: &Setting) -> String {
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::Reflex => format!("{}, or 1 for on", names()),
-        Target::HudPlacement | Target::HudScale | Target::Fov(_) | Target::DrawScale => names(),
+        Target::HudPlacement | Target::HudScale | Target::Stabilise | Target::Fov(_) | Target::DrawScale => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -525,6 +525,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(larp_gpu::sharpen::DEFAULT)),
+        Target::Stabilise => larp_gpu::stabilise::ask(larp_gpu::stabilise::Mode::of_value(value)),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v >= 0.5)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
@@ -595,6 +596,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::Stabilise => larp_gpu::stabilise::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -1363,6 +1365,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Stabilise
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
@@ -1416,6 +1419,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Stabilise
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
@@ -1764,6 +1768,46 @@ mod tests {
         let choice = s.choices.iter().find(|c| c.text == named).expect("the default is one of the choices");
         assert_eq!(choice.value, larp_gpu::sharpen::DEFAULT);
         assert!(s.choices.iter().any(|c| c.text == "off" && c.value == 0.0), "off stays a choice");
+    }
+
+    // The stabiliser left unset is the mode the menu names as the default,
+    // and every choice reaches the mode of its name.
+    #[test]
+    fn the_stabiliser_left_unset_is_the_choice_the_menu_names() {
+        use larp_gpu::stabilise::Mode;
+        let s = SETTINGS.iter().find(|s| s.key == "upscaler_stabilise").expect("stabiliser setting exists");
+        let named = s.target.layer_default().expect("a layer option names its default");
+        assert_eq!(named, Mode::DEFAULT.name());
+        assert_eq!(Mode::of_value(None), Mode::DEFAULT, "unset");
+        let modes = [Mode::Off, Mode::Notch, Mode::Temporal, Mode::On, Mode::Strong];
+        assert_eq!(s.choices.len(), modes.len(), "a choice for each mode, and no other");
+        for mode in modes {
+            let choice = s.choices.iter().find(|c| c.text == mode.name()).expect("each mode is a choice");
+            assert_eq!(Mode::of_value(Some(choice.value)), mode, "{}", choice.text);
+        }
+        assert!(s.choices.iter().any(|c| c.text == named), "the default is one of the choices");
+    }
+
+    // settings.ini and LARP_DLSS_STABILISE take the modes by name; a word or
+    // number no choice has is refused (the file's line is ignored, the
+    // default runs), never read as another mode.
+    #[test]
+    fn the_stabiliser_takes_its_modes_by_name_and_refuses_others() {
+        use larp_gpu::stabilise::Mode;
+        let key = "upscaler_stabilise";
+        let s = SETTINGS.iter().find(|s| s.key == key).expect("stabiliser setting exists");
+        assert_eq!(s.env, Some("LARP_DLSS_STABILISE"));
+        let in_file = |text: &str| parse(s, text).map(|pick| Mode::of_value(pick.map(|i| s.choices[i].value)));
+        let in_env = |text: &str| from_env(key, "LARP_TEST_DLSS_STABILISE_WORDS", text).map(|v| Mode::of_value(Some(v)));
+        for (text, want) in [("off", Mode::Off), ("notch", Mode::Notch), ("Temporal", Mode::Temporal), (" on ", Mode::On), ("STRONG", Mode::Strong)] {
+            assert_eq!(in_env(text), Some(want), "variable {text:?}");
+            assert_eq!(in_file(text.trim()), Some(want), "file {text:?}");
+        }
+        assert_eq!(in_file("default"), Some(Mode::DEFAULT), "the file's `default`");
+        for refused in ["show", "5", "mirrors"] {
+            assert_eq!(in_file(refused), None, "file {refused:?}");
+            assert_eq!(in_env(refused), None, "variable {refused:?}");
+        }
     }
 
     #[test]
