@@ -2575,6 +2575,7 @@ fn sweep() {
     crate::ahead::refresh_headroom(now);
     crate::heaps::reclaim_unused_ahead(now);
     crate::shadow::let_go_idle();
+    crate::ownedslab::trim_idle();
     let shed_target = crate::cardmem::copies_shed_target();
     if shed_target != 0 {
         crate::shadow::shed_card_copies(shed_target);

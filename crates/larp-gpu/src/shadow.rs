@@ -3289,7 +3289,9 @@ impl Shadow {
     /// are then another resource's outside its own passes, as on the
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
     /// placed in a heap shared with other such copies, in a range never
-    /// placed before (`crate::ownedslab`), so it is still zeroed.
+    /// placed before (`crate::ownedslab`), so it is still zeroed, unless
+    /// `crate::copyheaps::wants(size)` routes small copies (`<= 192 KiB`)
+    /// to 256 KiB packed heaps when `cardmem::pack_copies()` is active.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let (pooled, fallback_route) = if window {
@@ -3315,6 +3317,9 @@ impl Shadow {
         let mut slab = None;
         let exclusive = pooled.is_none();
         let pooled = pooled.or_else(|| {
+            if crate::copyheaps::wants(size) {
+                return None;
+            }
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))

@@ -165,10 +165,14 @@ impl<H: Clone> Slabs<H> {
 /// and across any retired/unused heap drop so concurrent recording threads are never stalled by a
 /// 16 MiB kernel heap creation. Concurrent misses reserve the candidate heap's bytes under the mutex,
 /// counted with the heaps kept, before releasing it, so a burst of misses cannot all pass [`may_grow`]
-/// and commit heaps at once past the budget.
-fn place_in<H: Clone>(
+/// and commit heaps at once past the budget. On a miss, `allow_grow` is checked lazily outside the
+/// slab mutex before calling `make`: when it returns `false` (for example under card memory
+/// pressure), an existing current heap still served fast-path hits without calling `allow_grow`,
+/// and no new 16 MiB heap is created.
+fn place_in_with<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
     size: u64,
+    allow_grow: impl FnOnce() -> bool,
     make: impl FnOnce() -> Option<H>,
 ) -> Option<(H, u64, Placed)> {
     if size == 0 || size > LARGEST {
@@ -208,11 +212,18 @@ fn place_in<H: Clone>(
             .load(Relaxed)
             .saturating_add(s.counts.reserved.load(Relaxed));
         if !may_grow(s.counts.live.load(Relaxed), pressure, bytes) {
+            drop(s);
+            drop(retired);
             return None;
         }
         s.counts.reserved.fetch_add(HEAP, Relaxed);
         (s.counts, Reservation(s.counts))
     };
+    if !allow_grow() {
+        drop(reservation);
+        drop(retired);
+        return None;
+    }
     // make runs unlocked; the reservation is released even if the factory panics.
     let heap = make();
     let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
@@ -255,6 +266,50 @@ fn place_in<H: Clone>(
     result
 }
 
+/// Places a copy of `size` bytes in `slabs` without external memory pressure.
+#[cfg(test)]
+fn place_in<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    place_in_with(slabs, size, || true, make)
+}
+
+/// Detaches the current heap of `slabs` if no live copy still references it,
+/// returning it so the caller can drop or retire it strictly outside the mutex.
+/// Skips if the mutex is currently held by a recording thread.
+fn take_drained<H>(slabs: &Mutex<Slabs<H>>) -> Option<H> {
+    let mut s = match slabs.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    if s.now
+        .as_ref()
+        .is_some_and(|n| Arc::strong_count(&n.book) == 1)
+    {
+        s.now.take().map(|Now { heap, book, .. }| {
+            drop(book);
+            heap
+        })
+    } else {
+        None
+    }
+}
+
+/// Releases any drained current slab heap whose copies have all been dropped,
+/// handing the COM heap release to the background retirement thread so
+/// `host::sweep` never blocks submission on a 16 MiB kernel heap destruction.
+pub(crate) fn trim_idle() {
+    if let Some(heap) = take_drained(&DEFAULT_SLABS) {
+        crate::host::retire_release(HEAP as usize, heap);
+    }
+    if let Some(heap) = take_drained(&SHARED_SLABS) {
+        crate::host::retire_release(HEAP as usize, heap);
+    }
+}
+
 static DEFAULT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     counts: &DEFAULT_COUNTS,
     now: None,
@@ -267,15 +322,22 @@ static SHARED_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 
 /// A device-local heap and an offset in it, never placed before, for a buffer
 /// of `size` bytes, and the place to keep with the copy; `None` for a copy to
-/// commit on its own.
+/// commit on its own. Under card memory pressure (`copies_shed_target() != 0`),
+/// copies that fit the current slab are still placed there without touching
+/// `cardmem`, and no new 16 MiB device-local slab is created on a miss.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_in(&DEFAULT_SLABS, size, make_default)
+    place_in_with(
+        &DEFAULT_SLABS,
+        size,
+        || crate::cardmem::copies_shed_target() == 0,
+        make_default,
+    )
 }
 
 /// A CPU-visible `WRITE_BACK` L0 heap and an offset in it, never placed before,
 /// for a mirrored buffer of `size` bytes; `None` to commit on its own.
 pub(crate) fn place_shared(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_in(&SHARED_SLABS, size, make_shared)
+    place_in_with(&SHARED_SLABS, size, || true, make_shared)
 }
 
 fn make_default() -> Option<ID3D12Heap> {
@@ -1236,5 +1298,147 @@ mod tests {
                 committed as f64 / placed as f64,
             );
         }
+    }
+
+    #[test]
+    fn pressure_blocks_new_slab_creation_but_reuses_room_in_current_slab() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let made = AtomicUsize::new(0);
+        let checked = AtomicUsize::new(0);
+        // Oversized or empty requests must reject before touching the pressure predicate.
+        assert!(
+            place_in_with(&slabs, 0, || { checked.fetch_add(1, Relaxed); true }, || unreachable!())
+                .is_none()
+        );
+        assert!(
+            place_in_with(&slabs, LARGEST + 1, || { checked.fetch_add(1, Relaxed); true }, || unreachable!())
+                .is_none()
+        );
+        assert_eq!(checked.load(Relaxed), 0);
+
+        // Under pressure with no current slab: must check lazily and refuse to allocate a new 16 MiB heap.
+        assert!(
+            place_in_with(&slabs, ALIGN, || { checked.fetch_add(1, Relaxed); false }, || {
+                made.fetch_add(1, Relaxed);
+                Some(1)
+            })
+            .is_none()
+        );
+        assert_eq!(checked.load(Relaxed), 1);
+        assert_eq!(made.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(c.reserved.load(Relaxed), 0);
+
+        // Normal allocation creates one slab.
+        let a = place_in_with(&slabs, LARGEST, || { checked.fetch_add(1, Relaxed); true }, || {
+            made.fetch_add(1, Relaxed);
+            Some(10)
+        })
+        .unwrap();
+        assert_eq!(checked.load(Relaxed), 2);
+        assert_eq!(made.load(Relaxed), 1);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // Fast-path hits in the current slab must NOT call the pressure predicate or make.
+        let b = place_in_with(&slabs, LARGEST, || { checked.fetch_add(1, Relaxed); false }, || {
+            made.fetch_add(1, Relaxed);
+            Some(11)
+        })
+        .unwrap();
+        assert_eq!((b.0, b.1), (10, LARGEST));
+        assert_eq!(checked.load(Relaxed), 2);
+        assert_eq!(made.load(Relaxed), 1);
+
+        // Fill the rest of the 16 MiB slab.
+        let mut rest = Vec::new();
+        for _ in 0..14 {
+            rest.push(place_in_with(&slabs, LARGEST, || unreachable!(), || unreachable!()).unwrap());
+        }
+        // Now full: under pressure, must check lazily and refuse to grow instead of calling make.
+        assert!(
+            place_in_with(&slabs, ALIGN, || { checked.fetch_add(1, Relaxed); false }, || {
+                made.fetch_add(1, Relaxed);
+                Some(12)
+            })
+            .is_none()
+        );
+        assert_eq!(checked.load(Relaxed), 3);
+        assert_eq!(made.load(Relaxed), 1);
+        assert_eq!(c.reserved.load(Relaxed), 0);
+
+        // Once every copy in the full slab is dropped, a pressured miss still retires the drained slab.
+        drop((a, b, rest));
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert!(place_in_with(&slabs, ALIGN, || false, || unreachable!()).is_none());
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(c.reserved.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn take_drained_releases_drained_heap_outside_mutex_and_keeps_live_heap() {
+        #[derive(Clone)]
+        struct DropCheck {
+            dropped: Arc<AtomicUsize>,
+            unlocked_on_drop: Arc<AtomicUsize>,
+            slabs: Weak<Mutex<Slabs<DropCheck>>>,
+        }
+        impl Drop for DropCheck {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Relaxed);
+                if let Some(slabs) = self.slabs.upgrade() {
+                    if slabs.try_lock().is_ok() {
+                        self.unlocked_on_drop.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+        }
+
+        let c = counts();
+        let slabs = Arc::new(Mutex::new(Slabs::<DropCheck> {
+            counts: c,
+            now: None,
+        }));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let unlocked = Arc::new(AtomicUsize::new(0));
+        let weak_slabs = Arc::downgrade(&slabs);
+
+        let placed = place_in(&slabs, ALIGN, || {
+            Some(DropCheck {
+                dropped: Arc::clone(&dropped),
+                unlocked_on_drop: Arc::clone(&unlocked),
+                slabs: weak_slabs.clone(),
+            })
+        })
+        .unwrap();
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // Live copy still pins the slab: take_drained must keep it.
+        assert!(take_drained(&slabs).is_none());
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // Drop the only live copy; the slab is now drained.
+        drop(placed);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // While the mutex is held, take_drained skips without blocking.
+        {
+            let _busy = slabs.lock().unwrap();
+            assert!(take_drained(&slabs).is_none());
+        }
+
+        // Once uncontended, take_drained detaches the drained slab so the caller drops it off-lock.
+        let detached = take_drained(&slabs);
+        assert!(detached.is_some());
+        assert_eq!(c.kept.load(Relaxed), 0);
+        drop(detached);
+        assert!(dropped.load(Relaxed) >= 1);
+        assert_eq!(unlocked.load(Relaxed), dropped.load(Relaxed));
+        assert!(take_drained(&slabs).is_none());
     }
 }
