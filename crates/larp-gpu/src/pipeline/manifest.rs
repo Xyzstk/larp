@@ -429,6 +429,13 @@ const RUNTIME_ONLY: &[&str] = &[
     // The title's clzero loops run as stores of ours (`larp_loader::zeroloops`):
     // CPU code only, never a pipeline's description or shader code.
     "LARP_ZERO_LOOPS",
+    // Documented as having no effect: the legacy multiply's lowering in
+    // `larp_shader` does not read them, and the translation cache leaves them
+    // out. A launch script that still sets them keeps the warm manifest.
+    // Neither is in `larp_shader::SWITCHES`; one that reads them again must go
+    // there and leave this list.
+    "LARP_IEEE_MUL",
+    "LARP_IEEE_MUL_KEEP",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -2005,6 +2012,39 @@ mod tests {
                 .expect("scheduler/denormal switch invalidated the manifest");
             assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
+    }
+
+    /// `LARP_IEEE_MUL` and `LARP_IEEE_MUL_KEEP` have no effect
+    /// (`docs/environment-variables.md`): a run that still sets either, in
+    /// any spelling or value, reads the manifest made without them. Only
+    /// those names are left out: a longer one still changes the identity.
+    #[test]
+    fn retired_float_switches_preserve_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        for (key, value) in [
+            ("LARP_IEEE_MUL", "1"),
+            ("LARP_IEEE_MUL", "0x0,0123456789abcdef"),
+            ("Larp_Ieee_Mul", "on"),
+            ("LARP_IEEE_MUL_KEEP", "fedcba9876543210"),
+        ] {
+            let mut set = base.clone();
+            set.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &set.identity())
+                .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
+        // Listed as runtime-only, a translator switch would keep stale names.
+        for retired in ["LARP_IEEE_MUL", "LARP_IEEE_MUL_KEEP"] {
+            assert!(
+                !larp_shader::SWITCHES.contains(&retired),
+                "{retired} is a translator switch again"
+            );
+        }
+        let mut longer = base.clone();
+        let decoy = [(OsString::from("LARP_IEEE_MUL_2"), OsString::from("1"))];
+        longer.env.extend(blob_env(decoy.into_iter()));
+        assert!(decode(&bytes, &longer.identity()).is_none(), "a longer name changes the identity");
     }
 
     fn name(n: u8) -> [u8; 16] {
