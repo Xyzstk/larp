@@ -69,7 +69,14 @@ impl Fields {
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
-            MipLODBias: lod_bias(self.bias),
+            // Both bias words add, as an immediate sampler's two fields do.
+            // A title may set either alone: an upscaler's bias can sit in
+            // the secondary word with the first at zero. The secondary word
+            // is not first clamped to the range of the hardware's 6-bit
+            // signed 1.4 field ([-2.0, 1.9375]), so aggressive upscaling
+            // modes such as Ultra Performance (`log2(1/3) - 1`) keep their
+            // full bias within D3D12's range.
+            MipLODBias: larp_shader::emit::lod_bias(self.bias[0], self.bias[1]),
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
             } else {
@@ -137,26 +144,6 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
         fallback
     } else {
         value.clamp(-D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX)
-    }
-}
-
-/// Sums the console's two LOD bias words into the one host bias. Both bias
-/// the LOD, and a title may set either alone: an upscaler's bias can sit in
-/// the secondary word with the first at zero. A `NaN` word counts as no bias,
-/// so it cannot wipe out the other; a sum with no value (opposite infinities)
-/// is no bias; the sum clamps to the host D3D12 range.
-///
-/// Deliberate deviation from RDNA's 6-bit `s1.4` (`[-2.0, 1.9375]`) secondary
-/// register field: the secondary word is not pre-clamped to that range so
-/// aggressive upscaling modes such as Ultra Performance (`log2(1/3) - 1`) keep
-/// their full PC mip bias within D3D12's `[-16.0, 15.99]` range.
-fn lod_bias([primary, secondary]: [f32; 2]) -> f32 {
-    let word = |bias: f32| if bias.is_nan() { 0.0 } else { bias };
-    let sum = word(primary) + word(secondary);
-    if sum.is_nan() {
-        0.0
-    } else {
-        sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
     }
 }
 
@@ -470,6 +457,44 @@ mod tests {
         // Opposite infinities have no sum (NaN): no bias.
         assert_eq!(summed_bias(f32::INFINITY, f32::NEG_INFINITY), 0.0);
         assert_eq!(summed_bias(f32::NEG_INFINITY, f32::INFINITY), 0.0);
+    }
+
+    /// An immediate sampler's two bias fields reach the host as the same one
+    /// bias as a heap sampler given those values. This checks the immediate
+    /// decode of both fields, and that the heap path still takes its bias
+    /// from the function the decode uses; the sum and clamp themselves are
+    /// checked with plain values elsewhere. Word 2's bias fields are signed
+    /// fixed point (primary bits 0-13 with 8 fraction bits, secondary bits
+    /// 14-19 with 4).
+    #[test]
+    fn immediate_and_heap_samplers_bias_alike() {
+        for (primary, secondary, raw_primary, raw_secondary) in [
+            (0.0f32, -2.0f32, 0u32, 0x20u32),
+            (0.75, -1.0, 0xc0, 0x30),
+            (-1.5, 0.5, 0x3e80, 0x08),
+            (15.5, 1.9375, 0xf80, 0x1f),
+            (-16.0, -2.0, 0x3000, 0x20),
+            (31.99609375, 0.0, 0x1fff, 0),
+        ] {
+            let immediate = larp_shader::emit::StaticSampler::from_words([
+                0,
+                0,
+                raw_primary | raw_secondary << 14,
+                0,
+            ]);
+            assert_eq!(
+                immediate.mip_lod_bias,
+                summed_bias(primary, secondary),
+                "primary {primary}, secondary {secondary}"
+            );
+        }
+    }
+
+    /// The shared clamp's limits are D3D12's.
+    #[test]
+    fn the_shared_bias_limits_are_d3d12s() {
+        assert_eq!(larp_shader::emit::MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MIN);
+        assert_eq!(larp_shader::emit::MIP_LOD_BIAS_MAX, D3D12_MIP_LOD_BIAS_MAX);
     }
 
     #[test]

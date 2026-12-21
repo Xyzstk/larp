@@ -5,10 +5,11 @@
 //! anisotropy (9-11), comparison function (12-14), reduction (29-30: 0
 //! filtering, 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
 //! (0-11, 12-23, unsigned 4.8). Word 2: LOD bias (0-13, signed 5.8),
-//! magnification and minification filters (20-21, 22-23: point, linear,
-//! anisotropic point, anisotropic linear), mip filter (26-27: none, point,
-//! linear). Word 3: border colour (30-31: transparent black, opaque black,
-//! opaque white, custom).
+//! secondary LOD bias (14-19, signed 1.4; the host takes their sum,
+//! [`lod_bias`]), magnification and minification filters (20-21, 22-23:
+//! point, linear, anisotropic point, anisotropic linear), mip filter
+//! (26-27: none, point, linear). Word 3: border colour (30-31: transparent
+//! black, opaque black, opaque white, custom).
 //!
 //! Comparison is the sampling instruction's, not the sampler's: the console
 //! encodes a comparison function in every sampler (D3D's default, less or
@@ -33,6 +34,35 @@ pub struct StaticSampler {
 // The floats come from fixed-point fields: never NaN.
 impl Eq for StaticSampler {}
 
+/// D3D12's least mip LOD bias (`D3D12_MIP_LOD_BIAS_MIN`).
+pub const MIP_LOD_BIAS_MIN: f32 = -16.0;
+/// D3D12's greatest mip LOD bias (`D3D12_MIP_LOD_BIAS_MAX`).
+pub const MIP_LOD_BIAS_MAX: f32 = 15.99;
+
+/// The one host LOD bias for a console sampler's two: their sum, within
+/// D3D12's range ([`MIP_LOD_BIAS_MIN`], [`MIP_LOD_BIAS_MAX`]). Both bias
+/// the computed LOD, and a sampler may set either alone. Immediate samplers
+/// and the heap's (`larp-gpu`) both take their host bias from here.
+///
+/// Deliberate deviation: on the hardware the image descriptor's `PERF_MOD`
+/// field scales the secondary bias per view. Nothing here reads that
+/// scale, so the sum is exact only at full scale, the strength a title's
+/// upscaler bias needs; a view with a lower scale gets more secondary bias
+/// than the console applies. The clamp is the host's too: the primary field
+/// alone reaches [-32, 32).
+///
+/// A `NaN` bias counts as none, so it cannot wipe out the other; a sum with
+/// no value (opposite infinities) is no bias.
+pub fn lod_bias(primary: f32, secondary: f32) -> f32 {
+    let bias = |b: f32| if b.is_nan() { 0.0 } else { b };
+    let sum = bias(primary) + bias(secondary);
+    if sum.is_nan() {
+        0.0
+    } else {
+        sum.clamp(MIP_LOD_BIAS_MIN, MIP_LOD_BIAS_MAX)
+    }
+}
+
 impl StaticSampler {
     /// Decodes the four sampler words.
     pub fn from_words(w: [u32; 4]) -> Self {
@@ -52,6 +82,14 @@ impl StaticSampler {
             (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
         };
         let lod = |v: u32| v as f32 / 256.0;
+        // A signed field of `n` bits with `fraction` fraction bits.
+        let signed = |v: u32, n: u32, fraction: u32| {
+            ((v << (32 - n)) as i32 >> (32 - n)) as f32 / (1 << fraction) as f32
+        };
+        let mip_lod_bias = lod_bias(
+            signed(bits(w[2], 0, 14), 14, 8),
+            signed(bits(w[2], 14, 6), 6, 4),
+        );
         // Without a mip filter the base level is sampled.
         let (min_lod, max_lod) = if mip == 0 {
             (0.0, 0.0)
@@ -61,7 +99,7 @@ impl StaticSampler {
         StaticSampler {
             filter,
             address: [0, 3, 6].map(|at| address(bits(w[0], at, 3))),
-            mip_lod_bias: ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0,
+            mip_lod_bias,
             max_anisotropy: 1 << bits(w[0], 9, 3).min(4),
             comparison: bits(w[0], 12, 3) + 1,
             // shortcut: a custom border colour (type 3, a table entry) becomes
