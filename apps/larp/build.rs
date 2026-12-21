@@ -54,8 +54,29 @@ fn source_commit() {
     };
     // A commit or a checkout moves HEAD's log (a linked worktree has its own).
     for file in ["HEAD", "logs/HEAD"] {
-        if let Some(path) = git(&["rev-parse", "--git-path", file]) {
+        if let Some(path) =
+            git(&["rev-parse", "--git-path", file]).filter(|p| Path::new(p).exists())
+        {
             println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    // Without a HEAD reflog (`core.logAllRefUpdates=false`) a commit on the same branch
+    // leaves HEAD's file as it was, so watch the branch's ref too: its loose file where
+    // there is one, else the folder the next commit creates it in, and `packed-refs`.
+    // A detached HEAD is covered by HEAD itself.
+    if let Some(branch) = git(&["rev-parse", "--symbolic-full-name", "HEAD"]).filter(|r| r.starts_with("refs/")) {
+        for file in [branch.as_str(), "packed-refs"] {
+            let Some(path) = git(&["rev-parse", "--git-path", file]) else {
+                continue;
+            };
+            let path = Path::new(&path);
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            } else if file != "packed-refs"
+                && let Some(parent) = path.parent().filter(|parent| parent.is_dir())
+            {
+                println!("cargo:rerun-if-changed={}", parent.display());
+            }
         }
     }
     let commit = std::env::var("LARP_COMMIT").ok().filter(|c| !c.trim().is_empty()).or_else(|| {
