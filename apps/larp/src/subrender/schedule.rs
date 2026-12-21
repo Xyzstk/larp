@@ -462,6 +462,7 @@ struct StatsSnapshot {
     reserved_hoists: u64,
     unreserved_skips: u64,
     headroom_skips: u64,
+    lighting_a2_skips: u64,
     max_in_flight_promoted: usize,
 }
 
@@ -476,6 +477,7 @@ struct Telemetry {
     reserved_hoists: AtomicU64,
     unreserved_skips: AtomicU64,
     headroom_skips: AtomicU64,
+    lighting_a2_skips: AtomicU64,
     max_in_flight_promoted: AtomicUsize,
 }
 
@@ -491,6 +493,7 @@ impl Telemetry {
             reserved_hoists: AtomicU64::new(0),
             unreserved_skips: AtomicU64::new(0),
             headroom_skips: AtomicU64::new(0),
+            lighting_a2_skips: AtomicU64::new(0),
             max_in_flight_promoted: AtomicUsize::new(0),
         }
     }
@@ -534,6 +537,11 @@ impl Telemetry {
         self.headroom_skips.fetch_add(1, Ordering::Relaxed);
     }
 
+    // At most one A2 per frame, so this never runs per draw.
+    fn record_lighting_a2_skip(&self) {
+        self.lighting_a2_skips.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn record_promoted(&self, promoted: usize) {
         if promoted > self.max_in_flight_promoted.load(Ordering::Relaxed) {
             self.max_in_flight_promoted
@@ -550,6 +558,7 @@ impl Telemetry {
             reserved_hoists,
             unreserved_skips,
             headroom_skips,
+            lighting_a2_skips,
             max_in_flight_promoted,
         ) = if reset_window {
             (
@@ -560,6 +569,7 @@ impl Telemetry {
                 self.reserved_hoists.swap(0, Ordering::Relaxed),
                 self.unreserved_skips.swap(0, Ordering::Relaxed),
                 self.headroom_skips.swap(0, Ordering::Relaxed),
+                self.lighting_a2_skips.swap(0, Ordering::Relaxed),
                 self.max_in_flight_promoted.swap(0, Ordering::Relaxed),
             )
         } else {
@@ -571,6 +581,7 @@ impl Telemetry {
                 self.reserved_hoists.load(Ordering::Relaxed),
                 self.unreserved_skips.load(Ordering::Relaxed),
                 self.headroom_skips.load(Ordering::Relaxed),
+                self.lighting_a2_skips.load(Ordering::Relaxed),
                 self.max_in_flight_promoted.load(Ordering::Relaxed),
             )
         };
@@ -599,6 +610,7 @@ impl Telemetry {
             reserved_hoists,
             unreserved_skips,
             headroom_skips,
+            lighting_a2_skips,
             max_in_flight_promoted,
         }
     }
@@ -675,7 +687,7 @@ fn reset_frame(frame: Frame, report: bool) {
     }
     if report && let Some(stats) = TELEMETRY.poll_report() {
         tracing::info!(
-            "subrender schedule stats: frames={} page_count={}..{} unreserved={}..{} reserved_hoists={} unreserved_skips={} headroom_skips={} max_promoted={}",
+            "subrender schedule stats: frames={} page_count={}..{} unreserved={}..{} reserved_hoists={} unreserved_skips={} headroom_skips={} lighting_a2_skips={} max_promoted={}",
             stats.frames,
             stats.min_page_count,
             stats.max_page_count,
@@ -684,6 +696,7 @@ fn reset_frame(frame: Frame, report: bool) {
             stats.reserved_hoists,
             stats.unreserved_skips,
             stats.headroom_skips,
+            stats.lighting_a2_skips,
             stats.max_in_flight_promoted,
         );
     }

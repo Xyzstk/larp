@@ -431,9 +431,10 @@ extern "C" fn route(site: usize, object: usize, saved_rdi: &mut usize) -> usize 
         // Without a valid A2 predicate, retire via the same
         // epilogue as A1, leaving C as the sole remaining RT1 user.
         let Some(rdi) = light_rdi(active, *saved_rdi) else {
+            TELEMETRY.record_lighting_a2_skip();
             if !WARNED_MISSING_DIL.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
-                    "lighting: predicate was not published before A2, skipping A2 for this frame. Report repeated lighting issues (said once)"
+                    "lighting: the first part ended without readying RT1 or the predicate, so the second part is left out of this frame; every skip is counted as lighting_a2_skips on the subrender schedule stats line. Report repeated lighting issues (said once)"
                 );
             }
             return base + LIGHT_END;
@@ -970,6 +971,48 @@ mod tests {
             let mut saved = 0xab01;
             assert_eq!(route(0, 0, &mut saved), image() + LIGHT_END);
             assert_eq!(saved, 0xab01);
+        }
+        reset_frame(Frame::default(), false);
+    }
+
+    #[test]
+    fn every_skipped_a2_is_counted_and_a_depth_redirect_is_not() {
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        let skips = || TELEMETRY.lighting_a2_skips.load(Ordering::Relaxed);
+        let before = skips();
+        // Control: a Depth redirect in A1 returns LIGHT_END too and is not counted.
+        reset_frame(Frame::default(), false);
+        {
+            let generation = state().generation;
+            let _exit = Active {
+                part: Part::A1,
+                generation,
+                dil: None,
+            }
+            .enter();
+            assert_eq!(route(1, 0xab01, &mut 0), image() + LIGHT_END);
+        }
+        assert_eq!(skips(), before);
+        // A1 ended without readying RT1, in two frames in a row: the
+        // warning is said once, but each frame's skip is counted.
+        for frame in 1..=2 {
+            reset_frame(
+                Frame {
+                    a1_done: true,
+                    dil: Some(1),
+                    ..Frame::default()
+                },
+                false,
+            );
+            let generation = state().generation;
+            let _exit = Active {
+                part: Part::A2,
+                generation,
+                dil: None,
+            }
+            .enter();
+            assert_eq!(route(0, 0, &mut 0xab01), image() + LIGHT_END);
+            assert_eq!(skips(), before + frame, "skips after frame {frame}");
         }
         reset_frame(Frame::default(), false);
     }

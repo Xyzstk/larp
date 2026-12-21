@@ -1056,6 +1056,8 @@ fn telemetry_tracks_headroom_hoists_skips_and_resets_periodically() {
         job,
     );
 
+    telemetry.record_lighting_a2_skip();
+
     let first = telemetry.poll_report().expect("first sampled frame logs");
     assert_eq!(first.frames, 2);
     assert_eq!((first.min_page_count, first.max_page_count), (64, 64));
@@ -1063,6 +1065,7 @@ fn telemetry_tracks_headroom_hoists_skips_and_resets_periodically() {
     assert_eq!(first.reserved_hoists, 1);
     assert_eq!(first.unreserved_skips, 1);
     assert_eq!(first.headroom_skips, 1);
+    assert_eq!(first.lighting_a2_skips, 1);
     assert_eq!(first.max_in_flight_promoted, 1);
 
     // Subsequent frames stay silent until the 1500-frame periodic report, which resets the window.
@@ -1078,6 +1081,8 @@ fn telemetry_tracks_headroom_hoists_skips_and_resets_periodically() {
         (0, 0)
     );
     assert_eq!(after_reset.reserved_hoists, 0);
+    assert_eq!(periodic.lighting_a2_skips, 1);
+    assert_eq!(after_reset.lighting_a2_skips, 0);
 }
 
 // -----------------------------------------------------------------------------
