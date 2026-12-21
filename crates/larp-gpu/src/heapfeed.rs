@@ -700,15 +700,35 @@ pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
+/// feed's lock was held ([`HeldTimer`]).
 static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
+#[cfg(feature = "diagnostics")]
 const HELD_US: usize = 2 * EVENTS + 5;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Times how long the feed's lock is held, in diagnostics builds only: every
+/// announcement takes the lock, and the clock would be read twice for each.
+struct HeldTimer(#[cfg(feature = "diagnostics")] std::time::Instant);
+
+impl HeldTimer {
+    fn start() -> Self {
+        Self(
+            #[cfg(feature = "diagnostics")]
+            std::time::Instant::now(),
+        )
+    }
+
+    /// Call once the lock is let go.
+    fn stop(self) {
+        #[cfg(feature = "diagnostics")]
+        count(HELD_US, self.0.elapsed().as_micros() as u64);
+    }
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
@@ -1226,7 +1246,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = HeldTimer::start();
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -1269,7 +1289,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held.stop();
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else {
@@ -2202,8 +2222,8 @@ pub(crate) fn report(frames: f64) {
 }
 
 /// For the frame line, when the heap is fed: per frame, the copies queued
-/// and their megabytes by [`Event`], the ranges refused and dropped, and
-/// the microseconds announcements held the feed's lock. (What the copy
+/// and their megabytes by [`Event`], the ranges refused and dropped, and in
+/// diagnostics builds the microseconds the feed's lock was held. (What the copy
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
@@ -2232,8 +2252,7 @@ pub(crate) fn line(frames: f64) {
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
-         title memory that faulted {:.2}",
+         the card buffer was made {:.2} ({:.3} MB); reads of title memory that faulted {:.2}",
         w.0,
         w.1,
         f.0,
@@ -2256,8 +2275,12 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
         n(c[FAULTED]),
+    );
+    #[cfg(feature = "diagnostics")]
+    tracing::debug!(
+        "the fed graphics heap per frame: the feed's lock held {:.0} microseconds",
+        n(c[HELD_US])
     );
     lie_line(frames);
 }
@@ -2356,12 +2379,12 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let mut made: Option<Made> = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = HeldTimer::start();
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
         };
         drop(guard);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held.stop();
         drop(made.take());
         if let Some(m) = want.make() {
             made = Some(m);
@@ -2374,7 +2397,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         // `scratch` so bytes from already-flushed blocks do not pin
         // `SCRATCH_CAP` on subsequent small writes.
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = HeldTimer::start();
         if !guard.pending_small.is_empty() {
             let Feed { pending_small, scratch, .. } = &mut *guard;
             compact_pending_writes(pending_small, scratch);
@@ -2391,7 +2414,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
     };
     drop(guard);
-    count(HELD_US, held.elapsed().as_micros() as u64);
+    held.stop();
     drop(made);
     out
 }
