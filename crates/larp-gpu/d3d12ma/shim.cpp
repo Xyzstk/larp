@@ -12,13 +12,10 @@
 // texture is a heap. A pool with a fixed heap size has no such path. Whether a pool may make a heap
 // is the caller's word (`grow`).
 //
-// A small texture is placed on 4 KiB where the host allows it (`on_4k`): at the default alignment
-// every texture takes a multiple of 64 KiB, and most streamed textures are smaller than that. The
-// allocator asks for it only on its own `CreateResource` path, which would own the texture; here
-// the caller's `AllocateMemory` is given the sizes the device answers. These textures have heaps of
-// their own: tens of thousands of pieces of a few KiB, taken and given back among pieces of
-// megabytes, leave free space in which no large texture fits, and a heap is then made for one with
-// hundreds of megabytes free (a drive as a Series S: 12 heaps made so with 600 to 870 MB free).
+// Small-resource eligibility follows D3D12MA's mip-zero tile rule (`larp_mip0_fits_small`, in
+// `src/texheap.rs`): an array is judged per slice, while a volume includes its full depth. The device must also grant 4 KiB alignment and report a
+// smaller allocation. Only pieces up to 128 KiB use their own pool; mixing larger arrays with the
+// small streamed textures would fragment the pool and strand space needed by larger allocations.
 //
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
@@ -70,10 +67,14 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
 // before the driver sees a request for small placement.
 extern "C" int larp_mip0_fits_small(const D3D12_RESOURCE_DESC* desc);
 
-// The most a texture takes at the default alignment for the small alignment to be asked for it.
-// The host allows 4 KiB for a texture whose most detailed level is 64 KiB at most, and such a
-// texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
-static const UINT64 SMALL_MOST = 128 << 10;
+// Alignment eligibility is per mip-zero slice, but fragmentation depends on the
+// entire allocation. Keep only genuinely small pieces in the dedicated 4 KiB pool.
+constexpr int pool_for(bool on_small, UINT64 bytes, int target) {
+    return on_small && bytes <= (128ULL << 10) ? 2 : target;
+}
+static_assert(pool_for(true, 128 << 10, 0) == 2);
+static_assert(pool_for(true, 132 << 10, 0) == 0);
+static_assert(pool_for(false, 4096, 1) == 1);
 
 // DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
 static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
@@ -92,7 +93,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, cons
 // that it can align the texture itself (vkd3d-proton, where the driver wants more), or with no
 // size: each leaves `desc` as it was.
 static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
-    if (whole->SizeInBytes > SMALL_MOST || !larp_mip0_fits_small(desc))
+    if (!larp_mip0_fits_small(desc))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
     const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(device, desc);
@@ -122,7 +123,7 @@ static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info
         *how = 2;
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[on_small ? 2 : target];
+        in.CustomPool = heaps->pools[pool_for(on_small, info->SizeInBytes, target)];
         in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
@@ -173,7 +174,9 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    if (on_4k(device, &desc, &info)) {
+    // Dedicated heaps have no neighbours to use the tail. Do not probe or
+    // count small-alignment savings when the default footprint exceeds a block.
+    if (whole.SizeInBytes <= heaps->block && on_4k(device, &desc, &info)) {
         *bytes = info.SizeInBytes;
         if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
             *how += 4;
@@ -267,10 +270,10 @@ extern "C" void larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes, UINT64 m
 
 // A piece of `size` bytes on `alignment` for a texture the caller places itself (the title's texture
 // objects, `larp_gpu::texheap::title_piece`): of the pool of targets (`target`), of the textures on
-// 4 KiB (`on_4k_pool`) or of the other textures; `how` as `larp_d3d12ma_texture`'s, without the 4. The
+// 4 KiB (`on_small`) or of the other textures; `how` as `larp_d3d12ma_texture`'s, without the 4. The
 // heap is the piece's (no reference of the caller's). The caller gives the piece to the texture
 // (`larp_d3d12ma_attach`) or lets it go (`larp_d3d12ma_let_go`).
-extern "C" HRESULT larp_d3d12ma_piece(Heaps* heaps, UINT64 size, UINT64 alignment, int target, int on_4k_pool,
+extern "C" HRESULT larp_d3d12ma_piece(Heaps* heaps, UINT64 size, UINT64 alignment, int target, int on_small,
                                          BOOL grow, D3D12MA::Allocation** piece, ID3D12Heap** heap, UINT64* offset,
                                          UINT32* how) {
     *heap = nullptr;
@@ -278,7 +281,7 @@ extern "C" HRESULT larp_d3d12ma_piece(Heaps* heaps, UINT64 size, UINT64 alignmen
     D3D12_RESOURCE_ALLOCATION_INFO info = {};
     info.SizeInBytes = size;
     info.Alignment = alignment;
-    HRESULT hr = allocate(heaps, &info, on_4k_pool != 0, target, grow, piece, how);
+    HRESULT hr = allocate(heaps, &info, on_small != 0, target, grow, piece, how);
     if (SUCCEEDED(hr)) {
         *heap = (*piece)->GetHeap();
         *offset = (*piece)->GetOffset();

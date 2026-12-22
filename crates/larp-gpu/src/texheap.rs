@@ -33,12 +33,12 @@
 //! and those past it go back at once, the one empty the longest first
 //! ([`keep_empty`]). Kept heaps are counted with the budget's line.
 //!
-//! A texture that takes 128 KiB or less at the default 64 KiB is placed
-//! on 4 KiB instead where the host allows it and it then takes less
-//! (`d3d12ma/shim.cpp` `on_4k`): the title streams tens of thousands of
-//! textures smaller than 64 KiB, and at the default each takes that. They
-//! have heaps of their own, so that their coming and going leaves the
-//! larger textures' heaps whole spaces.
+//! A texture whose mip-zero slice fits D3D12MA's small-resource tile rule
+//! ([`mip0_fits_small`], also used by `d3d12ma/shim.cpp`) may use 4 KiB
+//! placement when the device confirms a smaller allocation.
+//! Arrays qualify per slice; volumes include their full depth. Only pieces
+//! up to 128 KiB use the separate small-piece pool, keeping larger allocations
+//! from fragmenting the heaps reserved for streamed small textures.
 //! Counted with the budget's line (`crate::cardmem`).
 //!
 //! The layer lets a texture go only once the submissions that name
@@ -530,7 +530,12 @@ pub(crate) fn texture(
     crate::cardmem::add(crate::cardmem::PLACED, 1);
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
-        crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+        // Only pieces of 128 KiB or less go to the pool of small textures (`shim.cpp`
+        // `pool_for`); a larger array on 4 KiB shares the other textures' heaps, where the
+        // bytes it takes less are not a saving of the pool.
+        if bytes <= 128 << 10 {
+            crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+        }
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
@@ -658,6 +663,8 @@ fn mip0_fits_small(desc: &D3D12_RESOURCE_DESC) -> i32 {
         || desc.SampleDesc.Count != 1
         || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
         || (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0
+        // D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT: the driver chooses that alignment.
+        || (desc.Flags & D3D12_RESOURCE_FLAGS(0x400)).0 != 0
         || desc.Width == 0
         || desc.Height == 0
         || desc.DepthOrArraySize == 0
@@ -723,6 +730,15 @@ fn plain_desc(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) ->
     }
 }
 
+/// Whether the device's answer `info` to a description asking for 4 KiB placement grants it:
+/// on 4 KiB, and smaller than `size`, what the texture takes at the default alignment. As
+/// `d3d12ma/shim.cpp` `on_4k`.
+fn granted_small(info: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_ALLOCATION_INFO, size: u64) -> bool {
+    info.SizeInBytes != u64::MAX
+        && info.Alignment == u64::from(windows::Win32::Graphics::Direct3D12::D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+        && info.SizeInBytes < size
+}
+
 /// Whether a texture of `size` on `alignment` (as the device answered) can
 /// be a piece of a heap of `block` bytes, the pools' heap size this run
 /// ([`block`]); larger ones stay committed.
@@ -759,14 +775,14 @@ fn piece_for(
     if target {
         return None;
     }
-    // As `d3d12ma/shim.cpp` `on_4k`.
+    // The same slice/volume test and pool selection as for streamed textures.
     let mut small = false;
-    if uncast && size <= 128 << 10 && mip0_fits_small(&plain_desc(desc)) != 0 {
+    if uncast && mip0_fits_small(&plain_desc(desc)) != 0 {
         let mut on = plain_desc(desc);
         on.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
         // SAFETY: as above.
         let info = unsafe { device.GetResourceAllocationInfo(0, &[on]) };
-        if info.SizeInBytes != u64::MAX && info.Alignment == on.Alignment && info.SizeInBytes < size {
+        if granted_small(&info, size) {
             (size, alignment, small) = (info.SizeInBytes, info.Alignment, true);
             desc.Alignment = on.Alignment;
         }
@@ -1581,6 +1597,218 @@ mod tests {
             })
             .is_some());
         assert_eq!(tries.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn small_alignment_counts_one_slice_not_the_array() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Width: 128,
+            Height: 128,
+            DepthOrArraySize: 100,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..Default::default()
+        };
+        assert!(mip0_fits_small(&desc) != 0);
+        desc.Width += 1;
+        assert!(mip0_fits_small(&desc) == 0);
+        desc.Width = u64::MAX;
+        assert!(mip0_fits_small(&desc) == 0);
+    }
+
+    #[test]
+    fn small_alignment_checks_volume_depth_tile_padding_and_format() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 100,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..Default::default()
+        };
+        assert!(mip0_fits_small(&desc) == 0);
+        desc.DepthOrArraySize = 4;
+        assert!(mip0_fits_small(&desc) != 0);
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        (desc.Width, desc.Height) = (513, 1);
+        assert!(mip0_fits_small(&desc) == 0);
+        desc.Format = DXGI_FORMAT_BC1_UNORM;
+        assert!(mip0_fits_small(&desc) != 0);
+        desc.Format = DXGI_FORMAT_NV12;
+        assert!(mip0_fits_small(&desc) == 0);
+        desc.Format = DXGI_FORMAT_R1_UNORM;
+        assert!(mip0_fits_small(&desc) == 0);
+    }
+
+    #[test]
+    fn small_alignment_rejects_invalid_extents_and_tight_alignment_copy() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let valid = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 33,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        assert!(mip0_fits_small(&valid) != 0);
+        for invalid in [
+            D3D12_RESOURCE_DESC { Width: 0, ..valid },
+            D3D12_RESOURCE_DESC { Height: 0, ..valid },
+            D3D12_RESOURCE_DESC {
+                DepthOrArraySize: 0,
+                ..valid
+            },
+            D3D12_RESOURCE_DESC {
+                Width: u64::from(u32::MAX),
+                ..valid
+            },
+            D3D12_RESOURCE_DESC {
+                Height: u32::MAX,
+                ..valid
+            },
+            D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                Width: 1 << 31,
+                Height: 1 << 31,
+                DepthOrArraySize: u16::MAX,
+                ..valid
+            },
+            D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAGS(0x400),
+                ..valid
+            },
+            D3D12_RESOURCE_DESC {
+                Alignment: 4096,
+                ..valid
+            },
+            D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                ..valid
+            },
+            D3D12_RESOURCE_DESC {
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 2,
+                    Quality: 0,
+                },
+                ..valid
+            },
+            D3D12_RESOURCE_DESC {
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..valid
+            },
+            D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..valid
+            },
+            D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                ..valid
+            },
+        ] {
+            assert!(
+                mip0_fits_small(&invalid) == 0,
+                "unexpected candidate: {invalid:?}"
+            );
+        }
+    }
+
+    /// A small texture of a format D3D12MA's own table leaves out is still probed, as on
+    /// main, and the device's answer decides: granted on 4 KiB and smaller, or not.
+    #[test]
+    fn a_small_texture_outside_d3d12mas_format_table_is_probed_and_the_answer_decides() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        assert_eq!(mip0_fits_small(&desc), 1);
+        let whole = 64 << 10;
+        let answer = |size: u64, alignment: u64| D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: size, Alignment: alignment };
+        assert!(granted_small(&answer(4096, 4096), whole));
+        // The host keeps the default alignment (vkd3d-proton), or makes it no smaller, or has no size.
+        assert!(!granted_small(&answer(whole, 64 << 10), whole));
+        assert!(!granted_small(&answer(4096, 64 << 10), whole));
+        assert!(!granted_small(&answer(whole, 4096), whole));
+        assert!(!granted_small(&answer(u64::MAX, 4096), whole));
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 device supporting 4 KiB alignment for this array"]
+    fn eligible_array_is_actually_placed_on_small_alignment() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping array placement: no usable D3D12 device");
+            return;
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 33,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        // SAFETY: live device and initialized resource description.
+        let default = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+        let small = D3D12_RESOURCE_DESC {
+            Alignment: 4096,
+            ..desc
+        };
+        // SAFETY: same live device and descriptor, with an explicit alignment request.
+        let requested = unsafe { host.device.GetResourceAllocationInfo(0, &[small]) };
+        if default.SizeInBytes == u64::MAX
+            || requested.Alignment != small.Alignment
+            || requested.SizeInBytes >= default.SizeInBytes
+        {
+            eprintln!(
+                "skipping array placement: no smaller 4 KiB allocation (default {}, requested {}, alignment {})",
+                default.SizeInBytes, requested.SizeInBytes, requested.Alignment
+            );
+            return;
+        }
+        let made = texture(host, &desc, D3D12_RESOURCE_STATE_COMMON)
+            .expect("place the supported small-alignment array");
+        // SAFETY: made owns a live resource reference.
+        let actual = unsafe { made.GetDesc() };
+        assert_eq!(actual.DepthOrArraySize, 33);
+        assert_eq!(actual.Alignment, 4096);
+        // SAFETY: actual was returned by the live device resource.
+        let placed = unsafe { host.device.GetResourceAllocationInfo(0, &[actual]) };
+        assert_eq!(placed.SizeInBytes, requested.SizeInBytes);
+        assert!(placed.SizeInBytes < default.SizeInBytes);
+        eprintln!(
+            "actual array: {} -> {} bytes",
+            default.SizeInBytes, placed.SizeInBytes
+        );
     }
 
     #[test]
