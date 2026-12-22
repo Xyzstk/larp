@@ -360,6 +360,8 @@ static WORDS: Mutex<Pool> = Mutex::new(Pool::new());
 /// ceiling in bytes, 1,024 streams grown to `16 * CHUNK` words would be kept
 /// for good (48 MiB).
 const POOL_BYTES: usize = 8 << 20;
+/// Largest word capacity of a stream the shared pool retains.
+const POOL_STREAM_MAX_WORDS: usize = 16 * CHUNK;
 
 /// Streams kept to use again, at most 1,024 and [`POOL_BYTES`].
 struct Pool {
@@ -382,7 +384,10 @@ impl Pool {
     /// releases the allocation outside the shared pool's lock.
     fn keep(&mut self, mut s: Vec<u64>) -> Option<Vec<u64>> {
         let bytes = s.capacity() * 8;
-        if self.streams.len() < 1024 && s.capacity() <= 16 * CHUNK && self.bytes + bytes <= POOL_BYTES {
+        if self.streams.len() < 1024
+            && s.capacity() <= POOL_STREAM_MAX_WORDS
+            && self.bytes + bytes <= POOL_BYTES
+        {
             s.clear();
             self.bytes += bytes;
             self.streams.push(s);
@@ -3175,7 +3180,7 @@ mod let_go_tests {
     }
 
     /// A list written down faster than it is translated stops at [`BACKLOG`]
-    /// words waiting and goes on as they are translated: its stream's bytes
+    /// words waiting and goes on as they are translated: its chunks
     /// stay under a ceiling however long the list.
     #[test]
     fn writing_down_waits_while_the_backlog_is_full() {
@@ -3203,12 +3208,42 @@ mod let_go_tests {
                 front
             })
         };
-        let bytes = |r: &Recording| held(&r.inner).chunks.iter().map(|c| c.capacity() * 8).sum::<usize>();
         assert!(done.recv_timeout(Duration::from_millis(500)).is_err(), "writing down waits");
         let queued = held(&recording.inner).queued;
         assert!(queued <= BACKLOG && queued + CHUNK + 3 > BACKLOG, "{queued} words waiting");
-        let ceiling = (BACKLOG / CHUNK + 1) * (CHUNK + 256) * 8;
-        assert!(bytes(&recording) <= ceiling, "{} bytes outstanding, over {ceiling}", bytes(&recording));
+        // The shared pool may return grown buffers, but it never keeps one over this cap.
+        let (chunks, written, capacity_words, max_chunk_words) = {
+            let inner = held(&recording.inner);
+            (
+                inner.chunks.len(),
+                inner.chunks.iter().map(Vec::len).sum::<usize>(),
+                inner
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk.capacity())
+                    .sum::<usize>(),
+                inner
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk.capacity())
+                    .max()
+                    .unwrap_or(0),
+            )
+        };
+        let chunk_limit = BACKLOG / CHUNK + 1;
+        assert!(chunks <= chunk_limit, "{chunks} chunks outstanding");
+        // What this list wrote, whatever the buffers it got could hold.
+        let written_ceiling = chunk_limit * (CHUNK + 256);
+        assert!(written <= written_ceiling, "{written} words outstanding, over {written_ceiling}");
+        assert!(
+            max_chunk_words <= POOL_STREAM_MAX_WORDS,
+            "a pooled chunk holds {max_chunk_words} words, over {POOL_STREAM_MAX_WORDS}"
+        );
+        let capacity_ceiling = chunk_limit * POOL_STREAM_MAX_WORDS;
+        assert!(
+            capacity_words <= capacity_ceiling,
+            "{capacity_words} words of capacity outstanding, over {capacity_ceiling}"
+        );
         recording.run();
         done.recv_timeout(Duration::from_secs(5)).expect("writing down goes on");
         let mut front = title.join().unwrap();

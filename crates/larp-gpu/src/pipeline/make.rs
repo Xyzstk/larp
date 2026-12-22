@@ -6762,6 +6762,7 @@ mod tests {
             }
             let Claimed::Here(permit) = claim(&other) else { panic!("first permit") };
             let (tx, rx) = std::sync::mpsc::channel();
+            let asked = p.clone();
             let waiter = std::thread::spawn(move || {
                 wait_for(&p, 1);
                 tx.send(p).unwrap();
@@ -6769,7 +6770,14 @@ mod tests {
             wait_until("wait_for to see NoPermit", || LEFT_TO_WORKERS.load(Ordering::Relaxed) == 1);
             // Returning the other permit does not signal this pipeline's completion.
             drop(permit);
-            let made = rx.recv_timeout(Duration::from_millis(500)).expect("missed inline retry");
+            // Only the retry is timed (polled for each 25 ms, not each second): what follows
+            // it is the first creation of a process, slow on a busy machine.
+            let freed = Instant::now();
+            while matches!(asked.queue_state.load(Ordering::Relaxed), QUEUED | REQUESTED) {
+                assert!(freed.elapsed() < Duration::from_millis(500), "missed inline retry");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let made = rx.recv_timeout(Duration::from_secs(30)).expect("claimed and never made");
             waiter.join().unwrap();
             assert!(matches!(made.made.get(), Some(None)));
             assert_eq!(MADE_HERE.load(Ordering::Relaxed), 1);
