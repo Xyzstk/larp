@@ -263,8 +263,9 @@ if ((rq_tmin < rq_tmax) && !isnan({min}) && !any(isnan(rq_origin)) && !any(isnan
     }
 }
 
-// The loader caches its folder and emitter settings are process-wide. Run in a child
-// so overrides and nonstandard Cargo target directories cannot change the inputs.
+// The loader caches its folder and emitter settings are process-wide, and the committed
+// guard's switch is read once. Run in a child per guard mode (`LARP_COMMITTED_GUARD` 1 and
+// 0) so overrides and nonstandard Cargo target directories cannot change the inputs.
 #[test]
 fn shadow_replacements_keep_wave32_on_both_host_profiles() {
     use larp_gpu::shader_replace;
@@ -275,14 +276,25 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
     if std::env::var_os("LARP_SHADER_REPLACE").as_deref() != Some(dir.as_os_str()) {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "shadow_replacements_keep_wave32_on_both_host_profiles"])
-            .env("LARP_SHADER_REPLACE", &dir)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        for guard in ["1", "0"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "shadow_replacements_keep_wave32_on_both_host_profiles"])
+                .env("LARP_SHADER_REPLACE", &dir)
+                .env("LARP_COMMITTED_GUARD", guard)
+                .status()
+                .unwrap();
+            assert!(status.success(), "LARP_COMMITTED_GUARD={guard}");
+        }
         return;
     }
+    // The mode this child was started in, read from the request rather than from the
+    // emitter, so a loader that ignored the guard would fail here.
+    let asked_guard = match std::env::var("LARP_COMMITTED_GUARD").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        other => panic!("started without a guard mode: {other:?}"),
+    };
+    let mut guarded_seen = false;
     shader_replace::open(include_str!(concat!(
         env!("OUT_DIR"),
         "/shader-replacements.txt"
@@ -325,7 +337,19 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
                 let path = shader_replace::apply(hash, "compute", &mut host, true).unwrap_or_else(|| {
                     panic!("{hash} missing for {lanes} lanes, heap limit {limit}")
                 });
-                let expected = dir.join(folder).join(format!("{hash}.compute.dxil"));
+                // With the committed guard on (on AMD only when `LARP_COMMITTED_GUARD=1` asks for
+                // it), a replacement whose source has `LARP_COMMITTED_GUARD` forms must come from its
+                // `intel/` build: a missing one would send AMD back to the form that hangs it (#6320).
+                let name = format!("{hash}.compute.dxil");
+                assert_eq!(emit::intel_forms() & emit::INTEL_COMMITTED_GUARD != 0, asked_guard);
+                let expected = if asked_guard && normalized(source).contains("LARP_COMMITTED_GUARD") {
+                    guarded_seen = true;
+                    let guarded = dir.join("intel").join(folder).join(&name);
+                    assert!(guarded.is_file(), "{hash}: no intel/ build for {lanes} lanes, heap limit {limit}");
+                    guarded
+                } else {
+                    dir.join(folder).join(&name)
+                };
                 assert_eq!(path, expected);
                 assert!(
                     host.dxil == std::fs::read(expected).unwrap(),
@@ -334,6 +358,89 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
             }
         }
     }
+    assert_eq!(guarded_seen, asked_guard, "a guarded replacement was taken only with the guard on");
+}
+
+/// The hashes of the `.hlsl` sources in `dir` that read `LARP_COMMITTED_GUARD`, in
+/// their own text or through an include (`trace_shadow_rays.hlsli`): found the way
+/// the build finds other defines (`shader_sources::mentions`), not the way it picks
+/// this one, so a source the build misses still shows up here.
+fn guarded_sources(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let mut found = std::collections::BTreeSet::new();
+    for path in shader_sources::source_files(dir).unwrap() {
+        if path.extension().and_then(|e| e.to_str()) != Some("hlsl") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        if shader_sources::mentions(&source, dir, "LARP_COMMITTED_GUARD", &mut |include| {
+            std::fs::read_to_string(include).ok()
+        }) {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            found.insert(name.split('.').next().unwrap().to_owned());
+        }
+    }
+    found
+}
+
+/// The hashes `build.rs` compiled into `intel/` under `out` (its `.dxil` outputs).
+fn guarded_builds(out: &std::path::Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(out.join("intel"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("dxil"))
+        .map(|path| path.file_name().unwrap().to_str().unwrap().split('.').next().unwrap().to_owned())
+        .collect()
+}
+
+/// The two sets compared both ways: listed hashes with no guarded source (stale), and
+/// guarded sources not listed.
+fn guard_list_mismatches(
+    listed: &std::collections::BTreeSet<String>,
+    found: &std::collections::BTreeSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    (
+        listed.difference(found).cloned().collect(),
+        found.difference(listed).cloned().collect(),
+    )
+}
+
+/// A list of hashes as a set, for [`guard_list_mismatches`].
+fn hash_set(hashes: &[&str]) -> std::collections::BTreeSet<String> {
+    hashes.iter().map(|h| (*h).to_owned()).collect()
+}
+
+/// The sources that read the committed guard, the `intel/` builds `build.rs` made and
+/// `larp_gpu::shader_replace::needs_committed_guard`'s list all name the same programs:
+/// a guarded source the build skipped would send a guarded host to the translation
+/// (its missing-build path), and a deleted source never leaves its hash listed.
+#[test]
+fn guarded_replacements_match_the_sources() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let found = guarded_sources(&root.join("shaders/replace"));
+    assert!(!found.is_empty(), "no source reads LARP_COMMITTED_GUARD");
+    let built = guarded_builds(&root.join("target/shader-replace"));
+    let (not_sources, not_built) = guard_list_mismatches(&built, &found);
+    assert!(not_built.is_empty(), "guarded sources with no intel/ build: {not_built:?}");
+    assert!(not_sources.is_empty(), "intel/ builds with no guarded source: {not_sources:?}");
+    let (stale, unlisted) =
+        guard_list_mismatches(&hash_set(larp_gpu::shader_replace::committed_guard_hashes()), &found);
+    assert!(stale.is_empty(), "listed as guarded with no guarded source: {stale:?}");
+    assert!(unlisted.is_empty(), "guarded sources not listed: {unlisted:?}");
+    for hash in &found {
+        assert!(larp_gpu::shader_replace::needs_committed_guard(hash), "{hash}");
+    }
+}
+
+#[test]
+fn a_stale_guarded_hash_fails_the_comparison() {
+    let found: std::collections::BTreeSet<String> = ["aaaa".to_owned()].into_iter().collect();
+    assert_eq!(guard_list_mismatches(&hash_set(&["aaaa"]), &found), (vec![], vec![]));
+    let (stale, unlisted) = guard_list_mismatches(&hash_set(&["aaaa", "obsolete"]), &found);
+    assert_eq!(stale, vec!["obsolete".to_owned()]);
+    assert!(unlisted.is_empty());
+    let (stale, unlisted) = guard_list_mismatches(&hash_set(&[]), &found);
+    assert!(stale.is_empty());
+    assert_eq!(unlisted, vec!["aaaa".to_owned()]);
 }
 
 #[test]

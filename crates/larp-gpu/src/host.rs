@@ -6767,6 +6767,7 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                committed_guard = larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_COMMITTED_GUARD != 0,
                 "host device: AMD GPU; the shader translator's AMD workarounds apply as listed"
             );
         } else if desc.is_some_and(|d| d.VendorId == 0x1002) {

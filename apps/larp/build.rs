@@ -255,7 +255,7 @@ fn parallel_jobs() -> usize {
     dxc_jobs::count(cores, cargo_jobs.as_deref(), override_jobs.as_deref())
 }
 
-/// The define of a replacement's build for an Intel card under Windows (`intel/`).
+/// The define of a replacement's build for an Intel or AMD card under Windows (`intel/`).
 const INTEL_DEFINE: &str = "LARP_COMMITTED_GUARD";
 
 /// The define of a replacement's build with the diagnostic RT counters (`rt-counts/`).
@@ -379,8 +379,9 @@ fn replacements() -> Vec<String> {
         let counted = out.join("rt-counts");
         // A source that reads a ray query's committed hit has those reads behind a branch
         // under `LARP_COMMITTED_GUARD` (its own, or `trace_shadow_rays.hlsli`'s): compiled
-        // with it into `intel/`, the builds an Intel card under Windows takes
-        // (`larp-gpu` `shader_replace::host_build`). Without the define the source is what
+        // with it into `intel/`, the builds a host with the committed guard on takes: an
+        // Intel card under Windows by default, AMD under Windows when `LARP_COMMITTED_GUARD=1`
+        // asks (`larp-gpu` `shader_replace::host_build`). Without the define the source is what
         // it was, and so are the other folders' files.
         let needs_intel = source.contains(INTEL_DEFINE)
             || source.lines().any(|line| {

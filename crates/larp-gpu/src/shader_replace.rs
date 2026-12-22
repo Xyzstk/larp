@@ -175,7 +175,7 @@ struct File {
     /// with `LARP_RT_COUNTS` on ([`rt_counts_wanted`]).
     counted: Option<Box<File>>,
     /// Same program and interface compiled with `LARP_COMMITTED_GUARD` defined (`intel/`),
-    /// for an Intel card under Windows ([`host_build`]); its `wide` is that build for the
+    /// for an Intel or AMD card under Windows ([`host_build`]); its `wide` is that build for the
     /// 2M-slot heap.
     intel: Option<Box<File>>,
 }
@@ -356,25 +356,77 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
         return None;
     }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage)).map(|file| host_build(file, committed_guard()))
+    let key = ReplacementHash::parse(hash)?;
+    files().get(&(key, stage)).and_then(|file| host_build(hash, file, committed_guard()))
+}
+
+/// The replacements whose source reads a ray query's committed hit behind
+/// `LARP_COMMITTED_GUARD` (its own, or `trace_shadow_rays.hlsli`'s), the ones
+/// `apps/larp/build.rs` also compiles into `intel/`. Kept equal to the sources
+/// by `apps/larp/tests/shader_sources.rs`.
+const GUARDED: [&str; 26] = [
+    "002e93a6cc2aa355",
+    "02737aba304c298a",
+    "07c93bfb77fecebb",
+    "0e64f14fae060d04",
+    "1250dc0656b3c091",
+    "17829ac71aab4e8d",
+    "2561af9577c47289",
+    "306e8053bb5c7b83",
+    "32ed072b9f845048",
+    "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b",
+    "3adb6fc86da11a5b",
+    "3d121c93c7f9a057",
+    "559d9f0184e15fe3",
+    "96ccb14ef981fd85",
+    "9ac4b1d124bf5473",
+    "a1b20bc47e3c9597",
+    "a74a0746279f960d",
+    "aeb93e0888250bd3",
+    "afeea48bbb9913ad",
+    "b58eb3ca6ee46427",
+    "be59cd593738e557",
+    "dbdbf36298727135",
+    "f22a76fcb967ee59",
+    "fb515ca95d694c18",
+    "ffd9788ba9fec033",
+];
+
+/// Whether replacement `hash` has reads that need the committed guard on a host
+/// that takes it ([`GUARDED`]).
+pub fn needs_committed_guard(hash: &str) -> bool {
+    GUARDED.binary_search(&hash).is_ok()
+}
+
+/// Every replacement [`needs_committed_guard`] names, sorted (for the source check in
+/// `apps/larp/tests/shader_sources.rs`).
+pub fn committed_guard_hashes() -> &'static [&'static str] {
+    &GUARDED
 }
 
 /// Whether this host takes the replacements' builds with the ray queries' `Committed*`
 /// getters behind a branch: where the translator's own ray queries have them so
-/// (`larp_shader::emit::intel_forms`: an Intel card under Windows, or as
-/// `LARP_COMMITTED_GUARD` asks). Asked at each call: the host is known once its device is.
+/// (`larp_shader::emit::intel_forms`: an Intel card under Windows, or any host
+/// where `LARP_COMMITTED_GUARD` asks, AMD included). Asked at each call: the host is known once its device is.
 fn committed_guard() -> bool {
     larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_COMMITTED_GUARD != 0
 }
 
-/// The build of replacement `file` for this host: its `intel/` build where `guard`
-/// ([`committed_guard`]) and the folder has one (the programs that read a committed hit),
-/// the file itself on every other host and for every other program.
-fn host_build(file: &File, guard: bool) -> &File {
+/// The build of replacement `hash` (`file`) for this host: its `intel/` build where
+/// `guard` ([`committed_guard`]) and the folder has one, the file itself on every other
+/// host and for every other program. With the guard on, a program that needs it
+/// ([`needs_committed_guard`]) and has no `intel/` build in the folder (a partial
+/// install) has none: its unguarded reads hang an AMD card (#6320), and the
+/// translation has the guard.
+fn host_build<'a>(hash: &str, file: &'a File, guard: bool) -> Option<&'a File> {
     match file.intel.as_deref() {
-        Some(intel) if guard => intel,
-        _ => file,
+        Some(intel) if guard => Some(intel),
+        None if guard && needs_committed_guard(hash) => {
+            tracing::debug!(hash, "shader replacement: no guarded build, the translation is used");
+            None
+        }
+        _ => Some(file),
     }
 }
 
@@ -2487,6 +2539,66 @@ mod env_tests {
 }
 
 #[cfg(test)]
+mod host_build_tests {
+    use super::{File, GUARDED, host_build, needs_committed_guard, pick_for_heap};
+
+    fn file(intel: Option<File>, wide: bool) -> File {
+        File {
+            path: std::path::PathBuf::from("x.compute.dxil"),
+            bytes: vec![1],
+            digest_set: false,
+            bindings: Vec::new(),
+            native_16bit: false,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: wide.then(|| Box::new(file(None, false))),
+            od: None,
+            counted: None,
+            intel: intel.map(Box::new),
+        }
+    }
+
+    #[test]
+    fn guarded_list_is_sorted_and_unique() {
+        assert!(GUARDED.windows(2).all(|w| w[0] < w[1]));
+        assert!(needs_committed_guard("3592426e3e9142d8"), "the #6320 shader");
+        assert!(!needs_committed_guard("0123456789abcdef"));
+    }
+
+    /// With the guard on, a program that needs it takes its `intel/` build, or none (the
+    /// translation) when a partial install lacks it, on either heap; an ordinary program
+    /// keeps its file. With the guard off (other hosts, Wine, `LARP_COMMITTED_GUARD=0`)
+    /// every program keeps its plain file.
+    #[test]
+    fn a_missing_guarded_build_falls_back_to_the_translation() {
+        let guarded = GUARDED[0];
+        let plain_only = file(None, true);
+        assert!(host_build(guarded, &plain_only, true).is_none());
+        assert!(std::ptr::eq(host_build(guarded, &plain_only, false).unwrap(), &plain_only));
+        assert!(std::ptr::eq(host_build("0123456789abcdef", &plain_only, true).unwrap(), &plain_only));
+
+        // Both builds at 1M slots; the guarded one lacks its 2M-slot build.
+        let both = file(Some(file(None, false)), true);
+        let taken = host_build(guarded, &both, true).unwrap();
+        assert!(std::ptr::eq(taken, both.intel.as_deref().unwrap()));
+        assert!(pick_for_heap(false, guarded, "compute", taken).is_some());
+        assert!(pick_for_heap(true, guarded, "compute", taken).is_none(), "not the plain wide build");
+        // Guard off: the plain build and its wide one.
+        let plain = host_build(guarded, &both, false).unwrap();
+        assert!(pick_for_heap(true, guarded, "compute", plain).is_some());
+
+        // Complete: the guarded build on both heaps.
+        let complete = file(Some(file(None, true)), true);
+        let taken = host_build(guarded, &complete, true).unwrap();
+        assert!(std::ptr::eq(
+            pick_for_heap(true, guarded, "compute", taken).unwrap(),
+            complete.intel.as_deref().unwrap().wide.as_deref().unwrap()
+        ));
+    }
+}
+
+#[cfg(test)]
 mod entry_identity_tests {
     use super::{File, Interface, View, entry_identity, file_identity, hash_native_shaders};
 
@@ -2582,7 +2694,7 @@ mod entry_identity_tests {
         mod_counted.counted.as_mut().unwrap().wide = Some(Box::new(empty()));
         assert_ne!(file_identity(&mod_counted), counted);
 
-        // The `intel/` build an Intel card under Windows takes is part of the identity too.
+        // The `intel/` build an Intel or AMD card under Windows takes is part of the identity too.
         let mut mod_intel = empty();
         mod_intel.intel = Some(Box::new(empty()));
         let intel = file_identity(&mod_intel);
