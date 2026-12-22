@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Made-up control-data input contexts for the tests and the README's first run (no file of
+     the title). 0xF5A638B9 = OnFoot, 0x0F1B373C = GameMenu, 0xD9D0E1C0 = INPUT_JUMP,
+     0x26F008F6 = INPUT_OTHER, 0xD2F370DF = INPUT_CANCEL. -->
+<hash_BC2A7828>
+ <hash_1E20D9E1>
+  <Item>
+   <hash_ACEC22BE value="0xF5A638B9" />
+   <hash_216B8348 value="0x00000000" />
+   <hash_18526E8A><Item value="0xD9D0E1C0" /><Item value="0x26F008F6" /></hash_18526E8A>
+   <hash_600B2A99><Item value="0xD2F370DF" /></hash_600B2A99>
+   <hash_0E151B2C><Item value="0x26F008F6" /></hash_0E151B2C>
+   <hash_273C25C4><Item value="0x11111111" /></hash_273C25C4>
+  </Item>
+  <Item>
+   <hash_ACEC22BE value="0x22222222" />
+   <hash_216B8348 value="0x00000000" />
+   <hash_18526E8A><Item value="0x26F008F6" /></hash_18526E8A>
+  </Item>
+  <Item>
+   <hash_ACEC22BE value="0x33333333" />
+   <hash_216B8348 value="0x0F1B373C" />
+  </Item>
+  <Item>
+   <hash_ACEC22BE value="0x5DA5A7EB" />
+   <hash_216B8348 value="0x00000000" />
+   <hash_18526E8A><Item value="0xD9D0E1C0" /></hash_18526E8A>
+  </Item>
+ </hash_1E20D9E1>
+</hash_BC2A7828>

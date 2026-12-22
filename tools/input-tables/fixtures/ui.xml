@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Made-up UI input-context collection for the tests and the README's first run. -->
+<rage__fwuiInputContextCollection>
+ <Resources>
+  <Item type="uiSimpleMenuInputContext"><ID>SHOP</ID><ActionContext>ShopMenu</ActionContext></Item>
+  <Item type="uiSimpleMenuInputContext"><ID>MAP</ID><ActionContext>Map</ActionContext></Item>
+  <Item type="uiBaseInputContext"><ID>HUD</ID><ActionContext>HudThing</ActionContext></Item>
+  <Item type="uiSimpleMenuInputContext"><ID>MIXED</ID><ActionContext>Mixed</ActionContext></Item>
+  <Item type="uiBaseInputContext"><ID>MIXED2</ID><ActionContext>Mixed</ActionContext></Item>
+  <Item type="uiBaseInputContext"><ID>NONE</ID></Item>
+ </Resources>
+</rage__fwuiInputContextCollection>

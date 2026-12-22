@@ -1,0 +1,3 @@
+# a key table
+OnFoot	INPUT_JUMP	KEY_SPACE
+OnFoot	INPUT_CANCEL:UP	KEY_ESCAPE
