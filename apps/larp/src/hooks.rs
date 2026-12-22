@@ -3279,6 +3279,7 @@ pub fn own_upscaler_sizes(base: usize, mode: &larp_game::hooks::UpscalerMode) ->
         }
     }
     OWN_BOTH.store(true, Ordering::Release);
+    larp_hle::dlss::own_sizes_placed();
     true
 }
 
@@ -4241,7 +4242,8 @@ mod own_upscaler_size_tests {
     /// With the upscaler off and the render scale at 1/1, the title read address 0xc at
     /// title+0xbfb84c on every start (build 1.0.2.1). The title's own sizes are kept: the
     /// detours are not placed (at base 0, placing would read the image's code there) and no size
-    /// of ours replaces the title's, whatever scale is asked.
+    /// of ours replaces the title's, whatever scale is asked. Nor is a frame reset asked for the
+    /// scale: that reset alone, at the first frame, still ended every start of a player's.
     #[test]
     fn the_titles_own_sizes_are_kept_whatever_the_render_scale() {
         let mode = larp_game::hooks::hooks(RETAIL_BUILD)
@@ -4250,7 +4252,9 @@ mod own_upscaler_size_tests {
         assert!(!own_upscaler_sizes(0, &mode));
         larp_hle::dlss::ask_own_scale(Some((1, 1)));
         let kept = own_sizes_if_both(2560, 1440);
+        let reset = larp_hle::dlss::own_scale_pending(larp_hle::dlss::OWN);
         larp_hle::dlss::ask_own_scale(None);
         assert_eq!(kept, None);
+        assert!(!reset, "a frame reset asked for a scale nothing reads");
     }
 }

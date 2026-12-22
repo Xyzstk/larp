@@ -271,8 +271,7 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    let scale_waits = own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
-    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || scale_waits) {
+    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || own_scale_pending(upscaler_of(taken))) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -351,15 +350,34 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
 /// [`OWN_SCALE`] as the title's last frame reset took it.
 static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// The title's own upscaler takes its sizes from [`own_sizes`]
+/// ([`own_sizes_placed`]).
+static OWN_PLACED: AtomicBool = AtomicBool::new(false);
+
+/// The detours that give the title's own upscaler the sizes of
+/// [`own_sizes`] are placed (`apps/larp`): from here on a render scale asked
+/// for it is taken by a frame reset.
+pub fn own_sizes_placed() {
+    OWN_PLACED.store(true, Relaxed);
+}
+
+/// Whether a frame reset is due for the render scale asked of the title's
+/// own upscaler, `upscaler` answering ([`own_scale_waits`]).
+pub fn own_scale_pending(upscaler: u32) -> bool {
+    own_scale_waits(OWN_PLACED.load(Relaxed), upscaler, OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed))
+}
 
 /// Whether the title's own upscaler, answering, still has its sizes from
 /// another render scale than the settings ask: its frame reset is then
 /// asked for ([`render_frame_begins`]). The title's settings manager asks
 /// for one only when the value in its block changes, and the console
 /// default leaves the block as it was (1/1 to the console default changes
-/// nothing there).
-fn own_scale_waits(upscaler: u32, scale: u64, taken: u64) -> bool {
-    upscaler == OWN && scale != taken
+/// nothing there). Never while the sizes are the title's own (not
+/// `placed`): a reset would change nothing, and a scale kept in the
+/// settings would ask for it at the first frame of every start, where the
+/// title reads through a null pointer.
+fn own_scale_waits(placed: bool, upscaler: u32, scale: u64, taken: u64) -> bool {
+    placed && upscaler == OWN && scale != taken
 }
 
 /// Asks for a render size of `numerator / denominator` of the output size
@@ -398,11 +416,17 @@ mod own_scale_tests {
     #[test]
     fn a_scale_change_the_block_does_not_show_still_resets_the_frame() {
         // 1/1 to the console default: the title's block holds 1/1 both ways.
-        assert!(own_scale_waits(OWN, 0, packed(1, 1)));
-        assert!(own_scale_waits(OWN, packed(1, 1), 0));
-        assert!(!own_scale_waits(OWN, packed(1, 1), packed(1, 1)));
+        assert!(own_scale_waits(true, OWN, 0, packed(1, 1)));
+        assert!(own_scale_waits(true, OWN, packed(1, 1), 0));
+        assert!(!own_scale_waits(true, OWN, packed(1, 1), packed(1, 1)));
         // DLSS or FSR answering: the own upscaler's scale is not used.
-        assert!(!own_scale_waits(DLSS, packed(1, 1), 0));
+        assert!(!own_scale_waits(true, DLSS, packed(1, 1), 0));
+    }
+
+    #[test]
+    fn a_scale_the_title_does_not_read_asks_for_no_reset() {
+        assert!(!own_scale_waits(false, OWN, packed(1, 1), 0));
+        assert!(!own_scale_waits(false, OWN, 0, packed(1, 1)));
     }
 
     fn packed(n: u64, d: u64) -> u64 {
