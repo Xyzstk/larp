@@ -179,6 +179,9 @@ pub struct App {
     pub bin_hook: Option<mods::BinHook>,
     pub mods_tab: ModsTab,
     pub achievements: Vec<achievements::Achievement>,
+    /// Why no achievement has a name, when none has. Worked out when they are loaded:
+    /// it reads the pack, and the page is drawn many times a second.
+    pub achievement_names: Option<String>,
     pub backups: Vec<saves::Backup>,
     pub backup_label: String,
     pub update: Option<update::UpdateInfo>,
@@ -299,6 +302,7 @@ impl App {
             bin_hook: None,
             mods_tab: ModsTab::Installed,
             achievements: Vec::new(),
+            achievement_names: None,
             backups: Vec::new(),
             backup_label: String::new(),
             update: None,
@@ -419,6 +423,15 @@ impl App {
         releases::flavors_for(self.os, self.vendor())
     }
 
+    fn load_achievements(&mut self, data: &Path) {
+        let pack = self.cfg.achievements_pack.as_str();
+        self.achievements =
+            achievements::load(data, (!pack.is_empty()).then(|| Path::new(pack)));
+        let nameless =
+            !self.achievements.is_empty() && self.achievements.iter().all(|a| a.name.is_none());
+        self.achievement_names = nameless.then(|| achievements::missing_names(pack));
+    }
+
     /// Re-reads everything that lives in files: LARP's settings, mods, achievements, backups.
     pub fn reload_files(&mut self) {
         let root = self.larp_root();
@@ -470,9 +483,7 @@ impl App {
         self.mod_folders = mods::Folders::of(&root, at.profile_mods.clone());
         self.mods = mods::list_all(&self.mod_folders);
         self.bin_hook = mods::bin_hook(&root);
-        let pack = (!self.cfg.achievements_pack.is_empty())
-            .then(|| PathBuf::from(&self.cfg.achievements_pack));
-        self.achievements = achievements::load(&at.data, pack.as_deref());
+        self.load_achievements(&at.data);
         self.backups = saves::list(&self.dirs.save_backups());
         self.edits.clear();
     }
@@ -951,11 +962,8 @@ impl App {
                 format!("The game ended with code {code}. {REPORT}"),
             );
         }
-        self.achievements = achievements::load(
-            &self.data_dir(),
-            (!self.cfg.achievements_pack.is_empty())
-                .then(|| Path::new(&self.cfg.achievements_pack)),
-        );
+        let data = self.data_dir();
+        self.load_achievements(&data);
     }
 
     // ---------------------------------------------------------------- releases

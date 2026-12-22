@@ -5,6 +5,7 @@
 
 use super::timefmt;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::path::Path;
 
 /// One frame report line of play.log.
@@ -33,6 +34,28 @@ pub fn parse_frame_report(line: &str) -> Option<FrameReport> {
     })
 }
 
+/// `line` without the colour codes (`ESC [ ... m`) LARP writes between the parts of its
+/// log lines.
+fn without_colours(line: &str) -> Cow<'_, str> {
+    if !line.contains('\u{1b}') {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("\u{1b}[") {
+        out.push_str(&rest[..at]);
+        let code = &rest[at + 2..];
+        // The code ends at its first letter; one cut off takes the rest of the line.
+        rest = code
+            .find(|c: char| !c.is_ascii_digit() && c != ';')
+            .map_or("", |end| {
+                &code[end + code[end..].chars().next().map_or(0, char::len_utf8)..]
+            });
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LogSummary {
     /// Mean FPS over reports that are in the 3D scene.
@@ -54,6 +77,7 @@ pub fn summarize_log(text: &str) -> LogSummary {
     let (mut first, mut last) = (None, None);
     let (mut sum, mut low) = (0.0f64, f32::MAX);
     for line in text.lines() {
+        let line = &*without_colours(line);
         if s.build.is_none() {
             if let Some(b) = line
                 .strip_prefix("larp ")
@@ -241,6 +265,25 @@ os             Windows 10.0 build 26100\n\
             (empty.average_fps, empty.seconds, empty.reports),
             (None, 0, 0)
         );
+    }
+
+    #[test]
+    fn reads_a_log_with_colour_codes() {
+        // As larp.exe writes them, on Windows and on Linux alike.
+        let coloured = LOG
+            .lines()
+            .map(|l| match l.split_once("  INFO larp_gpu::host: ") {
+                Some((time, rest)) => format!(
+                    "\u{1b}[2m{time}\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m \u{1b}[2mlarp_gpu::host\u{1b}[0m\u{1b}[2m:\u{1b}[0m {rest}\n"
+                ),
+                None => format!("{l}\n"),
+            })
+            .collect::<String>();
+        assert_ne!(coloured, LOG);
+        assert_eq!(summarize_log(&coloured), summarize_log(LOG));
+        assert_eq!(without_colours("plain"), "plain");
+        assert_eq!(without_colours("a\u{1b}[2"), "a");
+        assert_eq!(without_colours("a\u{1b}[1;31mé\u{1b}[0m"), "aé");
     }
 
     #[test]

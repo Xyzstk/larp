@@ -86,7 +86,7 @@ fn text_row(
     text: &mut String,
 ) -> bool {
     w::field(ui, p, label, "", help, "", |ui, id| {
-        ui.add(w::edit(text, CONTROL_WIDTH).hint_text(hint))
+        ui.add(w::edit(text, CONTROL_WIDTH).hint_text(w::hint(p, hint)))
             .labelled_by(id)
             .lost_focus()
     })
@@ -134,7 +134,11 @@ fn setting_row(ui: &mut Ui, app: &mut App, p: &Palette, setting: &'static Settin
                             }
                             for (value, text) in options {
                                 if ui
-                                    .selectable_label(current.as_deref() == Some(*value), *text)
+                                    .selectable_label(
+                                        current.as_deref().map(|v| setting.full_name(v))
+                                            == Some(*value),
+                                        *text,
+                                    )
                                     .clicked()
                                 {
                                     pick = Some(Some(*value));
@@ -154,7 +158,7 @@ fn setting_row(ui: &mut Ui, app: &mut App, p: &Palette, setting: &'static Settin
                             .entry(setting.key)
                             .or_insert_with(|| current.clone().unwrap_or_default());
                         let edit = ui
-                            .add(w::edit(text, CONTROL_WIDTH - 148.0).hint_text(hint))
+                            .add(w::edit(text, CONTROL_WIDTH - 148.0).hint_text(w::hint(p, hint)))
                             .labelled_by(label);
                         let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         let value = text.trim().to_owned();

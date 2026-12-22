@@ -361,6 +361,39 @@ fn every_control_on_every_page_has_a_name() {
 }
 
 #[test]
+fn the_achievements_page_says_why_there_are_no_names() {
+    let pack = scratch("ui-pack").join("pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    let file = pack.join("achievements.json");
+    let mut h = harness(demo_app("ui-ach"), [1400.0, 800.0]);
+    h.state_mut().app.page = Page::Achievements;
+    h.run_steps(3);
+    assert!(has(&h, "Names not installed"));
+
+    // The pack chosen, with the file missing, damaged and good in turn.
+    h.state_mut().app.cfg.achievements_pack = pack.to_string_lossy().into_owned();
+    h.state_mut().app.reload_files();
+    let why = |h: &Harness<'_, Shell>| h.state().app.achievement_names.clone();
+    assert!(why(&h).unwrap().contains("has no achievements.json"));
+    std::fs::write(&file, "[1,").unwrap();
+    // Drawing alone does not read the pack again.
+    h.run_steps(3);
+    assert!(why(&h).unwrap().contains("has no achievements.json"));
+    h.state_mut().app.reload_files();
+    assert!(why(&h).unwrap().contains("cannot be used"));
+    std::fs::write(&file, r#"{"achievements":[{"id":1,"name":"First Steps"}]}"#).unwrap();
+    h.state_mut().app.reload_files();
+    h.run_steps(3);
+    assert_eq!(why(&h), None);
+    assert!(!has(&h, "Names not installed") && has(&h, "First Steps"));
+
+    // Without the pack the note is back.
+    h.state_mut().app.cfg.achievements_pack.clear();
+    h.state_mut().app.reload_files();
+    assert!(why(&h).unwrap().contains("choose a folder"));
+}
+
+#[test]
 fn pages_survive_large_text_and_a_small_window() {
     let mut h = harness(demo_app("ui-scale"), [860.0, 560.0]);
     for scale in [0.8, 1.0, 2.0] {

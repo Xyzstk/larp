@@ -4,7 +4,7 @@
 
 use eframe::egui;
 use larpcity_launcher::core::config::{AppDirs, Theme};
-use larpcity_launcher::core::{gpu, net::Net};
+use larpcity_launcher::core::{gpu, net::Net, sysinfo};
 use larpcity_launcher::ui::app::{Action, ModsTab, Page};
 use larpcity_launcher::ui::{App, Shell, widgets};
 use std::path::PathBuf;
@@ -332,14 +332,14 @@ fn main() -> eframe::Result {
             .iter()
             .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
         if let Some(problem) =
-            larpcity_launcher::core::sysinfo::missing_window_library(wayland, &library_loads)
+            sysinfo::missing_window_library(wayland, &library_loads)
         {
             eprintln!("{problem}");
             larpcity_launcher::core::links::show_error(&problem);
             std::process::exit(1);
         }
     }
-    eframe::run_native(
+    let shown = eframe::run_native(
         larpcity_launcher::APP_NAME,
         options,
         Box::new(move |cc| {
@@ -351,7 +351,21 @@ fn main() -> eframe::Result {
                 measure,
             }))
         }),
-    )
+    );
+    // Without a window there is nowhere else to say why.
+    let problem = match &shown {
+        Err(eframe::Error::NoGlutinConfigs(..)) => Some(sysinfo::NO_OPENGL.to_string()),
+        Err(error @ (eframe::Error::Glutin(_) | eframe::Error::OpenGL(_))) => {
+            Some(sysinfo::opengl_failed(&error.to_string()))
+        }
+        _ => None,
+    };
+    if let Some(problem) = problem {
+        eprintln!("{problem}");
+        #[cfg(unix)]
+        larpcity_launcher::core::links::show_error(&problem);
+    }
+    shown
 }
 
 /// Whether the system can load the library of this file name.

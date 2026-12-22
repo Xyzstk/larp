@@ -360,6 +360,14 @@ pub fn edit(text: &mut String, width: f32) -> egui::TextEdit<'_> {
         .desired_width(width - 16.0)
 }
 
+/// The grey text of an empty field: in italics, so that it is
+/// not taken for a value that cannot be erased.
+pub fn hint(p: &Palette, example: &str) -> RichText {
+    RichText::new(example)
+        .italics()
+        .color(p.text_muted)
+}
+
 /// Width of the label column of the settings grid.
 pub const LABEL_COLUMN: f32 = 280.0;
 /// Width of drop-downs and text fields in the control column.

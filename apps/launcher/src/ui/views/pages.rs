@@ -309,6 +309,14 @@ pub fn achievements(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
         }
     });
     ui.add_space(8.0);
+    if let Some(why) = &app.achievement_names {
+        w::card(ui, p, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(theme::strong("Names not installed"));
+            w::muted(ui, p, why.as_str());
+        });
+        ui.add_space(8.0);
+    }
     for a in &app.achievements {
         w::card(ui, p, |ui| {
             // One row of fixed height: everything in it is centred on the same line.

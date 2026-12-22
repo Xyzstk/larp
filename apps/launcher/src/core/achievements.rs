@@ -111,6 +111,23 @@ pub fn load(data_dir: &Path, pack_dir: Option<&Path>) -> Vec<Achievement> {
     out.into_values().collect()
 }
 
+/// Why every achievement shows as a number, and what to do about it. `pack` is the
+/// chosen pack folder, empty for none.
+pub fn missing_names(pack: &str) -> String {
+    const FORMAT: &str = r#"The file looks like this: {"achievements":[{"id":1,"name":"...","description":"...","icon":"1.png"}]}, with the icons beside it."#;
+    if pack.is_empty() {
+        return format!("LARP records only a number and a percentage for each achievement. To see names and pictures, choose a folder that has an achievements.json. {FORMAT}");
+    }
+    let file = Path::new(pack).join("achievements.json");
+    match std::fs::read_to_string(&file) {
+        Err(_) => format!("The chosen folder has no achievements.json that can be read. {FORMAT}"),
+        Ok(text) => match serde_json::from_str::<Pack>(&text) {
+            Err(e) => format!("achievements.json in the chosen folder cannot be used: {e}. {FORMAT}"),
+            Ok(_) => "achievements.json in the chosen folder has no names for these achievements.".to_owned(),
+        },
+    }
+}
+
 /// `(unlocked, total)`.
 pub fn summary(list: &[Achievement]) -> (usize, usize) {
     (list.iter().filter(|a| a.unlocked()).count(), list.len())
@@ -119,6 +136,19 @@ pub fn summary(list: &[Achievement]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_why_there_are_no_names() {
+        assert!(missing_names("").contains("choose a folder"));
+        let dir = crate::core::ziputil::temp_dir("ach-names");
+        let said = || missing_names(&dir.to_string_lossy());
+        assert!(said().contains("has no achievements.json"), "{}", said());
+        std::fs::write(dir.join("achievements.json"), "[1,").unwrap();
+        assert!(said().contains("cannot be used"), "{}", said());
+        std::fs::write(dir.join("achievements.json"), r#"{"achievements":[]}"#).unwrap();
+        assert!(said().contains("has no names"), "{}", said());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reads_larps_progress_file() {

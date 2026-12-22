@@ -109,6 +109,21 @@ pub fn report(sys: &SystemInfo, gpu: &GpuInfo, build_line: &str, profile: &str) 
     out
 }
 
+/// What to tell the player when no OpenGL driver can draw the launcher's window.
+pub const NO_OPENGL: &str = if cfg!(windows) {
+    "The launcher cannot open its window: Windows offers no usable OpenGL driver. Install the newest driver from your graphics card's maker, then start the launcher again. LARP itself does not need the launcher: its own start files work without it."
+} else {
+    "The launcher cannot open its window: no usable OpenGL driver was found. On NixOS, start it through nix-ld or steam-run, so that it finds the system's graphics driver; elsewhere, install your card's OpenGL driver (Mesa or NVIDIA). LARP itself does not need the launcher: run.sh starts the game without it."
+};
+
+/// What to tell the player when OpenGL is there but failed with `error`.
+pub fn opengl_failed(error: &str) -> String {
+    let start = if cfg!(windows) { "its own start files work" } else { "run.sh starts the game" };
+    format!(
+        "The launcher cannot open its window: OpenGL failed to start ({error}). LARP itself does not need the launcher: {start} without it."
+    )
+}
+
 /// Linux on X11: the window library ends the program without a word when
 /// `libxkbcommon-x11` cannot be loaded. `loads` says whether a library of a given
 /// file name can be. The answer is what to tell the player, or `None` when the
@@ -128,6 +143,14 @@ pub fn missing_window_library(wayland: bool, loads: &dyn Fn(&str) -> bool) -> Op
 mod tests {
     use super::*;
     use crate::core::gpu::{Adapter, Vendor};
+
+    #[test]
+    fn a_failed_opengl_start_names_the_error_and_blames_no_driver() {
+        let said = opengl_failed("the context is lost");
+        assert!(said.contains("(the context is lost)"), "{said}");
+        assert!(!said.contains("driver"), "{said}");
+        assert!(NO_OPENGL.contains("driver"));
+    }
 
     #[test]
     fn a_missing_window_library_is_said_before_the_window_is_opened() {
