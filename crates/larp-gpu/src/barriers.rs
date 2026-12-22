@@ -1018,6 +1018,9 @@ fn layout_name(layout: u32) -> String {
     if layout == u32::MAX { "UNDEFINED".to_owned() } else { layout.to_string() }
 }
 
+/// The number of distinct copies to scan before indexing a wide title call.
+const TEXTURE_COPY_LINEAR_LIMIT: usize = 64;
+
 /// What a title call states, read.
 #[derive(Default)]
 pub(crate) struct Read {
@@ -1048,6 +1051,9 @@ pub(crate) struct Read {
     textures: Vec<Texture>,
     repairs: Vec<(usize, Texture)>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    // Only populated for a wide call. The keys are identities of Arcs in
+    // copies, which owns them and determines their first-occurrence order.
+    copy_indices: crate::host::FastMap<usize, usize>,
     /// Per texture barrier: its copy, whether the title may write it in
     /// the new layout (or the layer gives it zeros there), and whether a
     /// later list must start a new scope before naming it again
@@ -1096,7 +1102,7 @@ fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.textures.clear();
-    read.copies.clear();
+    read.clear_copies();
     read.repairs.clear();
     read.says.clear();
     read.twins.clear();
@@ -1272,6 +1278,49 @@ impl Read {
         self.kept.truncate(write);
     }
 
+    #[inline]
+    fn copy_index(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> usize {
+        let next = self.copies.len();
+        if next >= TEXTURE_COPY_LINEAR_LIMIT {
+            return self.indexed_copy(copy, next);
+        }
+        if let Some(at) = self.copies.iter().position(|held| std::sync::Arc::ptr_eq(held, copy)) {
+            return at;
+        }
+        self.copies.push(copy.clone());
+        next
+    }
+
+    #[inline(never)]
+    fn indexed_copy(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>, next: usize) -> usize {
+        use std::{collections::hash_map::Entry, sync::Arc};
+
+        if self.copy_indices.is_empty() {
+            self.copy_indices.extend(
+                self.copies.iter().enumerate().map(|(at, held)| (Arc::as_ptr(held) as usize, at)),
+            );
+        }
+        match self.copy_indices.entry(Arc::as_ptr(copy) as usize) {
+            Entry::Occupied(at) => *at.get(),
+            Entry::Vacant(at) => {
+                at.insert(next);
+                self.copies.push(copy.clone());
+                next
+            }
+        }
+    }
+
+    fn clear_copies(&mut self) {
+        use crate::host::Reuse;
+
+        // A single call can contain many groups. Release oversized tables
+        // and avoid clearing an already empty table on small calls.
+        if !self.copy_indices.is_empty() {
+            self.copy_indices.reuse();
+        }
+        self.copies.clear();
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1290,13 +1339,7 @@ impl Read {
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
         let (after, terminal) = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy.clone());
-                self.copies.len() - 1
-            }
-        };
+        let at = self.copy_index(&copy);
         if let Some(twin) = twin {
             // The twin has its own transitions around the generated copy. A
             // global barrier cannot express a depth-to-colour layout change.
@@ -2698,7 +2741,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         list.after_full_barrier.store(full, std::sync::atomic::Ordering::Relaxed);
         // (The list holds the textures from here: `HostList::stated_batch`.)
         read.textures.clear();
-        read.copies.clear();
+        read.clear_copies();
         read.twins.clear();
         read.orders_indirect
     })
@@ -6636,6 +6679,98 @@ mod tests {
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE2D, true), Some(RtvKind::Texture2DArray));
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE3D, true), Some(RtvKind::Texture3D));
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_BUFFER, false), None);
+    }
+
+    #[test]
+    fn texture_copy_indices_release_oversized_storage() {
+        let mut read = Read::default();
+        let entries = crate::host::KEEP_BYTES / std::mem::size_of::<(usize, usize)>() + 1;
+        read.copy_indices.reserve(entries);
+        read.copy_indices.insert(1, 0);
+        read.clear_copies();
+        assert_eq!(read.copy_indices.capacity(), 0);
+    }
+
+    #[test]
+    fn texture_copy_indices_keep_first_occurrence_across_promotion_and_clear() {
+        use crate::resource::copyback_tests::host_texture;
+        use std::sync::Arc;
+
+        let copies: Vec<_> = (0..TEXTURE_COPY_LINEAR_LIMIT + 1).map(|_| host_texture()).collect();
+        let mut read = Read::default();
+        let (small, extra) = copies.split_at(TEXTURE_COPY_LINEAR_LIMIT);
+        for (at, copy) in small.iter().enumerate() {
+            assert_eq!(read.copy_index(copy), at);
+        }
+        assert!(read.copy_indices.is_empty());
+        let same_texture = small[3].clone();
+        assert_eq!(read.copy_index(&same_texture), 3);
+        assert_eq!(read.copy_index(&extra[0]), small.len());
+        for (at, copy) in copies.iter().enumerate().rev() {
+            assert_eq!(read.copy_index(copy), at);
+            assert!(Arc::ptr_eq(&read.copies[at], copy));
+        }
+        assert_eq!(read.copies.len(), copies.len());
+        assert_eq!(read.copy_indices.len(), copies.len());
+        let capacity = read.copy_indices.capacity();
+
+        read.clear_copies();
+        assert!(read.copy_indices.is_empty());
+        assert!(read.copies.is_empty());
+        assert_eq!(read.copy_indices.capacity(), capacity);
+        assert_eq!(read.copy_index(&extra[0]), 0);
+        assert_eq!(read.copy_index(&small[3]), 1);
+        assert!(read.copy_indices.is_empty());
+        read.clear_copies();
+
+        for (at, copy) in copies.iter().rev().enumerate() {
+            assert_eq!(read.copy_index(copy), at);
+        }
+        assert_eq!(read.copy_index(&extra[0]), 0);
+        assert_eq!(read.copy_index(&small[0]), copies.len() - 1);
+        assert_eq!(read.copy_indices.capacity(), capacity);
+    }
+
+    /// cargo test -p larp-gpu --lib --release texture_copy_index_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "CPU microbenchmark"]
+    fn texture_copy_index_cost() {
+        use crate::resource::copyback_tests::host_texture;
+        use std::{hint::black_box, time::Instant};
+
+        const REPEATS: usize = 2000;
+        let copies: Vec<_> = (0..MOST_RECORDS).map(|_| host_texture()).collect();
+        let mut read = Read::default();
+        for n in [8, 64, 128, 256, copies.len(), 8] {
+            let copies = &copies[..n];
+            for repeats in [false, true] {
+                let run = |read: &mut Read| {
+                    for copy in black_box(copies) {
+                        black_box(read.copy_index(copy));
+                    }
+                    if repeats {
+                        for copy in black_box(copies).iter().rev() {
+                            black_box(read.copy_index(copy));
+                        }
+                    }
+                    read.clear_copies();
+                };
+                for _ in 0..100 {
+                    run(&mut read);
+                }
+                let mut samples = [0; 7];
+                for sample in &mut samples {
+                    let start = Instant::now();
+                    for _ in 0..REPEATS {
+                        run(&mut read);
+                    }
+                    *sample = start.elapsed().as_nanos();
+                }
+                samples.sort_unstable();
+                let per_call = samples[3] as f64 / REPEATS as f64;
+                eprintln!("{n} distinct textures, repeat={repeats}, median {per_call:.1} ns per call");
+            }
+        }
     }
 
     #[test]
