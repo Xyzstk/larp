@@ -1339,6 +1339,8 @@ impl Read {
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
         let (after, terminal) = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
+        // Title resources each own their host copy; layer-owned textures returned
+        // above. Distinct resources cannot alias a copy on this path.
         let at = self.copy_index(&copy);
         if let Some(twin) = twin {
             // The twin has its own transitions around the generated copy. A
@@ -3468,17 +3470,84 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    title_transitions(
+        list,
+        &[Transition {
+            resource,
+            subresource,
+            before,
+            after,
+        }],
+    );
+}
+
+/// Records a legacy texture transition from `before` to `after`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transition {
+    pub(crate) resource: usize,
+    pub(crate) subresource: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+}
+
+/// Records title texture transitions in input order, batching only
+/// transitions that can safely share an enhanced-barrier call. Each run
+/// contains at most one transition per resource and respects the API record
+/// limit.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
+    if transitions.is_empty() {
+        return;
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<TextureRecord>, crate::host::FastSet<usize>)> =
+            Default::default();
+    }
+    SCRATCH.with_borrow_mut(|(records, seen)| {
+        for run in transition_runs(transitions, seen) {
+            records.clear();
+            records.extend(run.iter().map(|t| TextureRecord {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                layout: [state_layout(t.before), state_layout(t.after)],
+                resource: t.resource,
+                sub: [t.subresource, 0, 0, 0, 0, 0],
+                flags: 0,
+                _pad: 0,
+            }));
+            let group = Group {
+                kind: GROUP_TEXTURE,
+                count: records.len() as u32,
+                records: records.as_ptr().cast(),
+            };
+            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        }
+    });
+}
+
+/// Splits before a repeated resource or the enhanced-barrier record limit.
+/// Entries in one enhanced-barrier call are unordered, so a resource can
+/// occur only once in each run.
+/// Host-copy lookup promotes to an Arc-identity map after 64 distinct copies,
+/// so the full API record limit does not cause a quadratic lookup.
+fn transition_runs<'a>(
+    transitions: &'a [Transition],
+    seen: &'a mut crate::host::FastSet<usize>,
+) -> impl Iterator<Item = &'a [Transition]> + 'a {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        if start == transitions.len() {
+            return None;
+        }
+        seen.clear();
+        let limit = (start + MOST_RECORDS as usize).min(transitions.len());
+        let mut end = start;
+        while end < limit && seen.insert(transitions[end].resource) {
+            end += 1;
+        }
+        let run = &transitions[start..end];
+        start = end;
+        Some(run)
+    })
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -6780,5 +6849,44 @@ mod tests {
         assert_eq!(order.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
         assert_eq!(order.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
         assert!(Wait::after_compute("577248728544d74b").is_none());
+    }
+
+    fn transition_for_batch_test(resource: usize) -> Transition {
+        Transition {
+            resource,
+            subresource: u32::MAX,
+            before: 0,
+            after: 0x80,
+        }
+    }
+
+    #[test]
+    fn transition_runs_split_before_repeated_resources() {
+        let all = [
+            transition_for_batch_test(1),
+            transition_for_batch_test(2),
+            transition_for_batch_test(1),
+            transition_for_batch_test(3),
+            transition_for_batch_test(2),
+        ];
+        let mut seen = crate::host::FastSet::default();
+        let runs: Vec<&[Transition]> = transition_runs(&all, &mut seen).collect();
+        assert_eq!(runs, vec![&all[..2], &all[2..]]);
+    }
+
+    #[test]
+    fn transition_runs_split_only_at_record_limit() {
+        let all: Vec<Transition> = (0..MOST_RECORDS as usize + 5)
+            .map(transition_for_batch_test)
+            .collect();
+        let mut seen = crate::host::FastSet::default();
+        let runs: Vec<usize> = transition_runs(&all, &mut seen).map(<[Transition]>::len).collect();
+        assert_eq!(runs, vec![MOST_RECORDS as usize, 5]);
+    }
+
+    #[test]
+    fn transition_runs_are_empty_without_transitions() {
+        let mut seen = crate::host::FastSet::default();
+        assert_eq!(transition_runs(&[], &mut seen).count(), 0);
     }
 }
