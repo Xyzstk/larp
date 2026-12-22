@@ -159,6 +159,7 @@ fn generation_slot(path: &Path) -> usize {
 #[derive(Debug)]
 struct CacheInner {
     root: PathBuf,
+    persist: bool,
     pending: Arc<Mutex<Pending>>,
     generations: Arc<Generations>,
     writer: OnceLock<Option<SyncSender<WriteJob>>>,
@@ -177,6 +178,7 @@ impl CacheInner {
         let generations = generations_for(&root);
         Self {
             root,
+            persist: false,
             pending: Arc::default(),
             generations,
             writer: OnceLock::new(),
@@ -197,12 +199,20 @@ pub struct Cache {
 impl Cache {
     /// Opens (creating) a cache at `root`. Refuses locations inside the repo.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
+        Self::open_with_mode(root.into(), false)
+    }
+
+    /// A framed cache whose new entries are synchronously and atomically published.
+    pub fn open_persisted(root: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with_mode(root.into(), true)
+    }
+
+    fn open_with_mode(root: PathBuf, persist: bool) -> Result<Self> {
         larp_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache {
-            inner: Arc::new(CacheInner::new(root)),
-        })
+        let mut inner = CacheInner::new(root);
+        inner.persist = persist;
+        Ok(Self { inner: Arc::new(inner) })
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -323,12 +333,26 @@ impl Cache {
         decode: impl Fn(&[u8]) -> Option<T>,
         convert: impl FnOnce() -> Result<(T, Vec<u8>)>,
     ) -> Result<(T, bool)> {
+        self.get_or_insert_framed(key, decode, convert, self.inner.persist)
+    }
+
+    fn get_or_insert_framed<T>(
+        &self,
+        key: &CacheKey,
+        decode: impl Fn(&[u8]) -> Option<T>,
+        convert: impl FnOnce() -> Result<(T, Vec<u8>)>,
+        persist: bool,
+    ) -> Result<(T, bool)> {
         let path = self.path_for(key);
+        if persist {
+            validate_persisted_path(&path)?;
+        }
         let slot = generation_slot(&path);
         let try_pending = || {
             let (entry, generation) = {
                 let pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-                let entry = pending.entries.get(&path).cloned();
+                // A pending hit is not yet a durable hit for an offline caller.
+                let entry = if persist { None } else { pending.entries.get(&path).cloned() };
                 // Acquire: pairs with the Release fetch_add in `spawn_writer`,
                 // ensuring a bumped generation observes the completed disk write.
                 let generation = self.inner.generations.0[slot].load(Ordering::Acquire);
@@ -385,7 +409,14 @@ impl Cache {
         };
         let (value, output) = convert()?;
 
-        self.enqueue_write(path.clone(), output, replace);
+        if persist {
+            // A raced-in nonempty file is not proof of a valid persisted entry.
+            // Replace it with the synced bytes this caller just converted.
+            write_entry(&path, &output, true, true)?;
+            self.inner.generations.0[slot].fetch_add(1, Ordering::Release);
+        } else {
+            self.enqueue_write(path.clone(), output, replace);
+        }
         Ok((value, false))
     }
 
@@ -496,7 +527,7 @@ fn spawn_writer(inner: &CacheInner) -> Option<SyncSender<WriteJob>> {
         for job in rx {
             match job {
                 WriteJob::Entry { path, bytes, replace } => {
-                    if let Err(e) = write_entry(&path, &bytes, replace) {
+                    if let Err(e) = write_entry(&path, &bytes, replace, false) {
                         tracing::warn!(error = %e, path = %path.display(), "cache: background write failed");
                     }
                     let mut state = pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -520,12 +551,43 @@ fn spawn_writer(inner: &CacheInner) -> Option<SyncSender<WriteJob>> {
     Some(sender)
 }
 
-fn write_entry(path: &Path, output: &[u8], replace: bool) -> Result<()> {
+/// Refuse existing links/reparse points in the hashed shard and entry. As with
+/// ordinary cache access, this is a path policy, not a sandbox against a local
+/// process replacing directories concurrently.
+fn validate_persisted_path(path: &Path) -> Result<()> {
+    let dir = path.parent().context("hashed entry has no parent")?;
+    larp_core::ensure_outside_repo(dir)?;
+    for item in [dir, path] {
+        let metadata = match std::fs::symlink_metadata(item) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let linked = metadata.file_type().is_symlink();
+        #[cfg(windows)]
+        let linked = linked || {
+            use std::os::windows::fs::MetadataExt as _;
+            /// FILE_ATTRIBUTE_REPARSE_POINT (includes junctions).
+            const REPARSE_POINT: u32 = 0x400;
+            metadata.file_attributes() & REPARSE_POINT != 0
+        };
+        anyhow::ensure!(!linked, "cache: refusing linked path {}", item.display());
+    }
+    Ok(())
+}
+
+fn write_entry(path: &Path, output: &[u8], replace: bool, sync: bool) -> Result<()> {
     if !replace && is_usable(path) {
         return Ok(());
     }
     let dir = path.parent().expect("hashed path has a parent");
+    if sync {
+        validate_persisted_path(path)?;
+    }
     std::fs::create_dir_all(dir)?;
+    if sync {
+        validate_persisted_path(path)?;
+    }
     // Write-then-rename so readers never see partial output. A stale
     // `.tmp-*` leftover from a previously crashed process must not
     // poison the conversion: retry with a fresh name on AlreadyExists.
@@ -545,15 +607,17 @@ fn write_entry(path: &Path, output: &[u8], replace: bool) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     };
-    // No per-file `sync_all`: a process crash still leaves the written pages in
-    // the OS cache, which reaches disk. On an OS crash or power loss after the
+    // With `sync` off (the background writes), no per-file `sync_all`: a
+    // process crash still leaves the written pages in the OS cache, which
+    // reaches disk. On an OS crash or power loss after the
     // rename, partially flushed data with an intact trailer magic is caught by
     // the BLAKE3 hash, while fully zeroed pages lose the trailer magic and rely
     // on the caller's `decode` refusing invalid/zeroed payloads; either path
     // converts the entry again and replaces the file.
     let written = file
         .write_all(output)
-        .and_then(|()| file.write_all(&integrity_trailer(output)));
+        .and_then(|()| file.write_all(&integrity_trailer(output)))
+        .and_then(|()| if sync { file.sync_all() } else { Ok(()) });
     drop(file);
     let published = written.and_then(|()| std::fs::rename(&tmp, path));
     if published.is_err() {
@@ -852,6 +916,51 @@ mod tests {
             CacheKey::from_parts(&KeyHelper, &[b"", b"abc", b"", b"def"]),
             CacheKey::new(&KeyHelper, b"abcdef")
         );
+    }
+
+    #[test]
+    fn persisted_writes_are_immediately_visible_and_report_failures() {
+        let dir = TestDir::new();
+        let cache = Cache::open_persisted(&dir.0.inner.root).unwrap();
+        let key = CacheKey::new(&KeyHelper, b"offline");
+        let (value, hit) = cache.get_or_insert_with(
+            &key, |b| Some(b.len()), || Ok((3, b"abc".to_vec())),
+        ).unwrap();
+        assert_eq!((value, hit), (3, false));
+        assert_eq!(std::fs::read(cache.path_for(&key)).unwrap(), framed(b"abc"));
+        let (value, hit) = cache.get_or_insert_with(
+            &key, |b| Some(b.len()), || panic!("persisted entry must hit disk"),
+        ).unwrap();
+        assert_eq!((value, hit), (3, true));
+
+        let path = cache.path_for(&key);
+        let parent = path.parent().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+        std::fs::write(parent, b"blocks shard creation").unwrap();
+        let failed = cache.get_or_insert_with(
+            &key, |b| Some(b.len()), || Ok((3, b"abc".to_vec())),
+        );
+        assert!(failed.is_err(), "an unwritable destination cannot report success");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn persisted_miss_replaces_a_racing_nonempty_invalid_file() {
+        let dir = TestDir::new();
+        let cache = Cache::open_persisted(&dir.0.inner.root).unwrap();
+        let key = CacheKey::new(&KeyHelper, b"raced-persisted");
+        let path = cache.path_for(&key);
+        let (value, hit) = cache.get_or_insert_with(
+            &key, |b| (b == b"valid").then_some(5),
+            || {
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(&path, b"invalid competitor")?;
+                Ok((5, b"valid".to_vec()))
+            },
+        ).unwrap();
+        assert_eq!((value, hit), (5, false));
+        assert_eq!(std::fs::read(path).unwrap(), framed(b"valid"));
     }
 
     #[test]

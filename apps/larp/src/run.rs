@@ -1156,7 +1156,16 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
-    let value = larp_hle::settings::menu_reader(&settings);
+    menu_choices_from_settings(&settings, stream, card)
+}
+
+/// Apply the same menu environment as a gameplay launch, without creating storage.
+pub(crate) fn menu_choices_from_settings(
+    settings: &Path,
+    stream: Option<u64>,
+    card: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let value = larp_hle::settings::menu_reader(settings);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),

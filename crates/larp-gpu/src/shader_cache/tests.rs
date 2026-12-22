@@ -44,6 +44,29 @@ impl Drop for TempCacheDir {
     }
 }
 
+#[test]
+fn offline_entry_is_a_gameplay_disk_hit_with_the_same_key() {
+    let _guard = lock_cached();
+    let dir = TempCacheDir::new();
+    let offline = Cache::open_persisted(&dir.0).unwrap();
+    let mut shader = minimal_shader();
+    shader.dxil = vec![1, 2, 3];
+    let expected_dxil = shader.dxil.clone();
+    let _entry = cached_entry(
+        &offline, "shader.dxil", &[1; 32], true, false, &[2; 32],
+        b"synthetic_shader", |_| [2; 32],
+        || Ok((shader, empty_meta(), None, emit::ProgramFacts::from_bits(0).unwrap(), [2; 32])),
+    ).unwrap();
+    drop(offline);
+    let gameplay = Cache::open(&dir.0).unwrap();
+    let (shader, _) = cached_entry(
+        &gameplay, "shader.dxil", &[1; 32], true, false, &[2; 32],
+        b"synthetic_shader", |_| [2; 32],
+        || panic!("gameplay must reuse the persisted offline entry"),
+    ).unwrap();
+    assert_eq!(shader.dxil, expected_dxil);
+}
+
 static EMPTY_SWITCHES: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
 
 pub(crate) fn live_key() -> [u8; 32] {

@@ -18,6 +18,209 @@ use larp_shader::{io, resource};
 use crate::shader::{MAX_FILE, Source, sources};
 use larp_hle::modules::d3d12x::shader_replace;
 
+/// Visit local shader inputs without loading a graphics host or touching a cache.
+pub(crate) fn discover_preparable_shaders(paths: &[PathBuf]) -> Result<()> {
+    scan_preparable_shaders(paths, |_| {}).map(|_| ())
+}
+
+pub(crate) fn prepare_shaders(
+    paths: &[PathBuf],
+    title_dir: &Path,
+    console: Option<crate::Console>,
+) -> Result<()> {
+    use anyhow::Context as _;
+    let manifest = title_dir.join("MicrosoftGame.config");
+    let manifest_text = std::fs::read_to_string(&manifest)
+        .with_context(|| format!("reading title manifest {}", manifest.display()))?;
+    let title = larp_hle::runtime::Title::from_manifest(&manifest_text);
+    anyhow::ensure!(title.id != 0, "title manifest has no usable title ID");
+    let cfg = larp_core::Config::load()?;
+    let title_data = cfg.data_dir.join(format!("{:08X}", title.id));
+    let settings = title_data.join("settings.ini");
+    let _ = crate::run::menu_choices_from_settings(&settings, None, None);
+    larp_hle::runtime::set_title(larp_hle::runtime::Title {
+        storage: title_data.join("storage"),
+        ..title
+    });
+    let chosen = larp_hle::settings::chosen_console(&settings);
+    larp_hle::settings::console_from_command_line(console.is_some());
+    let console = console.unwrap_or(if chosen == Some(true) {
+        crate::Console::SeriesS
+    } else {
+        crate::Console::SeriesX
+    });
+    larp_hle::console::set(match console {
+        crate::Console::SeriesX => larp_hle::console::Console::SeriesX,
+        crate::Console::SeriesS => larp_hle::console::Console::SeriesS,
+    });
+    crate::open_shader_replacements()?;
+
+    let dir = cfg.effective_cache_subdir("shaders");
+    let cache = larp_gpu::shader_cache::OfflineShaderCache::open(dir.clone())?;
+    println!(
+        "shader cache: title {:08X}; {}; ordinary shader.dxil entries only",
+        larp_hle::runtime::title().id, dir.display()
+    );
+    let mut failures = 0usize;
+    let scanned = scan_preparable_shaders(paths, |bytes| {
+        if let Err(error) = cache.prepare(bytes) {
+            failures = failures.saturating_add(1);
+            if failures == 1 {
+                eprintln!("shader cache: first preparation error: {error}");
+            }
+        }
+    })?;
+    let (hits, written) = cache.stats();
+    println!("shader cache: {hits} already present, {written} published, {failures} failed");
+    anyhow::ensure!(scanned.unique != 0, "no matching shader containers found");
+    anyhow::ensure!(
+        failures == 0 && scanned.incomplete == 0,
+        "shader cache preparation incomplete: {failures} translation/write failures, {} unread or oversized inputs",
+        scanned.incomplete
+    );
+    Ok(())
+}
+
+struct Discovery {
+    unique: usize,
+    incomplete: usize,
+}
+
+fn scan_preparable_shaders(paths: &[PathBuf], mut prepare: impl FnMut(&[u8])) -> Result<Discovery> {
+    use std::io::Read as _;
+
+    // Keep at most one file, one unpacked record and the hash set in memory.
+    let mut seen = HashSet::new();
+    let mut files = 0usize;
+    let mut duplicates = 0usize;
+    let mut ignored = 0usize;
+    let mut incomplete = 0usize;
+    let mut read_bytes = 0u64;
+    let mut last_report = std::time::Instant::now();
+    for root in paths {
+        let metadata = std::fs::symlink_metadata(root)
+            .map_err(|error| anyhow::anyhow!("cannot inspect input {}: {error}", root.display()))?;
+        anyhow::ensure!(metadata.is_file() || metadata.is_dir(),
+            "input must be a regular file or directory: {}", root.display());
+        for entry in walkdir::WalkDir::new(root).follow_root_links(false).sort_by_file_name() {
+            let Ok(entry) = entry else {
+                incomplete = incomplete.saturating_add(1);
+                continue;
+            };
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            if !entry.file_type().is_file() {
+                ignored = ignored.saturating_add(1);
+                continue;
+            }
+            if !entry.metadata().is_ok_and(|metadata| metadata.len() <= MAX_FILE) {
+                incomplete = incomplete.saturating_add(1);
+                continue;
+            }
+            let mut data = Vec::new();
+            if std::fs::File::open(entry.path())
+                .and_then(|file| file.take(MAX_FILE + 1).read_to_end(&mut data))
+                .is_err()
+                || data.len() as u64 > MAX_FILE
+            {
+                incomplete = incomplete.saturating_add(1);
+                continue;
+            }
+            files = files.saturating_add(1);
+            read_bytes = read_bytes.saturating_add(data.len() as u64);
+            duplicates = duplicates.saturating_add(discover_unique(&data, &mut seen, &mut prepare));
+            if last_report.elapsed().as_secs() >= 2 {
+                println!("containers   scanning: {files} files, {} unique", seen.len());
+                last_report = std::time::Instant::now();
+            }
+        }
+    }
+    println!(
+        "containers   {} unique, {duplicates} duplicates; {files} files, {ignored} ignored, {incomplete} unread or oversized, {read_bytes} bytes read",
+        seen.len()
+    );
+    Ok(Discovery { unique: seen.len(), incomplete })
+}
+
+fn discover_unique(
+    data: &[u8],
+    seen: &mut HashSet<blake3::Hash>,
+    mut prepare: impl FnMut(&[u8]),
+) -> usize {
+    let mut duplicates = 0usize;
+    for bytes in sources(data).iter().filter_map(Source::bytes) {
+        let Ok(container) = Container::parse(&bytes) else { continue };
+        // Raw entries are already trimmed by sources(); archive records can
+        // include padding after the parsed container.
+        if seen.insert(blake3::hash(container.raw)) {
+            prepare(container.raw);
+        } else {
+            duplicates = duplicates.saturating_add(1);
+        }
+    }
+    duplicates
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+
+    #[test]
+    fn discovery_prepares_generated_packed_shader_before_raw_and_dedups_padding() {
+        let ps = host::stub_ps();
+        let vs = host::stub_vs(&ps).expect("vertex stub for the generated pixel shader");
+        for shader in [&ps, &vs] {
+            let parsed = Container::parse(&shader.dxil).expect("generated shader container");
+            assert!(parsed.part(FourCC::DXIL).is_some());
+        }
+
+        let mut padded = ps.dxil.clone();
+        padded.extend([0u8; 19]);
+        // A raw DEFLATE stream with one final stored block. It makes the
+        // genuine DXBC bytes visible to the raw scanner as well as the
+        // packed reader, without adding a test compressor dependency.
+        let len = u16::try_from(padded.len()).expect("one stored fixture block");
+        let record_len = u32::from(len) + 17; // 12-byte record fields + 5-byte block header
+        let mut archive = b"SGD5\x00\x32".to_vec();
+        archive.extend(record_len.to_le_bytes());
+        archive.extend([0xe7, 0xdc, 0x0d, 0x00]);
+        archive.extend(record_len.to_le_bytes());
+        archive.extend(u32::from(len).to_le_bytes());
+        archive.push(1);
+        archive.extend(len.to_le_bytes());
+        archive.extend((!len).to_le_bytes());
+        archive.extend(padded);
+
+        // Visit the packed pixel shader before the vertex shader even
+        // though the raw vertex bytes precede SGD5 in the input.
+        let input = [vs.dxil.as_slice(), archive.as_slice(), ps.dxil.as_slice()].concat();
+        let mut seen = HashSet::new();
+        let mut prepared = Vec::new();
+        let duplicates = discover_unique(&input, &mut seen, |bytes| prepared.push(bytes.to_vec()));
+        assert_eq!(duplicates, 2, "stored pixel shader plus its standalone raw copy");
+        assert_eq!(prepared, [ps.dxil, vs.dxil]);
+        assert_eq!(seen.len(), 2);
+    }
+    #[test]
+    fn discovery_counts_duplicates_across_raw_and_packed_inputs() {
+        let mut shader = [0u8; 32];
+        shader[..4].copy_from_slice(b"DXBC");
+        shader[24] = 32;
+        let archive = b"SGD5\x00\x32\x17\0\0\0\xe7\xdc\x0d\0\x17\0\0\0\x20\0\0\0\x73\x89\x70\x72\x66\xc0\x02\x14\xa0\x34\x00";
+
+        let mut seen = HashSet::new();
+        let mut prepared = Vec::new();
+        assert_eq!(discover_unique(b"truncated DXBC", &mut seen, |_| panic!("invalid input")), 0);
+        assert!(seen.is_empty());
+        assert_eq!(discover_unique(&shader, &mut seen, |b| prepared.push(b.to_vec())), 0);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(discover_unique(archive, &mut seen, |_| panic!("duplicate input")), 1);
+        assert_eq!(prepared, [shader]);
+    }
+}
+
 #[derive(Default)]
 struct Tally {
     containers: usize,

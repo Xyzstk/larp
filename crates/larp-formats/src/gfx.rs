@@ -375,7 +375,7 @@ impl<'a> Movie<'a> {
     pub fn classes(&self) -> Option<Vec<(u16, &'a [u8])>> {
         let mut found = Vec::new();
         for body in self.bodies(SYMBOL_CLASS) {
-            found.extend(name_table(body)?);
+            visit_name_table(body, |id, name| found.push((id, name)))?;
         }
         Some(found)
     }
@@ -504,7 +504,7 @@ impl<'a> Movie<'a> {
             .iter()
             .filter(|tag| DEFINES.contains(&tag.code))
             .filter_map(|tag| u16_at(self.bytes.get(tag.body.clone())?, 0));
-        let mut named = Vec::new();
+        let mut highest = defined.max().unwrap_or(0);
         for tag in &self.tags {
             let body = self.bytes.get(tag.body.clone())?;
             let table = match tag.code {
@@ -517,9 +517,9 @@ impl<'a> Movie<'a> {
                 }
                 _ => continue,
             };
-            named.extend(name_table(table)?.into_iter().map(|(id, _)| id));
+            visit_name_table(table, |id, _| highest = highest.max(id))?;
         }
-        Some(defined.chain(named).max().unwrap_or(0))
+        Some(highest)
     }
 
     /// A copy of the movie that also defines a copy of each sprite of
@@ -749,17 +749,16 @@ pub struct SpriteCopy<'m, 'a> {
 /// A table of a count, then a character id and a NUL-ended name each, as
 /// `SymbolClass`, `ExportAssets` and (after their URL) the imports hold
 /// them; the names without their NUL. `None` when the table is cut short.
-fn name_table(body: &[u8]) -> Option<Vec<(u16, &[u8])>> {
-    let mut found = Vec::new();
+fn visit_name_table<'a>(body: &'a [u8], mut visit: impl FnMut(u16, &'a [u8])) -> Option<()> {
     let mut rest = body.get(2..)?;
     for _ in 0..u16_at(body, 0)? {
         let id = u16_at(rest, 0)?;
         let named = rest.get(2..)?;
         let end = named.iter().position(|&byte| byte == 0)?;
-        found.push((id, named.get(..end)?));
+        visit(id, named.get(..end)?);
         rest = named.get(end + 1..)?;
     }
-    Some(found)
+    Some(())
 }
 
 /// A whole tag: its header, long when the body needs it, then `body`.
@@ -1304,6 +1303,25 @@ mod tests {
             Some(vec![(5, &b"first"[..]), (6, &b"second"[..])])
         );
         assert_eq!(Movie::parse(&cut).unwrap().classes(), None);
+    }
+
+    #[test]
+    fn named_characters_supply_the_maximum_without_changing_class_order() {
+        let first = [&[1, 0, 3, 0][..], b"first\0"].concat();
+        let second = [&[1, 0, 5, 0][..], b"second\0"].concat();
+        let exported = [&[1, 0, 27, 0][..], b"asset\0"].concat();
+        let imported = [&b"shared.gfx\0"[..], &[1, 0, 42, 0], b"$Font\0"].concat();
+        let bytes = movie(&[
+            tag(SYMBOL_CLASS, &first),
+            tag(super::EXPORT_ASSETS, &exported),
+            tag(DEFINE_SHAPE_3, &[16, 0, 0]),
+            tag(SYMBOL_CLASS, &second),
+            tag(super::IMPORT_ASSETS, &imported),
+            tag(END, &[]),
+        ]);
+        let parsed = Movie::parse(&bytes).unwrap();
+        assert_eq!(parsed.classes(), Some(vec![(3, &b"first"[..]), (5, &b"second"[..])]));
+        assert_eq!(parsed.highest_character(), Some(42));
     }
 
     #[test]

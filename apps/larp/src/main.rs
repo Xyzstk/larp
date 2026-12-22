@@ -55,7 +55,7 @@ mod ziplogs;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 const BUILT_SHADER_REPLACEMENTS: &str =
@@ -304,6 +304,21 @@ enum Command {
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
     },
+    /// Prepare local shader translations in the gameplay shader cache.
+    PrepareShaders {
+        /// Search only these explicit files and directories.
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<PathBuf>,
+        /// Discover and report candidates without writing any cache entries.
+        #[arg(long)]
+        dry_run: bool,
+        /// Title manifest directory; required for a cache-writing run.
+        #[arg(long, required_unless_present = "dry_run")]
+        title: Option<PathBuf>,
+        /// Match a gameplay --console override; otherwise use the title setting.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -481,6 +496,9 @@ fn prepare_relaunch(
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Command::PrepareShaders { paths, dry_run: true, .. } = &cli.command {
+        return translate::discover_preparable_shaders(paths);
+    }
     // The crash dump's helper loads nothing else: no log, no Direct3D 12
     // choice, no profiler wait. The crashed process waits for its exit code.
     #[cfg(windows)]
@@ -563,6 +581,10 @@ fn main() -> Result<()> {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+        }
+        Command::PrepareShaders { paths, title, console, .. } => {
+            let title = title.context("pass --title with the directory containing MicrosoftGame.config")?;
+            translate::prepare_shaders(&paths, &title, console)
         }
         Command::Run {
             exe,

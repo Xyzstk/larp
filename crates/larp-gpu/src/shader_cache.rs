@@ -58,6 +58,27 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Offline, shader-only preparation. No PSO cache is opened or saved.
+pub struct OfflineShaderCache(Cache);
+
+impl OfflineShaderCache {
+    /// Resolve the same graphics capabilities as gameplay before deriving keys.
+    pub fn open(dir: PathBuf) -> anyhow::Result<Self> {
+        anyhow::ensure!(crate::host::host().is_some(), "no supported D3D12 host");
+        crate::descriptor::host::probe_view_limit();
+        Ok(Self(Cache::open_persisted(dir)?))
+    }
+
+    /// Prepare a normal shader translation and wait until it is visible on disk.
+    pub fn prepare(&self, bytes: &[u8]) -> Result<(), String> {
+        translation_in(Some(&self.0), bytes, None, "shader.dxil", false).map(|_| ())
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        counts()
+    }
+}
+
 const BUILD_KEY_DOMAIN: &[u8] = b"larp-shader-cache-build-v2";
 const SETTINGS_KEY_DOMAIN: &[u8] = b"larp-shader-cache-settings-v1";
 
@@ -527,6 +548,16 @@ fn translation(
     id: &'static str,
     quad_masked: bool,
 ) -> Result<(HostShader, NativeMeta), String> {
+    translation_in(CACHE.get(), container, full_hash, id, quad_masked)
+}
+
+fn translation_in(
+    cache: Option<&Cache>,
+    container: &[u8],
+    full_hash: Option<&[u8; 32]>,
+    id: &'static str,
+    quad_masked: bool,
+) -> Result<(HostShader, NativeMeta), String> {
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let hash64 = match full_hash {
         Some(h) if c.raw.len() == container.len() => {
@@ -535,7 +566,7 @@ fn translation(
         _ => emit::container_hash(&c),
     };
     let with_diag = cfg!(feature = "diagnostics") && !quad_masked;
-    match CACHE.get() {
+    match cache {
         Some(cache) => cached_with(
             cache,
             id,

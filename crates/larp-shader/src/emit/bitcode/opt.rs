@@ -5310,10 +5310,32 @@ impl Module {
                 if !reached[b] {
                     continue;
                 }
-                let Some(Term::CondBr(_, t, f)) = self.blocks[b].term else {
+                let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
                     continue;
                 };
                 if t != f {
+                    // Backstop for a branch on `xor i1 c, true` made after
+                    // `merge`, which already peels these under FOLD. Branch on
+                    // the plain input and swap edges; successor identities and
+                    // their phi inputs are unchanged.
+                    let original = c;
+                    while let V::Inst(i) = resolve_opt(&repl, c) {
+                        let Op::Bin(Bin::Xor, a, b) = self.insts[i as usize].op else {
+                            break;
+                        };
+                        let (a, b) = (resolve_opt(&repl, a), resolve_opt(&repl, b));
+                        c = match (self.int_k(a), self.int_k(b)) {
+                            (Some((1, 1)), _) => b,
+                            (_, Some((1, 1))) => a,
+                            _ => break,
+                        };
+                        std::mem::swap(&mut t, &mut f);
+                    }
+                    if c != original {
+                        self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                        round = true;
+                        any_changed = true;
+                    }
                     continue;
                 }
                 let mut can_fold = true;
@@ -7530,6 +7552,36 @@ mod tests {
         };
         assert_eq!(inc, &[(v1, k.b), (k0, alt)], "successor phi must rewrite operand and block");
         k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_branches_on_plain_conditions() {
+        for twice in [false, true] {
+            let mut k = kit();
+            let zero = k.m.i32(0);
+            let one = k.m.i32(1);
+            let x = k.m.call(k.b, k.reads, vec![zero, zero]);
+            let c = k.m.cmp(k.b, pred::IULT, x, one);
+            let i1 = k.m.int(1);
+            let yes = k.m.int_const(i1, 1);
+            let negated = k.m.bin(k.b, Bin::Xor, c, yes);
+            let branch = if twice { k.m.bin(k.b, Bin::Xor, yes, negated) } else { negated };
+            let t = k.m.new_block();
+            let f = k.m.new_block();
+            k.m.terminate(k.b, Term::CondBr(branch, t, f));
+            k.m.call(t, k.writes, vec![x, one]);
+            k.m.call(f, k.writes, vec![one, x]);
+            k.m.terminate(t, Term::Ret);
+            k.m.terminate(f, Term::Ret);
+
+            assert!(k.m.simplify_cfg(None));
+            let (expected_t, expected_f) = if twice { (t, f) } else { (f, t) };
+            assert!(matches!(k.m.blocks[k.b].term,
+                Some(Term::CondBr(cond, dst_t, dst_f))
+                    if cond == c && dst_t == expected_t && dst_f == expected_f));
+            assert!(!k.m.simplify_cfg(None));
+            k.m.write();
+        }
     }
 
     #[test]

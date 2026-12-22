@@ -53,6 +53,11 @@ impl Record<'_> {
                 } else {
                     out.len().saturating_mul(2).min(self.unpacked_size)
                 };
+                // If the final step is smaller than a doubling, Vec's
+                // amortized growth would retain capacity past the size cap.
+                if !out.is_empty() && next_len < out.len().saturating_mul(2) {
+                    out.reserve_exact(next_len - out.len());
+                }
                 out.resize(next_len, 0);
             }
             let status = state
@@ -187,6 +192,37 @@ mod tests {
         file.extend_from_slice(&n.to_le_bytes()); // unpacked size
         file.extend_from_slice(data);
         file
+    }
+
+    #[test]
+    fn valid_streams_keep_only_the_needed_terminal_capacity() {
+        // Raw DEFLATE of repeated 'A' bytes, with a final exact or capped
+        // growth step. These use the normal public record decoder.
+        let fixtures: &[(usize, &[u8])] = &[
+            (
+                8192,
+                &[
+                    0xed, 0xc1, 0x01, 0x0d, 0, 0, 0, 0xc2, 0xa0, 0x6c, 0xef, 0x5f, 0xca, 0x1c,
+                    0x6e, 0x40, 1, 0, 0, 0, 0, 0, 0, 0, 0xef, 6,
+                ],
+            ),
+            (
+                8193,
+                &[
+                    0xed, 0xc1, 0x01, 0x0d, 0, 0, 0, 0xc2, 0xa0, 0x6c, 0xef, 0x5f, 0xca, 0x1c,
+                    0x6e, 0x40, 1, 0, 0, 0, 0, 0, 0, 0, 0xf7, 6,
+                ],
+            ),
+        ];
+        for &(unpacked_size, packed) in fixtures {
+            let mut file = file_with_data(b"PS_A_1", packed);
+            let record = records(&file).next().unwrap();
+            let at = record.offset + 8;
+            file[at..at + 4].copy_from_slice(&(unpacked_size as u32).to_le_bytes());
+            let bytes = records(&file).next().unwrap().unpack().unwrap();
+            assert_eq!(bytes, vec![b'A'; unpacked_size]);
+            assert_eq!(bytes.capacity(), unpacked_size);
+        }
     }
 
     #[test]
