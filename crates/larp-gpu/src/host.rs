@@ -63,6 +63,35 @@ fn background_work_is_off_on_intel_unless_asked() {
     assert!(background_work_off(Some(" 0 "), false));
 }
 
+/// Whether the host card is an RDNA 3 one ([`is_rdna3_device`]) on AMD's Windows driver:
+/// stored once when the device is made, read without making a host.
+static WINDOWS_RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`WINDOWS_RDNA3`]: false before the device is made and on any other card.
+pub(crate) fn is_windows_rdna3() -> bool {
+    WINDOWS_RDNA3.load(Ordering::Relaxed)
+}
+
+/// Whether an adapter of `vendor` and `device_id` is a desktop or mobile RDNA 3 card: Navi 31
+/// (`0x7440` to `0x745f`), Navi 32 (`0x7460` to `0x747f`) and Navi 33 (`0x7480` to `0x749f`).
+/// Its integrated relatives are left out: no report is of one.
+fn is_rdna3_device(vendor: u32, device_id: u32) -> bool {
+    vendor == 0x1002 && matches!(device_id, 0x7440..=0x749f)
+}
+
+#[cfg(test)]
+#[test]
+fn rdna3_is_amd_device_0x7440_to_0x749f() {
+    for id in [0x744c, 0x747e, 0x7480, 0x7440, 0x749f] {
+        assert!(is_rdna3_device(0x1002, id), "{id:#x}");
+        assert!(!is_rdna3_device(0x10de, id), "{id:#x}");
+    }
+    // RDNA 2, RDNA 4 and an integrated RDNA 3.
+    for id in [0x73bf, 0x7422, 0x7550, 0x7590, 0x15bf] {
+        assert!(!is_rdna3_device(0x1002, id), "{id:#x}");
+    }
+}
+
 /// Whether the host card is an Intel Battlemage (B-series, PCI device `0xe2xx`: B580, B570; Lunar Lake `0x64xx`)
 /// under Windows: stored once when the device is made, read without making a host.
 static INTEL_BATTLEMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -7311,6 +7340,10 @@ fn create() -> windows::core::Result<Host> {
         record_host_vendor(desc.as_ref().map_or(0, |d| d.VendorId));
         INTEL_XE_HPG.store(
             desc.as_ref().is_some_and(|d| is_xe_hpg_device(d.VendorId, d.DeviceId)),
+            Ordering::Relaxed,
+        );
+        WINDOWS_RDNA3.store(
+            !on_wine() && desc.as_ref().is_some_and(|d| is_rdna3_device(d.VendorId, d.DeviceId)),
             Ordering::Relaxed,
         );
         INTEL_BATTLEMAGE.store(

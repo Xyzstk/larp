@@ -223,6 +223,44 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     host
 }
 
+/// The cable mesh program (`MSNC_VS_Cable`). The title asks for conservative rasterization in
+/// one of its pipelines, that with pixel program `d42a2d8a9d2c954a`, whose cross-fade between
+/// levels of detail discards pixels by a dither.
+const CABLE_MESH: &str = "38ad582f523fd7cf";
+
+/// Whether a mesh pipeline of mesh program `mesh` is made without the conservative
+/// rasterization the title asks for.
+///
+/// AMD's Windows driver hangs RDNA 3 cards in the cable pipeline's draws: device removal
+/// reports of several players end in them, and with this one flag off, and nothing else
+/// changed, the hangs there stopped. Distant power lines get slightly thinner. Unset, that is
+/// done for the cables on such a card (`rdna3`) alone; `LARP_MESH_CONSERVATIVE` (`asked`) keeps
+/// what the title asks for everywhere (`1`) or leaves it out of every mesh pipeline on any
+/// card (`0`).
+///
+/// DominickDuh found the flag (VIctory Bogdy #303); the switch follows hombagay's there (#334)
+/// and the default for RDNA 3 alone CJWLai-poem's (Theseus Studio #1). All GPL-3.0.
+fn conservative_left_out(asked: Option<bool>, rdna3: bool, mesh: &str) -> bool {
+    asked.map_or_else(|| rdna3 && mesh.eq_ignore_ascii_case(CABLE_MESH), |keep| !keep)
+}
+
+/// The rasterizer state of a mesh pipeline and the state text its blob is named by: with
+/// `leave_out`, conservative rasterization off where `raster` has it on, and the text saying
+/// so, so that the two pipelines never share a blob. Everything else, and a pipeline that does
+/// not ask for it, keeps both as they are.
+fn mesh_raster(
+    mut raster: D3D12_RASTERIZER_DESC,
+    mut state: String,
+    leave_out: bool,
+) -> (D3D12_RASTERIZER_DESC, String, bool) {
+    let changed = leave_out && raster.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+    if changed {
+        raster.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        state.push_str(" conservative off");
+    }
+    (raster, state, changed)
+}
+
 impl GraphicsState {
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
@@ -1225,6 +1263,18 @@ impl HostPipeline {
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if is_mesh {
+            static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+            let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_MESH_CONSERVATIVE"));
+            let leave_out = stages.first().is_some_and(|&(ms, _, _)| {
+                conservative_left_out(asked, crate::host::is_windows_rdna3(), &ms.hash)
+            });
+            let (raster, state, changed) = mesh_raster(g.rasterizer, state, leave_out);
+            if changed {
+                tracing::info!(
+                    ?shaders,
+                    "host mesh pipeline: made without conservative rasterization (LARP_MESH_CONSERVATIVE=1 keeps it)"
+                );
+            }
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
@@ -1236,7 +1286,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(device, &root, code(0), code(1), g, raster, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return Err(BuildOutcome::PassedOver),
@@ -1616,13 +1666,15 @@ fn graphics_depth_bounds_pipeline(
 /// The stream names a triangle topology, which D3D12 does not need for a
 /// mesh shader but the debug layer wants to agree with the shader (1323).
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
-/// refuses others).
+/// refuses others). `raster` stands for the state's own ([`mesh_raster`]).
+#[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
+    raster: D3D12_RASTERIZER_DESC,
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
@@ -1649,7 +1701,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1668,7 +1720,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -2693,6 +2745,62 @@ mod host_blend_tests {
         let host = host_blend_for(&both, &t, false);
         assert_eq!(target(&host.RenderTarget[0]), target(&both.RenderTarget[0]));
         assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+    }
+
+    #[test]
+    fn the_cables_lose_conservative_raster_on_rdna3_alone() {
+        use super::conservative_left_out;
+        const CABLE: &str = "38ad582f523fd7cf";
+        const OTHER: &str = "8f690b0f5dbbce02";
+        assert!(conservative_left_out(None, true, CABLE));
+        assert!(!conservative_left_out(None, false, CABLE));
+        assert!(!conservative_left_out(None, true, OTHER));
+        for rdna3 in [false, true] {
+            for mesh in [CABLE, OTHER] {
+                assert!(!conservative_left_out(Some(true), rdna3, mesh));
+                assert!(conservative_left_out(Some(false), rdna3, mesh));
+            }
+        }
+    }
+
+    #[test]
+    fn a_mesh_pipeline_without_conservative_raster_has_a_blob_of_its_own() {
+        use super::mesh_raster;
+        let mut g = super::GraphicsState::default();
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        g.rasterizer.DepthBias = 7;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        let asked = g.describe();
+        let name = |state: &str| {
+            super::super::blobs::name(
+                "mesh triangles",
+                b"root",
+                &super::super::samplers::Places::none(),
+                &[b"ms", b"ps"],
+                state,
+            )
+        };
+
+        let (kept, state, changed) = mesh_raster(g.rasterizer, asked.clone(), false);
+        assert_eq!(kept.ConservativeRaster, D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON);
+        assert_eq!((state, changed), (asked.clone(), false));
+
+        let (off, state, changed) = mesh_raster(g.rasterizer, asked.clone(), true);
+        assert!(changed);
+        assert_eq!(off.ConservativeRaster, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF);
+        assert_ne!(name(&state), name(&asked));
+        // Nothing else of the rasterizer state moves.
+        let back = D3D12_RASTERIZER_DESC {
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON,
+            ..off
+        };
+        assert_eq!(back, g.rasterizer);
+
+        // A pipeline that never asked for it keeps its state and its blob.
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        let plain = g.describe();
+        let (same, state, changed) = mesh_raster(g.rasterizer, plain.clone(), true);
+        assert_eq!((same, state, changed), (g.rasterizer, plain, false));
     }
 
     #[test]
