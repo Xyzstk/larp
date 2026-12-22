@@ -14615,8 +14615,9 @@ impl FlightTouch {
 /// textures read back (`crate::copyback::behind`) took to a copy layout
 /// and back (by host copy), those the conversion of the title's G-buffer
 /// ahead of a list ([`HostList::rr_prelude`]) took to a shader's read and
-/// back or (`sampled`) read in the layout they were in, and the host copies
-/// its fills on the card read.
+/// back or (`sampled`) read in the layout they were in, those moved to the
+/// layout of a list's first depth read ([`HostList::incoming_bridges`]), and
+/// the host copies its fills on the card read.
 #[derive(Default)]
 struct PreludeNotes {
     moves: Vec<usize>,
@@ -23251,6 +23252,8 @@ impl HostList {
                         if let Some(bridge) = crate::barriers::read_bridge(&copy.texture, index, entries[at].2, layout, before) {
                             barrier.sync[0] = bridge.sync[1];
                             barrier.access[0] = bridge.access[1];
+                            // A layout change of the layer's own ([`meet`]).
+                            n.bracket = true;
                             repairs.push((i, bridge));
                         }
                     } else {
@@ -23262,7 +23265,8 @@ impl HostList {
                     for incoming in &mut incoming_reads[start..] {
                         incoming.before = (barrier.sync[0], barrier.access[0]);
                     }
-                    n.bracket = true;
+                    // Only a bridge recorded at submission is a layout change of
+                    // the layer's own: [`HostList::incoming_bridges`] notes it.
                     self.has_incoming_reads.store(true, Ordering::Relaxed);
                 }
             }
@@ -23592,6 +23596,33 @@ impl HostList {
         self.mesh_rests.load(Ordering::Relaxed)
     }
 
+    /// At submission, once the lists before this one have published their
+    /// final layouts: the layout changes the list's first depth reads need
+    /// ahead of it (into `reads`), the textures they change (into `bridged`),
+    /// noted as moved by the layer for the order between the host queues
+    /// ([`Touch`]). A read already in its layout changes nothing, so it asks
+    /// for no order: the title's fences order it as on the console.
+    fn incoming_bridges(
+        &self,
+        noted: &mut PreludeNotes,
+        bridged: &mut FastSet<usize>,
+        reads: &mut Vec<crate::barriers::Texture>,
+    ) {
+        // Lock order as in layouts_submitted: recording, then texture layouts.
+        let recording = self.recording();
+        for &IncomingRead { key, index, layout, before } in &recording.incoming_reads {
+            let copy = &recording.named[&key]._copy;
+            if let Some(actual) = copy.layout_of(index)
+                && let Some(bridge) = crate::barriers::read_bridge(&copy.texture, index, actual, layout, before)
+            {
+                if bridged.insert(key) {
+                    noted.moves.push(key);
+                }
+                reads.push(bridge);
+            }
+        }
+    }
+
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`. Also reconcile incoming depth layouts
@@ -23615,19 +23646,8 @@ impl HostList {
         // The vectors are the thread's, kept with their capacity from one
         // prelude to the next, as this path runs for every list submitted.
         let mut bufs = PRELUDE_BUFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
-        // Earlier submitted lists have published their final layouts. Lock
-        // order as in layouts_submitted: recording, then texture layouts.
         if incoming {
-            let recording = self.recording();
-            for &IncomingRead { key, index, layout, before } in &recording.incoming_reads {
-                let copy = &recording.named[&key]._copy;
-                if let Some(actual) = copy.layout_of(index)
-                    && let Some(bridge) = crate::barriers::read_bridge(&copy.texture, index, actual, layout, before)
-                {
-                    bridged.insert(key);
-                    bufs.reads.push(bridge);
-                }
-            }
+            self.incoming_bridges(noted, bridged, &mut bufs.reads);
         }
         if twinned {
             let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -36465,6 +36485,62 @@ mod lazy_touch_and_submit_tests {
         assert_eq!(used(&converts), None);
         converts.uses(std::ptr::null(), &texture, COMPUTE_READ);
         assert_eq!(used(&converts), Some((false, false)));
+    }
+
+    /// A list's first depth read asks for an order against the other host
+    /// queue only when a bridge ahead of the list, or inside it, really moves
+    /// the texture to another layout. One that finds the texture in its layout
+    /// moves nothing, and must not hold the queues apart.
+    #[test]
+    fn a_depth_read_orders_the_queues_only_where_a_bridge_moves_it() {
+        use crate::barriers::{ACCESS_SHADER_RESOURCE, LAYOUT_DIRECT_GENERIC_READ, LAYOUT_GENERIC_READ, WHOLE, around};
+        const COMPUTE_READ: u32 = 0x40;
+        let texture = crate::resource::copyback_tests::depth_texture();
+        let key = std::sync::Arc::as_ptr(&texture) as usize;
+        let [(draws, _a), (compute, _b), (other, _c)] = std::array::from_fn(|_| pix_test_support::mock_host_list());
+        compute.uses(std::ptr::null(), &texture, COMPUTE_READ);
+        let elsewhere = crate::resource::copyback_tests::host_texture();
+        other.uses(std::ptr::null(), &elsewhere, COMPUTE_READ);
+        let reads_in = |list: &HostList, layout: u32| {
+            let mut barrier = around(&texture.texture, WHOLE, layout, ACCESS_SHADER_RESOURCE)[0];
+            barrier.layout = [layout; 2];
+            let mut repairs = Vec::new();
+            list.stated_batch(std::slice::from_ref(&texture), &mut [barrier], &[(0, false, false)], &mut repairs);
+            repairs.len()
+        };
+        // The submission as it is at its preludes, and how many bridges it has.
+        let submitted = |list: &HostList| {
+            let (mut noted, mut bridged, mut reads) = (PreludeNotes::default(), FastSet::default(), Vec::new());
+            list.incoming_bridges(&mut noted, &mut bridged, &mut reads);
+            assert_eq!(bridged.contains(&key), !reads.is_empty());
+            (Touch::of(&[list], None, &noted, 0), reads.len())
+        };
+        let compute = Touch::of(&[&compute], None, &PreludeNotes::default(), 0);
+        let other = Touch::of(&[&other], None, &PreludeNotes::default(), 0);
+
+        assert_eq!(reads_in(&draws, LAYOUT_GENERIC_READ), 0);
+        assert!(draws.has_incoming_reads.load(Ordering::Relaxed));
+
+        // Already in the layout the list reads it in.
+        texture.stated(WHOLE, LAYOUT_GENERIC_READ);
+        let (still, bridges) = submitted(&draws);
+        assert_eq!(bridges, 0);
+        assert!(!meet(&still, &compute).order);
+        assert_eq!((untold(&still, &other), bracketed(&other, &still, 0)), (0, 0));
+
+        // An earlier list left it in the other read layout.
+        texture.stated(WHOLE, LAYOUT_DIRECT_GENERIC_READ);
+        let (moved, bridges) = submitted(&draws);
+        assert_eq!(bridges, 1);
+        assert!(meet(&moved, &compute).order && meet(&compute, &moved).order);
+        assert_eq!((untold(&moved, &other), bracketed(&other, &moved, 0)), (1, 1));
+
+        // A second statement in the list that names the other read layout.
+        texture.stated(WHOLE, LAYOUT_GENERIC_READ);
+        assert_eq!(reads_in(&draws, LAYOUT_DIRECT_GENERIC_READ), 1);
+        let (inside, bridges) = submitted(&draws);
+        assert_eq!(bridges, 0);
+        assert!(meet(&inside, &compute).order);
     }
 
     #[test]

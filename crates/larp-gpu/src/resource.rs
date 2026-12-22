@@ -4478,6 +4478,14 @@ pub(crate) mod copyback_tests {
         })
     }
 
+    /// [`host_texture`], made for depth.
+    pub(crate) fn depth_texture() -> Arc<HostTexture> {
+        let mut texture = host_texture();
+        Arc::get_mut(&mut texture).expect("not shared yet").flags =
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+        texture
+    }
+
     #[test]
     fn bracket_snapshot_preserves_queue_and_pairs() {
         use crate::barriers::{ACCESS_COPY_SOURCE, WHOLE, bracket_for_queue};
