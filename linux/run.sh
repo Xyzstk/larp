@@ -318,7 +318,13 @@ case "$GPU_VENDOR" in
       export LARP_REFLEX="${LARP_REFLEX:-boost}"
       dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
+        # Not on a card with less than 10 GB: the generator's buffers take card
+        # memory the game is already short of there. Nor where nvidia-smi does not
+        # say how much it has. settings.ini and F10 decide then.
+        NVIDIA_MEMORY_MB="$(larp_nvidia_memory_mb)"
+        if (( ${NVIDIA_MEMORY_MB:-0} >= 9728 )); then
+          export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
+        fi
         # The generator is left unnamed on purpose: one named here is never
         # replaced when it fails, and DLSS's cannot generate on RTX 20/30 (it
         # needs an RTX 40 or newer card; NGX answers 0xBAD00001

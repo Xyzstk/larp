@@ -941,6 +941,22 @@ larp_detect_gpu() {
   fi
 }
 
+# The NVIDIA card's memory in MiB (the largest card's), as nvidia-smi says;
+# nothing where it cannot be told.
+larp_nvidia_memory_mb() {
+  local line most=0
+  command -v nvidia-smi >/dev/null 2>&1 || return 0
+  while IFS= read -r line; do
+    line="${line//[^0-9]/}"
+    if [[ -n "$line" ]] && (( line > most )); then
+      most="$line"
+    fi
+  done < <(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null || true)
+  if (( most > 0 )); then
+    printf '%s\n' "$most"
+  fi
+}
+
 larp_wine_system32_dir() {
   printf '%s/pfx/drive_c/windows/system32\n' "$WINEPREFIX"
 }

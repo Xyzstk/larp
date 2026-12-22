@@ -130,7 +130,7 @@ Choose the upscaler and its mode in F10 or `settings.ini`. With no saved choice,
 ### NVIDIA
 
 - Enables `PROTON_FORCE_NVAPI=1`, `VKD3D_FILTER_DEVICE_NAME=NVIDIA`, `DXVK_FILTER_DEVICE_NAME=NVIDIA`, and persistent NVIDIA GL/Vulkan shader caches outside the repo.
-- Sets `LARP_DLSS_PATH` and enables `LARP_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `LARP_FRAME_GENERATION=2x` when `nvngx_dlssg.dll` is linked. The frame generator is deliberately left unnamed: DLSS frame generation needs an RTX 40 or newer card (NGX answers `0xBAD00001` `FeatureNotSupported` on RTX 20/30), and a generator named there is never replaced when it fails, so naming DLSS's leaves frame generation off for the whole run. Unnamed, DLSS's generates where it can and FSR's where it cannot; set `LARP_FRAME_GENERATOR` to pin one.
+- Sets `LARP_DLSS_PATH` and enables `LARP_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `LARP_FRAME_GENERATION=2x` when `nvngx_dlssg.dll` is linked and `nvidia-smi` reports a card with 10 GB of memory or more. On smaller cards frame generation takes memory the game needs, so there, and where the memory is not known, it stays as set in F10 or `settings.ini` (off at first). The frame generator is deliberately left unnamed: DLSS frame generation needs an RTX 40 or newer card (NGX answers `0xBAD00001` `FeatureNotSupported` on RTX 20/30), and a generator named there is never replaced when it fails, so naming DLSS's leaves frame generation off for the whole run. Unnamed, DLSS's generates where it can and FSR's where it cannot; set `LARP_FRAME_GENERATOR` to pin one.
 - `VKD3D_CONFIG=pipeline_library_app_cache` keeps compiled pipelines in `larp`'s own disk cache instead of duplicating them in `vkd3d-proton.cache`.
 
 ### AMD
