@@ -63,6 +63,7 @@ pub const LAUNCH_INI_KEYS: &[&str] = &[
     "LARP_REFLEX",
     "LARP_REFLEX_SLEEP",
     "LARP_RESOLUTION",
+    "LARP_SHADOW_SHARPNESS",
     "LARP_SHARPENING",
     "LARP_STACKS_AT_KILL",
     "LARP_TEXTURE_DETAIL",
@@ -721,7 +722,7 @@ mod tests {
 
     #[test]
     fn linux_takes_each_setting_from_the_file_its_start_script_reads() {
-        assert_eq!(LAUNCH_INI_KEYS.len(), 37);
+        assert_eq!(LAUNCH_INI_KEYS.len(), 38);
         assert!(LAUNCH_INI_KEYS.is_sorted() && LINUX_ENV_KEYS.is_sorted());
         assert!(LINUX_ENV_KEYS.iter().all(|k| !LAUNCH_INI_KEYS.contains(k)));
         // On Windows every setting is used, each from its own file.

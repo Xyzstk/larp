@@ -763,6 +763,8 @@
     "setting.upscaler_mode.label": "Режим апскейлера",
     "setting.upscaler_sharpening.about": "Резкость после масштабирования: RCAS для FSR и NVIDIA Image Scaling для DLSS. Со штатным масштабированием эта настройка не действует. Для DittoSR резкость задаётся в dittosr.ini.",
     "setting.upscaler_sharpening.label": "Резкость апскейлера",
+    "setting.shadow_sharpness.about": "Сужает угловой размер солнца для теней каскада 0 по экспоненциальной кривой 1x-100x (выкл = стандарт 1x, 50% = 10x, 100% = 100x), убирая мягкий ореол вблизи. Нулевая нагрузка на GPU; при выкл тени не меняются.",
+    "setting.shadow_sharpness.label": "Чёткость теней",
     "setting.upscaler_stabilise.about": "Takes the fine stipple left by the title's half-size ray-traced reflections and shadows out of DLSS's picture (the title's own TAA2 averages it away; DLSS keeps it as detail): notch takes out patterns that alternate every pixel at native render size, temporal blends a reprojected history in where pixels flicker, on (the default) does both, strong does both with looser thresholds and on moving pixels too. Not for Ray Reconstruction's frames, FSR or DittoSR.",
     "setting.upscaler_stabilise.label": "DLSS stabiliser",
     "setting.vehicle_hd_count.about": "Количество машин в высокой детализации одновременно.",

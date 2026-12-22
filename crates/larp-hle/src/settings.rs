@@ -377,6 +377,17 @@ fn env_with(
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        // A percentage from 0 to 100 (optional trailing '%'), or off.
+        Target::ShadowSharpness => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t
+                .strip_suffix('%')
+                .unwrap_or(t)
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=100.0).contains(v)),
+        },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -478,6 +489,7 @@ fn env_values(s: &Setting) -> String {
         Target::Upscaler => format!("{}, or 0 to 3", names()),
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
+        Target::ShadowSharpness => "off, or a percentage from 0 to 100".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::Reflex => format!("{}, or 1 for on", names()),
         Target::HudPlacement | Target::HudScale | Target::Stabilise | Target::Fov(_) | Target::DrawScale => names(),
@@ -534,6 +546,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(larp_gpu::sharpen::DEFAULT)),
+        Target::ShadowSharpness => crate::sunreach::ask_percent(value),
         Target::Stabilise => larp_gpu::stabilise::ask(larp_gpu::stabilise::Mode::of_value(value)),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v >= 0.5)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -605,6 +618,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::ShadowSharpness => crate::sunreach::status(),
         Target::Stabilise => larp_gpu::stabilise::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
@@ -1374,6 +1388,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowSharpness
             | Target::Stabilise
             | Target::RayReconstruction
             | Target::HudPlacement
@@ -1428,6 +1443,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowSharpness
             | Target::Stabilise
             | Target::RayReconstruction
             | Target::HudPlacement
@@ -2679,7 +2695,7 @@ mod tests {
                 );
                 let named = !matches!(
                     def.target,
-                    Target::Field { .. } | Target::Sharpening | Target::Exposure
+                    Target::Field { .. } | Target::Sharpening | Target::ShadowSharpness | Target::Exposure
                 );
                 if named {
                     assert!(

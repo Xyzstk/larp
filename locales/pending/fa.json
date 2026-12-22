@@ -505,6 +505,8 @@
     "setting.upscaler_mode.label": "حالت افزایش وضوح",
     "setting.upscaler_sharpening.about": "واضح‌سازی تصویر افزایش‌وضوح‌یافته: در FSR از روش خود FSR و در DLSS از NVIDIA Image Scaling استفاده می‌شود؛ ابزار خود بازی واضح‌سازی ندارد. DittoSR با مقدار sharpness در dittosr.ini خودش واضح‌سازی می‌کند. واضح‌سازی خود بازی همراه ابزار افزایش وضوح اجرا نمی‌شود.",
     "setting.upscaler_sharpening.label": "واضح‌سازی پس از افزایش وضوح",
+    "setting.shadow_sharpness.about": "گستره زاویه‌ای خورشید را برای سایه‌های آبشار 0 روی منحنی نمایی 1x تا 100x باریک می‌کند (خاموش = 1x پیش‌فرض، 50% = 10x، 100% = 100x) تا هاله نرم نزدیک حذف شود. بدون هزینه GPU؛ در حالت خاموش سایه‌ها تغییر نمی‌کنند.",
+    "setting.shadow_sharpness.label": "وضوح سایه‌ها",
     "setting.vehicle_hd_count.about": "تعداد وسایل نقلیهٔ پرجزئیات به‌طور هم‌زمان.",
     "setting.vehicle_hd_count.label": "وسایل نقلیهٔ پرجزئیات",
     "setting.vehicle_lod_bias.about": "انحراف سطح جزئیات وسایل نقلیه.",

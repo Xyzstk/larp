@@ -765,6 +765,8 @@
         "setting.upscaler_mode.label": "Modo do upscaler",
         "setting.upscaler_sharpening.about": "Nitidez da imagem após o upscaling: a própria do FSR (RCAS) no FSR, a do NVIDIA Image Scaling no DLSS e nenhuma com o upscaler do jogo. O DittoSR aplica nitidez pelo próprio dittosr.ini (sharpness). A nitidez do próprio jogo nunca é aplicada junto com um upscaler.",
         "setting.upscaler_sharpening.label": "Nitidez do upscaler",
+        "setting.shadow_sharpness.about": "Reduz o alcance angular do sol para sombras da cascata 0 em uma curva exponencial de 1x-100x (desligado = 1x padrão, 50% = 10x, 100% = 100x) para remover a aura suave de perto. Custo zero de GPU; desligado mantém as sombras inalteradas.",
+        "setting.shadow_sharpness.label": "Nitidez das sombras",
         "setting.upscaler_stabilise.about": "Takes the fine stipple left by the title's half-size ray-traced reflections and shadows out of DLSS's picture (the title's own TAA2 averages it away; DLSS keeps it as detail): notch takes out patterns that alternate every pixel at native render size, temporal blends a reprojected history in where pixels flicker, on (the default) does both, strong does both with looser thresholds and on moving pixels too. Not for Ray Reconstruction's frames, FSR or DittoSR.",
         "setting.upscaler_stabilise.label": "DLSS stabiliser",
         "setting.vehicle_hd_count.about": "Veículos em alta definição ao mesmo tempo.",

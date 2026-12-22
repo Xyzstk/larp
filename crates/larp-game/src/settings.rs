@@ -41,6 +41,9 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Live Cascade 0 sun shadow sharpness (`larp_hle::sunreach`): 0% stock
+    /// to 100% (100x narrower sun angular reach).
+    ShadowSharpness,
     /// The stabiliser of DLSS super resolution's picture
     /// (`larp_gpu::stabilise`): 0 off, 1 the notch, 2 the temporal part,
     /// 3 both, 4 both with looser thresholds.
@@ -111,6 +114,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
+            Target::ShadowSharpness => Some("off"),
             Target::Stabilise => Some("on"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -143,6 +147,7 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowSharpness
             | Target::Stabilise
             | Target::RayReconstruction
             | Target::HudPlacement
@@ -486,6 +491,28 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "shadow_sharpness",
+        page: Page::Picture,
+        label: "Shadow sharpness",
+        about: "Narrows the sun's angular reach for Cascade 0 shadows on an exponential 1x-100x curve (off = stock 1x, 50% = 10x, 100% = 100x) to remove the close-up soft-edge shadow aura. Zero GPU cost; off leaves shadows unchanged.",
+        target: Target::ShadowSharpness,
+        choices: &[
+            c("off", 0.0),
+            c("10%", 10.0),
+            c("20%", 20.0),
+            c("30%", 30.0),
+            c("40%", 40.0),
+            c("50%", 50.0),
+            c("60%", 60.0),
+            c("70%", 70.0),
+            c("80%", 80.0),
+            c("90%", 90.0),
+            c("100%", 100.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_SHADOW_SHARPNESS"),
     },
     Setting {
         key: "upscaler_stabilise",

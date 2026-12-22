@@ -54,6 +54,7 @@ pub mod fov;
 mod host;
 pub mod mousehook;
 pub mod screenfx;
+pub mod sunreach;
 pub mod modules;
 pub mod inputnames;
 mod registry;

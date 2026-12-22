@@ -50,6 +50,7 @@ mod saves;
 mod shader;
 mod startup_report;
 mod subrender;
+mod sunshadow;
 #[cfg(windows)]
 mod tdr_cmd;
 mod translate;
