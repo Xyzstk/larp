@@ -97,6 +97,7 @@ struct KeptPiece {
 #[derive(Default)]
 struct Group {
     bytes: u64,
+    newest: u64,
     entries: Vec<u64>,
 }
 
@@ -116,19 +117,21 @@ fn select(
     for KeptPiece { since, heap, bytes } in kept {
         let group = groups.entry(heap).or_default();
         group.bytes = group.bytes.saturating_add(bytes);
+        group.newest = group.newest.max(since);
         group.entries.push(since);
     }
     let mut candidates: Vec<_> = blocks
         .into_iter()
-        .filter(|b| {
-            groups
-                .get(&b.heap)
-                .is_some_and(|group| group.bytes == b.taken)
+        .filter_map(|b| {
+            let group = groups.get(&b.heap)?;
+            (group.bytes == b.taken).then_some((b, group.newest))
         })
         .collect();
-    candidates.sort_unstable_by_key(|b| (b.taken, b.pool, b.heap));
+    // For equal bytes, do not evict a recently returned texture when
+    // an entirely older heap will cover the same deficit.
+    candidates.sort_unstable_by_key(|(b, newest)| (b.taken, *newest, b.pool, b.heap));
     let mut left = need;
-    for block in candidates {
+    for (block, _) in candidates {
         if !drain(block) {
             rejected += 1;
             continue;
@@ -236,6 +239,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn equal_size_prefers_the_heap_with_the_oldest_last_return() {
+        let blocks = [1, 2].map(|heap| Block { pool: 0, heap, taken: 2 * MIB });
+        let kept = [(1, 1), (8, 1), (4, 2), (5, 2)]
+            .map(|(since, heap)| KeptPiece { since, heap, bytes: MIB });
+        let mut dropped = Vec::new();
+        select(blocks, kept, 64 * MIB, 1, |_| true, |id| dropped.push(id));
+        assert_eq!(dropped, [4, 5]);
     }
 
     #[test]
