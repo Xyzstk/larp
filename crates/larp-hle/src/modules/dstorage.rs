@@ -33,6 +33,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod completion;
 mod destinations;
 mod stats;
 mod store;
@@ -548,8 +549,9 @@ struct Lane {
     reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
-    /// address ([`Request::address_destination`]).
-    running: BTreeMap<u64, Option<(usize, usize)>>,
+    /// address ([`Request::address_destination`]). Reuses its queue storage
+    /// when a lane's last running read finishes.
+    running: completion::RunningReads,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
 }
@@ -948,7 +950,7 @@ impl Lanes {
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
-        lane.running.insert(seq, request.address_destination());
+        lane.running.start(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
@@ -972,7 +974,7 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
+            if let Some(dest) = lane.running.finish(job.seq) { self.destinations.remove(dest); }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -1030,7 +1032,7 @@ impl Lane {
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
-            running: BTreeMap::new(),
+            running: completion::RunningReads::default(),
             failures: BTreeMap::new(),
             closed: false,
         }
@@ -1045,16 +1047,13 @@ impl Lane {
     fn flush(&mut self) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
+            if waiting.into_iter().chain(self.running.first()).any(|s| s < seq) {
                 return;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
                 return;
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
+            let first = completion::take_first_failure_before(&mut self.failures, seq);
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
@@ -2840,6 +2839,60 @@ mod queue_tests {
             assert!(lanes.lanes[&1].statuses.is_empty());
             assert!(lanes.lanes[&1].running.is_empty());
         }
+        release(array);
+    }
+
+    #[test]
+    fn out_of_order_read_completions_release_exact_ranges_and_oldest_status_failure() {
+        let array = status_array_for_test(3);
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let source = [7u8; 16];
+        let mut bytes = [0u8; 48];
+        let base = bytes.as_ptr() as usize;
+        for i in 0..3 {
+            let request = Request {
+                source: source.as_ptr().cast(),
+                destination: bytes[i*16..].as_mut_ptr().cast(),
+                ..test_req(16, MEMORY_SOURCE)
+            };
+            // Same address registration as queue(), but isolated Lane state.
+            lanes.destinations.add(request.address_destination());
+            lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(
+                Command::Read(QueuedRequest::new(request), None)
+            );
+            if i == 1 || i == 2 {
+                lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array,(i-1) as u32));
+            }
+        }
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array,2));
+        assert!(lanes.submit(1));
+        let first = lanes.start().expect("first submitted read");
+        let second = lanes.start().expect("second submitted read");
+        let later = lanes.start().expect("later submitted read");
+        assert!(lanes.start().is_none());
+        assert_eq!(lanes.lanes[&1].running.first(), Some(first.seq));
+
+        lanes.finish(&later, Err(E_FAIL));
+        assert!(!lanes.destinations.meets(base+32,16));
+        assert!(lanes.destinations.meets(base,16));
+        assert!(lanes.destinations.meets(base+16,16));
+        assert_eq!(status_result(array,0),E_PENDING);
+        assert_eq!(status_result(array,1),E_PENDING);
+        lanes.finish(&second, Err(E_INVALIDARG));
+        assert!(!lanes.destinations.meets(base+16,16));
+        assert!(lanes.destinations.meets(base,16));
+        assert_eq!(lanes.lanes[&1].running.first(),Some(first.seq));
+        assert_eq!(status_result(array,0),E_PENDING);
+
+        lanes.finish(&first, Err(END_OF_FILE));
+        assert!(!lanes.destinations.meets(base,48));
+        assert_eq!(status_result(array,0),END_OF_FILE,"earliest submitted failure, not earliest completion");
+        assert_eq!(status_result(array,1),E_FAIL,"later error belongs to later status");
+        assert_eq!(status_result(array,2),S_OK,"failures were consumed once");
+        assert!(lanes.lanes[&1].running.is_empty());
+        assert!(lanes.lanes[&1].failures.is_empty());
+        assert_eq!(lanes.staged,0);
         release(array);
     }
 

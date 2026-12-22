@@ -345,26 +345,59 @@ impl Pool {
         Some(s)
     }
 
-    /// Keeps `s` if it fits; else it is freed.
-    fn keep(&mut self, mut s: Vec<u64>) {
+    /// Keeps `s` if it fits; else returns its ownership to the caller, which
+    /// releases the allocation outside the shared pool's lock.
+    fn keep(&mut self, mut s: Vec<u64>) -> Option<Vec<u64>> {
         let bytes = s.capacity() * 8;
         if self.streams.len() < 1024 && s.capacity() <= 16 * CHUNK && self.bytes + bytes <= POOL_BYTES {
             s.clear();
             self.bytes += bytes;
             self.streams.push(s);
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    /// Retire in original FIFO order, retaining the rejected allocations
+    /// in the existing deque. Popping before pushing leaves room without
+    /// growing it, including when every stream is rejected.
+    fn keep_pending(&mut self, pending: &mut VecDeque<Vec<u64>>) {
+        for _ in 0..pending.len() {
+            let Some(stream) = pending.pop_front() else { break };
+            if let Some(rejected) = self.keep(stream) {
+                pending.push_back(rejected);
+            }
         }
     }
 }
 
-fn take_words() -> Vec<u64> {
-    held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(chunk() + 256))
+fn take_words_from(pool: &Mutex<Pool>, fresh: impl FnOnce() -> Vec<u64>) -> Vec<u64> {
+    // Drop the guard before allocating a miss; the other recording and
+    // translating threads need not wait for the allocator.
+    let kept = held(pool).take();
+    kept.unwrap_or_else(fresh)
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
-    let mut words = held(&WORDS);
-    for s in streams {
-        words.keep(s);
-    }
+fn take_words() -> Vec<u64> {
+    take_words_from(&WORDS, || Vec::with_capacity(chunk() + 256))
+}
+
+/// A fixed number of translated chunks: never allocate a temporary outer
+/// Vec to hand them back. The returned rejected buffers are still owned by
+/// the caller, after the guard has left.
+fn give_back_to<const N: usize>(pool: &Mutex<Pool>, streams: [Vec<u64>; N]) -> [Option<Vec<u64>>; N] {
+    let mut words = held(pool);
+    streams.map(|s| words.keep(s))
+}
+
+fn give_back<const N: usize>(streams: [Vec<u64>; N]) {
+    drop(give_back_to(&WORDS, streams));
+}
+
+fn give_back_pending_to(pool: &Mutex<Pool>, mut pending: VecDeque<Vec<u64>>) -> VecDeque<Vec<u64>> {
+    held(pool).keep_pending(&mut pending);
+    pending
 }
 
 /// Recordings with words to translate, waiting for a thread.
@@ -631,7 +664,7 @@ impl Recording {
             drop(translating);
             // What a call reads is copied at the call (a view's record too):
             // nothing names a place in a chunk translated.
-            give_back(vec![chunk]);
+            give_back([chunk]);
             #[cfg(test)]
             let_go_tests::given_back(&self.abandoned);
             let mut inner = held(&self.inner);
@@ -652,7 +685,7 @@ impl Drop for Recording {
         let at = std::ptr::from_mut(self) as usize;
         let abandoned = *self.abandoned.get_mut();
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).collect());
+        drop(give_back_pending_to(&WORDS, std::mem::take(&mut inner.chunks)));
         if inner.back != 0 {
             if abandoned {
                 // What frame generation keeps for the list is never submitted:
@@ -2252,30 +2285,210 @@ mod pool_tests {
         // 1,024 streams grown to the most a stream may be kept at: 48 MiB
         // without the ceiling.
         for _ in 0..1024 {
-            pool.keep(Vec::with_capacity(16 * CHUNK));
+            drop(pool.keep(Vec::with_capacity(16 * CHUNK)));
         }
         assert!(pool.bytes <= POOL_BYTES, "{} bytes kept", pool.bytes);
         assert_eq!(pool.bytes, pool.streams.iter().map(|s| s.capacity() * 8).sum::<usize>());
         // Bigger than a stream is kept at: freed.
         let before = pool.streams.len();
         let mut pool2 = Pool::new();
-        pool2.keep(Vec::with_capacity(16 * CHUNK + 1));
+        drop(pool2.keep(Vec::with_capacity(16 * CHUNK + 1)));
         assert!(pool2.streams.is_empty() && pool2.bytes == 0);
         // Taking gives the bytes back, and room for another.
         let s = pool.take().expect("a stream kept");
         assert!(s.is_empty());
         assert_eq!(pool.streams.len(), before - 1);
         assert_eq!(pool.bytes, pool.streams.iter().map(|s| s.capacity() * 8).sum::<usize>());
-        pool.keep(s);
+        drop(pool.keep(s));
         assert_eq!(pool.streams.len(), before);
         assert!(pool.bytes <= POOL_BYTES);
+    }
+
+    #[test]
+    fn empty_pool_allocates_without_holding_the_shared_lock() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let pool = Mutex::new(Pool::new());
+        let (entered, waiting) = channel();
+        let (allow, allocate) = channel();
+        std::thread::scope(|scope| {
+            let pool_ref = &pool;
+            let worker = scope.spawn(move || {
+                take_words_from(pool_ref, || {
+                    entered.send(()).unwrap();
+                    allocate.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Vec::with_capacity(CHUNK + 256)
+                })
+            });
+            // Always release the worker before asserting, even on a broken
+            // implementation whose allocator callback holds the lock.
+            let started = waiting.recv_timeout(Duration::from_secs(5)).is_ok();
+            let unlocked = pool.try_lock().is_ok();
+            let _ = allow.send(());
+            let stream = worker.join().unwrap();
+            assert!(started && unlocked);
+            assert!(give_back_to(&pool, [stream])[0].is_none());
+        });
+        let stream = take_words_from(&pool, || panic!("a hit must not allocate"));
+        assert_eq!(stream.capacity(), CHUNK + 256);
+    }
+
+    #[test]
+    fn mixed_return_batch_preserves_reject_ownership_and_pop_order() {
+        let pool = Mutex::new(Pool::new());
+        let mut accepted_a = Vec::with_capacity(CHUNK);
+        accepted_a.push(1);
+        let a = accepted_a.as_ptr();
+        let mut rejected = Vec::with_capacity(16 * CHUNK + 1);
+        rejected.push(2);
+        let r = rejected.as_ptr();
+        let mut accepted_b = Vec::with_capacity(CHUNK + 256);
+        accepted_b.push(3);
+        let b = accepted_b.as_ptr();
+        let [first, rejected, last] = give_back_to(&pool, [accepted_a, rejected, accepted_b]);
+        assert!(first.is_none() && last.is_none());
+        let rejected = rejected.unwrap();
+        assert_eq!(rejected.as_ptr(), r);
+        assert_eq!(&rejected[..], &[2]);
+        // The rejected allocation is still alive and owned here, not in the pool.
+        let mut held = pool.try_lock().unwrap();
+        assert_eq!(held.bytes, (2 * CHUNK + 256) * 8);
+        let newest = held.take().unwrap();
+        let oldest = held.take().unwrap();
+        assert_eq!(newest.as_ptr(), b);
+        assert_eq!(oldest.as_ptr(), a);
+        assert!(newest.is_empty() && oldest.is_empty());
+        assert_eq!(held.bytes, 0);
+    }
+
+    #[test]
+    fn pending_deque_reuses_storage_and_does_not_revisit_rejects() {
+        let pool = Mutex::new(Pool::new());
+        let mut pending = VecDeque::with_capacity(5);
+        let capacity = pending.capacity();
+        let mut expected = Vec::new();
+        let mut kept = Vec::new();
+        for (i, cap) in [CHUNK, 16 * CHUNK + 1, CHUNK, 16 * CHUNK + 2, CHUNK].into_iter().enumerate() {
+            let mut s = Vec::with_capacity(cap);
+            s.push(i as u64);
+            if cap > 16 * CHUNK { expected.push(s.as_ptr()); } else { kept.push(s.as_ptr()); }
+            pending.push_back(s);
+        }
+        let rejected = give_back_pending_to(&pool, pending);
+        assert_eq!(rejected.capacity(), capacity);
+        assert_eq!(rejected.iter().map(|s| s.as_ptr()).collect::<Vec<_>>(), expected);
+        assert_eq!(rejected.iter().map(|s| s[0]).collect::<Vec<_>>(), [1, 3]);
+        let mut pool = pool.try_lock().unwrap();
+        assert_eq!(pool.bytes, 3 * CHUNK * 8);
+        for id in kept.into_iter().rev() {
+            let s = pool.take().unwrap();
+            assert_eq!(s.as_ptr(), id);
+            assert!(s.is_empty());
+        }
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn concurrent_stream_returns_preserve_pool_ownership_and_limits() {
+        let pool = Mutex::new(Pool::new());
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let pool = &pool;
+                scope.spawn(move || {
+                    for i in 0..128 {
+                        let mut stream = take_words_from(pool, || Vec::with_capacity(CHUNK + 256));
+                        assert!(stream.is_empty());
+                        stream.push(worker * 128 + i);
+                        let [rejected] = give_back_to(pool, [stream]);
+                        assert!(rejected.is_none());
+                    }
+                });
+            }
+        });
+        let pool = held(&pool);
+        assert!(pool.streams.len() <= 4);
+        assert_eq!(pool.bytes, pool.streams.iter().map(|s| s.capacity() * 8).sum::<usize>());
+        assert!(pool.bytes <= POOL_BYTES);
+        assert!(pool.streams.iter().all(Vec::is_empty));
+    }
+
+    /// The actual stream pool handoff, not driver translation or frame time.
+    /// cargo test -p larp-gpu --lib stream_pool_handoff_cost -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "component timing on an idle device"]
+    fn stream_pool_handoff_cost() {
+        use std::hint::black_box;
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        fn arm(revised: bool, workers: usize, oversized: bool) -> f64 {
+            let pool = Mutex::new(Pool::new());
+            let cap = if oversized { 16 * CHUNK + 1 } else { CHUNK + 256 };
+            let loops = if oversized { 10_000 } else { 100_000 };
+            if !oversized {
+                for _ in 0..workers {
+                    assert!(held(&pool).keep(Vec::with_capacity(cap)).is_none());
+                }
+            }
+            let start = Barrier::new(workers + 1);
+            let elapsed = std::thread::scope(|scope| {
+                let mut threads = Vec::new();
+                for worker in 0..workers {
+                    let (pool, start) = (&pool, &start);
+                    threads.push(scope.spawn(move || {
+                        start.wait();
+                        for i in 0..loops {
+                            let mut stream = if revised {
+                                take_words_from(pool, || Vec::with_capacity(cap))
+                            } else {
+                                // Before: the allocation's closure was under WORDS.
+                                held(pool).take().unwrap_or_else(|| Vec::with_capacity(cap))
+                            };
+                            stream.push(black_box((worker * loops + i) as u64));
+                            if revised {
+                                drop(give_back_to(pool, [stream]));
+                            } else {
+                                // Before: a one-element Vec of Vecs and reject drop
+                                // under the pool guard.
+                                let streams = vec![stream];
+                                let mut words = held(pool);
+                                for s in streams { drop(words.keep(s)); }
+                            }
+                        }
+                    }));
+                }
+                let began = Instant::now();
+                start.wait();
+                for thread in threads { thread.join().unwrap(); }
+                began.elapsed()
+            });
+            let pool = held(&pool);
+            assert_eq!(pool.streams.len(), if oversized { 0 } else { workers });
+            assert_eq!(pool.bytes, if oversized { 0 } else { workers * cap * 8 });
+            elapsed.as_secs_f64() * 1e9 / (workers * loops) as f64
+        }
+
+        for workers in [1, 4] {
+            for oversized in [false, true] {
+                for pair in 0..5 {
+                    let (old, new) = if pair % 2 == 0 {
+                        (arm(false, workers, oversized), arm(true, workers, oversized))
+                    } else {
+                        let new = arm(true, workers, oversized);
+                        (arm(false, workers, oversized), new)
+                    };
+                    eprintln!("workers={workers} oversized={oversized} pair={pair} before={old:.1} after={new:.1} ns/stream");
+                }
+            }
+        }
     }
 
     #[test]
     fn streams_of_the_usual_size_are_kept_as_before() {
         let mut pool = Pool::new();
         for _ in 0..2000 {
-            pool.keep(Vec::with_capacity(chunk() + 256));
+            drop(pool.keep(Vec::with_capacity(chunk() + 256)));
         }
         // The count, not the bytes, is what stops them (5 MiB < 8 MiB).
         assert_eq!(pool.streams.len(), 1024);

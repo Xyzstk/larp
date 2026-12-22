@@ -3699,6 +3699,18 @@ impl<'a> HeapPass<'a> {
         if claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
             return None;
         }
+        Self::after_claim(completed, lock, stamp)
+    }
+
+    fn after_claim(completed: &'a AtomicU64, lock: &'a Mutex<()>, stamp: u64) -> Option<Self> {
+        // A winning recorder may be preempted immediately after claiming.
+        // If a later recorder completed in the meantime, don't wait on
+        // another (yet newer) pass just to discover this stamp is obsolete.
+        // Acquire pairs with finish's Release and publishes the same work
+        // the lock's acquire would have observed.
+        if completed.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         // A strictly newer frame may have claimed and finished while we waited
         // for `lock`; skip the obsolete earlier frame rather than running it
@@ -13260,6 +13272,34 @@ mod picks_tests {
         let Some(pass) = HeapPass::begin(claimed, completed, lock, frame) else { return false };
         pass.finish();
         true
+    }
+
+    #[test]
+    fn heap_pass_completed_winner_does_not_wait_for_later_owner() {
+        use std::{sync::mpsc::channel, time::Duration};
+
+        for (old, done) in [(7, 7), (7, 8), (u64::MAX, u64::MAX)] {
+            let completed = AtomicU64::new(done);
+            let lock = Mutex::new(());
+            let owner = lock.lock().unwrap();
+            std::thread::scope(|scope| {
+                let (send, receive) = channel();
+                let completed_ref = &completed;
+                let lock_ref = &lock;
+                let worker = scope.spawn(move || {
+                    // Simulate the winner resuming *after* its successful
+                    // claim, with the old stamp now covered by completion.
+                    send.send(HeapPass::after_claim(completed_ref, lock_ref, old).is_none()).unwrap();
+                });
+                let while_held = receive.recv_timeout(Duration::from_secs(5));
+                // Always release and join before asserting, even for the old
+                // unconditional lock implementation.
+                drop(owner);
+                worker.join().unwrap();
+                assert_eq!(while_held.ok(), Some(true));
+                assert_eq!(completed.load(Ordering::Acquire), done);
+            });
+        }
     }
 
     #[test]

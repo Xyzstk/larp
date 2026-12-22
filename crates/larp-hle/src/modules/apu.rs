@@ -499,18 +499,14 @@ impl Stream {
                 None => {
                     let chunks = bytes.as_chunks::<4>().0;
                     let count = chunks.len() / channels;
-                    converter.input.reserve(count * channels);
                     if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
+                        converter.input.reserve(count * channels);
                         for i in 0..count {
                             converter.input.push(f32::from_le_bytes(chunks[i]));
                             converter.input.push(f32::from_le_bytes(chunks[count + i]));
                         }
                     } else {
-                        converter.input.extend(
-                            chunks[..count * channels]
-                                .iter()
-                                .map(|b| f32::from_le_bytes(*b)),
-                        );
+                        append_pcm_le(&mut converter.input, &chunks[..count * channels]);
                     }
                 }
             }
@@ -527,17 +523,19 @@ impl Stream {
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
-        // SAFETY: inside the title's output buffer of `output_length` bytes
-        // (checked against `room` above), written as bytes: it need not be
-        // aligned.
-        let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
-        // Visit the contiguous spans before removing the whole prefix at once.
         let samples = give * channels;
-        let values = converter.output.range(..samples).enumerate();
         if deinterleaved {
-            values.for_each(|(i, &v)| write(i / 2 + (i % 2) * chunk, v));
+            // SAFETY: inside the title's output buffer of `output_length` bytes
+            // (checked against `room` above), written as bytes: it need not be aligned.
+            let write = |at: usize, v: f32| unsafe {
+                output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes())
+            };
+            converter.output.range(..samples).enumerate()
+                .for_each(|(i, &v)| write(i / 2 + (i % 2) * chunk, v));
         } else {
-            values.for_each(|(i, &v)| write(i, v));
+            // SAFETY: the title's writable output is separate from the host-owned queue.
+            // `give` was bounded by ready frames and room, so both prefix and byte span fit.
+            unsafe { write_queued_pcm_le(&converter.output, samples, output) };
         }
         converter.output.drain(..samples);
         let left = converter.output.len() / channels;
@@ -554,6 +552,79 @@ impl Stream {
         // command, an internal value, input frames kept unconverted.
         let kept = converter.input_frames() as u64;
         result.state_data = (left as u64).min(0xffff) | (used_here as u64).min(0xffff) << 16 | kept.min(0xffff) << 48;
+    }
+}
+
+/// Appends complete interleaved little-endian samples. The title's input can
+/// be unaligned: copy its bytes into reserved, aligned f32 storage instead
+/// of forming a reference to floats in the title's memory.
+fn append_pcm_le(dst: &mut Vec<f32>, samples: &[[u8; 4]]) {
+    if samples.is_empty() {
+        return;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let start = dst.len();
+        dst.reserve(samples.len());
+        let spare = &mut dst.spare_capacity_mut()[..samples.len()];
+        // SAFETY: reserve made room for every new sample after the initialized prefix.
+        // Each f32 accepts every 32-bit pattern; little-endian byte order matches the title.
+        // The input slice is disjoint from the vector's exclusive storage. Byte copies
+        // impose no source alignment, and every new element is initialized before set_len.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                samples.as_ptr().cast::<u8>(),
+                spare.as_mut_ptr().cast::<u8>(),
+                size_of_val(samples),
+            );
+            dst.set_len(start + samples.len());
+        }
+    }
+    #[cfg(target_endian = "big")]
+    dst.extend(samples.iter().map(|sample| f32::from_le_bytes(*sample)));
+}
+
+/// Writes a contiguous span as interleaved little-endian samples, without
+/// interpreting each float or requiring alignment of the title buffer.
+///
+/// # Safety
+/// `dst` is writable for `size_of_val(samples)` bytes and disjoint from
+/// the source slice. It may be unaligned or not initialized yet.
+unsafe fn write_pcm_le(samples: &[f32], dst: *mut u8) {
+    if samples.is_empty() {
+        return;
+    }
+    #[cfg(target_endian = "little")]
+    // SAFETY: the caller provides a disjoint byte span; all f32 bytes are initialized,
+    // and their native representation on a little-endian host is the required format.
+    unsafe {
+        std::ptr::copy_nonoverlapping(samples.as_ptr().cast::<u8>(), dst, size_of_val(samples));
+    }
+    #[cfg(target_endian = "big")]
+    for (i, &sample) in samples.iter().enumerate() {
+        // SAFETY: each four-byte write lies within the specified span; no alignment required.
+        unsafe { dst.add(i * 4).cast::<[u8; 4]>().write_unaligned(sample.to_le_bytes()) };
+    }
+}
+
+/// Writes exactly the requested queue prefix in at most two contiguous spans.
+/// The caller removes that prefix only after both spans have been written.
+///
+/// # Safety
+/// `count <= queue.len()`; `dst` is writable for `count * 4` bytes,
+/// disjoint from the queue, and may be unaligned.
+unsafe fn write_queued_pcm_le(queue: &VecDeque<f32>, count: usize, dst: *mut u8) {
+    if count == 0 {
+        return;
+    }
+    let (first, second) = queue.as_slices();
+    let first = &first[..count.min(first.len())];
+    let second = &second[..count - first.len()];
+    // SAFETY: the bounded spans partition the prefix and destination; the second
+    // starts immediately after the first. The caller guarantees writable, disjoint bytes.
+    unsafe {
+        write_pcm_le(first, dst);
+        write_pcm_le(second, dst.add(size_of_val(first)));
     }
 }
 
@@ -765,10 +836,10 @@ fn process(
     let frames = kept.len() / channels;
     let bytes = kept.len() * 4;
     if bytes > 0 {
-        // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
-        // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
-        let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
         if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
+            // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
+            // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
+            let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
             let (left, right) = out.split_at_mut(frames * 4);
             let (left, _) = left.as_chunks_mut::<4>();
             let (right, _) = right.as_chunks_mut::<4>();
@@ -777,9 +848,9 @@ fn process(
                 right[i] = frame[1].to_le_bytes();
             }
         } else {
-            for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
-                *dst = sample.to_le_bytes();
-            }
+            // SAFETY: the retained decoder samples live in host scratch, separate from the
+            // non-null title output. max_frames bounded the span by output_length.
+            unsafe { write_pcm_le(kept, output) };
         }
     }
     result.frames = frames as u32;
@@ -1041,6 +1112,137 @@ mod tests {
             assert_eq!((given, bytes), (143, 4 * if deinterleaved { 256 + 143 } else { 2 * 143 }));
             assert_eq!(frame(0), (56.0, -56.0));
             assert_eq!(frame(142), (198.0, -198.0));
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    /// The byte transport must not alter NaN payloads, signed zero, subnormals
+    /// or an already buffered prefix; neither title pointer needs float alignment.
+    #[test]
+    fn interleaved_pcm_byte_spans_preserve_exact_bits() {
+        let bits = [
+            0u32, 0x80000000, 1, 0x80000001, 0x7f800000, 0xff800000,
+            0x7fc01234, 0x7f801234, 0xffc05678, 0x3f800000, 0xdeadbeef,
+        ];
+        let bytes: Vec<u8> = std::iter::once(0xa5)
+            .chain(bits.iter().flat_map(|b| b.to_le_bytes()))
+            .chain([0x5a]).collect();
+        let samples = bytes[1..bytes.len() - 1].as_chunks::<4>().0;
+        let mut dst = Vec::with_capacity(bits.len() + 2);
+        dst.push(f32::from_bits(0x12345678));
+        let capacity = dst.capacity();
+        let pointer = dst.as_ptr();
+        append_pcm_le(&mut dst, samples);
+        assert_eq!(dst.capacity(), capacity);
+        assert_eq!(dst.as_ptr(), pointer);
+        assert_eq!(dst.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
+            std::iter::once(0x12345678).chain(bits).collect::<Vec<_>>());
+        append_pcm_le(&mut dst, &[]);
+        assert_eq!(dst.len(), bits.len() + 1);
+
+        // Force a physical wrap without reallocation, then exercise prefixes on
+        // either side of the wrap and across it, including an empty prefix.
+        let mut queue = VecDeque::with_capacity(8);
+        let capacity = queue.capacity();
+        queue.extend((0..capacity).map(|i| f32::from_bits(bits[i % bits.len()])));
+        queue.drain(..capacity - 2);
+        queue.extend(bits[4..8].iter().map(|&b| f32::from_bits(b)));
+        let (first, second) = queue.as_slices();
+        assert!(!first.is_empty() && !second.is_empty(), "fixture must wrap");
+        assert_eq!(queue.capacity(), capacity);
+        let oracle: Vec<u8> = queue.iter().flat_map(|f| f.to_le_bytes()).collect();
+        for count in 0..=queue.len() {
+            let mut out = vec![0x5au8; oracle.len() + 3];
+            // SAFETY: exactly count*4 bytes fit in out starting one byte past its
+            // beginning; queue occupies a distinct allocation.
+            unsafe { write_queued_pcm_le(&queue, count, out.as_mut_ptr().add(1)) };
+            assert_eq!(out[0], 0x5a);
+            assert_eq!(&out[1..1 + count * 4], &oracle[..count * 4]);
+            assert!(out[1 + count * 4..].iter().all(|&b| b == 0x5a));
+            assert_eq!(queue.len(), oracle.len() / 4);
+        }
+        let mut out = vec![0x5au8; bits.len() * 4 + 2];
+        // SAFETY: distinct valid source and destination, with one-byte guards.
+        unsafe { write_pcm_le(&dst[1..], out.as_mut_ptr().add(1)) };
+        assert_eq!(&out[1..out.len() - 1], &bytes[1..bytes.len() - 1]);
+        assert_eq!((out[0], out[out.len() - 1]), (0x5a, 0x5a));
+    }
+
+    /// Drive the real PCM command path using disjoint but deliberately unaligned
+    /// title spans. Compare command accounting and bytes with the old interpolation
+    /// and scalar serializer, with truncated frames/tails and output room limits.
+    #[test]
+    fn interleaved_pcm_commands_match_scalar_reference_with_short_buffers() {
+        const CHUNK: usize = 256;
+        let cases = [
+            (130, 256, false, 1.0, 0.0),
+            (200, 180, false, 1.0, 0.0),
+            (0, 128, true, 1.0, 0.0),
+            (513, 255, false, 0.75, 0.0),
+            (0, 17, true, 1.25, 0.01),
+            (12, 0, true, 1.0, 0.0),
+            (0, 256, true, 1.0, 0.0),
+            (0, 256, true, 1.0, 0.0),
+        ];
+        for channels in [1usize, 2] {
+            let (handle, base) = connect(CONVERT_PCM, CHUNK as u32, 0);
+            let start = activate(0, channels as u32, 1.0);
+            assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+            let mut reference = Converter::new(channels, 1.0);
+            for (step, (frames, room, flush, pitch, ramp)) in cases.into_iter().enumerate() {
+                let samples: Vec<f32> = (0..frames * channels)
+                    .map(|i| ((i + step * 19) as f32 * 0.03125) - 8.0).collect();
+                let mut input: Vec<u8> = samples.iter().flat_map(|f| f.to_le_bytes()).collect();
+                if frames > 0 {
+                    if channels == 2 { input.extend_from_slice(&0xdeadbeefu32.to_le_bytes()); }
+                    input.extend_from_slice(&[0x12, 0x34, 0x56]);
+                }
+                let input_length = input.len() as u32;
+                let output_length = (room * channels * 4 + 3) as u32;
+                let out_bytes = output_length as usize;
+                // SAFETY: the two disjoint spans including guards lie well inside the
+                // connection's 256 KiB memory. Initialize output before the command.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(input.as_ptr(), base.add(1), input.len());
+                    base.add(0x10000).write_bytes(0x5a, out_bytes + 2);
+                }
+                let command = Process {
+                    id: CommandId { options: if flush { FLUSH } else { 0 }, ..id(PROCESS, 0) },
+                    pitch_ramp: ramp,
+                    target_pitch: pitch,
+                    first_frame: 0,
+                    frame_count: frames as u32,
+                    input_length,
+                    input: base.wrapping_add(1),
+                    output_length,
+                    output: base.wrapping_add(0x10001),
+                };
+                reference.input.extend_from_slice(&samples);
+                let total = reference.input_frames();
+                let used = reference_run(&mut reference, pitch, ramp).min(total);
+                let ready = reference.output.len() / channels;
+                let give = if ready >= CHUNK { CHUNK } else if flush { ready } else { 0 };
+                let give = give.min(room);
+                let expected: Vec<u8> = reference.output.drain(..give * channels)
+                    .flat_map(|f| f.to_le_bytes()).collect();
+                let left = reference.output.len() / channels;
+                let kept = reference.input_frames() as u64;
+                let expected_state = (u32::from(give > 0) * OUTPUT_READY)
+                    | if left >= CHUNK { MORE_OUTPUT_AVAILABLE } else { NEED_MORE_INPUT };
+                let expected_data = (left as u64).min(0xffff)
+                    | (used as u64).min(0xffff) << 16 | kept.min(0xffff) << 48;
+                let got = run(handle, (&raw const command).cast());
+                let (error, got_frames, got_bytes, got_state, got_data, got_pitch) =
+                    (got.error, got.frames, got.output_length, got.state, got.state_data, got.pitch);
+                assert_eq!((error, got_frames, got_bytes, got_state, got_data, got_pitch.to_bits()),
+                    (S_OK, give as u32, expected.len() as u32, expected_state, expected_data, reference.pitch.to_bits()),
+                    "channels={channels}, step={step}");
+                // SAFETY: exact initialized output span and guards, borrowed only between commands.
+                let out = unsafe { std::slice::from_raw_parts(base.add(0x10000), out_bytes + 2) };
+                assert_eq!(out[0], 0x5a);
+                assert_eq!(&out[1..1 + expected.len()], &expected);
+                assert!(out[1 + expected.len()..].iter().all(|&b| b == 0x5a));
+            }
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
     }

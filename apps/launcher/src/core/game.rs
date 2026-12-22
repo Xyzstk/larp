@@ -25,15 +25,86 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     if direct.is_file() {
         return Some(direct);
     }
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.is_file()
-                && p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
-        })
+    find_fallback(dir, &[name])
+}
+
+/// Rank is the old lookup's order, not the directory's iteration order.
+/// Only a matching name needs a file metadata lookup. A failed metadata
+/// query is not a match; the first usable file of a given rank wins.
+fn best_case_match(
+    entries: impl Iterator<Item = PathBuf>,
+    names: &[&str],
+    mut is_file: impl FnMut(&Path) -> bool,
+) -> Option<(usize, PathBuf)> {
+    let mut best = None;
+    let mut limit = names.len();
+    for path in entries {
+        let rank = path.file_name().and_then(|name| {
+            let name = name.to_string_lossy();
+            names[..limit]
+                .iter()
+                .position(|candidate| name.eq_ignore_ascii_case(candidate))
+        });
+        if let Some(rank) = rank
+            && is_file(&path)
+        {
+            best = Some((rank, path));
+            limit = rank;
+            if limit == 0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// The first direct candidate has already missed. Scan the directory at
+/// most once for all fallback spellings; each later direct path is still
+/// preferred to its own case-insensitive match, but not to an earlier
+/// candidate. The snapshot is local to this lookup only.
+fn find_fallback(dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    let best = best_case_match(
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path()),
+        names,
+        Path::is_file,
+    );
+    finish_fallback(dir, names, best, Path::is_file)
+}
+
+fn finish_fallback(
+    dir: &Path,
+    names: &[&str],
+    best: Option<(usize, PathBuf)>,
+    mut is_file: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
+    let limit = best.as_ref().map_or(names.len(), |(rank, _)| rank + 1);
+    // Even when read_dir failed, later exact names may be accessible.
+    for &name in names.iter().take(limit).skip(1) {
+        let direct = dir.join(name);
+        if is_file(&direct) {
+            return Some(direct);
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+fn find_resource_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    // The usual case still does exactly one is_file call and allocates no
+    // scale names or directory snapshot.
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return find_fallback(dir, &[name]);
+    };
+    let scales =
+        ["scale-100", "scale-200", "scale-400"].map(|scale| format!("{stem}.{scale}.{ext}"));
+    find_fallback(dir, &[name, &scales[0], &scales[1], &scales[2]])
 }
 
 /// A file the manifest names, only if it stays inside the game folder. Also tries the
@@ -52,12 +123,8 @@ fn resource(dir: &Path, rel: &str) -> Option<PathBuf> {
     for (i, part) in parts.iter().enumerate() {
         if i + 1 < parts.len() {
             at = at.join(part);
-        } else if let Some(found) = find_file(&at, part) {
-            return Some(found);
-        } else if let Some((stem, ext)) = part.rsplit_once('.') {
-            return ["scale-100", "scale-200", "scale-400"]
-                .iter()
-                .find_map(|s| find_file(&at, &format!("{stem}.{s}.{ext}")));
+        } else {
+            return find_resource_file(&at, part);
         }
     }
     None
@@ -217,6 +284,200 @@ pub(crate) mod tests {
         std::fs::write(dir.join("sample_title.exe"), b"MZ stub").unwrap();
         std::fs::write(dir.join("Assets/logo150.scale-100.png"), b"png").unwrap();
         std::fs::write(dir.join("splash.png"), b"png").unwrap();
+    }
+
+    // The previous lookup is deliberately unchanged as an independent
+    // filesystem oracle, including its per-entry metadata probe.
+    fn old_find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+            })
+    }
+
+    fn old_resource_file(dir: &Path, name: &str) -> Option<PathBuf> {
+        old_find_file(dir, name).or_else(|| {
+            let (stem, ext) = name.rsplit_once('.')?;
+            ["scale-100", "scale-200", "scale-400"]
+                .iter()
+                .find_map(|scale| old_find_file(dir, &format!("{stem}.{scale}.{ext}")))
+        })
+    }
+
+    #[test]
+    fn fallback_rank_keeps_first_readable_match_and_skips_unrelated_metadata() {
+        let mut entries: Vec<PathBuf> = (0..4096)
+            .map(|i| PathBuf::from(format!("unrelated-{i}.bin")))
+            .collect();
+        // Lower-priority matches arrive before the first usable rank-one
+        // match, and a duplicate spelling after it must not replace it.
+        entries.extend(
+            [
+                "first/logo.scale-400.png",
+                "failed/Logo.Scale-100.PNG",
+                "winner/LOGO.SCALE-100.PNG",
+                "duplicate/logo.scale-100.png",
+                "later/logo.scale-200.png",
+            ]
+            .map(PathBuf::from),
+        );
+        let names = [
+            "logo.png",
+            "logo.scale-100.png",
+            "logo.scale-200.png",
+            "logo.scale-400.png",
+        ];
+        let mut probes = Vec::new();
+        let best = best_case_match(entries.into_iter(), &names, |path| {
+            probes.push(path.to_owned());
+            !path.starts_with("failed")
+        });
+        assert_eq!(best, Some((1, PathBuf::from("winner/LOGO.SCALE-100.PNG"))));
+        assert_eq!(
+            probes,
+            [
+                PathBuf::from("first/logo.scale-400.png"),
+                PathBuf::from("failed/Logo.Scale-100.PNG"),
+                PathBuf::from("winner/LOGO.SCALE-100.PNG"),
+            ]
+        );
+        assert_eq!(
+            best_case_match(
+                [PathBuf::from("LOGO.PNG"), PathBuf::from("logo.png")].into_iter(),
+                &names,
+                |_| true
+            ),
+            Some((0, PathBuf::from("LOGO.PNG")))
+        );
+    }
+
+    #[test]
+    fn later_exact_paths_keep_their_rank_even_if_directory_enumeration_failed() {
+        let names = [
+            "logo.png",
+            "logo.scale-100.png",
+            "logo.scale-200.png",
+            "logo.scale-400.png",
+        ];
+        let dir = Path::new("assets");
+        let direct = dir.join(names[2]);
+        let fallback = dir.join("LOGO.SCALE-200.PNG");
+        // The directory could not be enumerated, but a known exact file
+        // is readable, or its metadata succeeds after the enumeration.
+        assert_eq!(
+            finish_fallback(dir, &names, None, |p| p == direct.as_path()),
+            Some(direct.clone())
+        );
+        assert_eq!(
+            finish_fallback(dir, &names, Some((2, fallback.clone())), |p| p
+                == direct.as_path()),
+            Some(direct.clone())
+        );
+        assert_eq!(
+            finish_fallback(dir, &names, Some((2, fallback.clone())), |_| false),
+            Some(fallback)
+        );
+        let base = dir.join("LOGO.PNG");
+        assert_eq!(
+            finish_fallback(dir, &names, Some((0, base.clone())), |_| panic!(
+                "a later direct path must not be checked"
+            )),
+            Some(base)
+        );
+    }
+
+    #[test]
+    fn resource_lookup_matches_old_priority_and_exact_case_preference() {
+        let dir = temp_dir("resource-fallback-order");
+        let check = |name| {
+            assert_eq!(
+                find_resource_file(&dir, name),
+                old_resource_file(&dir, name),
+                "{name}"
+            )
+        };
+        for name in ["missing.png", "noext", "logo.png"] {
+            check(name);
+        }
+        std::fs::write(dir.join("logo.scale-400.png"), b"a").unwrap();
+        check("logo.png");
+        std::fs::write(dir.join("logo.scale-200.png"), b"b").unwrap();
+        check("logo.png");
+        std::fs::create_dir(dir.join("logo.scale-100.png")).unwrap();
+        check("logo.png"); // exact spelling but not a file
+        std::fs::remove_dir(dir.join("logo.scale-100.png")).unwrap();
+        std::fs::write(dir.join("LOGO.SCALE-100.PNG"), b"c").unwrap();
+        check("logo.png");
+        std::fs::write(dir.join("Logo.PNG"), b"d").unwrap();
+        check("logo.png"); // earlier case-insensitive base beats later direct scale
+        std::fs::write(dir.join("logo.png"), b"e").unwrap();
+        check("logo.png"); // direct exact beats duplicate case spellings
+        assert_eq!(
+            find_resource_file(&dir, "logo.png"),
+            Some(dir.join("logo.png"))
+        );
+        std::fs::write(dir.join("NoExt"), b"f").unwrap();
+        check("noext");
+        assert_eq!(find_resource_file(&dir.join("absent"), "logo.png"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "component startup filesystem benchmark; synthetic directory only"]
+    fn many_asset_fallback_lookup_cost() {
+        use std::{hint::black_box, time::Instant};
+        for count in [128, 4096] {
+            let dir = temp_dir("resource-fallback-cost");
+            for i in 0..count {
+                std::fs::write(dir.join(format!("unrelated-{i}.bin")), b"x").unwrap();
+            }
+            std::fs::write(dir.join("logo.scale-400.png"), b"x").unwrap();
+            std::fs::write(dir.join("direct.png"), b"x").unwrap();
+            for name in ["direct.png", "logo.png", "absent.png"] {
+                let expected = old_resource_file(&dir, name);
+                assert_eq!(find_resource_file(&dir, name), expected);
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                for pair in 0..7 {
+                    for optimized in [pair % 2 == 1, pair % 2 == 0] {
+                        let start = Instant::now();
+                        let result = if optimized {
+                            find_resource_file(black_box(&dir), black_box(name))
+                        } else {
+                            old_resource_file(black_box(&dir), black_box(name))
+                        };
+                        let elapsed = start.elapsed().as_nanos();
+                        assert_eq!(result, expected);
+                        if optimized {
+                            new.push(elapsed)
+                        } else {
+                            old.push(elapsed)
+                        }
+                    }
+                }
+                old.sort_unstable();
+                new.sort_unstable();
+                eprintln!(
+                    "{count} entries {name}: old {} [{}..{}] new {} [{}..{}] us/lookup",
+                    old[3] / 1000,
+                    old[0] / 1000,
+                    old[6] / 1000,
+                    new[3] / 1000,
+                    new[0] / 1000,
+                    new[6] / 1000
+                );
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
