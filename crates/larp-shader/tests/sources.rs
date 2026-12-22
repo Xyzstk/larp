@@ -73,6 +73,7 @@ const SCOPED: &[&str] = &[
 const AUX_NAMED: &[&str] = &[
     "emit/bary_gs.rs",
     "emit/host.rs",
+    "emit/partial_wave_tests.rs",
     "emit/rect.rs",
     "emit/validator.rs",
 ];

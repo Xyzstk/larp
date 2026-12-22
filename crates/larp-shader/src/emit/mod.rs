@@ -146,6 +146,9 @@ pub mod fp16_probe;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
+/// `LARP_LOOP_EXIT`'s stuck flag is each invocation's own, run on the host GPU.
+#[cfg(all(test, windows))]
+mod loop_exit_tests;
 mod made;
 mod own_bits;
 mod rect;
@@ -250,13 +253,26 @@ fn windows_switch_for(name: &str, value: Option<&std::ffi::OsStr>, on_wine: bool
 /// already does, instead of returning from the program at the latch. That return inside each
 /// loop made AMD's compiler keep the values of the whole program live through its loops
 /// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
-/// then goes on after the loop (a pixel lane is no longer discarded there). Off unless an on word (`1`)
+/// then goes on after the loop (a pixel lane is no longer discarded there), and from then on
+/// every such loop it runs leaves at its next latch: otherwise a stuck inner loop starts over
+/// on each pass of the loop around it and runs to its limit again (the limits multiply, a
+/// likely cause of a GPU hang seen with the switch on). Off unless an on word (`1`)
 /// ([`WINDOWS_AMD_DEFAULTS`]: it was made for AMD's Windows driver). Part of the
 /// translation: the shader cache keys on it
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
 pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LOOP_EXIT_FOR_TEST.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: [`loop_exit`] on this thread, in place of the environment's word.
+    static LOOP_EXIT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module

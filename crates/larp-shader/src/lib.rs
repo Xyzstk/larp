@@ -138,7 +138,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
 /// DXIL validator wrapper, the synthetic geometry shaders `rect_list_gs` and
-/// `barycentric_gs`, the tests in `emit/lower_tests.rs`, the translations of
+/// `barycentric_gs`, the lower and loop-exit test modules, and the translations of
 /// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
@@ -146,6 +146,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/lower_tests.rs"),
+        include_str!("emit/loop_exit_tests.rs"),
         include_str!("emit/partial_wave_tests.rs"),
         include_str!("emit/sampler_tests.rs"),
         RECT_SOURCE,

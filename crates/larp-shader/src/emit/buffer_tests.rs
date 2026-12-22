@@ -215,6 +215,75 @@ fn unsupported_backends_skip_but_capable_backend_failures_do_not() {
     );
 }
 
+/// How a wait on a fence for one submission ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FenceWait {
+    /// The fence reached its value: the submission's resources may be read and released.
+    Done,
+    /// The device was removed: it no longer uses the resources, which may be released but
+    /// hold nothing to read.
+    Removed,
+    /// Neither, in the time allowed: the GPU may still use the resources, so they are kept.
+    TimedOut,
+}
+
+/// Polls a fence until it reaches `target`, the device is removed, or `timed_out` says to
+/// stop. `poll` returns the fence's completed value and whether the device reports its
+/// removal. A removed device's fence reads `u64::MAX` (D3D12 `GetCompletedValue`), so that
+/// value counts as removal, never as done; `target` is below it.
+pub(super) fn wait_fence(
+    target: u64,
+    mut poll: impl FnMut() -> (u64, bool),
+    mut timed_out: impl FnMut() -> bool,
+) -> FenceWait {
+    debug_assert!(target < u64::MAX, "u64::MAX is the removed device's value");
+    loop {
+        let (completed, removed) = poll();
+        if removed || completed == u64::MAX {
+            return FenceWait::Removed;
+        }
+        if completed >= target {
+            return FenceWait::Done;
+        }
+        if timed_out() {
+            return FenceWait::TimedOut;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// A wait over the scripted polls `seen`, timing out once they run out.
+fn wait_over(seen: &[(u64, bool)]) -> FenceWait {
+    let mut polls = seen.iter().copied();
+    let mut left = seen.len();
+    wait_fence(
+        1,
+        || polls.next().expect("polled past the script"),
+        || {
+            left -= 1;
+            left == 0
+        },
+    )
+}
+
+/// Only a fence seen reaching its value allows readback: a fence still short of it when time
+/// runs out, and a removed device's `u64::MAX`, do not.
+#[test]
+fn a_fence_wait_reads_back_only_once_the_fence_is_reached() {
+    use FenceWait::{Done, Removed, TimedOut};
+    let cases: [(&[(u64, bool)], FenceWait, &str); 6] = [
+        (&[(0, false), (0, false)], TimedOut, "0, then time runs out"),
+        (&[(u64::MAX, false)], Removed, "u64::MAX is removal"),
+        (&[(0, false), (1, false)], Done, "0, then 1"),
+        (&[(0, false), (2, false)], Done, "past the value"),
+        (&[(0, false), (1, true)], Removed, "removal wins over 1"),
+        (&[(0, false), (0, true)], Removed, "removal before 1"),
+    ];
+    for (seen, want, why) in cases {
+        assert_eq!(wait_over(seen), want, "{why}");
+    }
+}
+
 /// Every code of every width from 2 to 16 gives the nearest float by the
 /// method `norm_quotient` takes for its width, and by `exact_norm` for any.
 #[test]
@@ -653,6 +722,10 @@ pub(super) mod gpu {
         }
     }
 
+    /// Held by the loop-exit GPU tests (`loop_exit_tests.rs`) while they dispatch: two of
+    /// them at once on WARP have hung or crashed the test process in cool_fox's runs.
+    pub(in crate::emit) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Serializes tests that temporarily modify global `VIEW_LIMIT` / `TITLE_LIMIT`
     /// against concurrent shader-lowering tests in this module.
     static VIEW_LIMIT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
@@ -688,7 +761,7 @@ pub(super) mod gpu {
         }
     }
 
-    fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(in crate::emit) fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -712,7 +785,7 @@ pub(super) mod gpu {
         r.expect("a buffer")
     }
 
-    fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    pub(in crate::emit) fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
         D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -725,6 +798,58 @@ pub(super) mod gpu {
                     StateAfter: to,
                 }),
             },
+        }
+    }
+
+    /// Runs the closed `list` on `queue` and waits for it to finish. `keep` holds a reference
+    /// to every object the list uses (allocator, heaps, resources, the list, queue and fence); they
+    /// are released once the fence shows the list finished or the device is removed, and
+    /// leaked on any other path (a failed signal, a timeout), where the GPU may still use
+    /// them. `Ok` only when the list finished, so its results may be read.
+    pub(in crate::emit) fn execute_and_wait(
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        list: &ID3D12GraphicsCommandList,
+        keep: Vec<windows::core::IUnknown>,
+    ) -> Result<(), String> {
+        let e = |e: windows::core::Error| e.to_string();
+        // SAFETY: D3D12 calls on live objects. Nothing runs on the GPU before
+        // ExecuteCommandLists, so an early return before it drops nothing in flight; after
+        // it, `keep` is dropped only on `Done` or `Removed`, and forgotten otherwise.
+        unsafe {
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(e)?;
+            let mut keep = keep;
+            keep.push(fence.cast::<windows::core::IUnknown>().map_err(e)?);
+            let lists = [Some(list.cast::<ID3D12CommandList>().map_err(e)?)];
+            queue.ExecuteCommandLists(&lists);
+            if let Err(err) = queue.Signal(&fence, 1) {
+                std::mem::forget(keep);
+                return Err(format!(
+                    "signal failed ({err}); the submission's objects are leaked"
+                ));
+            }
+            let start = std::time::Instant::now();
+            let ended = super::wait_fence(
+                1,
+                || {
+                    (
+                        fence.GetCompletedValue(),
+                        device.GetDeviceRemovedReason().is_err(),
+                    )
+                },
+                || start.elapsed() > std::time::Duration::from_secs(60),
+            );
+            match ended {
+                super::FenceWait::Done => Ok(()),
+                super::FenceWait::Removed => Err(format!(
+                    "device removed: {:?}",
+                    device.GetDeviceRemovedReason()
+                )),
+                super::FenceWait::TimedOut => {
+                    std::mem::forget(keep);
+                    Err("the list did not finish in 60 s; its objects are leaked".to_owned())
+                }
+            }
         }
     }
 

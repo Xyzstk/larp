@@ -2930,7 +2930,9 @@ impl Module {
             | Op::Extract(..)
             | Op::Gep(..) => Effect::Pure,
             Op::Load(p) => {
-                // A constant table reads the same whatever is stored.
+                // A constant table reads the same whatever is stored. (Not a thread's own
+                // variable, `Module::private_global`: a load after its store reads what was
+                // stored, not what an earlier load read.)
                 let base = match *p {
                     V::Inst(g) => match &self.insts[g as usize].op {
                         Op::Gep(_, base, _) => *base,
@@ -2939,7 +2941,7 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g) if self.globals[g as usize].is_constant_table() => Effect::Pure,
                     _ => Effect::Reads,
                 }
             }
@@ -3327,7 +3329,7 @@ impl Module {
     fn in_constant_table(&self, mut p: V) -> bool {
         for _ in 0..=self.insts.len() {
             match p {
-                V::Global(g) => return self.globals[g as usize].init.is_some(),
+                V::Global(g) => return self.globals[g as usize].is_constant_table(),
                 V::Inst(i) => match &self.insts[i as usize].op {
                     Op::Gep(_, base, _) => p = *base,
                     _ => return false,
@@ -3364,7 +3366,7 @@ impl Module {
         }
         let Some(g) = table else { return false };
         let global = &self.globals[g as usize];
-        if global.init.is_none() {
+        if !global.is_constant_table() {
             return false;
         }
         let mut cur = global.ty;
@@ -7348,6 +7350,59 @@ mod tests {
         let ann = m.call(b, h.ann, vec![h.op_ann, handle, h.props]);
         m.call(b, writes, vec![ann, off]);
         [r, sum, idx, handle, ann]
+    }
+
+    /// [`LICM`] reads a thread's own variable (`Module::private_global`) as memory, not as a
+    /// constant table: the load in a loop that stores to it stays in the loop.
+    #[test]
+    fn licm_keeps_a_threads_own_variable_in_its_loop() {
+        let mut k = kit();
+        let (k0, k1, k8) = (k.m.i32(0), k.m.i32(1), k.m.i32(8));
+        let own = k.m.private_global("own", k0);
+        let (h, x) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(h));
+        let now = k.m.load(h, own);
+        let next = k.m.bin(h, Bin::Add, now, k1);
+        k.m.store(h, own, next);
+        let more = k.m.cmp(h, pred::IULT, next, k8);
+        k.m.terminate(h, Term::CondBr(more, h, x));
+        k.m.call(x, k.writes, vec![next, k1]);
+        k.m.terminate(x, Term::Ret);
+
+        k.m.optimise(LICM);
+        let in_loop = |b: usize, want: fn(&Op) -> bool| {
+            k.m.blocks[b].body.iter().filter(|&&id| want(&k.m.insts[id as usize].op)).count()
+        };
+        assert_eq!(
+            in_loop(h, |op| matches!(op, Op::Load(_))),
+            1,
+            "the loop reads the variable on every pass"
+        );
+        assert_eq!(
+            in_loop(h, |op| matches!(op, Op::Store(V::Global(_), _))),
+            1,
+            "the loop writes the variable on every pass"
+        );
+        k.m.write();
+    }
+
+    /// [`LICM`]'s bounds test takes a constant table, never a thread's own variable with the
+    /// same initialiser: hoisting a load of the variable would read a stale value.
+    #[test]
+    fn in_bounds_constant_takes_a_table_not_a_threads_own_variable() {
+        let mut k = kit();
+        let k0 = k.m.i32(0);
+        let i32_ty = k.m.type_of(k0);
+        let table = k.m.constant_global("table", k0);
+        let own = k.m.private_global("own", k0);
+        assert!(
+            k.m.in_bounds_constant(table, i32_ty),
+            "the constant table is in bounds"
+        );
+        assert!(
+            !k.m.in_bounds_constant(own, i32_ty),
+            "the thread's own variable is not a table"
+        );
     }
 
     #[test]
