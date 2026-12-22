@@ -646,20 +646,72 @@ pub(crate) struct SplitPlan {
 /// None for a program executed as made. Even a one-record prefix keeps
 /// the clamp. Output can be smaller than the scene (see `output_mode::resolve`),
 /// so the GPU decides the tail.
-pub(crate) fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
+#[cfg(test)]
+fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
     split_mode().plan(hash, output)
 }
 
+/// Immutable facts of the first *final* host stage. Inspired by Vodka's
+/// per-pipeline classification (skuzadev, 59c056f589948deab312b25b7523929ca5fd39cb).
+/// Neither the current output dimensions nor any dispatch/resource lifetime
+/// decision is cached here: those are still evaluated on every use.
+pub(crate) struct FirstStageFacts {
+    grid: Option<Grid>,
+    pub(crate) stores: bool,
+    pub(crate) spatial_filter: bool,
+    pub(crate) after_compute: Option<crate::barriers::Wait>,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) bound: Bound,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) check_tag: u32,
+}
+
+impl FirstStageFacts {
+    pub(crate) fn new(stage: &crate::pipeline::host::Stage) -> Self {
+        let translated = stage.translated();
+        Self::from_parts(&stage.shader.hash, translated.stores || translated.stores_images)
+    }
+
+    fn from_parts(hash: &str, stores: bool) -> Self {
+        Self {
+            grid: grid_for(hash),
+            stores,
+            spatial_filter: hash == crate::rr::hit::SPATIAL_FILTER_HASH,
+            after_compute: crate::barriers::Wait::after_compute(hash),
+            #[cfg(feature = "diagnostics")]
+            bound: bounded(hash),
+            #[cfg(feature = "diagnostics")]
+            check_tag: hash.get(..8).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(u32::MAX),
+        }
+    }
+
+    pub(crate) fn split_plan(&self, output: (u32, u32)) -> Option<SplitPlan> {
+        self.plan(split_mode(), output)
+    }
+
+    fn plan(&self, mode: SplitMode, output: (u32, u32)) -> Option<SplitPlan> {
+        mode.plan_grid(self.grid?, output)
+    }
+}
+
+fn grid_for(hash: &str) -> Option<Grid> {
+    OVER.binary_search_by_key(&hash, |&(h, _)| h).ok().map(|i| OVER[i].1)
+}
+
 impl SplitMode {
-    fn plan(self, hash: &str, (width, height): (u32, u32)) -> Option<SplitPlan> {
-        let i = OVER.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+    #[cfg(test)]
+    fn plan(self, hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
+        self.plan_grid(grid_for(hash)?, output)
+    }
+
+    fn plan_grid(self, grid: Grid, (width, height): (u32, u32)) -> Option<SplitPlan> {
         let mut plan = SplitPlan { mode: self, unconditional: self.capacity() };
         // vkd3d-proton has to emulate count-buffered dispatches. Keep the
         // plain dispatches there and for grids we cannot estimate.
         if self == Self::Wine || !(1..=5120).contains(&width) || !(1..=2160).contains(&height) {
             return Some(plan);
         }
-        let groups = match OVER[i].1 {
+        let groups = match grid {
             Grid::Content => return Some(plan),
             Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
             Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
@@ -1708,5 +1760,96 @@ void main(uint3 group : SV_GroupID) {
             &[("LARP_D3D12_DEBUG", "1")],
             check_on_card,
         );
+    }
+}
+
+#[cfg(test)]
+mod first_stage_facts_tests {
+    use super::*;
+
+    fn original(mode: SplitMode, hash: &str, (width, height): (u32, u32)) -> Option<(u32, u32)> {
+        let i = OVER.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+        let capacity = mode.capacity();
+        if mode == SplitMode::Wine || !(1..=5120).contains(&width) || !(1..=2160).contains(&height) {
+            return Some((capacity, capacity));
+        }
+        let groups = match OVER[i].1 {
+            Grid::Content => return Some((capacity, capacity)),
+            Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
+            Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
+        };
+        Some((capacity, groups.div_ceil(PART).min(capacity)))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn precomputed_diagnostic_bounds_preserve_every_classified_program() {
+        for &(hash, expected) in BOUNDED {
+            let facts = FirstStageFacts::from_parts(hash, false);
+            assert_eq!(facts.bound, expected, "{hash}");
+            assert_eq!(facts.check_tag, u32::from_str_radix(&hash[..8], 16).unwrap());
+        }
+    }
+
+    /// Compare the old per-record classifier to the final-stage facts without
+    /// any GPU work. Use changing output sizes to keep the live plan calculation.
+    #[test]
+    #[ignore = "component timing on an idle host"]
+    fn first_stage_classification_cost() {
+        use std::{hint::black_box, time::Instant};
+        let hashes: Vec<_> = OVER.iter().map(|&(h, _)| h).chain(["unknown", crate::rr::hit::SPATIAL_FILTER_HASH]).collect();
+        let facts: Vec<_> = hashes.iter().map(|h| FirstStageFacts::from_parts(h, false)).collect();
+        let sizes = [(1280, 720), (1920, 1080), (3840, 2160), (5121, 2160)];
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for pair in 0..9 {
+            for cached in [pair % 2 == 0, pair % 2 != 0] {
+                let t = Instant::now();
+                let mut sum = 0u64;
+                for i in 0..131_072 {
+                    let k = black_box(i % hashes.len());
+                    let size = black_box(sizes[i % sizes.len()]);
+                    let mode = black_box(SplitMode::Native);
+                    let n = if cached {
+                        facts[k].plan(mode, size).map(|p| p.unconditional)
+                    } else {
+                        original(mode, black_box(hashes[k]), size).map(|p| p.1)
+                    };
+                    sum += u64::from(n.unwrap_or(0));
+                }
+                black_box(sum);
+                let elapsed = t.elapsed().as_nanos();
+                if cached { new.push(elapsed); } else { old.push(elapsed); }
+            }
+        }
+        old.sort_unstable();
+        new.sort_unstable();
+        eprintln!("classification median ns per 131072 records: old={} new={} ranges={:?}/{:?}, fact_size={}", old[4], new[4], (old[0], old[8]), (new[0], new[8]), std::mem::size_of::<FirstStageFacts>());
+    }
+
+    #[test]
+    fn precomputed_first_stage_facts_match_dynamic_classifier_and_resize() {
+        for hash in OVER.iter().map(|&(h, _)| h).chain([
+            "", "unknown", "bad", "00000000", "FFFFFFFF",
+            crate::rr::hit::SPATIAL_FILTER_HASH, "a1f6cdf8874960a9",
+        ]) {
+            for stores in [false, true] {
+                let facts = FirstStageFacts::from_parts(hash, stores);
+                assert_eq!(facts.stores, stores);
+                assert_eq!(facts.spatial_filter, hash == crate::rr::hit::SPATIAL_FILTER_HASH);
+                assert!(facts.after_compute == crate::barriers::Wait::after_compute(hash));
+                #[cfg(feature = "diagnostics")]
+                {
+                    assert_eq!(facts.bound, bounded(hash));
+                    assert_eq!(facts.check_tag, hash.get(..8).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(u32::MAX));
+                }
+                for mode in [SplitMode::Wine, SplitMode::Native, SplitMode::Extended] {
+                    for size in [(0, 0), (1, 1), (1280, 720), (1920, 1080), (2041, 2048), (3840, 2160), (5120, 2160), (5121, 2160), (5120, 2161), (u32::MAX, u32::MAX)] {
+                        let actual = facts.plan(mode, size).map(|p| (p.mode.capacity(), p.unconditional));
+                        assert_eq!(actual, original(mode, hash, size), "{hash} {size:?}");
+                    }
+                }
+            }
+        }
     }
 }

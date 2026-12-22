@@ -5016,7 +5016,7 @@ impl State {
             return false;
         }
         let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
-            && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
+            && !p.first_stage_facts.as_ref().is_some_and(|facts| facts.stores);
         #[cfg(feature = "diagnostics")]
         if out {
             quad_count(QuadN::Skipped, 1);
@@ -9908,8 +9908,8 @@ impl State {
         } else {
             None
         };
-        let program = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
-        let plan = program.and_then(|hash| crate::indirect::split_plan(hash, crate::host::output_size()));
+        let facts = based.and(p.first_stage_facts.as_ref());
+        let plan = facts.and_then(|facts| facts.split_plan(crate::host::output_size()));
         let parts = if let Some((base, plan)) = based.zip(plan) {
             let Some(signature) = split_signature() else {
                 why("no split dispatch signature");
@@ -9920,7 +9920,7 @@ impl State {
             None
         };
         #[cfg(feature = "diagnostics")]
-        let exempt = program.filter(|_| parts.is_none()).map(crate::indirect::bounded);
+        let exempt = facts.filter(|_| parts.is_none()).map(|facts| facts.bound);
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -9955,8 +9955,8 @@ impl State {
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
-                let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                let tag = facts.map_or(u32::MAX, |facts| facts.check_tag);
+                crate::indirect::record_check(list, (&bounded, at), tag)
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -10043,9 +10043,7 @@ impl State {
                 && parts.is_none()
                 && crate::rr::active()
                 && list.rr.is_graphics()
-                && p.stages
-                    .first()
-                    .is_some_and(|s| s.shader.hash == crate::rr::hit::SPATIAL_FILTER_HASH)
+                && p.first_stage_facts.as_ref().is_some_and(|facts| facts.spatial_filter)
                 && let [Root::Table(scene), Root::Table(refl), ..] =
                     self.roots_ref(true).as_slice()
                 && *scene != 0
@@ -10093,7 +10091,7 @@ impl State {
 }
 
 fn order_compute_output(list: &HostList, pipeline: &HostPipeline) {
-    if let Some(wait) = pipeline.stages.first().and_then(|s| crate::barriers::Wait::after_compute(&s.shader.hash)) {
+    if let Some(wait) = pipeline.first_stage_facts.as_ref().and_then(|facts| facts.after_compute) {
         crate::barriers::wait(list, wait);
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| tracing::info!("window visibility: ordered the culling dispatch's writes on the GPU"));

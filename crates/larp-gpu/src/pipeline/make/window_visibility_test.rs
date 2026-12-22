@@ -139,24 +139,26 @@ fn window_visibility_dispatch_records_its_wait() {
     };
     let plan = translated.binding_plan();
     let shader = Shader::for_test("compute", "a1f6cdf8874960a9", translated, None);
+    let stages = vec![Stage {
+        shader: shader.clone(),
+        user_data: None,
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        walks_listed: false,
+        heap_structures: false,
+        quad: false,
+        fallback: false,
+        plan,
+    }];
     let made = HostPipeline {
         compute: true,
         group_base: None,
         mesh: false,
         pso,
         root,
-        stages: vec![Stage {
-            shader: shader.clone(),
-            user_data: None,
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            walks_listed: false,
-            heap_structures: false,
-            quad: false,
-            fallback: false,
-            plan,
-        }],
+        first_stage_facts: stages.first().map(crate::indirect::FirstStageFacts::new),
+        stages,
         slots: 0,
         inputs: Vec::new(),
         rects: false,

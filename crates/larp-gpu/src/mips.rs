@@ -349,10 +349,12 @@ fn piece_bounds(layout: &larp_formats::texture::Layout, new: (u32, u32)) -> (std
     (new.0..new.1.min(layout.desc.mips), slices)
 }
 
-/// Small changes need at most one word of coverage. Keep the sparse
-/// representation for larger arrays without allocating for absent pieces.
+/// Small changes need at most one word of coverage. For larger ordinary
+/// arrays, group the completed levels by slice without allocating for absent
+/// slices. Retain the general sparse representation for other ranges.
 enum DonePieces {
     Inline { first: u32, slices: u32, missing: u64 },
+    SliceMasks(BTreeMap<u32, u16>),
     Many(BTreeSet<(u32, u32)>),
 }
 
@@ -360,7 +362,11 @@ impl DonePieces {
     fn new(levels: std::ops::Range<u32>, slices: u32) -> Self {
         let count = u64::from(levels.end.saturating_sub(levels.start)) * u64::from(slices);
         if count > 64 {
-            return Self::Many(BTreeSet::new());
+            return if levels.end <= u16::BITS {
+                Self::SliceMasks(BTreeMap::new())
+            } else {
+                Self::Many(BTreeSet::new())
+            };
         }
         let missing = if count == 64 { u64::MAX } else { (1u64 << count) - 1 };
         Self::Inline { first: levels.start, slices, missing }
@@ -381,6 +387,13 @@ impl DonePieces {
                     }
                 }
             }
+            Self::SliceMasks(done) => {
+                for (level, slice) in pieces {
+                    if let Some(bit) = 1u16.checked_shl(level) {
+                        *done.entry(slice).or_default() |= bit;
+                    }
+                }
+            }
             Self::Many(done) => done.extend(pieces),
         }
     }
@@ -388,6 +401,18 @@ impl DonePieces {
     fn missing(&self, levels: std::ops::Range<u32>, slices: u32) -> usize {
         match self {
             Self::Inline { missing, .. } => missing.count_ones() as usize,
+            Self::SliceMasks(done) => {
+                // Both construction and completion use the change's fixed
+                // piece_bounds. In particular a range ending at 16 includes
+                // the highest bit, not a wrapped shift.
+                debug_assert!(levels.end <= u16::BITS);
+                let from = |level| u16::MAX.checked_shl(level).unwrap_or(0);
+                let mask = from(levels.start) & !from(levels.end);
+                let expected = levels.len() * slices as usize;
+                let present = done.range(..slices)
+                    .map(|(_, bits)| (*bits & mask).count_ones() as usize).sum::<usize>();
+                expected - present
+            }
             Self::Many(done) => {
                 // Distinct pairs only. A shifted layout may contribute
                 // pieces outside the original change's level interval.
@@ -5145,7 +5170,10 @@ mod upload_image_tests {
 
     #[test]
     fn piece_coverage_matches_the_level_slice_grid_across_reads() {
-        for (start, end, slices) in [(7, 3, 5), (1, 2, 0), (3, 4, 1), (2, 8, 6), (4, 12, 8), (2, 7, 13)] {
+        for (start, end, slices) in [
+            (7, 3, 5), (1, 2, 0), (3, 4, 1), (2, 8, 6), (4, 12, 8),
+            (2, 7, 13), (2, 16, 2048), (15, 16, 2048), (16, 18, 40),
+        ] {
             let levels = start..end;
             let mut pieces = DonePieces::new(levels.clone(), slices);
             let mut seen = BTreeSet::new();
@@ -5158,12 +5186,27 @@ mod upload_image_tests {
                     .count();
                 assert_eq!(pieces.missing(levels.clone(), slices), expected);
             };
-            check(vec![(0, 0), (start, slices), (end, 0), (u32::MAX, 0)]);
+            check(vec![(0, 0), (start, slices), (end, 0), (u32::MAX, 0), (start, u32::MAX)]);
             for level in levels.clone().rev() {
                 check((0..slices).rev().map(|slice| (level, slice)).collect());
                 check(vec![(level, 0), (level, 0)]);
             }
         }
+    }
+
+    #[test]
+    fn large_piece_coverage_stores_one_mask_per_present_slice() {
+        let mut pieces = DonePieces::new(0..16, 2048);
+        let DonePieces::SliceMasks(empty) = &pieces else { panic!("large array uses sparse masks") };
+        assert!(empty.is_empty());
+        pieces.extend(vec![(0, 2047), (15, 2047), (15, 2047), (16, 2047), (0, u32::MAX)]);
+        assert_eq!(pieces.missing(0..16, 2048), 2048 * 16 - 2);
+        let DonePieces::SliceMasks(masks) = &pieces else { panic!("mask variant is retained") };
+        assert_eq!(masks.len(), 2);
+        assert_eq!(masks[&2047], 0x8001);
+        assert_eq!(masks[&u32::MAX], 1);
+        assert!(matches!(DonePieces::new(16..18, 40), DonePieces::Many(_)));
+        assert!(matches!(DonePieces::new(0..8, 8), DonePieces::Inline { .. }));
     }
 
     /// cargo test -p larp-gpu --lib mip_piece_cost -- --ignored --nocapture
