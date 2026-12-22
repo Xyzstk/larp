@@ -3772,6 +3772,46 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Takes out the title's limit on the camera's turn between two frames. It
+/// shortens the motion vectors of a fast turn, and upscaling and frame
+/// generation then smear or double the picture. Only where the player asks for
+/// it with `LARP_TURN_LIMIT=0`: what else the title does with the limit was not
+/// compared in the game yet. Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    if !turn_limit_lifted(std::env::var("LARP_TURN_LIMIT").ok().as_deref()) {
+        return;
+    }
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet; the bytes are checked before they change.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
+/// Whether `LARP_TURN_LIMIT`'s value takes the limit out: an off word only.
+fn turn_limit_lifted(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[cfg(test)]
+#[test]
+fn the_turn_limit_stays_unless_an_off_word_asks() {
+    for kept in [None, Some(""), Some(" "), Some("1"), Some("on"), Some("maybe")] {
+        assert!(!turn_limit_lifted(kept), "{kept:?}");
+    }
+    for lifted in ["0", " off ", "False", "no"] {
+        assert!(turn_limit_lifted(Some(lifted)), "{lifted}");
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's

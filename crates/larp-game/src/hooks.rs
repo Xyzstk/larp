@@ -1442,6 +1442,11 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    /// The jump taken when the camera turned further since the last frame than
+    /// about 330 degrees a second allow. Its way moves the last frame's camera
+    /// towards this one's, and motion vectors are made from the two. Made
+    /// nops, a fast turn takes the way of a slow one.
+    pub turn_limit: Option<Load>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
     /// Where the take of a frame batch context breaks on an empty pool
@@ -2243,6 +2248,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    // ja +326h.
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     audio_mix_unlock: Some(AudioMixUnlock {
         // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
         rva: 0x526_7747,
@@ -2475,6 +2482,19 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// The turn limit's `ja` becomes nops of its length, nothing beside it.
+    #[test]
+    fn the_turn_limit_is_one_jump() {
+        for l in HOOKS.iter().filter_map(|h| h.turn_limit) {
+            assert_eq!((l.old.len(), &l.old[..2]), (6, &[0x0F, 0x87][..]), "a ja rel32");
+            assert_eq!(l.new, [0x90; 6]);
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("the build's entry");
+        assert_eq!(l.rva, 0x87_52D4);
     }
 
     #[test]
