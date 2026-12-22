@@ -234,6 +234,14 @@ wait_for() { # <file> : up to 5 s
   return 1
 }
 
+wait_file_gone() { # <file> : up to 5 s for an asynchronously stopped inhibitor
+  for _ in $(seq 1 50); do
+    [[ ! -e "$1" ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
 infos() { grep '^info:' "$LOG/err" | tr '\n' '|'; }
 started() { [[ -e "$LOG/umu.started" ]] && echo yes || echo no; }
 
@@ -314,6 +322,7 @@ assert_eq "GNOME Wayland: gnome-session-inhibit is up while the game runs" "gnom
 assert_eq "GNOME Wayland: it inhibits idle, around a watchdog" \
   "--inhibit idle --reason larp is running bash -c while kill -0 \"\$1\" 2>/dev/null; do sleep 1; done _ $(sed -n 's/.* _ \([0-9]*\)$/\1/p' "$LOG/gnome-session-inhibit.args")" \
   "$(cat "$LOG/gnome-session-inhibit.args")"
+wait_file_gone "$LOG/gnome-session-inhibit.alive"
 assert_eq "GNOME Wayland: the inhibitor is gone afterwards" "no" "$([[ -e "$LOG/gnome-session-inhibit.alive" ]] && echo yes || echo no)"
 assert_eq "GNOME Wayland: the X server (Xwayland) is left alone" "" "$(calls)"
 assert_eq "GNOME Wayland: the watchdog does not outlive the launcher" "gone" "$(watchdog_state gnome-session-inhibit)"
@@ -324,6 +333,7 @@ assert_eq "KDE Wayland: the game's exit code is returned" "5" "$RC"
 assert_eq "KDE Wayland: kde-inhibit is up while the game runs" "kde-inhibit " "$(tools_during)"
 assert_eq "KDE Wayland: it inhibits power management and the screensaver" "--power --screenSaver" \
   "$(cut -d' ' -f1,2 "$LOG/kde-inhibit.args")"
+wait_file_gone "$LOG/kde-inhibit.alive"
 assert_eq "KDE Wayland: the inhibitor is gone afterwards" "no" "$([[ -e "$LOG/kde-inhibit.alive" ]] && echo yes || echo no)"
 assert_eq "KDE Wayland: the X server is left alone" "" "$(calls)"
 
@@ -336,6 +346,7 @@ assert_eq "COSMIC Wayland: screensaver-inhibit.py is up while the game runs" "sc
 assert_eq "COSMIC Wayland: it holds the screensaver for larp, around a watchdog" \
   "larp is running bash -c while kill -0 \"\$1\" 2>/dev/null; do sleep 1; done _ $(sed -n 's/.* _ \([0-9]*\)$/\1/p' "$LOG/screensaver-inhibit.py.args")" \
   "$(cat "$LOG/screensaver-inhibit.py.args")"
+wait_file_gone "$LOG/screensaver-inhibit.py.alive"
 assert_eq "COSMIC Wayland: the inhibitor is gone afterwards" "no" "$([[ -e "$LOG/screensaver-inhibit.py.alive" ]] && echo yes || echo no)"
 assert_eq "COSMIC Wayland: the X server (Xwayland) is left alone" "" "$(calls)"
 assert_eq "COSMIC Wayland: the watchdog does not outlive the launcher" "gone" "$(watchdog_state screensaver-inhibit.py)"
@@ -538,6 +549,7 @@ for sig in INT TERM HUP; do
   wait "$pid" 2>/dev/null
   RC=$?
   assert_eq "SIG$sig, KDE: the launcher ends by the signal" "$((128 + $(signum "$sig")))" "$RC"
+  wait_file_gone "$LOG/kde-inhibit.alive"
   assert_eq "SIG$sig, KDE: the inhibitor is gone" "no" "$([[ -e "$LOG/kde-inhibit.alive" ]] && echo yes || echo no)"
   assert_eq "SIG$sig, KDE: the watchdog is gone" "gone" "$(watchdog_state kde-inhibit)"
 done
