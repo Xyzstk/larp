@@ -1572,7 +1572,17 @@ pub(crate) mod drawstat {
     pub(super) const REBIND_DRAINED: usize = 79;
     pub(super) const REBIND_REFUSED: usize = 80;
     pub(super) const SWAP_REPLAYED: usize = 81;
-    const N: usize = SWAP_REPLAYED + 1;
+    pub(crate) const DIRECT_HITS: usize = 82;
+    pub(crate) const DIRECT_MISSES: usize = 83;
+    pub(crate) const SAMPLER_SKIPS: usize = 84;
+    pub(crate) const PLACED_READY: usize = 85;
+    /// Eligible owned SRV hits, followed by misses.
+    pub(crate) const OWNED_SRV: usize = PLACED_READY + 1;
+    /// Eligible texture SRV hits, followed by misses.
+    pub(crate) const TEXTURE_SRV: usize = OWNED_SRV + 2;
+    /// Direct misses whose completed use could be retained.
+    pub(crate) const DIRECT_STORED: usize = TEXTURE_SRV + 2;
+    const N: usize = DIRECT_STORED + 1;
 
     /// The bucket for a call to `readable`: empty views return before any
     /// other classification; otherwise keep the classification found.
@@ -1668,6 +1678,11 @@ pub(crate) mod drawstat {
             v[TEXTURE_UNORDERED],
             v[READABLE_EMPTY],
             v[OTHER],
+        );
+        tracing::debug!(
+            "  readable per frame: direct hits {:.0}, misses {:.0}, sampler skips {:.0}, staged placed reads marked ready {:.0}, staged owned SRV hits {:.0}, misses {:.0}, staged texture SRV hits {:.0}, misses {:.0}, direct stored {:.0}",
+            v[DIRECT_HITS], v[DIRECT_MISSES], v[SAMPLER_SKIPS], v[PLACED_READY],
+            v[OWNED_SRV], v[OWNED_SRV + 1], v[TEXTURE_SRV], v[TEXTURE_SRV + 1], v[DIRECT_STORED],
         );
         tracing::debug!(
             "  texture reads on the bind path per frame: {:.0} with their host side found; {:.0} asks answered by a \

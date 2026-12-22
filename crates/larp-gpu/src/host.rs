@@ -7299,6 +7299,7 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    readable_epoch: std::sync::atomic::AtomicU64,
     /// The last command was a full global barrier. Only the recording thread
     /// changes this, and borrowing the list for other work invalidates it.
     pub(crate) after_full_barrier: std::sync::atomic::AtomicBool,
@@ -16226,6 +16227,7 @@ impl Host {
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 compute_fallback: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                readable_epoch: Default::default(),
                 after_full_barrier: std::sync::atomic::AtomicBool::new(false),
                 has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
                 has_wrote_textures: std::sync::atomic::AtomicBool::new(false),
@@ -22255,8 +22257,20 @@ impl HostList {
         self.title
     }
 
+    /// Recording-local invalidation only. The list owns all retained copies.
+    pub(crate) fn invalidate_reads(&self) {
+        self.readable_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Recording serial and changes that can end a repeated read.
+    pub(crate) fn read_key(&self) -> (u64, u64, u64, u64) {
+        let (id, refresh) = self.refresh_key();
+        (id, refresh, self.texture_writes(), self.readable_epoch.load(Ordering::Relaxed))
+    }
+
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
+        self.invalidate_reads();
         self.has_barrier.store(true, Ordering::Relaxed);
     }
 
@@ -35447,6 +35461,7 @@ pub(crate) mod pix_test_support {
             has_away: std::sync::atomic::AtomicBool::new(false),
             compute_fallback: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            readable_epoch: Default::default(),
             after_full_barrier: std::sync::atomic::AtomicBool::new(false),
             has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
             has_wrote_textures: std::sync::atomic::AtomicBool::new(false),

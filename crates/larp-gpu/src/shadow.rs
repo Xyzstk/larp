@@ -3754,6 +3754,7 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        list.invalidate_reads();
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.note_last_write();
         // The fed heap: what shaders write stays in its card buffer, and
@@ -6001,6 +6002,25 @@ pub(crate) fn keep_mirror(address: u64, len: u64) -> bool {
 /// ask that uses the copy and lets it go.
 #[track_caller]
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
+    found_with_span(address, len, &mut None)
+}
+
+/// Start addresses and exclusive end limit proven by the same registry lookup.
+/// Loose windows, pieces and heap shortcuts supply no reusable interval.
+pub(crate) struct AnswerSpan {
+    pub(crate) starts: std::ops::Range<u64>,
+    pub(crate) end: u64,
+}
+
+#[track_caller]
+pub(crate) fn find_with_span(address: u64, len: u64) -> (Option<Arc<Shadow>>, Option<AnswerSpan>) {
+    let mut span = None;
+    let copy = found_with_span(address, len, &mut span).map(Found::shared);
+    (copy, span)
+}
+
+#[track_caller]
+fn found_with_span(address: u64, len: u64, span: &mut Option<AnswerSpan>) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
     // Raw pages and rounded views can extend past a suballocation, but never
     // past its backing buffer. Synthetic bytes cannot use a loose CPU window.
@@ -6030,7 +6050,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
+    lookup(address, len, end, span).map(Found::Shared)
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -6502,7 +6522,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Option<Arc<Shadow>> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -6514,9 +6534,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let (key, seen, plan) = {
             let map = buffers();
             let Some((key, from, until)) = holding_span(&map, address, end) else {
+                *span = None;
                 return missed(map, address, end, len);
             };
             let entry = &map[&key];
+            *span = entry.object.is_none().then_some(AnswerSpan { starts: from..until, end: entry.end });
             if let Some(shadow) = &entry.shadow {
                 shadow.cancel_probe();
                 // The fed heap, which is no buffer object's: its copy stands
@@ -7186,6 +7208,9 @@ pub(crate) fn near(va: u64) -> String {
 }
 
 #[cfg(test)]
+pub(crate) use tests::readback_source;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -7287,7 +7312,7 @@ mod tests {
         }
     }
 
-    fn readback_source(start: u64) -> Arc<Shadow> {
+    pub(crate) fn readback_source(start: u64) -> Arc<Shadow> {
         let buffer = crate::host::pix_test_support::mock_resource();
         Arc::new(Shadow::new(buffer, std::ptr::null_mut(), 0, start, CARD_LEAST))
     }
