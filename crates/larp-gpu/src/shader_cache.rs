@@ -102,6 +102,7 @@ struct SettingsKeyInputs<'a> {
     host_float_bits: u32,
     host_nvidia: bool,
     shader_opt: u32,
+    fast_buf_addr: bool,
     shader_d2: bool,
     loop_report: bool,
     mesh_edge_flags: bool,
@@ -162,6 +163,7 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 
 /// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
 /// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_SHADER_D2`, `LARP_LOOP_REPORT`,
+///   `LARP_HOST_FLOAT`, `LARP_FAST_BUF_ADDR`,
 ///   `LARP_MESH_EDGE_FLAGS`, `LARP_HOST_NATIVE16`, `LARP_HOST_F32TOF16`,
 ///   `LARP_USER_DATA_DENSE` and `LARP_USER_TABLE_WORDS` are represented by typed
 ///   [`SettingsKeyInputs`] fields rather than raw strings.
@@ -178,6 +180,8 @@ fn collect_extra_switches<'a>(
     for &name in names {
         match name {
             "LARP_SHADER_LOOP_LIMIT"
+            | "LARP_HOST_FLOAT"
+            | "LARP_FAST_BUF_ADDR"
             | "LARP_SHADER_OPT"
             | "LARP_SHADER_D2"
             | "LARP_LOOP_REPORT"
@@ -221,6 +225,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     hash_bytes(hash, &[u8::from(settings.host_nvidia)]);
     hash_bytes(hash, &settings.shader_opt.to_le_bytes());
 
+    if settings.fast_buf_addr {
+        hash_tagged(hash, b"opt", b"fast_buf_addr", &[1]);
+    }
     if settings.shader_d2 {
         hash_tagged(hash, b"opt", b"shader_d2", &[1]);
     }
@@ -313,6 +320,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         // NVIDIA graphics stages read user data at rows the driver cannot know.
         host_nvidia: larp_shader::emit::host_nvidia(),
         shader_opt: larp_shader::emit::shader_opt(),
+        fast_buf_addr: larp_shader::emit::fast_buf_addr(),
         shader_d2: larp_shader::emit::shader_d2(),
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),

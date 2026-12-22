@@ -169,7 +169,7 @@ pub use sampler::{MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, StaticSampler, lod_bias};
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
     EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
-    coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia,
+    coherent_views_enabled, fast_buf_addr, heap_first_lane_enabled, host_float_bits, host_nvidia,
     host_is_intel, host_uses_wave32, intel_forms, ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_amd, set_host_intel,
     set_host_max_wave, host_native16, set_host_native16, host_f32tof16, host_f32tof16_asked, set_host_f32tof16,
     set_host_nvidia, set_ps_keep_waterfall_default, table_atomics, lds_wave_fence_on, moves_user_data, take_list_reads, user_data_dense,

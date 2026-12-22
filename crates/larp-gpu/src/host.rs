@@ -6877,11 +6877,20 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: keeping console pixel-shader waterfall loops (LARP_PS_KEEP_WATERFALL)"
             );
         }
-        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+        if nvidia {
+            let bits = larp_shader::emit::host_float_bits();
             tracing::info!(
-                bits = larp_shader::emit::host_float_bits(),
-                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+                bits,
+                "NVIDIA float forms: LARP_HOST_FLOAT={bits} ({bits:#04x})"
             );
+            if bits & !0b111 != 0 {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    tracing::warn!(
+                        "NVIDIA float forms: LARP_HOST_FLOAT={bits} ({bits:#04x}) enables experimental math that may change rendering. Unset LARP_HOST_FLOAT to restore defaults (said once)"
+                    );
+                });
+            }
         }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));

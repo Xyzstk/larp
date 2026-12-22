@@ -75,7 +75,7 @@ impl Lower<'_> {
                 None => None,
             };
             let half = match known(self, x) {
-                None => self.s.m.packed_half(c, x, false, true, &mut self.half_phis),
+                None => self.s.m.packed_half(c, x, false, !super::host_half_nan(), &mut self.half_phis),
                 Some(_) => Some(x),
             };
             if let Some(h) = half {
@@ -108,7 +108,7 @@ impl Lower<'_> {
         let half = self.s.m.half();
         let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
         let word = self.half_dword(h);
-        if self.s.m.is_computed(f) {
+        if super::host_half_nan() || self.s.m.is_computed(f) {
             return Some(word);
         }
         let x = self.as_int(f);
@@ -135,8 +135,14 @@ impl Lower<'_> {
         if !super::host_f32tof16() || self.s.m.float_k(f).is_some() {
             return None;
         }
+        // Keep the device probe strict. Only translated programs may accept
+        // host overflow to infinity and changes to NaN payloads.
+        if host_float_bits() & 64 != 0 {
+            let i32t = self.s.t.i32;
+            return Some(self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]));
+        }
         let bits = self.as_int(f);
-        let keep_nan = !self.s.m.is_computed(f);
+        let keep_nan = !super::host_half_nan() && !self.s.m.is_computed(f);
         Some(host_rtz_half(&mut self.s, self.cur, f, bits, keep_nan))
     }
 
@@ -1914,17 +1920,7 @@ mod tests {
         });
     }
 
-    fn with_host_float_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
-        struct Reset(Option<u32>);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                super::super::set_test_host_float_bits(self.0);
-            }
-        }
-        let prev = super::super::set_test_host_float_bits(Some(bits));
-        let _guard = Reset(prev);
-        f()
-    }
+    use super::super::with_host_float_bits;
 
     #[test]
     fn const_zero_and_literal_zero_neg_preserve_sign_without_fsub() {
@@ -2255,6 +2251,21 @@ mod tests {
                 assert_eq!(h, [0x8000, 0x0000][i], "{label}: FMad folded c case {i}");
             },
         );
+    }
+
+    #[test]
+    fn host_half_nan_reuses_native_narrowing_for_widening() {
+        let words = [vop1(0x00a, 5, vgpr(1)), vop1(0x00b, 0, vgpr(5))];
+        for bits in [31, 63] {
+            let sh = with_host_float_bits(bits, || with_host_native16(true, || build_cs(&words)));
+            let listing = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+            assert_eq!(listing.contains("[Int(131),"), bits == 31, "{listing}");
+            let cases = [0.0f32, -0.0, 1.0, -2.0, 65504.0, f32::from_bits(0x33800000)]
+                .map(|x| [x.to_bits(), 0, 0, 0]);
+            run_cases(&sh, &cases, |label, i, got| {
+                assert_eq!(got, cases[i][0], "{label} case {i} bits {bits}");
+            });
+        }
     }
 
     #[test]

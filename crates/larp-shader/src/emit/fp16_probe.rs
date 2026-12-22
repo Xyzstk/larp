@@ -647,6 +647,23 @@ pub(super) mod tests {
     use super::super::lower::f16_bits_rne_model;
     use super::*;
 
+    #[test]
+    fn fast_math_never_changes_device_probes() {
+        for opt in [127, 127 | 1024] {
+            super::super::with_shader_opt(opt, || {
+                let emit = |bits| super::super::lower::with_host_float_bits(bits, || {
+                    (shader(), toward_zero_shader())
+                });
+                let (native, toward_zero) = emit(7);
+                for bits in [135, 255] {
+                    let (a, b) = emit(bits);
+                    assert_eq!(a, native, "native16 mask {bits} opt {opt}");
+                    assert_eq!(b, toward_zero, "f32tof16 mask {bits} opt {opt}");
+                }
+            });
+        }
+    }
+
     /// [`fused`] another way: the f64 sum with what it lost kept in its last bit (rounding to
     /// odd), which a second rounding to f16 cannot get wrong.
     fn fused_by_f64(a: u16, b: u16, c: u16) -> u16 {

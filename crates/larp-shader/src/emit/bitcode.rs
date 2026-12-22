@@ -161,6 +161,26 @@ pub(crate) enum Bin {
     And = 10,
     Or = 11,
     Xor = 12,
+    // Keep distinct through common subexpression elimination when fast math is on.
+    ExactAdd,
+    ExactMul,
+    ExactDiv,
+}
+
+impl Bin {
+    fn opcode(self) -> Self {
+        match self {
+            Self::ExactAdd => Self::Add,
+            Self::ExactMul => Self::Mul,
+            Self::ExactDiv => Self::SDiv,
+            op => op,
+        }
+    }
+
+    fn allows_fast_math(self, ty: &TypeDef) -> bool {
+        matches!(self, Self::Add | Self::Sub | Self::Mul | Self::SDiv)
+            && matches!(ty, TypeDef::Half | TypeDef::Float | TypeDef::Double)
+    }
 }
 
 /// `atomicrmw` operations.
@@ -303,6 +323,9 @@ enum MdDef {
 
 #[derive(Default)]
 pub(crate) struct Module {
+    /// Only explicitly opted-in translations may relax arithmetic and comparisons.
+    /// Device probes and other generated shaders always start strict.
+    pub(super) allow_fast_math: bool,
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,
     /// Cached primitive type ids, populated on first insertion so `types` order
@@ -2208,6 +2231,7 @@ impl Module {
 
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
+        let op = if op != op.opcode() && !self.allow_fast_math { op.opcode() } else { op };
         self.push(block, ty, Op::Bin(op, a, b))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
@@ -3470,6 +3494,7 @@ impl Module {
         }
         w.exit();
 
+        let fast = self.allow_fast_math;
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -3482,9 +3507,14 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        let flags = fast && op.allows_fast_math(&self.types[inst.ty.0 as usize]);
+                        w.math_record(2, rel(*a), rel(*b), op.opcode() as u64, flags);
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
-                    Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
+                    Op::Cmp(p, a, b) => {
+                        w.math_record(28, rel(*a), rel(*b), u64::from(*p), fast && *p < 16);
+                    }
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
                     Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
                     Op::Call(f, args) => {
@@ -3648,6 +3678,15 @@ impl Writer {
     }
 
     #[inline]
+    fn math_record(&mut self, code: u64, a: u64, b: u64, op: u64, fast: bool) {
+        // DXIL LLVM 3.7 appends UnsafeAlgebra, NoNaNs, NoInfs, NoSignedZeros
+        // and AllowReciprocal to BINOP and CMP2 only. CALL has no such field.
+        const FAST: u64 = 0x1f;
+        let fields = [a, b, op, FAST];
+        self.record(code, &fields[..if fast { 4 } else { 3 }]);
+    }
+
+    #[inline]
     fn emit(&mut self, v: u64, width: u32) {
         debug_assert!(width <= 32 && (width == 64 || v >> width == 0));
         self.cur |= v << self.bits;
@@ -3737,6 +3776,20 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_math_only_relaxes_ordinary_float_arithmetic() {
+        for ty in [TypeDef::Half, TypeDef::Float, TypeDef::Double] {
+            for op in [Bin::Add, Bin::Sub, Bin::Mul, Bin::SDiv] {
+                assert!(op.allows_fast_math(&ty));
+                assert!(!op.allows_fast_math(&TypeDef::Int(32)));
+            }
+            for (exact, code) in [(Bin::ExactAdd, 0), (Bin::ExactMul, 2), (Bin::ExactDiv, 4)] {
+                assert!(!exact.allows_fast_math(&ty));
+                assert_eq!(exact.opcode() as u64, code);
+            }
+        }
+    }
 
     #[test]
     fn writer_record_bytes_matches_record() {

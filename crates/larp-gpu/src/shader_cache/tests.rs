@@ -114,6 +114,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         host_float_bits: 0,
         host_nvidia: true,
         shader_opt: 0x7f,
+        fast_buf_addr: false,
         shader_d2: false,
         loop_report: false,
         mesh_edge_flags: false,
@@ -447,6 +448,8 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
     );
 
     let typed_switches = [
+        "LARP_HOST_FLOAT",
+        "LARP_FAST_BUF_ADDR",
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_OPT",
         "LARP_SHADER_D2",
@@ -1709,6 +1712,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { join_edges: true, ..base.settings });
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
+    check(SettingsKeyInputs { fast_buf_addr: true, ..base.settings });
     check(SettingsKeyInputs { shader_d2: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });

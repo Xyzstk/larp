@@ -2795,6 +2795,7 @@ mod tests {
         // Use the headless path before setting the simulated host capability.
         assert!(crate::host::host_cell().set(None).is_ok());
         larp_shader::emit::set_host_max_wave(lanes);
+        larp_shader::emit::set_host_nvidia(std::env::var("LARP_HOST_NVIDIA").as_deref() == Ok("1"));
         larp_shader::emit::set_host_native16(native16);
         let mut current = parts();
         current.sources = *source_digest();
@@ -2828,6 +2829,7 @@ mod tests {
         let probe = |switches: &[(&str, &str)], lanes: &str, native16: &str| {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", "pipeline::manifest::tests::translation_key_probe", "--ignored"])
+                .env_remove("LARP_HOST_NVIDIA")
                 .env(KEY_PROBE, &path)
                 .env(KEY_PROBE_WAVE, lanes)
                 .env(KEY_PROBE_NATIVE16, native16);
@@ -2871,6 +2873,30 @@ mod tests {
             probe(&[("LARP_MESH_EDGE_FLAGS", "1")], "64", "0"),
             "cmd padding must leave both identities unchanged",
         );
+
+        let nv = ("LARP_HOST_NVIDIA", "1");
+        let nvidia = probe(&[nv], "32", "0");
+        for (key, value) in [
+            ("LARP_HOST_FLOAT", "255"),
+            ("LARP_FAST_BUF_ADDR", "1"),
+        ] {
+            check(key, probe(&[(key, value)], "64", "0"), true);
+        }
+        for word in ["1", "on", "7", "256", "999", "abc"] {
+            assert_eq!(probe(&[nv, ("LARP_HOST_FLOAT", word)], "32", "0"), nvidia);
+        }
+        let mut previous = nvidia;
+        for mask in ["15", "31", "63", "127", "255"] {
+            let next = probe(&[nv, ("LARP_HOST_FLOAT", mask)], "32", "0");
+            assert_ne!(next.0, previous.0, "manifest mask {mask}");
+            assert_ne!(next.1, previous.1, "shader mask {mask}");
+            previous = next;
+        }
+        let fast = "LARP_FAST_BUF_ADDR";
+        assert_eq!(probe(&[nv, (fast, "0")], "32", "0"), nvidia);
+        let changed = probe(&[nv, (fast, "1")], "32", "0");
+        assert_ne!(changed.0, nvidia.0, "manifest {fast}");
+        assert_ne!(changed.1, nvidia.1, "shader {fast}");
 
         let d2 = "LARP_SHADER_D2";
         check("default passes", opt("127", "0"), true);
