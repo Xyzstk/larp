@@ -134,6 +134,13 @@ The report includes the build, runtime, console profile, hardware model and memo
 
 A folder merge can leave two versions of the same save slot together. LARP opens the highest complete numbered version and can remove older versions, including the one just copied. To restore the backup, close the game, move the imported folders aside, and return the backed-up folders to the destination profile.
 
+> [!TIP]
+> Do this offline first: `larp.exe saves locate` finds candidate profiles,
+> `larp.exe saves verify <path>` checks for a missing `storage`, a nested
+> `7952987A`, or another port's `settings.ini`, and
+> `larp.exe saves backup --root <path>` archives both folders into a timestamped
+> zip before you move anything (close the game first). See **[docs/save-migration.md](save-migration.md)**.
+
 ---
 
 ## 5. Using `larp` Inside AmericasLauncher (Optional)

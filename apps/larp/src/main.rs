@@ -46,6 +46,7 @@ mod recommend;
 mod record_room;
 mod run;
 mod safe_mode;
+mod saves;
 mod shader;
 mod startup_report;
 mod subrender;
@@ -420,6 +421,11 @@ enum Command {
         #[arg(long, conflicts_with = "delay")]
         reset: bool,
     },
+    /// Find, check and back up the game's save folders without starting it.
+    Saves {
+        #[command(subcommand)]
+        command: saves::SavesCommand,
+    },
     /// Inspect or configure NVIDIA's driver profile for larp: shader heap
     /// (`0x001ABC0F`), isolated DXCache directory (`0x00199FFF`), and shader
     /// disk-cache size cap (`0x00AC8497`).
@@ -753,6 +759,7 @@ fn main() -> Result<()> {
         Command::Config { get } => show_config(get),
         Command::ZipLogs { play_log } => ziplogs::run(play_log.as_deref()),
         Command::StartupReport { log } => startup_report::run(log),
+        Command::Saves { command } => saves::run(command),
         #[cfg(windows)]
         Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         // Ended above, before the log is set up.
@@ -1160,6 +1167,32 @@ mod tests {
     #[test]
     fn config_does_not_guess_save_paths_without_a_title_id() {
         assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
+    }
+
+    #[test]
+    fn saves_subcommands_parse() {
+        for args in [
+            vec!["larp", "saves", "locate"],
+            vec!["larp", "saves", "locate", "--json"],
+            vec!["larp", "saves", "verify", r"C:\Larp\data\7952987A"],
+            vec!["larp", "saves", "verify", "profile", "--json"],
+            vec![
+                "larp",
+                "saves",
+                "backup",
+                "--root",
+                r"C:\Larp\data\7952987A",
+                "--out",
+                r"C:\backups\saves.zip",
+                "--json",
+            ],
+            vec!["larp", "saves", "backup"],
+        ] {
+            assert!(Cli::try_parse_from(args.clone()).is_ok(), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["larp", "saves"]).is_err());
+        assert!(Cli::try_parse_from(["larp", "saves", "verify"]).is_err());
+        assert!(Cli::try_parse_from(["larp", "saves", "backup", "--root"]).is_err());
     }
 
     #[test]
