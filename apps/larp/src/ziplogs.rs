@@ -10,6 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+/// Classic ZIP reserves the all-ones count as the ZIP64 sentinel.
+const MAX_CLASSIC_ZIP_ENTRIES: usize = u16::MAX as usize - 1;
+/// Classic ZIP reserves the all-ones 32-bit size/offset as the ZIP64 sentinel.
+const MAX_CLASSIC_ZIP32_FIELD: u64 = u32::MAX as u64 - 1;
+
 // Wine's Windows user can differ from the host account. Match the profile
 // directory itself, including mixed separators and escaped log paths.
 pub(crate) fn sanitize_text(input: &str) -> String {
@@ -365,17 +370,12 @@ fn next_zip_path(out_dir: &Path, stamp: u64) -> PathBuf {
 }
 
 /// Rejects entries whose size, or the running archive offset they push past
-/// `u32::MAX`, cannot be represented in a 32-bit zip, instead of silently
-/// truncating them in the headers. Pure: takes `(name, len)` pairs, no data.
+/// [`MAX_CLASSIC_ZIP32_FIELD`], cannot be represented in a classic zip, instead
+/// of silently truncating them in the headers or writing a ZIP64 sentinel.
+/// Pure: takes `(name, len)` pairs, no data. [`write_zip`] calls it first.
 fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
     // The EOCD entry counts are 16-bit fields.
-    if entries.len() > usize::from(u16::MAX) {
-        anyhow::bail!(
-            "zip has {} entries, more than the u16::MAX ({}) a classic zip can hold",
-            entries.len(),
-            u16::MAX
-        );
-    }
+    ensure_zip_entry_count(entries.len())?;
     let mut offset: u64 = 0;
     // Central directory bytes: 46-byte header + name, per entry. The EOCD
     // central-directory size is a 32-bit field.
@@ -395,17 +395,26 @@ fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
         let entry = 30u64.saturating_add(name_len).saturating_add(len);
         offset = offset.saturating_add(entry);
         central = central.saturating_add(46u64.saturating_add(name_len));
-        if len > u32::MAX as u64 || offset > u32::MAX as u64 {
+        if len > MAX_CLASSIC_ZIP32_FIELD || offset > MAX_CLASSIC_ZIP32_FIELD {
             anyhow::bail!(
                 "zip entry {name:?} does not fit in a 32-bit zip (size {len} bytes, running offset {offset})"
             );
         }
     }
     // The EOCD central-directory size is a 32-bit field.
-    if central > u32::MAX as u64 {
+    if central > MAX_CLASSIC_ZIP32_FIELD {
         anyhow::bail!(
-            "zip central directory would be {central} bytes, larger than u32::MAX ({})",
-            u32::MAX
+            "zip central directory would be {central} bytes, exceeding the classic ZIP32 limit ({})",
+            MAX_CLASSIC_ZIP32_FIELD
+        );
+    }
+    Ok(())
+}
+
+fn ensure_zip_entry_count(count: usize) -> Result<()> {
+    if count > MAX_CLASSIC_ZIP_ENTRIES {
+        anyhow::bail!(
+            "zip has {count} entries; classic ZIP supports at most {MAX_CLASSIC_ZIP_ENTRIES}"
         );
     }
     Ok(())
@@ -828,7 +837,8 @@ mod launcher_stderr_tests {
 #[cfg(test)]
 mod zip_path_tests {
     use super::{
-        next_zip_path, validate_zip_sizes, write_zip, write_zip_unique, write_zip_unique_with,
+        MAX_CLASSIC_ZIP_ENTRIES, MAX_CLASSIC_ZIP32_FIELD, ensure_zip_entry_count, next_zip_path,
+        validate_zip_sizes, write_zip, write_zip_unique, write_zip_unique_with,
     };
 
     /// The checked-arithmetic guard must not change a byte for valid inputs:
@@ -912,10 +922,12 @@ mod zip_path_tests {
         let huge: usize = (1usize << 32) + 16;
         let error = validate_zip_sizes(&[("big.log", huge)]).unwrap_err();
         assert!(error.to_string().contains("big.log"), "{error}");
-        // The largest size that still fits exactly, with its header bytes: ok.
-        let fits = u32::MAX as usize - 30 - "max.log".len();
+        // The largest classic offset is one below the ZIP64 sentinel.
+        let fits = MAX_CLASSIC_ZIP32_FIELD as usize - 30 - "max.log".len();
         assert!(validate_zip_sizes(&[("max.log", fits)]).is_ok());
-        // u32::MAX alone pushes the running offset past u32::MAX: rejected.
+        // An exact 0xFFFF_FFFF running offset is the ZIP64 sentinel.
+        let sentinel = u32::MAX as usize - 30 - "max.log".len();
+        assert!(validate_zip_sizes(&[("max.log", sentinel)]).is_err());
         assert!(validate_zip_sizes(&[("max.log", u32::MAX as usize)]).is_err());
     }
 
@@ -925,45 +937,88 @@ mod zip_path_tests {
     fn oversized_names_are_rejected_instead_of_truncated() {
         // u16::MAX bytes of 'a': the largest name that fits, ok.
         let max_name = "a".repeat(u16::MAX as usize);
-        let max_data = u32::MAX as usize - 30 - max_name.len();
+        let max_data = MAX_CLASSIC_ZIP32_FIELD as usize - 30 - max_name.len();
         assert!(validate_zip_sizes(&[(&max_name, max_data)]).is_ok());
+        let sentinel_data = u32::MAX as usize - 30 - max_name.len();
+        assert!(validate_zip_sizes(&[(&max_name, sentinel_data)]).is_err());
         // One byte longer: the header's u16 name length would wrap to 0.
         let over_name = "a".repeat(u16::MAX as usize + 1);
         let error = validate_zip_sizes(&[(&over_name, 1)]).unwrap_err();
         assert!(error.to_string().contains("u16::MAX"), "{error}");
     }
 
-    /// The EOCD entry counts are 16-bit: more than u16::MAX entries are
-    /// rejected instead of wrapping the count.
+    /// The EOCD value 0xFFFF is the ZIP64 sentinel; classic archives stop at
+    /// 0xFFFE entries and larger counts are rejected instead of wrapped.
     #[test]
     fn too_many_entries_are_rejected_instead_of_truncated() {
-        // u16::MAX tiny entries: the count still fits, ok.
+        // 0xFFFE entries is the largest count that does not signal ZIP64.
         let max_entries: Vec<(&str, usize)> =
-            (0..u16::MAX).map(|_| ("e", 0)).collect();
-        assert_eq!(max_entries.len(), usize::from(u16::MAX));
+            (0..MAX_CLASSIC_ZIP_ENTRIES).map(|_| ("e", 0)).collect();
+        assert_eq!(max_entries.len(), MAX_CLASSIC_ZIP_ENTRIES);
         assert!(validate_zip_sizes(&max_entries).is_ok());
-        // One entry more: `entries.len() as u16` would wrap to 0.
+        // One entry more is exactly 0xFFFF, the sentinel.
         let over_entries: Vec<(&str, usize)> =
-            (0..=u16::MAX).map(|_| ("e", 0)).collect();
+            (0..=MAX_CLASSIC_ZIP_ENTRIES).map(|_| ("e", 0)).collect();
         let error = validate_zip_sizes(&over_entries).unwrap_err();
-        assert!(error.to_string().contains("u16::MAX"), "{error}");
+        assert!(error.to_string().contains("at most"), "{error}");
     }
 
-    /// The EOCD central-directory size is 32-bit: a directory past u32::MAX
-    /// bytes is rejected instead of truncating `central.len() as u32`.
+    /// The all-ones 32-bit central-directory size is the ZIP64 sentinel, so
+    /// classic archives must stay below it instead of truncating the size.
     #[test]
     fn oversized_central_directory_is_rejected_instead_of_truncated() {
-        // u16::MAX entries whose running local offset (65535 * 65530 ≈
-        // 4.2945 GB) stays within u32::MAX, but whose central directory
-        // (65535 * 65546 bytes) does not: only the central check can catch
-        // this, so the message must name the central directory.
+        // The local-data offset stays below the ZIP32 limit, but the
+        // central directory exceeds it; only the central check catches this.
         let big_name = "b".repeat(65_500);
-        let entries: Vec<(&str, usize)> = vec![(&big_name, 0); u16::MAX as usize];
+        let entries: Vec<(&str, usize)> = vec![(&big_name, 0); MAX_CLASSIC_ZIP_ENTRIES];
         let error = validate_zip_sizes(&entries).unwrap_err();
-        assert!(
-            error.to_string().contains("central directory"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("central directory"), "{error}");
+    }
+
+    #[test]
+    fn exact_zip64_central_directory_size_sentinel_is_rejected() {
+        // With 65,534 entries, these names make the central directory exactly
+        // 0xFFFF_FFFF bytes while the local-data offset remains below the limit.
+        let base_name = "b".repeat(65_492);
+        let first_name = "b".repeat(65_495);
+        let mut entries: Vec<(&str, usize)> = vec![(&base_name, 0); MAX_CLASSIC_ZIP_ENTRIES];
+        entries[0] = (&first_name, 0);
+        let error = validate_zip_sizes(&entries).unwrap_err();
+        assert!(error.to_string().contains("central directory"), "{error}");
+    }
+
+    #[test]
+    fn the_entry_limit_is_the_classic_zip_limit() {
+        assert!(ensure_zip_entry_count(MAX_CLASSIC_ZIP_ENTRIES).is_ok());
+        let error = ensure_zip_entry_count(MAX_CLASSIC_ZIP_ENTRIES + 1).unwrap_err();
+        assert!(error.to_string().contains("at most"), "{error}");
+    }
+
+    /// The writer that builds real bundles stops at the same limit: the last
+    /// count that fits is written and reads back, one more is refused before
+    /// anything is created.
+    #[test]
+    fn write_zip_writes_the_last_classic_count_and_refuses_the_sentinel() {
+        let dir = std::env::temp_dir().join(format!("larp-zip-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut entries: Vec<(String, Vec<u8>)> = (0..MAX_CLASSIC_ZIP_ENTRIES)
+            .map(|i| (format!("{i}"), Vec::new()))
+            .collect();
+        let fits = dir.join("fits.zip");
+        write_zip(&fits, &entries).unwrap();
+        let bytes = std::fs::read(&fits).unwrap();
+        let eocd = &bytes[bytes.len() - 22..];
+        assert_eq!(&eocd[..4], &0x0605_4B50u32.to_le_bytes());
+        let count = u16::from_le_bytes([eocd[10], eocd[11]]);
+        assert_eq!(usize::from(count), MAX_CLASSIC_ZIP_ENTRIES);
+
+        entries.push(("one-more".to_owned(), Vec::new()));
+        let over = dir.join("over.zip");
+        let error = write_zip(&over, &entries).unwrap_err();
+        assert!(error.to_string().contains("at most"), "{error}");
+        assert!(!over.exists(), "nothing is created for a refused archive");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
