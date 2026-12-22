@@ -60,6 +60,7 @@ fn jobs(weights: &[u32]) -> Vec<Job> {
         .iter()
         .enumerate()
         .map(|(i, &us)| Job {
+            render_rank: None,
             task: i + 1,
             us,
             part: Part::Whole,
@@ -72,6 +73,39 @@ fn jobs(weights: &[u32]) -> Vec<Job> {
 
 fn order(jobs: &[Job]) -> Vec<usize> {
     jobs.iter().map(|j| j.task).collect()
+}
+
+#[test]
+fn early_prefix_uses_render_order_only_among_eligible_jobs() {
+    let mut state = State::default();
+    let wave = |s: &State| {
+        [50, 51, 52, 53].map(|task| {
+            let mut j = s.job(task, task, phase(task), BASE, TaskBudget {
+                reserved_left: u8::from(task != 51),
+                go_flag: false,
+            }, task != 52);
+            j.us = if task == 50 { 9000 } else { 50 };
+            j
+        })
+    };
+    // No render snapshot (default): the heavy worker stays first.
+    let mut legacy = wave(&state);
+    assert!(pick(&mut legacy, CAP).is_none());
+    state.frame.render_order = vec![51, 52, 53, 50];
+    let mut ranked = wave(&state);
+    assert_eq!(pick(&mut ranked, CAP).unwrap().task, 53);
+    assert_eq!(order(&ranked), [53, 50, 51, 52]);
+    let mut batch = wave(&state);
+    let mut added = [0; 1];
+    assert_eq!(prioritize(&mut batch, 1, CAP, &[], &mut added).added, 1);
+    assert_eq!(added, [53]);
+    let mut blocked = wave(&state);
+    blocked[2].go_flag = true;
+    assert!(pick(&mut blocked, CAP).is_none());
+    let mut split = wave(&state);
+    split[0].part = Part::A1;
+    split[3].part = Part::A2;
+    assert!(pick(&mut split, CAP).is_none());
 }
 
 #[test]
@@ -139,6 +173,11 @@ fn splits_wrap_and_keep_submission_order_arguments_and_single_dependency_owner()
     assert_eq!(&ring.entries[126..], &[50, 1]);
     let [a2, b, c, w] = extra.each_ref().map(|e| std::ptr::from_ref(e) as usize);
     assert_eq!(&ring.entries[..6], &[a2, b, c, 11, w, 51]);
+    if larp_gpu::queue::early_prefix_submit() {
+        assert_eq!(frame.render_order, [50, 1, a2, b, c, 11, w, 51]);
+    } else {
+        assert!(frame.render_order.is_empty());
+    }
     for (i, e) in extra.iter().enumerate() {
         let p = e.phase;
         assert_eq!(p.dep, 0);
@@ -283,6 +322,7 @@ fn late_pop_reserves_two_workers_and_never_looks_past_the_wave() {
     let job = |_: &State, task| {
         assert_ne!(task, 3, "read beyond the sentinel");
         Job {
+            render_rank: None,
             task,
             us: if task == 1 { 50 } else { 4000 },
             part: Part::Whole,
@@ -352,6 +392,7 @@ fn batch_hoist_tracks_promoted_and_preserves_two_fifo_workers_across_late_pops()
         write: 16,
     };
     let job = |_: &State, task| Job {
+        render_rank: None,
         task,
         us: match task {
             5..=10 => 5_000,
@@ -425,6 +466,7 @@ fn check_batch_cap(workers: usize, expected: usize) {
         write: 8,
     };
     let job = |_: &State, task| Job {
+        render_rank: None,
         task,
         us: if task >= 3 { 4_000 } else { 50 },
         part: Part::Whole,
@@ -542,6 +584,7 @@ fn low_headroom_forces_fifo_and_hoists_only_reserved_tasks() {
             write: 3,
         };
         let job = |_: &State, task| Job {
+            render_rank: None,
             task,
             us: if task == 1 { 50 } else { 8_000 },
             part: Part::Whole,
@@ -575,6 +618,7 @@ fn low_headroom_forces_fifo_and_hoists_only_reserved_tasks() {
     };
     let job = |_: &State, task| match task {
         10 => Job {
+            render_rank: None,
             task,
             us: 9_000,
             part: Part::Whole,
@@ -583,6 +627,7 @@ fn low_headroom_forces_fifo_and_hoists_only_reserved_tasks() {
             ready: true,
         },
         11 => Job {
+            render_rank: None,
             task,
             us: 8_000,
             part: Part::Whole,
@@ -591,6 +636,7 @@ fn low_headroom_forces_fifo_and_hoists_only_reserved_tasks() {
             ready: true,
         },
         12 => Job {
+            render_rank: None,
             task,
             us: 4_000,
             part: Part::Whole,
@@ -599,6 +645,7 @@ fn low_headroom_forces_fifo_and_hoists_only_reserved_tasks() {
             ready: true,
         },
         30 => Job {
+            render_rank: None,
             task,
             us: 12_000,
             part: Part::Whole,
@@ -607,6 +654,7 @@ fn low_headroom_forces_fifo_and_hoists_only_reserved_tasks() {
             ready: true,
         },
         _ => Job {
+            render_rank: None,
             task,
             us: 50,
             part: Part::Whole,
@@ -676,6 +724,7 @@ fn unmoved_head_does_not_burn_slots_and_pick_rejects_u32_max() {
     };
     let job = |_: &State, task| match task {
         1 => Job {
+            render_rank: None,
             task,
             us: 5_000,
             part: Part::Whole,
@@ -684,6 +733,7 @@ fn unmoved_head_does_not_burn_slots_and_pick_rejects_u32_max() {
             ready: true,
         },
         2 => Job {
+            render_rank: None,
             task,
             us: 50,
             part: Part::Whole,
@@ -692,6 +742,7 @@ fn unmoved_head_does_not_burn_slots_and_pick_rejects_u32_max() {
             ready: true,
         },
         3 => Job {
+            render_rank: None,
             task,
             us: 9_000,
             part: Part::Whole,
@@ -700,6 +751,7 @@ fn unmoved_head_does_not_burn_slots_and_pick_rejects_u32_max() {
             ready: true,
         },
         _ => Job {
+            render_rank: None,
             task,
             us: 4_000,
             part: Part::Whole,
@@ -716,6 +768,7 @@ fn unmoved_head_does_not_burn_slots_and_pick_rejects_u32_max() {
     // Suffix at start > 0 with best == 0 must skip unreserved task 11 without hoisting.
     let mut suffix = vec![
         Job {
+            render_rank: None,
             task: 10,
             us: 5_000,
             part: Part::Whole,
@@ -724,6 +777,7 @@ fn unmoved_head_does_not_burn_slots_and_pick_rejects_u32_max() {
             ready: true,
         },
         Job {
+            render_rank: None,
             task: 11,
             us: 8_000,
             part: Part::Whole,
@@ -732,6 +786,7 @@ fn unmoved_head_does_not_burn_slots_and_pick_rejects_u32_max() {
             ready: true,
         },
         Job {
+            render_rank: None,
             task: 12,
             us: 4_000,
             part: Part::Whole,
@@ -759,6 +814,7 @@ fn unmoved_head_does_not_burn_slots_and_pick_rejects_u32_max() {
         write: 2,
     };
     let (promoted, _) = state_max.reorder(&mut max_ring, 8, false, HEALTHY, |_, task| Job {
+        render_rank: None,
         task,
         us: u32::MAX,
         part: Part::Whole,
@@ -782,6 +838,7 @@ fn overlapping_batch_early_returns_preserve_unpopped_hoisted_and_deduplicate() {
         write: 6,
     };
     let job = |_: &State, task| Job {
+        render_rank: None,
         task,
         us: match task {
             10 => 6_000,
@@ -960,6 +1017,7 @@ fn sacred_go_flag_is_never_overtaken_by_pick_or_prioritize() {
     };
     state.pops = 10;
     let job = |_: &State, task| Job {
+        render_rank: None,
         task,
         us: if task >= 3 { 8_000 } else { 50 },
         part: Part::Whole,
@@ -986,6 +1044,7 @@ fn telemetry_tracks_headroom_hoists_skips_and_resets_periodically() {
     };
     let job = |_: &State, task| match task {
         1 => Job {
+            render_rank: None,
             task,
             us: 50,
             part: Part::Whole,
@@ -994,6 +1053,7 @@ fn telemetry_tracks_headroom_hoists_skips_and_resets_periodically() {
             ready: true,
         },
         2 => Job {
+            render_rank: None,
             task,
             us: 9_000,
             part: Part::Whole,
@@ -1002,6 +1062,7 @@ fn telemetry_tracks_headroom_hoists_skips_and_resets_periodically() {
             ready: true,
         },
         _ => Job {
+            render_rank: None,
             task,
             us: 5_000,
             part: Part::Whole,
@@ -1308,6 +1369,7 @@ fn run_retail_sim(
                 s.frame.ready_to_hoist(t.part)
             };
             Job {
+                render_rank: None,
                 task: ptr,
                 us: t.us,
                 part: t.part,

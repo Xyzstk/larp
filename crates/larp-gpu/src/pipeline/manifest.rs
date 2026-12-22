@@ -334,6 +334,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_RECORD_PRIORITY",
     // Which threads translate recorded lists; scheduling only, not a PSO input.
     "LARP_DEFER_LISTS",
+    // Upload batching, submission timing and cross-queue waits leave PSOs unchanged.
+    "LARP_HEAPFEED_GAP",
+    "LARP_HEAPFEED_BRIDGE_CAP",
+    "LARP_HEAPFEED_DETACHED",
+    "LARP_EARLY_FEED_RANGE",
+    "LARP_EARLY_PREFIX_SUBMIT",
+    "LARP_EXACT_UNTOLD",
+    "LARP_DYNAMIC_TEX_ORDER",
     // The title's record allocation and overflow guard leave PSOs unchanged.
     "LARP_RECORD_POOL",
     // The input mapping and button prompts, and the mouse and driving knobs
@@ -1875,6 +1883,33 @@ mod tests {
             );
         }
         assert_ne!(with(Some(("LARP_STAGING_HOST_2", "1"))), base);
+    }
+
+    #[test]
+    fn heapfeed_and_submission_switches_keep_the_warm_manifest() {
+        let with = |key: &str, value: &str| {
+            let mut p = parts();
+            p.env = blob_env(std::iter::once((OsString::from(key), OsString::from(value))));
+            p.identity()
+        };
+        let mut unset = parts();
+        unset.env.clear();
+        let base = unset.identity();
+        for key in [
+            "LARP_HEAPFEED_GAP",
+            "LARP_HEAPFEED_BRIDGE_CAP",
+            "LARP_HEAPFEED_DETACHED",
+            "LARP_EARLY_FEED_RANGE",
+            "LARP_EARLY_PREFIX_SUBMIT",
+            "LARP_EXACT_UNTOLD",
+            "LARP_DYNAMIC_TEX_ORDER",
+        ] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            for value in ["0", "1"] {
+                assert_eq!(with(key, value), base, "{key}={value} changed the identity");
+            }
+        }
+        assert_ne!(with("LARP_RT_COUNTS", "1"), base);
     }
 
     /// Enabling or disabling the opt-in subrender scheduler keeps the warm

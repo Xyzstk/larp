@@ -33,10 +33,8 @@
 //!   and the other writes, or two compares;
 //! - a texture a submission does not write that the layer's copy of a
 //!   texture read back takes to the copy layout and back: behind a flight
-//!   of the other queue that names it, and, as a flight may read it
-//!   through a view picked from a heap (not tracked), behind every flight
-//!   of the other queue unless the newest names it (`crate::host`
-//!   `untold`);
+//!   of the other queue that names it and behind the newest flight that
+//!   may read it through an untracked heap view (`crate::host` `untold`);
 //! - the other way round, a flight of the other queue whose copy back
 //!   takes a texture to the copy layout and back, which the submission
 //!   does not name and may reach through a view picked from a heap: behind
@@ -154,6 +152,9 @@ pub(crate) const WHY_TITLE: usize = 0;
 /// touches, one of the two writing it (a texture: or taking it to a copy
 /// layout and back for a copy back).
 pub(crate) const WHY_SHARED: usize = 1;
+/// Actual waits by the winning flight's reason, in SharedReason order.
+#[cfg(feature = "diagnostics")]
+pub(crate) static SHARED_REASONS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 /// The layer's sends to the graphics queue: there, a send ahead of its
 /// lists (readback objects' bytes and textures up, card copies, the
 /// relay's fetch, tile mappings) touching what a compute
@@ -437,6 +438,8 @@ pub(crate) fn line(frames: f64) {
     let r = REPEATS.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
     let (g, k) = (&c[GRAPHICS], &c[COMPUTE]);
     let why = |q: &[f64; 3 + WHYS], why: usize| q[3 + why];
+    let [buf, tex, unknown_buf, rt] = SHARED_REASONS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    tracing::debug!("WHY_SHARED per frame: tex={tex:.2} buf={buf:.2} unknown_buf={unknown_buf:.2} rt={rt:.2}");
     let runs = RUNS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
     tracing::debug!("queue runs per frame: direct->compute={:.1} compute->direct={:.1} all_direct_compute={:.1} mixed_groups={:.1} handoff waits graphics={:.1} compute={:.1}",
         runs[COMPUTE], runs[GRAPHICS], runs[2], runs[3], why(g, WHY_HANDOFF), why(k, WHY_HANDOFF));

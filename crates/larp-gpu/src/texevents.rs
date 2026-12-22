@@ -455,6 +455,13 @@ pub(crate) struct Hosted {
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
     sent: AtomicU64,
+    // Streaming handles have no object path. Their only readers are slots
+    // and later graphics drains. Loaded handles can also become objects.
+    streaming: bool,
+    // A list-owned slot can be recorded before the first drain. It is
+    // immutable and does not participate in the held title-slot refresh.
+    direct_view: AtomicBool,
+    wait_for_completion: AtomicBool,
     /// A mip's piece, queried once before publication, outside the store lock.
     placement: OnceLock<crate::texheap::Placement>,
     #[cfg(test)]
@@ -472,7 +479,7 @@ pub(crate) struct Hosted {
     entries: std::sync::atomic::AtomicU32,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
-    /// for a loaded handle's texture ([`Hosted::for_loaded`]).
+    /// for a mip handle's texture.
     rest: D3D12_RESOURCE_STATES,
     /// The host views made of it (their words), each with the number of
     /// the last submission started when it was made ([`view_age`]).
@@ -641,6 +648,9 @@ impl Hosted {
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
+            streaming: false,
+            direct_view: AtomicBool::new(false),
+            wait_for_completion: AtomicBool::new(false),
             placement: OnceLock::new(),
             #[cfg(test)]
             on_drop: None,
@@ -704,7 +714,9 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let mut hosted = Self::handle_texture(shape)?;
+        hosted.streaming = true;
+        Some(Arc::new(hosted))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -712,9 +724,35 @@ impl Hosted {
     /// states together, which a view and a copy out of it both read with
     /// no move (`crate::mips::level_image`).
     pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
+        Self::handle_texture(shape).map(Arc::new)
+    }
+
+    fn handle_texture(shape: &Shape) -> Option<Self> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-        Some(Arc::new(hosted))
+        Some(hosted)
+    }
+
+    /// Only streaming destinations are unreachable before their first drain.
+    pub(crate) fn unseen_mip(&self) -> bool {
+        self.streaming && self.sent.load(Relaxed) == 0 && !self.ready() && !self.direct_view.load(Relaxed)
+    }
+
+    /// Reading an already drained streaming source requires no transition.
+    pub(crate) fn shared_mip_source(&self) -> bool {
+        self.streaming && self.ready() && self.rest.contains(D3D12_RESOURCE_STATE_COPY_SOURCE)
+    }
+
+    /// Keep shared title slots hidden from earlier readers until completion.
+    /// List-owned slots use the graphics send fence instead.
+    pub(crate) fn defer_mip_visibility(&self) {
+        self.wait_for_completion.store(true, Relaxed);
+    }
+
+    fn ordered_at(&self, finished: u64) -> bool {
+        // Acquire pairs with set_sent's Release of wait_for_completion.
+        let sent = self.sent.load(Acquire);
+        sent != 0 && (sent <= finished || (sent - 1 == finished && !self.wait_for_completion.load(Relaxed)))
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
@@ -927,17 +965,16 @@ impl Hosted {
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
-        let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
+        // Release publishes the visibility rule to ordered_at.
+        let _ = self.sent.compare_exchange(0, number, Release, Relaxed);
         self.ready.store(true, Relaxed);
     }
 
     /// Whether every list that runs after a write of a slot now is ordered
-    /// after its first copy: the copy is on the queue, and every submission
-    /// sent before it has finished (the host's one queue runs them in
-    /// order).
+    /// after its first copy. Without a cross-queue signal the submission
+    /// containing the copy must itself have finished.
     fn copied_before_any_reader(&self) -> bool {
-        let sent = self.sent.load(Relaxed);
-        sent != 0 && crate::host::finished() + 1 >= sent && (!view_age() || self.views_old())
+        self.ordered_at(crate::host::finished()) && (!view_age() || self.views_old())
     }
 
     /// What is noted of the host view of `words`, if anything.
@@ -2724,7 +2761,15 @@ pub(crate) fn peek_ready(view: &View) -> Option<bool> {
 /// of another description, no memory (address 0, not counted here), a mip
 /// handle with no texture yet.
 pub(crate) fn lookup(view: &View) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
-    with_registry(|r| find(r, view)).take()
+    let found = with_registry(|r| find(r, view)).take()?;
+    // A list-owned view cannot be refreshed. Keep its actual texture and
+    // disqualify an earlier reader from the private upload path. Submission
+    // serializes the drain with list execution, so a racing recording that
+    // misses this check is a later consumer of the published send fence.
+    if found.0.streaming && !found.0.ready() {
+        found.0.direct_view.store(true, Relaxed);
+    }
+    Ok(found)
 }
 
 /// What the registry has for a record ([`find`]): the texture and the view
@@ -3244,7 +3289,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, by: By) -> Hold {
             VIEW_UNNOTED.fetch_add(1, Relaxed);
         }
         let early = if class == SHOWED_SAME && !young { None } else { exposure(&new, young) };
-        let keep = !ahead && early.is_some() && (young || matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING));
+        let keep = !ahead && early.is_some() && (new.streaming || young
+            || matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING));
         if !keep {
             r.show(handle, view, &texture);
         }
@@ -7443,7 +7489,7 @@ mod drain_stats_tests {
 
 /// The handles a drain sends as a batch, and the held slots a landing lets go.
 #[cfg(test)]
-mod landing_tests {
+pub(crate) mod landing_tests {
     use super::*;
 
     /// A 2D texture, 256x256, one slice, one level, RGBA8.
@@ -7507,6 +7553,30 @@ mod landing_tests {
         desc[..8].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1, 0, 0]);
         (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
         View::Placed(false, KEY, desc)
+    }
+
+    /// Register a streaming texture before recording a list-owned SRV.
+    pub(crate) fn streaming_view() -> (Arc<Hosted>, View, u64) {
+        let handle = handle(0x52);
+        let mut hosted = Hosted::described(crate::resource::placed_host_desc(&KEY).unwrap(), KEY, MIP_HANDLE);
+        hosted.streaming = true;
+        hosted.rest = SHADER_READ | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let hosted = Arc::new(hosted);
+        shows(handle, &hosted);
+        (hosted, view(handle), handle)
+    }
+
+    #[test]
+    fn list_view_before_first_upload_keeps_the_registered_texture() {
+        let (hosted, view, handle) = streaming_view();
+        assert!(hosted.unseen_mip());
+        let (recorded, words) = lookup(&view).ok().expect("list must retain the real SRV");
+        assert!(!hosted.unseen_mip());
+        hosted.set_sent(4);
+        assert!(recorded.ordered_at(4));
+        assert!(Arc::ptr_eq(&recorded, &hosted));
+        assert_eq!(words[4..6], [0, 1]);
+        handle_released(handle);
     }
 
     /// Five handles from `first` on, whose sent textures `send` is told of, and
@@ -7617,6 +7687,38 @@ mod landing_tests {
         assert!(!any_held());
         assert_eq!(test_hold(uncopied), None);
     }
+}
+
+#[test]
+fn unseen_mips_publish_only_after_the_owning_submission_finishes() {
+    let mut hosted = Hosted::described(Default::default(), [0; 14], MIP_HANDLE);
+    hosted.streaming = true;
+    assert!(hosted.unseen_mip());
+    let hosted = Arc::new(hosted);
+    let writer = hosted.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        writer.defer_mip_visibility();
+        writer.set_sent(4);
+        writer.set_sent(5);
+        tx.send(()).unwrap();
+    });
+    let start = std::time::Instant::now();
+    while rx.try_recv().is_err() {
+        assert!(!hosted.ordered_at(3));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "mip publication stalled");
+        if thread.is_finished() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    thread.join().unwrap();
+    assert!(!hosted.unseen_mip());
+    assert!(!hosted.ordered_at(3));
+    assert!(hosted.ordered_at(4));
+    let ordered = Hosted::never_made();
+    ordered.set_sent(4);
+    assert!(ordered.ordered_at(3));
 }
 
 #[cfg(test)]

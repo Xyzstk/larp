@@ -346,6 +346,77 @@ fn reaches_min_weight(hosts: &[Vec<&super::HostList>], min_weight: u64) -> bool 
     false
 }
 
+/// A repeated list requires duplicate-aware detachment as one group.
+pub(crate) fn repeated(lists: &[This]) -> bool {
+    (1..lists.len()).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i]))
+}
+
+/// Check a closed DIRECT list against a suffix proven by thin to have no
+/// resource accesses. Exclude arbitrary title writes, copy destinations,
+/// readbacks and fence marks even with that stronger suffix guarantee.
+pub(crate) fn early_safe(h: &super::HostList) -> bool {
+    if !h.is_direct || h.compute_list {
+        return false;
+    }
+    {
+        let d = h.deferred();
+        if d.ends_at_write
+            || !d.writes.is_empty()
+            || !d.backs.is_empty()
+            || !d.wrote.is_empty()
+            || !d.readbacks.is_empty()
+            || !d.texture_backs.is_empty()
+            || !d.readback_backs.is_empty()
+        {
+            return false;
+        }
+    }
+    no_early_writes(&summary(&[h], None))
+}
+
+fn no_early_writes(s: &Summary) -> bool {
+    !s.run && s.title_writes.is_empty() && s.writes.is_empty()
+}
+
+/// Submit a certified prefix before joining the state-only tail. Both groups
+/// share the ordinary submission lock and the single graphics completion
+/// notification. Each group's own deferred steps run only on its detach.
+pub(crate) fn execute_early(host: &super::Host, lists: &[This], cut: usize, _title_queue: This) {
+    let mut evicted = super::RecycledBindBuffers::default();
+    let mut made = Vec::with_capacity(lists.len());
+    let queue = crate::queues::GRAPHICS;
+    #[cfg(feature = "diagnostics")]
+    let mut parts = Vec::new();
+    host.send_late(queue, &mut evicted, |submitted, evicted| {
+        execute_groups(
+            submitted,
+            &[0, cut, lists.len()],
+            super::SubmissionPrep::next_group,
+            super::SubmissionPrep::end_empty,
+            |submitted, range| {
+                // Only join the tail after sending the prefix. Its scalar state
+                // translation needs neither the submission lock nor a table read.
+                let start = made.len();
+                made.extend(crate::list::thin_submitted(&lists[range]));
+                let group = &made[start..];
+                #[cfg(feature = "diagnostics")]
+                parts.extend(group.iter().flat_map(|&l| crate::list::host_parts(l)));
+                let (taken, order) = crate::list::detach(group);
+                host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2])
+            },
+        )
+    });
+    drop(evicted);
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::capture::op(_title_queue as usize, || {
+            format!("SUBMIT queue kind 0 early prefix {cut} lists {parts:x?}")
+        });
+        crate::passes::submitted(_title_queue as usize, 0, parts.into_iter());
+    }
+    crate::dlssfg::submitted(&made);
+}
+
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
@@ -365,7 +436,7 @@ fn execute_locked(
 ) -> super::LateSend {
     let n = lists.len();
     if n < 2
-        || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i]))
+        || repeated(lists)
         || !worth_planning(super::in_flight_lists())
     {
         let (taken, order) = crate::list::detach(lists);
@@ -529,6 +600,29 @@ mod tests {
         K_COPY, K_REFRESH, MIN_WEIGHT, SPLIT_IN_FLIGHT_MAX, Summary, min_weight_for_cpus,
         page_align, plan_bounds, worth_planning,
     };
+
+    #[test]
+    fn early_prefix_rejects_shared_writes_readbacks_and_fence_marks() {
+        use crate::host::pix_test_support::{mock_host_list, mock_resource};
+        let (h, _log) = mock_host_list();
+        assert!(super::early_safe(&h));
+        h.end_at_write();
+        assert!(!super::early_safe(&h));
+        let (h, _log) = mock_host_list();
+        h.defer_write(std::ptr::null_mut(), crate::queue::Written::Value(1), 4);
+        assert!(!super::early_safe(&h));
+        let (h, _log) = mock_host_list();
+        h.defer_read_back(mock_resource(), std::ptr::null_mut(), [4, 1, 256]);
+        assert!(!super::early_safe(&h));
+        let mut s = Summary::default();
+        s.reads.push((1, 0, 65536, K_REFRESH));
+        assert!(super::no_early_writes(&s));
+        s.writes.push((1, 0, 65536));
+        assert!(!super::no_early_writes(&s));
+        s.writes.clear();
+        s.title_writes.push((0, 65536));
+        assert!(!super::no_early_writes(&s));
+    }
 
     #[test]
     fn a_card_with_enough_to_run_gets_the_submission_whole_without_planning() {

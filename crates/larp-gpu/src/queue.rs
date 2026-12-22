@@ -44,6 +44,7 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<VecDeque<Held>>,
+    prefix_done: std::sync::Condvar,
     /// Unique ID of this title queue so shared host queues can unwind and
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
     /// and queue drops.
@@ -98,6 +99,9 @@ enum PixOp {
 
 /// One thing a waiting queue holds back.
 enum Held {
+    /// A DIRECT prefix is being submitted. Even a forced drain must wait
+    /// for the tail before releasing subsequent signals or queue work.
+    Prefix,
     /// The queue waits for the fence to reach the value.
     Wait(crate::fence::FenceWait),
     /// A list of the next submission waits for a memory value.
@@ -459,15 +463,17 @@ fn join_ready(held: &mut VecDeque<Held>, batch: &mut Batch<crate::list::Detached
 
 /// Drains ready work on every queue, allowing only the presenting queue to
 /// pass unmet waits when a presenting queue address is supplied.
-fn drain_held(presenting: Option<usize>, evicted: &mut crate::host::RecycledBindBuffers) {
-    drain_held_with(presenting, evicted, emit_pix_op);
+/// True if the presenting queue could not be forced past an active prefix.
+fn drain_held(presenting: Option<usize>, evicted: &mut crate::host::RecycledBindBuffers) -> bool {
+    drain_held_with(presenting, evicted, emit_pix_op)
 }
 
 fn drain_held_with(
     presenting: Option<usize>,
     evicted: &mut crate::host::RecycledBindBuffers,
     mut on_pix: impl FnMut(&Queue, PixOp),
-) {
+) -> bool {
+    let mut blocked = false;
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -487,6 +493,10 @@ fn drain_held_with(
                     let _zone = larp_tracy::zone_fine!("release_held: whether the next held thing may go");
                     match held.front() {
                         None => break,
+                        Some(Held::Prefix) => {
+                            blocked |= force;
+                            break;
+                        }
                         Some(Held::Wait(wait)) if !force && !wait.met() => break,
                         Some(Held::Value(wait)) => match value_met(wait) {
                             None if !force => {
@@ -499,6 +509,7 @@ fn drain_held_with(
                     }
                 };
                 match held.pop_front().expect("the front was checked under this queue lock") {
+                    Held::Prefix => unreachable!("a prefix stops the drain under this queue lock"),
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
@@ -620,6 +631,7 @@ fn drain_held_with(
         }
     }
     stands_at_value(at_value);
+    blocked
 }
 
 /// Runs ready work in each waiting queue's submission order. Called
@@ -677,14 +689,37 @@ fn release_held_at_present_inner(
     }
     let mut evicted = crate::host::RecycledBindBuffers::default();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let guard = releasing(Releaser::Present);
+    let mut guard = releasing(Releaser::Present);
     before_drain();
-    RECHECK.store(false, Ordering::SeqCst);
-    if late {
-        drain_held(None, &mut evicted);
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        if late {
+            drain_held(None, &mut evicted);
+        }
+        let blocked = drain_held(Some(presenting as usize), &mut evicted);
+        drop(guard);
+        if !blocked {
+            break;
+        }
+        // Present owns the queue through this call. The tail may need
+        // RELEASING itself. Sleep with neither lock, then retry both passes
+        // even if the prefix disappeared before we acquired held.
+        let q = queue(presenting);
+        let mut held = lock(&q.held);
+        while matches!(held.front(), Some(Held::Prefix)) {
+            let (next, timeout) = q.prefix_done.wait_timeout(held, std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| e.into_inner());
+            held = next;
+            if timeout.timed_out() && matches!(held.front(), Some(Held::Prefix)) {
+                drop(held);
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| tracing::warn!("queues: present still waiting for a DIRECT prefix after 5 s (said once)"));
+                held = lock(&q.held);
+            }
+        }
+        drop(held);
+        guard = releasing(Releaser::Present);
     }
-    drain_held(Some(presenting as usize), &mut evicted);
-    drop(guard);
     drop(evicted);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(Releaser::Present);
@@ -724,6 +759,7 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.front() {
             None => "nothing".to_string(),
+            Some(Held::Prefix) => "the tail of a graphics submission".to_string(),
             Some(Held::Wait(wait)) => {
                 format!(
                     "a wait for the fence {:#x} to reach {} (now {})",
@@ -802,6 +838,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        prefix_done: Default::default(),
         pix_owner: next_pix_owner(),
         pix_active: AtomicBool::new(false),
     });
@@ -874,6 +911,45 @@ extern "system" fn release(this: This) -> u32 {
     count
 }
 
+/// Enables render-order scheduling and early submission of independent DIRECT
+/// prefixes. Remove the experiment after pacing and correctness runs on
+/// Windows NVIDIA, Windows AMD and Proton.
+pub fn early_prefix_submit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_EARLY_PREFIX_SUBMIT").unwrap_or(false))
+}
+
+/// Read-only probe implemented by the private thin recording module.
+pub(crate) trait EarlyPrefix {
+    /// Length of a ready, independent prefix followed by an unfinished tail.
+    fn ready_prefix(&self) -> Option<usize>;
+}
+
+fn with_prefix(this: This, send: impl FnOnce()) -> bool {
+    let q = queue(this);
+    {
+        let mut held = lock(&q.held);
+        if !held.is_empty() {
+            return false;
+        }
+        // Register even a bare prefix so Present cannot take its empty
+        // fast path. Same order as drain_held: queue first, then WAITING.
+        let mut waiting = lock(&WAITING);
+        held.push_back(Held::Prefix);
+        if !waiting.contains(&(this as usize)) {
+            waiting.push(this as usize);
+        }
+    }
+    send();
+    {
+        let mut held = lock(&q.held);
+        held.pop_front();
+        q.prefix_done.notify_all();
+    }
+    release_held(Releaser::Queue);
+    true
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
@@ -884,6 +960,17 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if early_prefix_submit() && lists.len() > 1 && !this.is_null()
+            && queue(this).kind == 0 && crate::list::thin_on() && crate::host::late()
+            && let Some(cut) = lists.ready_prefix()
+            && with_prefix(this, || {
+                larp_tracy::title_thread_name("title: submits");
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                crate::host::sendprep::execute_early(host, lists, cut, this);
+            })
+        {
+            return;
+        }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on()
@@ -1645,6 +1732,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            prefix_done: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1653,6 +1741,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            prefix_done: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1730,6 +1819,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            prefix_done: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1738,6 +1828,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            prefix_done: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1856,6 +1947,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            prefix_done: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(true),
         };
@@ -2001,6 +2093,71 @@ mod tests {
     // their own idle host line.
     fn with_idle_host_line(name: &str, body: impl FnOnce()) {
         crate::host::alone_in_process::alone(module_path!(), name, &[], body);
+    }
+
+    #[test]
+    fn early_prefix_respects_opt_in() {
+        crate::host::alone_in_process::alone(module_path!(), "early_prefix_respects_opt_in",
+            &[("LARP_EARLY_PREFIX_SUBMIT", "1")], || assert!(early_prefix_submit()));
+    }
+
+    #[test]
+    fn early_prefix_respects_opt_out() {
+        crate::host::alone_in_process::alone(module_path!(), "early_prefix_respects_opt_out",
+            &[("LARP_EARLY_PREFIX_SUBMIT", "0")], || assert!(!early_prefix_submit()));
+    }
+
+    #[test]
+    fn present_retries_a_forced_run_after_the_prefix_tail() {
+        with_idle_host_line("present_retries_a_forced_run_after_the_prefix_tail", || {
+            let (q, gate, done) = (make_queue(), make_fence(0), make_fence(0));
+            let (entered, draining) = std::sync::mpsc::channel();
+            let addr = q as usize;
+            let mut presenter = None;
+            assert!(with_prefix(q, || {
+                assert_eq!(wait(q, gate, 1), S_OK);
+                assert!(hold(q, || run(Vec::new(), [0; 2])));
+                assert_eq!(signal(q, done, 7), S_OK);
+                presenter = Some(std::thread::spawn(move || {
+                    release_held_at_present_inner(addr as This, true, || entered.send(()).unwrap());
+                    assert!(lock(&queue(addr as This).held).is_empty());
+                }));
+                draining.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                // Present has entered its first pass and must yield RELEASING
+                // to let the prefix finish before it retries the forced run.
+                let _guard = releasing(Releaser::Helper);
+                assert_eq!(crate::fence::value(done), 0);
+            }));
+            presenter.unwrap().join().unwrap();
+            assert_eq!(crate::fence::value(gate), 0);
+            assert_eq!(crate::fence::value(done), 7);
+            assert!(!lock(&WAITING).contains(&addr));
+            for obj in [q, gate, done] {
+                assert_eq!(release_com(obj), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn early_prefix_holds_signals_until_the_tail_even_at_a_forced_drain() {
+        with_idle_host_line("early_prefix_holds_signals_until_the_tail_even_at_a_forced_drain", || {
+            let (q, f) = (make_queue(), make_fence(0));
+            assert!(with_prefix(q, || {
+                assert_eq!(signal(q, f, 7), S_OK);
+                assert!(!with_prefix(q, || panic!("a second prefix passed the first")));
+                // A concurrent queue wait registers the queue for draining.
+                assert_eq!(wait(q, f, 7), S_OK);
+                {
+                    let _guard = releasing(Releaser::Helper);
+                    drain_held(Some(q as usize), &mut Default::default());
+                }
+                assert_eq!(crate::fence::value(f), 0);
+            }));
+            assert_eq!(crate::fence::value(f), 7);
+            assert!(lock(&queue(q).held).is_empty());
+            assert_eq!(release_com(q), 0);
+            assert_eq!(release_com(f), 0);
+        });
     }
 
     #[test]

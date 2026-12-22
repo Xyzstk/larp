@@ -564,8 +564,11 @@ pub(crate) struct Staging {
     made: fn(bool, u64),
 }
 
-// SAFETY: the arenas' mappings are written only by the holder of `Staging`
-// behind its user lock; D3D12 objects are free-threaded.
+// SAFETY: the user lock serializes ring metadata. Each cutter exclusively
+// writes [data, data + len), including after unlocking. Arena::waiting
+// prevents reuse and trim until taken, then sent_in protects the GPU read.
+// The owner must keep Staging alive through completion (waiting cannot
+// prevent Drop). Dedicated pieces retain their own free-threaded resource.
 unsafe impl Send for Staging {}
 
 impl Staging {
@@ -1754,6 +1757,33 @@ mod tests {
         assert!(r.trim(3, 1_000 + IDLE_MS).is_empty());
         assert!(r.trim(3, 1_000 + IDLE_MS * 2 - 1).is_empty());
         assert_eq!(r.trim(3, 1_000 + IDLE_MS * 2), vec![1]);
+    }
+
+    #[test]
+    fn unlocked_writer_blocks_reuse_and_idle_trim_until_completion() {
+        let mut a = vec![0; TEST_ARENA as usize];
+        let mut b = a.clone();
+        let mut r = make_ring(512);
+        let cut = r.cut_with(256, arena(1, &mut a), || 0, false, false).ok().unwrap().0;
+        let next = r.cut(256, || 0, false).ok().unwrap();
+        r.taken(next.arena, 1);
+        let other = r.cut_with(256, arena(2, &mut b), || 0, false, false).ok().unwrap().0;
+        assert_eq!(other.buffer, 2);
+        let ptr = cut.data as usize;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // SAFETY: cut holds the first 256 bytes until the join and taken below.
+                unsafe { std::ptr::write_bytes(ptr as *mut u8, 0x5a, 256) };
+            });
+            assert!(r.trim(1, 1).is_empty());
+            assert!(r.trim(1, 1 + IDLE_MS).is_empty());
+            assert_eq!(r.cut(256, || 1, false).ok().unwrap().buffer, 2);
+            assert!(r.cut(256, || 1, false).is_err());
+        });
+        assert_eq!(&a[..256], &[0x5a; 256]);
+        r.taken(cut.arena, 2);
+        assert!(r.cut(256, || 1, false).is_err());
+        assert_eq!(r.cut(256, || 2, false).ok().unwrap().buffer, 1);
     }
 
     #[test]

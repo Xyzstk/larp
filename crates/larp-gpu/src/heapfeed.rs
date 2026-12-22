@@ -203,6 +203,7 @@ pub(crate) fn test_upload(buffer: ID3D12Resource, len: u64) -> Queued {
 }
 
 /// The card buffer and what it is of.
+#[derive(Clone)]
 struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
     start: usize,
@@ -235,6 +236,31 @@ const MAX_SPAN_BYTES: u64 = 256 << 10;
 /// quarters of it ([`coalesce_spans_into`]), which holds the ~500 KB of a flush
 /// full of draw records.
 const MAX_BRIDGED_GAP_BYTES: u64 = 1 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BridgeLimits {
+    gap: u64,
+    cap: u64,
+}
+
+impl BridgeLimits {
+    const DEFAULT: Self = Self { gap: COALESCE_GAP, cap: MAX_BRIDGED_GAP_BYTES };
+
+    fn bounded(gap: Option<u64>, cap: Option<u64>) -> Self {
+        Self {
+            gap: gap.unwrap_or(COALESCE_GAP).min(64 << 10),
+            cap: cap.unwrap_or(MAX_BRIDGED_GAP_BYTES).min(16 << 20),
+        }
+    }
+
+    fn configured() -> Self {
+        static LIMITS: OnceLock<BridgeLimits> = OnceLock::new();
+        *LIMITS.get_or_init(|| Self::bounded(
+            larp_core::switch::number("LARP_HEAPFEED_GAP"),
+            larp_core::switch::number("LARP_HEAPFEED_BRIDGE_CAP"),
+        ))
+    }
+}
 
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -506,6 +532,9 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
+    limits: BridgeLimits,
+    // One recycled drain batch, possibly holding an older rejected prefix.
+    drain: Option<Box<Feed>>,
     heap: Option<Heap>,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
@@ -531,7 +560,11 @@ struct Feed {
     follow: Follow,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
+static FEED: Mutex<Feed> = Mutex::new(EMPTY_FEED);
+
+const EMPTY_FEED: Feed = Feed {
+    limits: BridgeLimits::DEFAULT,
+    drain: None,
     heap: None,
     queued: Vec::new(),
     pending_small: Vec::new(),
@@ -548,7 +581,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     model: None,
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
-});
+};
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -805,6 +838,10 @@ impl Feed {
     /// upload-staging writes. Returns `Err(want)` if upload staging needs a new
     /// buffer; remaining blocks stay in `pending_small` to resume on retry.
     fn flush_pending(&mut self, made: &mut Option<Made>) -> Result<(), Want> {
+        self.flush_with(false, |feed, blocks| feed.staging.cut_from(blocks[0].end - blocks[0].start, made))
+    }
+
+    fn flush_with<E>(&mut self, detached: bool, mut cut: impl FnMut(&mut Feed, &[CoalescedBlock]) -> Result<Piece, E>) -> Result<(), E> {
         if self.pending_small.is_empty() {
             return Ok(());
         }
@@ -828,7 +865,9 @@ impl Feed {
         // Keep gap bridging disabled while `cards_own` is empty (before the first
         // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
         // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
+        // Detached batches must not sample title bytes written after the swap,
+        // or bridge into a range whose ownership changed since then.
+        let max_gap = if detached || self.cards_own.is_empty() || check_active { 0 } else { self.limits.gap };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -837,12 +876,12 @@ impl Feed {
             &self.cards_own,
             max_gap,
             MAX_SPAN_BYTES,
-            MAX_BRIDGED_GAP_BYTES,
+            self.limits.cap,
             &mut blocks,
         );
-        for block in &blocks {
+        for (index, block) in blocks.iter().enumerate() {
             let block_len = (block.end - block.start) as usize;
-            let Piece { buffer, offset, data, arena } = match self.staging.cut_from(block_len as u64, made) {
+            let Piece { buffer, offset, data, arena } = match cut(self, &blocks[index..]) {
                 Ok(p) => p,
                 Err(want) => {
                     // Keep remaining un-flushed writes in `pending_small` so
@@ -970,7 +1009,7 @@ impl Feed {
         }
         // Preserve strict chronological ordering only when the direct large
         // write overlaps or lies within a bridgeable gap of buffered writes.
-        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
+        let pad = if self.cards_own.is_empty() { 0 } else { self.limits.gap };
         if !self.pending_small.is_empty()
             && pending_conflicts(
                 &self.pending_small,
@@ -1019,6 +1058,7 @@ fn no_upload_memory() {
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+    let limits = BridgeLimits::configured();
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
@@ -1033,6 +1073,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
+        feed.limits = limits;
         if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
@@ -2373,9 +2414,59 @@ fn take_queued_pieces<T>(
     }
 }
 
-/// Drains `pending_small` into `queued` (allocating upload memory unlocked if
-/// needed) and returns `(queued, card_buffer)` for submission `number`.
-fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+// Host submission lock -> FEED. Producers release FEED before attempting
+// early submission. A drain owns its detached storage until it puts it back;
+// neither allocation nor writes to the reserved cuts hold FEED.
+fn flush_detached(batch: &mut Feed, make: &mut impl FnMut(Want) -> Option<Made>) -> bool {
+    // Amortize the metadata lock over a bounded group of cuts. Consume all
+    // reserved pieces before asking for another allocation, even on retry.
+    let mut reserved = smallvec::SmallVec::<[Piece; 32]>::new();
+    let result = batch.flush_with(true, |_, blocks| {
+        if let Some(piece) = reserved.pop() {
+            return Ok(piece);
+        }
+        let mut made = None;
+        loop {
+            let mut guard = feed();
+            let held = HeldTimer::start();
+            let cut = guard.staging.cut_from(blocks[0].end - blocks[0].start, &mut made);
+            if cut.is_ok() {
+                for b in blocks.iter().skip(1).take(reserved.inline_size()) {
+                    let Ok(piece) = guard.staging.cut(b.end - b.start) else { break };
+                    reserved.push(piece);
+                }
+            }
+            drop(guard);
+            held.stop();
+            drop(made.take());
+            match cut {
+                Ok(piece) => {
+                    reserved.reverse();
+                    return Ok(piece);
+                }
+                Err(want) => match make(want) {
+                    Some(buffer) => made = Some(buffer),
+                    None => return Err(()),
+                },
+            }
+        }
+    });
+    if result.is_err() {
+        compact_pending_writes(&mut batch.pending_small, &mut batch.scratch);
+    }
+    result.is_ok()
+}
+
+fn detached_drain() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| larp_core::switch::asked("LARP_HEAPFEED_DETACHED").unwrap_or(false));
+    *ENABLED
+}
+
+fn drain_for_send(number: u64, live: &[(u64, u64)]) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    if detached_drain() {
+        return drain_with(number, live, Want::make);
+    }
     let mut made: Option<Made> = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
@@ -2391,11 +2482,6 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             continue;
         }
         no_upload_memory();
-        // Preserve any remaining un-flushed `pending_small` / `scratch`
-        // so the next submission retries them once upload memory frees
-        // up instead of silently dropping part of the batch. Compact
-        // `scratch` so bytes from already-flushed blocks do not pin
-        // `SCRATCH_CAP` on subsequent small writes.
         let mut guard = feed();
         let held = HeldTimer::start();
         if !guard.pending_small.is_empty() {
@@ -2404,6 +2490,14 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         }
         break (guard, held);
     };
+    // Multi-interval disjointness check against coalesced spans (retaining queued bytes on refusal).
+    if !live.is_empty() && live.iter().any(|&r| guard.queued.iter().any(|q| !disjoint(r, q.at, q.len))) {
+        drop(guard);
+        held.stop();
+        #[cfg(feature = "diagnostics")]
+        crate::host::feed_overlap();
+        return None;
+    }
     QUEUED_BYTES.store(0, Ordering::Relaxed);
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     let out = if guard.queued.is_empty() {
@@ -2419,10 +2513,113 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     out
 }
 
+fn drain_with(number: u64, live: &[(u64, u64)], mut make: impl FnMut(Want) -> Option<Made>) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let mut guard = feed();
+    let mut held = HeldTimer::start();
+    if !QUEUED.load(Ordering::Relaxed) {
+        drop(guard);
+        held.stop();
+        return None;
+    }
+    let mut batch = guard.drain.take().unwrap_or_else(|| Box::new(EMPTY_FEED));
+    // Retry an allocation failure before appending any newer copy. On an
+    // early range rejection the prefix is already staged and stays first.
+    if !batch.pending_small.is_empty() {
+        drop(guard);
+        held.stop();
+        if !flush_detached(&mut batch, &mut make) {
+            feed().drain = Some(batch);
+            no_upload_memory();
+            return None;
+        }
+        guard = feed();
+        held = HeldTimer::start();
+    }
+    batch.limits = guard.limits;
+    batch.heap.clone_from(&guard.heap);
+    batch.cards_own.clone_from(&guard.cards_own);
+    if batch.queued.is_empty() {
+        std::mem::swap(&mut batch.queued, &mut guard.queued);
+    } else {
+        batch.queued.append(&mut guard.queued);
+    }
+    std::mem::swap(&mut batch.pending_small, &mut guard.pending_small);
+    std::mem::swap(&mut batch.scratch, &mut guard.scratch);
+    guard.reset_pending_bounds();
+    drop(guard);
+    held.stop();
+
+    let flushed = flush_detached(&mut batch, &mut make);
+    let rejected = !flushed || live.iter().any(|&r| batch.queued.iter().any(|q| !disjoint(r, q.at, q.len)));
+    if rejected {
+        // QUEUED remains set. No staged piece is marked taken on refusal.
+        feed().drain = Some(batch);
+        if !flushed {
+            no_upload_memory();
+        } else {
+            #[cfg(feature = "diagnostics")]
+            crate::host::feed_overlap();
+        }
+        return None;
+    }
+    let queued = std::mem::take(&mut batch.queued);
+    let bytes = queued.iter().map(|q| q.len).sum::<u64>();
+    let buffer = batch.heap.as_ref().map(|h| h.shadow.buffer.clone());
+    let mut guard = feed();
+    let held = HeldTimer::start();
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+    guard.drain = Some(batch);
+    QUEUED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    // Release pairs with queued() so a concurrent announcement stays visible.
+    QUEUED.store(!guard.queued.is_empty() || !guard.pending_small.is_empty(), Ordering::Release);
+    drop(guard);
+    held.stop();
+    if queued.is_empty() { None } else { buffer.map(|b| (queued, b)) }
+}
+
+#[cfg(test)]
+pub(crate) fn check_detached_retry() {
+    // Dedicated initial fill leaves the ring empty, forcing a real Want.
+    let bytes = vec![0x51; 8 << 20].leak();
+    let start = bytes.as_ptr() as usize;
+    hooked();
+    assert!(fill(&crate::shadow::Shadow::test_fed(bytes)));
+    drop(take_for_send(1).unwrap());
+    written(start, 256, Event::WriteBack);
+    let mut failed = false;
+    assert!(drain_with(2, &[], |_| {
+        assert!(FEED.try_lock().is_ok());
+        std::thread::spawn(move || {
+            written(start + 64, 64, Event::WriteBack);
+            written(start + 8192, 8192, Event::WriteBack);
+        }).join().unwrap();
+        failed = true;
+        None
+    }).is_none());
+    assert!(failed && queued());
+    assert!(take_disjoint(2, &[(512, 1024), (8192, 8193)]).is_none());
+    assert!(queued());
+    let (copies, _) = take_disjoint(2, &[(256, 512), (16384, 17000)]).unwrap();
+    let spans: Vec<_> = copies.iter().map(|q| (q.at, q.len)).collect();
+    assert_eq!(spans, [(0, 256), (8192, 8192), (64, 64)]);
+    assert!(!queued());
+    assert_eq!(queued_bytes(), 0);
+}
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = drain_for_send(number)?;
+    take_disjoint(number, &[])
+}
+
+/// Whether a nonempty copy misses the live half-open interval without wrapping.
+pub(crate) fn disjoint((start, end): (u64, u64), at: u64, len: u64) -> bool {
+    start < end && len != 0 && at.checked_add(len).is_some_and(|to| to <= start || at >= end)
+}
+
+/// Drains only if every destination misses all live buffer intervals.
+pub(crate) fn take_disjoint(number: u64, live: &[(u64, u64)]) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (queued, buffer) = drain_for_send(number, live)?;
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -2434,13 +2631,13 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = drain_for_send(number) else { return };
+    let Some((queued, buffer)) = drain_for_send(number, &[]) else { return };
     if crate::cardzones::times() {
         lie(&queued);
     }
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
-    let copies: Vec<CopyRef<'_>> = queued
+    let copies: smallvec::SmallVec<[CopyRef<'_>; 32]> = queued
         .iter()
         .map(|q| CopyRef {
             class: CopyClass::Heap,
@@ -2452,6 +2649,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         })
         .collect();
     host.copy_send_refs(number, &copies);
+    drop(copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
@@ -2503,6 +2701,15 @@ pub(crate) fn test_dropped_counts() -> (u64, u64) {
 #[cfg(test)]
 mod coalesce_tests {
     use super::*;
+
+    #[test]
+    fn bridge_limits_bound_both_budgets_and_preserve_zero() {
+        assert_eq!(BridgeLimits::bounded(None, None), BridgeLimits { gap: 1024, cap: 1 << 20 });
+        assert_eq!(BridgeLimits::bounded(Some(0), Some(0)), BridgeLimits { gap: 0, cap: 0 });
+        assert_eq!(BridgeLimits::bounded(Some(4096), None).gap, 4096);
+        assert_eq!(BridgeLimits::bounded(Some(u64::MAX), Some(u64::MAX)),
+            BridgeLimits { gap: 65536, cap: 16 << 20 });
+    }
 
     #[test]
     fn coalesces_overlapping_touching_and_nearby_outside_cards_own() {

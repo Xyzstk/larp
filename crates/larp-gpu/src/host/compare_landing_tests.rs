@@ -36,6 +36,15 @@ fn mirrored() -> Option<(&'static Host, Registered, std::sync::Arc<crate::shadow
     Some((host, registered, shadow))
 }
 
+/// A live registration and a declared write with its compare twin
+/// already allocated, so planning the write needs no graphics upload.
+pub(super) fn prepared_write() -> Option<(impl Sized, Declared)> {
+    let (host, registered, shadow) = mirrored()?;
+    let start = registered.start;
+    assert!(shadow.card_make_before(|size| host.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))));
+    Some((registered, (shadow, vec![(start, start + 64)])))
+}
+
 fn executor(host: &Host) -> impl Fn(&ID3D12GraphicsCommandList, u64) + '_ {
     // SAFETY: create a private fence and an unnamed auto-reset event on the live device.
     let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
