@@ -157,6 +157,9 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    /// Earliest instant a debounced `When::Reset` block change may be handed
+    /// over while F10 remains open (`None` when idle or flushed on menu close).
+    pub(super) reset_hold_until: Option<Instant>,
     playtime: Option<crate::playtime::Minutes>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
@@ -611,6 +614,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.reset_hold_until = None;
     s.menu.review = None;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
@@ -987,6 +991,8 @@ fn stage_opt_change(
     opt: &mut super::Opt,
     file: &mut super::file::File,
     live: bool,
+    menu_open: bool,
+    reset_hold_until: &mut Option<Instant>,
     to: Pick,
 ) -> String {
     let def = opt.def;
@@ -1006,6 +1012,9 @@ fn stage_opt_change(
         }
         w @ (When::Now | When::Reset) => {
             opt.queued = Some(to);
+            if w == When::Reset && menu_open {
+                *reset_hold_until = Some(Instant::now() + super::RESET_DEBOUNCE);
+            }
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
             if w == When::Now {
                 "at once"
@@ -1036,10 +1045,18 @@ pub(super) fn change_many(
         file.set(def.key, to.map_or("default", |i| def.choices[i].text), def.page);
     }
     save(&s.path, &file.text())?;
+    let menu_open = s.menu.open;
     for &(o, to) in &changed {
         let opt = &mut s.opts[o];
         let (was, key) = (opt.text(opt.wanted), opt.def.key);
-        let when = stage_opt_change(opt, &mut s.file, s.live, to);
+        let when = stage_opt_change(
+            opt,
+            &mut s.file,
+            s.live,
+            menu_open,
+            &mut s.menu.reset_hold_until,
+            to,
+        );
         println!(
             "settings       menu: {key} {was} -> {}, {when}; written to {}",
             opt.text(to), s.path.display()
@@ -1058,7 +1075,15 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let was = opt.text(opt.wanted);
     let key = opt.def.key;
     let live = s.live;
-    let when = stage_opt_change(&mut s.opts[o], &mut s.file, live, to);
+    let menu_open = s.menu.open;
+    let when = stage_opt_change(
+        &mut s.opts[o],
+        &mut s.file,
+        live,
+        menu_open,
+        &mut s.menu.reset_hold_until,
+        to,
+    );
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),

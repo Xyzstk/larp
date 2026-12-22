@@ -30,6 +30,7 @@ mod share;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -164,6 +165,14 @@ impl Opt {
         let t = format!("{v:.3}");
         t.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
+}
+
+/// Quiet window before handing over `When::Reset` block changes while F10 is
+/// open, so rapid stepping through options coalesces into one frame reset.
+const RESET_DEBOUNCE: Duration = Duration::from_millis(750);
+
+fn reset_hold_due(hold_until: Option<Instant>, now: Instant) -> bool {
+    hold_until.is_none_or(|until| now >= until)
 }
 
 struct State {
@@ -1629,6 +1638,9 @@ unsafe fn hand_over(manager: usize) {
     count::waiting();
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    if !reset_hold_due(s.menu.reset_hold_until, Instant::now()) {
+        return;
+    }
     let Some(m) = s.manager else { return };
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
     let busy = unsafe {
@@ -1702,6 +1714,7 @@ unsafe fn hand_over(manager: usize) {
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
     lod_want(lod_want_value(&s.opts));
+    s.menu.reset_hold_until = None;
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -2963,5 +2976,21 @@ mod first_person_legacy_tests {
                 .and_then(|setting| setting.env),
             None
         );
+    }
+
+    #[test]
+    fn reset_debounce_holds_until_quiet_or_menu_close() {
+        let t0 = Instant::now();
+        let hold = Some(t0 + RESET_DEBOUNCE);
+        assert!(reset_hold_due(None, t0));
+        assert!(!reset_hold_due(hold, t0));
+        assert!(!reset_hold_due(hold, t0 + RESET_DEBOUNCE - Duration::from_millis(1)));
+        assert!(reset_hold_due(hold, t0 + RESET_DEBOUNCE));
+        // Rapid second click shifts the deadline forward; closing clears it to None.
+        let t1 = t0 + Duration::from_millis(200);
+        let shifted = Some(t1 + RESET_DEBOUNCE);
+        assert!(!reset_hold_due(shifted, t0 + RESET_DEBOUNCE));
+        assert!(reset_hold_due(shifted, t1 + RESET_DEBOUNCE));
+        assert!(reset_hold_due(None, t1));
     }
 }
