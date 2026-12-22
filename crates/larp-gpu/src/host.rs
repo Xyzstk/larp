@@ -1461,6 +1461,12 @@ fn copy_pending_bits(local: &[u64; 2 * COPY_CLASSES]) -> u8 {
     (0..COPY_CLASSES).filter(|&c| local[2 * c] != 0).fold(0, |b, c| b | copy_wait_classes(c))
 }
 
+/// The `CopyBufferRegion` calls `local` counts: the even slots of its
+/// per-class `[calls, bytes]` pairs ([`COPY_COUNTS`] layout), not the bytes.
+fn copy_calls(local: &[u64; 2 * COPY_CLASSES]) -> u64 {
+    local.iter().step_by(2).sum()
+}
+
 /// With `LARP_CARD_TIMES`: copies of the classes `local` counts
 /// ([`COPY_COUNTS`] layout) were sent to the copy queue.
 fn copy_pending(local: &[u64; 2 * COPY_CLASSES]) {
@@ -2116,6 +2122,38 @@ mod copy_wait_classes_tests {
             copy_pending_bits(&local),
             copy_wait_classes(CopyClass::Heap as usize) | copy_wait_classes(CopyClass::Pieces as usize)
         );
+    }
+
+    #[test]
+    fn copy_calls_total_the_emitted_calls_of_every_run() {
+        // As `copy_send_runs` does: per run, count each emitted call and its
+        // bytes, then total the calls over all runs of one submission.
+        fn sent(infos: &[copy_stream::Info], batch: bool) -> (usize, u64, u64) {
+            let info = |i: usize| infos[i];
+            let mut runs = copy_stream::prepare(infos.len(), info, || {
+                copy_runs_core(infos.len(), |i| (infos[i].0, infos[i].2, infos[i].4))
+            });
+            let (mut emitted, mut calls) = (0, 0);
+            for k in 0..runs.len() {
+                let mut local = [0u64; 2 * COPY_CLASSES];
+                runs.emit(k, info, batch, |i, len| {
+                    local[2 * infos[i].5] += 1;
+                    local[2 * infos[i].5 + 1] += len;
+                    emitted += 1;
+                });
+                calls += copy_calls(&local);
+            }
+            (runs.len(), emitted, calls)
+        }
+        let heap = CopyClass::Heap as usize;
+        // One run whose three adjacent copies coalesce into one call.
+        let one = [(1, 2, 0, 0, 16, heap), (1, 2, 16, 16, 16, heap), (1, 2, 32, 32, 16, heap)];
+        assert_eq!(sent(&one, true), (1, 1, 1));
+        assert_eq!(sent(&one, false), (1, 3, 3));
+        // Overlapping writes split into two runs (separate lists).
+        let taken = CopyClass::Taken as usize;
+        let two = [(1, 2, 0, 0, 4096, heap), (1, 3, 2048, 0, 4096, taken)];
+        assert_eq!(sent(&two, true), (2, 2, 2));
     }
 
     #[test]
@@ -16602,6 +16640,7 @@ impl Host {
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`Host::keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
+        let _zone = larp_tracy::zone_fine!("copy_send: take a list");
         self.sender_list(crate::allocators::COPY, &COPY_LISTS)
     }
 
@@ -16721,15 +16760,21 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
-        let runs = copy_stream::prepare(copies.len(), |i| copy_info(&copies[i]), || copy_runs(copies));
+        _zone.value(copies.len() as u64);
+        let runs = {
+            let _zone = larp_tracy::zone!("copy_send: order the copies");
+            copy_stream::prepare(copies.len(), |i| copy_info(&copies[i]), || copy_runs(copies))
+        };
         self.copy_send_runs(number, copies, runs);
     }
 
     fn copy_send_runs(&self, number: u64, copies: &[CopyRef<'_>], mut runs: copy_stream::Runs) {
+        larp_tracy::plot!("copy_send: copies given", copies.len());
         crate::record_stats::requested(copies.len());
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| copy_info(&copies[i]);
         let count = runs.len();
+        larp_tracy::plot!("copy_send: runs", count);
         if count == 0 {
             return;
         }
@@ -16768,12 +16813,16 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        for r_idx in 0..count {
-                            if r_idx > 0 {
-                                list7.Barrier(&[group]);
+                        {
+                            let _zone = larp_tracy::zone!("copy_send: record");
+                            for r_idx in 0..count {
+                                if r_idx > 0 {
+                                    list7.Barrier(&[group]);
+                                }
+                                emit_run(&list, r_idx, &mut local);
                             }
-                            emit_run(&list, r_idx, &mut local);
                         }
+                        let _zone = larp_tracy::zone!("copy_send: close and execute");
                         list.Close()?;
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
@@ -16784,6 +16833,7 @@ impl Host {
                 }
                 self.keep_copy(number, (lease, list));
                 copy_pending(&local);
+                larp_tracy::plot!("copy_send: copy calls", copy_calls(&local));
                 record_copy_stats(local, 1);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
@@ -16791,6 +16841,8 @@ impl Host {
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
         }
+        // One sample per submission, as the single-list path gives.
+        let mut calls = 0u64;
         for r_idx in 0..count {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
@@ -16800,7 +16852,11 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, r_idx, &mut local);
+                    {
+                        let _zone = larp_tracy::zone!("copy_send: record");
+                        emit_run(&list, r_idx, &mut local);
+                    }
+                    let _zone = larp_tracy::zone!("copy_send: close and execute");
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -16811,9 +16867,13 @@ impl Host {
             }
             self.keep_copy(number, (lease, list));
             copy_pending(&local);
+            if larp_tracy::ON && larp_tracy::connected() {
+                calls += copy_calls(&local);
+            }
             record_copy_stats(local, 1);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+        larp_tracy::plot!("copy_send: copy calls", calls);
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
