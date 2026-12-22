@@ -19,7 +19,7 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -49,6 +49,8 @@ const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;
+/// Preserve recent direct-camera motion across a brief frame hitch.
+const HITCH_US: u64 = 250_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -65,9 +67,28 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// Mouse counts not yet given to the camera, with when non-zero motion was
+/// last received (µs since [`START`]; 0: none since the last clear).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Motion {
+    dx: i32,
+    dy: i32,
+    last_us: u64,
+}
+
+impl Motion {
+    const NONE: Self = Self {
+        dx: 0,
+        dy: 0,
+        last_us: 0,
+    };
+}
+
+/// One lock for the counts and their stamp: a packet, a hand-out and a clear
+/// each see and leave the three together, so a hand-out is judged by the
+/// stamp of the counts it takes. Held for a few loads and stores only; the
+/// input thread is its one writer per packet.
+static MOTION: Mutex<Motion> = Mutex::new(Motion::NONE);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
@@ -190,43 +211,100 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+    if BASE.load(Ordering::Relaxed) != 0 && (dx != 0 || dy != 0) {
+        add_motion_at(dx, dy, now_us());
     }
 }
 
-/// Drops motion not yet given to the camera (the mouse was let go).
+/// [`add_motion`] for a packet received at `now`: its counts and its stamp
+/// go in together.
+fn add_motion_at(dx: i32, dy: i32, now: u64) {
+    let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    motion.dx = motion.dx.wrapping_add(dx);
+    motion.dy = motion.dy.wrapping_add(dy);
+    motion.last_us = now;
+}
+
+/// Drops motion not yet given to the camera (the mouse was let go), with its
+/// stamp.
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    *MOTION.lock().unwrap_or_else(|e| e.into_inner()) = Motion::NONE;
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
-/// title asked for the camera lately, and no weapon / radio wheel is open.
-/// Otherwise the mouse goes to the right stick.
+/// title asked for the camera recently (or recent motion crossed a short frame
+/// hitch), and no weapon / radio wheel is open. Otherwise it goes to the stick.
+///
+/// The 250 ms hitch grace deliberately does not query pause/shop menu or map
+/// state on the camera hook. If one opens mid-hitch, direct motion can remain live
+/// until that grace expires; radial-wheel and right-stick suppression remain immediate.
 pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
         return false;
     }
+    look_live_at(now_us()) && !cached_radial_wheel_active()
+}
+
+/// [`camera_live`]'s timing at `now`: the title asked for the camera within
+/// [`LIVE_US`], or within [`HITCH_US`] with mouse motion in the last
+/// [`LIVE_US`].
+fn look_live_at(now: u64) -> bool {
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    let (gap_us, motion_age_us) = motion_timing(now, last, || {
+        MOTION.lock().unwrap_or_else(|e| e.into_inner()).last_us
+    });
+    last != 0 && motion_fresh(gap_us, motion_age_us)
+}
+
+/// A normal look interval is live; after a hitch, recent physical motion is
+/// required to keep camera control through a brief frame gap.
+fn motion_timing(now: u64, last_look: u64, last_motion: impl FnOnce() -> u64) -> (u64, u64) {
+    let gap_us = now.saturating_sub(last_look);
+    let motion_age_us = if last_look == 0 || gap_us < LIVE_US {
+        0
+    } else {
+        let last_motion = last_motion();
+        if last_motion == 0 {
+            u64::MAX
+        } else {
+            now.saturating_sub(last_motion)
+        }
+    };
+    (gap_us, motion_age_us)
+}
+
+fn motion_fresh(gap_us: u64, motion_age_us: u64) -> bool {
+    gap_us < LIVE_US || (gap_us < HITCH_US && motion_age_us < LIVE_US)
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
+/// for is dropped unless it is fresh enough for the bounded hitch grace; stale
+/// menu/map input therefore cannot jump the view when camera control resumes.
 fn take_motion(block: usize) -> (i32, i32) {
-    let now = now_us();
+    take_motion_at(block, now_us())
+}
+
+/// [`take_motion`] for a look at `now`.
+fn take_motion_at(block: usize, now: u64) -> (i32, i32) {
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    // Both counts leave with the stamp they are judged by, in one step: a
+    // packet lands wholly before this hand-out or wholly after it. The stamp
+    // stays for `camera_live`. Lock order: BLEND_LATCH, then MOTION (only
+    // here are both held).
+    let (dx, dy, last_motion) = {
+        let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = (motion.dx, motion.dy, motion.last_us);
+        (motion.dx, motion.dy) = (0, 0);
+        taken
+    };
+    let (gap_us, motion_age_us) = motion_timing(now, last, || last_motion);
+    let (dx, dy) = if last != 0 && motion_fresh(gap_us, motion_age_us) { (dx, dy) } else { (0, 0) };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -475,6 +553,46 @@ mod tests {
 
     static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
 
+    /// The timing tests' "now" (µs since `START`): they pass fixed times to the
+    /// `_at` functions, so no assertion depends on the wall clock.
+    const NOW: u64 = 10_000_000;
+
+    struct SavedMotionState {
+        last_look: u64,
+        motion: super::Motion,
+        blend: (usize, u64, i32, i32),
+    }
+
+    impl SavedMotionState {
+        fn capture() -> Self {
+            Self {
+                last_look: super::LAST_LOOK_US.load(Ordering::SeqCst),
+                motion: *super::MOTION.lock().unwrap_or_else(|e| e.into_inner()),
+                blend: *super::BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()),
+            }
+        }
+    }
+
+    impl Drop for SavedMotionState {
+        fn drop(&mut self) {
+            super::LAST_LOOK_US.store(self.last_look, Ordering::SeqCst);
+            *super::MOTION.lock().unwrap_or_else(|e| e.into_inner()) = self.motion;
+            *super::BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()) = self.blend;
+        }
+    }
+
+    /// The last look and the last motion as ages before [`NOW`], the counts
+    /// waiting, and no second-camera latch.
+    fn set_motion_state(last_look_age: u64, last_motion_age: Option<u64>, dx: i32, dy: i32) {
+        super::LAST_LOOK_US.store(NOW - last_look_age, Ordering::SeqCst);
+        *super::MOTION.lock().unwrap_or_else(|e| e.into_inner()) = super::Motion {
+            dx,
+            dy,
+            last_us: last_motion_age.map_or(0, |age| NOW - age),
+        };
+        *super::BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0, 0);
+    }
+
     /// The HUD names hash to the values the title's HUD manager keys by.
     #[test]
     fn hud_names_hash_to_the_titles_keys() {
@@ -496,6 +614,126 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn motion_fresh_preserves_recent_input_across_short_hitches_only() {
+        assert!(super::motion_fresh(super::LIVE_US - 1, u64::MAX));
+        assert!(super::motion_fresh(super::LIVE_US, super::LIVE_US - 1));
+        assert!(super::motion_fresh(super::HITCH_US - 1, super::LIVE_US - 1));
+        assert!(!super::motion_fresh(super::LIVE_US, super::LIVE_US));
+        assert!(!super::motion_fresh(super::HITCH_US, 0));
+        assert!(!super::motion_fresh(super::HITCH_US + 1, 0));
+    }
+
+    // The motion tests hold the gameinput tests' lock as well: those tests reach
+    // `clear_motion` through `mouse::discard_motion` under it. Order: that
+    // lock, then `TEST_STATE_LOCK`.
+
+    #[test]
+    fn take_motion_preserves_fresh_counts_across_a_150ms_hitch_once() {
+        let _input = super::mouse::test_lock();
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _saved = SavedMotionState::capture();
+        set_motion_state(150_000, None, 0, 0);
+        super::add_motion_at(17, -9, NOW - (super::LIVE_US - 1));
+
+        assert!(super::look_live_at(NOW));
+        assert_eq!(super::take_motion_at(0x1000, NOW), (17, -9));
+        assert_eq!(super::take_motion_at(0x1000, NOW), (0, 0));
+    }
+
+    #[test]
+    fn take_motion_drops_stale_or_missing_motion_stamps() {
+        let _input = super::mouse::test_lock();
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _saved = SavedMotionState::capture();
+
+        for (block, look_age, motion_age) in [
+            (0x1000, 150_000, Some(super::LIVE_US)),
+            (0x1001, 150_000, None),
+            (0x1002, super::HITCH_US, Some(0)),
+        ] {
+            set_motion_state(look_age, motion_age, 17, -9);
+            assert!(!super::look_live_at(NOW));
+            assert_eq!(super::take_motion_at(block, NOW), (0, 0));
+            // Dropped, not kept for the next look.
+            assert_eq!(super::take_motion_at(block, NOW + 8_000), (0, 0));
+        }
+    }
+
+    #[test]
+    fn clear_motion_resets_freshness_and_disables_hitch_camera_grace() {
+        let _input = super::mouse::test_lock();
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _saved = SavedMotionState::capture();
+        set_motion_state(150_000, Some(10_000), 17, -9);
+        assert!(super::look_live_at(NOW));
+
+        super::clear_motion();
+
+        assert_eq!(
+            *super::MOTION.lock().unwrap_or_else(|e| e.into_inner()),
+            super::Motion::NONE
+        );
+        assert!(!super::look_live_at(NOW));
+        assert_eq!(super::take_motion_at(0x1000, NOW), (0, 0));
+    }
+
+    #[test]
+    fn a_packet_lands_wholly_before_or_after_a_hand_out() {
+        let _input = super::mouse::test_lock();
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _saved = SavedMotionState::capture();
+
+        // Stale (17, 0) after a 150 ms look gap, and a fresh (0, 9) packet.
+        // Before the hand-out: all of it goes out, once, and the second
+        // camera that asks within `BLEND_US` gets the same.
+        set_motion_state(150_000, Some(200_000), 17, 0);
+        super::add_motion_at(0, 9, NOW);
+        assert_eq!(super::take_motion_at(0x1000, NOW), (17, 9));
+        assert_eq!(
+            super::take_motion_at(0x2000, NOW + super::BLEND_US - 1),
+            (17, 9)
+        );
+        assert_eq!(super::take_motion_at(0x1000, NOW + 8_000), (0, 0));
+
+        // After it: the stale counts are dropped on their own, and the packet
+        // goes out whole on the next look.
+        set_motion_state(150_000, Some(200_000), 17, 0);
+        assert_eq!(super::take_motion_at(0x1000, NOW), (0, 0));
+        super::add_motion_at(0, 9, NOW);
+        assert_eq!(super::take_motion_at(0x1000, NOW + 8_000), (0, 9));
+        assert_eq!(super::take_motion_at(0x1000, NOW + 16_000), (0, 0));
+    }
+
+    #[test]
+    fn a_concurrent_packet_never_splits_a_hand_out() {
+        let _input = super::mouse::test_lock();
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _saved = SavedMotionState::capture();
+
+        // The same stale (17, 0), with fresh (0, 9) packets arriving all the
+        // time from another thread. A look either comes before every packet
+        // and drops the stale counts, or takes them with whole packets:
+        // never the stale counts judged by the stamp of a packet it left.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let split = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    super::add_motion_at(0, 9, NOW);
+                }
+            });
+            let split = (0..20_000).find_map(|_| {
+                set_motion_state(150_000, Some(200_000), 17, 0);
+                let taken = super::take_motion_at(0x1000, NOW);
+                let whole = matches!(taken, (0, 0) | (17, 9..)) && taken.1 % 9 == 0;
+                (!whole).then_some(taken)
+            });
+            stop.store(true, Ordering::Relaxed);
+            split
+        });
+        assert_eq!(split, None, "a hand-out split a packet from its stamp");
     }
 
     #[test]
