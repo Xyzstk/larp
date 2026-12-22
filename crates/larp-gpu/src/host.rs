@@ -4823,11 +4823,11 @@ pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// The process's private bytes: its committed private memory
 /// (`PagefileUsage` of the short form of the counters), one counter read
 /// with no walk of the working set. Around the making of lists, and the
-/// performance panel's Commit row, made on the frame's path: there
-/// [`private_resident`] cost a walk of every page of the working set (the
-/// system counts `PrivateWorkingSetSize` so), several ms at 30 GB and more,
-/// a late present then an early one each time the panel was made (every
-/// 250 ms).
+/// performance panel's Commit row, made on the frame's path. The long form
+/// ([`private_resident`]) was noted to cost a walk of the working set there
+/// (several ms at 30 GB); on Windows 11 build 26300 it measured as a counter
+/// read instead (about 1 us with 8 GiB resident). Windows 10 22H2 has not been
+/// measured, so the frame's path keeps the short form.
 pub(crate) fn private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -4913,8 +4913,11 @@ pub(crate) struct ProcessMemory {
 }
 
 /// Reads the process's resident, private-commit, shared-commit and page-fault
-/// counters in one `K32GetProcessMemoryInfo` call (a working-set walk in the
-/// kernel, so off the frame's path: [`private_bytes`]).
+/// counters in one `K32GetProcessMemoryInfo` call: a counter read on Windows
+/// 11 build 26300 (about 1 us with 8 GiB resident, measured); not measured on
+/// Windows 10 22H2, where a working-set walk was noted. So it is kept off the
+/// frame's path ([`private_bytes`]): the background memory report reads it,
+/// and so does [`private_resident`].
 ///
 /// Uses `PROCESS_MEMORY_COUNTERS_EX2` (Windows 10 22H2+); a system that fills
 /// only the short form leaves `PrivateWorkingSetSize` 0 or refuses the longer
@@ -5018,9 +5021,11 @@ fn process_memory_from(long: Option<LongCounters>, short: impl FnOnce() -> Optio
     }
 }
 
-/// The process's private memory that is in the PC's physical memory (the
-/// memory lines of the log; a walk of the working set, so off the frame's
-/// path: [`private_bytes`]). `None` when the system did not say it
+/// The process's private memory that is in the PC's physical memory, from
+/// [`process_memory`] (see there for its cost). Read for the memory lines of
+/// the log and by `say_drained` (`crate::pipeline::make`), on the thread that
+/// finishes the last queued pipeline, never on the frame's path. `None` when
+/// the system did not say it
 /// ([`ProcessMemory::private_resident`]).
 pub(crate) fn private_resident() -> Option<u64> {
     process_memory().private_resident

@@ -3,13 +3,16 @@
 //!
 //! `crate::shadow::memory_line` triggers [`schedule`] once a minute (and at the
 //! first report) via a non-blocking send to a dedicated `larp-memory-report`
-//! thread, so neither the kernel working-set walk (`K32GetProcessMemoryInfo`)
-//! nor any diagnostic query ever runs on the presenting or a title thread.
+//! thread. [`start`] initializes that worker during app startup, before title
+//! and presenting threads begin, so the first report does not create a thread
+//! on the present path. A host that never calls it still gets the worker,
+//! made by the first [`schedule`], rather than losing the memory lines.
 //!
-//! An opt-in `VirtualQuery` + `K32QueryWorkingSetEx` walk of the process
-//! address space (`LARP_LOG_MEMORY_MAP=1`, off by default) runs on the same
-//! background thread and attributes committed and resident bytes across owner
-//! buckets in small 512-page (2 MiB) working-set batches.
+//! Process-memory sampling (`K32GetProcessMemoryInfo`) and the optional
+//! `VirtualQuery` + `K32QueryWorkingSetEx` address-space walk both run on the
+//! background thread. The walk is opt-in (`LARP_LOG_MEMORY_MAP=1`, off by
+//! default) and attributes committed and resident bytes across owner buckets
+//! in small 512-page (2 MiB) working-set batches.
 
 use std::sync::{Mutex, OnceLock, mpsc};
 
@@ -17,32 +20,48 @@ use larp_core::commit::{PageFileUsage, SystemPaging};
 
 use crate::host::{AllocatorCommit, ProcessIo, ProcessMemory, TitleMemorySnapshot};
 
-/// Dispatches `work` to the background `larp-memory-report` thread without
-/// blocking the caller. One report can wait while another runs; a tick that
-/// finds one already waiting is dropped. When the thread cannot be started
-/// the reports are not made, which is said once in the log.
-pub(crate) fn schedule(work: fn()) {
-    static QUEUE: OnceLock<Option<mpsc::SyncSender<fn()>>> = OnceLock::new();
-    let queue = QUEUE.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<fn()>(1);
-        let started = std::thread::Builder::new().name("larp-memory-report".into()).spawn(move || {
+// One-slot queue: diagnostics are best-effort and must never back-pressure a
+// presenting thread. start eagerly initializes it during app startup.
+static QUEUE: OnceLock<Option<mpsc::SyncSender<fn()>>> = OnceLock::new();
+
+fn create_queue() -> Option<mpsc::SyncSender<fn()>> {
+    let (tx, rx) = mpsc::sync_channel::<fn()>(1);
+    match std::thread::Builder::new()
+        .name("larp-memory-report".into())
+        .spawn(move || {
             for job in rx {
                 job();
             }
-        });
-        match started {
-            Ok(_) => Some(tx),
-            Err(error) => {
-                tracing::warn!(
-                    "memory report: its thread could not be started ({error}); the memory lines are not written in this run (said once)"
-                );
-                None
-            }
+        }) {
+        Ok(_) => Some(tx),
+        Err(error) => {
+            tracing::warn!(
+                "memory report: its thread could not be started ({error}); the memory lines are not written in this run (said once)"
+            );
+            None
         }
-    });
-    if let Some(queue) = queue {
-        let _ = queue.try_send(work);
     }
+}
+
+fn queue(slot: &OnceLock<Option<mpsc::SyncSender<fn()>>>) -> Option<&mpsc::SyncSender<fn()>> {
+    slot.get_or_init(create_queue).as_ref()
+}
+
+fn schedule_on(slot: &OnceLock<Option<mpsc::SyncSender<fn()>>>, work: fn()) -> bool {
+    queue(slot).is_some_and(|queue| queue.try_send(work).is_ok())
+}
+
+/// Starts the worker during app startup, before title/present threads begin.
+/// Returns false if the OS could not create the worker; reports are then disabled.
+pub(crate) fn start() -> bool {
+    queue(&QUEUE).is_some()
+}
+
+/// Dispatches work without blocking. The normal app starts the worker before
+/// the present loop; hosts that skip start lazily initialize it on first use.
+/// The diagnostic work itself always runs on the worker thread.
+pub(crate) fn schedule(work: fn()) {
+    let _ = schedule_on(&QUEUE, work);
 }
 
 /// Whether `LARP_LOG_MEMORY_MAP` opts into the background address-space walk.
@@ -773,6 +792,38 @@ fn format_address_space_line(summary: &AddressSpaceSummary, elapsed_ms: f64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_worker_start_is_idempotent() {
+        assert!(super::start());
+        assert!(super::start());
+    }
+
+    /// Adapted from #468: a first tick with no [`start`] before it makes the
+    /// worker and runs, and a later start uses that same worker.
+    #[test]
+    fn schedule_without_start_makes_the_worker_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        fn tick() {
+            RAN.fetch_add(1, Ordering::SeqCst);
+        }
+        let ran = |n: usize| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while RAN.load(Ordering::SeqCst) < n && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            RAN.load(Ordering::SeqCst)
+        };
+        let slot = OnceLock::new();
+        assert!(schedule_on(&slot, tick));
+        assert_eq!(ran(1), 1);
+        let first: *const _ = queue(&slot).expect("the first tick made the worker");
+        // As `start` does on the process's slot: no second worker.
+        assert!(std::ptr::eq(queue(&slot).unwrap(), first));
+        assert!(schedule_on(&slot, tick));
+        assert_eq!(ran(2), 2);
+    }
 
     const MIB: u64 = 1 << 20;
 

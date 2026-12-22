@@ -231,6 +231,10 @@ pub fn run(
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     larp_hle::modules::xmem::reserve_low4g_cushion();
+    // Create the diagnostics worker here, not lazily from the first present.
+    if !larp_gpu::start_memory_diagnostics() {
+        tracing::warn!("memory diagnostics: background worker could not start");
+    }
     // Release DualSense adaptive triggers and stop pad rumble if `run` returns
     // normally or unwinds after startup.
     struct PadReleaseGuard;

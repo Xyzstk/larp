@@ -199,6 +199,12 @@ pub use hostmem::title_wc_heap;
 pub use drivercache::shutdown as shutdown_driver_cache_trim;
 pub use titleviews::title_memory_view;
 
+/// Starts the periodic memory diagnostics worker before title/present threads begin.
+/// Returns false if the worker could not be created.
+pub fn start_memory_diagnostics() -> bool {
+    memdiag::start()
+}
+
 #[doc(hidden)]
 pub fn manifest_pipeline_sources() -> &'static [(&'static str, &'static str)] {
     pipeline::PIPELINE_SOURCES
