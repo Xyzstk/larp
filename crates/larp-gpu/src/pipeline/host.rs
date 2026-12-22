@@ -1046,8 +1046,15 @@ impl HostPipeline {
                             NumDescriptors: 1,
                             BaseShaderRegister: u32::from(slot),
                             RegisterSpace: ROOT_CBV_SPACE,
+                            // State::place binds a whole list-owned scratch chunk.
+                            // Uploads finish before execution (or in the prelude)
+                            // and the chunk stays read-only until list retirement.
                             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                                | if !uav && slot == larp_shader::emit::SLOT_TABLES {
+                                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                } else {
+                                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                                },
                             OffsetInDescriptorsFromTableStart: 0,
                         });
                         params.push(D3D12_ROOT_PARAMETER1 {

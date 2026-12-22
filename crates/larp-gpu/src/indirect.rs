@@ -362,8 +362,15 @@ unsafe impl Send for Clamp {}
 // SAFETY: as above.
 unsafe impl Sync for Clamp {}
 
+static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+
+/// An unknown future program may use OVER or the diagnostics check. Only
+/// a permanent pipeline failure rules both out across command lists.
+pub(crate) fn may_read_arguments() -> bool {
+    !matches!(CLAMP.get(), Some(None))
+}
+
 fn clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| match make() {
             Ok(c) => Some(c),
@@ -867,7 +874,7 @@ fn clamp_into_at(
 ) -> bool {
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
-        crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        crate::barriers::clamp_after(list, dst);
     }
     recorded
 }

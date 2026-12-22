@@ -533,6 +533,13 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 
 /// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let host = host_for_state(this)?;
+    crate::barriers::flush_work(host);
+    Some(host)
+}
+
+// Only copy continuations may leave the preceding copy run open.
+fn host_for_state<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let host = host_for_barriers(thin::for_external(this))?;
     // Even a hook can record commands. Forget adjacency before handing
     // out the list, without inferring which stages the caller will run.
@@ -781,6 +788,7 @@ fn maybe_cut(this: This, units: u32) {
         });
         return;
     };
+    crate::barriers::flush_work(current);
     let open = crate::query::hand_over(current);
     close_part(current, &list.state);
     let total = LONG_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1134,6 +1142,7 @@ fn cut_with(
         return;
     };
     // The title's queries open here go on in the next part.
+    crate::barriers::flush_work(current);
     let open = crate::query::hand_over(current);
     close_part(current, &list.state);
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1250,6 +1259,7 @@ fn end_at_write_with(
         return;
     };
     // The title's queries open here go on in the next part.
+    crate::barriers::flush_work(current);
     let open = crate::query::hand_over(current);
     current.end_at_write();
     close_part(current, &list.state);
@@ -2304,6 +2314,34 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     Some(unsafe { data.add(offset as usize) })
 }
 
+// Only independent allocations can use resource identity as a storage
+// key. Different GPU addresses alone do not rule out a shared heap page.
+fn buffer_side(copy: &crate::shadow::Shadow, address: u64, len: u64) -> Option<crate::barriers::CopySide> {
+    use windows::core::Interface;
+    let base = copy.span().0;
+    if copy.pieces_buffer() || crate::regions::pool_range_of(base as usize).is_some()
+        || (copy.owned() && !copy.in_slab() && !copy.exclusive_readback() && crate::poolheap::pooled(&copy.buffer))
+    {
+        return None;
+    }
+    let gpu = copy.gpu(base).checked_add(copy.offset_in(address)?)?;
+    crate::barriers::CopySide::buffer(copy.buffer.as_raw() as usize, address, gpu, len)
+}
+
+fn texture_side(copy: &crate::resource::HostTexture) -> Option<crate::barriers::CopySide> {
+    use windows::core::Interface;
+    // Layer-owned textures can transition in uses(). Pool placements can alias.
+    (copy.rest().is_none() && !copy.pooled())
+        .then(|| crate::barriers::CopySide::whole(copy.texture.as_raw() as usize))
+}
+
+// A previously submitted layout can be superseded before this list runs.
+// Only a statement in this recording proves the layout for both waits.
+fn copy_layout<'a>(list: &crate::host::HostList, copy: &'a std::sync::Arc<crate::resource::HostTexture>,
+    sub: u32) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32, u32)> {
+    Some((&copy.texture, sub, list.own_layout_of(copy, sub)?))
+}
+
 /// A GPU copy of the title's, `len` bytes from title address `src` to
 /// `dst`, of which a side is memory the GPU owns
 /// (`crate::regions::owned`), or whose source lies in a buffer object of
@@ -2369,7 +2407,18 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    let sides = if list.pending_barriers.batch_copies() && !std::sync::Arc::ptr_eq(&from, &to) {
+        buffer_side(&from, src, len).zip(buffer_side(&to, dst, len))
+            .map(|(a, b)| crate::barriers::owned_pair([a, b], &from, &to))
+    } else {
+        None
+    };
+    let batched = if sides.is_some() {
+        crate::barriers::before_copy(list, sides)
+    } else {
+        crate::barriers::copy_buffers(list, crate::barriers::Wait::CopyBefore, &from, &to);
+        false
+    };
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -2386,14 +2435,16 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+            crate::barriers::copy_buffers(list, crate::barriers::Wait::CopyBetween, &from, &to);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    if !batched {
+        crate::barriers::copy_buffers(list, crate::barriers::Wait::CopyAfter, &from, &to);
+    }
     true
 }
 
@@ -2409,15 +2460,16 @@ extern "system" fn copy_buffer_region(
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     maybe_cut(this, 1);
-    if let Some(list) = host_list(this)
+    if let Some(list) = host_for_state(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
         list.leave_mesh();
-        crate::barriers::flush(list);
-        if !crate::rt::size_copied(list, to as usize, from as usize, len)
-            && !copy_owned(list, to as u64, from as u64, len)
-        {
+        crate::barriers::before_buffer_copy(list);
+        if crate::rt::size_copied(list, to as usize, from as usize, len) {
+            crate::barriers::flush_work(list);
+        } else if !copy_owned(list, to as u64, from as u64, len) {
+            crate::barriers::flush_work(list);
             list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
         }
     }
@@ -2441,15 +2493,16 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     use windows::core::Interface;
     maybe_cut(this, 1);
-    let Some(list) = host_list(this) else {
+    let Some(list) = host_for_state(this) else {
         return;
     };
     list.leave_mesh();
-    crate::barriers::flush(list);
+    crate::barriers::before_buffer_copy(list);
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
+        crate::barriers::flush_work(list);
         if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
@@ -2471,6 +2524,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::buffer_bytes(src),
     ) && !copy_owned(list, to as u64, from as u64, a.min(b))
     {
+        crate::barriers::flush_work(list);
         list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
     }
 }
@@ -3117,13 +3171,13 @@ extern "system" fn copy_texture_region(
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     // SAFETY: the title passes both locations (null is tolerated).
-    let (Some(list), Some(&dst), Some(&src)) = (host_list(this), unsafe { dst.as_ref() }, unsafe {
+    let (Some(list), Some(&dst), Some(&src)) = (host_for_state(this), unsafe { dst.as_ref() }, unsafe {
         src.as_ref()
     }) else {
         return;
     };
     list.leave_mesh();
-    crate::barriers::flush(list);
+    crate::barriers::before_buffer_copy(list);
     let Some((to, dst_fmt)) = crate::resource::host_resource_and_format(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -3157,11 +3211,16 @@ extern "system" fn copy_texture_region(
         }
         return;
     };
+    // Only aligned, GPU-owned footprints can extend the previous run.
+    if src.kind != FOOTPRINT {
+        crate::barriers::flush_work(list);
+    }
     if unlike(dst.resource, src.resource) {
         return;
     }
     let mut from = src;
     let _upload; // keeps the source alive while this call records it
+    let mut finish_upload = crate::barriers::CopyEnd::Deferred;
     #[cfg(feature = "diagnostics")]
     let mut read = None;
     if src.kind == FOOTPRINT {
@@ -3173,11 +3232,13 @@ extern "system" fn copy_texture_region(
         };
         // Memory the GPU owns: from its host copy, on the card.
         let (buffer, offset) = if crate::regions::owned(data as usize, bytes as usize) {
-            let Some(placed) = owned_footprint_source(list, host, data as u64, bytes) else {
+            let Some((placed, batched)) = owned_footprint_source(list, host, data as u64, bytes, &dst) else {
                 return;
             };
+            finish_upload = batched;
             placed
         } else {
+            crate::barriers::flush_work(list);
             let Some((buffer, staging)) = list.upload(host, bytes) else {
                 return;
             };
@@ -3303,6 +3364,7 @@ extern "system" fn copy_texture_region(
             host_box,
         )
     };
+    finish_upload.finish(list);
 }
 
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
@@ -3315,7 +3377,8 @@ fn owned_footprint_source(
     host: &crate::host::Host,
     data: u64,
     bytes: u64,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+    destination: &CopyLocation,
+) -> Option<((windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64), crate::barriers::CopyEnd)> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
     };
@@ -3327,10 +3390,15 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
-        return Some((shadow.buffer.clone(), at));
+        let dst = crate::resource::host_copy_made(destination.resource);
+        let sides = buffer_side(&shadow, data, bytes).zip(dst.as_deref().and_then(texture_side)).map(|(a, b)| [a, b]);
+        let layout = dst.as_ref().and_then(|copy| copy_layout(list, copy, copy_location_subresource(destination)?));
+        let batched = crate::barriers::mixed_copy(list, crate::barriers::CopySite::FootprintUpload,
+            sides, &shadow.buffer, Some(&shadow), layout);
+        return Some(((shadow.buffer.clone(), at), batched));
     }
+    crate::barriers::footprint_before(list);
     let Some(through) = transient_copy_buffer(host, bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
@@ -3346,7 +3414,9 @@ fn owned_footprint_source(
         )]);
     }
     list.keep(&through);
-    Some((through, 0))
+    Some(((through, 0), if list.pending_barriers.batch_copies() {
+        crate::barriers::CopyEnd::Global(crate::barriers::CopySite::FootprintUpload)
+    } else { crate::barriers::CopyEnd::Deferred }))
 }
 
 /// A buffer on the card a copy goes through (`copy_owned`,
@@ -3421,11 +3491,18 @@ fn read_back(
         #[cfg(feature = "diagnostics")]
         crate::regions::on_card(data as usize, 0, bytes as usize);
         title.offset = copy.offset(data as u64);
-        Some((copy.buffer.clone(), title))
+        Some((copy, title))
     } else {
         None
     };
-    if let Some((buffer, placed)) = owned {
+    if let Some((copy, placed)) = owned {
+        let buffer = &copy.buffer;
+        let source = crate::resource::host_copy_made(src.resource);
+        let sides = source.as_deref().and_then(texture_side)
+            .zip(buffer_side(&copy, data as u64, bytes)).map(|(a, b)| [a, b]);
+        if sides.is_none() {
+            crate::barriers::flush_work(list);
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -3437,7 +3514,9 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        let layout = source.as_ref().and_then(|t| copy_layout(list, t, copy_location_subresource(&src)?));
+        let finish = crate::barriers::mixed_copy(list, crate::barriers::CopySite::ReadBack,
+            sides, buffer, Some(&copy), layout);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -3446,9 +3525,10 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        finish.finish(list);
         return Ok(());
     }
+    crate::barriers::flush_work(list);
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -3517,7 +3597,7 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
+    let (Some(list), Some(copy)) = (host_for_state(this), crate::resource::host_copy(resource)) else {
         return false;
     };
     let texture = &copy.texture;
@@ -3541,18 +3621,26 @@ pub(crate) fn copy_into_block(
         None
     };
     list.leave_mesh();
-    crate::barriers::flush(list);
+    crate::barriers::before_buffer_copy(list);
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
     }
+    if bracket.is_some() || copy.rest().is_some() {
+        crate::barriers::flush_work(list);
+    }
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    let mut finish = crate::barriers::CopyEnd::Deferred;
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::record_textures(&list.list, &[to_barrier]);
     } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        use windows::core::Interface;
+        // Block::make allocates a dedicated committed readback buffer.
+        let sides = texture_side(&copy).map(|src| [src, crate::barriers::CopySide::whole(buffer.as_raw() as usize)]);
+        finish = crate::barriers::mixed_copy(list, crate::barriers::CopySite::IntoBlock,
+            sides, buffer, None, copy_layout(list, &copy, subresource));
     }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
@@ -3571,8 +3659,8 @@ pub(crate) fn copy_into_block(
     }
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures(&list.list, &[from_barrier]);
-    } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    } else {
+        finish.finish(list);
     }
     list.keep(buffer);
     true
@@ -3857,13 +3945,14 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
-    if let Some(list) = host_list(this)
+    if let Some(list) = host_for_state(this)
         && dst != 0
         && src != 0
     {
         list.leave_mesh();
-        crate::barriers::flush(list);
+        crate::barriers::before_buffer_copy(list);
         if !copy_owned(list, dst, src, len) {
+            crate::barriers::flush_work(list);
             let len = len as usize;
             list.defer(move || {
                 if crate::texture::committed(src as *const u8, len)

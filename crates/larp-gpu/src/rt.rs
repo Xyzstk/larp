@@ -602,7 +602,9 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
         if intel {
-            list.list.ResourceBarrier(&[uav_barrier()]);
+            list.list.ResourceBarrier(&[uav_barrier_for(&structure)]);
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::other_barrier(&list);
         }
     }
     list.keep(&scratch);
@@ -3985,6 +3987,8 @@ fn finish_decodes(
     }));
     // SAFETY: an open list, live buffers in unordered access.
     unsafe { l.list.ResourceBarrier(&barriers) };
+    #[cfg(feature = "diagnostics")]
+    crate::barriers::other_barrier(l);
     for w in written {
         l.keep(w);
     }
@@ -4321,6 +4325,8 @@ fn record_jobs(
                         );
                         // SAFETY: the decode pass wrote out on this open list. The build reads it after this transition.
                         unsafe { l.list.ResourceBarrier(&[barrier]) };
+                        #[cfg(feature = "diagnostics")]
+                        crate::barriers::other_barrier(l);
                         l.keep(&out);
                         passes = true;
                         continue;
@@ -4588,6 +4594,8 @@ fn record_jobs(
     if barrier_here(copied) {
         // SAFETY: an open list.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::other_barrier(l);
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
@@ -4919,6 +4927,8 @@ fn give_sizes(
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::other_barrier(l);
         l.keep(&post.resource);
     }
     let mut post_barriers = PostCopyBarriers::new(uav_barrier);
@@ -4975,6 +4985,8 @@ fn give_sizes(
         // lifetime via its `Arc<Shadow>` in `copy.refresh` / `copy.gpu_writes`, and
         // `uav_barrier_for` borrows its raw pointer without taking ownership.
         unsafe { l.list.ResourceBarrier(barriers) };
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::other_barrier(l);
     }
 }
 
@@ -5494,6 +5506,8 @@ fn record_structure_copy_before_with_wine(
             // SAFETY: an open list; both structures (and the process-lifetime positions pool)
             // live while the list holds them.
             unsafe { l.list.ResourceBarrier(&pre_barriers[..pre_len]) };
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::other_barrier(l);
         }
         RtBarrierMode::Deferred => {
             crate::barriers::begin_rt(l, top, ranges);
@@ -5518,6 +5532,8 @@ fn record_structure_copy_after_with_wine(
                     l.list.ResourceBarrier(&[uav_barrier_for(dest_resource)]);
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::other_barrier(l);
             structure_copy_wait_if(l, crate::barriers::Wait::StructureCopyAfter, on_wine);
         }
         RtBarrierMode::Deferred => {
@@ -5564,6 +5580,8 @@ impl PassWait {
         l.noted_barrier();
         // SAFETY: an open list.
         unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::other_barrier(l);
         true
     }
 }
@@ -5589,6 +5607,8 @@ fn record_instance_pre_barrier(
             unsafe {
                 l.list.ResourceBarrier(&[uav_barrier_for(pool), uav_barrier_for(counts)]);
             }
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::other_barrier(l);
         }
         RtBarrierMode::Deferred => {
             if instance_barrier(previous, array) {
@@ -5620,6 +5640,8 @@ fn record_build_pre_barriers(
             }
             // SAFETY: an open list; any post-build buffer is new, in the common state.
             unsafe { l.list.ResourceBarrier(&before) };
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::other_barrier(l);
         }
         RtBarrierMode::Deferred => {
             if let Some(res) = post_resource {
@@ -5631,6 +5653,8 @@ fn record_build_pre_barriers(
                 );
                 // SAFETY: the post-build buffer is new, in the common state.
                 unsafe { l.list.ResourceBarrier(&[barrier]) };
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::other_barrier(l);
             }
             crate::barriers::begin_rt(l, top, ranges);
         }
@@ -5642,6 +5666,8 @@ fn record_build_overlap_barrier(l: &HostList) {
         RtBarrierMode::Legacy => {
             // SAFETY: an open list.
             unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::other_barrier(l);
         }
         RtBarrierMode::Deferred => {
             crate::barriers::rt_before(l);
@@ -5653,6 +5679,8 @@ fn record_build_post_barrier(l: &HostList) {
     if RtBarrierMode::for_list(l) == RtBarrierMode::Legacy {
         // SAFETY: an open list.
         unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::other_barrier(l);
     }
 }
 

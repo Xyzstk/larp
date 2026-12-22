@@ -22465,12 +22465,19 @@ impl HostList {
                 self.list.ResourceBarrier(&[transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
             // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            let barrier = if crate::barriers::narrow_shadow_uav(shadow, address, end) {
+                uav_barrier_for(&shadow.buffer)
+            } else {
+                D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }
+            };
+            self.list.ResourceBarrier(&[barrier]);
             self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+        }
+        self.noted_barrier();
+        #[cfg(feature = "diagnostics")]
+        for _ in 0..(2 + usize::from(readable)) {
+            crate::barriers::other_barrier(self);
         }
         self.recording()
             .card_reads
