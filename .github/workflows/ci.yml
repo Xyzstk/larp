@@ -302,7 +302,7 @@ jobs:
 
       - name: Check diagnostics feature build
         if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
-        run: cargo check --locked --workspace --features diagnostics
+        run: cargo check --locked --workspace --features diagnostics --tests
 
       - name: Run shader tests with diagnostics
         if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
