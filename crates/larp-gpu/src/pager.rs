@@ -103,6 +103,17 @@
 //! release: at once where the pause held it under, with the use where it
 //! lent past ([`repaid`]), never under the use.
 //!
+//! **The elastic budget.** The automatic budget of a small card is chosen
+//! once, before anything is on the card, and leaves a fixed amount for the
+//! rest. Where the title is refused at it while the card has room under its
+//! target, the budget rises by [`ELASTIC_STEP`] a frame, at most to the
+//! title's own ([`elastic_tick`]). It comes back a step a frame once nothing
+//! was refused for [`ELASTIC_CALM`] frames, or at once where the card is past
+//! its target, never under the pool's use. The elastic value is kept apart
+//! from the title's counter, which a loan raises too: a loan is repaid to
+//! [`rest_budget`], so ending a pause does not take the rise back. A budget
+//! asked for at launch is a cap and does not move.
+//!
 //! **The GPU side.** Nothing of the arena is on the card: a buffer whose
 //! memory lies in it has a piece of the layer's buffers (`crate::pieces`),
 //! made from its bytes there and released when the memory comes back here
@@ -2023,6 +2034,8 @@ fn lower_budget() {
     OWN.store(own, Relaxed);
     LOWERED.store(asked, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
+    let elastic = from == BUDGET_AUTO && elastic_asked();
+    set_elastic(if elastic { elastic_most(asked, own, ARENA[1].load(Relaxed) as u64) } else { 0 });
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -2032,6 +2045,14 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+    if elastic {
+        tracing::info!(
+            "streamed memory: while the card has room, the pool's budget may rise to {} MB when loads are refused \
+             ({ELASTIC_SWITCH}=0 keeps it at {} MB)",
+            ELASTIC_MOST.load(Relaxed) >> 20,
+            asked >> 20
+        );
+    }
 }
 
 /// The largest of the title's category budgets [`lower_budget`] leaves at
@@ -2329,7 +2350,8 @@ impl Locked {
     /// under it and the title's own reservations from the pool, which it
     /// checks against the budget itself. With no figures the budget is left
     /// as it stands, as without the pause. Once the pause is over the budget
-    /// goes back to the lowered one: at once where the pause held it under,
+    /// goes back to the one it rests at ([`rest_budget`]: the lowered one or
+    /// the elastic one past it): at once where the pause held it under,
     /// with the use where it lent past ([`repaid`]). Said once a pause where
     /// the pause held the budget under the lowered one, and at the end of a
     /// pause where anything was said in it. The pause byte and the card's
@@ -2344,7 +2366,8 @@ impl Locked {
         let budget = self.budget();
         let mb = |b: u64| b >> 20;
         if !self.streaming_pause() {
-            if CEILING.load(Relaxed) == 0 && budget == lowered && PAUSE_SAID.load(Relaxed) == 0 {
+            let rest = rest_budget();
+            if CEILING.load(Relaxed) == 0 && budget == rest && PAUSE_SAID.load(Relaxed) == 0 {
                 return Pause::Off;
             }
             CEILING.store(0, Relaxed);
@@ -2355,15 +2378,15 @@ impl Locked {
                      it goes back to {} MB{}",
                     mb(budget),
                     mb(self.used()),
-                    mb(lowered),
-                    if budget > lowered { " as the use falls" } else { "" }
+                    mb(rest),
+                    if budget > rest { " as the use falls" } else { "" }
                 );
             }
-            let to = if budget < lowered { lowered } else { repaid(budget, lowered, self.used()) };
+            let to = if budget < rest { rest } else { repaid(budget, rest, self.used()) };
             if to != budget {
                 self.set_budget(to);
-                if budget > lowered && to == lowered {
-                    tracing::info!("streamed memory: the budget lent is back at {} MB", mb(lowered));
+                if budget > rest && to == rest {
+                    tracing::info!("streamed memory: the budget lent is back at {} MB", mb(rest));
                 }
             }
             return Pause::Off;
@@ -2438,10 +2461,125 @@ fn loan_ceiling(used: u64, own: u64, room: Option<u64>) -> u64 {
 }
 
 /// The budget once the streaming pause is over, with `used` in use: down
-/// to the use (in 64 KiB) or to the `lowered` one, whichever is more, and
-/// never up.
-fn repaid(budget: u64, lowered: u64, used: u64) -> u64 {
-    budget.min(lowered.max(used.saturating_add(0xFFFF) & !0xFFFF))
+/// to the use (in 64 KiB) or to the `rest` one ([`rest_budget`]), whichever
+/// is more, and never up.
+fn repaid(budget: u64, rest: u64, used: u64) -> u64 {
+    budget.min(rest.max(used.saturating_add(0xFFFF) & !0xFFFF))
+}
+
+/// What the elastic budget moves by in a frame (module comment, **The
+/// elastic budget**).
+const ELASTIC_STEP: u64 = 32 << 20;
+/// Frames in a row with nothing refused for the budget after which the
+/// elastic budget comes back down.
+const ELASTIC_CALM: u32 = 300;
+/// `LARP_STREAM_ELASTIC=0` keeps the automatic budget where it starts.
+const ELASTIC_SWITCH: &str = "LARP_STREAM_ELASTIC";
+
+/// The most the elastic budget rises to, in bytes; 0 while it is not elastic.
+static ELASTIC_MOST: AtomicU64 = AtomicU64::new(0);
+/// The elastic budget now, or 0 while it is not past the lowered one. Written
+/// under the title's lock once the title runs.
+static ELASTIC_NOW: AtomicU64 = AtomicU64::new(0);
+static ELASTIC: Mutex<Elastic> = Mutex::new(Elastic { seen: 0, calm: 0 });
+
+/// What the elastic budget remembers between two frames.
+struct Elastic {
+    /// [`REFUSED_FOR_BUDGET`] at the last frame.
+    seen: u64,
+    /// Frames in a row with none.
+    calm: u32,
+}
+
+fn elastic_asked() -> bool {
+    larp_core::switch::asked(ELASTIC_SWITCH).unwrap_or(true)
+}
+
+/// The most a budget `lowered` from the title's `own` may rise to in an arena
+/// of `arena` bytes; 0 where that is no rise.
+fn elastic_most(lowered: u64, own: u64, arena: u64) -> u64 {
+    let most = own.min(arena) & !0xFFFF;
+    if most > lowered { most } else { 0 }
+}
+
+/// Starts the elastic budget at the lowered one, to rise to `most` (0: not
+/// elastic).
+fn set_elastic(most: u64) {
+    ELASTIC_NOW.store(0, Relaxed);
+    ELASTIC_MOST.store(most, Relaxed);
+    let mut e = ELASTIC.lock().unwrap_or_else(|e| e.into_inner());
+    *e = Elastic { seen: REFUSED_FOR_BUDGET.load(Relaxed), calm: 0 };
+}
+
+/// The budget the title's rests at outside its streaming pause.
+fn rest_budget() -> u64 {
+    LOWERED.load(Relaxed).max(ELASTIC_NOW.load(Relaxed))
+}
+
+/// Whether the elastic budget rises at a refusal with `room` bytes free on the
+/// card under its target. Such a refusal is no shortage to thin textures for
+/// (`crate::cardmem`).
+pub(crate) fn elastic_grows(room: u64) -> bool {
+    room >= ELASTIC_STEP && rest_budget() < ELASTIC_MOST.load(Relaxed)
+}
+
+/// The elastic budget after a frame, from `now` between `least` and `most`:
+/// `refused` whether the title was refused for the budget in it, `calm` the
+/// frames in a row it was not, `used` the pool's use, `room` the card's room
+/// under its target and `over` whether the card is short of memory.
+#[allow(clippy::too_many_arguments)]
+fn elastic_next(now: u64, least: u64, most: u64, used: u64, refused: bool, calm: u32, room: u64, over: bool) -> u64 {
+    if refused {
+        return if !over && room >= ELASTIC_STEP { now.saturating_add(ELASTIC_STEP).min(most).max(now) } else { now };
+    }
+    if now > least && (over || calm >= ELASTIC_CALM) {
+        // Under its use the title would retry without end what it holds.
+        let held = used.saturating_add(0xFFFF) & !0xFFFF;
+        return now.saturating_sub(ELASTIC_STEP).max(least).max(held).min(now);
+    }
+    now
+}
+
+/// One frame's step of the elastic budget, with the card's `room` under its
+/// target and whether it is `over` it or short of shared memory. Takes the
+/// title's lock only where the budget moves.
+pub(crate) fn elastic_tick(room: u64, over: bool) {
+    if ELASTIC_MOST.load(Relaxed) != 0 && ARENA[1].load(Ordering::Acquire) != 0 {
+        elastic_step(REFUSED_FOR_BUDGET.load(Relaxed), room, over);
+    }
+}
+
+/// [`elastic_tick`] with `total` hand-outs refused for the budget since the
+/// start.
+fn elastic_step(total: u64, room: u64, over: bool) {
+    let most = ELASTIC_MOST.load(Relaxed);
+    let (refused, calm) = {
+        let mut e = ELASTIC.lock().unwrap_or_else(|e| e.into_inner());
+        let refused = total != e.seen;
+        e.seen = total;
+        e.calm = if refused { 0 } else { e.calm.saturating_add(1) };
+        (refused, e.calm)
+    };
+    let least = LOWERED.load(Relaxed);
+    let next = |now| elastic_next(now, least, most, title_use().0, refused, calm, room, over);
+    let now = rest_budget();
+    if next(now) == now {
+        return;
+    }
+    let t = Locked::take();
+    // The use may have moved before the lock was had.
+    let to = next(now);
+    ELASTIC_NOW.store(to, Relaxed);
+    t.settle();
+    drop(t);
+    if now == least && to > now {
+        tracing::info!(
+            from_mb = now >> 20,
+            most_mb = most >> 20,
+            card_room_mb = room >> 20,
+            "streamed memory: loads were refused with room on the card; the pool's budget rises"
+        );
+    }
 }
 
 /// What a block was handed out for.
@@ -4345,22 +4483,30 @@ fn refuse(why: Refusal, bytes: u64) {
     };
     add(count, 1);
     REFUSED_TOTAL.fetch_add(1, Relaxed);
+    if why == Refusal::Budget {
+        REFUSED_FOR_BUDGET.fetch_add(1, Relaxed);
+    }
     add(summed, bytes);
 }
 
 /// Hand-outs refused since the start, for any reason: never reset, so a
 /// reader takes differences (`crate::cardmem`'s streaming pressure).
 static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Of them, those for the title's budget.
+static REFUSED_FOR_BUDGET: AtomicU64 = AtomicU64::new(0);
 
 /// The streamed pool as the streaming pressure reads it: hand-outs refused
-/// since the start, and the title's pool use and budget in bytes. `None`
-/// before the arena is open (the title's counters are not known yet).
-pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+/// since the start (all, and those for the budget), and the title's pool use
+/// and budget in bytes. `None` before the arena is open (the title's counters
+/// are not known yet).
+pub(crate) fn pressure_sample() -> Option<([u64; 2], u64, u64)> {
     if ARENA[1].load(Relaxed) == 0 {
         return None;
     }
     let (used, budget) = title_use();
-    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
+    // The part first: read after the whole it could pass it.
+    let for_budget = REFUSED_FOR_BUDGET.load(Relaxed);
+    Some(([REFUSED_TOTAL.load(Relaxed), for_budget], used, budget))
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
@@ -4872,6 +5018,7 @@ mod tests {
         BUDGET_FROM.store(BUDGET_TITLES, Relaxed);
         assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MB);
         assert_eq!((OWN.load(Relaxed), LOWERED.load(Relaxed)), (3977 * MB, 2000 * MB));
+        assert_eq!(ELASTIC_MOST.load(Relaxed), 0, "a budget asked for is a cap");
         assert_eq!(now, category_budgets(title, 2000 * MB, 3977 * MB));
         assert_eq!(now[5..], title[5..]);
         assert!(now[0] < title[0]);
@@ -6457,6 +6604,7 @@ mod tests {
         CEILING.store(0, Relaxed);
         LOANS.store(0, Relaxed);
         PAUSE_SAID.store(0, Relaxed);
+        set_elastic(0);
         unarm_lend();
         unarm_chunk();
         crate::cardmem::set_room(Some(4096 * MIB));
@@ -6497,6 +6645,89 @@ mod tests {
         TEST_USED.store(2000 * MIB, Relaxed);
         assert!(!t.lend(4 * MIB));
         assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MIB);
+    }
+
+    /// An elastic budget from 2400 MB up to `most`, stepped with a count of
+    /// refusals of its own: other tests refuse hand-outs meanwhile.
+    struct Rising {
+        total: u64,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Rising {
+        fn to(most: u64) -> Self {
+            let serial = title_of_statics(2400 * MIB, 2400 * MIB);
+            set_elastic(most);
+            let total = ELASTIC.lock().unwrap().seen;
+            Rising { total, _serial: serial }
+        }
+
+        /// The title's budget in MB after a frame with `refused` refusals.
+        fn frame(&mut self, refused: u64, room: u64, over: bool) -> u64 {
+            self.total += refused;
+            elastic_step(self.total, room, over);
+            TEST_BUDGET.load(Relaxed) / MIB
+        }
+    }
+
+    impl Drop for Rising {
+        fn drop(&mut self) {
+            set_elastic(0);
+        }
+    }
+
+    #[test]
+    fn a_refused_automatic_budget_rises_with_the_cards_room_to_the_titles_own() {
+        let mut b = Rising::to(elastic_most(2400 * MIB, 2470 * MIB, 4096 * MIB));
+        let room = 500 * MIB;
+        assert_eq!(b.frame(0, room, false), 2400, "not refused");
+        assert_eq!(b.frame(9, ELASTIC_STEP - 1, false), 2400, "no room on the card");
+        assert_eq!(b.frame(9, room, true), 2400, "the card is short of memory");
+        assert!(elastic_grows(room) && !elastic_grows(ELASTIC_STEP - 1));
+        for want in [2432, 2464, 2470, 2470] {
+            assert_eq!(b.frame(1, room, false), want);
+        }
+        assert!(!elastic_grows(room), "at the title's own nothing rises");
+        assert_eq!(elastic_most(2400 * MIB, 3977 * MIB, 3000 * MIB), 3000 * MIB, "within the arena");
+        assert_eq!(elastic_most(2400 * MIB, 2400 * MIB, 4096 * MIB), 0);
+    }
+
+    #[test]
+    fn the_elastic_budget_comes_back_after_a_calm_or_a_full_card_never_under_the_use() {
+        let mut b = Rising::to(3977 * MIB);
+        let room = 500 * MIB;
+        for want in [2432, 2464, 2496, 2528] {
+            assert_eq!(b.frame(1, room, false), want);
+        }
+        for _ in 1..ELASTIC_CALM {
+            assert_eq!(b.frame(0, room, false), 2528, "not before the calm is over");
+        }
+        TEST_USED.store(2510 * MIB, Relaxed);
+        assert_eq!(b.frame(0, room, false), 2510, "held at the use");
+        assert_eq!(b.frame(0, room, false), 2510);
+        // A full card does not wait for the calm.
+        assert_eq!(b.frame(1, room, false), 2542);
+        TEST_USED.store(2300 * MIB, Relaxed);
+        assert_eq!(b.frame(0, 0, true), 2510);
+        for _ in 0..8 {
+            b.frame(0, 0, true);
+        }
+        assert_eq!(b.frame(0, 0, true), 2400, "never under the lowered one");
+    }
+
+    #[test]
+    fn a_repaid_loan_leaves_the_elastic_rise() {
+        let mut b = Rising::to(3977 * MIB);
+        assert_eq!(b.frame(1, 500 * MIB, false), 2432);
+        TEST_USED.store(2432 * MIB, Relaxed);
+        let t = Locked::take();
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        assert!(t.lend(4 * MIB));
+        assert!(TEST_BUDGET.load(Relaxed) > 2432 * MIB);
+        T_PAUSE.store(0, Relaxed);
+        TEST_USED.store(2000 * MIB, Relaxed);
+        t.settle();
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2432 * MIB);
     }
 
     /// A resource map of `sizes`, all virtual chunks, as the title lays one

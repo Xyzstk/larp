@@ -874,8 +874,23 @@ impl Pressure {
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-/// The pressure and the refusal count at its last step.
-static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+/// The pressure and the refusal counts (all, for the budget) at its last step.
+static PRESSURE: Mutex<(Pressure, [u64; 2])> = Mutex::new((Pressure::NEW, [0; 2]));
+
+/// The refusals of a frame that are a shortage: all of them (`refused`), less
+/// those `for_budget` where the pool's budget rises for them (`grows`,
+/// `crate::pager` **The elastic budget**).
+fn shortage(refused: u64, for_budget: u64, grows: bool) -> u64 {
+    if grows { refused.saturating_sub(for_budget) } else { refused }
+}
+
+/// The room under the target the streamed pool could still fill: the card's,
+/// and the free space of the textures' heaps, which are on the card already and
+/// take the next textures. The allocator's one spare heap is not counted.
+fn pool_growth_room(f: Figures, [heaps, taken]: [u64; 2], spare: u64) -> u64 {
+    let free = heaps.saturating_sub(taken).saturating_sub(spare);
+    f.target().saturating_add(free).saturating_sub(f.used)
+}
 
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
@@ -888,9 +903,15 @@ pub(crate) fn pressure_tick(frame: u64) {
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
-    let refused = refused_total.saturating_sub(*seen);
+    let [refused, for_budget] = [0, 1].map(|i| refused_total[i].saturating_sub(seen[i]));
     *seen = refused_total;
-    let card_over = snapshot().is_some_and(Snapshot::under_pressure);
+    let card = snapshot();
+    let card_over = card.is_some_and(Snapshot::under_pressure);
+    // With no figures nothing says there is room: the budget stays.
+    let room = card.map_or(0, |s| {
+        pool_growth_room(s.local, crate::texheap::bytes().unwrap_or_default(), crate::texheap::block())
+    });
+    let short = shortage(refused, for_budget, !card_over && crate::pager::elastic_grows(room));
     if frame % 600 == 0 {
         tracing::debug!(
             level = p.level,
@@ -902,7 +923,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             "streaming pressure"
         );
     }
-    if let Some(level) = p.step(Sample { refused, card_over }) {
+    if let Some(level) = p.step(Sample { refused: short, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -914,6 +935,8 @@ pub(crate) fn pressure_tick(frame: u64) {
              chooses); the nearest keep their detail longest"
         );
     }
+    drop(g);
+    crate::pager::elastic_tick(room, card_over);
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -2375,6 +2398,24 @@ mod tests {
         assert!(run(&mut p, sample, RAISE_FRAMES * 2).is_empty());
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
         assert!(local_sample(4 * GB, 4 * GB).under_pressure());
+    }
+
+    #[test]
+    fn a_refusal_the_budget_rises_for_is_no_shortage() {
+        assert_eq!(shortage(5, 3, false), 5);
+        assert_eq!(shortage(5, 3, true), 2, "those for room or at the commit limit stay");
+        assert_eq!(shortage(5, 5, true), 0);
+    }
+
+    #[test]
+    fn free_space_in_the_texture_heaps_is_room_but_for_the_spare_heap() {
+        let f = local_sample(8 * GB, 7936 * MB).local;
+        assert_eq!(f.target(), 7936 * MB);
+        assert_eq!(pool_growth_room(f, [0, 0], 64 * MB), 0);
+        assert_eq!(pool_growth_room(f, [1000 * MB, 700 * MB], 64 * MB), 236 * MB);
+        assert_eq!(pool_growth_room(f, [1000 * MB, 990 * MB], 64 * MB), 0);
+        let over = local_sample(8 * GB, 8000 * MB).local;
+        assert_eq!(pool_growth_room(over, [1000 * MB, 700 * MB], 64 * MB), 172 * MB);
     }
 
     #[test]
