@@ -11,6 +11,11 @@
 //! list, where Windows reuses them first under memory pressure and satisfies
 //! any later read with a soft fault (or from disk) without data loss.
 //!
+//! The worker defers post-burst walks while pipeline work is queued or active,
+//! checking again between slices and before eviction; these observations do not
+//! exclude new concurrent work. The 60 s periodic walk remains an upper bound
+//! and runs to completion even under continuous compilation.
+//!
 //! An idle-priority background worker walks the process address space via
 //! `VirtualQuery`, keeps only committed clean mapped file views
 //! (`MEM_MAPPED`, `MEM_COMMIT`, `PAGE_READONLY` or `PAGE_READWRITE`) whose NT
@@ -149,6 +154,32 @@ fn wait_ms(now: u64, last_pass: u64, made_since: Option<u64>) -> Option<u64> {
     (now < due).then(|| due - now)
 }
 
+// Advisory only. A worker can start after the read, so recheck after
+// querying residency and before asking the OS to drop any pages.
+fn busy([_, _, active, queued]: [u64; 4]) -> bool {
+    active != 0 || queued != 0
+}
+
+fn pipeline_busy() -> bool {
+    busy(crate::pipeline::host_counts())
+}
+
+/// Whether `now` has reached the 60 s periodic upper bound since `last_pass`.
+fn periodic_due(now: u64, last_pass: u64) -> bool {
+    now >= last_pass.saturating_add(PERIOD_MS)
+}
+
+fn due_after(now: u64, last: u64, made: Option<u64>, compiling: impl FnOnce() -> bool) -> Option<u64> {
+    if let Some(wait) = wait_ms(now, last, made) {
+        return Some(wait);
+    }
+    if periodic_due(now, last) || !compiling() {
+        return None;
+    }
+    let until_periodic = last.saturating_add(PERIOD_MS).saturating_sub(now);
+    Some(QUIET_MS.min(until_periodic))
+}
+
 /// Summary of working-set residency for a slice queried via `K32QueryWorkingSetEx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ResidentSummary {
@@ -161,16 +192,18 @@ struct ResidentSummary {
 /// evicts unlocked pages from the working set, and `pause` sleeps between
 /// trimmed slices and returns `false` if shutdown was requested.
 ///
-/// Returns the total bytes removed from the working set across all slices.
+/// Returns `(trimmed_bytes, deferred)`, where `deferred` is `true` if
+/// `compiling` interrupted the walk before all slices were checked.
 fn trim_with(
     views: &[(usize, usize)],
     piece: usize,
+    mut compiling: impl FnMut() -> bool,
     mut query_resident: impl FnMut(usize, usize) -> ResidentSummary,
     mut unlock_range: impl FnMut(usize, usize),
     mut pause: impl FnMut() -> bool,
-) -> u64 {
+) -> (u64, bool) {
     if piece == 0 {
-        return 0;
+        return (0, false);
     }
     let mut trimmed = 0u64;
     for &(base, size) in views {
@@ -183,14 +216,20 @@ fn trim_with(
         let mut at = base;
         while at < end {
             let len = (end - at).min(piece);
+            if compiling() {
+                return (trimmed, true);
+            }
             let before = query_resident(at, len);
             if before.resident_pages > 0 && !before.any_locked {
+                if compiling() {
+                    return (trimmed, true);
+                }
                 unlock_range(at, len);
                 let after = query_resident(at, len);
                 let dropped_pages = before.resident_pages.saturating_sub(after.resident_pages);
                 trimmed = trimmed.saturating_add((dropped_pages as u64).saturating_mul(PAGE as u64));
                 if !pause() {
-                    return trimmed;
+                    return (trimmed, false);
                 }
             }
             match at.checked_add(len) {
@@ -199,7 +238,7 @@ fn trim_with(
             }
         }
     }
-    trimmed
+    (trimmed, false)
 }
 
 /// Shared synchronization state between callers (`pipeline_made`, `shutdown`)
@@ -219,15 +258,18 @@ struct Worker {
 }
 
 impl Worker {
-    /// Spawns a trimmer worker driven by `now_ms`, per-thread `init`, and `run_pass`.
+    /// Spawns a trimmer worker driven by `now_ms`, `compiling`, per-thread
+    /// `init`, and `run_pass` (which receives `(local, shared, burst, periodic)`
+    /// and returns `true` if the pass completed without being deferred mid-walk).
     fn spawn_with<S, F>(
         name: &str,
-        now_ms: fn() -> u64,
+        mut now_ms: impl FnMut() -> u64 + Send + 'static,
+        mut compiling: impl FnMut() -> bool + Send + 'static,
         init: impl FnOnce() -> S + Send + 'static,
         mut run_pass: F,
     ) -> std::io::Result<Self>
     where
-        F: FnMut(&mut S, &Arc<(Mutex<Shared>, Condvar)>, bool) + Send + 'static,
+        F: FnMut(&mut S, &Arc<(Mutex<Shared>, Condvar)>, bool, bool) -> bool + Send + 'static,
     {
         let shared = Arc::new((
             Mutex::new(Shared {
@@ -245,8 +287,9 @@ impl Worker {
                 let mut local = init();
                 let mut last_pass = now_ms();
                 let mut seen_seq = 0u64;
+                let mut retry_at: Option<u64> = None;
                 loop {
-                    let (pass_seq, burst) = {
+                    let (pass_seq, burst, periodic) = {
                         let (lock, cvar) = &*worker_shared;
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
@@ -255,8 +298,19 @@ impl Worker {
                             }
                             let made_since = (state.made_seq != seen_seq).then_some(state.last_made_ms);
                             let now = now_ms();
-                            match wait_ms(now, last_pass, made_since) {
-                                None => break (state.made_seq, made_since.is_some()),
+                            let is_periodic = periodic_due(now, last_pass);
+                            let wait = if !is_periodic
+                                && let Some(until) = retry_at
+                                && now < until
+                            {
+                                let until_periodic = last_pass.saturating_add(PERIOD_MS).saturating_sub(now);
+                                Some((until - now).min(until_periodic))
+                            } else {
+                                retry_at = None;
+                                due_after(now, last_pass, made_since, &mut compiling)
+                            };
+                            match wait {
+                                None => break (state.made_seq, made_since.is_some(), is_periodic),
                                 Some(wait) => {
                                     state.waiting_idle = made_since.is_none();
                                     let (guard, _) = cvar
@@ -269,9 +323,17 @@ impl Worker {
                         }
                     };
                     // Lock released before running address-space walks or Win32 trims.
-                    run_pass(&mut local, &worker_shared, burst);
-                    seen_seq = pass_seq;
-                    last_pass = now_ms();
+                    let completed = run_pass(&mut local, &worker_shared, burst, periodic);
+                    if completed || periodic {
+                        seen_seq = pass_seq;
+                        last_pass = now_ms();
+                        retry_at = None;
+                    } else {
+                        // A burst walk yielded mid-pass to concurrent compilation:
+                        // keep `last_pass` and `seen_seq` so the 60 s periodic bound
+                        // stays intact and retry after a quiet interval.
+                        retry_at = Some(now_ms().saturating_add(QUIET_MS));
+                    }
                 }
             })?;
         Ok(Self {
@@ -340,17 +402,19 @@ pub(crate) fn start() {
         let spawned = Worker::spawn_with(
             "larp-driver-cache-trim",
             crate::host::now_ms,
+            pipeline_busy,
             || {
                 set_idle_priority();
                 (0u64, Vec::new())
             },
-            |(total_trimmed, pages), shared, burst| {
+            |(total_trimmed, pages), shared, burst, periodic| {
                 let began = Instant::now();
                 let found = views();
                 let mapped = found
                     .iter()
                     .fold(0u64, |acc, &(_, size)| acc.saturating_add(size as u64));
-                let trimmed = trim(&found, pages, || pause_slice(shared));
+                let (trimmed, deferred) =
+                    trim(&found, pages, !periodic, || pause_slice(shared));
                 *total_trimmed = total_trimmed.saturating_add(trimmed);
                 let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
                 tracing::debug!(
@@ -360,8 +424,11 @@ pub(crate) fn start() {
                     total_trimmed_mb = *total_trimmed >> 20,
                     ms,
                     burst,
+                    periodic,
+                    deferred,
                     "memory: driver shader cache trimmed from the working set"
                 );
+                !deferred
             },
         );
         match spawned {
@@ -491,16 +558,21 @@ fn views() -> Vec<(usize, usize)> {
 }
 
 /// Drops resident, unlocked pages of `views` from our working set in [`PIECE`]
-/// slices, calling `pause` between trimmed slices. Returns total bytes dropped.
+/// slices, calling `pause` between trimmed slices. When `defer_if_busy` is
+/// `true` (burst walks), returns early with `deferred = true` if pipeline work
+/// becomes active; periodic walks run with `defer_if_busy = false` so the 60 s
+/// upper bound always completes.
 fn trim(
     views: &[(usize, usize)],
     pages: &mut Vec<windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION>,
+    defer_if_busy: bool,
     pause: impl FnMut() -> bool,
-) -> u64 {
+) -> (u64, bool) {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
     trim_with(
         views,
         PIECE,
+        || defer_if_busy && pipeline_busy(),
         |at, len| resident_summary(at, len, pages),
         |at, len| {
             // SAFETY: `[at, at + len)` is a committed mapped range of our own
@@ -738,13 +810,14 @@ mod tests {
         let mut pauses = 0usize;
         let mut call_index = 0usize;
 
-        let trimmed = trim_with(
+        let (trimmed, deferred) = trim_with(
             &[
                 (base, 0),                    // zero-size: skipped
                 (usize::MAX - 16, PAGE),      // address overflow: skipped
                 (base, view_len),             // 150 MiB view
             ],
             PIECE,
+            || false,
             |_at, len| {
                 // Before/after pairs: pretend every page starts resident and leaves after unlock.
                 let is_before = call_index.is_multiple_of(2);
@@ -761,6 +834,8 @@ mod tests {
             },
         );
 
+        assert!(!deferred);
+
         assert_eq!(
             unlocked,
             vec![
@@ -776,9 +851,10 @@ mod tests {
     #[test]
     fn trim_does_not_count_pages_that_stay_resident() {
         let mut unlocked = Vec::new();
-        let trimmed = trim_with(
+        let (trimmed, deferred) = trim_with(
             &[(PAGE, PAGE)],
             PIECE,
+            || false,
             |_, _| ResidentSummary {
                 resident_pages: 1,
                 any_locked: false,
@@ -786,6 +862,7 @@ mod tests {
             |at, len| unlocked.push((at, len)),
             || true,
         );
+        assert!(!deferred);
         assert_eq!(unlocked, [(PAGE, PAGE)]);
         assert_eq!(trimmed, 0);
     }
@@ -803,9 +880,10 @@ mod tests {
         let mut pauses = 0usize;
         let slice2_unlocked = std::cell::Cell::new(false);
 
-        let trimmed = trim_with(
+        let (trimmed, deferred) = trim_with(
             &views,
             PIECE,
+            || false,
             |at, _len| {
                 if at == base {
                     ResidentSummary { resident_pages: 0, any_locked: false }
@@ -832,9 +910,170 @@ mod tests {
             },
         );
 
+        assert!(!deferred);
+
         assert_eq!(unlocked, vec![(base + 2 * PIECE, PIECE)]);
         assert_eq!(pauses, 1);
         assert_eq!(trimmed, (10 * PAGE) as u64);
+    }
+
+    #[test]
+    fn active_or_queued_work_delays_burst_walks_but_honors_periodic_upper_bound() {
+        for counts in [[0, 0, 1, 0], [0, 0, 0, 1]] {
+            // Burst walks before the 60 s bound defer while pipelines are busy.
+            assert_eq!(due_after(20_150, 0, Some(20_000), || busy(counts)), Some(QUIET_MS));
+            // Just before PERIOD_MS, deferral is clamped so the 60 s bound is not overshot.
+            assert_eq!(due_after(PERIOD_MS - 40, 0, Some(20_000), || busy(counts)), Some(40));
+            // Periodic 60 s walks always fire even under continuous pipeline load.
+            assert_eq!(due_after(PERIOD_MS, 0, None, || busy(counts)), None);
+            assert_eq!(due_after(PERIOD_MS, 0, Some(PERIOD_MS - 10), || busy(counts)), None);
+        }
+        assert_eq!(due_after(20_150, 0, Some(20_000), || busy([9, 5, 0, 0])), None);
+        for start in [0, 1, 2, 3, 4] {
+            let mut checks = 0;
+            let mut unlocked = Vec::new();
+            let (_trimmed, deferred) = trim_with(
+                &[(PAGE, 2 * PAGE)],
+                PAGE,
+                || {
+                    checks += 1;
+                    checks > start
+                },
+                |_, _| ResidentSummary { resident_pages: 1, any_locked: false },
+                |at, _| unlocked.push(at),
+                || true,
+            );
+            assert_eq!(unlocked, [PAGE, 2 * PAGE][..start / 2]);
+            assert_eq!(deferred, start < 4);
+        }
+    }
+
+    #[test]
+    fn worker_runs_periodic_pass_under_constant_busy_load() {
+        use std::sync::atomic::AtomicU64;
+        let clock = Arc::new(AtomicU64::new(0));
+        let worker_clock = Arc::clone(&clock);
+        let pass_clock = Arc::clone(&clock);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = Worker::spawn_with(
+            "larp-driver-cache-periodic-busy-test",
+            move || worker_clock.load(Ordering::SeqCst),
+            || true, // pipelines continuously busy
+            || (),
+            move |(), _shared, burst, periodic| {
+                let _ = tx.send((burst, periodic));
+                // Keep subsequent waits idle until drop.
+                pass_clock.store(0, Ordering::SeqCst);
+                true
+            },
+        )
+        .expect("spawn test worker");
+
+        // Wait until the worker has recorded `last_pass = 0` and entered its idle wait.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let waiting = worker.shared.0.lock().unwrap().waiting_idle;
+            if waiting {
+                break;
+            }
+            assert!(Instant::now() < wait_deadline, "worker did not enter idle wait");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Advance past PERIOD_MS and wake the worker with a burst notification.
+        clock.store(PERIOD_MS, Ordering::SeqCst);
+        {
+            let (lock, cvar) = &*worker.shared;
+            let mut state = lock.lock().unwrap();
+            state.made_seq = 1;
+            state.last_made_ms = PERIOD_MS - 10;
+            cvar.notify_all();
+        }
+
+        let (burst, periodic) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("periodic walk must still run under constant busy() == true");
+        assert!(burst);
+        assert!(periodic);
+        drop(worker);
+    }
+
+    #[test]
+    fn worker_retries_deferred_burst_without_losing_periodic_deadline_and_stops_cleanly() {
+        use std::sync::atomic::AtomicU64;
+        let clock = Arc::new(AtomicU64::new(0));
+        let worker_clock = Arc::clone(&clock);
+        let busy_flag = Arc::new(AtomicBool::new(false));
+        let worker_busy = Arc::clone(&busy_flag);
+        let pass_busy = Arc::clone(&busy_flag);
+        let pass_clock = Arc::clone(&clock);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = Worker::spawn_with(
+            "larp-driver-cache-deferred-retry-test",
+            move || worker_clock.load(Ordering::SeqCst),
+            move || worker_busy.load(Ordering::SeqCst),
+            || (),
+            move |(), _shared, burst, periodic| {
+                let _ = tx.send((burst, periodic));
+                if !periodic {
+                    // First burst pass yields mid-walk; switch to continuously busy so
+                    // the worker enters `retry_at` and only completes at PERIOD_MS.
+                    pass_busy.store(true, Ordering::SeqCst);
+                    false
+                } else {
+                    pass_clock.store(0, Ordering::SeqCst);
+                    true
+                }
+            },
+        )
+        .expect("spawn test worker");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if worker.shared.0.lock().unwrap().waiting_idle {
+                break;
+            }
+            assert!(Instant::now() < wait_deadline, "worker did not enter idle wait");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Trigger a burst pass at 20_150 ms; it returns `false` (deferred mid-walk).
+        clock.store(20_150, Ordering::SeqCst);
+        {
+            let (lock, cvar) = &*worker.shared;
+            let mut state = lock.lock().unwrap();
+            state.made_seq = 1;
+            state.last_made_ms = 20_000;
+            cvar.notify_all();
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("initial burst pass"),
+            (true, false)
+        );
+        // While clock stays at 20_150 (< retry_at = 20_300), worker must not spin-rerun.
+        assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+        // Advance to original PERIOD_MS (60_000): `last_pass` was NOT advanced by the
+        // deferred burst, so the periodic pass fires even with `busy == true`.
+        clock.store(PERIOD_MS, Ordering::SeqCst);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("periodic pass must fire at original PERIOD_MS after deferred burst"),
+            (true, true)
+        );
+
+        // Drop during active wait exits promptly.
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let joiner = std::thread::spawn(move || {
+            drop(worker);
+            let _ = stop_tx.send(());
+        });
+        stop_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker failed to exit promptly on drop");
+        joiner.join().expect("joiner panicked");
     }
 
     #[test]
@@ -861,9 +1100,11 @@ mod tests {
         let worker = Worker::spawn_with(
             "larp-driver-cache-trim-test",
             || 0,
+            || false,
             || (),
-            move |(), _shared, _burst| {
+            move |(), _shared, _burst, _periodic| {
                 passes_worker.fetch_add(1, Ordering::Relaxed);
+                true
             },
         )
         .expect("spawn test worker");
@@ -1003,10 +1244,11 @@ mod tests {
         assert!(!before.any_locked, "mapped test pages should not be locked");
 
         let mut attempted = false;
-        let trimmed = trim(&mine, &mut pages, || {
+        let (trimmed, deferred) = trim(&mine, &mut pages, false, || {
             attempted = true;
             true
         });
+        assert!(!deferred);
         assert!(attempted, "expected a trim attempt on the resident cache view");
         // Wine implements VirtualUnlock with munlock, which need not evict
         // already unlocked pages. Only native Windows promises that eviction.
