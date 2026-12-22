@@ -1188,3 +1188,34 @@ fn neutral_guide_clear_succeeds_when_descriptor_ring_is_exhausted() {
         "unrelated feature token must stay clean"
     );
 }
+
+/// Sky / unwritten pixels whose payload channels (`albedo.rgb`, `specular.rgb`,
+/// `normal_texel.gba`) are all zero still decode to neutral guide defaults even
+/// when metadata/alpha channels (`albedo.a`, `normal_texel.r`, `specular.a`)
+/// carry non-zero values.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+fn sky_with_nonzero_metadata_alpha_decodes_as_neutral() {
+    let alone = Alone::new();
+    alone.active();
+    let host = crate::host::host().expect("D3D12 host with enhanced barriers");
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let layer = Callback::listen(host, &ERROR)
+        .expect("LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    let targets: [TitleTarget; 3] = std::array::from_fn(|_| TitleTarget::new());
+    let [albedo, normals, specular] = &targets;
+
+    let list = title_list(host);
+    albedo.fill(&list, RGBA8_SRGB, [0.0, 0.0, 0.0, 21.0 / 255.0], [0, TARGET]);
+    normals.fill(&list, RGBA8, [0.75, 0.0, 0.0, 0.0], [0, TARGET]);
+    specular.fill(&list, RGBA8, [0.0, 0.0, 0.0, 1.0], [0, TARGET]);
+    draw_pass(&list, [albedo, normals, specular]);
+
+    let guides = ask(&list).unwrap_or_else(|why| panic!("sky case: {why:?}"));
+    let landed = read_back(host, &list, &guides);
+    list.close();
+    host.execute(&[&list]);
+    drop(list);
+    layer.assert_clean();
+    assert_neutral("sky with nonzero metadata alpha", &landed, RENDER);
+}

@@ -257,8 +257,10 @@ void main(uint3 id : SV_DispatchThreadID)
     float4 albedo = albedo_in.Load(at);
     float4 normal_texel = normals_rough_in.Load(at);
     float4 specular = specular_in.Load(at);
-    // Sky, or a pixel the pass never wrote.
-    if (!any(normal_texel) && !any(albedo) && !any(specular))
+    // Sky, or a pixel the pass never wrote. Check only payload channels:
+    // albedo.a holds mat_id/flags, normal_texel.r holds gloss, and
+    // normal_texel.gba holds the 24-bit octahedral normal.
+    if (!any(normal_texel.gba) && !any(albedo.rgb) && !any(specular.rgb))
     {
         write_defaults(id.xy, (flags & HAS_HIT) != 0 ? FAR_HIT : 0.0);
         return;
@@ -1789,6 +1791,13 @@ mod tests {
 
     fn near(a: [f32; 3], b: [f32; 3]) -> bool {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3)
+    }
+
+    #[test]
+    fn sky_check_ignores_metadata_alpha_channels_and_keeps_oct24_gba() {
+        assert!(SOURCE.contains("if (!any(normal_texel.gba) && !any(albedo.rgb) && !any(specular.rgb))"));
+        assert!(!SOURCE.contains("if (!any(normal_texel) && !any(albedo) && !any(specular))"));
+        assert!(!SOURCE.contains("!any(normal_texel.rgb)"));
     }
 
     #[test]
