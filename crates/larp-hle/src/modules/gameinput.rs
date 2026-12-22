@@ -1542,6 +1542,12 @@ impl State {
             apply_puzzle_sticks(&mut pad, stick, puzzle);
             if !audio && !wheel_active && !radar && seat != crate::vehicle::Seat::AircraftPilot && mouse::mouse_captured() && !crate::mapmouse::is_map_active()
                 && actions::fire(&keys, buttons, enabled) { pad.right_trigger = 1.0; }
+            if enabled && mouse::mouse_captured() && actions::mosquito_active() { actions::mosquito_pad(&mut pad, &keys, now); }
+            if enabled && mouse::mouse_captured() && actions::drone_active() { actions::drone_pad(&mut pad, &keys); }
+            if enabled && mouse::mouse_captured() && actions::nightclub_active() && buttons & mouse::MB_RIGHT != 0 {
+                if mouse::bound_vk_held(&keys, buttons, b'R') { pad.buttons |= B; }
+                if buttons & mouse::MB_LEFT != 0 { pad.buttons |= A; }
+            }
             pad
         } else {
             mouse::puzzle_pad(&mut self.puzzle, mouse::PuzzleMode::None);

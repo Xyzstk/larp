@@ -1975,23 +1975,7 @@ pub(super) fn validate_actions() -> Result<(), String> {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     build_action_bindings(&guard.entries)?;
     for (name, value) in &guard.entries {
-        if name.starts_with("photo_input_") || name.starts_with("photo_action_")
-            || name.starts_with("photo_dialog_input_") || name.starts_with("photo_dialog_action_")
-            || name.starts_with("frontend_dialog_input_") || name.starts_with("frontend_dialog_action_")
-            || name.starts_with("document_input_") || name.starts_with("document_action_")
-            || name.starts_with("phone_input_") || name.starts_with("phone_action_")
-            || name.starts_with("vehicle_audio_input_") || name.starts_with("vehicle_audio_action_")
-            || name.starts_with("radar_input_") || name.starts_with("radar_action_")
-            || name.starts_with("vehicle_registration_input_") || name.starts_with("vehicle_registration_action_")
-            || name.starts_with("ladder_repair_input_") || name.starts_with("ladder_repair_action_")
-            || name.starts_with("onfoot_shop_input_") || name.starts_with("onfoot_shop_action_")
-            || name.starts_with("gym_menu_input_") || name.starts_with("gym_menu_action_")
-            || name.starts_with("gym_workout_input_") || name.starts_with("gym_workout_action_")
-            || name.starts_with("order_menu_input_") || name.starts_with("order_menu_action_")
-            || name.starts_with("fishing_input_") || name.starts_with("fishing_action_")
-            || name.starts_with("paper_inspect_input_") || name.starts_with("paper_inspect_action_")
-            || name.starts_with("grapple_counter_input_") || name.starts_with("grapple_counter_action_")
-            || name.starts_with("meditation_input_") || name.starts_with("meditation_action_") {
+        if super::actions::is_scene_binding(name) {
             super::actions::parse_sources(value).map_err(|e| format!("{name}: {e}"))?;
         }
     }

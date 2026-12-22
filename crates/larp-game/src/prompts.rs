@@ -31,7 +31,7 @@ mod nintendo;
 mod playstation;
 mod actions;
 
-pub use actions::{aircraft_prompts, wheel_heal_prompt, vehicle_registration_prompt, radar_location_prompt, minigame_trigger_prompt, gym_space_prompt, meditation_prompt, pool_placement_prompt, grapple_counter_prompt, fishing_actions, phone_button_actions, photo_button_actions, update_action_keys, use_action_keys, vehicle_audio_actions};
+pub use actions::{aircraft_prompts, wheel_heal_prompt, vehicle_registration_prompt, radar_location_prompt, minigame_trigger_prompt, gym_space_prompt, meditation_prompt, pool_placement_prompt, grapple_counter_prompt, fishing_actions, browse_mouse_prompt, camera_view_prompt, timed_mouse_prompt, inspect_rotation_actions, nightclub_keys, nightclub_prompt, NightclubKeys, phone_button_actions, phone_call_answer_allowed, phone_call_context, phone_call_hangup_ready, photo_button_actions, update_action_keys, use_action_keys, vehicle_audio_actions};
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1434,7 +1434,7 @@ pub(crate) fn with_alternates(
     } else {
         Vec::new()
     };
-    for (number, native, key) in [(10000, 31, 0x08), (10001, 34, u32::from(b'Q')), (10002, 36, u32::from(b'E')), (10003, 30, 0x20), (10004, 16, actions::MOVE_CLUSTER), (10005, 17, actions::MOVE_CLUSTER), (10006, 20, actions::MOVE_CLUSTER), (10007, 58, actions::MOVE_CLUSTER), (10008, 32, actions::MOUSE_LEFT), (10009, 35, 0x1000), (10010, 37, 0x1001), (10011, 16, actions::MOVE_CLUSTER), (10012, 25, 0x2001), (10013, 17, actions::MOVE_CLUSTER), (10014, 26, 0x2001)] {
+    for (number, native, key) in [(10000, 31, 0x08), (10001, 34, u32::from(b'Q')), (10002, 36, u32::from(b'E')), (10003, 30, 0x20), (10004, 16, actions::MOVE_CLUSTER), (10005, 17, actions::MOVE_CLUSTER), (10006, 20, actions::MOVE_CLUSTER), (10007, 58, actions::MOVE_CLUSTER), (10008, 32, actions::MOUSE_LEFT), (10009, 35, 0x1000), (10010, 37, 0x1001), (10011, 16, actions::MOVE_CLUSTER), (10012, 25, 0x2001), (10013, 17, actions::MOVE_CLUSTER), (10014, 26, 0x2001), (10015, 26, 0x2004), (10016, 25, 0x2004)] {
         let key_class = icon_class(b"platform_xbsx", actions::FIRST_ICON + key);
         let has_key = movie.classes().ok_or(Refusal::Unreadable)?.iter().any(|(_, name)| *name == key_class);
         if !has_key || any & (1 << native) == 0 { continue; }

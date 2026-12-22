@@ -392,6 +392,7 @@ extern "system" fn resolve_input(this: *mut c_void, token: *const c_char, length
     let resolved = if !token.is_null() && !out.is_null() && length <= TEXT_BUFFER_BYTES {
         // SAFETY: the UI caller owns this token for the duration of the resolver call and supplies its byte length.
         let token = unsafe { std::slice::from_raw_parts(token.cast::<u8>(), length) };
+        if original > 0 { super::actions::note_phone_prompt(token); }
         super::actions::input_icons(token, |token| group_members(title, token))
     } else { None };
     let radar = super::actions::radar_location_original_icons(original_ids);
@@ -884,7 +885,7 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
         let index = match number { 35 => Some(0), 37 => Some(1), 16 => Some(2), 25 => Some(3), 17 => Some(4), 26 => Some(5), _ => None };
         if let Some(index) = index {
             static MEDITATION_NAMES: OnceLock<[Box<[u8]>; 6]> = OnceLock::new();
-            let names = MEDITATION_NAMES.get_or_init(|| [10009, 10010, 10011, 10012, 10013, 10014].map(|number| icon_class(LIVE_PLATFORM, number).into_boxed_slice()));
+            let names = MEDITATION_NAMES.get_or_init(|| [10009, 10010, 10011, 10016, 10013, 10015].map(|number| icon_class(LIVE_PLATFORM, number).into_boxed_slice()));
             return Some(&names[index]);
         }
     }
@@ -928,6 +929,15 @@ unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, 
     let asked = (!out.is_null() && !name.is_null() && len > 0 && len <= 256)
         // SAFETY: the caller's string data, `len` bytes long, alive for the call.
         .then(|| unsafe { std::slice::from_raw_parts(name, len as usize) });
+    if pick() == Some(Style::KeyCaps) && super::actions::timed_mouse_active()
+        && matches!(asked, Some(b"platform_xbsx.input_icons.Main_Button_31" | b"larp_live.input_icons.Main_Button_31"))
+    {
+        let mouse = b"platform_xbsx.input_icons.Main_Button_5120";
+        // SAFETY: the original lookup accepts this static class name and the caller's output.
+        unsafe { original(vm, domain, out, mouse.as_ptr(), mouse.len() as u32) };
+        // SAFETY: the lookup just wrote the output value.
+        if unsafe { holds_object(out) } { return; }
+    }
     if let Some(alternate) = asked.and_then(redirected) {
         // SAFETY: the title's arguments, with a name of ours that lives as
         // long as the process.

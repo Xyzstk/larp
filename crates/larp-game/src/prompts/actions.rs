@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use larp_formats::gfx;
 
@@ -12,6 +12,7 @@ const GYM_SPACE_ICON: u32 = 10003;
 const UNBOUND_ICON: u32 = 8192;
 pub(super) const MOVE_CLUSTER: u32 = 0x2000;
 const LOOK_CLUSTER: u32 = 0x2001;
+const MOUSE_MOVE: u32 = 0x2004;
 const UP_DOWN_ICON: u32 = 0x2002;
 const SCROLL_ICON: u32 = 0x2003;
 pub(super) const MAX_ICONS: usize = 6;
@@ -46,7 +47,59 @@ static VEHICLE_REGISTRATION: AtomicBool = AtomicBool::new(false);
 static PHONE_BUTTONS: RwLock<Option<[u32; 4]>> = RwLock::new(None);
 static PHOTO_BUTTONS: RwLock<Option<[u32; 8]>> = RwLock::new(None);
 static FISHING_ACTIONS: RwLock<Option<[u32; 3]>> = RwLock::new(None);
+static INSPECT_ROTATION: RwLock<Option<[u32; 2]>> = RwLock::new(None);
+static BROWSE_MOUSE: AtomicBool = AtomicBool::new(false);
+static NIGHTCLUB: AtomicBool = AtomicBool::new(false);
+static NIGHTCLUB_EFFECTS: AtomicBool = AtomicBool::new(false);
+/// The nightclub's remappable keys while the nightclub scene is on ([`NightclubKeys`]).
+static NIGHTCLUB_KEYS: RwLock<Option<NightclubKeys>> = RwLock::new(None);
+static CAMERA_VIEW: AtomicBool = AtomicBool::new(false);
+static TIMED_MOUSE: AtomicBool = AtomicBool::new(false);
 static VEHICLE_AUDIO_ACTIONS: RwLock<Option<[u32; 6]>> = RwLock::new(None);
+
+const CALL_IDLE: u8 = 0;
+const CALL_PENDING: u8 = 1;
+const CALL_RINGING: u8 = 2;
+const CALL_WAIT_RELEASE: u8 = 3;
+const CALL_CONNECTED: u8 = 4;
+
+#[derive(Default)]
+struct PhoneCall { phase: AtomicU8 }
+
+impl PhoneCall {
+    fn context(&self, present: bool, key_held: bool) {
+        if !present { self.phase.store(CALL_IDLE, Ordering::Release); return; }
+        let _ = self.phase.compare_exchange(CALL_IDLE, CALL_PENDING, Ordering::AcqRel, Ordering::Acquire);
+        if !key_held {
+            let _ = self.phase.compare_exchange(CALL_WAIT_RELEASE, CALL_CONNECTED, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    fn prompt(&self, token: &[u8]) {
+        if token == b"INPUTHC_0x4cf871d0" {
+            let _ = self.phase.compare_exchange(CALL_PENDING, CALL_RINGING, Ordering::AcqRel, Ordering::Acquire);
+        } else if token == b"INPUTHC_0xed3bb0ff" {
+            let _ = self.phase.fetch_update(Ordering::AcqRel, Ordering::Acquire, |phase|
+                matches!(phase, CALL_PENDING | CALL_RINGING).then_some(CALL_WAIT_RELEASE));
+        }
+    }
+
+    fn phase(&self) -> u8 { self.phase.load(Ordering::Acquire) }
+}
+
+// The prompt thread publishes the call phase to the input thread through this atomic.
+static PHONE_CALL: PhoneCall = PhoneCall { phase: AtomicU8::new(CALL_IDLE) };
+
+/// Tracks the call context and the release of its shared answer/hang-up binding.
+pub fn phone_call_context(present: bool, key_held: bool) { PHONE_CALL.context(present, key_held); }
+
+/// Whether the answer action may be sent for the current call.
+pub fn phone_call_answer_allowed() -> bool { PHONE_CALL.phase() < CALL_WAIT_RELEASE }
+
+/// Whether the hang-up action may be sent for the current call.
+pub fn phone_call_hangup_ready() -> bool { PHONE_CALL.phase() == CALL_CONNECTED }
+
+pub(super) fn note_phone_prompt(token: &[u8]) { PHONE_CALL.prompt(token); }
 
 pub fn use_action_keys(bindings: Vec<(u32, Vec<u32>)>, active: fn() -> bool) -> bool {
     BINDINGS.set(Bindings { sources: RwLock::new(Arc::new(bindings.into_iter().collect())), active }).is_ok()
@@ -58,12 +111,42 @@ pub fn update_action_keys(bindings: Vec<(u32, Vec<u32>)>) -> bool {
     true
 }
 
+/// The single key (prompt parameter) on each of the nightclub's remappable actions in the
+/// scene's effective bindings, `None` where an action has none or more than one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NightclubKeys {
+    /// Cancel (426).
+    pub cancel: Option<u32>,
+    /// The two look axes' directions: 449 positive and negative, 450 positive and negative.
+    pub look: [Option<u32>; 4],
+    /// Previous and next (803, 804).
+    pub pair: [Option<u32>; 2],
+}
+
+/// The nightclub's keys ([`NightclubKeys`]), published with the scene's bindings.
+pub fn nightclub_keys(keys: Option<NightclubKeys>) {
+    *NIGHTCLUB_KEYS.write().unwrap_or_else(|e| e.into_inner()) = keys;
+}
+
 pub fn phone_button_actions(actions: Option<[u32; 4]>) {
     *PHONE_BUTTONS.write().unwrap_or_else(|e| e.into_inner()) = actions;
 }
 
 pub fn fishing_actions(actions: Option<[u32; 3]>) {
     *FISHING_ACTIONS.write().unwrap_or_else(|e| e.into_inner()) = actions;
+}
+
+pub fn inspect_rotation_actions(actions: Option<[u32; 2]>) {
+    *INSPECT_ROTATION.write().unwrap_or_else(|e| e.into_inner()) = actions;
+}
+
+pub fn browse_mouse_prompt(active: bool) { BROWSE_MOUSE.store(active, Ordering::Release); }
+pub fn nightclub_prompt(active: bool, effects: bool) { NIGHTCLUB.store(active, Ordering::Release); NIGHTCLUB_EFFECTS.store(active && effects, Ordering::Release); }
+pub fn camera_view_prompt(active: bool) { CAMERA_VIEW.store(active, Ordering::Release); }
+pub fn timed_mouse_prompt(active: bool) { TIMED_MOUSE.store(active, Ordering::Release); }
+pub(super) fn timed_mouse_active() -> bool {
+    TIMED_MOUSE.load(Ordering::Acquire) && READY.load(Ordering::Acquire)
+        && BINDINGS.get().is_some_and(|bindings| (bindings.active)())
 }
 
 pub fn photo_button_actions(actions: Option<[u32; 8]>) {
@@ -219,6 +302,14 @@ fn draw(movie: &[u8], glyph: &dyn Fn(char) -> Option<Glyph>) -> Result<(Vec<u8>,
         symbols.push((format!("{prefix}{}", FIRST_ICON + SCROLL_ICON), shapes));
         drawn.insert(SCROLL_ICON);
     }
+    let mouse = super::mouse_icons::layers(super::mouse_icons::MouseButton::Left);
+    let mut panels = mouse.inactive;
+    panels.extend(mouse.active);
+    symbols.push((format!("{prefix}{}", FIRST_ICON + MOUSE_MOVE), vec![
+        gfx::shape(0, super::mouse_icons::CASING_BLACK, &mouse.casing).ok_or(Refusal::Unreadable)?,
+        gfx::shape(0, super::mouse_icons::INACTIVE_WHITE, &panels).ok_or(Refusal::Unreadable)?,
+    ]));
+    drawn.insert(MOUSE_MOVE);
     for (parameter, letters) in [(MOVE_CLUSTER, ['W', 'A', 'S', 'D']), (LOOK_CLUSTER, ['I', 'J', 'K', 'L'])] {
         if let Some(shapes) = key_cluster(letters, &glyphs) {
             symbols.push((format!("{prefix}{}", FIRST_ICON + parameter), shapes));
@@ -281,37 +372,89 @@ fn select(
     Some(icons)
 }
 
+/// The nightclub prompts whose keys follow the scene's bindings: cancel, the look axes and
+/// previous/next. Where these cannot be shown, the title keeps its own prompt.
+const NIGHTCLUB_CANCEL_TOKEN: &[u8] = b"INPUTHC_0x308588e6";
+const NIGHTCLUB_LOOK_TOKEN: &[u8] = b"INPUTHC_0x4685aa33,INPUTHC_0x60c65eb4";
+
+fn nightclub_icons(
+    token: &[u8],
+    effects: bool,
+    keys: Option<NightclubKeys>,
+    drawn: &HashSet<u32>,
+) -> Option<Vec<u32>> {
+    let keys = keys.unwrap_or_default();
+    let parameters: &[Option<u32>] = match token {
+        NIGHTCLUB_CANCEL_TOKEN => std::slice::from_ref(&keys.cancel),
+        NIGHTCLUB_LOOK_TOKEN => &keys.look,
+        NIGHTCLUB_PAIR_TOKEN => &keys.pair,
+        b"INPUTHC_0xc7b5340a" if effects => &[Some(MOUSE_LEFT)],
+        b"INPUTHC_0xf431d57a,INPUTHC_0x226eb1ef" => &[Some(MOVE_CLUSTER)],
+        _ => return None,
+    };
+    parameters
+        .iter()
+        .map(|parameter| parameter.filter(|parameter| drawn.contains(parameter)).map(|parameter| FIRST_ICON + parameter))
+        .collect()
+}
+
+/// The title's previous/next prompt in the nightclub.
+const NIGHTCLUB_PAIR_TOKEN: &[u8] = b"INPUTHC_0x1c698089,INPUTHC_0x8e0362ed";
+
 pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<Vec<u32>>) -> Option<Vec<u32>> {
     let bindings = BINDINGS.get()?;
     if !READY.load(Ordering::Acquire) || !(bindings.active)() { return None; }
     let sources = bindings.snapshot();
+    let drawn = DRAWN.get()?;
+    if let Some(icons) = phone_hangup_selection(token, PHONE_CALL.phase(), &sources, drawn) { return Some(icons); }
+    if NIGHTCLUB.load(Ordering::Acquire) {
+        let keys = *NIGHTCLUB_KEYS.read().unwrap_or_else(|e| e.into_inner());
+        let icons = nightclub_icons(token, NIGHTCLUB_EFFECTS.load(Ordering::Acquire), keys, drawn);
+        if icons.is_some() || [NIGHTCLUB_CANCEL_TOKEN, NIGHTCLUB_LOOK_TOKEN, NIGHTCLUB_PAIR_TOKEN].contains(&token) {
+            return icons;
+        }
+    }
+    if CAMERA_VIEW.load(Ordering::Acquire) {
+        let key = match token { b"INPUTHC_0xcbd5b26e" => Some(b'Q'), b"INPUTHC_0x110ad1d2" => Some(b'E'), _ => None };
+        if let Some(key) = key && drawn.contains(&u32::from(key)) { return Some(vec![FIRST_ICON + u32::from(key)]); }
+    }
+    if token == b"INPUTHC_0xb28245d7" && drawn.contains(&0x1b) {
+        return Some(vec![FIRST_ICON + 0x1b]);
+    }
     if meditation_active() {
-        let icon = match token { b"INPUT_35" => Some(10009), b"INPUT_37" => Some(10010), b"INPUT_16" => Some(10011), b"INPUT_25" => Some(10012), b"INPUT_17" => Some(10013), b"INPUT_26" => Some(10014), _ => None };
+        let icon = match token { b"INPUT_35" => Some(10009), b"INPUT_37" => Some(10010), b"INPUT_16" => Some(10011), b"INPUT_25" => Some(10016), b"INPUT_17" => Some(10013), b"INPUT_26" => Some(10015), _ => None };
         if let Some(icon) = icon { return Some(vec![icon]); }
     }
-    if token == b"INPUT_32" && GRAPPLE_COUNTER.load(Ordering::Acquire) && DRAWN.get()?.contains(&MOUSE_LEFT) { return Some(vec![10008]); }
-    if POOL_PLACEMENT.load(Ordering::Acquire) && DRAWN.get()?.contains(&MOVE_CLUSTER) {
+    if token == b"INPUT_32" && GRAPPLE_COUNTER.load(Ordering::Acquire) && drawn.contains(&MOUSE_LEFT) { return Some(vec![10008]); }
+    if POOL_PLACEMENT.load(Ordering::Acquire) && drawn.contains(&MOVE_CLUSTER) {
         let number = match token { b"INPUT_16" => Some(10004), b"INPUT_17" => Some(10005), b"INPUT_20" => Some(10006), b"INPUT_58" => Some(10007), _ => None };
         if let Some(number) = number { return Some(vec![number]); }
     }
-    if let Some(icons) = aircraft_selection(token, AIRCRAFT_PROMPTS.load(Ordering::Acquire), &sources, DRAWN.get()?) { return Some(icons); }
-    if let Some(icons) = wheel_heal_selection(token, WHEEL_HEAL_PROMPT.load(Ordering::Acquire), &sources, DRAWN.get()?) { return Some(icons); }
-    if token == b"INPUT_37" && minigame_trigger_active() && DRAWN.get()?.contains(&MOUSE_LEFT) {
+    if let Some(icons) = aircraft_selection(token, AIRCRAFT_PROMPTS.load(Ordering::Acquire), &sources, drawn) { return Some(icons); }
+    if let Some(icons) = wheel_heal_selection(token, WHEEL_HEAL_PROMPT.load(Ordering::Acquire), &sources, drawn) { return Some(icons); }
+    if token == b"INPUT_37" && minigame_trigger_active() && drawn.contains(&MOUSE_LEFT) {
         return Some(vec![FIRST_ICON + MOUSE_LEFT]);
     }
-    if token == b"INPUT_30" && gym_space_active() && DRAWN.get()?.contains(&0x20) {
+    if token == b"INPUT_30" && gym_space_active() && drawn.contains(&0x20) {
         return Some(vec![GYM_SPACE_ICON]);
     }
     let phone = *PHONE_BUTTONS.read().unwrap_or_else(|e| e.into_inner());
-    if let Some(icons) = phone_literal(token, phone, &sources, DRAWN.get()?) { return Some(icons); }
+    if let Some(icons) = phone_literal(token, phone, &sources, drawn) { return Some(icons); }
     let fishing = *FISHING_ACTIONS.read().unwrap_or_else(|e| e.into_inner());
-    if let Some(icons) = fishing_group(token, fishing, DRAWN.get()?, &mut group) { return Some(icons); }
+    if let Some(icons) = fishing_group(token, fishing, drawn, &mut group) { return Some(icons); }
+    let inspect = *INSPECT_ROTATION.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(icons) = inspect_rotation_group(token, inspect, &sources, drawn, &mut group) { return Some(icons); }
     let photo = *PHOTO_BUTTONS.read().unwrap_or_else(|e| e.into_inner());
-    if let Some(icons) = photo_literal(token, photo, &sources, DRAWN.get()?) { return Some(icons); }
-    if let Some(icons) = photo_group(token, photo, &sources, DRAWN.get()?, &mut group) { return Some(icons); }
+    if let Some(icons) = photo_literal(token, photo, &sources, drawn) { return Some(icons); }
+    if let Some(icons) = photo_group(token, photo, &sources, drawn, &mut group) { return Some(icons); }
     let vehicle = *VEHICLE_AUDIO_ACTIONS.read().unwrap_or_else(|e| e.into_inner());
-    if let Some(icons) = vehicle_audio_token(token, vehicle, &sources, DRAWN.get()?, &mut group) { return Some(icons); }
-    select(token, &sources, DRAWN.get()?, group)
+    if let Some(icons) = vehicle_audio_token(token, vehicle, &sources, drawn, &mut group) { return Some(icons); }
+    select(token, &sources, drawn, group)
+}
+
+fn phone_hangup_selection(token: &[u8], phase: u8, bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>) -> Option<Vec<u32>> {
+    if token != b"INPUTHC_0xed3bb0ff" || phase < CALL_WAIT_RELEASE { return None; }
+    select(b"INPUTHC_0x4cf871d0", bindings, drawn, |_| None)
 }
 
 fn wheel_heal_selection(token: &[u8], active: bool, bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>) -> Option<Vec<u32>> {
@@ -415,8 +558,8 @@ fn meditation_original_selection(original: &[u32], active: bool) -> Option<Vec<u
     let mut changed = false;
     let result = original.iter().map(|&icon| match icon {
         35 => { changed = true; 10009 }, 37 => { changed = true; 10010 },
-        16 => { changed = true; 10011 }, 25 => { changed = true; 10012 },
-        17 => { changed = true; 10013 }, 26 => { changed = true; 10014 },
+        16 => { changed = true; 10011 }, 25 => { changed = true; 10016 },
+        17 => { changed = true; 10013 }, 26 => { changed = true; 10015 },
         _ => icon,
     }).collect();
     changed.then_some(result)
@@ -565,6 +708,26 @@ fn photo_literal(token: &[u8], actions: Option<[u32; 8]>, bindings: &HashMap<u32
     Some(icons)
 }
 
+fn inspect_rotation_group(token: &[u8], actions: Option<[u32; 2]>, bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>, group: &mut impl FnMut(&[u8]) -> Option<Vec<u32>>) -> Option<Vec<u32>> {
+    let [x, y] = actions?;
+    // The pair of keys, alone or after the axis's mouse source (a paper turns with both).
+    let keys = |action: &u32, mouse: u32, keys: [u32; 2]| bindings.get(action)
+        .is_some_and(|sources| sources.strip_prefix(&[mouse]).unwrap_or(sources) == keys);
+    if !drawn.contains(&LOOK_CLUSTER)
+        || !keys(&x, 0x100a, [b'L' as u32, b'J' as u32])
+        || !keys(&y, 0x100b, [b'K' as u32, b'I' as u32]) { return None; }
+    let mut found = [false; 2];
+    for part in token.split(|&b| b == b',') {
+        let hashes = if part.starts_with(b"INPUTHC_") { vec![action_hash(part)?] }
+            else if part.starts_with(b"ACTION") || part.starts_with(b"INPUT") { group(part)? }
+            else { return None };
+        if hashes.is_empty() || hashes.iter().any(|hash| *hash != x && *hash != y) { return None; }
+        for hash in hashes { if hash == x { found[0] = true; } if hash == y { found[1] = true; } }
+    }
+    if !found.into_iter().all(|value| value) { return None; }
+    if BROWSE_MOUSE.load(Ordering::Acquire) && drawn.contains(&MOUSE_MOVE) { Some(vec![10015]) } else { Some(vec![10014]) }
+}
+
 fn fishing_group(token: &[u8], actions: Option<[u32; 3]>, drawn: &HashSet<u32>, group: &mut impl FnMut(&[u8]) -> Option<Vec<u32>>) -> Option<Vec<u32>> {
     let [x, y, down] = actions?;
     if !drawn.contains(&SCROLL_ICON) { return None; }
@@ -613,11 +776,69 @@ mod tests {
     use super::super::{fixtures::{icon_movie, known_icons}, Glyph};
     use larp_formats::gfx::{Contour, Edge};
 
+    fn key(c: u8) -> u32 {
+        u32::from(c)
+    }
+
+    fn defaults() -> NightclubKeys {
+        NightclubKeys {
+            cancel: Some(0x08),
+            look: [b'1', b'2', b'3', b'4'].map(|c| Some(key(c))),
+            pair: [Some(key(b'Q')), Some(key(b'E'))],
+        }
+    }
+
+    fn icons(chars: &[u8]) -> Option<Vec<u32>> {
+        Some(chars.iter().map(|&c| FIRST_ICON + key(c)).collect())
+    }
+
+    #[test]
+    fn nightclub_prompts_require_every_keycap_to_be_drawn() {
+        let drawn = HashSet::from([0x08, MOUSE_LEFT, MOVE_CLUSTER, key(b'1'), key(b'2'), key(b'3'), key(b'4'), key(b'Q'), key(b'E')]);
+        let keys = Some(defaults());
+        assert_eq!(nightclub_icons(NIGHTCLUB_CANCEL_TOKEN, false, keys, &drawn), Some(vec![FIRST_ICON + 0x08]));
+        assert_eq!(nightclub_icons(b"INPUTHC_0xc7b5340a", true, keys, &drawn), Some(vec![FIRST_ICON + MOUSE_LEFT]));
+        assert_eq!(nightclub_icons(b"INPUTHC_0xc7b5340a", false, keys, &drawn), None);
+        assert_eq!(nightclub_icons(b"INPUTHC_0xf431d57a,INPUTHC_0x226eb1ef", false, keys, &drawn), Some(vec![FIRST_ICON + MOVE_CLUSTER]));
+        assert_eq!(nightclub_icons(NIGHTCLUB_LOOK_TOKEN, false, keys, &drawn), icons(b"1234"));
+        assert_eq!(nightclub_icons(NIGHTCLUB_PAIR_TOKEN, false, keys, &drawn), icons(b"QE"));
+        let without_four = drawn.iter().copied().filter(|&p| p != key(b'4')).collect::<HashSet<_>>();
+        assert_eq!(nightclub_icons(NIGHTCLUB_LOOK_TOKEN, false, keys, &without_four), None);
+        assert_eq!(nightclub_icons(b"INPUTHC_unknown", false, keys, &drawn), None);
+        assert_eq!(nightclub_icons(NIGHTCLUB_CANCEL_TOKEN, false, None, &drawn), None, "nothing published: the title's prompt");
+    }
+
+    #[test]
+    fn the_nightclub_prompts_follow_remapped_bindings() {
+        // Cancel on Tab, look on Z/-X and C/-V, previous/next on R/F: every original
+        // keycap is drawn too, and the remapped keys are shown.
+        let remapped = NightclubKeys {
+            cancel: Some(0x09),
+            look: [b'Z', b'X', b'C', b'V'].map(|c| Some(key(c))),
+            pair: [Some(key(b'R')), Some(key(b'F'))],
+        };
+        let mut drawn = HashSet::from([0x08, 0x09, key(b'1'), key(b'2'), key(b'3'), key(b'4'), key(b'Q'), key(b'E')]);
+        drawn.extend(b"ZXCVRF".iter().map(|&c| key(c)));
+        let keys = Some(remapped);
+        assert_eq!(nightclub_icons(NIGHTCLUB_CANCEL_TOKEN, false, keys, &drawn), Some(vec![FIRST_ICON + 0x09]));
+        assert_eq!(nightclub_icons(NIGHTCLUB_LOOK_TOKEN, false, keys, &drawn), icons(b"ZXCV"));
+        assert_eq!(nightclub_icons(NIGHTCLUB_PAIR_TOKEN, false, keys, &drawn), icons(b"RF"));
+        // One remapped keycap not drawn: that prompt is the title's, the others still follow.
+        let without_v = drawn.iter().copied().filter(|&p| p != key(b'V')).collect::<HashSet<_>>();
+        assert_eq!(nightclub_icons(NIGHTCLUB_LOOK_TOKEN, false, keys, &without_v), None);
+        assert_eq!(nightclub_icons(NIGHTCLUB_PAIR_TOKEN, false, keys, &without_v), icons(b"RF"));
+        // An action with no single key (none, or two) keeps the title's prompt.
+        let unrepresentable = NightclubKeys { cancel: None, look: [Some(key(b'Z')), None, Some(key(b'C')), Some(key(b'V'))], pair: [None, Some(key(b'F'))] };
+        for token in [NIGHTCLUB_CANCEL_TOKEN, NIGHTCLUB_LOOK_TOKEN, NIGHTCLUB_PAIR_TOKEN] {
+            assert_eq!(nightclub_icons(token, false, Some(unrepresentable), &drawn), None);
+        }
+    }
+
     #[test]
     fn meditation_icons_only_change_in_active_keyboard_mode() {
         let original = [35, 37, 16, 25, 17, 26, 30];
         assert_eq!(meditation_original_selection(&original, false), None);
-        assert_eq!(meditation_original_selection(&original, true), Some(vec![10009, 10010, 10011, 10012, 10013, 10014, 30]));
+        assert_eq!(meditation_original_selection(&original, true), Some(vec![10009, 10010, 10011, 10016, 10013, 10015, 30]));
         assert_eq!(meditation_original_selection(&[30], true), None);
     }
 
@@ -670,6 +891,39 @@ mod tests {
     }
 
     #[test]
+    fn phone_call_requires_a_release_after_the_hangup_prompt() {
+        let call = PhoneCall::default();
+        call.prompt(b"INPUTHC_0xed3bb0ff");
+        assert_eq!(call.phase(), CALL_IDLE);
+        call.context(true, false);
+        assert_eq!(call.phase(), CALL_PENDING);
+        call.prompt(b"INPUTHC_0x4cf871d0");
+        assert_eq!(call.phase(), CALL_RINGING);
+        call.context(true, true);
+        call.prompt(b"INPUTHC_0xed3bb0ff");
+        assert_eq!(call.phase(), CALL_WAIT_RELEASE);
+        call.context(true, true);
+        assert_eq!(call.phase(), CALL_WAIT_RELEASE);
+        call.context(true, false);
+        assert_eq!(call.phase(), CALL_CONNECTED);
+        call.prompt(b"INPUTHC_0x4cf871d0");
+        assert_eq!(call.phase(), CALL_CONNECTED);
+        call.context(false, false);
+        assert_eq!(call.phase(), CALL_IDLE);
+    }
+
+    #[test]
+    fn phone_hangup_prompt_uses_the_answer_binding_only_during_a_call() {
+        let token = b"INPUTHC_0xed3bb0ff";
+        let bindings = HashMap::from([(0x4cf8_71d0, vec![u32::from(b'T')])]);
+        let drawn = HashSet::from([u32::from(b'T')]);
+        assert_eq!(phone_hangup_selection(token, CALL_RINGING, &bindings, &drawn), None);
+        assert_eq!(phone_hangup_selection(token, CALL_WAIT_RELEASE, &bindings, &drawn), Some(vec![FIRST_ICON + u32::from(b'T')]));
+        assert_eq!(phone_hangup_selection(token, CALL_CONNECTED, &bindings, &drawn), Some(vec![FIRST_ICON + u32::from(b'T')]));
+        assert_eq!(phone_hangup_selection(b"INPUTHC_0x4cf871d0", CALL_CONNECTED, &bindings, &drawn), None);
+    }
+
+    #[test]
     fn wheel_healing_prompt_follows_the_actual_shortcut_binding() {
         let mut bindings = HashMap::from([(0x4fa7_94df, vec![u32::from(b'R')]), (0xfbd7_b3e6, vec![0x20])]);
         let drawn = HashSet::from([u32::from(b'R'), u32::from(b'Z'), 0x20]);
@@ -705,6 +959,25 @@ mod tests {
         assert_eq!(grapple_counter_selection(&[32], false, &drawn), None);
         assert_eq!(grapple_counter_selection(&[32], true, &HashSet::new()), None);
         assert_eq!(grapple_counter_selection(&[30], true, &drawn), None);
+    }
+
+    #[test]
+    fn inspect_rotation_shows_the_key_cluster_with_or_without_the_mouse_axis() {
+        let drawn = HashSet::from([LOOK_CLUSTER]);
+        let keys = [vec![b'L' as u32, b'J' as u32], vec![b'K' as u32, b'I' as u32]];
+        let with_mouse = [vec![0x100a, b'L' as u32, b'J' as u32], vec![0x100b, b'K' as u32, b'I' as u32]];
+        let icons = |x: &Vec<u32>, y: &Vec<u32>| {
+            let bindings = HashMap::from([(1, x.clone()), (2, y.clone())]);
+            inspect_rotation_group(b"ACTION_INSPECT", Some([1, 2]), &bindings, &drawn, &mut |_| Some(vec![1, 2]))
+        };
+        // Browsing binds the keys alone; a paper has the mouse axis before them.
+        assert_eq!(icons(&keys[0], &keys[1]), Some(vec![10014]));
+        assert_eq!(icons(&with_mouse[0], &with_mouse[1]), Some(vec![10014]));
+        // Anything else keeps the title's prompt: other keys, the mouse alone, the other axis's mouse source.
+        assert_eq!(icons(&vec![b'D' as u32, b'A' as u32], &keys[1]), None);
+        assert_eq!(icons(&vec![0x100a], &with_mouse[1]), None);
+        assert_eq!(icons(&vec![0x100b, b'L' as u32, b'J' as u32], &with_mouse[1]), None);
+        assert_eq!(icons(&with_mouse[0], &vec![0x100a, b'K' as u32, b'I' as u32]), None);
     }
 
     #[test]
