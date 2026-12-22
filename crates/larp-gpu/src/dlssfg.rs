@@ -550,7 +550,7 @@ fn count_note(
 /// `VS_FIXEDFILEINFO`, found by its signature with the structure version
 /// 1.0 behind it (`verrsrc.h`); the signature alone is also in the code of
 /// a file that reads version resources itself.
-fn file_version(file: &[u8]) -> Option<[u16; 4]> {
+pub(crate) fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     // The signature, then the structure's version where the whole is sought.
     let start = [0xFEEF_04BD_u32.to_le_bytes(), 0x0001_0000_u32.to_le_bytes()].concat();
     let at = file.windows(start.len()).position(|w| w == start)?;

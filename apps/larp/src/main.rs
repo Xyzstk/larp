@@ -29,6 +29,7 @@ mod census;
 mod copyback;
 mod doctor;
 mod fgtools;
+mod gpu_report;
 mod header;
 mod heap_events;
 mod hooks;
@@ -396,6 +397,15 @@ enum Command {
         /// Use a specific log instead of looking in the usual logs folders.
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
+    },
+    /// Print a hardware and capability report for support issues.
+    GpuReport {
+        /// Print one JSON object instead of Markdown.
+        #[arg(long)]
+        json: bool,
+        /// Write the report to this file instead of stdout.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
     },
     /// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
     /// frames are not reset as a hung GPU. Setting needs Administrator and a
@@ -796,19 +806,36 @@ fn main() -> Result<()> {
                 nvprofile::status(&exes)
             }
         }
+        Command::GpuReport { json, out } => gpu_report::run(json, out),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
-    use std::path::PathBuf;
 
     use super::{
         Cli, Command, ConfigKey, RelaunchState, config_get_path, describe_game_dir,
         parse_budget_mb, prepare_relaunch, resolved_pipelines, title_profile_paths,
     };
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn gpu_report_takes_json_and_an_output_file() {
+        let plain = Cli::try_parse_from(["larp", "gpu-report"]).unwrap();
+        assert!(matches!(
+            plain.command,
+            Command::GpuReport { json: false, out: None }
+        ));
+        let full = Cli::try_parse_from(["larp", "gpu-report", "--json", "--out", "report.json"]).unwrap();
+        match full.command {
+            Command::GpuReport { json, out } => {
+                assert!(json);
+                assert_eq!(out.as_deref(), Some(std::path::Path::new("report.json")));
+            }
+            _ => panic!("gpu-report should parse as Command::GpuReport"),
+        }
+    }
 
     #[test]
     fn relaunch_wait_disables_zone_trace_only_when_run_predecessor_is_unconfirmed() {

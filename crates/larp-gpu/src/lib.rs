@@ -49,6 +49,9 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+/// A hardware/capability report for `larp gpu-report`: adapter, D3D12 tiers,
+/// Agility SDK runtime and upscaler library files.
+pub mod capabilities;
 mod pix;
 mod made;
 mod heaps;

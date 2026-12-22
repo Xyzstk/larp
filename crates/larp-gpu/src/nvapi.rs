@@ -159,16 +159,7 @@ pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
         if !cvv_asked() {
             return None;
         }
-        let api = api()?;
-        let mut total = 0u64;
-        let mut free = 0u64;
-        // SAFETY: `device.as_raw()` is a live `ID3D12Device` pointer and `total`/`free` are valid
-        // writable out-parameters matching `NvAPI_D3D12_QueryCpuVisibleVidmem`.
-        let status = unsafe { (api.query_cvv)(device.as_raw(), &raw mut total, &raw mut free) };
-        if status != 0 || total == 0 {
-            tracing::warn!(status, total, "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable");
-            return None;
-        }
+        let (total, free) = query_total(device)?;
         tracing::info!(
             total_mib = total >> 20,
             free_mib = free >> 20,
@@ -176,6 +167,29 @@ pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
         );
         Some(total)
     })
+}
+
+/// Total bytes of CPU-visible video memory (the BAR1 aperture) NVAPI reports
+/// for `device`, whether or not `LARP_CVV` asked for CVV heaps. Read by
+/// `larp gpu-report` only: it initialises NVAPI, but no NGX or FidelityFX
+/// library is touched.
+pub fn bar1_bytes(device: &ID3D12Device) -> Option<u64> {
+    query_total(device).map(|(total, _)| total)
+}
+
+/// `NvAPI_D3D12_QueryCpuVisibleVidmem`: total and free CPU-visible bytes.
+fn query_total(device: &ID3D12Device) -> Option<(u64, u64)> {
+    let api = api()?;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    // SAFETY: `device.as_raw()` is a live `ID3D12Device` and `total`/`free` are valid writable
+    // out-parameters matching `NvAPI_D3D12_QueryCpuVisibleVidmem`.
+    let status = unsafe { (api.query_cvv)(device.as_raw(), &raw mut total, &raw mut free) };
+    if status != 0 || total == 0 {
+        tracing::warn!(status, total, "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable");
+        return None;
+    }
+    Some((total, free))
 }
 
 /// Create a CPU-visible VRAM heap via `NvAPI_D3D12_CreateHeap2` (`CUSTOM` + `WRITE_COMBINE` + `L0`,
