@@ -16,6 +16,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - Before stating that something works, writing a PR description or report, writing a claim about the code, or acting on a review finding, read `docs/agents/verifying.md` and follow it.
 - Before reviewing a PR (as a reviewer, or when asked to check one) or approving a fork CI run, read `docs/agents/reviewing.md` and follow it.
 - Before working on NVIDIA Reflex 2 Frame Warp, read `docs/agents/reflex2-framewarp.md` and follow it.
+- If you are Claude Opus 5.6, also follow the "Addendum: Claude Opus 5.6" section at the end of each doc you read. Before you start any task, tell the user in a sentence or two what you plan to do.
 
 ## 1. Hard Invariants (Never Violate)
 - **PSO blob scoping (`crates/larp-gpu/src/pipeline/blobs.rs`):** Never weaken native Windows per-adapter / per-driver / per-PIX scoping. `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass.

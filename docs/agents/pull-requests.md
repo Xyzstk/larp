@@ -52,3 +52,8 @@ Keep the summary short and lead with the benefit. Include:
 - Related issue or overlapping PR, if any.
 
 Mention new environment variables, configuration switches, hot-path work, cache impact and compatibility effects only when applicable. Do not fill irrelevant sections with `N/A`.
+
+## Addendum: Claude Opus 5.6
+
+- Write in full sentences and plain words. Keep a description short by leaving out points that don't matter, not by clipping grammar.
+- When a quote or code block belongs to a bullet, indent it under that bullet so the list stays one list.

@@ -65,3 +65,9 @@ Rejected: an `.expect("a GPU")` inside a callback the test installs, run on a ma
 Accepted: a test that a parser reads key `a` and ignores decoy key `b`, with different values for each.
 
 Rejected: a test that only asserts "no entries found" on an input with none.
+
+## Addendum: Claude Opus 5.6
+
+- Make slow commands finish sooner, but still run every check this doc and `pull-requests.md` call for. Run parts that don't depend on each other at the same time.
+- Runs in different worktrees each use their own target directory: a shared one can reuse a binary built from the other tree. Limit the jobs (`-j`) so that parallel builds don't overload the machine.
+- Never run anything alongside a timing or frame-rate measurement, and don't shorten a measurement below what a reliable answer needs.

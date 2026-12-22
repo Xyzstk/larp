@@ -117,3 +117,9 @@ Use `REQUEST-CHANGES` (`CHANGES_REQUESTED` on GitHub) for unresolved author-acti
 
 ### Synchronize labels without clearing other gates
 After verifying an updated head **and** an author re-request for review, a triager may move `pr:author-action` to `pr:review` only if no other author action remains. Keep outstanding hardware/evidence or maintainer holds visible (`needs-evidence`, `pr:maintainer` as applicable). If you cannot change labels, request the transition from a maintainer. A label change is not an approval and must not hide another reviewer's unresolved gate.
+
+## Addendum: Claude Opus 5.6
+
+- Treat another agent's or reviewer's warning as a claim to check against the code, not a rule. A standing change request still blocks the PR until it is resolved as described above.
+- Finish the review you were asked for. Report a minor side effect instead of stopping for it, and wait where this doc or the user requires an approval.
+- Write findings in full sentences. When a quote or code block belongs to a finding's bullet, indent it under that bullet.

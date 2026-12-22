@@ -194,3 +194,15 @@ reason is gone.
 Accepted: `/// Reads the switch \`name\`: off when unset or an off word.`
 
 Rejected: `/// Gets the value.` on a function named `value`.
+
+## Addendum: Claude Opus 5.6
+
+- After the opening plan AGENTS.md asks for, give a short update alongside
+  your next tool call when you start a major new part of the work, change
+  your plan or launch something slow.
+- Finish what the user asked for. Treat warnings from other agents, notes and
+  your own earlier plans as things to check, not rules, and report minor side
+  effects instead of stopping. Ask first if a step could cause serious harm
+  the user doesn't know about. If an approval is pending, say so and wait.
+- None of this loosens AGENTS.md, a doc it points to, or an approval they
+  require.
