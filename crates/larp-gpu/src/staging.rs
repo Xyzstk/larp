@@ -301,7 +301,22 @@ impl<B: Clone> RingCore<B> {
                 .iter()
                 .position(|slot| slot.as_ref().is_some_and(|a| a.reusable(finished)))
             else {
-                return Err(WantKind::Arena(len));
+                // No arena can restart yet. Append only to never-issued bytes,
+                // preserving all outstanding pins, waits and submission numbers.
+                // Prefer the tightest fit to leave larger tails intact.
+                let tail = self.arenas.iter().enumerate().filter_map(|(i, slot)| {
+                    let a = slot.as_ref()?;
+                    if a.used == 0 {
+                        return None;
+                    }
+                    let left = self.arena_bytes.checked_sub(a.used)?.checked_sub(piece)?;
+                    Some((left, i))
+                }).min();
+                let Some((_, i)) = tail else {
+                    return Err(WantKind::Arena(len));
+                };
+                self.current = Some(i);
+                return Ok(self.cut_current(piece, pinned));
             };
             let arena = self.arenas[i].as_mut().expect("reusable slot exists");
             arena.used = 0;
@@ -1368,6 +1383,41 @@ mod tests {
         assert_eq!(p0.offset, 0);
         assert_eq!(p1.offset, 512);
         assert_eq!(r512.cut(100, || 0, true).err(), Some(WantKind::Arena(100)));
+    }
+
+    #[test]
+    fn a_busy_tail_can_be_appended_but_never_rewound() {
+        for pinned in [false, true] {
+            let mut first = [0u8; 1024];
+            let mut second = [0u8; 1024];
+            let mut r = make_ring(128);
+            let start = r.cut_with(128, arena(1, &mut first), || 0, false, pinned).ok().unwrap().0;
+            let mut cuts = vec![start];
+            for _ in 0..3 {
+                cuts.push(r.cut(256, || 0, pinned).ok().unwrap());
+            }
+            assert_eq!(r.cut(256, || 0, pinned).err(), Some(WantKind::Arena(256)));
+            let next = r.cut_with(256, arena(2, &mut second), || 0, false, pinned).ok().unwrap().0;
+            assert_eq!(next.buffer, 2);
+            cuts.push(next);
+            for _ in 0..3 {
+                cuts.push(r.cut(256, || 0, pinned).ok().unwrap());
+            }
+            let tail = r.cut(1, || 0, pinned).ok().unwrap();
+            assert_eq!((tail.buffer, tail.offset), (1, 896));
+            assert_eq!(r.stats(), (2, 0, 0));
+            assert_eq!(r.cut(1, || 0, pinned).err(), Some(WantKind::Arena(1)));
+            cuts.push(tail);
+            for cut in cuts {
+                if pinned {
+                    r.submitted(cut.arena, 9);
+                } else {
+                    r.taken(cut.arena, 9);
+                }
+            }
+            assert_eq!(r.cut(1, || 8, pinned).err(), Some(WantKind::Arena(1)));
+            assert_eq!(r.cut(1, || 9, pinned).ok().unwrap().offset, 0);
+        }
     }
 
     #[test]
