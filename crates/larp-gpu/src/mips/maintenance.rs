@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use super::Store;
+use super::{Store, StoreTexture};
 use crate::cardmem::Figures;
 use crate::texheap::{self, Block};
 
@@ -36,7 +36,7 @@ impl Sweep {
     }
 }
 
-impl Store {
+impl<T: StoreTexture> Store<T> {
     /// Drop complete cache-only heaps up to the device deficit.
     pub(super) fn compact(&mut self, frame: u64, card: Figures) -> u64 {
         if self.kept.is_empty() {
