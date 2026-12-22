@@ -2622,6 +2622,9 @@ mod queue_tests {
 
     #[test]
     fn cancelling_a_queue_leaves_an_overlapping_running_read_protected() {
+        // It starts `a`'s read itself, as a worker would: no other test may
+        // have a read waiting in the scheduler then.
+        let _one = one_at_a_time();
         let (a, b) = (queue_for_test(), queue_for_test());
         let mut bytes = [0u8; 96];
         let source = [1u8; 32];
@@ -3128,12 +3131,22 @@ mod queue_tests {
         lanes.finish(&resumed, Ok(()));
     }
 
-    /// One at a time for the tests that hand out a mip buffer. They ask
-    /// `larp_gpu::mips` what lies at their buffer's address after it is
-    /// freed, and that table is the process's: run together, one test's new
-    /// buffer can be given the address another's has just left, which then
-    /// reads as a buffer where the test expects the title's own memory.
-    fn mip_buffers() -> std::sync::MutexGuard<'static, ()> {
+    /// One at a time for the tests that use the process's own tables: the
+    /// mip buffers and the scheduler.
+    ///
+    /// The tests that hand out a mip buffer ask `larp_gpu::mips` what lies
+    /// at their buffer's address after it is freed: run together, one
+    /// test's new buffer can be given the address another's has just left,
+    /// which then reads as a buffer where the test expects the title's own
+    /// memory.
+    ///
+    /// The tests that submit reads to [`scheduler`], or change its staging
+    /// count, share its lanes with each other. `Lanes::start` takes the
+    /// most deserving read of every lane, not of one queue: a test that
+    /// starts a read itself, standing in for a worker, can take another
+    /// test's read before a worker wakes for it, and that read then never
+    /// finishes and its status entry is never written.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         ONE.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -3162,7 +3175,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
-        let _one = mip_buffers();
+        let _one = one_at_a_time();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let req = Request {
@@ -3194,7 +3207,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
-        let _one = mip_buffers();
+        let _one = one_at_a_time();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
@@ -3250,7 +3263,7 @@ mod queue_tests {
 
     #[test]
     fn enqueue_on_closed_queue_releases_mip_destination() {
-        let _one = mip_buffers();
+        let _one = one_at_a_time();
         let q = queue_for_test();
         close(q);
 
@@ -3291,6 +3304,7 @@ mod queue_tests {
 
     #[test]
     fn file_read_completes_after_title_releases_file_handle() {
+        let _one = one_at_a_time();
         let path = std::env::temp_dir().join(format!("larp-dstorage-file-addref-{}", std::process::id()));
         let expected: Vec<u8> = (0..64u8).map(|b| b.wrapping_mul(3).wrapping_add(7)).collect();
         std::fs::write(&path, &expected).unwrap();
@@ -3343,6 +3357,7 @@ mod queue_tests {
 
     #[test]
     fn closing_queue_and_closed_enqueue_release_file_reference() {
+        let _one = one_at_a_time();
         let path = std::env::temp_dir().join(format!("larp-dstorage-file-close-{}", std::process::id()));
         std::fs::write(&path, [0x5Au8; 64]).unwrap();
         let file = open_file_for_test(&path);
