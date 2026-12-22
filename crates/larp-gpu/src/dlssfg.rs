@@ -6880,38 +6880,63 @@ impl ForStreamline {
     /// include the camera's motion (`camera_motion_included`); the camera
     /// itself is the title's when there is one ([`StreamlineCameraConstants::of`]).
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
-        use crate::slfg::abi;
-        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
-        let [right, up, forward, at] = camera.axes;
-        abi::Constants {
-            base: abi::BaseStructure::new(abi::CONSTANTS, 2),
-            camera_view_to_clip: camera.to_clip,
-            clip_to_camera_view: camera.from_clip,
-            clip_to_lens_clip: IDENTITY,
-            clip_to_prev_clip: camera.clip_to_prev_clip,
-            prev_clip_to_clip: camera.prev_clip_to_clip,
-            jitter_offset: self.jitter,
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
-            camera_pinhole_offset: [0.0, 0.0],
-            camera_pos: at,
-            camera_up: up,
-            camera_right: right,
-            camera_fwd: forward,
-            camera_near: camera.near,
-            camera_far: camera.far,
-            camera_fov: camera.fov,
-            camera_aspect_ratio: camera.aspect,
-            motion_vectors_invalid_value: 0.0,
-            depth_inverted: abi::boolean(self.depth_inverted),
-            camera_motion_included: abi::TRUE,
-            motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset || reset_history),
-            orthographic_projection: abi::FALSE,
-            motion_vectors_dilated: abi::FALSE,
-            motion_vectors_jittered: abi::boolean(self.vectors_jittered),
-            min_relative_linear_depth_object_separation: 40.0,
-        }
+        streamline_constants(
+            self.camera.as_ref(),
+            &self.projection,
+            self.jitter,
+            self.vectors_scale,
+            self.vectors_size,
+            self.depth_inverted,
+            self.reset || reset_history,
+            self.vectors_jittered,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn streamline_constants(
+    camera_views: Option<&StreamlineCamera>,
+    projection: &StreamlineProjection,
+    jitter: [f32; 2],
+    vectors_scale: [f32; 2],
+    vectors_size: [u32; 2],
+    depth_inverted: bool,
+    reset: bool,
+    vectors_jittered: bool,
+) -> crate::slfg::abi::Constants {
+    use crate::slfg::abi;
+    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let camera = StreamlineCameraConstants::of(camera_views, projection);
+    let [right, up, forward, at] = camera.axes;
+    abi::Constants {
+        base: abi::BaseStructure::new(abi::CONSTANTS, 2),
+        camera_view_to_clip: camera.to_clip,
+        clip_to_camera_view: camera.from_clip,
+        clip_to_lens_clip: IDENTITY,
+        clip_to_prev_clip: camera.clip_to_prev_clip,
+        prev_clip_to_clip: camera.prev_clip_to_clip,
+        jitter_offset: jitter,
+        mvec_scale: [0, 1].map(|i| scale(vectors_scale[i]) / vectors_size[i] as f32),
+        camera_pinhole_offset: [0.0, 0.0],
+        camera_pos: at,
+        camera_up: up,
+        camera_right: right,
+        camera_fwd: forward,
+        camera_near: camera.near,
+        camera_far: camera.far,
+        camera_fov: camera.fov,
+        camera_aspect_ratio: camera.aspect,
+        // Streamline treats pixels whose MV equals `motion_vectors_invalid_value`
+        // as invalid; 0.0 wrongly invalidates every static pixel (sky, still camera).
+        motion_vectors_invalid_value: abi::INVALID_FLOAT,
+        depth_inverted: abi::boolean(depth_inverted),
+        camera_motion_included: abi::TRUE,
+        motion_vectors_3d: abi::FALSE,
+        reset: abi::boolean(reset),
+        orthographic_projection: abi::FALSE,
+        motion_vectors_dilated: abi::FALSE,
+        motion_vectors_jittered: abi::boolean(vectors_jittered),
+        min_relative_linear_depth_object_separation: 40.0,
     }
 }
 
@@ -6927,6 +6952,30 @@ mod pacer_wait_tests {
         assert_eq!(pacer_wait_ms(Duration::from_millis(1)), Some(1));
         assert_eq!(pacer_wait_ms(Duration::from_micros(15_900)), Some(15));
         assert_eq!(pacer_wait_ms(Duration::from_millis(500)), Some(250));
+    }
+
+    #[test]
+    fn streamline_constants_use_invalid_float_for_motion_vectors_invalid_value() {
+        let projection = StreamlineProjection {
+            to_clip: IDENTITY,
+            from_clip: IDENTITY,
+            near: 0.1,
+            far: 1000.0,
+            fov: 1.0,
+            aspect: 16.0 / 9.0,
+        };
+        let c = streamline_constants(
+            None,
+            &projection,
+            [0.0, 0.0],
+            [-1920.0, -1080.0],
+            [1920, 1080],
+            true,
+            false,
+            false,
+        );
+        assert_eq!(c.motion_vectors_invalid_value, crate::slfg::abi::INVALID_FLOAT);
+        assert_ne!(c.motion_vectors_invalid_value, 0.0);
     }
 }
 
