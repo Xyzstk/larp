@@ -45,7 +45,21 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
 ---
 
-## Quickstart
+## Playing a Release Package
+
+You need Steam, a Proton, and `umu-launcher` from your distribution. Nothing has to be built.
+
+1. Unpack `larp-<version>-linux-FULL.zip` to a Linux drive and open a terminal in the `Larp` folder.
+2. Run `./linux/setup.sh` once. It makes the Proton prefix and says what is missing (`./linux/setup.sh --check` only looks).
+3. Start the launcher with `./larpcity-launcher`, or the game itself with `./linux/run.sh /path/to/game/game_scarlett_master.exe`. The launcher runs the same script, so both use the same settings and saves. If the launcher cannot open its window (on NixOS: `NoGlutinConfigs`, no OpenGL driver found), `run.sh` works without it.
+
+Leave `PROTONPATH` unset at first: `run.sh` looks through the installed Protons, passes over builds known to crash the graphics driver on this game's shaders, and prefers one with FSR 4 on AMD. If it warns about the Proton it found, install GE-Proton 11-16 or newer into `~/.local/share/Steam/compatibilitytools.d`. `./linux/run.sh --print-env` shows which one it takes.
+
+NVIDIA's shader heap setting (`larp.exe nv-profile`) and Windows' hardware-accelerated GPU scheduling are settings of the Windows driver. There is nothing to set for them under Proton.
+
+---
+
+## Quickstart from Source
 
 1. **Cross-compile `larp.exe` and replacement DXIL shaders:**
 
