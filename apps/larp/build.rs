@@ -284,6 +284,8 @@ const INTEL_DEFINE: &str = "LARP_COMMITTED_GUARD";
 /// The define of a replacement's build with the diagnostic RT counters (`rt-counts/`).
 const RT_COUNTS_DEFINE: &str = "LARP_RT_COUNTS=1";
 
+const FAST_DEFINE: &str = "LARP_FAST_REPLACE=1";
+
 fn replacements() -> Vec<String> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -398,6 +400,9 @@ fn replacements() -> Vec<String> {
         let uses_rt_counts = shader_sources::mentions(&source, &sources, "LARP_RT_COUNTS", &mut |include| {
             std::fs::read_to_string(include).ok()
         });
+        let needs_fast = shader_sources::mentions(&source, &sources, "LARP_FAST_REPLACE", &mut |include| {
+            std::fs::read_to_string(include).ok()
+        });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let counted = out.join("rt-counts");
         // A source that reads a ray query's committed hit has those reads behind a branch
@@ -418,6 +423,12 @@ fn replacements() -> Vec<String> {
         .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
             (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
+        }))
+        .chain(needs_fast.then(|| {
+            (out.join("fast"), uses_layout.then_some(1_000_000), "-O3", Some(FAST_DEFINE))
+        }))
+        .chain((needs_fast && uses_layout).then(|| {
+            (out.join("fast").join("heap-2097152"), Some(2_097_152), "-O3", Some(FAST_DEFINE))
         }))
         .chain(needs_intel.then(|| {
             (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", Some(INTEL_DEFINE))

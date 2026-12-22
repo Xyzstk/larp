@@ -93,6 +93,351 @@ fn replacement_sources_do_not_use_noinline() {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BranchFrame {
+    parent_active: bool,
+    this_active: bool,
+    already_taken: bool,
+}
+
+fn known_fast_define(name: &str) -> Option<bool> {
+    match name {
+        "LARP_FAST_REPLACE" => Some(true),
+        "LARP_COMMITTED_GUARD" | "LARP_RT_COUNTS" => Some(false),
+        _ => None,
+    }
+}
+
+fn is_ident(s: &str) -> bool {
+    !s.is_empty()
+        && !s.as_bytes()[0].is_ascii_digit()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn strip_outer_parens(mut expr: &str) -> &str {
+    loop {
+        let s = expr.trim();
+        let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
+            return s;
+        };
+        let mut depth = 0i32;
+        let mut wraps = true;
+        for b in inner.bytes() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        wraps = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps && depth == 0 {
+            expr = inner;
+        } else {
+            return s;
+        }
+    }
+}
+
+fn eval_fast_condition(expr: &str) -> Option<bool> {
+    let s = strip_outer_parens(expr);
+    if let Some(rest) = s.strip_prefix('!') {
+        return eval_fast_condition(rest).map(|b| !b);
+    }
+    if let Some(rest) = s.strip_prefix("defined")
+        && rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+    {
+        let name = strip_outer_parens(rest);
+        return is_ident(name).then(|| known_fast_define(name)).flatten();
+    }
+    is_ident(s).then(|| known_fast_define(s)).flatten()
+}
+
+fn is_branch_active(stack: &[BranchFrame]) -> bool {
+    stack
+        .last()
+        .is_none_or(|frame| frame.parent_active && frame.this_active)
+}
+
+fn push_branch(stack: &mut Vec<BranchFrame>, parent_active: bool, cond: Option<bool>) {
+    let frame = if !parent_active {
+        BranchFrame {
+            parent_active: false,
+            this_active: false,
+            already_taken: true,
+        }
+    } else {
+        match cond {
+            Some(true) => BranchFrame {
+                parent_active: true,
+                this_active: true,
+                already_taken: true,
+            },
+            Some(false) => BranchFrame {
+                parent_active: true,
+                this_active: false,
+                already_taken: false,
+            },
+            None => BranchFrame {
+                parent_active: true,
+                this_active: true,
+                already_taken: false,
+            },
+        }
+    };
+    stack.push(frame);
+}
+
+fn has_precise_token(code: &str) -> bool {
+    code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| w == "precise")
+}
+
+fn check_fast_precision(source: &str) -> (Vec<String>, Vec<(usize, String)>) {
+    let mut includes = Vec::new();
+    let mut raw = Vec::new();
+    let mut block = false;
+    let mut in_define = false;
+    let mut stack: Vec<BranchFrame> = Vec::new();
+    for (i, line) in source.lines().enumerate() {
+        let mut code = String::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '*' if block && chars.next_if_eq(&'/').is_some() => block = false,
+                _ if block => {}
+                '/' if chars.next_if_eq(&'/').is_some() => break,
+                '/' if chars.next_if_eq(&'*').is_some() => {
+                    block = true;
+                    code.push(' ');
+                }
+                _ => code.push(c),
+            }
+        }
+        let active = is_branch_active(&stack);
+        let continued = code.trim_end().ends_with('\\');
+        if in_define {
+            if active && has_precise_token(&code) {
+                raw.push((i + 1, code.trim().to_owned()));
+            }
+            in_define = continued;
+            continue;
+        }
+        if let Some(directive) = code.trim_start().strip_prefix('#') {
+            let directive = directive.trim_start();
+            let name = directive.split([' ', '\t', '"', '<', '(', '!']).next().unwrap();
+            let arg = directive[name.len()..].trim();
+            match name {
+                "define" => {
+                    if active && has_precise_token(arg) {
+                        raw.push((i + 1, code.trim().to_owned()));
+                    }
+                    in_define = continued;
+                }
+                "include" if active => {
+                    if let Some(inc) = arg.strip_prefix('"').and_then(|r| r.split('"').next()) {
+                        includes.push(inc.to_owned());
+                    }
+                }
+                "ifdef" => push_branch(&mut stack, active, known_fast_define(arg)),
+                "ifndef" => push_branch(&mut stack, active, known_fast_define(arg).map(|b| !b)),
+                "if" => push_branch(&mut stack, active, eval_fast_condition(arg)),
+                "else" => {
+                    if let Some(top) = stack.last_mut() {
+                        top.this_active = top.parent_active && !top.already_taken;
+                        top.already_taken = true;
+                    }
+                }
+                "elif" => {
+                    if let Some(top) = stack.last_mut() {
+                        if !top.parent_active || top.already_taken {
+                            top.this_active = false;
+                        } else {
+                            match eval_fast_condition(arg) {
+                                Some(true) => {
+                                    top.this_active = true;
+                                    top.already_taken = true;
+                                }
+                                Some(false) => top.this_active = false,
+                                None => top.this_active = true,
+                            }
+                        }
+                    }
+                }
+                "endif" => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+        } else if active && has_precise_token(&code) {
+            raw.push((i + 1, code.trim().to_owned()));
+        }
+    }
+    (includes, raw)
+}
+
+fn collect_fast_precision_hits(
+    roots: &[std::path::PathBuf],
+    read: &mut dyn FnMut(&std::path::Path) -> Option<String>,
+) -> (usize, Vec<(std::path::PathBuf, usize, String)>) {
+    use std::collections::BTreeSet;
+    let mut visited = BTreeSet::new();
+    let mut pending = Vec::new();
+    let mut checked = 0;
+    for root in roots {
+        let Some(source) = read(root) else {
+            continue;
+        };
+        let parent = root.parent().unwrap_or_else(|| std::path::Path::new("."));
+        if shader_sources::mentions(&source, parent, "LARP_FAST_REPLACE", read) {
+            checked += 1;
+            if visited.insert(root.clone()) {
+                pending.push((root.clone(), source));
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    while let Some((path, source)) = pending.pop() {
+        if path.file_name().is_some_and(|n| n == "fast_math.hlsli") {
+            continue;
+        }
+        let (includes, raw) = check_fast_precision(&source);
+        for (line, code) in raw {
+            hits.push((path.clone(), line, code));
+        }
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        for inc in includes {
+            let next = parent.join(inc);
+            if next.file_name().is_some_and(|n| n == "fast_math.hlsli") {
+                continue;
+            }
+            if visited.insert(next.clone())
+                && let Some(text) = read(&next)
+            {
+                pending.push((next, text));
+            }
+        }
+    }
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    (checked, hits)
+}
+
+#[test]
+fn fast_replacements_use_larp_precise() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let roots: Vec<_> = shader_sources::collect_shader_inputs(&dir)
+        .unwrap()
+        .files
+        .into_iter()
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("hlsl"))
+        .collect();
+    let (checked, hits) = collect_fast_precision_hits(&roots, &mut |path| {
+        std::fs::read_to_string(path).ok()
+    });
+    assert!(checked > 0, "no replacements use LARP_FAST_REPLACE");
+    // No ray candidate lines are currently shared with fast builds. Pin the empty
+    // set so any future exact exceptions need explicit review.
+    let mut candidates = blake3::Hasher::new();
+    for (path, line, code) in hits {
+        assert!(
+            code.starts_with("precise float b"),
+            "{}:{line}: use LARP_PRECISE",
+            path.display()
+        );
+        candidates.update(path.file_name().unwrap().as_encoded_bytes());
+        candidates.update(code.as_bytes());
+    }
+    assert_eq!(
+        candidates.finalize().to_hex().as_str(),
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "raw precise declarations changed in ray candidates; use LARP_PRECISE for new code, \
+         or update this hash if the exact lines were meant to change"
+    );
+}
+
+#[test]
+fn fast_precision_check_detects_only_unguarded_keywords() {
+    use std::path::PathBuf;
+    let sample = r#"#include "fast_math.hlsli"
+/* precise
+   precise */ float imprecise, precise_value; // precise
+#ifndef LARP_FAST_REPLACE
+#if OTHER
+precise float y;
+#endif
+#else
+precise float z;
+#endif
+#ifdef LARP_FAST_REPLACE
+precise float w;
+#else
+precise float exact_only;
+#endif
+#define QUALIFIER precise
+#define MACRO(x) \
+    precise float x;
+#if !defined(LARP_FAST_REPLACE)
+precise float not_fast;
+#else
+precise float in_else_fast;
+#endif
+#if defined(LARP_FAST_REPLACE)
+precise float in_if_fast;
+#else
+precise float dead_else;
+#endif
+#if OTHER
+precise float in_other;
+#elif !defined(LARP_FAST_REPLACE)
+precise float dead_elif;
+#elif defined(LARP_FAST_REPLACE)
+precise float live_elif;
+#else
+precise float dead_after_elif;
+#endif
+"#;
+    let (includes, raw) = check_fast_precision(sample);
+    assert_eq!(includes, vec!["fast_math.hlsli"]);
+    assert_eq!(
+        raw,
+        vec![
+            (9, "precise float z;".into()),
+            (12, "precise float w;".into()),
+            (16, "#define QUALIFIER precise".into()),
+            (18, "precise float x;".into()),
+            (22, "precise float in_else_fast;".into()),
+            (25, "precise float in_if_fast;".into()),
+            (30, "precise float in_other;".into()),
+            (34, "precise float live_elif;".into()),
+        ]
+    );
+    let root = PathBuf::from("shaders/replace/root.hlsl");
+    let helper = PathBuf::from("shaders/replace/helper.h");
+    let intel = PathBuf::from("shaders/replace/intel.hlsli");
+    let fast_math = PathBuf::from("shaders/replace/fast_math.hlsli");
+    let files = [
+        (
+            root.clone(),
+            "#include \"fast_math.hlsli\"\n#include \"helper.h\"\n#ifdef LARP_COMMITTED_GUARD\n#include \"intel.hlsli\"\n#endif\n",
+        ),
+        (helper.clone(), "precise float h;\n"),
+        (intel, "precise float intel_only;\n"),
+        (fast_math, "#ifdef LARP_FAST_REPLACE\n#define LARP_PRECISE\n#else\n#define LARP_PRECISE precise\n#endif\n"),
+    ];
+    let (checked, hits) = collect_fast_precision_hits(&[root], &mut |p| {
+        files.iter().find(|(k, _)| k == p).map(|(_, v)| (*v).to_owned())
+    });
+    assert_eq!(checked, 1);
+    assert_eq!(hits, vec![(helper, 1, "precise float h;".into())]);
+    let (commented_inc, commented_raw) = check_fast_precision("// #include \"fast_math.hlsli\"");
+    assert!(commented_inc.is_empty());
+    assert!(commented_raw.is_empty());
+}
+
 const SHADOWS: [(&str, &str, &str); 3] = [
     (
         "1250dc0656b3c091",
@@ -276,14 +621,20 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
     if std::env::var_os("LARP_SHADER_REPLACE").as_deref() != Some(dir.as_os_str()) {
-        for guard in ["1", "0"] {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+        for (guard, fast) in [("1", "0"), ("1", "1"), ("0", "1"), ("0", "0"), ("0", "yes"), ("0", "")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            if fast.is_empty() {
+                child.env_remove("LARP_FAST_REPLACE");
+            } else {
+                child.env("LARP_FAST_REPLACE", fast);
+            }
+            let status = child
                 .args(["--exact", "shadow_replacements_keep_wave32_on_both_host_profiles"])
                 .env("LARP_SHADER_REPLACE", &dir)
                 .env("LARP_COMMITTED_GUARD", guard)
                 .status()
                 .unwrap();
-            assert!(status.success(), "LARP_COMMITTED_GUARD={guard}");
+            assert!(status.success(), "LARP_COMMITTED_GUARD={guard}, LARP_FAST_REPLACE={fast}");
         }
         return;
     }
@@ -294,6 +645,7 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         Ok("0") => false,
         other => panic!("started without a guard mode: {other:?}"),
     };
+    let asked_fast = std::env::var("LARP_FAST_REPLACE").as_deref() == Ok("1");
     let mut guarded_seen = false;
     shader_replace::open(include_str!(concat!(
         env!("OUT_DIR"),
@@ -329,6 +681,26 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         assert_eq!(emit::host_uses_wave32(), lanes == 32);
         for (limit, folder) in [(999_999, ""), (2_097_151, "heap-2097152")] {
             emit::set_view_heap_limit(limit);
+            for hash in ["8bbcbda6008eaa37", "2dc364df5d3278b8"] {
+                let mut host = interface.clone();
+                host.static_samplers.resize(8, StaticSampler::from_words([0; 4]));
+                let path = shader_replace::apply(hash, "compute", &mut host, true);
+                if hash == "2dc364df5d3278b8" && lanes != 32 {
+                    assert!(path.is_none(), "first-segment gather requires wave32");
+                    continue;
+                }
+                let root = if asked_fast { dir.join("fast") } else { dir.clone() };
+                let expected = root.join(folder).join(format!("{hash}.compute.dxil"));
+                assert_eq!(path, Some(expected.as_path()));
+                assert!(host.dxil == std::fs::read(expected).unwrap(), "{hash} profile {lanes}");
+                if asked_fast {
+                    let exact = dir.join(folder).join(format!("{hash}.compute.dxil"));
+                    assert!(
+                        host.dxil != std::fs::read(exact).unwrap(),
+                        "{hash} fast and exact DXIL match for heap limit {limit}"
+                    );
+                }
+            }
             for (hash, source, _) in SHADOWS {
                 assert!(
                     normalized(source).contains("[WaveSize(32)] [numthreads(32, 1, 1)] void main(")

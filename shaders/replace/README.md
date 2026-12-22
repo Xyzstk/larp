@@ -15,6 +15,16 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
 - No `[noinline]`: AMD's Windows driver (32.0.32029.2010, RX 7900 XTX) cannot compile a function call left in the DXIL,
   however small the function, and removes the device (`0x887A0020`) instead of refusing the pipeline.
 
+## Optional fast math
+
+A file without `fast_math.hlsli` has no fast form.
+Include `fast_math.hlsli` and use `LARP_PRECISE` for the default `precise` qualifier.
+Use `LARP_LEGACY_MUL(a, b)` to return zero when either operand is zero, or
+`LARP_GUARDED_PRODUCT(zero, value)` when the zero test is already available.
+Only the exact setting `LARP_FAST_REPLACE=1` selects available fast variants.
+They drop the qualifier and the zero guards, allowing contraction and changing
+how zero times infinity or NaN behaves.
+
 ## Wave size of the shadow queries
 
 The compute replacements `1250dc0656b3c091`, `fb515ca95d694c18` and `ffd9788ba9fec033`

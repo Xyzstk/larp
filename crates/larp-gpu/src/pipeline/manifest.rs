@@ -451,8 +451,9 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
 /// `LARP_HOST_FLOAT` is hashed as effective bits, `LARP_HOST_NVIDIA` as
 /// the probed host vendor (used only by the offline translate command, not
 /// runtime device selection), and `LARP_HOST_NATIVE16` as whether native
-/// 16-bit code is in use.
+/// 16-bit code is in use. Fast replacements are keyed by effective mode.
 const TRANSLATION_SETTINGS_ENV: &[&str] = &[
+    "LARP_FAST_REPLACE",
     "LARP_HOST_FLOAT",
     "LARP_HOST_NVIDIA",
     "LARP_HOST_NATIVE16",
@@ -1097,6 +1098,7 @@ struct Parts {
     sites_counted: bool,
     /// The shader replacements mode/open status (`crate::shader_replace::mode_identity`).
     replacements: [u8; 32],
+    fast_replace: bool,
     /// The NVIDIA driver's version and whether the GPU is a Blackwell
     /// (they choose a replacement's variant).
     driver: Option<u32>,
@@ -1155,6 +1157,10 @@ impl Parts {
             part(key);
             part(value);
         }
+        // Leave the exact-mode byte stream unchanged.
+        if self.fast_replace {
+            part(b"LARP_FAST_REPLACE=1");
+        }
         *hash.finalize().as_bytes()
     }
 }
@@ -1170,6 +1176,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         diagnostics: cfg!(feature = "diagnostics"),
         sites_counted: larp_shader::emit::sites::counted(),
         replacements: crate::shader_replace::mode_identity(),
+        fast_replace: crate::shader_replace::fast_enabled(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
         mesh_shaders: host.is_some_and(|h| h.mesh_shaders()),
@@ -1405,6 +1412,7 @@ mod tests {
             diagnostics: false,
             sites_counted: false,
             replacements: [3; 32],
+            fast_replace: false,
             driver: Some(61664),
             blackwell: false,
             mesh_shaders: false,
@@ -2801,6 +2809,7 @@ mod tests {
         current.sources = *source_digest();
         current.build_config = env!("LARP_BUILD_CONFIG");
         current.translation = translation_settings();
+        current.fast_replace = crate::shader_replace::fast_enabled();
         current.env = blob_env(std::env::vars_os());
         let keys = [current.identity(), crate::shader_cache::tests::live_key()];
         std::fs::write(path, keys.concat()).unwrap();
@@ -2836,7 +2845,7 @@ mod tests {
             for name in larp_shader::SWITCHES {
                 cmd.env_remove(name);
             }
-            cmd.envs(switches.iter().copied());
+            cmd.env_remove("LARP_FAST_REPLACE").envs(switches.iter().copied());
             let output = cmd.output().unwrap();
             assert!(output.status.success(), "{switches:?}: {}", String::from_utf8_lossy(&output.stdout));
             let bytes = std::fs::read(&path).unwrap();
@@ -2845,6 +2854,12 @@ mod tests {
             (manifest, shader)
         };
         let (manifest, shader) = probe(&[], "64", "0");
+        for value in ["0", "false", "no", "yes", "on", "10", "1x", "1 "] {
+            assert_eq!(probe(&[("LARP_FAST_REPLACE", value)], "64", "0"), (manifest, shader), "{value:?}");
+        }
+        let (fast_manifest, fast_shader) = probe(&[("LARP_FAST_REPLACE", "1")], "64", "0");
+        assert_ne!(fast_manifest, manifest);
+        assert_eq!(fast_shader, shader);
         let recorded = encode(&manifest, vec![(name(1), [4u8; SCOPE], name(2))]);
         let check = |label, (candidate_manifest, candidate_shader), reuse| {
             assert_eq!(decode(&recorded, &candidate_manifest).is_some(), reuse, "{label}");

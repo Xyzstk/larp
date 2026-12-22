@@ -178,6 +178,8 @@ struct File {
     /// for an Intel or AMD card under Windows ([`host_build`]); its `wide` is that build for the
     /// 2M-slot heap.
     intel: Option<Box<File>>,
+    /// Loaded only on explicit request. Guarded builds never have a relaxed child.
+    fast: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -254,6 +256,11 @@ fn file_identity(file: &File) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(b"larp-shader-replace-entry-v1");
     hash_file(&mut hash, file);
+    // Append only when loaded, so exact runs keep their existing manifest keys.
+    if let Some(fast) = &file.fast {
+        hash.update(b"fast");
+        hash_file(&mut hash, fast);
+    }
     *hash.finalize().as_bytes()
 }
 
@@ -457,11 +464,15 @@ fn pick_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, file: &'a File) -
 
 /// The `-O3` build to use for `base` on a heap known to be wide or not: its
 /// counters variant for that heap when it has one (only a diagnostics build
-/// run with `LARP_RT_COUNTS` on loads those), else the plain build for that heap. A counters variant that
-/// can't serve the heap is skipped, so the pick logs only when nothing can.
+/// run with `LARP_RT_COUNTS` on loads those), then relaxed arithmetic if requested,
+/// then the plain build. Skip any variant that can't serve this heap.
 fn o3_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, base: &'a File) -> Option<&'a File> {
-    let counted = base.counted.as_deref().filter(|c| !wide_heap || c.wide.is_some());
-    pick_for_heap(wide_heap, hash, stage, counted.unwrap_or(base))
+    let selected = [base.counted.as_deref(), base.fast.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|f| !wide_heap || f.wide.is_some())
+        .unwrap_or(base);
+    pick_for_heap(wide_heap, hash, stage, selected)
 }
 
 /// Whether program `hash` of `stage` has a replacement file (which [`apply`]
@@ -484,7 +495,7 @@ pub fn open(built: &str) -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
             let override_value = std::env::var_os("LARP_SHADER_REPLACE");
-            match resolve_folder_with_exe(built, override_value.as_deref(), std::env::current_exe)? {
+            let files = match resolve_folder_with_exe(built, override_value.as_deref(), std::env::current_exe)? {
                 FolderResolution::Disabled => {
                     tracing::info!(
                         "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
@@ -515,7 +526,20 @@ pub fn open(built: &str) -> Result<(), String> {
                     }
                     read(&folder, if expected_built { built } else { "" }).map(compact)
                 }
+            }?;
+            let loaded = files.values().filter(|file| file.fast.is_some()).count();
+            let raw = std::env::var_os("LARP_FAST_REPLACE").unwrap_or_default();
+            if !matches!(raw.to_str(), Some("1" | "0" | "")) {
+                tracing::info!(
+                    "shader replacements: fast variants off (ignored LARP_FAST_REPLACE={raw:?}, expected exactly \"1\")"
+                );
+            } else {
+                let state = if loaded > 0 { "on" } else { "off" };
+                tracing::info!(
+                    "shader replacements: fast variants {state} ({loaded} loaded, LARP_FAST_REPLACE={raw:?})"
+                );
             }
+            Ok(files)
         })
         .as_ref()
         .map(|_| ())
@@ -858,7 +882,8 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    attach_variants_with(dir, &mut files, &mut refused, rt_counts_wanted(), |path, base, label, refused| {
+    let fast = fast_enabled();
+    attach_variants_with(dir, &mut files, &mut refused, rt_counts_wanted(), fast, |path, base, label, refused| {
         load_variant(path, base, label, refused, bundled)
     });
     REFUSED.fetch_add(refused, Relaxed);
@@ -913,6 +938,13 @@ fn compact(
 /// The switch that makes a diagnostics build read the `rt-counts/` replacements.
 const RT_COUNTS: &str = "LARP_RT_COUNTS";
 
+/// The loader and warm manifest must agree on the literal fast-math opt-in.
+pub(crate) fn fast_enabled() -> bool {
+    const NAME: &str = "LARP_FAST_REPLACE";
+    // exact_on normally accepts command-line padding. This opt-in forbids it.
+    larp_core::switch::exact_on(NAME, "1") && std::env::var_os(NAME).is_some_and(|v| v == "1")
+}
+
 /// Whether the counters' replacements (`rt-counts/`) are read and used: a
 /// diagnostics build with `LARP_RT_COUNTS` on. They add global atomic
 /// increments on `u252` to the full-screen ray-tracing passes, which cost far
@@ -938,6 +970,7 @@ fn attach_variants_with(
     files: &mut HashMap<(String, &'static str), File>,
     refused: &mut u64,
     counters: bool,
+    fast: bool,
     mut load_variant: impl FnMut(&Path, &File, &str, &mut u64) -> Option<File>,
 ) {
     for file in files.values_mut() {
@@ -967,6 +1000,14 @@ fn attach_variants_with(
                 load_variant(&dir.join("rt-counts").join("heap-2097152").join(&fname), file, "counters wide", refused)
                     .map(Box::new);
             file.counted = Some(Box::new(counted));
+        }
+        if fast
+            && let Some(mut relaxed) = load_variant(&dir.join("fast").join(&fname), file, "fast", refused)
+        {
+            relaxed.wide =
+                load_variant(&dir.join("fast").join("heap-2097152").join(&fname), file, "fast wide", refused)
+                    .map(Box::new);
+            file.fast = Some(Box::new(relaxed));
         }
         if let Some(mut intel) = load_variant(&dir.join("intel").join(&fname), file, "Intel", refused) {
             intel.wide =
@@ -1248,6 +1289,7 @@ fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), St
         od: None,
         counted: None,
         intel: None,
+        fast: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1530,7 +1572,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader, console_layout: boo
         );
         return None;
     }
-    // The counters variant (`LARP_RT_COUNTS` in a diagnostics build), when it has one for the heap in use.
     let o3_variant = o3_for_heap(wide_heap(), hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -1927,6 +1968,7 @@ mod tests {
             od: None,
             counted: None,
             intel: None,
+            fast: None,
         }
     }
 
@@ -1960,16 +2002,45 @@ mod tests {
     /// `present` (paths relative to the folder). Returns the file with its
     /// variants and every path the attach tried to read.
     fn attached(counters: bool, present: &[&str]) -> (File, Vec<PathBuf>) {
+        attached_with_fast(counters, false, present)
+    }
+
+    fn attached_with_fast(counters: bool, fast: bool, present: &[&str]) -> (File, Vec<PathBuf>) {
         let dir = Path::new("shader-replace");
         let present: HashSet<PathBuf> = present.iter().map(|p| dir.join(p)).collect();
         let mut files = HashMap::new();
         files.insert(("191ecaed66eea3b1".to_owned(), "compute"), plain_file(dir.join(NAME)));
         let mut read = Vec::new();
-        attach_variants_with(dir, &mut files, &mut 0, counters, |path, _base, _label, _refused| {
+        attach_variants_with(dir, &mut files, &mut 0, counters, fast, |path, _base, _label, _refused| {
             read.push(path.to_owned());
             present.contains(path).then(|| plain_file(path.to_owned()))
         });
         (files.into_values().next().unwrap(), read)
+    }
+
+    #[test]
+    fn fast_is_opt_in_and_respects_heap_counters_and_guard() {
+        let paths = [
+            ALL[0],
+            "fast/191ecaed66eea3b1.compute.dxil",
+            "fast/heap-2097152/191ecaed66eea3b1.compute.dxil",
+            ALL[1],
+            "intel/191ecaed66eea3b1.compute.dxil",
+        ];
+        let hash = "191ecaed66eea3b1";
+        let pick = |file: &File, wide| o3_for_heap(wide, hash, "compute", file).unwrap().path.clone();
+        let (exact, read) = attached(false, &paths);
+        assert!(read.iter().all(|p| !p.starts_with("shader-replace/fast")));
+        assert_eq!(pick(&exact, false), exact.path);
+        let (partial, _) = attached_with_fast(false, true, &paths[..2]);
+        assert!(pick(&partial, false).ends_with(paths[1]));
+        assert!(pick(&partial, true).ends_with(paths[0]));
+        let (both, _) = attached_with_fast(true, true, &paths);
+        assert!(pick(&both, false).ends_with(paths[3]));
+        assert!(pick(&both, true).ends_with(paths[2]));
+        let guarded = super::host_build(hash, &both, true).unwrap();
+        assert!(pick(guarded, false).ends_with(paths[4]));
+        assert!(o3_for_heap(true, hash, "compute", guarded).is_none());
     }
 
     const ALL: [&str; 3] = [
@@ -2562,6 +2633,7 @@ mod host_build_tests {
             od: None,
             counted: None,
             intel: intel.map(Box::new),
+            fast: None,
         }
     }
 
@@ -2623,6 +2695,7 @@ mod entry_identity_tests {
             od: None,
             counted: None,
             intel: None,
+            fast: None,
         };
         let base = file_identity(&empty());
         assert_ne!(base, [0u8; 32]);
@@ -2690,6 +2763,13 @@ mod entry_identity_tests {
         let mut mod_od = empty();
         mod_od.od = Some(Box::new(empty()));
         assert_ne!(file_identity(&mod_od), base);
+
+        let mut mod_fast = empty();
+        mod_fast.fast = Some(Box::new(empty()));
+        let fast = file_identity(&mod_fast);
+        assert_ne!(fast, base);
+        mod_fast.fast.as_mut().unwrap().wide = Some(Box::new(empty()));
+        assert_ne!(file_identity(&mod_fast), fast);
 
         let mut mod_counted = empty();
         mod_counted.counted = Some(Box::new(empty()));
