@@ -366,6 +366,7 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        crate::rr::tick(frame);
         crate::stall::start();
         // The frame begins here for Reflex's count of frames. Its submission
         // is marked at its first work (`crate::reflex::submit_started`).

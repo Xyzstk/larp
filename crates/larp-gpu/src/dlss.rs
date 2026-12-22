@@ -2332,6 +2332,7 @@ struct Upscaled {
 
 /// What ray reconstruction alone takes of a dispatch.
 struct RrInputs {
+    scene: usize,
     /// The title's type of the list the dispatch is in (`crate::list::kind_of`).
     list_kind: Option<u32>,
     frame: u64,
@@ -2381,7 +2382,17 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, m
         Ok(guides) => guides,
         Err(why) => return without(why, made_here),
     };
-    evaluate_guided(pass, state, &feature, &guides, view, mask)
+    let water = crate::rr::water::enabled().then(|| {
+        rr.depth_inverted && !pass.title_reset && crate::rr::water::apply(
+            list, state, &guides, view.as_ref(), rr.scene, inputs.depth, inputs.render, rr.frame,
+        ).is_some()
+    });
+    let outcome = evaluate_guided(pass, state, &feature, &guides, view, mask);
+    if water.is_some() {
+        let prelude = list.rr.prelude();
+        crate::rr::water::evaluated(water, outcome.reset.is_some(), prelude.as_ref().map(|p| &p.pending_water));
+    }
+    outcome
 }
 
 /// Computes the `Reset` flag for one RR evaluation of `feature`, consuming
@@ -2721,6 +2732,8 @@ fn retire(ctx: &Context, holders: &AtomicUsize, contexts: &AtomicUsize) {
 /// title's list stands.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: evaluate");
+    let water = (crate::rr::active() && crate::rr::water::enabled())
+        .then(|| crate::rr::water::Evaluation(crate::frame::current()));
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
     }
@@ -2848,8 +2861,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // Read before the title's list is locked: the card's room is a system
     // query under a lock of its own.
     let rr = crate::rr::active().then(|| RrInputs {
+        scene: depth as usize,
         list_kind: crate::list::kind_of(title_list),
-        frame: crate::frame::current(),
+        frame: water.as_ref().map_or_else(crate::frame::current, |w| w.0),
         headroom: crate::cardmem::headroom(),
         planes,
         fov,
@@ -3573,7 +3587,7 @@ mod tests {
     }
 
     fn rr_inputs(list_kind: Option<u32>) -> super::RrInputs {
-        super::RrInputs { list_kind, frame: 10, headroom: None, planes: [0.1, 0.0], fov: 1.0, depth_inverted: true }
+        super::RrInputs { scene: 0, list_kind, frame: 10, headroom: None, planes: [0.1, 0.0], fov: 1.0, depth_inverted: true }
     }
 
     const NO_MASK: super::Mask =

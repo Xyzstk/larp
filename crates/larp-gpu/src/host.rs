@@ -21881,6 +21881,7 @@ impl Host {
                 if let Some(passes) = list.rr.gbuffer_events() {
                     crate::rr::gbuffer::submitted(&passes, this_submission);
                 }
+                list.rr.submit_water(list.id());
                 if crate::rr::active()
                     && let Some(hits) = list.rr.hit_events()
                 {
@@ -23114,6 +23115,10 @@ impl HostList {
         noted: &mut PreludeNotes,
     ) -> Option<(ID3D12CommandList, Vec<(usize, bool, bool)>)> {
         let pass = self.rr.prelude()?;
+        // SAFETY: submit_duplicate_runs fence-separates repeated recordings.
+        // This list still owns its volatile slot. Disable even if both closes fail.
+        unsafe { pass.select_water(false) };
+        let first_water = pass.claim_water();
         let source = match crate::rr::settle(self, &pass) {
             Ok(source) => Some(source),
             Err(why) => {
@@ -23130,10 +23135,19 @@ impl HostList {
                 }
                 match self.rr_prelude_clear_fallback(&pass) {
                     Ok(list) => (list, None),
-                    Err(_) => return None,
+                    Err(_) => {
+                        pass.pending_water.finish(false);
+                        return None;
+                    }
                 }
             }
         };
+        let selected = first_water && used_source.as_ref().is_some_and(|source| source.original);
+        if selected {
+            // SAFETY: same exclusive slot as above, before ExecuteCommandLists.
+            unsafe { pass.select_water(true) };
+        }
+        pass.pending_water.finish(selected);
         let textures = used_source.map(|s| s.textures).unwrap_or_default();
         for &(key, moved) in &textures {
             if moved { &mut noted.moves } else { &mut noted.sampled }.push(key);

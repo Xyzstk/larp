@@ -45,13 +45,17 @@
 mod convert;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
+pub(crate) mod water;
+
+/// Scene-table word offset of the full-resolution depth SRV used by reflection passes.
+pub(crate) const SCENE_DEPTH: u64 = 752;
 
 use std::fmt::Write as _;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16_FLOAT,
 };
@@ -207,6 +211,9 @@ pub(crate) fn on_upscaler_changed() {
 /// The render or output size of the upscaler's dispatches changed: what
 /// failed at the one before may work at this one.
 pub(crate) fn on_size_changed() {
+    // Output-only changes invalidate water history but keep render-sized
+    // guides. GuidesState::admitted retires incompatible render sizes.
+    water::release();
     start_again();
 }
 
@@ -478,6 +485,9 @@ const _: () = assert!(Fallback::COUNT <= u32::BITS as usize);
 /// Totals since the start, in every build: each line that says them keeps
 /// what it said last ([`Since`]).
 static FELL_BACK: [AtomicU64; Fallback::COUNT] = [const { AtomicU64::new(0) }; Fallback::COUNT];
+// Statistics only. Relaxed loads and increments publish no guide state.
+static WATER_APPLIED: AtomicU64 = AtomicU64::new(0);
+static WATER_REFUSED: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static PRELUDES_SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -556,11 +566,20 @@ pub(crate) fn evaluation_failed() -> bool {
 /// Forgets the G-buffer passes found: all of them for `None`, else those
 /// drawn before frame `keep`.
 pub(crate) fn reset_guides(keep: Option<u64>) {
+    water::release();
     gbuffer::reset(keep);
+}
+
+/// Expire idle water textures even if the title no longer dispatches DLSS.
+pub(crate) fn tick(frame: u64) {
+    if active() && water::enabled() {
+        water::tick(frame);
+    }
 }
 
 /// Lets the guides go; lists that used them keep them until they have run.
 pub(crate) fn release_targets() {
+    water::release();
     convert::release_targets();
 }
 
@@ -571,6 +590,8 @@ struct Counts {
     fell_back: [u64; Fallback::COUNT],
     no_camera: u64,
     preludes_skipped: u64,
+    water_applied: u64,
+    water_refused: u64,
     left_given_away: u64,
 }
 
@@ -580,6 +601,8 @@ impl Counts {
         fell_back: [0; Fallback::COUNT],
         no_camera: 0,
         preludes_skipped: 0,
+        water_applied: 0,
+        water_refused: 0,
         left_given_away: 0,
     };
 
@@ -590,6 +613,8 @@ impl Counts {
             fell_back: std::array::from_fn(|i| FELL_BACK[i].load(Relaxed)),
             no_camera: NO_CAMERA.load(Relaxed),
             preludes_skipped: PRELUDES_SKIPPED.load(Relaxed),
+            water_applied: WATER_APPLIED.load(Relaxed),
+            water_refused: WATER_REFUSED.load(Relaxed),
             left_given_away: LEFT_GIVEN_AWAY.load(Relaxed),
         }
     }
@@ -603,6 +628,8 @@ impl Counts {
             }),
             no_camera: self.no_camera.wrapping_sub(earlier.no_camera),
             preludes_skipped: self.preludes_skipped.wrapping_sub(earlier.preludes_skipped),
+            water_applied: self.water_applied.wrapping_sub(earlier.water_applied),
+            water_refused: self.water_refused.wrapping_sub(earlier.water_refused),
             left_given_away: self.left_given_away.wrapping_sub(earlier.left_given_away),
         }
     }
@@ -688,6 +715,12 @@ fn write_counts(line: &mut String, c: &Counts) {
             c.preludes_skipped
         );
     }
+    if c.water_applied != 0 {
+        let _ = write!(line, ", water applied {} frames", c.water_applied);
+    }
+    if c.water_refused != 0 {
+        let _ = write!(line, ", water refused {} frames", c.water_refused);
+    }
     if c.left_given_away != 0 {
         let _ = write!(
             line,
@@ -723,6 +756,9 @@ pub(crate) struct OnList {
     /// alone.
     noted: AtomicBool,
     gbuffer: Mutex<gbuffer::OnList>,
+    water_noted: AtomicBool,
+    water_producer: Mutex<Option<Arc<water::Producer>>>,
+    water_written: AtomicBool,
     /// `hits` holds reflection tile snapshots recorded on this list, published
     /// into `hit::submitted` only when this list is submitted.
     hit_noted: AtomicBool,
@@ -769,6 +805,15 @@ impl OnList {
     }
 
     fn noting(&self) -> std::sync::MutexGuard<'_, gbuffer::OnList> {
+        // A later draw or incomplete bind can reuse both the targets and
+        // depth of a different view. Retire the capture once, before the
+        // new event replaces the recording's previous G-buffer.
+        if self.water_noted.load(Relaxed) {
+            self.water_noted.store(false, Relaxed);
+            if let Some(producer) = self.water_producer.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                producer.supersede();
+            }
+        }
         self.noted.store(true, Relaxed);
         self.events()
     }
@@ -815,7 +860,7 @@ impl OnList {
     /// Whether the list itself records the conversion inline (and therefore
     /// issues enhanced barriers on the shared guides).
     pub(crate) fn has_inline_conversion(&self) -> bool {
-        self.conversion.load(Relaxed) == CONVERSION_INLINE
+        self.conversion.load(Relaxed) == CONVERSION_INLINE || self.water_written.load(Relaxed)
     }
 
     fn note_inline_conversion(&self) {
@@ -841,7 +886,17 @@ impl OnList {
 
     /// Whether the list must run for what it holds of ray reconstruction's.
     pub(crate) fn has_work(&self) -> bool {
-        self.noted.load(Relaxed) || self.hit_noted.load(Relaxed) || self.has_conversion()
+        self.noted.load(Relaxed) || self.hit_noted.load(Relaxed) || self.water_noted.load(Relaxed) || self.has_conversion()
+    }
+
+    /// Publishes water only when its recording reaches the graphics queue.
+    pub(crate) fn submit_water(&self, recording: u64) {
+        if self.water_noted.load(Relaxed) {
+            if let Some(producer) = self.water_producer.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                producer.submit();
+            }
+            water::submitted(recording);
+        }
     }
 
     /// The recording goes, and what it did to the pass and left to its
@@ -876,6 +931,10 @@ impl OnList {
     pub(crate) fn clear(&self) {
         self.graphics.store(false, Relaxed);
         self.take_gbuffer();
+        if self.water_noted.swap(false, Relaxed) {
+            self.water_producer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        self.water_written.store(false, Relaxed);
         self.take_hits();
         // Its last release is host calls: none under the lock.
         let left = self.left().take();
@@ -903,7 +962,7 @@ pub(crate) struct Sources {
 /// queue's. (The host's lists are of one type for both its queues, so the
 /// title's list says it, not the host's.)
 fn on_graphics_queue(kind: Option<u32>) -> bool {
-    kind == Some(D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32)
+    crate::queues::direct_recording(kind)
 }
 
 /// Whether a pass drawn in frame `drawn` may feed a dispatch of frame `now`.
@@ -1153,6 +1212,9 @@ pub(crate) fn preflight(
     // Menus and loading screens may never reach admission. Let the guides
     // go now, but keep the frame's own fallback reason if it has one.
     let budget = convert::check_pressure(headroom);
+    if budget.is_err() {
+        water::release();
+    }
     if !on_graphics_queue(kind) {
         return Err(Fallback::Queue);
     }
@@ -1365,6 +1427,7 @@ pub(crate) fn settle(list: &HostList, prelude: &Prelude) -> Result<Source, Fallb
             source
         }
     };
+    source.original = matches!(found, gbuffer::Found::Matched(bound) if bound == prelude.picked);
     // Select only an already-submitted exact-frame reflection snapshot at
     // submission time so the prelude never reads before the copy runs.
     source.set_hit(None);
@@ -2145,7 +2208,7 @@ mod tests {
             fell_back: [0; Fallback::COUNT],
             no_camera: 0,
             preludes_skipped: 0,
-            left_given_away: 0,
+            ..Counts::ZERO
         };
         let mut line = String::new();
         write_report(&mut line, false, &none);
@@ -2161,7 +2224,7 @@ mod tests {
             fell_back,
             no_camera: 3,
             preludes_skipped: 4,
-            left_given_away: 0,
+            ..Counts::ZERO
         };
         let mut line = String::from("frames: 120");
         write_report(&mut line, true, &counts);
@@ -2181,6 +2244,7 @@ mod tests {
             no_camera: 0,
             preludes_skipped,
             left_given_away,
+            ..Counts::ZERO
         };
         let plain = "ray reconstruction: 100 frames with it, 1 frames without guides of their own";
         let mut line = String::new();

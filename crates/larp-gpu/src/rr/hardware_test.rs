@@ -40,6 +40,10 @@ impl TitleTarget {
     }
 
     fn sized(size: [u32; 2]) -> TitleTarget {
+        Self::formatted(size, DXGI_FORMAT_R8G8B8A8_TYPELESS)
+    }
+
+    fn formatted(size: [u32; 2], format: DXGI_FORMAT) -> TitleTarget {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             CreationNodeMask: 1,
@@ -52,7 +56,7 @@ impl TitleTarget {
             Height: size[1],
             DepthOrArraySize: 1,
             MipLevels: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -1218,4 +1222,190 @@ fn sky_with_nonzero_metadata_alpha_decodes_as_neutral() {
     drop(list);
     layer.assert_clean();
     assert_neutral("sky with nonzero metadata alpha", &landed, RENDER);
+}
+
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+fn water_replaces_only_visible_guides_and_preserves_depth_layouts() {
+    let alone = Alone::new();
+    alone.active();
+    let Some(host) = crate::host::host() else {
+        eprintln!("water: no D3D12 device");
+        return;
+    };
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let layer = Callback::listen(host, &ERROR).expect("enable LARP_D3D12_DEBUG=1");
+    for (z, rough, visible, deferred, lost) in [
+        (0.75, 32, true, false, false),
+        (0.5, 63, true, false, false),
+        (0.499, 32, false, false, false),
+        (0.9, 0, false, false, false),
+        (0.75, 32, true, true, false),
+        (0.75, 32, false, true, true),
+    ] {
+        let list = title_list(host);
+        let targets = std::array::from_fn(|_| TitleTarget::new());
+        let colour = [0.5, 0.25, 0.0, 1.0];
+        if deferred {
+            let draws = title_list(host);
+            draw_gbuffer(&draws, &targets, colour, 0, [READABLE; 3]);
+            draws.close();
+            host.execute(&[&draws]);
+        } else {
+            draw_gbuffer(&list, &targets, colour, 0, [READABLE; 3]);
+        }
+        let surface = TitleTarget::new();
+        let depth = TitleTarget::formatted(RENDER, water::DEPTH);
+        let scene = TitleTarget::formatted(RENDER, water::DEPTH);
+        surface.fill(&list, RGBA8, [NORMAL[1], NORMAL[2], NORMAL[3], rough as f32 / 255.0], [0, READABLE]);
+        depth.fill(&list, water::DEPTH.0 as u32, [z; 4], [0, READABLE]);
+        scene.fill(&list, water::DEPTH.0 as u32, [0.5; 4], [0, READABLE]);
+        let make = |fmt| hit::create_snapshot_texture(&host.device, RENDER, fmt, "water test").unwrap();
+        let pair = Arc::new(hit::SnapshotPair {
+            grid: RENDER,
+            textures: [make(water::SURFACE), make(water::DEPTH)],
+        });
+        hit::record_snapshot(
+            &list, &crate::resource::held_texture(surface.title()).unwrap(),
+            &crate::resource::held_texture(depth.title()).unwrap(), Some(water::DEPTH), |_| Some(pair.clone()),
+        ).unwrap();
+        let mut guides = ask(&list).unwrap();
+        let hit = TitleTarget::formatted(RENDER, DXGI_FORMAT_R16_FLOAT);
+        hit.fill(&list, DXGI_FORMAT_R16_FLOAT.0 as u32, [7.0; 4], [0, 0]);
+        guides.specular_hit_distance = Some(hit.1.texture.clone());
+        convert::water(&list, &guides, None, &pair, Default::default(), &scene.1.texture, water::DEPTH).unwrap();
+        assert_eq!(list.rr.prelude().is_some(), deferred);
+        if lost {
+            gbuffer::reset(None);
+        }
+        for t in [&surface, &depth, &scene] {
+            t.move_to(&list, READABLE, 0);
+        }
+        let landed = read_back(host, &list, &guides);
+        let (buffer, _) = crate::capture::read_back(&host.device, &list.list, &hit.1.texture).unwrap();
+        let row = RENDER[0] as usize * 2;
+        let mut hits = vec![0u16; (RENDER[0] * RENDER[1]) as usize];
+        list.defer_read_back(buffer, hits.as_mut_ptr().cast(), [row, RENDER[1] as usize, row]);
+        list.close();
+        host.execute(&[&list]);
+        layer.assert_clean();
+        let expected = if visible { 0.0 } else { 7.0 };
+        assert!(hits.iter().copied().all(|h| half(h) == expected));
+        if lost {
+            assert_neutral("water after a skipped prelude", &landed, RENDER);
+        } else if visible {
+            assert!(landed[0].chunks_exact(4).all(|p| p[..3] == [0; 3]));
+            assert!(landed[2].chunks_exact(4).all(|p| half(p[0]) > 0.99
+                && (half(p[3]) - rough as f32 / 63.0).abs() < 0.001));
+            if deferred {
+                let other = std::array::from_fn(|_| TitleTarget::new());
+                let between = title_list(host);
+                let changed = [0.0, 0.5, 0.25, 1.0];
+                draw_gbuffer(&between, &other, changed, 0, [READABLE; 3]);
+                between.close();
+                host.execute(&[&between, &list]);
+                layer.assert_clean();
+                assert!(hits.iter().copied().all(|h| half(h) == 7.0));
+                assert_converted("replayed without fresh water", landed.clone(), changed);
+            }
+        } else {
+            assert_converted("occluded or empty water", landed.clone(), colour);
+        }
+        drop(list);
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+fn submitted_water_requires_the_original_scene_and_producer() {
+    let alone = Alone::new();
+    alone.active();
+    let host = crate::host::host().expect("D3D12 host with enhanced barriers");
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let layer = Callback::listen(host, &ERROR).expect("enable LARP_D3D12_DEBUG=1");
+    for (mismatch, replay, replaced, late_draw) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+    ] {
+        let targets = std::array::from_fn(|_| TitleTarget::new());
+        let colour = [0.5, 0.25, 0.0, 1.0];
+        let surface = TitleTarget::new();
+        let depth = TitleTarget::formatted(RENDER, water::DEPTH);
+        let scene = TitleTarget::formatted(RENDER, water::DEPTH);
+        let other = TitleTarget::formatted(RENDER, water::DEPTH);
+        let setup = title_list(host);
+        draw_gbuffer(&setup, &targets, colour, 0, [READABLE; 3]);
+        surface.fill(&setup, RGBA8, [NORMAL[1], NORMAL[2], NORMAL[3], 0.125], [0, READABLE]);
+        depth.fill(&setup, water::DEPTH.0 as u32, [0.75; 4], [0, READABLE]);
+        for t in [&scene, &other] {
+            t.fill(&setup, water::DEPTH.0 as u32, [0.5; 4], [0, READABLE]);
+        }
+        let _warm = ask(&setup).unwrap();
+        setup.close();
+        host.execute(&[&setup]);
+        water::previous_view(RENDER);
+        let mut heap = [0u64; 420];
+        let start = heap.as_mut_ptr() as u64;
+        let tables = [start, start + 380 * 8];
+        let desc = [RGBA8, 4, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, 0, 1, 0, 0, 0, 0];
+        crate::descriptor::create_srv(null(), scene.title() as _, null(), tables[0] + 752 * 4);
+        crate::descriptor::create_srv(null(), depth.title() as _, null(), tables[1] + 24 * 4);
+        crate::descriptor::create_srv(null(), surface.title() as _, &desc, tables[1] + 72 * 4);
+        let producer = title_list(host);
+        let room = crate::cardmem::room().1;
+        crate::cardmem::set_room(Some(2 << 30));
+        let captured = water::capture(&producer, water::Tables::new(tables, start, start + 420 * 8));
+        crate::cardmem::set_room(room);
+        assert!(captured);
+        if late_draw {
+            draw_gbuffer(&producer, &targets, colour, READABLE, [READABLE; 3]);
+        }
+        producer.close();
+        host.execute(&[&producer]);
+
+        if replaced {
+            // Same targets and depth, different submission before evaluation recording.
+            let redraw = title_list(host);
+            draw_gbuffer(&redraw, &targets, colour, READABLE, [READABLE; 3]);
+            redraw.close();
+            host.execute(&[&redraw]);
+        }
+        let eval = title_list(host);
+        let guides = ask(&eval).unwrap();
+        assert!(eval.rr.prelude().is_some());
+        let selected = if mismatch { &other } else { &scene };
+        let mut state = Box::<crate::draw::State>::default();
+        let applied = water::apply(
+            &eval, &mut state, &guides, None, selected.title(),
+            selected.1.texture.as_raw(), RENDER, crate::frame::current(),
+        );
+        let counts = Since::new();
+        counts.take();
+        let prelude = eval.rr.prelude().unwrap();
+        water::evaluated(Some(applied.is_some()), true, Some(&prelude.pending_water));
+        drop(prelude);
+        let landed = read_back(host, &eval, &guides);
+        eval.close();
+        if replay {
+            let change = title_list(host);
+            depth.fill(&change, water::DEPTH.0 as u32, [0.9; 4], [READABLE; 2]);
+            change.close();
+            host.execute(&[&change, &producer]);
+        }
+        host.execute(&[&eval]);
+        drop(eval);
+        layer.assert_clean();
+        let counts = counts.take();
+        let rejected = mismatch || replay || replaced || late_draw;
+        assert_eq!((counts.water_applied, counts.water_refused), if rejected { (0, 1) } else { (1, 0) });
+        if rejected {
+            assert_converted("rejected water", landed, colour);
+        } else {
+            assert!(landed[0].chunks_exact(4).all(|p| p[..3] == [0; 3]));
+            assert!(landed[2].chunks_exact(4).all(|p| half(p[0]) > 0.99));
+        }
+    }
 }

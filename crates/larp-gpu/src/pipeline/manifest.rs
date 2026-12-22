@@ -303,6 +303,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Whether DLSS super resolution is given the title's reactive mask
     // (`dlss`): an input of the evaluation, never a pipeline.
     "LARP_DLSS_BIAS_MASK",
+    "LARP_RR_WATER",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
@@ -2015,6 +2016,9 @@ mod tests {
         assert!(decode(&bytes, &on).is_none(), "a manifest made with the switch unset is read with it on");
         // A decoy knob that is runtime-only keeps the identity, so the difference above is the switch's.
         assert_eq!(with(Some(("LARP_TRACY_FINE", "1"))), unset);
+        for value in ["0", "1"] {
+            assert_eq!(with(Some(("LARP_RR_WATER", value))), unset);
+        }
     }
 
     /// A run with its data, captures and input script somewhere else (as a

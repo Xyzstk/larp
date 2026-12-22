@@ -64,6 +64,12 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAN
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
 pub(crate) const GRAPHICS: usize = 0;
+
+/// Only direct title recordings guarantee graphics order, even when compute is remapped.
+pub(crate) fn direct_recording(kind: Option<u32>) -> bool {
+    kind == Some(D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32)
+}
+
 /// The separate host queue for compute submissions when routing is split.
 pub(crate) const COMPUTE: usize = 1;
 

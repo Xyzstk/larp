@@ -1386,6 +1386,11 @@ mod clamp_shader_tests {
     }
 }
 
+/// Water ray preparation with and without screen-space hits.
+pub(crate) fn water_prepass(hash: &str) -> bool {
+    matches!(hash, "049459e0c78e0d50" | "11276d0c8bbe180a")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

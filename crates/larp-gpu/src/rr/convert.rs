@@ -240,6 +240,41 @@ void write_defaults(uint2 at, float hit_default)
     }
 }
 
+float view_cosine(uint2 id, float3 n)
+{
+    float n_dot_v = nov;
+    if (has_camera != 0)
+    {
+        float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
+        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+        n_dot_v = dot(n, -ray);
+    }
+    return n_dot_v;
+}
+
+// 049459e0c78e0d50 and 11276d0c8bbe180a unpack table 1 dword 72 as
+// R | G << 8 | B << 16 (oct24 X bits 0..11, Y bits 12..23), A[5:0] / 63 for roughness.
+// This entry uses t0..t2 for packed water, its reversed depth and the NGX scene depth.
+// Never inherit the opaque hit distance through a newly visible water surface.
+[numthreads(8, 8, 1)]
+void water(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height) return;
+    float4 surface = albedo_in[id.xy];
+    float depth = normals_rough_in[id.xy].r;
+    float scene = specular_in[id.xy].r;
+    uint rough = (uint)round(surface.a * 255.0) & 63u;
+    if (!any(surface.rgb) || rough == 0 || !isfinite(depth) || !isfinite(scene)
+        || !(depth > 0 && depth <= 1 && scene >= 0 && scene <= depth)) return;
+    float3 n = oct24(surface.rgb);
+    float roughness = (float)rough / 63.0;
+    float n_dot_v = view_cosine(id.xy, n);
+    albedo_out[id.xy] = float4(0, 0, 0, 1);
+    specular_out[id.xy] = float4(EnvBRDFApprox2(float3(0.02, 0.02, 0.02), roughness * roughness, n_dot_v), 1);
+    normals_out[id.xy] = float4(n, roughness);
+    if ((flags & HAS_HIT) != 0) hit_out[id.xy] = 0;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -267,13 +302,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     float3 n = oct24(normal_texel.gba);
     float roughness = 1.0 - normal_texel.r;
-    float n_dot_v = nov;
-    if (has_camera != 0)
-    {
-        float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
-        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
-        n_dot_v = dot(n, -ray);
-    }
+    float n_dot_v = view_cosine(id.xy, n);
     float3 x2 = specular.rgb * specular.rgb;
     float3 f0 = x2 * (2.0 - x2);
     albedo_out[id.xy] = float4((flags & DECODE_SRGB) != 0 ? srgb_to_linear(albedo.rgb) : albedo.rgb, 1.0);
@@ -509,6 +538,27 @@ fn placed_bytes(each: u64, texels: u64, count: u64) -> u64 {
 
 fn hit_fits(room: Option<u64>, bytes: u64) -> bool {
     room.is_none_or(|free| free >= ROOM_TO_MAKE.saturating_add(bytes))
+}
+
+/// Water is optional. Only allocate while the mandatory guides are resident,
+/// leaving their creation reserve intact even if the cached sample is old.
+pub(super) fn water_fits(device: &ID3D12Device, size: [u32; 2]) -> bool {
+    let Some(room) = crate::cardmem::room().1 else { return false };
+    if !kept().ready(size) || guide_bytes(size).is_none() {
+        return false;
+    }
+    let bytes = [super::water::SURFACE, super::water::DEPTH].map(|format| {
+        let desc = D3D12_RESOURCE_DESC { Format: format, ..guide_desc(size) };
+        // SAFETY: size validated above, live device, one complete texture description.
+        unsafe { device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes
+    });
+    water_budget(room, bytes)
+}
+
+fn water_budget(room: u64, [surface, depth]: [u64; 2]) -> bool {
+    surface != 0 && depth != 0 && surface.checked_add(depth)
+        .and_then(|bytes| bytes.checked_add(ROOM_TO_MAKE))
+        .is_some_and(|need| room >= need)
 }
 
 /// Hit-distance guide description of `render` pixels (`R16_FLOAT`).
@@ -860,7 +910,7 @@ static MADE: OnceLock<Result<Made, String>> = OnceLock::new();
 
 fn made(device: &ID3D12Device) -> Result<&'static Made, Fallback> {
     let made = MADE.get_or_init(|| {
-        let made = Made::new(device);
+        let made = Made::new(device, windows::core::s!("main"));
         if let Err(e) = &made {
             tracing::warn!(
                 "ray reconstruction: its guides' pass could not be made, so frames go without it this run: {e} (said once)"
@@ -872,7 +922,7 @@ fn made(device: &ID3D12Device) -> Result<&'static Made, Fallback> {
 }
 
 impl Made {
-    fn new(device: &ID3D12Device) -> Result<Made, String> {
+    fn new(device: &ID3D12Device, entry: windows::core::PCSTR) -> Result<Made, String> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = |kind, count, base, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
@@ -908,7 +958,7 @@ impl Made {
         };
         let code = crate::host::compile(
             SOURCE,
-            windows::core::s!("main"),
+            entry,
             windows::core::s!("cs_5_1"),
         )
         .map_err(|e| format!("its shader did not compile ({e})"))?;
@@ -1304,8 +1354,10 @@ impl Made {
         &self,
         device: &ID3D12Device,
         slot: &Slot,
-        reads: &Reads,
-        guides: &[ID3D12Resource; 3],
+        textures: [&ID3D12Resource; READS],
+        views: &[D3D12_SHADER_RESOURCE_VIEW_DESC; READS],
+        hit: Option<&HitRead>,
+        guides: [&ID3D12Resource; 3],
         hit_distance: Option<&ID3D12Resource>,
     ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         let first = slot.index * VIEWS;
@@ -1330,11 +1382,11 @@ impl Made {
         // live through the call.
         unsafe {
             for (i, by) in READ_BY.into_iter().enumerate() {
-                let texture = &reads.textures[i].texture;
-                device.CreateShaderResourceView(Some(texture), Some(&reads.views[i]), cpu(i));
+                let texture = textures[i];
+                device.CreateShaderResourceView(Some(texture), Some(&views[i]), cpu(i));
                 crate::shows::wrote(cpu(i), Some(texture), by);
             }
-            if let Some(hit) = &reads.hit {
+            if let Some(hit) = hit {
                 let dist_tex = &hit.distance;
                 device.CreateShaderResourceView(Some(dist_tex), Some(&hit.distance_view), cpu(READS));
                 crate::shows::wrote(cpu(READS), Some(dist_tex), "as ray reconstruction's view of reflection hit distance");
@@ -1347,7 +1399,7 @@ impl Made {
                 device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), cpu(READS + 1));
                 crate::shows::wrote(cpu(READS + 1), None, "as ray reconstruction's null reflection owners view");
             }
-            for ((i, guide), by) in guides.iter().enumerate().zip(WRITE_BY) {
+            for ((i, guide), by) in guides.into_iter().enumerate().zip(WRITE_BY) {
                 let at = cpu(TOTAL_SRVS + i);
                 device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write), at);
                 crate::shows::wrote(at, Some(guide), by);
@@ -1496,8 +1548,10 @@ impl Reserved {
                     self.made.write_views(
                         self.device,
                         &self.slot,
-                        reads,
-                        &self.guides.textures,
+                        reads.textures.each_ref().map(|t| &t.texture),
+                        &reads.views,
+                        reads.hit.as_ref(),
+                        self.guides.textures.each_ref(),
                         self.hit_guide.as_ref(),
                     ),
                 ),
@@ -1527,6 +1581,80 @@ impl Reserved {
             barrier(after, &back);
         }
     }
+}
+
+/// Overwrites visible water only. A separate entry keeps the opaque shader and
+/// its descriptor budget unchanged when the prepass is absent or disabled.
+pub(super) fn water(
+    list: &HostList,
+    guides: &super::Guides,
+    camera: Option<Camera>,
+    pair: &super::hit::SnapshotPair,
+    producer: Arc<super::water::Producer>,
+    scene: &ID3D12Resource,
+    depth_format: DXGI_FORMAT,
+) -> Option<()> {
+    static WATER: OnceLock<Result<Made, String>> = OnceLock::new();
+    let device = &crate::host::host()?.device;
+    let made = WATER.get_or_init(|| {
+        Made::new(device, windows::core::s!("water")).inspect_err(|e| {
+            tracing::warn!("ray reconstruction: water guides unavailable: {e} (said once)");
+        })
+    }).as_ref().ok()?;
+    let slot = made.slot().ok()?;
+    let [surface, depth] = &pair.textures;
+    let size = pair.grid;
+    let views = [
+        read_view(surface, super::water::SURFACE.0 as u32, size).ok()?,
+        read_view(depth, super::water::DEPTH.0 as u32, size).ok()?,
+        read_view(scene, depth_format.0 as u32, size).ok()?,
+    ];
+    let outputs = [&guides.diffuse_albedo, &guides.specular_albedo, &guides.normals_roughness];
+    let hit = guides.specular_hit_distance.as_ref();
+    let mut c = constants(size, camera, false);
+    if hit.is_some() {
+        c.flags |= HAS_HIT;
+    }
+    let global = crate::barriers::global_compute_read();
+    let pairs = outputs.into_iter().chain(hit)
+        .map(|t| crate::barriers::around(t, WHOLE, LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS));
+    let mut before = Vec::with_capacity(4);
+    let mut after = Vec::with_capacity(4);
+    for [a, b] in pairs {
+        before.push(a);
+        after.push(b);
+    }
+    // The title list can run repeatedly with different prelude outcomes. Its
+    // volatile t0 starts null and is enabled only by a successful submission.
+    let prelude = list.rr.prelude();
+    if let Some(pass) = &prelude {
+        pass.water.set(WaterView {
+            producer,
+            submitted: OnceLock::new(),
+            surface: surface.clone(),
+            desc: views[0],
+            cpu: D3D12_CPU_DESCRIPTOR_HANDLE { ptr: made.cpu + slot.index * VIEWS * made.step as usize },
+        }).ok()?;
+    }
+    // SAFETY: the evaluation list owns the guides and keeps the inputs through
+    // completion. The exclusive slot is transferred to it below. Both inline
+    // and prelude conversions return every guide to COMMON before this point.
+    unsafe {
+        let table = made.write_views(device, &slot, [surface, depth, scene], &views, None, outputs, hit);
+        if let Some(pass) = prelude {
+            pass.select_water(false);
+        }
+        list.list.SetDescriptorHeaps(&[Some(made.heap.clone())]);
+        list.list.SetComputeRootSignature(&made.root);
+        list.list.SetPipelineState(&made.pipeline);
+        list.list.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const c).cast(), 0);
+        list.list.SetComputeRootDescriptorTable(1, table);
+        crate::barriers::record_global(list, Some(&global[0]), &before);
+        list.list.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
+        crate::barriers::record_global(list, Some(&global[1]), &after);
+    }
+    list.hold(Box::new(slot));
+    Some(())
 }
 
 /// The name of the pass on the card's clock (`crate::cardzones`).
@@ -1569,6 +1697,15 @@ pub(super) fn record(
     Ok((textures, hit))
 }
 
+/// The first SRV of the water slot, owned by the evaluation list.
+struct WaterView {
+    producer: Arc<super::water::Producer>,
+    submitted: OnceLock<()>,
+    surface: ID3D12Resource,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
 /// A pass left to the submission of the list it was prepared for
 /// (`super::Place::Prelude`): it runs in a list of the layer's just ahead of
 /// that one, each time that one runs, with barriers from the layouts the
@@ -1577,6 +1714,9 @@ pub(super) fn record(
 /// then too.
 pub(crate) struct Prelude {
     reserved: Reserved,
+    water: OnceLock<WaterView>,
+    /// Whether a successful evaluation awaits the final water selection.
+    pub(crate) pending_water: super::water::Pending,
     /// The frame the dispatch was recorded in.
     pub(super) frame: u64,
     /// The pass that was the latest submitted at the recording, and its
@@ -1597,6 +1737,8 @@ pub(crate) struct Prelude {
 
 /// What a [`Prelude`] reads, at its submission.
 pub(crate) struct Source {
+    /// Same recording and submission as when the dispatch was prepared.
+    pub(crate) original: bool,
     reads: Reads,
     brackets: Brackets,
     /// By host copy, each once, and whether the pass moves it to another
@@ -1634,6 +1776,7 @@ impl Source {
         // so it needs no title-layout bracket in `Source::of` and survives even
         // when the title discards its source textures to `LAYOUT_UNDEFINED`.
         Ok(Source {
+            original: false,
             reads,
             brackets,
             textures,
@@ -1663,6 +1806,8 @@ pub(super) fn ahead(
     let reserved = reserve(list, pass, want_hit)?;
     Ok(Prelude {
         reserved,
+        water: OnceLock::new(),
+        pending_water: Default::default(),
         frame: pass.frame,
         picked,
         reads: pass.reads.clone(),
@@ -1672,6 +1817,24 @@ pub(super) fn ahead(
 }
 
 impl Prelude {
+    /// A snapshot belongs to only the first submission, even when that one clears.
+    pub(crate) fn claim_water(&self) -> bool {
+        self.water.get().is_some_and(|view| view.producer.claim(&view.submitted))
+    }
+
+    /// A null surface returns zero, so a neutral clear stays neutral.
+    ///
+    /// # Safety
+    /// The evaluation list holds its slot and has no execution in flight.
+    pub(crate) unsafe fn select_water(&self, converted: bool) {
+        if let Some(view) = self.water.get() {
+            let resource = converted.then_some(&view.surface);
+            // SAFETY: exclusive descriptor by caller, matching live texture or typed null.
+            unsafe { self.reserved.device.CreateShaderResourceView(resource, Some(&view.desc), view.cpu) };
+            crate::shows::wrote(view.cpu, resource, "as ray reconstruction's water surface");
+        }
+    }
+
     /// Whether the dispatch list had already written or transitioned
     /// subresource 0 of `texture` before recording its RR evaluation.
     pub(super) fn interfered_before_eval(&self, texture: &Arc<HostTexture>) -> bool {
@@ -1801,6 +1964,16 @@ mod tests {
     }
 
     #[test]
+    fn water_hlsl_compiles_and_rejects_occluded_surfaces() {
+        let code = crate::host::compile(SOURCE, windows::core::s!("water"), windows::core::s!("cs_5_1")).unwrap();
+        assert!(!code.is_empty());
+        let water = SOURCE.split_once("void water(").unwrap().1.split_once("void main(").unwrap().0;
+        assert!(water.contains("scene >= 0 && scene <= depth"));
+        assert!(water.contains("!isfinite(depth) || !isfinite(scene)"));
+        assert!(water.contains("hit_out[id.xy] = 0"));
+    }
+
+    #[test]
     fn convert_hlsl_compiles_under_fxc() {
         let code = crate::host::compile(
             SOURCE,
@@ -1856,6 +2029,15 @@ mod tests {
         // (NoV 1): bias (0.99044 - 1.28514) / 63.34218 < 0, so 0; scale
         // 3.3636163 / 3.22913 = 1.041647.
         assert!((model::env_brdf(0.04, 0.0, 1.0) - 0.04 * 1.041647).abs() < 1e-5);
+    }
+
+    #[test]
+    fn water_reserves_both_placements_and_the_guide_margin() {
+        let room = ROOM_TO_MAKE + 8;
+        assert!(water_budget(room, [3, 5]));
+        assert!(!water_budget(room - 1, [3, 5]));
+        assert!(!water_budget(room, [0, 5]));
+        assert!(!water_budget(u64::MAX, [u64::MAX, 1]));
     }
 
     #[test]
@@ -2090,6 +2272,9 @@ mod tests {
             let (verdict, old) = state.admitted(SIZE, TAKE, headroom, 1);
             (verdict, !empty(&state.slot), !empty(&old), state.generation)
         };
+        // An output-only resize still uses this render size. A fresh
+        // allocation would fail between the keep and make thresholds.
+        assert_eq!(ask(Some(400 * MIB)), (Ok(()), true, false, 7));
         assert_eq!(ask(Some(256 * MIB)), (Ok(()), true, false, 7));
         assert_eq!(ask(None), (Ok(()), true, false, 7), "not known");
         assert_eq!(

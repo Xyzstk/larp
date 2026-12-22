@@ -10038,6 +10038,20 @@ impl State {
         }
         if kind == DISPATCH {
             order_compute_output(list, p);
+            if crate::rr::active() && crate::rr::water::enabled()
+                && p.stages.first().is_some_and(|s| crate::indirect::water_prepass(&s.shader.hash))
+            {
+                let single = list.rr.is_graphics() && max == 1 && count.is_none() && parts.is_none();
+                let tables = match self.roots_ref(true).as_slice() {
+                    [Root::Table(scene), Root::Table(water), ..] if single => self.heap_of(*scene)
+                        .filter(|heap| !heap.samplers())
+                        .and_then(|heap| crate::rr::water::Tables::new([*scene, *water], heap.start, heap.end())),
+                    _ => None,
+                };
+                if crate::rr::water::capture(list, tables) {
+                    self.after_foreign(list);
+                }
+            }
             if max == 1
                 && count.is_none()
                 && parts.is_none()
@@ -10048,7 +10062,7 @@ impl State {
                     self.roots_ref(true).as_slice()
                 && *scene != 0
                 && *refl != 0
-                && let Some(depth_slot) = scene.checked_add(752 * 4)
+                && let Some(depth_slot) = scene.checked_add(crate::rr::SCENE_DEPTH * 4)
                 && let Some(hit_slot) = refl.checked_add(16 * 4)
                 && let Some(owners_slot) = refl.checked_add(32 * 4)
                 && let Some(View::Shader(depth, _)) = crate::descriptor::view(depth_slot)

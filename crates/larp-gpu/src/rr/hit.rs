@@ -107,7 +107,7 @@ const FORMAT_DEPTH: u32 = DXGI_FORMAT_R32G8X24_TYPELESS.0 as u32;
 /// Owned snapshot texture pair retained by `Arc` until every referencing
 /// command list completes on the GPU.
 pub(super) struct SnapshotPair {
-    grid: [u32; 2],
+    pub(super) grid: [u32; 2],
     pub(super) textures: [ID3D12Resource; 2],
 }
 
@@ -143,18 +143,18 @@ static COPY_PIPE: OnceLock<Option<CopyPipeline>> = OnceLock::new();
 
 fn copy_pipeline(device: &ID3D12Device) -> Option<&'static CopyPipeline> {
     COPY_PIPE
-        .get_or_init(|| make_copy_pipeline(device))
+        .get_or_init(|| make_copy_pipeline(device, COPY_HLSL))
         .as_ref()
 }
 
-fn make_copy_pipeline(device: &ID3D12Device) -> Option<CopyPipeline> {
+fn make_copy_pipeline(device: &ID3D12Device, shader: &str) -> Option<CopyPipeline> {
     let code = crate::host::compile(
-        COPY_HLSL,
+        shader,
         windows::core::s!("main"),
         windows::core::s!("cs_5_1"),
     )
     .map_err(|e| {
-        tracing::warn!("ray reconstruction: hit snapshot copy shader did not compile: {e}");
+        tracing::warn!("ray reconstruction: snapshot copy shader did not compile: {e}");
     })
     .ok()?;
     let ranges = [
@@ -372,7 +372,7 @@ fn matches_depth_key(tex: &HeldTexture) -> bool {
         && tex.format == FORMAT_DEPTH
 }
 
-fn create_snapshot_texture(
+pub(super) fn create_snapshot_texture(
     device: &ID3D12Device,
     grid: [u32; 2],
     format: DXGI_FORMAT,
@@ -772,17 +772,73 @@ pub(crate) fn note(
     // will not match the upscaler render size and this input fails safe to None.
     let render = [depth.width, depth.height];
     let half_res = grid_matches_render(grid, render)?;
-    let list7 = list.list.cast::<ID3D12GraphicsCommandList7>().ok()?;
-    let host = crate::host::host()?;
-    let pipe = copy_pipeline(&host.device)?;
-    let (slot_idx, slot_token) = pipe.acquire_slot()?;
     let epoch = GENERATION.load(Acquire);
     prune_stale_submitted(frame);
-    let pair = acquire_snapshot(&host.device, grid, epoch)?;
+    let pair = record_snapshot(list, &distance, &owners, None, |device| {
+        acquire_snapshot(device, grid, epoch)
+    })?;
+
+    {
+        let mut last = LAST_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        if GENERATION.load(Acquire) == epoch {
+            let update = match *last {
+                Some((r, f)) if r == render => frame >= f,
+                _ => true,
+            };
+            if update {
+                *last = Some((render, frame));
+            }
+        }
+    }
+    if !LOGGED_FIRST_NOTE.swap(true, Relaxed) {
+        tracing::info!(
+            grid = format_args!("{}x{}", grid[0], grid[1]),
+            render = format_args!("{}x{}", render[0], render[1]),
+            half_res,
+            frame,
+            "ray reconstruction: opaque reflection hit-distance tile snapshotted"
+        );
+    }
+    Some(Route {
+        distance_host: distance.resource.as_raw() as usize,
+        owners_host: owners.resource.as_raw() as usize,
+        depth_host: depth.resource.as_raw() as usize,
+        grid,
+        render,
+        last_frame: frame,
+        generation: epoch,
+        snapshot: Some(pair),
+    })
+}
+
+/// Both prepasses leave two readable SRVs. Water depth is widened to R32_FLOAT.
+pub(super) fn record_snapshot(
+    list: &crate::host::HostList,
+    distance: &HeldTexture,
+    owners: &HeldTexture,
+    water_depth: Option<DXGI_FORMAT>,
+    acquire: impl FnOnce(&ID3D12Device) -> Option<Arc<SnapshotPair>>,
+) -> Option<Arc<SnapshotPair>> {
+    let (formats, pair_depth) = match water_depth {
+        Some(view) => ([super::water::SURFACE, view], super::water::DEPTH),
+        None => ([DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_UINT], DXGI_FORMAT_R32_UINT),
+    };
+    let list7 = list.list.cast::<ID3D12GraphicsCommandList7>().ok()?;
+    let host = crate::host::host()?;
+    let pipe = if water_depth.is_some() {
+        static WATER_PIPE: OnceLock<Option<CopyPipeline>> = OnceLock::new();
+        WATER_PIPE.get_or_init(|| make_copy_pipeline(&host.device, super::water::COPY)).as_ref()?
+    } else {
+        copy_pipeline(&host.device)?
+    };
+    let (slot_idx, slot_token) = pipe.acquire_slot()?;
+    // A cached pipeline failure or a busy slot must not allocate textures.
+    let pair = acquire(&host.device)?;
+    let grid = pair.grid;
     let [snap_dist, snap_own] = &pair.textures;
 
     let dist_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R16G16_FLOAT,
+        Format: formats[0],
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -794,11 +850,11 @@ pub(crate) fn note(
         },
     };
     let own_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: formats[1],
         ..dist_srv
     };
     let dist_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R16G16_FLOAT,
+        Format: formats[0],
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
             Texture2D: D3D12_TEX2D_UAV {
@@ -808,7 +864,7 @@ pub(crate) fn note(
         },
     };
     let own_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: pair_depth,
         ..dist_uav
     };
     let base_cpu = pipe.cpu_start + slot_idx * COPY_VIEWS * pipe.step;
@@ -859,7 +915,7 @@ pub(crate) fn note(
     }];
     let params = grid;
     // SAFETY: `list` is open on a graphics queue; `distance` and `owners` are
-    // live and already readable as SRVs right after `SpatialFilter_Std`;
+    // live and already readable as SRVs at the intercepted dispatch;
     // `snap_dist` and `snap_own` are owned UAV textures resting in
     // `NON_PIXEL_SHADER_RESOURCE`. `slot_token` and `pair` are held on `list`
     // until GPU completion. `to_uav`/`to_srv` borrow pointers via
@@ -897,37 +953,7 @@ pub(crate) fn note(
     list.keep(&owners.resource);
     list.hold(Box::new((Arc::clone(&pair), slot_token)));
 
-    {
-        let mut last = LAST_NOTED.lock().unwrap_or_else(|e| e.into_inner());
-        if GENERATION.load(Acquire) == epoch {
-            let update = match *last {
-                Some((r, f)) if r == render => frame >= f,
-                _ => true,
-            };
-            if update {
-                *last = Some((render, frame));
-            }
-        }
-    }
-    if !LOGGED_FIRST_NOTE.swap(true, Relaxed) {
-        tracing::info!(
-            grid = format_args!("{}x{}", grid[0], grid[1]),
-            render = format_args!("{}x{}", render[0], render[1]),
-            half_res,
-            frame,
-            "ray reconstruction: opaque reflection hit-distance tile snapshotted"
-        );
-    }
-    Some(Route {
-        distance_host: distance.resource.as_raw() as usize,
-        owners_host: owners.resource.as_raw() as usize,
-        depth_host: depth.resource.as_raw() as usize,
-        grid,
-        render,
-        last_frame: frame,
-        generation: epoch,
-        snapshot: Some(pair),
-    })
+    Some(pair)
 }
 
 #[cfg(test)]
