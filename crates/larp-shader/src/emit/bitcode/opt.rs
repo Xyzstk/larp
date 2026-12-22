@@ -2947,6 +2947,14 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
+            // Derivatives read neighbouring quad lanes, even though the
+            // overloaded unary function is declared ReadNone.
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name.starts_with("dx.op.unary.")
+                    && args.first().is_some_and(|&v| matches!(self.int_k(v), Some((_, 83..=86)))) =>
+            {
+                Effect::Lanes
+            }
             Op::Call(f, _) => effects[*f as usize],
         }
     }
@@ -3612,7 +3620,7 @@ impl Module {
                 ) {
                     return every && raw_srv && effects[*f as usize] == Effect::Pure;
                 }
-                match effects[*f as usize] {
+                match self.class(effects, i) {
                     Effect::Pure => {
                         every
                             || matches!(
@@ -6297,12 +6305,13 @@ impl Module {
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
         // Instructions that left their block keep a stale number: nothing
-        // reads them again.
-        for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
+        // reads them again. Only remap live calls, whose old IDs were marked
+        // in used above; a later pass cannot index a dead call's stale ID.
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if let Op::Call(f, _) = &mut self.insts[i as usize].op {
+                    *f = new[*f as usize];
+                }
             }
         }
         for md in &mut self.mds {
@@ -7233,6 +7242,38 @@ mod tests {
             reads,
             writes,
         }
+    }
+
+    #[test]
+    fn repeat_function_pruning_ignores_dead_calls_and_remaps_live_calls() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let later = k.m.function("later", fty, Some(Attr::ReadNone), false);
+        let high = k.m.function("dead_first", fty, Some(Attr::ReadNone), false);
+        let one = k.m.i32(1);
+        let live = k.m.call(k.b, k.writes, vec![one, one]);
+        let later_call = k.m.call(k.b, later, vec![one, one]);
+        let dead_call = k.m.call(k.b, high, vec![one, one]);
+        k.m.terminate(k.b, Term::Ret);
+        let V::Inst(dead) = dead_call else { unreachable!() };
+        let V::Inst(later) = later_call else { unreachable!() };
+        let V::Inst(live) = live else { unreachable!() };
+        let V::Func(high) = high else { unreachable!() };
+        // DCE leaves instruction storage intact but removes it from blocks.
+        k.m.blocks[k.b].body.retain(|&i| i != dead);
+        k.m.drop_unused_functions();
+        assert!(!k.m.funcs.iter().any(|f| f.name == "dead_first"));
+        assert!(k.m.funcs.iter().any(|f| f.name == "later"));
+        assert!(high as usize >= k.m.funcs.len());
+        k.m.blocks[k.b].body.retain(|&i| i != later);
+        k.m.drop_unused_functions();
+        assert!(!k.m.funcs.iter().any(|f| f.name == "later"));
+        let Op::Call(f, _) = k.m.insts[live as usize].op else { unreachable!() };
+        assert_eq!(k.m.funcs[f as usize].name, "dx.op.bufferStore.i32");
+        assert!(k.m.funcs.iter().any(|f| f.name == "main"));
+        let bytes = k.m.write();
+        assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
 
     struct Diamond {
@@ -12618,6 +12659,39 @@ mod tests {
             assert!(!inc.iter().any(|&(_, from)| from == entry));
         }
         k.m.write();
+    }
+
+    #[test]
+    fn licm_keeps_derivatives_lane_dependent() {
+        let GuardedLoop { mut k, head, .. } = guarded_loop();
+        let f32t = k.m.float();
+        let i32t = k.m.int(32);
+        let input_ty = k.m.func_ty(f32t, vec![i32t, i32t]);
+        let input = k.m.function("dx.op.loadInput.f32", input_ty, Some(Attr::ReadNone), false);
+        let unary_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
+        let unary = k.m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let zero = k.m.i32(0);
+        let a = k.m.call(k.b, input, vec![zero, zero]);
+        let mut derivatives = Vec::new();
+        for opcode in 83..=86 {
+            let op = k.m.i32(opcode);
+            derivatives.push(k.m.call(head, unary, vec![op, a]));
+        }
+        let abs_op = k.m.i32(6);
+        let abs = k.m.call(head, unary, vec![abs_op, a]);
+        // Run only the real LICM transform, not DCE (results need not feed an output).
+        let effects = k.m.effects();
+        let mut cheap = FxHashMap::default();
+        let _ = k.m.licm(&effects, &mut cheap);
+        let Some(Term::CondBr(_, ph, _)) = k.m.blocks[k.b].term else {
+            panic!("conditional preheader preserved");
+        };
+        assert_ne!(ph, head);
+        assert!(in_block(&k.m, ph, abs), "lane-local FAbs may hoist");
+        for d in derivatives {
+            assert!(in_block(&k.m, head, d), "cross-lane derivative must remain in loop");
+            assert!(!in_block(&k.m, ph, d));
+        }
     }
 
     #[test]
