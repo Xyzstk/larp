@@ -126,6 +126,43 @@ fn title_path(module: *mut c_void) -> Option<String> {
     Some(runtime::image_path(base)?.to_string_lossy().into_owned())
 }
 
+/// The locale `LARP_GAME_LANGUAGE` names (`es-MX`; `es_MX` is taken too):
+/// `None` when it is unset or `auto`, or, with a warning, no locale's name.
+fn asked_locale(value: Option<&str>) -> Option<Vec<u16>> {
+    let name = value?.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let wide: Vec<u16> = name.replace('_', "-").encode_utf16().chain(Some(0)).collect();
+    if !host::is_locale(&wide) {
+        tracing::warn!("LARP_GAME_LANGUAGE: Windows knows no locale {name:?}; the title follows Windows' own");
+        return None;
+    }
+    tracing::info!("the title's language is asked for by LARP_GAME_LANGUAGE: {name}");
+    Some(wide)
+}
+
+/// Writes `name`, which ends in a NUL, as `GetUserDefaultLocaleName` does:
+/// the units written, or 0 where `out` has no room.
+fn give_locale(name: &[u16], out: *mut u16, units: i32) -> i32 {
+    if out.is_null() || usize::try_from(units).is_ok_and(|n| n < name.len()) || units < 0 {
+        host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    // SAFETY: the title's buffer has room for `units` units, at least the name's.
+    unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), out, name.len()) };
+    name.len() as i32
+}
+
+/// The title picks the language of its texts and subtitles by this name.
+pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, units: i32) -> i32 {
+    static ASKED: std::sync::OnceLock<Option<Vec<u16>>> = std::sync::OnceLock::new();
+    match ASKED.get_or_init(|| asked_locale(std::env::var("LARP_GAME_LANGUAGE").ok().as_deref())) {
+        Some(name) => give_locale(name, out, units),
+        None => host::user_locale(out, units),
+    }
+}
+
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
 /// truncate to the buffer, report `ERROR_INSUFFICIENT_BUFFER` and return
 /// the buffer size. A name that fits clears the last error, as the host
@@ -784,6 +821,7 @@ pub(crate) fn module() -> HleModule {
             // its memory functions through the API set commits memory the
             // layer neither counts nor bounds.
             "api-ms-win-core-memory-*",
+            "api-ms-win-core-localization-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
@@ -797,6 +835,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),
             hle_export!(GetModuleFileNameA),
+            hle_export!(GetUserDefaultLocaleName),
             hle_export!(LoadLibraryExA),
             hle_export!(LoadLibraryExW),
             hle_export!(LoadLibraryA),
@@ -868,6 +907,17 @@ mod host {
     pub(super) fn get_module_file_name_a(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
         // SAFETY: see above.
         unsafe { GetModuleFileNameA(module, out, size) }
+    }
+
+    /// Whether `name`, which ends in a NUL, is a locale Windows knows.
+    pub(super) fn is_locale(name: &[u16]) -> bool {
+        // SAFETY: a string that ends in a NUL.
+        name.last() == Some(&0) && unsafe { windows_sys::Win32::Globalization::IsValidLocaleName(name.as_ptr()) } != 0
+    }
+
+    pub(super) fn user_locale(out: *mut u16, units: i32) -> i32 {
+        // SAFETY: the title's own buffer and its size.
+        unsafe { windows_sys::Win32::Globalization::GetUserDefaultLocaleName(out, units) }
     }
 
     pub(super) fn set_last_error(code: u32) {
@@ -972,6 +1022,28 @@ mod host {
 mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::GetLastError;
+
+    #[test]
+    fn the_title_is_given_the_locale_asked_for() {
+        for (asked, name) in [("es-MX", "es-MX"), (" zh_CN ", "zh-CN"), ("fr-FR", "fr-FR")] {
+            let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            assert_eq!(asked_locale(Some(asked)).as_deref(), Some(&name[..]), "{asked}");
+        }
+        for none in [None, Some(""), Some("Auto"), Some("not a locale"), Some("../x")] {
+            assert_eq!(asked_locale(none), None, "{none:?}");
+        }
+        let name: Vec<u16> = "es-MX\0".encode_utf16().collect();
+        let mut out = [7u16; 85];
+        assert_eq!(give_locale(&name, out.as_mut_ptr(), 85), 6);
+        assert_eq!(out[..7], [name[0], name[1], name[2], name[3], name[4], 0, 7]);
+        // SAFETY: a plain query.
+        let error = || unsafe { GetLastError() };
+        for (at, units) in [(out.as_mut_ptr(), 5), (out.as_mut_ptr(), -1), (std::ptr::null_mut(), 85)] {
+            host::set_last_error(0);
+            assert_eq!(give_locale(&name, at, units), 0);
+            assert_eq!(error(), ERROR_INSUFFICIENT_BUFFER);
+        }
+    }
 
     #[test]
     fn title_buffer_handles_null_and_zero_size_unaligned_without_ub() {

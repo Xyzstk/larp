@@ -438,6 +438,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // creation or shader translation.
     "LARP_TITLE_MEMORY",
     "LARP_SKIP_INTRO",
+    "LARP_GAME_LANGUAGE",
     "LARP_SKIP_BINK",
     "LARP_SOUND_THREADS",
     "LARP_FRAME_SPIN_US",
