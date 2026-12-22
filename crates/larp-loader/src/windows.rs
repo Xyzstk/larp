@@ -1305,4 +1305,45 @@ mod tests {
         assert_eq!(calls[2], (base + 0x1000, 4, PAGE_EXECUTE_READ));
         assert_eq!(calls[3], (base + 0xFFC, 4, PAGE_READONLY));
     }
+
+    #[test]
+    fn write_slots_crossing_page_leaves_its_neighbours_alone() {
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_READONLY};
+
+        // An in-page slot before, a crossing slot, an in-page slot after: the
+        // page at base and the one at base + 0x1000 differ in protection.
+        let base = 0x1000usize;
+        let old_of = |address: usize| {
+            if address < base + 0x1000 { PAGE_READONLY } else { PAGE_EXECUTE_READ }
+        };
+        let mut calls = Vec::new();
+        let mut writes = Vec::new();
+        super::write_iat_slots_with_protection(
+            base,
+            &[(0xFF0, 1), (0xFFC, 2), (0x1008, 3)],
+            |address, len, protection, old| {
+                calls.push((address, len, protection));
+                *old = old_of(address);
+                Ok(())
+            },
+            |address, value| writes.push((address, value)),
+        )
+        .expect("all three slots are writable");
+
+        assert_eq!(writes, vec![(base + 0xFF0, 1), (base + 0xFFC, 2), (base + 0x1008, 3)]);
+        let rw = super::PAGE_READWRITE;
+        assert_eq!(
+            calls,
+            vec![
+                (base + 0xFF0, 8, rw),
+                (base + 0xFF0, 8, PAGE_READONLY),
+                (base + 0xFFC, 4, rw),
+                (base + 0x1000, 4, rw),
+                (base + 0x1000, 4, PAGE_EXECUTE_READ),
+                (base + 0xFFC, 4, PAGE_READONLY),
+                (base + 0x1008, 8, rw),
+                (base + 0x1008, 8, PAGE_EXECUTE_READ),
+            ]
+        );
+    }
 }
