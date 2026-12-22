@@ -4217,6 +4217,9 @@ pub fn video_skipped(why: VideoSkip) {
     );
 }
 
+#[cfg(feature = "diagnostics")]
+pub(crate) mod object_repeats;
+
 /// A full copy uses the unmodified host footprint, origin zero and no source box.
 /// A partial copy must neither supersede nor be discarded by another copy.
 pub(crate) struct ObjectCopy {

@@ -330,6 +330,10 @@ pub(crate) struct Host {
     /// The last value signalled on each queue's fence, behind the
     /// submission lock.
     submitted: Mutex<[u64; 2]>,
+    #[cfg(feature = "diagnostics")]
+    object_repeats: Mutex<crate::texevents::object_repeats::Tracker>,
+    #[cfg(feature = "diagnostics")]
+    object_repeat_interval: std::sync::atomic::AtomicU64,
     /// The same values as each submission's mark is committed alongside its
     /// flight (before `drop(submitted)`), for threads outside `submitted`
     /// (`has_flights`, `flights`, `order`); a cross-queue `Wait` for a
@@ -926,6 +930,8 @@ struct PreSend {
     /// from then on another thread may read the texture there
     /// (`crate::mips::level_image`).
     handles: Vec<u64>,
+    #[cfg(feature = "diagnostics")]
+    object_repeats: crate::texevents::object_repeats::Batch,
 }
 
 /// Lists of [`PreSend`] since the last report: sent as the first of their
@@ -6908,6 +6914,10 @@ fn create() -> windows::core::Result<Host> {
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
+            #[cfg(feature = "diagnostics")]
+            object_repeats: Mutex::default(),
+            #[cfg(feature = "diagnostics")]
+            object_repeat_interval: std::sync::atomic::AtomicU64::default(),
             graphics_turn: GraphicsTurn::default(),
             warm_pipeline_release: WarmPipelineRelease(None),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -17331,6 +17341,12 @@ impl Host {
             crate::barriers::record_textures(&list, &back);
         }
         crate::cardzones::layer_close_deferred(&list);
+        #[cfg(feature = "diagnostics")]
+        if crate::cardzones::times()
+            && crate::texevents::object_repeats::captures_interval(self.object_repeat_interval.load(Ordering::Relaxed))
+        {
+            pre.object_repeats.record(&uploads);
+        }
         // Until this submission has finished (it is counted started).
         for u in uploads {
             if u.own_buffer {
@@ -17372,7 +17388,18 @@ impl Host {
         // SAFETY: a closed list and our queue.
         crate::submitzones::host(|| self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&list) }));
         PRE_SENDS[1].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        self.commit_object_repeats(pre);
         pre.sent(number);
+    }
+
+    /// Both pre-list send routes call this under the submitted guard, after the graphics send.
+    #[cfg(feature = "diagnostics")]
+    fn commit_object_repeats(&self, pre: &mut PreSend) {
+        if !pre.object_repeats.is_empty() {
+            self.object_repeats.lock().unwrap_or_else(|e| e.into_inner())
+                .commit(std::mem::take(&mut pre.object_repeats));
+        }
     }
 
     /// The clock is told ([`CARD_CLOCK_US`]) that `value` of host queue
@@ -19671,6 +19698,15 @@ impl Host {
         submitting(0, 0);
         working(was_working);
         self.track_graphics(number, fence, Some(FlightTouch::Ready(Box::new(touch))), layers);
+        // This is a queued graphics present-copy fence, not a displayed frame.
+        // Both object-send routes and this counter share the submitted guard.
+        #[cfg(feature = "diagnostics")]
+        if crate::cardzones::times() {
+            let next = self.object_repeat_interval.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if crate::texevents::object_repeats::boundary_observed(next) {
+                self.object_repeats.lock().unwrap_or_else(|e| e.into_inner()).sampled_boundary(next);
+            }
+        }
         drop(submitted);
         (number, fence)
     }
@@ -20398,6 +20434,8 @@ impl Host {
                 // first signal that has the sends behind it
                 // ([`Host::sends_signal`]).
                 self.sends_at.store(marks.first().copied().unwrap_or(fence), Ordering::Release);
+                #[cfg(feature = "diagnostics")]
+                self.commit_object_repeats(&mut pre);
                 pre.sent(this_submission);
             }
             let mut closed: Vec<Closed> = Vec::new();
@@ -25607,6 +25645,8 @@ impl Meter {
             // The layer's allocator makes no such changes: its own line.
             crate::pager::line(frames);
             crate::mips::line(frames);
+            #[cfg(feature = "diagnostics")]
+            crate::overlay::prepare_probe_line();
             crate::slotfree::line(frames);
             crate::texevents::view_age_line();
             #[cfg(feature = "diagnostics")]
@@ -25823,6 +25863,10 @@ impl Meter {
             crate::descriptor::fill_line();
             crate::pieces::line();
             crate::texevents::line();
+            #[cfg(feature = "diagnostics")]
+            if crate::cardzones::times() {
+                crate::texevents::object_repeats::line();
+            }
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

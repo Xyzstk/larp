@@ -56,9 +56,9 @@ thread_local! {
     static REPORT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
 }
 
-struct InfoWriter;
+struct FrameReportWriter;
 
-impl Write for InfoWriter {
+impl Write for FrameReportWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let buffered = REPORT.try_with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -80,7 +80,7 @@ impl Write for InfoWriter {
     }
 }
 
-/// Collects informational lines until the guard drops on this thread.
+/// Collects informational and diagnostic lines until the guard drops on this thread.
 /// A slow log file or launcher pipe must not hold up the next present.
 /// Warnings, errors and crash output still go directly to stderr.
 #[must_use]
@@ -155,6 +155,10 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+fn is_deferred_report_level(level: &tracing::Level) -> bool {
+    matches!(*level, tracing::Level::INFO | tracing::Level::DEBUG)
+}
+
 pub fn init() {
     let filter = filter(
         std::env::var("LARP_LOG").ok(),
@@ -168,8 +172,8 @@ pub fn init() {
                 .with_target(true)
                 .with_writer(
                     std::io::stderr
-                        .with_filter(|metadata| *metadata.level() != tracing::Level::INFO)
-                        .or_else(|| InfoWriter),
+                        .with_filter(|metadata| !is_deferred_report_level(metadata.level()))
+                        .or_else(|| FrameReportWriter),
                 ),
         )
         .try_init();
@@ -279,9 +283,18 @@ mod tests {
     use tracing_subscriber::filter::LevelFilter;
 
     #[test]
+    fn frame_report_defers_info_and_debug_but_not_other_levels() {
+        assert!(super::is_deferred_report_level(&tracing::Level::INFO));
+        assert!(super::is_deferred_report_level(&tracing::Level::DEBUG));
+        assert!(!super::is_deferred_report_level(&tracing::Level::TRACE));
+        assert!(!super::is_deferred_report_level(&tracing::Level::WARN));
+        assert!(!super::is_deferred_report_level(&tracing::Level::ERROR));
+    }
+
+    #[test]
     fn nested_frame_reports_keep_one_batch_until_the_outer_scope_ends() {
         let report = super::frame_report();
-        let mut writer = super::InfoWriter;
+        let mut writer = super::FrameReportWriter;
         writer.write_all(b"first").unwrap();
         {
             let _nested = super::frame_report();
@@ -291,6 +304,69 @@ mod tests {
         drop(report);
         assert_eq!(batch.as_deref(), Some(b"firstsecond".as_slice()));
         assert!(super::REPORT.take().is_none());
+    }
+
+    #[test]
+    fn scoped_tracing_batches_only_info_and_debug_in_order() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::writer::MakeWriterExt;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let direct = Arc::new(Mutex::new(Vec::new()));
+        let direct_writer = {
+            let direct = Arc::clone(&direct);
+            move || Captured(Arc::clone(&direct))
+        };
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(
+                    direct_writer
+                        .with_filter(|metadata| !super::is_deferred_report_level(metadata.level()))
+                        .or_else(|| super::FrameReportWriter),
+                ),
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!("outside-before-marker");
+            assert!(super::REPORT.with_borrow(Option::is_none));
+            let report = super::frame_report();
+            tracing::debug!("first-batch-marker");
+            tracing::warn!("immediate-warning-marker");
+            tracing::info!("second-batch-marker");
+            tracing::error!("immediate-error-marker");
+            // Take the real writer's batch before releasing the guard, so this
+            // test does not start the process-wide worker or write asynchronously.
+            let batch = String::from_utf8(super::REPORT.take().unwrap()).unwrap();
+            drop(report);
+            tracing::debug!("outside-after-marker");
+            assert!(super::REPORT.with_borrow(Option::is_none));
+
+            let first = batch.find("first-batch-marker").unwrap();
+            let second = batch.find("second-batch-marker").unwrap();
+            assert!(first < second);
+            assert_eq!(batch.lines().count(), 2);
+
+            let immediate = direct.lock().unwrap();
+            let immediate = std::str::from_utf8(&immediate).unwrap();
+            let warning = immediate.find("immediate-warning-marker").unwrap();
+            let error = immediate.find("immediate-error-marker").unwrap();
+            assert!(warning < error);
+            assert_eq!(immediate.lines().count(), 2);
+        });
     }
 
     fn read(larp: Option<&str>, rust: Option<&str>) -> String {

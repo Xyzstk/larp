@@ -991,8 +991,82 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 }
 
+/// Reports existing overlay CPU upload preparation decisions for the last reporting window.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn prepare_probe_line() {
+    copy::prepare_probe_line();
+}
+
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
+    /// Observation of the existing CPU upload preparation, not of the
+    /// subsequent draw/copy into a potentially different swap-chain buffer.
+    #[cfg(feature = "diagnostics")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PrepareProbe {
+        Reused(u64),
+        Cold,
+        OutputChanged,
+        ContentChanged,
+        Unknown,
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn classify_prepare<S>(drawn: Option<&Drawn<S>>, output: Output, number: u64) -> PrepareProbe {
+        let Some(d) = drawn else { return PrepareProbe::Cold };
+        if d.output != output {
+            return PrepareProbe::OutputChanged;
+        }
+        if d.number != number {
+            return PrepareProbe::ContentChanged;
+        }
+        let Some((_, footprint)) = &d.buffer else { return PrepareProbe::Unknown };
+        let f = footprint.Footprint;
+        if f.Depth != 1 || f.Height == 0 || f.RowPitch == 0 {
+            return PrepareProbe::Unknown;
+        }
+        PrepareProbe::Reused(u64::from(f.RowPitch) * u64::from(f.Height))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    static PREPARE_PROBE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+    #[cfg(all(feature = "diagnostics", test))]
+    thread_local! {
+        static LAST_PREPARE_PROBE: std::cell::Cell<Option<PrepareProbe>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn note_prepare(probe: PrepareProbe) {
+        #[cfg(test)]
+        LAST_PREPARE_PROBE.set(Some(probe));
+        use std::sync::atomic::Ordering::Relaxed;
+        let index = match probe {
+            PrepareProbe::Reused(bytes) => {
+                PREPARE_PROBE[5].fetch_add(bytes, Relaxed);
+                0
+            }
+            PrepareProbe::Cold => 1,
+            PrepareProbe::OutputChanged => 2,
+            PrepareProbe::ContentChanged => 3,
+            PrepareProbe::Unknown => 4,
+        };
+        PREPARE_PROBE[index].fetch_add(1, Relaxed);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn prepare_probe_line() {
+        // Independent relaxed counters may split a record across report windows.
+        let [reused, cold, output, content, unknown, bytes] =
+            PREPARE_PROBE.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+        if (reused | cold | output | content | unknown | bytes) != 0 {
+            tracing::debug!(
+                reused, cold, output, content, unknown, padded_upload_bytes_avoided = bytes,
+                "classified overlay panel recordings: existing CPU upload preparation reuse (not GPU copy time)"
+            );
+        }
+    }
+
     use std::sync::{Arc, Mutex, OnceLock, TryLockError, mpsc};
 
     use windows::Win32::Graphics::Direct3D12::*;
@@ -1712,6 +1786,59 @@ mod copy {
             )
         }
 
+        #[cfg(feature = "diagnostics")]
+        #[test]
+        fn prepare_probe_observes_owned_upload_reuse_but_not_failed_emit() {
+            let slot = Slot::empty();
+            let cache = Mutex::new(Cache::Available(None));
+            let mut target = Target {
+                width: 1280,
+                height: 720,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                squeeze: (1, 1),
+                hdr: None,
+                language: "en",
+            };
+            let mut prepares = 0;
+            let mut emits = 0;
+            for (number, epoch, width, prepare_ready, emitted, expected) in [
+                (1, 1, 1280, true, Some(1), PrepareProbe::Cold),
+                (1, 1, 1280, true, Some(1), PrepareProbe::Reused(2048)),
+                (1, 1, 1280, true, None, PrepareProbe::Unknown),
+                // The worker has not produced 2 yet; we record the old upload.
+                (2, 1, 1280, false, Some(1), PrepareProbe::Unknown),
+                (2, 1, 1280, true, Some(2), PrepareProbe::ContentChanged),
+                (2, 1, 1920, true, Some(2), PrepareProbe::OutputChanged),
+                (2, 2, 1920, true, Some(2), PrepareProbe::OutputChanged),
+            ] {
+                set_slot(&slot, number, epoch);
+                target.width = width;
+                assert_eq!(
+                    record_one_with(
+                        &cache,
+                        &slot,
+                        Place::Corner,
+                        target,
+                        |_| (Mode::Text, 1.0),
+                        |d, job| {
+                            prepares += 1;
+                            if prepare_ready {
+                                install_upload(d, Arc::new(job.number), job.number);
+                            }
+                            Some(())
+                        },
+                        |snapshot| {
+                            emits += 1;
+                            emitted.map(|_| *snapshot.slot)
+                        }),
+                    emitted,
+                );
+                assert_eq!(LAST_PREPARE_PROBE.take(), Some(expected));
+            }
+            assert_eq!(prepares, 5);
+            assert_eq!(emits, 7);
+        }
+
         #[test]
         fn slot_contention_keeps_drawing_previous_upload_while_visible_and_hides_on_epoch_change() {
             use std::sync::atomic::Ordering;
@@ -2158,7 +2285,11 @@ mod copy {
             let mut guard = match cache.try_lock() {
                 Ok(guard) => guard,
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => return None,
+                Err(TryLockError::WouldBlock) => {
+                    #[cfg(feature = "diagnostics")]
+                    note_prepare(PrepareProbe::Unknown);
+                    return None;
+                }
             };
             match &mut *guard {
                 Cache::Available(drawn) => {
@@ -2172,6 +2303,8 @@ mod copy {
         };
         match checkout {
             Checkout::Busy(snapshot) => {
+                #[cfg(feature = "diagnostics")]
+                note_prepare(PrepareProbe::Unknown);
                 let snapshot = snapshot?;
                 let live_epoch = slot.epoch.load(std::sync::atomic::Ordering::Acquire);
                 if !snapshot.output.matches_fallback(target, live_epoch) {
@@ -2187,6 +2320,8 @@ mod copy {
                     Err(TryLockError::WouldBlock) => None,
                 };
                 let Some(shown) = shown else {
+                    #[cfg(feature = "diagnostics")]
+                    note_prepare(PrepareProbe::Unknown);
                     let snapshot = restore.drawn.as_ref().and_then(Drawn::snapshot)?;
                     let live_epoch = slot.epoch.load(std::sync::atomic::Ordering::Acquire);
                     if !snapshot.output.matches_fallback(target, live_epoch) {
@@ -2207,17 +2342,37 @@ mod copy {
                     language: target.language,
                 };
                 let job = Job { place, number: shown.number, content: shown.content, output };
+                #[cfg(feature = "diagnostics")]
+                let probe = classify_prepare(restore.drawn.as_ref(), output, job.number);
                 let d = restore.drawn.get_or_insert_with(|| Drawn::new(output));
                 d.for_output(output);
                 if d.number != job.number {
-                    prepare(d, &job)?;
+                    if prepare(d, &job).is_none() {
+                        #[cfg(feature = "diagnostics")]
+                        note_prepare(PrepareProbe::Unknown);
+                        return None;
+                    }
                 }
                 // A hide or mode toggle during preparation must not resurrect the previous panel.
                 if slot.epoch.load(std::sync::atomic::Ordering::Acquire) != output.epoch {
+                    #[cfg(feature = "diagnostics")]
+                    note_prepare(PrepareProbe::Unknown);
                     return None;
                 }
-                let snapshot = d.snapshot()?;
-                emit(snapshot)
+                let Some(snapshot) = d.snapshot() else {
+                    #[cfg(feature = "diagnostics")]
+                    note_prepare(PrepareProbe::Unknown);
+                    return None;
+                };
+                let drawn = emit(snapshot);
+                // A worker can leave the previous upload installed while this job is pending.
+                #[cfg(feature = "diagnostics")]
+                note_prepare(if drawn.is_some() && d.number == job.number {
+                    probe
+                } else {
+                    PrepareProbe::Unknown
+                });
+                drawn
             }
         }
     }

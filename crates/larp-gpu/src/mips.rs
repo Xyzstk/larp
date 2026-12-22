@@ -3876,6 +3876,9 @@ thread_local! {
     static NOTES: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(feature = "diagnostics")]
+mod loaded_detile_probe;
+
 /// A handle for loaded texture `l`, its texture complete at once: the bytes
 /// at `l.memory` are detiled here, on the calling thread, into upload
 /// memory by the full layout of `l.desc` (the levels and places the texture
@@ -3898,6 +3901,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         // SAFETY: the title's storage read filled this range before placement.
         unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
     };
+    #[cfg(feature = "diagnostics")]
+    let observe_detile = crate::cardzones::times();
     let prefix_len = l.row_prefix_len.min(bytes.len());
     let row_prefix = (prefix_len != 0).then(|| Arc::from(&bytes[..prefix_len]));
     let range = Range {
@@ -3943,6 +3948,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
+            #[cfg(feature = "diagnostics")]
+            if observe_detile {
+                loaded_detile_probe::attempt(d.upload.is_some(), d.misplaced || missing > 0, d.done.len());
+            }
             if d.misplaced || missing > 0 {
                 premise(PLACE, || {
                     format!(
@@ -3966,12 +3975,18 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
             record.shown = Some((0, shape.clone(), hosted.clone()));
         }
-        _ => premise(PLACE, || {
-            format!(
-                "the layout library knows no console layout of loaded texture {texture:#x}'s description, or it has \
-                 no bytes: it is not uploaded"
-            )
-        }),
+        _ => {
+            #[cfg(feature = "diagnostics")]
+            if observe_detile {
+                loaded_detile_probe::not_attempted(bytes.is_empty());
+            }
+            premise(PLACE, || {
+                format!(
+                    "the layout library knows no console layout of loaded texture {texture:#x}'s description, or it has \
+                     no bytes: it is not uploaded"
+                )
+            });
+        }
     }
     let handle = with_mips(|m| {
         let handle = insert(m, record);
@@ -5948,6 +5963,15 @@ pub(crate) fn line(frames: f64) {
                 c[OUTSIDE_ARENA],
                 mb(OUTSIDE_BYTES),
                 c[NOTES_UNUSED],
+            );
+        }
+        if crate::cardzones::times()
+            && let Some([no_source, unavailable, zero_output, partial, complete, output_pieces]) =
+                loaded_detile_probe::take_nonempty()
+        {
+            tracing::debug!(
+                frames, no_source, unavailable, zero_output, partial, complete, output_pieces,
+                "loaded texture placement detile window (output pieces before queue submission)"
             );
         }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));

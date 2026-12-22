@@ -468,6 +468,10 @@ mod mock_host {
                     new_mock_fence(Some(&compute_state)),
                 ],
                 submitted: Mutex::new([0; 2]),
+                #[cfg(feature = "diagnostics")]
+                object_repeats: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
+                object_repeat_interval: AtomicU64::default(),
                 graphics_turn: GraphicsTurn::default(),
                 warm_pipeline_release: WarmPipelineRelease(None),
                 graphics_queues: Err("mock has no Vulkan queue information".into()),
