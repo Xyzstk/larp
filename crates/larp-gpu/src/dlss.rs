@@ -1810,8 +1810,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = jitter_phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1851,6 +1850,17 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             FFX_UNKNOWN_DESCTYPE
         }
     }
+}
+
+/// Halton jitter phase count for a render-to-display width ratio, matching
+/// NVIDIA DLSS Programming Guide section 3.7.1 and FidelityFX FSR2/FSR3:
+/// `ceil(8 * (display / render)^2)`, clamped to at least 1.
+fn jitter_phase_count(render: u32, display: u32) -> i32 {
+    if render == 0 || display == 0 {
+        return 1;
+    }
+    let ratio = f64::from(display) / f64::from(render);
+    (8.0 * ratio * ratio).ceil().clamp(1.0, f64::from(i32::MAX)) as i32
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -3907,6 +3917,22 @@ mod tests {
         for stated in [WRITTEN, COMPUTE_READ] {
             assert_eq!(mask(title(6), stated, Placed::No, true), MaskUse::Left, "stated {stated:#x}");
         }
+    }
+
+    #[test]
+    fn jitter_phase_count_rounds_up_per_dlss_spec() {
+        assert_eq!(super::jitter_phase_count(2560, 2560), 8);
+        // Quality 2560/1707 => 8 * 1.4997^2 = 17.993 -> 18 (not truncated to 17).
+        assert_eq!(super::jitter_phase_count(1707, 2560), 18);
+        // Ultra Quality 2560/1972 => 8 * 1.2982^2 = 13.482 -> 14 (not 13).
+        assert_eq!(super::jitter_phase_count(1972, 2560), 14);
+        // Balanced 2560/1484 => 8 * 1.725^2 = 23.80 -> 24 (not 23).
+        assert_eq!(super::jitter_phase_count(1484, 2560), 24);
+        // Performance 2560/1280 => 32.
+        assert_eq!(super::jitter_phase_count(1280, 2560), 32);
+        // Supersampling / zero guards clamp to >= 1.
+        assert_eq!(super::jitter_phase_count(8192, 1080), 1);
+        assert_eq!(super::jitter_phase_count(0, 2560), 1);
     }
 
     #[test]
