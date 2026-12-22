@@ -459,6 +459,11 @@ fn acquire_snapshot_with<T>(
 ) -> Option<Arc<T>> {
     {
         let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // A recorder may have crossed a reset before taking the lock. Selection
+        // can both reuse and retire idle pairs belonging to the new generation.
+        if generation.load(Acquire) != epoch {
+            return None;
+        }
         match select_snapshot_slot(&mut pool, grid, cap, &grid_of) {
             SnapshotSlotAction::Reuse(item) => return Some(item),
             SnapshotSlotAction::Full => {
@@ -951,6 +956,28 @@ mod tests {
         )
         .expect("snapshot copy HLSL should compile");
         assert!(!code.is_empty());
+    }
+
+    #[test]
+    fn stale_request_leaves_the_new_snapshot_pool_alone() {
+        let current = [128, 64];
+        let pool = Mutex::new(vec![Arc::new(current)]);
+        let generation = AtomicU64::new(8);
+        let stale = |grid| {
+            acquire_snapshot_with(
+                &pool,
+                &generation,
+                grid,
+                7,
+                MAX_SNAPSHOT_SLOTS,
+                |pair| *pair,
+                || panic!("a stale request must not allocate"),
+                || panic!("a stale request must not report pressure"),
+            )
+        };
+        assert!(stale(current).is_none(), "reused a post-reset pair");
+        assert!(stale([64, 32]).is_none());
+        assert_eq!(pool.lock().unwrap().len(), 1, "evicted a post-reset pair");
     }
 
     #[test]
