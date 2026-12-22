@@ -277,6 +277,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // single graphics queue. Present timing only; no pipeline's description
     // or translation follows from it.
     "LARP_FG_MIDFRAME",
+    // Whether MVFG is given the picture without the interface (`dlssfg`
+    // `mvfg_interface_on`): which picture an internal pass reads. No title
+    // pipeline's description or translation follows from it.
+    "LARP_MVFG_INTERFACE",
     // Whether the interface alone is drawn and tagged for Streamline's DLSS-G
     // (`slfg` `ui_wanted`): a texture of larp's own, beside the title's
     // pipelines, so no pipeline's description or translation follows from it.

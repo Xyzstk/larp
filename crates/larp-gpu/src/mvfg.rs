@@ -21,6 +21,8 @@
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -29,6 +31,14 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use crate::host::transition;
 
 const SOURCE: &str = include_str!("mvfg.hlsl");
+
+#[cfg(feature = "diagnostics")]
+static MIXED_PICTURE_RESETS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_mixed_picture_resets() -> u64 {
+    MIXED_PICTURE_RESETS.swap(0, Relaxed)
+}
 
 /// The most frames generated to one of the title's.
 pub(crate) const MOST: u32 = 5;
@@ -44,6 +54,208 @@ const SRVS: u32 = 6;
 /// Tables per ring. A depth pass uses the corresponding slot in the second ring so that
 /// adding one never shortens the lifetime of a generated frame's descriptors.
 const TABLES: u32 = 96;
+
+/// The tables one generation takes from the ring: [`Context::generate`] one a
+/// generated frame, and [`interface`] as many again when the picture is
+/// without the interface (`bare`).
+pub(crate) fn tables_for(outputs: usize, bare: bool) -> u32 {
+    let generated = (outputs as u32).min(MOST);
+    if bare { generated + outputs as u32 } else { generated }
+}
+
+/// What one presented frame generates with, by the tables free in the ring:
+/// the picture without the interface and both passes, the title's picture and
+/// generation only, or nothing (the ring is full).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pick {
+    Bare(u32),
+    Kept(u32),
+    Full,
+}
+
+impl Pick {
+    /// The tables the frame takes.
+    pub(crate) fn tables(self) -> u32 {
+        match self {
+            Pick::Bare(n) | Pick::Kept(n) => n,
+            Pick::Full => 0,
+        }
+    }
+
+    /// Whether the frame takes the picture without the interface.
+    pub(crate) fn bare(self) -> bool {
+        matches!(self, Pick::Bare(_))
+    }
+}
+
+/// Whether the next generation restarts its history, as the presenter decides it:
+/// after a frame shown without generated ones (`anew`: the ring was full, the list
+/// did not run, the generator stepped aside), when the title resets, or with no
+/// frame before (`has_earlier`).
+pub(crate) fn starts_anew(anew: bool, title_reset: bool, has_earlier: bool) -> bool {
+    anew || title_reset || !has_earlier
+}
+
+/// What a frame shown without generated ones (a full ring, a list that did not
+/// run, the generator stepping aside) leaves the presenter: the next generation
+/// restarts (`anew`) and has no frame before it (`earlier`). [`starts_anew`] reads
+/// both back.
+pub(crate) fn skipped<T>(anew: &mut bool, earlier: &mut Option<T>) {
+    *anew = true;
+    *earlier = None;
+}
+
+/// [`Pick`] for `outputs` generated frames beside `in_use` tables, with a
+/// picture without the interface at hand or not (`bare_ready`).
+pub(crate) fn pick(in_use: u32, outputs: usize, bare_ready: bool) -> Pick {
+    let both = tables_for(outputs, true);
+    if bare_ready && Ledger::fits(in_use, both) {
+        return Pick::Bare(both);
+    }
+    let generation = tables_for(outputs, false);
+    if Ledger::fits(in_use, generation) { Pick::Kept(generation) } else { Pick::Full }
+}
+
+/// The ring's tables still named by lists that have not finished, each
+/// under the fence value signalled behind its list. The ring hands out
+/// tables in order and wraps after [`TABLES`], onto the oldest: a list
+/// takes tables only when they fit beside those still held, so a table is
+/// never rewritten while a list that reads it can still run. Rewriting a
+/// descriptor a pending list reads redirects that list's reads and writes;
+/// keeping the resource alive does not protect the descriptor.
+pub(crate) struct Ledger {
+    held: std::collections::VecDeque<(u64, u32)>,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        // A held entry always reserves at least one table, so at most TABLES
+        // entries can be outstanding. Allocate once, not while presenting.
+        Self {
+            held: std::collections::VecDeque::with_capacity(TABLES as usize),
+        }
+    }
+}
+
+impl Ledger {
+    /// The tables still held once lists up to `finished` have run.
+    pub(crate) fn in_use(&mut self, finished: u64) -> u32 {
+        self.held.retain(|&(value, _)| value > finished);
+        self.held.iter().map(|&(_, n)| n).sum()
+    }
+
+    /// Whether `wanted` tables fit beside `in_use`.
+    pub(crate) fn fits(in_use: u32, wanted: u32) -> bool {
+        in_use.saturating_add(wanted) <= TABLES
+    }
+
+    /// `tables` taken by the list signalled with `value`.
+    pub(crate) fn hold(&mut self, value: u64, tables: u32) {
+        if tables > 0 {
+            self.held.push_back((value, tables));
+        }
+    }
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::*;
+
+    /// The ring's slots a reservation of `n` from `next` takes.
+    fn span(next: u32, n: u32) -> Vec<u32> {
+        (0..n).map(|k| (next + k) % TABLES).collect()
+    }
+
+    #[test]
+    fn five_outputs_with_completion_stalled_never_rewrite_a_pending_table() {
+        let mut ledger = Ledger::default();
+        let mut next = 0u32;
+        // Tables of lists not yet finished, by their fence value.
+        let mut pending: Vec<(u64, Vec<u32>)> = Vec::new();
+        let mut admitted = Vec::new();
+        for frame in 1..=12u64 {
+            let in_use = ledger.in_use(0);
+            // As the presenter does: the picture without the interface when
+            // both passes fit, the title's picture when only generation does,
+            // else no generation this frame.
+            let wanted = [tables_for(5, true), tables_for(5, false)].into_iter().find(|&n| Ledger::fits(in_use, n));
+            let Some(n) = wanted else {
+                admitted.push((frame, 0));
+                continue;
+            };
+            let taken = span(next, n);
+            for (value, theirs) in &pending {
+                assert!(taken.iter().all(|t| !theirs.contains(t)), "frame {frame} rewrote tables of pending list {value}");
+            }
+            next += n;
+            ledger.hold(frame, n);
+            pending.push((frame, taken));
+            admitted.push((frame, n));
+        }
+        // Nine whole frames fit in 96 tables, the tenth only without the
+        // interface pass, and then nothing until a list finishes.
+        assert_eq!(admitted[..9].iter().map(|&(_, n)| n).sum::<u32>(), 90);
+        assert_eq!(admitted[9], (10, 5));
+        assert_eq!(admitted[10], (11, 0));
+        assert_eq!(admitted[11], (12, 0));
+
+        // List 1 finishes: its ten tables are free, and are the next taken.
+        let in_use = ledger.in_use(1);
+        assert_eq!(in_use, 85);
+        pending.retain(|(value, _)| *value > 1);
+        assert!(Ledger::fits(in_use, tables_for(5, true)));
+        let taken = span(next, tables_for(5, true));
+        for (value, theirs) in &pending {
+            assert!(taken.iter().all(|t| !theirs.contains(t)), "reuse after list 1 hit pending list {value}");
+        }
+    }
+
+    #[test]
+    fn tables_for_counts_both_passes() {
+        assert_eq!(tables_for(5, false), 5);
+        assert_eq!(tables_for(5, true), 10);
+        assert_eq!(tables_for(1, true), 2);
+        assert_eq!(tables_for(0, true), 0);
+        assert_eq!(tables_for(7, false), MOST);
+    }
+
+    #[test]
+    fn ledger_preallocates_all_possible_outstanding_reservations() {
+        let mut ledger = Ledger::default();
+        let capacity = ledger.held.capacity();
+        assert!(capacity >= TABLES as usize);
+
+        for value in 1..=TABLES as u64 {
+            assert!(Ledger::fits(ledger.in_use(0), 1));
+            ledger.hold(value, 1);
+        }
+
+        assert_eq!(
+            ledger.held.capacity(),
+            capacity,
+            "holding a frame must not grow the queue"
+        );
+        assert_eq!(ledger.in_use(0), TABLES);
+    }
+
+    #[test]
+    fn interface_reservation_can_fall_back_without_blocking_generation() {
+        let in_use = 90;
+        assert!(!Ledger::fits(in_use, tables_for(5, true)));
+        assert!(Ledger::fits(in_use, tables_for(5, false)));
+        assert!(!Ledger::fits(96, tables_for(5, false)));
+    }
+
+    #[test]
+    fn a_list_that_took_no_table_holds_none() {
+        let mut ledger = Ledger::default();
+        ledger.hold(3, 0);
+        assert_eq!(ledger.in_use(0), 0);
+        ledger.hold(4, 6);
+        assert_eq!(ledger.in_use(3), 6);
+        assert_eq!(ledger.in_use(4), 0);
+    }
+}
 
 /// The constants' 32-bit values (`Constants` in the shader).
 const CONSTANTS: u32 = 16;
@@ -151,6 +363,9 @@ pub(crate) struct Frame<'a> {
     pub planes: [f32; 2],
     pub depth_inverted: bool,
     pub reset: bool,
+    /// `picture` is without the interface (`crate::hudless`), which is put
+    /// back over the generated frames ([`interface`]).
+    pub bare: bool,
 }
 
 /// The root signatures, the pipelines and the heap, made once for the run.
@@ -330,16 +545,42 @@ struct History<T = ID3D12Resource> {
     render: [u32; 2],
     vectors_scale: [f32; 2],
     valid: bool,
+    /// `picture` was without the interface ([`Frame::bare`]).
+    bare: bool,
 }
 
 impl<T> History<T> {
+    /// Whether a frame whose picture is `bare` or not would be generated
+    /// between two pictures of which one has the interface and the other
+    /// not: the interface would move in it, half there, so that frame
+    /// shows the newer picture as a reset does.
+    fn mixes_pictures(&self, bare: bool) -> bool {
+        self.valid && self.bare != bare
+    }
+
+    /// The frame just generated is the history for the next one.
+    fn recorded(&mut self, render: [u32; 2], vectors_scale: [f32; 2], bare: bool) {
+        self.render = render;
+        self.vectors_scale = vectors_scale;
+        self.valid = true;
+        self.bare = bare;
+    }
+
+    /// Readies the copies of the frame before for a frame whose picture is
+    /// `bare` or not. Returns the copies it replaced, whether the frame shows
+    /// the newer picture instead of interpolating (no valid history, a
+    /// `reset`, or a picture of the other kind than the history's: see
+    /// [`History::mixes_pictures`]), and whether that last case applied.
     fn prepare_inputs(
         &mut self,
         [depth, vectors]: [D3D12_RESOURCE_DESC; 2],
         reset: bool,
+        bare: bool,
         describe: impl Fn(&T) -> D3D12_RESOURCE_DESC,
         mut make: impl FnMut(&D3D12_RESOURCE_DESC, &str) -> Result<T, String>,
-    ) -> Result<(Option<[T; 2]>, bool), String> {
+    ) -> Result<(Option<[T; 2]>, bool, bool), String> {
+        // Read before the copies are replaced, which invalidates the history.
+        let mixed = self.mixes_pictures(bare);
         let like = |mut d: D3D12_RESOURCE_DESC| {
             d.Alignment = 0;
             d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -366,7 +607,7 @@ impl<T> History<T> {
             )
         };
         // A reset skips reading the previous frame, but still copies both inputs for the next one.
-        Ok((replaced, !self.valid || reset))
+        Ok((replaced, !self.valid || reset || mixed, mixed))
     }
 
     fn replace_inputs(&mut self, depth: T, vectors: T) -> Option<[T; 2]> {
@@ -388,6 +629,7 @@ fn replaced_inputs_live_until_the_list_retires() {
         render: [1280, 720],
         vectors_scale: [1.0; 2],
         valid: true,
+        bare: false,
     };
     let retired = history.replace_inputs(Arc::new(3), Arc::new(4));
     assert!(!history.valid);
@@ -395,6 +637,27 @@ fn replaced_inputs_live_until_the_list_retires() {
     drop(retired);
     assert!(old.iter().all(|r| r.upgrade().is_none()));
     assert_eq!(history.inputs.map(|pair| pair.map(|r| *r)), Some([3, 4]));
+}
+
+#[cfg(test)]
+#[test]
+fn a_frame_between_a_picture_with_the_interface_and_one_without_is_not_generated() {
+    let mut history = History {
+        picture: (),
+        inputs: None,
+        render: [1, 1],
+        vectors_scale: [1.0; 2],
+        valid: true,
+        bare: true,
+    };
+    assert!(!history.mixes_pictures(true));
+    assert!(history.mixes_pictures(false));
+    history.bare = false;
+    assert!(!history.mixes_pictures(false));
+    assert!(history.mixes_pictures(true));
+    // Nothing to mix with before a first picture, or after a reset of the history.
+    history.valid = false;
+    assert!(!history.mixes_pictures(true));
 }
 
 #[cfg(test)]
@@ -417,7 +680,112 @@ mod history_tests {
             render: GRID,
             vectors_scale: [1.0; 2],
             valid: true,
+            bare: false,
         }
+    }
+
+    /// One presented frame of [`run`]: whether a picture without the interface is
+    /// offered, whether our list runs, and the fence value finished by then.
+    #[derive(Clone, Copy)]
+    struct Step {
+        offer_bare: bool,
+        ran: bool,
+        finished: u64,
+    }
+
+    fn steps(offer_bare: bool, fences: &[u64]) -> Vec<Step> {
+        fences.iter().map(|&finished| Step { offer_bare, ran: true, finished }).collect()
+    }
+
+    /// What [`run`] saw at one frame: the tables in use before it was admitted,
+    /// and what was shown: `None` for the kept frame alone, else whether the
+    /// picture was bare and whether generation restarted its history (`show_b`).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Seen {
+        in_use: u32,
+        shown: Option<(bool, bool)>,
+    }
+
+    /// The presenter's MVFG path over a run of frames, on the CPU: [`pick`] by the
+    /// ring's free tables, the presenter's restart decision ([`starts_anew`]) and
+    /// [`Context::generate`]'s history steps. A full ring, or a list that did not
+    /// run, shows the kept frame, holds nothing and sets `anew`, as the presenter.
+    fn run(frames: &[Step]) -> Vec<Seen> {
+        let mut ledger = Ledger::default();
+        let mut history: History<Arc<D3D12_RESOURCE_DESC>> = History {
+            picture: Arc::new(texture_desc(GRID, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE)),
+            inputs: None,
+            render: GRID,
+            vectors_scale: [1.0; 2],
+            valid: false,
+            bare: false,
+        };
+        let (mut anew, mut earlier) = (true, None::<()>);
+        let mut seen = Vec::new();
+        for (frame, step) in (1u64..).zip(frames) {
+            let in_use = ledger.in_use(step.finished);
+            let pick = pick(in_use, 5, step.offer_bare);
+            if pick == Pick::Full || !step.ran {
+                skipped(&mut anew, &mut earlier);
+                seen.push(Seen { in_use, shown: None });
+                continue;
+            }
+            let reset = starts_anew(anew, false, earlier.is_some());
+            let bare = pick.bare();
+            let (_, show_b, _) = history.prepare_inputs(inputs(1), reset, bare, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+            history.recorded(GRID, [1.0; 2], bare);
+            (anew, earlier) = (false, Some(()));
+            ledger.hold(frame, pick.tables());
+            seen.push(Seen { in_use, shown: Some((bare, show_b)) });
+        }
+        seen
+    }
+
+    #[test]
+    fn mixed_pictures_never_blend_across_a_change_either_way() {
+        // Completion stalled for ten frames: nine fit with the interface pass,
+        // the tenth only without it. Then list 1 finishes and the eleventh is
+        // bare again.
+        let seen = run(&steps(true, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2]));
+        let shown: Vec<_> = seen.iter().map(|s| s.shown.unwrap()).collect();
+        let bare: Vec<_> = shown.iter().map(|s| s.0).collect();
+        assert_eq!(bare, [true, true, true, true, true, true, true, true, true, false, true, true]);
+        // The first frame has no history; frame 10 (bare to the title's picture)
+        // and frame 11 (back) restart it; none between pictures of a kind does.
+        let restarted: Vec<_> = shown.iter().map(|s| s.1).collect();
+        assert_eq!(restarted, [true, false, false, false, false, false, false, false, false, true, true, false]);
+        let in_use: Vec<_> = seen.iter().map(|s| s.in_use).collect();
+        assert_eq!(in_use, [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 85, 85]);
+    }
+
+    /// Only the title's picture on offer, so the picture type is the same on both
+    /// sides of exhaustion and only the full-ring restart can reset the history.
+    #[test]
+    fn a_full_ring_shows_the_kept_frame_and_restarts_history() {
+        // Nineteen five-table frames fill 95 of 96 tables; frames 20 and 21 find no
+        // room; list 1 finishing admits frame 22, and list 2 frame 23.
+        let mut fences = vec![0; 21];
+        fences.extend([1, 2]);
+        let seen = run(&steps(false, &fences));
+        assert!(seen[..19].iter().all(|s| s.shown.is_some_and(|(bare, _)| !bare)));
+        assert_eq!(seen[0].shown, Some((false, true)));
+        assert!(seen[1..19].iter().all(|s| s.shown == Some((false, false))));
+        let in_use: Vec<_> = seen[18..].iter().map(|s| s.in_use).collect();
+        assert_eq!(in_use, [90, 95, 95, 90, 90], "frames 19 to 23");
+        assert_eq!(&seen[19..21].iter().map(|s| s.shown).collect::<Vec<_>>(), &[None, None]);
+        assert_eq!(seen[21].shown, Some((false, true)), "the first frame after the full ring restarts");
+        assert_eq!(seen[22].shown, Some((false, false)), "and the next interpolates");
+    }
+
+    /// A list that did not run holds no tables, and the next generation restarts.
+    #[test]
+    fn a_list_that_did_not_run_holds_nothing_and_restarts_history() {
+        let mut frames = steps(false, &[0, 0, 0, 0]);
+        frames[1].ran = false;
+        let seen = run(&frames);
+        let in_use: Vec<_> = seen.iter().map(|s| s.in_use).collect();
+        assert_eq!(in_use, [0, 5, 5, 10]);
+        assert_eq!(seen.iter().map(|s| s.shown).collect::<Vec<_>>(), [Some((false, true)), None, Some((false, true)), Some((false, false))]);
     }
 
     fn transition_to(old_mips: u16, new_mips: u16, reset: bool) {
@@ -428,7 +796,7 @@ mod history_tests {
             // Scaling the active depth rectangle to the unchanged motion grid produces a one-mip UAV.
             sources[0] = texture_desc(GRID, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         }
-        let (retired, show_b) = history.prepare_inputs(sources, reset, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+        let (retired, show_b, _) = history.prepare_inputs(sources, reset, false, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
         let copies = history.inputs.as_ref().unwrap();
         assert_eq!((sources[0].MipLevels, copies[0].MipLevels), (new_mips, new_mips));
         assert_eq!(*copies[1], sources[1]);
@@ -478,7 +846,7 @@ mod history_tests {
             D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..vectors },
         ] {
             let mut history = previous(1);
-            let (retired, show_b) = history.prepare_inputs([depth, source], false, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+            let (retired, show_b, _) = history.prepare_inputs([depth, source], false, false, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
             assert!(retired.is_some() && show_b);
             assert_eq!(*history.inputs.unwrap()[1], source);
         }
@@ -489,7 +857,7 @@ mod history_tests {
         let mut history = previous(2);
         let old = history.inputs.clone().unwrap();
         let mut allocations = 0;
-        let result = history.prepare_inputs(inputs(1), true, |r| **r, |d, _| {
+        let result = history.prepare_inputs(inputs(1), true, false, |r| **r, |d, _| {
             allocations += 1;
             if allocations == 2 { Err("allocation failed".into()) } else { Ok(Arc::new(*d)) }
         });
@@ -645,6 +1013,7 @@ impl Context {
                 render: [0, 0],
                 vectors_scale: [0.0, 0.0],
                 valid: false,
+                bare: false,
             }),
             base_memory: memory,
         })
@@ -690,12 +1059,17 @@ impl Context {
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the frame and context keep the resources alive throughout generation.
         let describe = |r: &ID3D12Resource| unsafe { r.GetDesc() };
-        let (replaced, show_b) = history.prepare_inputs(
+        let (replaced, show_b, _mixed) = history.prepare_inputs(
             [describe(depth), describe(f.vectors)],
             f.reset,
+            f.bare,
             describe,
             |desc, what| make_resource(desc, HISTORY_REST, what),
         )?;
+        #[cfg(feature = "diagnostics")]
+        if _mixed {
+            MIXED_PICTURE_RESETS.fetch_add(1, Relaxed);
+        }
         let Some([depth_a, vectors_a]) = history.inputs.as_ref() else {
             return Err("no copies of the frame before".to_owned());
         };
@@ -864,9 +1238,7 @@ impl Context {
             copy(depth, depth_a);
             copy(f.vectors, vectors_a);
         }
-        history.render = f.render;
-        history.vectors_scale = f.vectors_scale;
-        history.valid = true;
+        history.recorded(f.render, f.vectors_scale, f.bare);
         Ok(replaced)
     }
 }
