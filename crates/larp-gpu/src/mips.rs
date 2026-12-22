@@ -4531,15 +4531,24 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
+pub(crate) fn sent(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    // Submission has already put these uploads on the queue. Mark the
+    // batch synchronously under one handle lock, in original order.
+    with_mips(|m| mark_sent(m, handles));
+}
+
+fn mark_sent(m: &mut Mips, handles: &[u64]) {
+    for &handle in handles {
         if let Ok(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
         {
             l.unsent = None;
             l.sent = true;
         }
-    });
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -5553,8 +5562,8 @@ mod upload_image_tests {
         assert_eq!(place_detile_part(u64::MAX - 10, &mut align_overflow, 32, 8_064), None);
     }
 
-    fn insert_synthetic_loaded(prefix: &[u8]) -> u64 {
-        let record = Record {
+    fn synthetic_loaded_record(prefix: &[u8]) -> Record {
+        Record {
             range: Range {
                 kind: Kind::Whole,
                 texinfo: 0,
@@ -5587,8 +5596,63 @@ mod upload_image_tests {
                 unsent: None,
                 sent: false,
             })),
+        }
+    }
+
+    fn insert_synthetic_loaded(prefix: &[u8]) -> u64 {
+        with_mips(|m| insert(m, synthetic_loaded_record(prefix)))
+    }
+
+    #[test]
+    fn sent_batch_marks_only_live_loaded_generations_and_releases_upload_once() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut m = Mips::default();
+        let pending = || {
+            let (buffer, refs) = crate::pieces::test_support::counted_resource();
+            let mut r = synthetic_loaded_record(&[1, 2, 3, 4]);
+            r.loaded.as_mut().unwrap().unsent = Some(Unsent {
+                buffer,
+                base: std::ptr::null(),
+                copies: Vec::new(),
+                _pin: None,
+            });
+            (r, refs)
         };
-        with_mips(|m| insert(m, record))
+        let (first, first_refs) = pending();
+        let first = insert(&mut m, first);
+        let (second, second_refs) = pending();
+        let second = insert(&mut m, second);
+        let (reused, reused_refs) = pending();
+        let old = insert(&mut m, reused);
+        let (at, generation) = parts(old).unwrap();
+        m.slots[at as usize].generation = generation + 1;
+        let current = handle_of(at, generation + 1);
+        let mut ordinary = synthetic_loaded_record(&[]);
+        ordinary.loaded = None;
+        let ordinary = insert(&mut m, ordinary);
+
+        mark_sent(&mut m, &[]);
+        for refs in [first_refs, second_refs, reused_refs] {
+            assert_eq!(refs.load(Relaxed), 1);
+        }
+        mark_sent(&mut m, &[ordinary, 0, first, old, second, first]);
+        for handle in [first, second] {
+            let loading = record(&mut m, handle).unwrap().loaded.as_ref().unwrap();
+            assert!(loading.sent);
+            assert!(loading.unsent.is_none());
+        }
+        assert_eq!(first_refs.load(Relaxed), 0);
+        assert_eq!(second_refs.load(Relaxed), 0);
+        assert!(record(&mut m, ordinary).unwrap().loaded.is_none());
+        assert_eq!(reused_refs.load(Relaxed), 1);
+        let loading = record(&mut m, current).unwrap().loaded.as_ref().unwrap();
+        assert!(!loading.sent);
+        assert!(loading.unsent.is_some());
+
+        mark_sent(&mut m, &[current, current]);
+        assert!(record(&mut m, current).unwrap().loaded.as_ref().unwrap().sent);
+        assert_eq!(reused_refs.load(Relaxed), 0);
     }
 
     #[test]

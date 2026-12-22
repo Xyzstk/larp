@@ -963,9 +963,7 @@ impl PreSend {
         if let Some(small) = pre.list {
             keep_small(number, small, pre.held);
         }
-        for handle in pre.handles {
-            crate::mips::sent(handle);
-        }
+        crate::mips::sent(&pre.handles);
     }
 }
 
@@ -9953,11 +9951,15 @@ fn append_excess<T>(dst: &mut Vec<T>, excess: SpareExcess<T>) {
 /// off-lock on both normal return and unwind.
 ///
 /// The accumulator itself performs no heap allocations when no buffers are
-/// evicted or rejected.
+/// evicted or rejected and no card range metadata needs retirement.
 #[must_use = "drop evicted bind buffers after releasing outer locks"]
 pub(crate) struct RecycledBindBuffers<R = ID3D12Resource> {
     consts: Vec<R>,
     indirect: Vec<std::sync::Arc<R>>,
+    // The last submission's card range metadata, retired with the list.
+    // Keep ownership here until the caller has released its outer locks.
+    card_resources: Vec<R>,
+    card_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
 }
 
 impl<R> Default for RecycledBindBuffers<R> {
@@ -9965,6 +9967,8 @@ impl<R> Default for RecycledBindBuffers<R> {
         Self {
             consts: Vec::new(),
             indirect: Vec::new(),
+            card_resources: Vec::new(),
+            card_shadows: Vec::new(),
         }
     }
 }
@@ -9980,12 +9984,12 @@ impl<R> RecycledBindBuffers<R> {
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.consts.is_empty() && self.indirect.is_empty()
+        self.consts.is_empty() && self.indirect.is_empty() && self.card_resources.is_empty() && self.card_shadows.is_empty()
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.consts.len() + self.indirect.len()
+        self.consts.len() + self.indirect.len() + self.card_resources.len() + self.card_shadows.len()
     }
 }
 
@@ -21244,6 +21248,38 @@ impl HostList {
         }
     }
 
+    /// Retire the submission's last range metadata, including a discarded
+    /// unsubmitted recording. No range survives the whole-list clear.
+    /// The caller already proved the last submission finished, or that
+    /// this recording was never submitted. Do not drop COM or Shadow
+    /// owners under these locks or any outer list/submission lock.
+    fn collect_card_ranges(&self, evicted: &mut RecycledBindBuffers) {
+        {
+            let mut declared = self.card_declared.lock().unwrap_or_else(|e| e.into_inner());
+            evicted.card_shadows.reserve(declared.len());
+            for (shadow, _, _) in declared.drain(..) {
+                evicted.card_shadows.push(shadow);
+            }
+        }
+        {
+            let mut closed = self.card_closed.lock().unwrap_or_else(|e| e.into_inner());
+            evicted.card_shadows.reserve(closed.len().saturating_mul(2));
+            for (shadow, _, _, from) in closed.drain(..) {
+                evicted.card_shadows.push(shadow);
+                evicted.card_shadows.push(from);
+            }
+        }
+        {
+            let mut fills = self.card_fills.lock().unwrap_or_else(|e| e.into_inner());
+            evicted.card_shadows.reserve(fills.len());
+            evicted.card_resources.reserve(fills.len());
+            for (resource, _, shadow, _, _) in fills.drain(..) {
+                evicted.card_resources.push(resource);
+                evicted.card_shadows.push(shadow);
+            }
+        }
+    }
+
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self, evicted: &mut RecycledBindBuffers) {
@@ -21266,6 +21302,7 @@ impl HostList {
         self.zones.reset();
         self.keep_behind(None);
         self.recording().clear();
+        self.collect_card_ranges(evicted);
         self.has_incoming_reads.store(false, Ordering::Relaxed);
         self.has_away.store(false, Ordering::Relaxed);
         self.compute_fallback.store(false, Ordering::Relaxed);
@@ -37271,4 +37308,67 @@ fn wave_override(
             max
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an isolated D3D12 device and buffer registry"]
+fn recycled_host_retires_card_ranges_with_off_lock_owners() {
+    let device = host().expect("a D3D12 device");
+    let bytes = [0u8; 512];
+    let base = bytes.as_ptr() as usize;
+    crate::shadow::register(base, base as u64, bytes.len() as u64);
+    let shadow = crate::shadow::find(base as u64, 64).expect("registered shadow");
+    // Model an independent owner (e.g. another list or a retirement
+    // record); releasing this list must not affect its Arc.
+    let independent = shadow.clone();
+    for submitted in [false, true] {
+        let list = device.new_list().unwrap();
+        list.close();
+        if submitted {
+            // The synchronous execution path has returned before retirement.
+            // Recreate final submission metadata below because prelude
+            // preparation may clear its previous entries.
+            device.execute(&[&list]);
+        }
+        let baseline = std::sync::Arc::strong_count(&shadow);
+        let resource = device.read_back_buffer(crate::hostmem::Pool::Diagnostics, 256).unwrap();
+        list.card_declared.lock().unwrap().push((shadow.clone(), base, 16));
+        list.card_closed.lock().unwrap().push((shadow.clone(), base, 16, shadow.clone()));
+        list.card_fills.lock().unwrap().push((resource, 0, shadow.clone(), 0, 16));
+        let capacities = (
+            list.card_declared.lock().unwrap().capacity(),
+            list.card_closed.lock().unwrap().capacity(),
+            list.card_fills.lock().unwrap().capacity(),
+        );
+        assert_eq!(std::sync::Arc::strong_count(&shadow), baseline + 4);
+        let mut evicted = RecycledBindBuffers::default();
+        list.release_collecting(&mut evicted);
+        assert!(list.released());
+        assert!(list.card_declared.lock().unwrap().is_empty());
+        assert!(list.card_closed.lock().unwrap().is_empty());
+        assert!(list.card_fills.lock().unwrap().is_empty());
+        assert_eq!(
+            (list.card_declared.lock().unwrap().capacity(),
+             list.card_closed.lock().unwrap().capacity(),
+             list.card_fills.lock().unwrap().capacity()),
+            capacities,
+        );
+        assert_eq!(evicted.card_shadows.len(), 4);
+        assert_eq!(evicted.card_resources.len(), 1);
+        // No final reference was released under list/vector locks.
+        assert_eq!(std::sync::Arc::strong_count(&shadow), baseline + 4);
+        drop(evicted);
+        assert_eq!(std::sync::Arc::strong_count(&shadow), baseline);
+        assert!(std::sync::Arc::ptr_eq(&independent, &shadow));
+        list.open();
+        assert!(list.card_declared.lock().unwrap().is_empty());
+        assert!(list.card_closed.lock().unwrap().is_empty());
+        assert!(list.card_fills.lock().unwrap().is_empty());
+        list.close();
+        list.release();
+    }
+    drop(independent);
+    drop(shadow);
+    crate::shadow::unregister(base, base as u64);
 }

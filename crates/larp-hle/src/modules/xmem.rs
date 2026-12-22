@@ -1538,6 +1538,28 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+/// A disjoint view map can overlap a positive half-open range only if its
+/// final start below the exclusive end reaches past the base. Count every
+/// owned view (including pending rollback); uncertain inputs keep the normal
+/// remapping path. No mapping/publication changes occur for a confirmed empty
+/// clear. The caller holds the physical table lock across this decision.
+/// Adapted from Vodka d494eb0d5ba5cdc3d08b133d662d0ebb1fbc7940 (GPL-3.0).
+fn clear_has_no_view<V>(
+    views: &BTreeMap<usize, V>,
+    base: usize,
+    end: usize,
+    len: impl FnOnce(&V) -> usize,
+) -> bool {
+    if base == 0 || !base.is_multiple_of(PAGE) || !end.is_multiple_of(PAGE) || end <= base {
+        return false;
+    }
+    views.range(..end).next_back().is_none_or(|(&at, view)| {
+        let size = len(view);
+        size != 0 && at.is_multiple_of(PAGE) && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|past| past <= base)
+    })
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1553,6 +1575,12 @@ pub extern "system" fn XMemMapPhysicalPages(
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
+    // The existing lock also serializes insertion and failed-view rollback.
+    // If no owned view intersects, unmap would do no work and notify nothing.
+    // Keep diagnostics count_change above, and all actual remaps below.
+    if pages.is_null() && clear_has_no_view(&physical.views, base, end, |view| view.len) {
+        return address;
+    }
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
@@ -3370,6 +3398,32 @@ mod tests {
         });
         let after = SCATTER_SHOWN.with(|scratch| scratch.borrow().capacity());
         assert_eq!(after, before, "large requests use temporary storage");
+    }
+
+    #[test]
+    fn empty_clear_uses_all_owned_views_and_fails_closed() {
+        // Pure table fixture: no OS allocation, mapping or external memory access.
+        let mut views = BTreeMap::from([(3 * PAGE, (3 * PAGE, true)), (9 * PAGE, (PAGE, false))]);
+        let no_view = |views: &BTreeMap<usize, (usize, bool)>, base, end| {
+            clear_has_no_view(views, base, end, |v| v.0)
+        };
+        for page in 1..=12 {
+            for count in 1..=10 {
+                let intersects = (page..page + count).any(|p| (3..6).contains(&p) || p == 9);
+                assert_eq!(no_view(&views, page * PAGE, (page + count) * PAGE), !intersects);
+            }
+        }
+        // Uncertain requests, zero-length ranges, and malformed view metadata
+        // fall through to the pre-existing validated path.
+        assert!(!no_view(&views, 0, PAGE));
+        assert!(!no_view(&views, PAGE + 1, 2 * PAGE));
+        assert!(!no_view(&views, PAGE, 2 * PAGE + 1));
+        assert!(!no_view(&views, PAGE, PAGE));
+        assert!(!no_view(&views, 2 * PAGE, PAGE));
+        for size in [0, PAGE - 1, usize::MAX - (PAGE - 1)] {
+            views.insert(12 * PAGE, (size, false));
+            assert!(!no_view(&views, 14 * PAGE, 15 * PAGE));
+        }
     }
 
     #[test]

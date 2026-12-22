@@ -408,6 +408,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FAST_HEAP_TABLES",
     // Telemetry counters and periodic diagnostics (`shadow`, `sessionwatch`).
     "LARP_OWNED_COPY_STATS",
+    "LARP_OWNED_SLAB_SMALL_BINS",
     "LARP_SESSION_WATCH",
     // WDDM residency priority tagging (`residency`): only selects priority
     // tiers on existing allocations; resource and PSO descriptions stay equal.
@@ -1562,6 +1563,8 @@ mod tests {
             ("LARP_FAST_HEAP_TABLES", "1"),
             ("LARP_OWNED_COPY_STATS", "0"),
             ("LARP_OWNED_COPY_STATS", "1"),
+             ("LARP_OWNED_SLAB_SMALL_BINS", "0"),
+             ("LARP_OWNED_SLAB_SMALL_BINS", "1"),
             ("LARP_SESSION_WATCH", "0"),
             ("LARP_SESSION_WATCH", "1"),
             ("LARP_RESIDENCY_PRIORITY", "0"),
@@ -1590,6 +1593,7 @@ mod tests {
         for longer in [
             "LARP_KEEP_COMPUTE_2",
             "LARP_OPT_COPY_BATCH_2",
+             "LARP_OWNED_SLAB_SMALL_BINS_EXTRA",
             "LARP_OPT_DRAW_BIND_2",
             "LARP_SESSION_WATCH_2",
             "LARP_SKIP_INTRO_2",

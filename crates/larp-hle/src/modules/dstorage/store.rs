@@ -235,13 +235,22 @@ fn fail_open_with(store: &Store, state: &AtomicU8, writing: &AtomicBool) {
 /// Returns `false` (dropping `entry` immediately) once `stop_writing_with`
 /// has disabled writes.
 fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Kept) -> bool {
+    enqueue_entry_with_wake(store, writing, entry, || store.wake.notify_one())
+}
+
+fn enqueue_entry_with_wake(store: &Store, writing: &AtomicBool, entry: Kept, wake: impl FnOnce()) -> bool {
     let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
     if !writing.load(Acquire) {
         return false;
     }
+    // The single writer waits only while this same mutex's queue is empty.
+    // Once there is work, another push cannot make it start sooner.
+    let was_empty = queue.is_empty();
     queue.push_back(entry);
     drop(queue);
-    store.wake.notify_one();
+    if was_empty {
+        wake();
+    }
     true
 }
 
@@ -1612,6 +1621,64 @@ mod tests {
         let pending = store.pending.lock().unwrap();
         assert!(pending.keys.is_empty());
         assert_eq!(pending.bytes, 0);
+    }
+
+    #[test]
+    fn writer_is_woken_only_when_backlog_becomes_nonempty() {
+        let store = Store::new(Path::new(""), 64 << 20);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("stream");
+        let wakes = std::cell::Cell::new(0);
+        let enqueue = |offset| {
+            let entry = pending_entry(&store, &file, offset, b"bytes");
+            enqueue_entry_with_wake(&store, &writing, entry, || {
+                assert!(store.queue.try_lock().is_ok(), "notification outside queue lock");
+                wakes.set(wakes.get() + 1);
+            })
+        };
+        assert!(enqueue(0));
+        assert_eq!(wakes.get(), 1);
+        assert!(enqueue(1));
+        assert_eq!(wakes.get(), 1);
+        let first = store.queue.lock().unwrap().pop_front().unwrap();
+        drop(first);
+        assert!(enqueue(2));
+        assert_eq!(wakes.get(), 1);
+        let consumed = std::mem::take(&mut *store.queue.lock().unwrap());
+        drop(consumed);
+        assert!(enqueue(3));
+        assert_eq!(wakes.get(), 2);
+        stop_writing_with(&store, &writing);
+        assert!(!enqueue(4));
+        assert_eq!(wakes.get(), 2);
+        assert!(store.queue.lock().unwrap().is_empty());
+        assert_drained(&store);
+    }
+
+    #[test]
+    fn first_entry_wakes_an_actual_waiting_writer() {
+        let store = Store::new(Path::new(""), 64 << 20);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("stream");
+        let (ready, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let consumer = scope.spawn(|| {
+                let queue = store.queue.lock().unwrap();
+                assert!(queue.is_empty());
+                ready.send(()).unwrap();
+                let (mut queue, time) = store.wake.wait_timeout_while(
+                    queue, std::time::Duration::from_secs(10), |q| q.is_empty(),
+                ).unwrap();
+                assert!(!time.timed_out(), "writer did not observe the notification");
+                let got = queue.pop_front().expect("empty-to-nonempty notification");
+                drop(queue);
+                drop(got);
+            });
+            waiting.recv().unwrap();
+            assert!(enqueue_entry(&store, &writing, pending_entry(&store, &file, 0, b"one")));
+            consumer.join().unwrap();
+        });
+        assert_drained(&store);
     }
 
     #[test]

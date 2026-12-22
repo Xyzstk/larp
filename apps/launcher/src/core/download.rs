@@ -77,6 +77,25 @@ pub fn download(
             hasher.update(&buf[..n]);
             have += n as u64;
         }
+        // A previous attempt can have received every byte but stopped before
+        // final promotion. Hash the bytes already on disk, never trust length
+        // or the partial filename alone. Only use this shortcut for a regular
+        // partial file and a missing final name (normal download ownership).
+        if (size_hint == 0 || size_hint == have)
+            && fs::symlink_metadata(&part).is_ok_and(|m| m.is_file() && m.len() == have)
+            && matches!(fs::symlink_metadata(dest), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            && hex(&hasher.clone().finalize()) == sha256
+        {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
+            // Drop the input handle before renaming on Windows. Use the same
+            // atomic final-name promotion as the streaming path below.
+            drop(existing);
+            fs::rename(&part, dest).map_err(io)?;
+            progress(have, have);
+            return Ok(());
+        }
     }
     let range = format!("bytes={have}-");
     let mut headers = vec![("Accept", "application/octet-stream")];
@@ -144,6 +163,76 @@ pub fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_verified_partial_needs_no_network_and_reports_exact_progress() {
+        let dir = std::env::temp_dir().join(format!("lcl-dl-complete-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("package.zip");
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let part = part_path(&dest, hash);
+        fs::write(&part, b"abc").unwrap();
+        let progress = std::cell::Cell::new(None);
+        download(
+            &Net::new(false),
+            "not a permitted URL", // A real GET would fail before reaching a server.
+            &dest,
+            hash,
+            3,
+            &|done, total| progress.set(Some((done, total))),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"abc");
+        assert!(!part.exists());
+        assert_eq!(progress.get(), Some((3, 3)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn complete_partial_shortcut_preserves_unverified_or_cancelled_files() {
+        let dir = std::env::temp_dir().join(format!("lcl-dl-incomplete-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        for (name, bytes, size, cancel, existing) in [
+            ("wrong-hash", b"abd", 3, false, false),
+            ("wrong-size", b"abc", 4, false, false),
+            ("cancelled", b"abc", 3, true, false),
+            ("existing", b"abc", 3, false, true),
+        ] {
+            let dest = dir.join(name);
+            let part = part_path(&dest, hash);
+            fs::write(&part, bytes).unwrap();
+            if existing {
+                fs::write(&dest, b"unrelated").unwrap();
+            }
+            let err = download(
+                &Net::new(false),
+                "not a permitted URL",
+                &dest,
+                hash,
+                size,
+                &|_, _| panic!("unverified download progress"),
+                &AtomicBool::new(cancel),
+            )
+            .unwrap_err();
+            if cancel {
+                assert_eq!(err, CANCELLED);
+            } else {
+                assert!(
+                    err.contains("addresses") || err.contains("address"),
+                    "{err}"
+                );
+            }
+            assert_eq!(fs::read(&part).unwrap(), bytes);
+            if existing {
+                assert_eq!(fs::read(&dest).unwrap(), b"unrelated");
+            } else {
+                assert!(!dest.exists());
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn hashes_files() {

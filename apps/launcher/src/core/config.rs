@@ -212,7 +212,14 @@ pub fn read_json_strict<T: for<'de> Deserialize<'de>>(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Unreadable::Io(e)),
     };
-    serde_json::from_slice(&bytes)
+    // Windows editors may add UTF-8 markers, including more than one after
+    // repeated saves. Only leading complete markers are ignored; malformed
+    // JSON and other encodings still take the strict unreadable path.
+    let mut json = bytes.as_slice();
+    while let Some(rest) = json.strip_prefix(b"\xef\xbb\xbf") {
+        json = rest;
+    }
+    serde_json::from_slice(json)
         .map(Some)
         .map_err(|e| Unreadable::Invalid(e.to_string()))
 }
@@ -370,6 +377,47 @@ mod tests {
         std::fs::write(dirs.config_file(), b"{ not json").unwrap();
         assert_eq!(Config::load(&dirs), Config::default());
         std::fs::remove_dir_all(&dirs.root).unwrap();
+    }
+
+    #[test]
+    fn leading_utf8_markers_do_not_turn_valid_settings_into_defaults() {
+        let dirs = AppDirs {
+            root: crate::core::ziputil::temp_dir("cfg-bom"),
+        };
+        let file = dirs.config_file();
+        let wanted = Config {
+            onboarded: true,
+            game_dir: "D:\\Games\\Title".into(),
+            cache_dir: "E:\\Cache\\\u{feff}folder".into(),
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&wanted).unwrap();
+        for prefix in ["", "\u{feff}", "\u{feff}\u{feff}"] {
+            let text = format!("{prefix}{json}");
+            std::fs::write(&file, text.as_bytes()).unwrap();
+            let loaded = Config::load_checked(&dirs);
+            assert!(loaded.problem.is_none() && loaded.may_write);
+            assert_eq!(loaded.value, wanted);
+            assert_eq!(Config::load(&dirs), wanted);
+            assert_eq!(std::fs::read(&file).unwrap(), text.as_bytes());
+            assert!(!set_aside_name(&file).exists());
+        }
+        // Never strip a marker inside the document or forgive broken JSON.
+        for bytes in [
+            b"\xef\xbb\xbf{ not json".as_slice(),
+            b"{\xef\xbb\xbf\"onboarded\":true}".as_slice(),
+            b" \xef\xbb\xbf{}".as_slice(),
+            b"\xef\xbb{}".as_slice(),
+            b"\xff\xfe{\0}\0".as_slice(),
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            assert!(matches!(
+                read_json_strict::<Config>(&file),
+                Err(Unreadable::Invalid(_))
+            ));
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(dirs.root).unwrap();
     }
 
     #[test]

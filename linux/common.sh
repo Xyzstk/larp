@@ -141,7 +141,9 @@ larp_load_launch_ini() {
       # space, so on line 1 it would make a comment look like a bad line and a
       # switch look like a name that is not LARP_*.
       if [[ "$n" -eq 1 ]]; then
-        line="${line#$'\xef\xbb\xbf'}"
+        while [[ "$line" == $'\xef\xbb\xbf'* ]]; do
+          line="${line#$'\xef\xbb\xbf'}"
+        done
       fi
       line="${line#"${line%%[![:space:]]*}"}"
       case "$line" in
@@ -603,7 +605,9 @@ larp_options_ini() {
     # first line. It is not a space, so on line 1 it would hide the first key's
     # name and let a leading `[section]` header look like ordinary text.
     if [[ "$n" -eq 1 ]]; then
-      line="${line#$'\xef\xbb\xbf'}"
+      while [[ "$line" == $'\xef\xbb\xbf'* ]]; do
+        line="${line#$'\xef\xbb\xbf'}"
+      done
     fi
     line="${line%%[;#]*}"
     line="${line#"${line%%[![:space:]]*}"}"

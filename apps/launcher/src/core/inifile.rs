@@ -27,7 +27,8 @@ pub enum Dialect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyValueFile {
     dialect: Dialect,
-    bom: bool,
+    /// Number of leading UTF-8 markers retained verbatim on save.
+    bom: usize,
     /// Each line with its own ending.
     lines: Vec<String>,
 }
@@ -44,11 +45,15 @@ fn split_ending(line: &str) -> (&str, &str) {
 
 impl KeyValueFile {
     pub fn parse(text: &str, dialect: Dialect) -> Self {
-        let (bom, text) = match text.strip_prefix('\u{feff}') {
-            Some(rest) => (true, rest),
-            None => (false, text),
+        // The INI readers accept repeated leading markers. Keep the existing
+        // single-marker interpretation for files consumed as environment or
+        // shell syntax; changing their runtime parsers is not part of this edit.
+        let source = match dialect {
+            Dialect::Ini | Dialect::LaunchIni => text.trim_start_matches('\u{feff}'),
+            Dialect::Env | Dialect::Shell => text.strip_prefix('\u{feff}').unwrap_or(text),
         };
-        let lines = text.split_inclusive('\n').map(str::to_owned).collect();
+        let bom = (text.len() - source.len()) / '\u{feff}'.len_utf8();
+        let lines = source.split_inclusive('\n').map(str::to_owned).collect();
         Self {
             dialect,
             bom,
@@ -283,7 +288,7 @@ impl KeyValueFile {
 
 impl std::fmt::Display for KeyValueFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.bom {
+        for _ in 0..self.bom {
             f.write_str("\u{feff}")?;
         }
         self.lines.iter().try_for_each(|l| f.write_str(l))
@@ -488,6 +493,7 @@ mod tests {
             ENV,
             "a=1\nb=2",
             "\u{feff}x = 1 ; c\r\n\r\n",
+            "\u{feff}\u{feff}x = 1 ; c\r\n\r\n",
             "",
             "\n\n",
             "mixed=1\r\nlf=2\n",
@@ -500,6 +506,35 @@ mod tests {
             ] {
                 assert_eq!(KeyValueFile::parse(text, d).to_string(), text);
             }
+        }
+    }
+
+    #[test]
+    fn editing_first_ini_key_keeps_every_leading_marker_and_embedded_content() {
+        let raw = "\u{feff}\u{feff}LARP_FRAME_RATE = 30\r\nLARP_LANGUAGE = de\u{feff}\n";
+        for dialect in [Dialect::Ini, Dialect::LaunchIni] {
+            let mut file = KeyValueFile::parse(raw, dialect);
+            assert_eq!(file.get("LARP_FRAME_RATE").as_deref(), Some("30"));
+            assert_eq!(file.get("LARP_LANGUAGE").as_deref(), Some("de\u{feff}"));
+            assert_eq!(file.to_string(), raw);
+            file.set("LARP_FRAME_RATE", "60");
+            assert_eq!(
+                file.to_string(),
+                "\u{feff}\u{feff}LARP_FRAME_RATE = 60\r\nLARP_LANGUAGE = de\u{feff}\n"
+            );
+            assert_eq!(file.get("LARP_FRAME_RATE").as_deref(), Some("60"));
+            assert_eq!(
+                file.keys()
+                    .iter()
+                    .filter(|k| *k == "LARP_FRAME_RATE")
+                    .count(),
+                1
+            );
+            file.remove("LARP_FRAME_RATE");
+            assert_eq!(
+                file.to_string(),
+                "\u{feff}\u{feff}LARP_LANGUAGE = de\u{feff}\n"
+            );
         }
     }
 

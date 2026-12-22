@@ -61,21 +61,29 @@ impl Net {
     /// `headers` are extra request headers.
     pub fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<ureq::Response, String> {
         let mut url = url.to_owned();
+        let mut retry_available = true;
         for _ in 0..6 {
             self.check_url(&url)?;
-            let mut req = self.agent.get(&url);
-            for (k, v) in headers {
-                req = req.set(k, v);
-            }
-            if url.starts_with("https://api.github.com/") {
-                if let Some(token) = std::env::var("GITHUB_TOKEN")
-                    .ok()
-                    .filter(|t| !t.trim().is_empty())
-                {
-                    req = req.set("Authorization", &format!("Bearer {}", token.trim()));
-                }
-            }
-            let resp = req.call().map_err(|e| describe(e, &url))?;
+            let resp = retry_interrupted_get(
+                &mut retry_available,
+                || {
+                    let mut req = self.agent.get(&url);
+                    for (k, v) in headers {
+                        req = req.set(k, v);
+                    }
+                    if url.starts_with("https://api.github.com/") {
+                        if let Some(token) = std::env::var("GITHUB_TOKEN")
+                            .ok()
+                            .filter(|t| !t.trim().is_empty())
+                        {
+                            req = req.set("Authorization", &format!("Bearer {}", token.trim()));
+                        }
+                    }
+                    req.call()
+                },
+                std::thread::sleep,
+            )
+            .map_err(|e| describe(e, &url))?;
             if !matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
                 return Ok(resp);
             }
@@ -114,6 +122,47 @@ impl Net {
     }
 }
 
+// Only a broken connection before a GET has returned response headers is
+// retried. The caller shares one budget across redirects; response bodies,
+// HTTP status errors, TLS failures and ordinary timeouts are not retried.
+fn retry_interrupted_get<T, E: std::error::Error + 'static>(
+    available: &mut bool,
+    mut send: impl FnMut() -> Result<T, E>,
+    wait: impl FnOnce(Duration),
+) -> Result<T, E> {
+    let first = send();
+    if let Err(error) = &first
+        && *available
+        && interrupted_connection(error)
+    {
+        *available = false;
+        wait(Duration::from_millis(250));
+        return send();
+    }
+    first
+}
+
+fn interrupted_connection(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    // Status errors are not transport failures, regardless of their response.
+    if error
+        .downcast_ref::<ureq::Error>()
+        .is_some_and(|e| !matches!(e, ureq::Error::Transport(_)) || e.kind() != ureq::ErrorKind::Io)
+    {
+        return false;
+    }
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && matches!(io.kind(), BrokenPipe | ConnectionAborted | ConnectionReset)
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
 pub fn host_of(url: &str) -> &str {
     url.split("://")
         .nth(1)
@@ -141,6 +190,115 @@ fn describe(e: ureq::Error, url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_body_retry_is_narrow_and_consumes_one_budget() {
+        use std::io::{Error, ErrorKind};
+        for (kind, expected) in [
+            (ErrorKind::BrokenPipe, 2),
+            (ErrorKind::ConnectionAborted, 2),
+            (ErrorKind::ConnectionReset, 2),
+            (ErrorKind::TimedOut, 1),
+            (ErrorKind::ConnectionRefused, 1),
+            (ErrorKind::PermissionDenied, 1),
+            (ErrorKind::InvalidData, 1),
+            (ErrorKind::UnexpectedEof, 1),
+        ] {
+            let mut budget = true;
+            let mut calls = 0;
+            let mut waits = Vec::new();
+            let result = retry_interrupted_get(
+                &mut budget,
+                || {
+                    calls += 1;
+                    Err::<(), _>(Error::from(kind))
+                },
+                |delay| waits.push(delay),
+            );
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(calls, expected, "{kind:?}");
+            assert_eq!(waits, vec![Duration::from_millis(250); expected - 1]);
+            assert_eq!(budget, expected == 1);
+        }
+    }
+
+    #[test]
+    fn response_and_redirect_hops_keep_the_same_retry_budget() {
+        use std::io::{Error, ErrorKind};
+        let mut budget = true;
+        for status in [200, 302, 403, 503] {
+            let response = retry_interrupted_get(
+                &mut budget,
+                || Ok::<_, Error>(status),
+                |_| panic!("unexpected backoff"),
+            );
+            assert_eq!(response.unwrap(), status);
+            assert!(budget);
+        }
+        let mut attempts = [Err(ErrorKind::ConnectionReset), Ok(42)].into_iter();
+        assert_eq!(
+            retry_interrupted_get(
+                &mut budget,
+                || attempts.next().unwrap().map_err(Error::from),
+                |_| {},
+            )
+            .unwrap(),
+            42
+        );
+        assert_eq!(attempts.len(), 0);
+        let mut later = 0;
+        assert!(
+            retry_interrupted_get(
+                &mut budget,
+                || {
+                    later += 1;
+                    Err::<(), _>(Error::from(ErrorKind::BrokenPipe))
+                },
+                |_| panic!("retry budget was renewed"),
+            )
+            .is_err()
+        );
+        assert_eq!(later, 1);
+    }
+
+    #[test]
+    fn retry_recognizes_nested_connection_errors_not_other_failures() {
+        use std::io::{Error, ErrorKind};
+        #[derive(Debug)]
+        struct Wrapped(Box<dyn std::error::Error + 'static>);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("wrapped transport error")
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+        for (kind, expected) in [
+            (ErrorKind::ConnectionReset, true),
+            (ErrorKind::TimedOut, false),
+        ] {
+            let nested = Wrapped(Box::new(Wrapped(Box::new(Error::from(kind)))));
+            assert_eq!(interrupted_connection(&nested), expected);
+        }
+    }
+
+    #[test]
+    fn ureq_transport_errors_expose_the_io_cause_to_retry() {
+        use std::io::{Error, ErrorKind};
+        for (kind, expected) in [
+            (ErrorKind::ConnectionReset, true),
+            (ErrorKind::BrokenPipe, true),
+            (ErrorKind::ConnectionAborted, true),
+            (ErrorKind::TimedOut, false),
+            (ErrorKind::PermissionDenied, false),
+        ] {
+            let error: ureq::Error = Error::from(kind).into();
+            assert_eq!(interrupted_connection(&error), expected, "{kind:?}");
+        }
+    }
 
     #[test]
     fn only_https_is_accepted() {
