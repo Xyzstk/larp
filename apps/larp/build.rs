@@ -222,12 +222,18 @@ fn compile(
         "-Qstrip_debug",
     ]);
     if let Some(size) = heap_size {
-        // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
-        // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
     if let Some(define) = define {
         command.arg(format!("-D{define}"));
+    }
+    // Match these translations' PSV0 layout, before entry names were added.
+    if matches!(
+        from.file_name().and_then(|name| name.to_str()),
+        Some("68029c67dca01425.compute.hlsl" | "e535cfd7baac93b8.compute.hlsl" | "4f4ec7b16673362f.pixel.hlsl")
+    ) && dxc_supports_validator_1_7(dxc)
+    {
+        command.args(["-validator-version", "1.7"]);
     }
     let run = command
         .arg(from)
@@ -240,6 +246,23 @@ fn compile(
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// Whether `dxc` accepts `-validator-version 1.7` (SDK 1.6 rejects it while
+/// already emitting the pre-1.8 PSV0 layout without entry names).
+fn dxc_supports_validator_1_7(dxc: &Path) -> bool {
+    static SUPPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTS.get_or_init(|| {
+        let Ok(out) = Command::new(dxc).arg("--version").output() else {
+            return false;
+        };
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        dxc_path::supports_validator_1_7(&text)
+    })
 }
 
 #[path = "build_support/dxc_jobs.rs"]

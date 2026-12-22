@@ -6,6 +6,24 @@ use std::path::{Path, PathBuf};
 
 use dxc_path::{DEFAULT_PATHEXT, is_bare, on_path};
 
+#[test]
+fn validator_version_uses_the_host_library_names_and_the_1_7_boundary() {
+    for (output, supported) in [
+        ("dxcompiler.dll: 1.6 - 1.6.2112.16; dxil.dll: 1.6(101.6.2112.13)", false),
+        ("dxcompiler.dll: 1.8(4662); dxil.dll: 1.8", true),
+        ("dxcompiler.dll: 1.8; dxil.dll: 1.6", false),
+        ("libdxcompiler.so: 1.8", true),
+        ("libdxil.so: 1.7\nlibdxcompiler.so: 1.6", true),
+        ("libdxcompiler.so: 1.6", false),
+        ("libdxcompiler.dylib: 1.8", true),
+        ("libdxil.dylib: 1.7", true),
+        ("dxil.dll: unknown", false),
+        ("unrelated: 1.9", false),
+    ] {
+        assert_eq!(dxc_path::supports_validator_1_7(output), supported, "{output}");
+    }
+}
+
 /// `PATH` with these folders, in the host's own syntax.
 fn path_of(folders: &[&Path]) -> OsString {
     std::env::join_paths(folders).expect("folders without the path separator")

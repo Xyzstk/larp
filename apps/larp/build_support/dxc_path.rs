@@ -50,3 +50,27 @@ pub(crate) fn on_path<'a>(
         .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
         .find(|candidate| is_file(candidate))
 }
+
+/// Whether the compiler's version output reports support for validator 1.7.
+pub(crate) fn supports_validator_1_7(text: &str) -> bool {
+    // Prefer the validator's version when the two libraries report different versions.
+    for key in [
+        "dxil.dll:",
+        "libdxil.so:",
+        "libdxil.dylib:",
+        "dxcompiler.dll:",
+        "libdxcompiler.so:",
+        "libdxcompiler.dylib:",
+    ] {
+        if let Some(rest) = text.split_once(key).map(|(_, r)| r.trim_start()) {
+            let mut parts = rest.split(['.', ' ', '(', ';', '-', '\r', '\n', '\t']);
+            if let (Some(maj), Some(min)) = (
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+            ) {
+                return (maj, min) >= (1, 7);
+            }
+        }
+    }
+    false
+}

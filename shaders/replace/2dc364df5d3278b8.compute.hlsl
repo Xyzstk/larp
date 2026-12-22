@@ -1,0 +1,626 @@
+// Final gather without material scattering. Use the first tile segment and
+// form the relative position with a single mad.
+#include "view_heap_layout.hlsli"
+
+cbuffer UserData : register(b0, space0) { uint4 ud[2]; }
+ByteAddressBuffer tables : register(t252, space1);
+ByteAddressBuffer shifts : register(t253, space1);
+SamplerState linearClamp : register(s0);
+SamplerState linearBorder : register(s1);
+
+// User dwords 4 and 5 address the scene and pass tables in bytes. Cache only
+// group-uniform descriptor entries. Probe, material and texel indices vary by lane.
+static uint2 tableBase;
+static uint gatherEntry, frameEntry, viewEntry, worldEntry, probeEntry, exposureEntry;
+static uint viewBias, worldBias, probeBias, exposureBias;
+uint scene(uint offset) { return tables.Load(((tableBase.x + offset) >> 5) << 2); }
+uint pass(uint offset) { return tables.Load(((tableBase.y + offset) >> 5) << 2); }
+uint slot(uint e) { return min(e & 0xcfffffffu, NULL_SLOT); }
+
+Texture2D<float4> image(uint e)
+{
+    Texture2D<float4> t = ResourceDescriptorHeap[slot(e)];
+    return t;
+}
+Texture2D<uint4> flags(uint e)
+{
+    Texture2D<uint4> t = ResourceDescriptorHeap[slot(e)];
+    return t;
+}
+// pass(0) is R16_UINT. The tile list and noise are R32_UINT.
+uint word(uint e, uint i)
+{
+    Buffer<uint> b = ResourceDescriptorHeap[slot(e)];
+    return b.Load(min(i, 134217727u));
+}
+void writePixel(uint offset, uint2 p, float4 value)
+{
+    RWTexture2D<float4> t = ResourceDescriptorHeap[slot(pass(offset))];
+    precise float4 outputValue = value;
+    t[p] = outputValue;
+}
+
+// A negative entry addresses the common heap view in 16-byte units,
+// with bits 28 and 29 selecting the dword within that unit. Constant
+// rows (row below) are already aligned. Other views use the shift SRV.
+ByteAddressBuffer raw(uint e)
+{
+    ByteAddressBuffer b =
+        ResourceDescriptorHeap[min(int(e) < 0 ? HEAP_VIEW_SLOT : (e & 0x0fffffffu), NULL_SLOT)];
+    return b;
+}
+
+uint base(uint e)
+{
+    return int(e) < 0 ? ((e << 4) | ((e >> 26) & 12)) : shifts.Load(min(e & 0xcfffffffu, 2097151u) << 2);
+}
+
+// The indexed loads have an overflow fallback and a byte limit. Fixed
+// offsets below simply add the view bias, as in the translated loads.
+uint indexed(uint bias, uint offset)
+{
+    uint address = bias + offset;
+    return min(address < bias ? offset : address, 2147483584u);
+}
+uint4 row(uint e, uint offset) { return raw(e).Load4((int(e) < 0 ? e << 4 : 0) + offset); }
+float4 settings(uint offset) { return asfloat(row(gatherEntry, offset)); }
+float4 frame(uint offset) { return asfloat(row(frameEntry, offset)); }
+float4 params(uint offset) { return asfloat(raw(viewEntry).Load4(viewBias + offset)); }
+float4 world(uint offset) { return asfloat(raw(worldEntry).Load4(worldBias + offset)); }
+float param(uint offset) { return asfloat(raw(viewEntry).Load(viewBias + offset)); }
+uint worldWord(uint offset) { return raw(worldEntry).Load(worldBias + offset); }
+float exposure(uint offset) { return asfloat(raw(exposureEntry).Load(exposureBias + offset)); }
+
+// Legacy multiplies return positive zero even for 0 * infinity. Keep the
+// separately rounded operations and the explicit mad order throughout.
+precise float product(float a, float b) { return a == 0 || b == 0 ? 0 : a * b; }
+precise float2 product2(float2 a, float2 b) { return float2(product(a.x, b.x), product(a.y, b.y)); }
+precise float3 product3(float3 a, float3 b) { return float3(product2(a.xy, b.xy), product(a.z, b.z)); }
+precise float norm2(float3 v) { return mad(v.z, v.z, mad(v.x, v.x, v.y * v.y)); }
+precise float inner(float3 a, float3 b) { return mad(a.z, b.z, mad(a.x, b.x, product(a.y, b.y))); }
+precise float3 unit(float3 v) { return product3(v, rsqrt(norm2(v))); }
+precise float3 unpackBytes(uint w) { return float3((w >> uint3(0, 8, 16)) & 255); }
+
+precise float3 normal(float3 rgb)
+{
+    uint3 b = uint3(product3(255, rgb));
+    uint lo = b.x | (b.y << 8);
+    uint hi = (lo | (b.z << 16)) >> 12;
+    precise float2 xy = mad(float2(uint2(lo, hi) & 4095), 0.0004884005175f, -1.0f);
+    precise float z = (1 - abs(xy.x)) - abs(xy.y);
+    precise float t = saturate(-z);
+    return unit(float3(select(xy >= 0, -t.xx, t.xx) + xy, z));
+}
+
+struct Camera
+{
+    float2 depth;
+    float4 size;
+    float3 axisX, axisY, origin;
+    float2 stepXY;
+};
+Camera camera()
+{
+    uint e = pass(96), b = base(e);
+    precise float4 a = asfloat(raw(e).Load4(b + 8));
+    precise float4 c = asfloat(raw(e).Load4(b + 24));
+    precise float3 d = asfloat(raw(e).Load4(b + 40)).xyz;
+    Camera cam;
+    cam.size = asfloat(raw(e).Load4(b + 68));
+    cam.depth = a.xy;
+    cam.axisX = float3(a.z, c.y, d.x);
+    cam.axisY = float3(a.w, c.z, d.y);
+    cam.origin = float3(c.x, c.w, d.z);
+    precise float2 stepXY = cam.size.zw + cam.size.zw;
+    cam.stepXY = float2(stepXY.x, -asfloat(WaveReadLaneFirst(asuint(stepXY.y))));
+    return cam;
+}
+
+precise float3 ray(Camera cam, float2 ndc)
+{
+    return mad(cam.axisX, ndc.x, mad(cam.axisY, ndc.y, cam.origin));
+}
+precise float2 project(Camera cam, uint2 p) { return mad(cam.stepXY, float2(p) + 0.5f, float2(-1, 1)); }
+precise float depthAt(Camera cam, uint2 p)
+{
+    float z;
+    if ((asuint(settings(320).y) & 1) != 0)
+        z = abs(image(scene(3008))[p].x);
+    else
+        z = image(scene(2752))[p].x;
+    return product(cam.depth.x, 1 / ((cam.depth.y + 1) - z));
+}
+
+precise float3 probeNormal(uint bits) { return mad(unpackBytes(bits), 0.007843137719f, -1.0f); }
+uint2 probePixel(uint bits) { return uint2(bits, bits >> 13) & 8191; }
+precise float randomKey(uint x)
+{
+    x = (x & 0xffffff) * 12616645u + 1013904223u;
+    x = ((x ^ (x >> 12)) & 0xffffff) * 12616645u + 1289706101u;
+    x = ((x ^ (x >> 12)) & 0xffffff) * 12616645u + 1640531513u;
+    return float((x & 0xffffff) ^ (x >> 12)) * 5.960464477539063e-8f;
+}
+
+struct Samples
+{
+    uint4 indices;
+    float4 weights;
+    uint closest, chosen;
+    float best, total;
+};
+
+// Ties retain the first minimum. The comparison key and the value stored
+// in the reservoir differ: the latter is the unmodified weight.
+void consider(inout Samples s, uint i, uint seed, float weight, float score)
+{
+    if (score > s.best)
+        s.closest = i;
+    s.best = max(score, s.best);
+    if (weight > 0)
+    {
+        precise float total = weight + s.total;
+        s.total = total;
+        precise float u = randomKey(i + seed);
+        if (u < product(weight, 1 / total))
+            s.chosen = i;
+        precise float key = exp2(product(log2(u), 1 / weight));
+        uint k = s.weights.y < s.weights.x ? 1 : 0;
+        float smallest = k == 1 ? s.weights.y : s.weights.x;
+        if (s.weights.z < smallest)
+        {
+            k = 2;
+            smallest = s.weights.z;
+        }
+        if (s.weights.w < smallest)
+        {
+            k = 3;
+            smallest = s.weights.w;
+        }
+        bool4 replace = (k == uint4(0, 1, 2, 3)) & (key > smallest);
+        s.indices = select(replace, i.xxxx, s.indices);
+        s.weights = select(replace, weight.xxxx, s.weights);
+    }
+}
+
+precise float planeDistance(float3 p, float3 n, float bias, float invZ)
+{
+    precise float delta = mad(p.x, n.x, mad(p.y, n.y, mad(p.z, n.z, bias)));
+    return product(abs(delta), invZ);
+}
+
+Samples gather(Camera cam, uint3 grid, float2 pixel, float3 n, float z, float3 pos, float3 noise)
+{
+    precise float bias = mad(-pos.z, n.z, -mad(pos.x, n.x, product(pos.y, n.y)));
+    precise float invZ = 1 / z;
+    precise float2 jitter = settings(96).z * ((noise.xy * 2) - 1);
+    uint2 q = uint2(float(grid.z) * jitter + pixel);
+    precise float3 nearby = product3(depthAt(cam, q), ray(cam, project(cam, q)));
+    precise float distance = planeDistance(nearby, n, bias, invZ);
+    precise float scale = mad(exp2(product(-10000, distance * distance)), 0.75f, 0.25f);
+    precise float2 center = mad(scale, jitter, product2(pixel, 1 / float(grid.z)));
+    Samples s = (Samples)0;
+    s.closest = s.chosen = 0xffffffffu;
+    s.indices = 0xffffffffu;
+    int layers = min(4096, asint(settings(496).y));
+    uint e = probeEntry;
+    // Visit (0,0), (0,1), (1,0), (1,1) in order. If no weight survived, try
+    // the X then Y axial neighbours, stopping after the first success.
+    [loop] for (uint tap = 0; tap < 6; ++tap)
+    {
+        int2 cell;
+        if (tap < 4)
+        {
+            cell = int2(center - 0.5f) + int2(tap >> 1, tap & 1);
+        }
+        else
+        {
+            if (s.total != 0)
+                break;
+            precise float2 direction = (0.5f - center) + floor(center);
+            cell = int2(center);
+            if (tap == 4)
+                cell.x += int(direction.x > 0) - int(direction.x < 0);
+            else
+                cell.y += int(direction.y > 0) - int(direction.y < 0);
+        }
+        // Signed median, including a zero extent.
+        cell = max(min(cell, 0), min(max(cell, 0), asint(grid.xy - 1)));
+        uint first = grid.x * uint(cell.y) + uint(cell.x);
+        [loop] for (int layer = 0; layer < layers; ++layer)
+        {
+            uint i = first + uint(layer) * grid.x * grid.y;
+            uint3 probe = raw(e).Load3(indexed(probeBias, i * 12));
+            precise float depth = asfloat(probe.y);
+            if (depth < 0)
+                break;
+            precise float2 uv = product2(cam.size.zw, float2(probePixel(probe.x)) + 0.5f);
+            precise float3 dir = ray(cam, mad(uv, float2(2, -2), float2(-1, 1)));
+            precise float2 d = abs(mad(float2(grid.xy), uv, -center));
+            precise float plane = planeDistance(product3(dir, depth), n, bias, invZ);
+            precise float facing = max(0, inner(unit(probeNormal(probe.z)), n));
+            precise float dz = abs(depth - z);
+            precise float score = product(max(0.5f, facing), 1 / (dz + 1));
+            precise float spatial = exp2(product(-2.885390043f, mad(d.x, d.x, d.y * d.y)));
+            precise float falloff = exp2(product(-500000, plane * plane));
+            precise float fade = saturate(product(1.333333373f, -product(dz, 1 / max(1e-5f, z))) + 1);
+            precise float w = product(product(product(facing * facing, spatial), falloff), fade);
+            consider(s, i, asuint(noise.z), w, score);
+            if (int(probe.x) >= 0)
+                break;
+        }
+    }
+    return s;
+}
+
+precise float4 bentNormal(uint2 p, float3 n)
+{
+    Texture2D<float4> t = image(scene(3200));
+    precise float3 c = mad(t[p].xyz, 2, -1);
+    precise float4 sum = float4(c, sqrt(norm2(c)));
+    precise float weight = 1;
+    const int2 delta[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
+    [unroll] for (int i = 0; i < 4; ++i)
+    {
+        precise float3 v = mad(t[p + uint2(delta[i])].xyz, 2, -1);
+        precise float flip = inner(n, v) > 0 ? 1 : 0;
+        weight = mad(0.8f, flip, weight);
+        sum = mad(0.8f * flip, float4(v, sqrt(norm2(v))), sum);
+    }
+    precise float inv = 1 / weight;
+    precise float3 mean = product3(sum.xyz, inv);
+    precise float3 bent = product3(product3(product(sum.w, inv), mean), rsqrt(norm2(mean)));
+    return float4(bent, sqrt(norm2(bent)));
+}
+
+struct Cone
+{
+    precise float3 axis;
+    precise float visibility, aperture;
+};
+Cone cone(float4 bent, float3 n, float invZ, float height, bool special, float strengthScale)
+{
+    Cone c;
+    c.axis = n;
+    c.visibility = bent.w;
+    c.aperture = -1;
+    if (bent.w < 1)
+    {
+        precise float k = product(0.05f, asfloat(row(pass(544), 80)).y);
+        precise float t = saturate(product(product(height, k), invZ));
+        precise float2 powers = settings(224).xy;
+        precise float exponent = mad((special ? powers.y : settings(496).w) - powers.x, t, powers.x);
+        c.visibility = exp2(product(exponent, log2(bent.w)));
+        precise float strength = mad(strengthScale, c.visibility - 1, 1);
+        if (strength > 0)
+        {
+            precise float inv = 1 / c.visibility;
+            c.axis = unit(mad(mad(inv, -bent.xyz, n), strength, product3(bent.xyz, inv)));
+        }
+        c.aperture = saturate(1 - strength);
+    }
+    return c;
+}
+
+struct Basis
+{
+    precise float dc;
+    precise float3 linearBand, crossBand;
+    precise float diff, zz;
+};
+Basis harmonics(Cone c)
+{
+    precise float3 n = c.axis;
+    precise float a = c.aperture;
+    precise float sq = a * a;
+    precise float m2 = mad(-a, a, 1);
+    precise float m3 = mad(-sq, a, 1);
+    precise float m4 = mad(-sq, sq, 1);
+    precise float scale = mad(3, m4, -(m2 + m2));
+    Basis b;
+    b.dc = product(0.8862270117f, m2);
+    b.linearBand = product3(product3(2.094395161f, n), product(0.488602519f, m3));
+    b.crossBand = product3(product3(product3(0.8580855131f, n.xxy), n.zyz), scale);
+    b.diff = product(product(0.4290427566f, mad(n.x, n.x, -(n.y * n.y))), scale);
+    b.zz = product(mad(n.z * n.z, 0.743123889f, -0.247707963f), scale);
+    return b;
+}
+
+// The 27 half coefficients are interleaved by channel. The three
+// accumulation orders differ, even for the first-order band.
+precise float3 irradiance(uint i, Basis b)
+{
+    uint e = scene(1056);
+    uint off = i * 56;
+    uint4 a = raw(e).Load4(indexed(base(e), off));
+    uint4 c = raw(e).Load4(indexed(base(e), off + 16));
+    uint4 d = raw(e).Load4(indexed(base(e), off + 32));
+    uint2 f = raw(e).Load2(indexed(base(e), off + 48));
+    precise float3 v = mad(f16tof32(uint3(a.x, a.x >> 16, a.y)), b.dc, 0);
+    v = mad(f16tof32(uint3(a.y >> 16, a.z >> 16, a.w)), b.linearBand.xyy, v);
+    v = mad(f16tof32(uint3(a.z, a.w >> 16, c.y)), b.linearBand.yxz, v);
+    v = mad(f16tof32(uint3(c.x, c.x >> 16, c.y >> 16)), b.linearBand.zzx, v);
+    v = mad(f16tof32(uint3(c.z, c.z >> 16, c.w)), b.crossBand.x, v);
+    v = mad(f16tof32(uint3(c.w >> 16, d.x >> 16, d.y)), float3(b.diff, b.crossBand.zz), v);
+    v = mad(f16tof32(uint3(d.x, d.y >> 16, d.w)), float3(b.crossBand.z, b.diff, b.crossBand.y), v);
+    v = mad(f16tof32(uint3(d.z, d.z >> 16, d.w >> 16)), float3(b.crossBand.yy, b.diff), v);
+    v = mad(f16tof32(uint3(f.x, f.x >> 16, f.y)), b.zz, v);
+    return max(0, v);
+}
+
+precise float3 diffuse(Samples s, uint chosen, Basis b)
+{
+    precise float3 sum = 0;
+    precise float total = 0;
+    // Include the fallback in the same loop so only one copy of the
+    // coefficient reads and unpacking is needed.
+    [loop] for (uint k = 0; k < 5; ++k)
+    {
+        bool fallback = k == 4;
+        if (fallback && total > 0)
+            break;
+        uint i = fallback ? chosen : s.indices.x;
+        precise float w = s.weights.x;
+        s.indices = s.indices.yzwx;
+        s.weights = s.weights.yzwx;
+        if (!fallback && (!(w > 0) || i == 0xffffffffu))
+            continue;
+        precise float3 v = irradiance(i, b);
+        if (fallback)
+        {
+            sum = v;
+            break;
+        }
+        sum = mad(select(v > 1, sqrt(v), v), w, sum);
+        total = w + total;
+    }
+    if (total > 0)
+    {
+        sum = product3(sum, 1 / total);
+        sum = select(sum > 1, sum * sum, sum);
+    }
+    return product3(exposure(0), product3(0.3183098733f, sum));
+}
+
+precise float3 lighting(float3 color, float z, float3 relative, float nz, float visibility, bool special)
+{
+    precise float4 fade = settings(416);
+    precise float2 factors = saturate(mad(z, fade.xz, fade.yw));
+    precise float t = mad(settings(464).z, factors.y - factors.x, factors.x);
+    color = mad(params(2016).xyz, product(t, special ? 1 : 0), color);
+    precise float power = param(1860);
+    if (power <= 0)
+        return color;
+    precise float4 layer = settings(432);
+    precise float4 transform = frame(2224);
+    precise float2 uv = mad(transform.zw, relative.xy, transform.xy);
+    precise float falloff = exp2(product(param(1868), log2(saturate(mad(relative.z, layer.x, layer.y)))));
+    precise float lod = product(frame(2208).w, saturate(1 - falloff));
+    precise float3 detail = image(scene(2944)).SampleLevel(linearBorder, uv, lod).xyz;
+    precise float blend = 0.1f - nz;
+    precise float scale = mad(saturate(1 - blend), falloff, saturate(blend));
+    precise float3 extra = mad(detail, product(power, product(t, visibility)), frame(2880).yzw);
+    extra = product3(product3(world(1276).xyz, extra), scale);
+    precise float4 mask = frame(2256);
+    precise float multiplier = 1;
+    if (mask.z != -1)
+    {
+        precise float2 d = relative.xy - mask.xy;
+        precise float r = sqrt(mad(d.x, d.x, d.y * d.y));
+        precise float u = saturate(product(mad(mask.z, r, -mask.w), 1 / (1 - mask.w)));
+        multiplier = mad(u * u, (-2 * u) + 3, 0.0001f);
+    }
+    return mad(extra, multiplier, color);
+}
+
+precise float3 tint(float3 relative, float z, bool special)
+{
+    precise float3 mapping = world(1756).xyz;
+    precise float2 uv = mad(mapping.yz, relative.xy, asfloat(raw(worldEntry).Load2(worldBias + 1772)));
+    precise float bottom = asfloat(worldWord(1744));
+    precise float height = image(scene(1664)).SampleLevel(linearClamp, uv, 0).x;
+    precise float mask = image(scene(3424)).SampleLevel(linearClamp, uv, 0).x;
+    precise float4 scale = params(1944);
+    precise float3 start = params(1960).xyz;
+    precise float3 end = params(1972).xyz;
+    precise float t = max(0, (special ? 0.0f : 1.0f) - saturate(mad(z, scale.x, scale.y)));
+    precise float3 baseColor = mad(end - start, t, start);
+    precise float delta = mad(-(mapping.x - bottom), height, relative.z - bottom) - param(1988);
+    precise float inv = asfloat(WaveReadLaneFirst(asuint(1 / scale.z)));
+    if (isinf(inv))
+        inv = abs(inv);
+    precise float a = saturate(product(inv, mad(-scale.z, mask, delta)));
+    precise float b = saturate(product(mask, scale.w));
+    return mad(mad(1 - baseColor, a, baseColor - 1), b, 1);
+}
+
+precise float2 atlasUV(float3 view, float3 n, float3 probe)
+{
+    precise float3 reflected = mad(-(2 * inner(view, n)), n, view);
+    precise float inv = rsqrt(norm2(probe));
+    precise float3 v = product3(inv, probe);
+    precise float s = v.z >= 0 ? 1 : -1;
+    precise float h = 1 / mad(probe.z, inv, s);
+    precise float2 m = product2(v.xy, h);
+    precise float x = product(s, v.x);
+    precise float xy = product(m.y, v.x);
+    precise float3 rowX = float3(mad(m.x, x, -1), product(s, xy), x);
+    precise float3 rowY = float3(xy, mad(m.y, v.y, -s), v.y);
+    precise float3 local = mad(
+        float3(rowX.z, rowY.z, v.z), reflected.z,
+        mad(float3(rowX.y, rowY.y, v.y), reflected.y, product3(float3(rowX.x, rowY.x, v.x), reflected.x)));
+    precise float2 a = abs(local.xy);
+    precise float r = sqrt(1 - abs(local.z));
+    precise float t = product(min(a.x, a.y), 1 / (5.421010862427522e-20f + max(a.x, a.y)));
+    // Keep the original angular polynomial and fold, including both offsets.
+    precise float p = mad(t, -0.02513909712f, 0.04190388322f);
+    p = mad(p, t, 0.08817707002f);
+    p = mad(p, t, -0.2473337352f);
+    p = mad(p, t, 0.006157201715f);
+    p = mad(p, t, 0.6362265348f);
+    precise float u = a.x < a.y ? mad(-p, t, 0.9999959469f) : mad(p, t, 4.067585451e-6f);
+    precise float edge = mad(r, -u, r);
+    precise float2 folded = local.z < 0 ? float2(mad(-u, r, 1), 1 - edge) : float2(edge, product(u, r));
+    folded = asfloat(asuint(folded) ^ (asuint(local.xy) & 0x80000000u));
+    return mad(float2(folded.y + folded.x, folded.x - folded.y), 0.5f, 0.5f);
+}
+
+precise float3 atlasLevel(uint i, float2 uv, float level)
+{
+    precise float size = float(8u >> (uint(level) & 31));
+    precise float2 q = product2(uv, size);
+    precise float2 lo = min(q, 0.5f);
+    precise float hi = size - 0.5f;
+    precise float2 clamped = max(lo, min(max(q, 0.5f), hi));
+    q = select(isnan(q), min(lo, hi), clamped);
+    precise float2 origin = float2((i << 3) & 2040, (i >> 5) & 134217720);
+    precise float2 coord =
+        product2(asfloat(raw(viewEntry).Load2(viewBias + 1812)), mad(product2(8, q), 1 / size, origin));
+    return image(scene(2528)).SampleLevel(linearClamp, coord, level).xyz;
+}
+
+precise float3 specular(uint i, float3 view, float3 n, float roughness)
+{
+    uint e = probeEntry;
+    uint bits = raw(e).Load(indexed(probeBias, i * 12 + 8));
+    precise float2 uv = atlasUV(view, n, probeNormal(bits));
+    precise float a = max(0, mad(settings(256).y, roughness, -0.125f));
+    precise float lod = min(2, log2(mad(8, a, 1)));
+    precise float low = min(3, floor(lod));
+    precise float3 c = atlasLevel(i, uv, low);
+    precise float3 d = atlasLevel(i, uv, min(3, low + 1));
+    precise float f = frac(lod);
+    return mad(d - c, f >= 1 ? 0.9999999404f : f, c);
+}
+
+precise float attenuation(float z, float visibility, bool useProfile)
+{
+    precise float d = min(10, product(0.02f, z));
+    precise float a = exp2(1.4426950216f * d);
+    precise float b = exp2(mad(-1.4426950216f, d, 0));
+    precise float t = saturate((a - b) * (1 / (a + b)));
+    precise float4 k = settings(224);
+    if (useProfile)
+        k.zw = settings(240).xy;
+    return exp2(product(log2(saturate(visibility)), max(k.z, product(k.w, t * t))));
+}
+
+precise float packColor(float3 color)
+{
+    color = min(max(color, 0), 65408);
+    precise float m = max(max(max(1.52587890625e-5f, color.x), color.y), color.z);
+    uint bias = (asuint(m) + 125845504u) & 0x7f800000u;
+    // Use the rounded FP32 sums to obtain the RGB9E5 mantissas.
+    precise float3 biased = asfloat(bias) + color;
+    uint3 mantissa = asuint(biased);
+    return asfloat(((bias << 4) + 0x10000000u) | (mantissa.z << 18) | (mantissa.y << 9) | (mantissa.x & 511));
+}
+
+void halfResolution(Camera cam, uint i, uint2 pixel, float posZ)
+{
+    uint e = probeEntry;
+    uint2 probe = raw(e).Load2(indexed(probeBias, i * 12));
+    precise float z = ray(cam, project(cam, probePixel(probe.x))).z;
+    precise float scale = frame(2752).w;
+    uint w = word(pass(0), i);
+    precise float3 fields = saturate(float3(w & 63, (w >> 6) & 31, (w >> 11) & 31) *
+                                     float3(0.01587301679f, 0.03225806355f, 0.03225806355f));
+    precise float diff = mad(-z, asfloat(probe.y), posZ);
+    fields.x = saturate(product(mad(scale, fields.x, diff), 1 / scale));
+    precise float3 quantized = float3(product(63, fields.x), 31 * fields.y, 31 * fields.z);
+    uint3 bits = uint3(quantized);
+    writePixel(512, (pixel + 1) >> 1, asfloat(bits.x | (bits.y << 6) | (bits.z << 11)));
+}
+
+[numthreads(8, 4, 1)]
+void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
+{
+    tableBase = ud[1].xy;
+    gatherEntry = pass(576);
+    uint g = group.x + ud[1].z;
+    bool checker = asuint(settings(496).z) != 0;
+    uint tileIndex = g >> (checker ? 2 : 3);
+    uint tile = WaveReadLaneFirst(word(pass(32), tileIndex));
+    uint2 local = lane.xy + uint2((g << 3) & 8, (g & (checker ? 2 : 6)) << 1);
+    uint2 p = uint2(tile & 65535, tile >> 16) + local;
+    if (checker)
+        p.y += local.y + (p.x & 1);
+    precise float4 dims = settings(16);
+    if (any(dims.xy - 1 < float2(p)))
+        return;
+    uint2 mode = asuint(settings(32).zw);
+    frameEntry = scene(3936);
+    bool clear = image(scene(2752))[p].x == 0;
+    if (!clear && all(asuint(frame(2512).zw) != 0))
+        clear = flags(scene(1792))[p >> 4].x != 0;
+    if (clear)
+    {
+        if (mode.y != 0)
+            writePixel(480, p, 0);
+        else
+            writePixel(448, p, 0);
+        return;
+    }
+
+    viewEntry = scene(896);
+    worldEntry = scene(992);
+    probeEntry = scene(1120);
+    exposureEntry = scene(736);
+    viewBias = base(viewEntry);
+    worldBias = base(worldEntry);
+    probeBias = base(probeEntry);
+    exposureBias = base(exposureEntry);
+    Camera cam = camera();
+    precise float2 stepXY = cam.size.zw + cam.size.zw;
+    cam.stepXY = float2(asfloat(WaveReadLaneFirst(asuint(stepXY.x))), -stepXY.y);
+    precise float2 pixel = cam.size.xy * saturate((0.5f + float2(p)) * dims.zw);
+    uint2 q = uint2(pixel);
+    precise float3 dir = ray(cam, project(cam, q));
+    precise float z = depthAt(cam, q);
+    precise float3 pos = product3(z, dir);
+    uint tag = flags(scene(1856))[q].y;
+    bool special = (tag & 8) != 0;
+    precise float strengthScale = settings(208).w;
+    precise float3 relative = mad(z, dir, -asfloat(row(pass(544), 192)).xyz);
+    precise float4 surface = image(pass(160))[p];
+    precise float3 n = normal(surface.xyz);
+    uint index = (p.x & 127) | ((p.y & 127) << 7) | ((mode.x & 7) << 14);
+    precise float3 noise = (unpackBytes(word(scene(1536), index)) + 0.5f) * 0.00390625f;
+    Samples s = gather(cam, asuint(params(1796).xyz), pixel, n, z, pos, noise);
+    uint chosen = s.chosen == 0xffffffffu ? s.closest : s.chosen;
+    precise float4 bent = bentNormal(p, n);
+    Cone c = cone(bent, n, 1 / z, cam.size.y, special, strengthScale);
+    precise float3 light = diffuse(s, chosen, harmonics(c));
+    light = lighting(light, z, relative, n.z, c.visibility, special);
+    precise float3 rgb = product3(exposure(4), product3(light, tint(relative, z, special)));
+    if (mode.y != 0)
+        writePixel(480, p, packColor(rgb));
+    else
+        writePixel(448, p, float4(rgb, 0));
+
+    precise float visibility = saturate(product(1.176470518f, inner(product3(c.axis, bent.w), n)));
+    Buffer<uint2> ages = ResourceDescriptorHeap[slot(scene(1472))]; // R8G8_UINT
+    uint age = ages.Load(min(chosen, 134217727u)).y;
+    precise float decay = exp2(product(settings(128).x, log2(mad(-0.00392156886f, float(age), 1))));
+    precise float2 quantized = float2(product(7, visibility), 15 * decay);
+    uint packed = (s.total == 0 ? 128 : 0) | (uint(quantized.x) << 4) | uint(quantized.y);
+    writePixel(352, p, float4(asfloat(packed), 0, 0, 0));
+
+    uint mask = flags(pass(256))[p].y;
+    precise float3 view = unit(dir);
+    if (mask & 4)
+    {
+        precise float4 other = image(pass(320))[p];
+        precise float roughness = max(0.001f, other.w * other.w);
+        precise float3 v = specular(chosen, view, normal(other.xyz), roughness);
+        writePixel(384, p, float4(product3(v, attenuation(z, visibility, false)), 0));
+    }
+    else
+        writePixel(384, p, 0);
+    if (mask & 8)
+    {
+        precise float r = float(uint(product(255, surface.w)) & 127) * 0.007874015719f;
+        writePixel(416, p, float4(specular(chosen, view, n, max(0.001f, r * r)), 0));
+    }
+    if (((p.x | p.y) & 1) == 0)
+        halfResolution(cam, chosen, p, pos.z);
+}
