@@ -389,6 +389,14 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
+type WatchPiece = (usize, usize, (usize, usize));
+
+/// One write-watch query per run of adjacent or shared pages within a
+/// single gap. Keep the parent gap on each piece instead of repacking.
+fn watch_groups(pieces: &[WatchPiece]) -> impl Iterator<Item = &[WatchPiece]> {
+    pieces.chunk_by(|a, b| a.2 == b.2 && b.0 / PAGE <= (a.1 - 1) / PAGE + 1)
+}
+
 type WatchWrites = Vec<(usize, u64)>;
 
 thread_local! {
@@ -4435,7 +4443,7 @@ impl Shadow {
         let mut any = false;
         let mut bytes = 0;
         // The parts outside final ranges, each with its gap.
-        let mut pieces: Vec<(usize, usize, (usize, usize))> = Vec::new();
+        let mut pieces: Vec<WatchPiece> = Vec::new();
         for &(from, to) in gaps {
             let once = |a: usize, b: usize| {
                 #[cfg(feature = "diagnostics")]
@@ -4471,17 +4479,10 @@ impl Shadow {
     /// between two pieces splits them, and its pages are not asked about. A
     /// page is noted copied if its gap holds all of it that is in the copy:
     /// the bytes of it outside the pieces are final and in the copy.
-    fn update_pieces(&self, pieces: &[(usize, usize, (usize, usize))]) -> usize {
+    fn update_pieces(&self, pieces: &[WatchPiece]) -> usize {
         let mut bytes = 0;
-        let mut i = 0;
-        while i < pieces.len() {
-            let span = pieces[i].2;
-            let mut k = i + 1;
-            while k < pieces.len() && pieces[k].2 == span && pieces[k].0 / PAGE <= (pieces[k - 1].1 - 1) / PAGE + 1 {
-                k += 1;
-            }
-            let group: Vec<(usize, usize)> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
-            i = k;
+        for group in watch_groups(pieces) {
+            let span = group[0].2;
             let (first, last) = (group[0].0, group[group.len() - 1].1);
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
@@ -4496,7 +4497,7 @@ impl Shadow {
                         crate::regions::asked(first, us);
                         crate::askwhy::asked(first, last, us);
                     }
-                    let copied = self.copy_stale_pieces(&group, span, now, written);
+                    let copied = self.copy_stale_pieces(group, span, now, written);
                     Some(copied)
                 });
                 if let Some(copied) = copied_opt {
@@ -4513,7 +4514,7 @@ impl Shadow {
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             }
             // Not watched (or nothing asked): copied whole.
-            bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
+            bytes += group.iter().map(|&(a, b, _)| self.update_free(a, b)).sum::<usize>();
         }
         bytes
     }
@@ -4523,7 +4524,7 @@ impl Shadow {
     /// them before any page is noted, so a page two pieces share is copied
     /// in both; a page is noted copied at `now` if `span` holds all of it
     /// that is in the copy.
-    fn copy_stale_pieces(&self, pieces: &[(usize, usize)], span: (usize, usize), now: u64, written: &[(usize, u64)]) -> usize {
+    fn copy_stale_pieces(&self, pieces: &[WatchPiece], span: (usize, usize), now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let first = pieces[0].0 / PAGE;
@@ -4531,7 +4532,16 @@ impl Shadow {
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
         // Per page of the pieces: stale, and why.
-        let mut stale: Vec<Option<bool>> = Vec::with_capacity(last + 1 - first);
+        // Avoid allocating page flags under the stamp lock for short runs.
+        let count = last + 1 - first;
+        let mut local = [None; 64];
+        let mut heap;
+        let stale = if count <= local.len() {
+            &mut local[..count]
+        } else {
+            heap = vec![None; count];
+            heap.as_mut_slice()
+        };
         for page in first..=last {
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
@@ -4542,16 +4552,14 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             if *at == 0 || write > *at {
-                stale.push(Some(*at == 0));
+                stale[page - first] = Some(*at == 0);
                 if (page * PAGE).max(start) >= span.0 && ((page + 1) * PAGE).min(end) <= span.1 {
                     *at = now;
                 }
-            } else {
-                stale.push(None);
             }
         }
         let mut bytes = 0;
-        for &(a, b) in pieces {
+        for &(a, b, _) in pieces {
             let mut run: Option<usize> = None;
             let (lo, hi) = (a / PAGE, (b - 1) / PAGE);
             for page in lo..=hi + 1 {
@@ -7798,6 +7806,44 @@ mod tests {
         assert_eq!(ranges.iter().map(|s| s.first_range).collect::<Vec<_>>(), [true, false]);
         assert_eq!(ranges.iter().filter(|s| s.own_buffer()).map(OwnedSend::reaper_bytes)
             .collect::<Vec<_>>(), [16 << 20, 0]);
+    }
+
+    #[test]
+    fn watch_groups_borrow_pieces_without_crossing_gaps_or_skipped_pages() {
+        let gap = (0, 6 * PAGE);
+        let pieces = [
+            (0, 4, gap),
+            (8, PAGE, gap),
+            (PAGE + 1, 2 * PAGE, gap),
+            (3 * PAGE, 3 * PAGE + 8, gap),
+            (6 * PAGE, 6 * PAGE + 4, (6 * PAGE, 6 * PAGE + 4)),
+            (6 * PAGE + 4, 6 * PAGE + 8, (6 * PAGE + 4, 7 * PAGE)),
+        ];
+        assert_eq!(watch_groups(&[]).count(), 0);
+        let groups: Vec<_> = watch_groups(&pieces).collect();
+        assert_eq!(groups, [&pieces[..3], &pieces[3..4], &pieces[4..5], &pieces[5..]]);
+        assert_eq!(groups[0].as_ptr(), pieces.as_ptr());
+    }
+
+    // cargo test --release -p larp-gpu --lib watch_groups_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn watch_groups_cost() {
+        let pieces: Vec<_> = (0..128).map(|i| (2 * i * PAGE, 2 * i * PAGE + 64, (0, 256 * PAGE))).collect();
+        let mut times = Vec::new();
+        for pass in 0..16 {
+            let start = std::time::Instant::now();
+            for _ in 0..1000 {
+                for group in watch_groups(std::hint::black_box(&pieces)) {
+                    std::hint::black_box(group);
+                }
+            }
+            if pass != 0 {
+                times.push(start.elapsed());
+            }
+        }
+        times.sort_unstable();
+        eprintln!("1000 group scans min/median/max {:?} {:?} {:?}", times[0], times[7], times[14]);
     }
 
     #[test]
