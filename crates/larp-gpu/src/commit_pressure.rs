@@ -190,8 +190,10 @@ impl Reading {
 /// in the log: a warning the first time a tight or critical level is
 /// entered, the info level after that and on the way back. A rise holds the
 /// kept mip textures to the new level's ceiling at once
-/// (`crate::mips::trim_kept`), which takes the mip handles' lock: the
-/// caller holds no lock.
+/// (`crate::mips::trim_kept`), which takes the mip handles' lock; a drop
+/// wakes pipeline workers parked under the stricter background cap
+/// (`crate::pipeline::wake_workers`), which takes the pipeline queue lock.
+/// The caller holds no lock.
 pub(crate) fn note(reading: Reading) {
     if !enabled() {
         return;
@@ -232,6 +234,8 @@ pub(crate) fn note(reading: Reading) {
     }
     if now > was {
         crate::mips::trim_kept(now);
+    } else {
+        crate::pipeline::wake_workers();
     }
 }
 

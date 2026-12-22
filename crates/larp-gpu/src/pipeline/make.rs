@@ -3663,7 +3663,7 @@ impl PermitState {
     /// background work pauses during [`WriterPace::Wait`] and proceeds one
     /// pipeline at a time during [`WriterPace::Stalled`] so warmup and world
     /// entry cannot hang behind stalled disk writes.
-    fn admits(&self, lane: Lane, pace: super::blobs::WriterPace) -> bool {
+    fn admits(&self, lane: Lane, pace: super::blobs::WriterPace, pressure: crate::commit_pressure::CommitPressure) -> bool {
         if self.active >= self.limits.total {
             return false;
         }
@@ -3674,7 +3674,14 @@ impl PermitState {
                     return false;
                 }
                 let cap = match pace {
-                    super::blobs::WriterPace::Open => self.limits.background,
+                    // Cap new speculative work only. The progress thread already
+                    // samples growable commit with hysteresis. Do not query the OS
+                    // under the queue lock or cancel a compile that owns a permit.
+                    super::blobs::WriterPace::Open => match pressure {
+                        crate::commit_pressure::CommitPressure::Normal => self.limits.background,
+                        crate::commit_pressure::CommitPressure::Tight => self.limits.background.div_ceil(2),
+                        crate::commit_pressure::CommitPressure::Critical => self.limits.background.min(1),
+                    },
                     super::blobs::WriterPace::Wait(_) => 0,
                     super::blobs::WriterPace::Stalled => self.limits.background.min(1),
                 };
@@ -3915,10 +3922,11 @@ impl Queue {
     /// asked-for one while any permit is free, queued work only while its share
     /// ([`PermitState::admits`]) allows one. `None` when there is nothing it
     /// may take: the worker waits then in [`next_paced_in`], holding no permit.
-    fn pop_with(&mut self, worker: usize, pace: super::blobs::WriterPace) -> Option<Arc<Pending>> {
+    fn pop_with(&mut self, worker: usize, pace: super::blobs::WriterPace,
+                pressure: crate::commit_pressure::CommitPressure) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = if self.permits.admits(Lane::Urgent, pace) {
+        let requested = if self.permits.admits(Lane::Urgent, pace, pressure) {
             std::iter::from_fn(|| self.requested.pop_front())
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
         } else {
@@ -3927,7 +3935,7 @@ impl Queue {
         let (p, lane) = match requested {
             Some(p) => (p, Lane::Urgent),
             // A queued entry can have been asked for since, and claimed.
-            None if self.permits.admits(Lane::Background, pace) => {
+            None if self.permits.admits(Lane::Background, pace, pressure) => {
                 let compute = std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED);
                 let p = match compute {
@@ -3952,7 +3960,7 @@ impl Queue {
 
     #[cfg(test)]
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
-        self.pop_with(worker, super::blobs::WriterPace::Open)
+        self.pop_with(worker, super::blobs::WriterPace::Open, crate::commit_pressure::CommitPressure::Normal)
     }
 
     /// The first queued graphics pipeline none of whose shaders another
@@ -4108,7 +4116,27 @@ fn next_paced_in<'a>(
     queue: &'a Mutex<Queue>,
     available: &'a Condvar,
     worker: usize,
+    pace: impl FnMut() -> super::blobs::WriterPace,
+    on_pace_wait: impl FnMut(Duration),
+    stop: impl FnMut() -> bool,
+) -> Option<(Arc<Pending>, CompilePermit<'a>)> {
+    next_paced_with_pressure_in(
+        queue,
+        available,
+        worker,
+        pace,
+        crate::commit_pressure::current,
+        on_pace_wait,
+        stop,
+    )
+}
+
+fn next_paced_with_pressure_in<'a>(
+    queue: &'a Mutex<Queue>,
+    available: &'a Condvar,
+    worker: usize,
     mut pace: impl FnMut() -> super::blobs::WriterPace,
+    mut pressure: impl FnMut() -> crate::commit_pressure::CommitPressure,
     mut on_pace_wait: impl FnMut(Duration),
     mut stop: impl FnMut() -> bool,
 ) -> Option<(Arc<Pending>, CompilePermit<'a>)> {
@@ -4118,7 +4146,7 @@ fn next_paced_in<'a>(
             return None;
         }
         let writer_pace = pace();
-        if let Some(p) = held.pop_with(worker, writer_pace) {
+        if let Some(p) = held.pop_with(worker, writer_pace, pressure()) {
             break p;
         }
         match writer_pace {
@@ -7072,6 +7100,100 @@ mod tests {
             held.permits.background,
             held.permits.inline,
         )
+    }
+
+    #[test]
+    fn commit_pressure_defers_background_work_without_losing_it_or_blocking_requests() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        use super::super::blobs::WriterPace::{Open, Stalled, Wait};
+
+        let queue = limited(6); // Four background permits normally, two when tight.
+        let mut q = queue.lock().unwrap();
+        let jobs = ["a", "b", "c", "d"].map(|key| pending("compute", key));
+        for p in &jobs {
+            q.push(p, QUEUED);
+        }
+        assert!(q.pop_with(0, Wait(Duration::from_millis(1)), Critical).is_none());
+        assert!(Arc::ptr_eq(&q.pop_with(0, Open, Critical).unwrap(), &jobs[0]));
+        assert!(q.pop_with(1, Open, Critical).is_none());
+        assert!(q.pop_with(1, Stalled, Tight).is_none());
+        assert!(Arc::ptr_eq(&q.pop_with(1, Open, Tight).unwrap(), &jobs[1]));
+        assert!(q.pop_with(2, Open, Tight).is_none());
+        let urgent = pending("compute", "urgent");
+        q.push(&urgent, REQUESTED);
+        assert!(Arc::ptr_eq(&q.pop_with(2, Open, Critical).unwrap(), &urgent));
+        assert_eq!(q.permits.background, 2);
+        q.done(2);
+        q.done(0);
+        assert!(q.pop_with(0, Open, Critical).is_none());
+        q.done(1);
+        assert!(Arc::ptr_eq(&q.pop_with(0, Open, Critical).unwrap(), &jobs[2]));
+        assert!(Arc::ptr_eq(&q.pop_with(1, Open, Normal).unwrap(), &jobs[3]));
+        q.done(0);
+        q.done(1);
+        assert_eq!(q.permits.active, 0);
+        assert!(!q.has_background());
+    }
+
+    #[test]
+    fn pressure_relief_wakes_parked_background_worker() {
+        use std::sync::atomic::{AtomicBool, AtomicU8};
+        use crate::commit_pressure::CommitPressure::{Critical, Normal};
+        use super::super::blobs::WriterPace::Open;
+
+        let queue = limited(6);
+        let available = Condvar::new();
+        let pressure = AtomicU8::new(Critical as u8);
+        let read_pressure = || match pressure.load(Ordering::Relaxed) {
+            2 => Critical,
+            _ => Normal,
+        };
+        let a = pending("compute", "a");
+        let b = pending("compute", "b");
+        {
+            let mut q = queue.lock().unwrap();
+            q.push(&a, QUEUED);
+            q.push(&b, QUEUED);
+        }
+        // Worker 0 takes the single Critical background permit and holds it.
+        let (first, _permit0) = next_paced_with_pressure_in(
+            &queue,
+            &available,
+            0,
+            || Open,
+            read_pressure,
+            |_| {},
+            || false,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &a));
+
+        let taken = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let worker1 = s.spawn(|| {
+                let (second, _permit1) = next_paced_with_pressure_in(
+                    &queue,
+                    &available,
+                    1,
+                    || Open,
+                    read_pressure,
+                    |_| {},
+                    || false,
+                )
+                .unwrap();
+                assert!(Arc::ptr_eq(&second, &b));
+                taken.store(true, Ordering::Release);
+            });
+            // Wait briefly and verify worker 1 stays parked while Critical holds.
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!taken.load(Ordering::Acquire));
+
+            // Relieve pressure and wake workers (matching commit_pressure::note).
+            pressure.store(Normal as u8, Ordering::Relaxed);
+            wake_workers_in(&queue, &available);
+            worker1.join().unwrap();
+        });
+        assert!(taken.load(Ordering::Acquire));
     }
 
     #[test]
