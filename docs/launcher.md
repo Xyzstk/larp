@@ -47,10 +47,26 @@ Each switch of [Environment variables](environment-variables.md) that players us
 | Setting | File |
 |---|---|
 | Frame rate target, streaming budget | `options.ini` |
-| Every `LARP_*` switch | `user.env` (Linux: `~/.config/larp/launch.ini`) |
+| What the F10 menu has too: resolution, window mode, HDR, upscaler and its quality, frame generation, Reflex | the F10 menu's own files, `settings.ini` and `menu_style.ini` in the game's folder under `data` |
+| Every other `LARP_*` switch | `user.env` (Linux: `~/.config/larp/launch.ini`) |
 | Keyboard layout, mouse and driving options | `controls.ini`, only once the game has written one (change any control in F10 first). Key bindings in it are never touched. |
 
 Your comments, the order of your lines and the file's line endings are kept. **Default** removes a line so LARP's own default applies, and **Reset LARP settings to defaults** does that for every row while leaving lines the launcher does not manage. Switches that are not in every build are marked **[Experimental]**.
+
+### Settings that the F10 menu has too
+
+The launcher and the F10 menu write the same line, so a choice made in the launcher counts at the next start, F10 can change it afterwards, and the launcher then shows the new value.
+
+- A `LARP_*` line in `user.env` wins over that file, and F10 shows its row as fixed. The launcher of v1.4-rc.3 wrote such lines. Settings names them and has a button, **Let the F10 menu change them too**, that moves them with their values. Without it they stay as they are and still count. Changing one of these settings in the launcher moves that one, and a message says so.
+- A value that F10 has no step for (1200 nits, for example) stays in `user.env` and is shown as set by hand.
+- A line in `user.ps1` wins over everything. The launcher does not change that file; the row says so instead.
+- The game keeps these files in memory while it runs. The launcher does not change them then: use F10, or close the game first.
+- The frame rate is the exception: the start scripts set it at every start from `options.ini`, so F10 cannot change it. Change it in the launcher.
+- On Linux, frame generation and Reflex stay in `launch.ini`, because `run.sh` sets them itself on NVIDIA cards when that file does not.
+
+### Safe mode after a crash
+
+When a run did not end cleanly, LARP starts the next one in safe mode: no mods, no frame generation (`LARP_FRAME_GENERATION=off`), and in a window, for that run only. The launcher shows a message when that happens, and F10 names safe mode as what fixes those rows. Your settings are not changed. **STOP** in the launcher does not count as a crash.
 
 **Input preset** sets the same switches as the keyboard and gamepad launchers in `docs/launchers`.
 
@@ -59,6 +75,8 @@ Also in Settings: the look, text size (80 % to 200 %), reduce motion, the system
 ## Saves
 
 **Back up saves now** writes a zip of every profile's `saves` and `storage` folders to the launcher's `save-backups` folder. **Restore** first backs up what is there now, then puts the chosen backup in place; the two folders always move together. If either cannot be replaced (the game is still open, for example), both are put back as they were. Should that fail as well, the message gives the full path of the backup made just before, and of the folder your saves were kept in.
+
+**Bring in existing saves** copies the saves of another Larp folder into the one you use now. Each Larp folder has its own `data` folder, so a copy unpacked or downloaded somewhere else starts a new game. Choose the old Larp folder, its `data` folder or the game's folder in it. The launcher shows how many files it found, their size and when the game last saved, and copies them only after you agree. The current saves are backed up first and replaced as a whole. The old folder is only read. A folder without both `saves` and `storage` is refused, because the game may start anew without `storage`. Series X and Series S use the same saves. For a check in more detail, see [Finding, checking and backing up game saves](save-migration.md).
 
 ## Mods
 

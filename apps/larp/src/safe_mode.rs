@@ -531,6 +531,8 @@ pub fn apply(plan: &Plan) {
         // the environment.
         unsafe { std::env::set_var(o.var, &o.value) };
     }
+    // The settings menu says of these that Safe Mode set them.
+    larp_hle::settings::set_by_safe_mode(plan.overrides.iter().map(|o| o.var).collect());
     for line in banner(plan).lines() {
         println!("{line}");
         tracing::info!("{line}");

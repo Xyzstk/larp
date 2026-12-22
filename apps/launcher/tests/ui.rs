@@ -430,6 +430,30 @@ fn pages_survive_large_text_and_a_small_window() {
     );
 }
 
+/// A line in user.env that keeps F10 from changing a setting is named on the page,
+/// and the button beside it moves the choice to F10's own file.
+#[test]
+fn a_setting_that_f10_cannot_change_is_named_with_a_way_out() {
+    use larpcity_launcher::core::Os;
+    let mut app = demo_app("ui-f10");
+    app.os = Os::Windows;
+    let env = app.larp_root().join("user.env");
+    std::fs::write(&env, "LARP_FRAME_GENERATION=2x\r\nLARP_NO_MODS=1\r\n").unwrap();
+    app.reload_files();
+    app.page = Page::Settings;
+    let mut h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, "the F10 menu cannot change Frame generation, because user.env"));
+    click_in_view(&mut h, "Let the F10 menu change them too");
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), "LARP_NO_MODS=1\r\n");
+    let own = h.state().app.saves_folder().join("settings.ini");
+    assert!(
+        std::fs::read_to_string(own)
+            .unwrap()
+            .contains("frame_generation = 2x\n")
+    );
+    assert!(!has(&h, "the F10 menu cannot change Frame generation"));
+}
+
 #[test]
 fn footer_links_settings_and_mods() {
     let mut h = harness(demo_app("ui-links"), [1400.0, 800.0]);

@@ -124,4 +124,6 @@ BLAKE3 hash of the manifest, and any entries left out. Safety rules:
 **Restoring is manual for now:** extract the zip and copy its `saves\` and
 `storage\` folders into `Larp\data\7952987A\`, keeping the same level. Do not copy
 `settings.ini` or `temp\`. An `larp saves import`/`apply` command is a follow-up;
-this MVP only makes safe backups so data loss is avoidable today.
+this MVP only makes safe backups so data loss is avoidable today. The LarpCity
+Launcher copies a profile in for you, with a backup first: Settings, Save backups,
+**Bring in existing saves** (see [Launcher](launcher.md)).

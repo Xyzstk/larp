@@ -216,6 +216,12 @@ fn build_in(home: &Path) -> Demo {
         b"not a program: a placeholder for tests",
     )
     .unwrap();
+    // LARP names the profile folder after the title id in this file.
+    fs::write(
+        game_dir.join("MicrosoftGame.config"),
+        format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<Game configVersion=\"1\">\r\n  <TitleId>{PROFILE}</TitleId>\r\n</Game>\r\n"),
+    )
+    .unwrap();
     picture(&game_dir.join("logo.png"), 150, 150);
     landscape(&game_dir.join("splash.png"), 1280, 420);
 

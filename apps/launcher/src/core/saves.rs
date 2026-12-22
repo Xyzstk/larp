@@ -2,7 +2,8 @@
 //! Save backup and restore. A profile is a folder under LARP's data folder holding
 //! `saves` and `storage`; the two are always backed up and restored together, as
 //! LARP's setup guide requires. A restore first backs up what is there now, and
-//! replaces the two folders of a profile together or not at all.
+//! replaces the two folders of a profile together or not at all. Saves from another
+//! folder are brought in the same way; that folder is only read.
 
 use super::failpoint;
 use super::timefmt;
@@ -318,6 +319,198 @@ fn swap_in(
     Err(message)
 }
 
+/// Saves found in a folder the player chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// The folder that holds `saves` and `storage`.
+    pub folder: PathBuf,
+    pub files: usize,
+    pub bytes: u64,
+    /// When the newest file under `saves` was written.
+    pub newest_unix: u64,
+}
+
+fn has_part(dir: &Path) -> bool {
+    PARTS.iter().any(|p| dir.join(p).is_dir())
+}
+
+/// Every file under `dir`, relative to it, with its size and the time it was written.
+/// A link is refused: what it leads to is not in the folder, and leaving it out
+/// quietly would bring in half a save.
+fn files_under(dir: &Path) -> Result<Vec<(PathBuf, u64, u64)>, String> {
+    let io = |at: &Path, e: std::io::Error| format!("Could not read {}: {e}", at.display());
+    let mut out = Vec::new();
+    let mut todo = vec![PathBuf::new()];
+    while let Some(rel) = todo.pop() {
+        let at = dir.join(&rel);
+        for entry in fs::read_dir(&at).map_err(|e| io(&at, e))? {
+            let entry = entry.map_err(|e| io(&at, e))?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| io(&path, e))?;
+            let rel = rel.join(entry.file_name());
+            if kind.is_dir() {
+                todo.push(rel);
+            } else if kind.is_file() {
+                let meta = entry.metadata().map_err(|e| io(&path, e))?;
+                let written = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                out.push((rel, meta.len(), written));
+            } else {
+                return Err(format!(
+                    "{} is a link. Copy the real files into that folder first.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Looks for the saves of `profile` in `chosen`: that profile's folder itself, its
+/// `saves` or `storage`, the `data` folder around it, or a whole Larp folder. The
+/// message for one that cannot be used says what to do. Nothing is changed.
+pub fn look_in(chosen: &Path, profile: &str) -> Result<Found, String> {
+    if !chosen.is_dir() {
+        return Err("That folder does not exist.".into());
+    }
+    let is_part = chosen.file_name().is_some_and(|n| {
+        PARTS
+            .iter()
+            .any(|p| n.to_string_lossy().eq_ignore_ascii_case(p))
+    });
+    let folder = [
+        Some(chosen.to_owned()),
+        Some(chosen.join(profile)),
+        Some(chosen.join("data").join(profile)),
+        Some(chosen.join("Larp").join("data").join(profile)),
+        chosen.parent().filter(|_| is_part).map(Path::to_owned),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|d| has_part(d))
+    .ok_or_else(|| {
+        format!(
+            "No saves of this game were found in {}. Choose the Larp folder you played from before, its data folder, or the folder {profile} in it.",
+            chosen.display()
+        )
+    })?;
+    // LARP names the folder of each game after its id. One named after another id
+    // holds the saves of another game.
+    let name = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let is_id = name.len() == 8 && name.chars().all(|c| c.is_ascii_hexdigit());
+    if is_id && !name.eq_ignore_ascii_case(profile) {
+        return Err(format!(
+            "The saves in {} belong to another game: this one's are in a folder named {profile}.",
+            folder.display()
+        ));
+    }
+    for part in PARTS {
+        if !folder.join(part).is_dir() {
+            return Err(format!(
+                "{} has no {part} folder. Saves and storage belong together: without both the game may start anew. Copy the missing folder there from where you played before, then try again.",
+                folder.display()
+            ));
+        }
+    }
+    // The game reads the outer one; which of the two is wanted is the player's to say.
+    let inner = folder.join(profile);
+    if !is_part && has_part(&inner) {
+        return Err(format!(
+            "There are two sets of saves here: one in {} and one in {} inside it. Choose the one you want by its own saves folder.",
+            folder.display(),
+            inner.display()
+        ));
+    }
+    count(folder)
+}
+
+fn count(folder: PathBuf) -> Result<Found, String> {
+    let saves = files_under(&folder.join(PARTS[0]))?;
+    if saves.is_empty() {
+        return Err(format!(
+            "The saves folder in {} is empty, so there is nothing to bring in.",
+            folder.display()
+        ));
+    }
+    let storage = files_under(&folder.join(PARTS[1]))?;
+    Ok(Found {
+        files: saves.len() + storage.len(),
+        bytes: saves.iter().chain(&storage).map(|f| f.1).sum(),
+        newest_unix: saves.iter().map(|f| f.2).max().unwrap_or(0),
+        folder,
+    })
+}
+
+/// Copies the saves in `from` (a folder `look_in` found) to `profile` under
+/// `data_dir`. What is there now is backed up first (the returned path) and then
+/// replaced as a whole, all or nothing, as in `restore`. `from` is only read.
+pub fn bring_in(
+    from: &Path,
+    data_dir: &Path,
+    profile: &str,
+    backups: &Path,
+    now: u64,
+) -> Result<Option<PathBuf>, String> {
+    let io = |e: std::io::Error| format!("Could not copy the saves: {e}");
+    let home = data_dir.join(profile);
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(from), fs::canonicalize(&home)) {
+        if a == b {
+            return Err(
+                "These are the saves LARP uses already, so there is nothing to bring in.".into(),
+            );
+        }
+        if PARTS.iter().any(|p| a.starts_with(b.join(p))) {
+            return Err(
+                "That folder is inside the saves LARP uses now. Move it out of there first.".into(),
+            );
+        }
+    }
+    let stage = data_dir.join(format!(".bring-in-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    let result = (|| {
+        for part in PARTS {
+            let (source, target) = (from.join(part), stage.join(profile).join(part));
+            fs::create_dir_all(&target).map_err(io)?;
+            for (rel, size, _) in files_under(&source)? {
+                let to = target.join(&rel);
+                if let Some(dir) = to.parent() {
+                    fs::create_dir_all(dir).map_err(io)?;
+                }
+                let copied = failpoint::check("bring in", &rel.to_string_lossy())
+                    .and_then(|_| fs::copy(source.join(&rel), &to))
+                    .map_err(io)?;
+                if copied != size {
+                    return Err(format!(
+                        "{} changed while it was copied. Close the game that uses it and try again.",
+                        source.join(&rel).display()
+                    ));
+                }
+            }
+        }
+        let safety = if profiles(data_dir).is_empty() {
+            None
+        } else {
+            Some(backup_with(
+                data_dir,
+                backups,
+                "before-bringing-in",
+                now,
+                false,
+            )?)
+        };
+        swap_in(&stage, data_dir, &[profile.to_owned()], safety.as_deref())?;
+        Ok(safety)
+    })();
+    let _ = fs::remove_dir_all(&stage);
+    result
+}
+
 fn archive_has_dir(archive: &Path, name: &str) -> bool {
     fs::File::open(archive)
         .ok()
@@ -569,6 +762,121 @@ mod tests {
             held.exists(),
             "a later restore does not delete what was kept"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every file under `dir` with its content.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out: Vec<_> = files_under(dir)
+            .unwrap()
+            .into_iter()
+            .map(|(rel, ..)| (rel.clone(), fs::read(dir.join(rel)).unwrap()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn saves_are_found_from_any_folder_around_them() {
+        let dir = temp_dir("look");
+        let profile = "0A1B2C3D";
+        let old = dir.join("old");
+        let data = old.join("Larp").join("data");
+        seed(&data, profile, "old");
+        let home = data.join(profile);
+        for chosen in [
+            old.clone(),
+            old.join("Larp"),
+            data.clone(),
+            home.clone(),
+            home.join("saves"),
+            home.join("storage"),
+        ] {
+            let found = look_in(&chosen, profile).expect(&chosen.display().to_string());
+            assert_eq!((&found.folder, found.files, found.bytes), (&home, 2, 10));
+            assert!(found.newest_unix > 1_700_000_000);
+        }
+        let refused = |chosen: &Path| look_in(chosen, profile).unwrap_err();
+        assert!(refused(&dir.join("gone")).contains("does not exist"));
+        assert!(refused(&dir).contains(profile), "says which folder to look for");
+        // The saves of another game, however they were pointed at.
+        seed(&data, "11111111", "other");
+        assert!(refused(&data.join("11111111")).contains("another game"));
+        assert!(look_in(&data, profile).is_ok(), "this game's are beside them");
+        // A copy made into itself: which of the two is meant has to be said.
+        seed(&home, profile, "inner");
+        assert!(refused(&home).contains("two sets of saves"));
+        assert!(refused(&data).contains("two sets of saves"));
+        assert_eq!(look_in(&home.join("saves"), profile).unwrap().folder, home);
+        let inner = home.join(profile);
+        assert_eq!(look_in(&inner, profile).unwrap().folder, inner);
+        // Half a profile, and an empty one.
+        fs::remove_dir_all(inner.join("storage")).unwrap();
+        assert!(refused(&inner).contains("no storage folder"));
+        fs::create_dir_all(inner.join("storage")).unwrap();
+        fs::remove_dir_all(inner.join("saves/0001")).unwrap();
+        assert!(refused(&inner).contains("is empty"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saves_brought_in_replace_the_old_ones_after_a_backup_and_stay_where_they_were() {
+        use crate::core::failpoint;
+        let dir = temp_dir("bring");
+        let (data, backups) = (dir.join("data"), dir.join("backups"));
+        let profile = "0A1B2C3D";
+        let from = dir.join("elsewhere");
+        seed(&dir, "elsewhere", "old game");
+        fs::create_dir_all(from.join("storage/empty")).unwrap();
+        fs::write(from.join("settings.ini"), "of the other copy").unwrap();
+        let source = tree(&from);
+
+        // Nothing there yet: no backup is needed.
+        assert_eq!(bring_in(&from, &data, profile, &backups, 1000), Ok(None));
+        let slot = data.join(profile).join("saves/0001/slot.bin");
+        assert_eq!(read(slot.clone()), "old game");
+        assert!(
+            !data.join(profile).join("settings.ini").exists(),
+            "only saves and storage are copied"
+        );
+
+        // A new game was started meanwhile: it is kept in a backup, not merged.
+        seed(&data, profile, "new game");
+        fs::write(data.join(profile).join("saves/0001/new.bin"), "n").unwrap();
+        let now = tree(&data);
+
+        // A copy that fails halfway changes nothing.
+        for place in ["bring in cfg", "restore swap 0A1B2C3D/storage"] {
+            let place = place.replace("cfg", &Path::new("settings").join("cfg").to_string_lossy());
+            failpoint::arm(&[place.as_str()]);
+            let failed = bring_in(&from, &data, profile, &backups, 1500);
+            failpoint::disarm();
+            assert!(failed.is_err(), "{place}");
+            assert_eq!(tree(&data), now, "{place}");
+        }
+
+        let safety = bring_in(&from, &data, profile, &backups, 2000)
+            .unwrap()
+            .expect("a backup of the new game");
+        assert!(safety.to_string_lossy().ends_with("before-bringing-in.zip"));
+        assert_eq!(read(slot.clone()), "old game");
+        assert!(!data.join(profile).join("saves/0001/new.bin").exists());
+        assert_eq!(read(data.join(profile).join("settings.ini")), "keep me");
+        assert_eq!(tree(&from), source, "the source is only read");
+        assert_eq!(profiles(&data), [profile]);
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 1, "nothing left over");
+        restore(&safety, &data, &backups, 3000).unwrap();
+        assert_eq!(read(slot), "new game");
+
+        // The saves in use are not brought into themselves.
+        let used = data.join(profile);
+        let before = list(&backups).len();
+        assert!(
+            bring_in(&used, &data, profile, &backups, 4000)
+                .unwrap_err()
+                .contains("uses already")
+        );
+        assert_eq!(list(&backups).len(), before);
         fs::remove_dir_all(dir).unwrap();
     }
 

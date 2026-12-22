@@ -25,6 +25,10 @@ pub fn home(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
                 .color(p.text_muted),
             );
         }
+        // The message about it leaves while the game covers this window; this stays.
+        if let Some(mode) = app.safe_mode {
+            ui.label(RichText::new(format!("Note: {}", mode.message())).color(p.text_muted));
+        }
         statistics(ui, app, p);
         achievement_strip(ui, app, p);
     });

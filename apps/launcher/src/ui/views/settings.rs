@@ -7,7 +7,7 @@ use crate::core::config::Theme;
 use crate::core::larp::InputPreset;
 use crate::core::settings_schema::{self, Kind, Setting};
 use crate::core::timefmt;
-use crate::ui::app::{Action, App, Confirm, NoticeKind, Pick};
+use crate::ui::app::{Action, App, Confirm, NoticeKind, Pick, SAVES_SECTION};
 use crate::ui::theme::Palette;
 use crate::ui::widgets::{self as w, CONTROL_WIDTH};
 use eframe::egui::{self, Align, CornerRadius, Key, Stroke, StrokeKind, Ui};
@@ -23,7 +23,7 @@ const JUMP_TIME: std::time::Duration = std::time::Duration::from_millis(700);
 
 const LOOK: &str = "Look and accessibility";
 const GAME: &str = "Game and folders";
-const SAVES: &str = "Save backups";
+const SAVES: &str = SAVES_SECTION;
 const SOURCES: &str = "Release sources";
 const DISCORD: &str = "Discord rich presence";
 const LAUNCHER: &str = "Launcher updates and links";
@@ -104,13 +104,24 @@ fn setting_row(ui: &mut Ui, app: &mut App, p: &Palette, setting: &'static Settin
         (None, false) => "",
     };
     // The name of the line in the file is for those who edit by hand: it is in the tooltip.
-    let tip = format!("{} (LARP's default: {})", setting.key, setting.default);
+    let tip = match app.in_game_file(setting) {
+        Some(at) => format!(
+            "{} in {}, where the F10 menu keeps it too; a line {} in {} would win over it (LARP's default: {})",
+            at.key,
+            at.store.file_name(),
+            setting.key,
+            app.variables_file(),
+            setting.default
+        ),
+        None => format!("{} (LARP's default: {})", setting.key, setting.default),
+    };
+    let overruled = app.setting_overruled(setting);
     let (resp, ()) = w::field(
         ui,
         p,
         setting.label,
         tag,
-        unused.unwrap_or(setting.help),
+        overruled.as_deref().or(unused).unwrap_or(setting.help),
         &tip,
         |ui, label| {
             if unused.is_some() {
@@ -425,8 +436,32 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         },
     );
 
-    for (_, why) in app.unreadable.clone() {
+    let unreadable = app.unreadable.iter().map(|(_, why)| why.clone());
+    let game_files = app.game_settings.iter().flat_map(|g| g.problems());
+    for why in unreadable.chain(game_files).collect::<Vec<_>>() {
         ui.label(egui::RichText::new(format!("Problem: {why}")).color(p.danger));
+    }
+    // Lines from before the launcher wrote to F10's own files, or written by hand:
+    // they are moved only when the player says so.
+    let fixed = app.fixed_by_variables();
+    if !fixed.is_empty() {
+        let names: Vec<&str> = fixed.iter().map(|(s, _)| s.label).collect();
+        ui.add_space(8.0);
+        ui.label(format!(
+            "Note: the F10 menu cannot change {}, because {} sets it.",
+            names.join(", "),
+            app.variables_file()
+        ));
+        if ui
+            .button("Let the F10 menu change them too")
+            .on_hover_text(format!(
+                "Keeps the values and moves them from {} to the file the F10 menu writes",
+                app.variables_file()
+            ))
+            .clicked()
+        {
+            app.free_for_f10();
+        }
     }
     for group in groups {
         section(ui, app, p, group);
@@ -462,7 +497,7 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         w::muted(
             ui,
             p,
-            "Removes only the lines this page manages; anything else in user.env, options.ini and controls.ini stays, key bindings included.",
+            "Resets only what this page manages, in the F10 menu's file too; anything else in these files stays, key bindings included.",
         );
     });
 
@@ -490,6 +525,39 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
                     app.open_folder(&dir);
                 }
             });
+        },
+    );
+    w::field(
+        ui,
+        p,
+        "Bring in existing saves",
+        "",
+        "Copies the saves of another Larp folder, or of another program that keeps them the same way, into this one. You see what was found first, your current saves are backed up, and the other folder is not changed.",
+        "",
+        |ui, label| {
+            ui.horizontal_wrapped(|ui| {
+                let edit = ui
+                    .add(
+                        w::edit(&mut app.old_saves_input, CONTROL_WIDTH)
+                            .hint_text(w::hint(p, "the old Larp folder, or its data folder")),
+                    )
+                    .labelled_by(label);
+                let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if (ui.button("Look for saves").clicked() || entered)
+                    && !app.old_saves_input.trim().is_empty()
+                {
+                    let dir = app.old_saves_input.clone();
+                    app.look_for_old_saves(&dir);
+                }
+                if ui.button("Choose the folder…").clicked() {
+                    app.pick_folder(Pick::OldSaves);
+                }
+            });
+            w::muted(
+                ui,
+                p,
+                format!("LARP keeps the saves in {}", app.saves_folder().display()),
+            );
         },
     );
     if app.backups.is_empty() {

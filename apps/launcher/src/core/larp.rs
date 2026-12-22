@@ -121,7 +121,8 @@ pub fn places(root: &Path, os: Os, user: &UserEnv) -> Places {
                 file.as_ref()
                     .and_then(|f| f.get(key))
                     .filter(|v| !v.trim().is_empty())
-                    .map(PathBuf::from)
+                    // LARP starts in its own folder, so a relative one counts from there.
+                    .map(|v| root.join(v))
             };
             Places {
                 data: folder("LARP_DATA_DIR").unwrap_or_else(|| root.join("data")),
@@ -443,6 +444,9 @@ pub struct Running {
     child: Child,
     pub started: std::time::Instant,
     pub started_unix: u64,
+    /// By the clock that dates files, from before the process began: a file it wrote is
+    /// not older. In full, as a run before it may have ended in the same second.
+    pub began: std::time::SystemTime,
     /// The player pressed Stop.
     stopped: bool,
     #[cfg(windows)]
@@ -532,6 +536,7 @@ impl Running {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0); // Its own group, so Stop reaches what it starts.
         }
+        let began = std::time::SystemTime::now();
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Could not start {}: {e}", plan.program))?;
@@ -547,6 +552,7 @@ impl Running {
             child,
             started: std::time::Instant::now(),
             started_unix: super::timefmt::now_unix(),
+            began,
             stopped: false,
             #[cfg(windows)]
             job,
@@ -583,9 +589,10 @@ impl Running {
         self.stopped = true;
         #[cfg(windows)]
         {
+            // No wait for the end here: a program that is ended while it starts another
+            // can take minutes to go, and the window would stand still. `poll` sees it.
             win::terminate(self.job);
             let _ = self.child.kill();
-            let _ = self.child.wait();
         }
         #[cfg(unix)]
         {
@@ -805,6 +812,13 @@ mod tests {
         let moved = places(&dir, Os::Windows, &user);
         assert_eq!(moved.data, PathBuf::from("E:\\Saves"));
         assert_eq!(moved.cache, dir.join("cache"));
+        // A relative folder is one in the Larp folder, not in the launcher's own.
+        set_data_dirs(&mut f, Some("my saves"), None);
+        f.save(&at.env_file).unwrap();
+        assert_eq!(
+            places(&dir, Os::Windows, &user).data,
+            dir.join("my saves")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -991,15 +1005,17 @@ mod tests {
                 "@echo off\r\necho stub game: %~nx0 %*\r\nexit /b 7\r\n",
             )
             .unwrap();
-            // ping is a grandchild of cmd: Stop has to reach it through the job.
+            // ping is a grandchild of cmd: Stop has to reach it through the job. It is
+            // stopped only once ping writes: ending cmd while it starts a program can
+            // leave it hanging in a driver.
             std::fs::write(
                 dir.join("series-s.cmd"),
-                "@echo off\r\necho started\r\nping -n 60 127.0.0.1 >nul\r\n",
+                "@echo off\r\n\"%SystemRoot%\\System32\\ping.exe\" -n 30 127.0.0.1\r\n",
             )
             .unwrap();
         } else {
             std::fs::create_dir_all(dir.join("linux")).unwrap();
-            std::fs::write(dir.join("linux/run.sh"), "echo \"stub game: $*\"\ncase \" $* \" in *\" series-s \"*) echo started; sleep 60;; esac\nexit 7\n").unwrap();
+            std::fs::write(dir.join("linux/run.sh"), "echo \"stub game: $*\"\ncase \" $* \" in *\" series-s \"*) echo started; sleep 30;; esac\nexit 7\n").unwrap();
         }
         let quick = launch_plan(&dir, os, ConsoleProfile::SeriesX, true, Path::new("x")).unwrap();
         let slow = launch_plan(&dir, os, ConsoleProfile::SeriesS, false, Path::new("x")).unwrap();
@@ -1026,9 +1042,17 @@ mod tests {
         );
 
         console.clear();
-        let mut long = Running::start(&slow, &console, wake).unwrap();
+        /// Stops it also when a check fails.
+        struct Stopped(Running);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                self.0.stop();
+            }
+        }
+        let mut long = Stopped(Running::start(&slow, &console, wake).unwrap());
+        let long = &mut long.0;
         let t0 = std::time::Instant::now();
-        while !console.snapshot().iter().any(|l| l == "started") {
+        while !console.snapshot().iter().any(|l| !l.trim().is_empty()) {
             assert!(t0.elapsed().as_secs() < 20, "the stub never started");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1039,8 +1063,8 @@ mod tests {
                 break e;
             }
             assert!(
-                t0.elapsed().as_secs() < 30,
-                "Stop must not wait for the 60 s child"
+                t0.elapsed().as_secs() < 20,
+                "Stop must not wait for the 30 s child"
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         };

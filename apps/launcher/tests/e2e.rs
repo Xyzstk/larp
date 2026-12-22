@@ -42,13 +42,16 @@ fn flavor() -> Flavor {
 }
 
 /// A release package like LARP's, whose "game" is a script: the X profile prints and
-/// ends, the S profile ticks until it is stopped.
+/// ends, the S profile ticks until it is stopped, or for half a minute: a stand-in
+/// ends by itself, so that none stays when a test does not get to stop it. It starts
+/// its one program at once, and a test stops it only after that wrote something.
+/// Ending `cmd` in the middle of a start can leave it hanging in a driver.
 fn package(dir: &Path, tag: &str, kind: &str, padding: usize) -> PathBuf {
     let name = format!("larp-{tag}-{}-{kind}.zip", infix());
     let mut zip = ZipBuilder::create(&dir.join(&name)).unwrap();
     let x = "@echo off\r\necho stand-in launcher TAG profile x %*\r\nset /p GD=<\"%~dp0game-dir.txt\"\r\necho game folder: %GD%\r\nexit /b 0\r\n".replace("TAG", tag);
-    let s = "@echo off\r\necho stand-in launcher profile s\r\n:again\r\necho tick>>\"%~dp0logs\\ticks.txt\"\r\nping -n 2 127.0.0.1 >nul\r\ngoto again\r\n";
-    let sh = "#!/usr/bin/env bash\nroot=\"$(cd \"$(dirname \"$0\")/..\" && pwd)\"\ncase \" $* \" in *\" series-s \"*)\n  echo \"stand-in launcher profile s\"\n  while true; do echo tick >> \"$root/logs/ticks.txt\"; sleep 1; done\n;; esac\necho \"stand-in launcher TAG profile x $*\"\necho \"game folder: $(head -n1 \"$root/game-dir.txt\")\"\n".replace("TAG", tag);
+    let s = "@echo off\r\necho stand-in launcher profile s\r\n\"%SystemRoot%\\System32\\ping.exe\" -n 30 127.0.0.1 >\"%~dp0logs\\ticks.txt\"\r\n";
+    let sh = "#!/usr/bin/env bash\nroot=\"$(cd \"$(dirname \"$0\")/..\" && pwd)\"\ncase \" $* \" in *\" series-s \"*)\n  echo \"stand-in launcher profile s\"\n  for i in $(seq 30); do echo tick >> \"$root/logs/ticks.txt\"; sleep 1; done\n;; esac\necho \"stand-in launcher TAG profile x $*\"\necho \"game folder: $(head -n1 \"$root/game-dir.txt\")\"\n".replace("TAG", tag);
     zip.add_bytes(
         "Larp/bin/larp.exe",
         format!("placeholder for {tag}, never run").as_bytes(),
@@ -90,10 +93,34 @@ fn package(dir: &Path, tag: &str, kind: &str, padding: usize) -> PathBuf {
     zip.finish().unwrap()
 }
 
+/// The launcher under test. What it started is stopped with it, also when a check
+/// fails: the launcher itself leaves a game running when it is closed.
+struct TestApp(App);
+impl std::ops::Deref for TestApp {
+    type Target = App;
+    fn deref(&self) -> &App {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for TestApp {
+    fn deref_mut(&mut self) -> &mut App {
+        &mut self.0
+    }
+}
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+fn has_text(path: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|b| !b.is_empty())
+}
+
 struct Fixture {
     server: Server,
     home: PathBuf,
-    app: App,
+    app: TestApp,
     root: PathBuf,
 }
 
@@ -241,7 +268,7 @@ fn setup(tag: &str) -> Fixture {
     Fixture {
         server,
         home,
-        app,
+        app: TestApp(app),
         root,
     }
 }
@@ -525,7 +552,7 @@ fn install_update_rollback_and_play() {
     f.app.play();
     let ticks = f.root.join("logs/ticks.txt");
     let started = Instant::now();
-    while !ticks.is_file() {
+    while !has_text(&ticks) {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "the stand-in never started: {:?}",
@@ -557,15 +584,20 @@ fn install_update_rollback_and_play() {
     // --- settings written where LARP reads them, not passed through the environment
     use larpcity_launcher::core::settings_schema::Setting;
     f.app
-        .set_setting(Setting::by_key("LARP_UPSCALER").unwrap(), Some("fsr"));
+        .set_setting(Setting::by_key("LARP_PRELOAD_THREADS").unwrap(), Some("low"));
     assert_eq!(
         read(&env_file),
         match Os::current() {
-            Os::Windows => "# mine\r\nLARP_FRAME_GENERATION=2x\r\nLARP_UPSCALER=fsr\r\n",
-            Os::Linux => "; mine\nLARP_FRAME_GENERATION = 2x\nLARP_UPSCALER = fsr\n",
+            Os::Windows => "# mine\r\nLARP_FRAME_GENERATION=2x\r\nLARP_PRELOAD_THREADS=low\r\n",
+            Os::Linux => "; mine\nLARP_FRAME_GENERATION = 2x\nLARP_PRELOAD_THREADS = low\n",
         }
     );
-    assert_eq!(f.app.env.get("LARP_UPSCALER").as_deref(), Some("fsr"));
+    // One the F10 menu has too goes to that menu's file, so F10 can still change it.
+    let upscaler = Setting::by_key("LARP_UPSCALER").unwrap();
+    f.app.set_setting(upscaler, Some("fsr"));
+    assert_eq!(f.app.env.get("LARP_UPSCALER"), None);
+    assert!(read(&f.app.saves_folder().join("settings.ini")).contains("\nupscaler = fsr\n"));
+    assert_eq!(f.app.setting_value(upscaler).as_deref(), Some("fsr"));
     // A switch LARP's Linux start script does not pass on is refused there with the
     // reason, not written where it would do nothing.
     let no_mods = Setting::by_key("LARP_NO_MODS").unwrap();
@@ -755,9 +787,12 @@ fn tests_and_the_demo_keep_to_their_own_folder() {
     assert!(at.play_log.is_file());
     assert!(app.mods.iter().any(|m| m.name == "MyOwnMod.asi"));
     // And what is changed in it is written there.
-    app.set_setting(Setting::by_key("LARP_UPSCALER").unwrap(), Some("fsr"));
-    assert!(read(&at.env_file).contains("LARP_UPSCALER"));
+    app.set_setting(Setting::by_key("LARP_PRELOAD_THREADS").unwrap(), Some("low"));
+    assert!(read(&at.env_file).contains("LARP_PRELOAD_THREADS"));
     assert!(read(&at.env_file).contains("LARP_FRAME_GENERATION"));
+    app.set_setting(Setting::by_key("LARP_UPSCALER").unwrap(), Some("fsr"));
+    let own = at.data.join(demo::PROFILE).join("settings.ini");
+    assert!(read(&own).contains("upscaler = fsr"));
     // A demo folder opened again is the same one.
     let again = demo::existing(&d.home).expect("the demo is there");
     assert_eq!(again.profile_mods, d.profile_mods);
@@ -786,12 +821,24 @@ fn on_linux_a_setting_goes_to_the_file_the_start_script_reads() {
     }
 
     // A switch the start script passes on is written to launch.ini, in its form.
-    app.set_setting(Setting::by_key("LARP_UPSCALER").unwrap(), Some("fsr"));
+    app.set_setting(Setting::by_key("LARP_PRELOAD_THREADS").unwrap(), Some("low"));
     assert!(
-        read(&at.env_file).contains("LARP_UPSCALER = fsr\n"),
+        read(&at.env_file).contains("LARP_PRELOAD_THREADS = low\n"),
         "{:?}",
         read(&at.env_file)
     );
+    // The two that the start script gives a value of its own stay there: it would
+    // win over the F10 menu's file. The others go to that file, those the script does
+    // not pass on included.
+    app.set_setting(Setting::by_key("LARP_REFLEX").unwrap(), Some("off"));
+    assert!(read(&at.env_file).contains("LARP_REFLEX = off\n"));
+    let nits = Setting::by_key("LARP_HDR_MAX_NITS").unwrap();
+    assert_eq!(app.setting_unused(nits), None);
+    app.set_setting(nits, Some("1000"));
+    app.set_setting(Setting::by_key("LARP_UPSCALER").unwrap(), Some("fsr"));
+    let own = read(&at.data.join(demo::PROFILE).join("settings.ini"));
+    assert!(own.contains("hdr_peak_nits = 1000\nupscaler = fsr\n"), "{own}");
+    assert!(!read(&at.env_file).contains("NITS") && !read(&at.env_file).contains("UPSCALER"));
     // One it does not pass on is refused with the reason, and written nowhere.
     let no_mods = Setting::by_key("LARP_NO_MODS").unwrap();
     assert!(app.setting_unused(no_mods).is_some());
@@ -983,4 +1030,208 @@ fn saves_backup_and_restore_through_the_app() {
         "; my keys\r\nmove_up = W, UP\r\n",
         "a reset removes managed lines and keeps bindings"
     );
+}
+
+/// A launcher over the made-up setup, for Windows' files on any system.
+fn windows_app(tag: &str) -> (demo::Demo, TestApp) {
+    let d = demo::build(&scratch(tag).join("demo"));
+    let mut app = App::new(d.dirs.clone(), Net::new(true), nvidia());
+    app.dry_open = true;
+    app.os = Os::Windows;
+    std::fs::write(
+        d.larp_root.join("user.env"),
+        "# My own switches\r\nLARP_FRAME_GENERATION=2x\r\nLARP_REFLEX=boost\r\nLARP_DLSS_PRESET=K\r\nLARP_HDR_MAX_NITS=1200\r\n",
+    )
+    .unwrap();
+    app.reload_files();
+    (d, TestApp(app))
+}
+
+fn setting(key: &str) -> &'static larpcity_launcher::core::settings_schema::Setting {
+    larpcity_launcher::core::settings_schema::Setting::by_key(key).unwrap()
+}
+
+/// The report: frame generation chosen in the launcher could not be changed in F10,
+/// because the launcher kept it as a variable, and a variable fixes F10's row.
+#[test]
+fn a_choice_in_the_launcher_leaves_f10_free_to_change_it() {
+    let (d, mut app) = windows_app("f10-free");
+    let env = d.larp_root.join("user.env");
+    let own = d.larp_root.join("data").join(demo::PROFILE).join("settings.ini");
+    let written = "; mine\r\n[picture]\r\nframe_generation = 3x ; best\r\nof_a_later_build = 7\r\n\r\n[untested]\r\nlod = 2\r\n";
+    std::fs::write(&own, written).unwrap();
+    app.reload_files();
+    let fg = setting("LARP_FRAME_GENERATION");
+    // The line in user.env wins, in LARP and so on the page.
+    assert_eq!(app.setting_value(fg).as_deref(), Some("2x"));
+
+    app.set_setting(fg, Some("4x"));
+    assert_eq!(app.setting_value(fg).as_deref(), Some("4x"));
+    assert_eq!(read(&own), written.replace("= 3x ;", "= 4x ;"));
+    assert_eq!(
+        read(&env),
+        "# My own switches\r\nLARP_REFLEX=boost\r\nLARP_DLSS_PRESET=K\r\nLARP_HDR_MAX_NITS=1200\r\n"
+    );
+    let said = &app.notices.last().unwrap().text;
+    assert!(said.contains("LARP_FRAME_GENERATION") && said.contains("user.env"), "{said}");
+
+    // F10 changes it and writes the file its own way: the launcher shows that.
+    std::fs::write(&own, "[picture]\nframe_generation = off\n").unwrap();
+    app.reload_files();
+    assert_eq!(app.setting_value(fg).as_deref(), Some("off"));
+    app.set_setting(fg, None);
+    assert_eq!(read(&own), "[picture]\nframe_generation = default\n");
+    assert_eq!(app.setting_value(fg), None);
+
+    // The menu's other file.
+    app.set_setting(setting("LARP_DISPLAY_MODE"), Some("borderless"));
+    assert_eq!(
+        read(&own.with_file_name("menu_style.ini")),
+        "display_mode = borderless\n"
+    );
+    // A reset covers F10's files as well, and only what the page manages.
+    app.set_setting(setting("LARP_HDR"), Some("1"));
+    assert!(read(&own).contains("hdr = on\n"));
+    app.reset_settings();
+    assert_eq!(
+        read(&own),
+        "[picture]\nframe_generation = default\nhdr = default\n"
+    );
+    assert_eq!(read(&own.with_file_name("menu_style.ini")), "");
+    assert_eq!(read(&env), "# My own switches\r\nLARP_DLSS_PRESET=K\r\n");
+}
+
+/// Lines already in user.env, from the launcher of v1.4-rc.3 or from the player.
+#[test]
+fn lines_in_user_env_move_to_f10s_file_only_when_asked() {
+    let (d, mut app) = windows_app("f10-move");
+    let env = d.larp_root.join("user.env");
+    let before = read(&env);
+    let own = app.saves_folder().join("settings.ini");
+    let fixed: Vec<_> = app
+        .fixed_by_variables()
+        .iter()
+        .map(|(s, v)| (s.key, *v))
+        .collect();
+    // 1200 nits is no step of F10's list: it stays a variable.
+    assert_eq!(
+        fixed,
+        [("LARP_FRAME_GENERATION", "2x"), ("LARP_REFLEX", "boost")]
+    );
+    assert_eq!(read(&env), before, "looking changes nothing");
+    assert!(!own.exists());
+
+    app.free_for_f10();
+    assert_eq!(
+        read(&env),
+        "# My own switches\r\nLARP_DLSS_PRESET=K\r\nLARP_HDR_MAX_NITS=1200\r\n"
+    );
+    let text = read(&own);
+    assert!(
+        text.ends_with("\n[picture]\nframe_generation = 2x\nreflex = boost\n"),
+        "{text}"
+    );
+    let said = &app.notices.last().unwrap().text;
+    assert!(
+        said.contains("Frame generation (2x)") && said.contains("NVIDIA Reflex (On + boost)"),
+        "{said}"
+    );
+    assert!(app.fixed_by_variables().is_empty());
+    assert_eq!(app.setting_value(setting("LARP_REFLEX")).as_deref(), Some("boost"));
+    let nits = setting("LARP_HDR_MAX_NITS");
+    assert_eq!(nits.describe(app.setting_value(nits).as_deref()), "1200 (set by hand)");
+
+    // What a script of the player's sets is said and not touched.
+    std::fs::write(
+        d.larp_root.join("user.ps1"),
+        "# $env:LARP_HDR = 1\n$env:LARP_REFLEX = 'on'\n",
+    )
+    .unwrap();
+    app.reload_files();
+    assert!(
+        app.setting_overruled(setting("LARP_REFLEX"))
+            .is_some_and(|why| why.contains("user.ps1"))
+    );
+    assert_eq!(app.setting_overruled(setting("LARP_HDR")), None);
+
+    // A build from before F10 had the HDR rows would not know their keys.
+    std::fs::write(d.larp_root.join("BUILD.txt"), "LarpCity v1.3 - Windows\r\n").unwrap();
+    app.reload_files();
+    app.set_setting(setting("LARP_HDR_PAPER_WHITE"), Some("203"));
+    assert!(read(&env).contains("LARP_HDR_PAPER_WHITE=203\r\n"));
+    assert!(!read(&own).contains("paper"));
+}
+
+/// The game holds F10's files in memory and writes them whole.
+#[test]
+fn f10s_files_are_not_written_while_the_game_is_open() {
+    let (d, mut app) = windows_app("f10-open");
+    if Os::current() != Os::Windows {
+        return; // The stand-in started here is a .cmd.
+    }
+    std::fs::write(
+        d.larp_root.join("series-x.cmd"),
+        "@echo off\r\n>\"%~dp0logs\\play.log\" (\r\necho larp demo\r\necho SAFE MODE: crash-recovery overrides for this run only\r\necho   reason   the previous run of this executable ended without a clean exit ^(crash marker^)\r\n)\r\necho x>\"%~dp0cache\\safe-mode.marker\"\r\n\"%SystemRoot%\\System32\\ping.exe\" -n 30 127.0.0.1 >\"%~dp0logs\\ticks.txt\"\r\n",
+    )
+    .unwrap();
+    let env = read(&d.larp_root.join("user.env"));
+    let own = app.saves_folder().join("settings.ini");
+    app.play();
+    wait(&mut app, "the word about safe mode", |a| {
+        a.notices.iter().any(|n| n.text.contains("safe mode"))
+    });
+    // Home keeps saying it, with the reason.
+    assert_eq!(
+        app.safe_mode,
+        Some(larpcity_launcher::core::safemode::SafeMode::AfterCrash)
+    );
+    let marker = d.larp_root.join("cache").join("safe-mode.marker");
+    let ticks = d.larp_root.join("logs").join("ticks.txt");
+    wait(&mut app, "the stand-in's program", |_| has_text(&ticks));
+    assert!(marker.is_file());
+    app.set_setting(setting("LARP_FRAME_GENERATION"), Some("4x"));
+    assert_eq!(last_kind(&app), NoticeKind::Error);
+    assert!(app.notices.last().unwrap().text.contains("F10"));
+    app.free_for_f10();
+    app.reset_settings();
+    assert_eq!(read(&d.larp_root.join("user.env")), env);
+    assert!(!own.exists());
+
+    // STOP is no crash: the next start is not one in safe mode for it.
+    app.stop();
+    wait(&mut app, "the stop", |a| a.running.is_none());
+    assert!(!marker.exists());
+    app.set_setting(setting("LARP_FRAME_GENERATION"), Some("4x"));
+    assert!(read(&own).contains("frame_generation = 4x"));
+}
+
+#[test]
+fn old_saves_are_brought_in_after_asking() {
+    use larpcity_launcher::ui::app::{Confirm, Pick};
+    let (d, mut app) = windows_app("old-saves");
+    let old = d.home.join("Old Larp");
+    let theirs = old.join("data").join(demo::PROFILE);
+    for (rel, text) in [("saves/0001/slot.bin", "old save"), ("storage/user.cfg", "old")] {
+        std::fs::create_dir_all(theirs.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(theirs.join(rel), text).unwrap();
+    }
+    let slot = app.saves_folder().join("saves/0001/slot.bin");
+    app.folder_picked(Pick::OldSaves, old.to_string_lossy().into_owned());
+    let Some(Confirm::BringInSaves(found)) = app.confirm.take() else {
+        panic!("nothing was found: {:?}", app.notices);
+    };
+    assert_eq!((&found.folder, found.files), (&theirs, 2));
+    assert_eq!(read(&slot), "demo save", "nothing happens before the answer");
+    app.confirmed(Confirm::BringInSaves(found));
+    assert_eq!(last_kind(&app), NoticeKind::Success, "{:?}", app.notices);
+    assert_eq!(read(&slot), "old save");
+    assert_eq!(read(&theirs.join("saves/0001/slot.bin")), "old save");
+    // Back again from the backup that was made.
+    let backup = app.backups[0].path.clone();
+    app.restore_saves(&backup);
+    assert_eq!(read(&slot), "demo save");
+
+    app.look_for_old_saves(&d.home.join("mods").to_string_lossy());
+    assert!(app.confirm.is_none());
+    assert_eq!(last_kind(&app), NoticeKind::Error);
 }

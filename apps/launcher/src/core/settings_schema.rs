@@ -8,7 +8,8 @@ use super::inifile::KeyValueFile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// `user.env` on Windows, `launch.ini` on Linux.
+    /// `user.env` on Windows, `launch.ini` on Linux. A setting that the F10 menu has
+    /// too is written to that menu's own file instead (see `gamesettings`).
     Env,
     /// `options.ini` in the Larp folder.
     Options,
@@ -127,6 +128,28 @@ const ON_OFF: &[(&str, &str)] = &[("1", "On"), ("0", "Off")];
 fn number_in(v: &str, lo: u32, hi: u32) -> bool {
     v.parse::<u32>().is_ok_and(|n| (lo..=hi).contains(&n))
 }
+/// The steps the F10 menu has for the two HDR values. The variables take any number;
+/// one that is not a step stays where it is and is shown as set by hand.
+const PEAK_NITS: &[(&str, &str)] = &[
+    ("400", "400"),
+    ("600", "600"),
+    ("800", "800"),
+    ("1000", "1000"),
+    ("1500", "1500"),
+    ("2000", "2000"),
+    ("4000", "4000"),
+];
+const PAPER_WHITE_NITS: &[(&str, &str)] = &[
+    ("80", "80"),
+    ("100", "100"),
+    ("120", "120"),
+    ("150", "150"),
+    ("203", "203"),
+    ("250", "250"),
+    ("300", "300"),
+    ("400", "400"),
+    ("500", "500"),
+];
 /// The output sizes LARP has (`resolution` in its `settings.rs`). It refuses any other.
 const RESOLUTIONS: &[(&str, &str)] = &[
     ("3840x2160", "3840 x 2160 (4K)"),
@@ -150,9 +173,6 @@ const RESOLUTION_NAMES: &[(&str, &str)] = &[
 ];
 fn stream_budget(v: &str) -> bool {
     v == "default" || number_in(v, 1, 9_999_999)
-}
-fn nits(v: &str) -> bool {
-    number_in(v, 80, 10_000)
 }
 fn folder(v: &str) -> bool {
     !v.trim().is_empty() && !v.contains(['\n', '\r', '"'])
@@ -204,7 +224,7 @@ pub const SETTINGS: &[Setting] = &[
         Target::Options,
         Kind::Choice(&[("30", "30"), ("40", "40"), ("60", "60")]),
         "60 in a new package",
-        "Frames a second the game aims for. Wins over the cap in the in-game menu (F10).",
+        "Frames a second the game aims for. Set at every start, so the F10 menu cannot change it: change it here.",
     ),
     s(
         "LARP_RESOLUTION",
@@ -241,10 +261,7 @@ pub const SETTINGS: &[Setting] = &[
         "HDR peak brightness (nits)",
         GROUP_DISPLAY,
         Target::Env,
-        Kind::Text {
-            hint: "a number, 200 to 10000",
-            validate: nits,
-        },
+        Kind::Choice(PEAK_NITS),
         "read from the display",
         "Peak luminance reported to the game in HDR10 mode.",
     ),
@@ -253,10 +270,7 @@ pub const SETTINGS: &[Setting] = &[
         "HDR interface brightness (nits)",
         GROUP_DISPLAY,
         Target::Env,
-        Kind::Text {
-            hint: "a number, 80 to 500",
-            validate: |v| number_in(v, 80, 500),
-        },
+        Kind::Choice(PAPER_WHITE_NITS),
         "150",
         "Brightness of the HUD and menus when HDR10 is on.",
     ),
@@ -295,7 +309,14 @@ pub const SETTINGS: &[Setting] = &[
         "Frame generation",
         GROUP_UPSCALING,
         Target::Env,
-        Kind::Choice(&[("off", "Off"), ("2x", "2x"), ("3x", "3x"), ("4x", "4x")]),
+        Kind::Choice(&[
+            ("off", "Off"),
+            ("2x", "2x"),
+            ("3x", "3x"),
+            ("4x", "4x"),
+            ("5x", "5x"),
+            ("6x", "6x"),
+        ]),
         "off",
         "Pictures generated between the game's frames. Needs an upscaler that supports it.",
     ),

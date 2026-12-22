@@ -647,6 +647,96 @@ pub use extra::{
     set_by_menu, shader_heap_is,
 };
 
+/// The variables Safe Mode set for this run ([`set_by_safe_mode`]).
+static SAFE_MODE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+
+/// Notes at the start of a run in Safe Mode which variables it set, so that
+/// the menu names it as what fixes their options, and not the player.
+pub fn set_by_safe_mode(vars: Vec<&'static str>) {
+    let _ = SAFE_MODE.set(vars);
+}
+
+/// Whether this run is in Safe Mode.
+fn safe_mode() -> bool {
+    SAFE_MODE.get().is_some()
+}
+
+/// Where to change an option that `first` (a variable, or an option of the
+/// command line) fixes for this run.
+fn fixed_note(first: &str) -> String {
+    fixed_note_in(first, SAFE_MODE.get().map_or(&[], Vec::as_slice))
+}
+
+/// [`fixed_note`], with the variables Safe Mode set given.
+fn fixed_note_in(first: &str, safe: &[&str]) -> String {
+    if safe.contains(&first) {
+        larp_core::i18n::text("menu.note.fixed_by_safe_mode")
+    } else if first.starts_with("--") {
+        larp_core::i18n::text("look.start.fixed")
+    } else {
+        larp_core::i18n::text("menu.note.fixed_by_env")
+    }
+    .to_owned()
+}
+
+#[cfg(test)]
+mod fixed_note_tests {
+    use super::{LAUNCHER_FILE, SETTINGS, file, fixed_note_in, from_launcher};
+
+    /// What fixes an option is named with the place to change it; what Safe
+    /// Mode set is not the player's to look for.
+    #[test]
+    fn a_fixed_option_says_where_to_change_it() {
+        let safe = ["LARP_FRAME_GENERATION"];
+        let mine = fixed_note_in("LARP_FRAME_GENERATION", &[]);
+        assert!(mine.contains("user.env"), "{mine}");
+        let by_safe_mode = fixed_note_in("LARP_FRAME_GENERATION", &safe);
+        assert_eq!(
+            by_safe_mode,
+            larp_core::i18n::text("menu.note.fixed_by_safe_mode")
+        );
+        assert_ne!(by_safe_mode, mine);
+        assert_eq!(fixed_note_in("LARP_REFLEX", &safe), fixed_note_in("LARP_REFLEX", &[]));
+        assert!(fixed_note_in("--stream-budget", &safe).contains("options.ini"));
+        // The classic menu has one line of its panel for it.
+        for note in [&mine, &by_safe_mode, &fixed_note_in("--stream-budget", &[])] {
+            assert!(larp_core::i18n::display_width(note) <= 74, "{note}");
+        }
+    }
+
+    /// A short file from the launcher becomes the whole commented one with its
+    /// choices, and any other file is left as it is.
+    #[test]
+    fn a_file_the_launcher_made_first_becomes_the_whole_one() {
+        let short = format!(
+            "{LAUNCHER_FILE}\n\n[picture]\nframe_generation = 2x\nhdr = on\nfrom_the_future = 7\n"
+        );
+        let full = from_launcher(&short).expect("the launcher's file");
+        assert!(from_launcher(&full).is_none(), "once only");
+        let parsed = file::File::parse(&full);
+        assert_eq!(parsed.strays().count(), 0);
+        for setting in SETTINGS {
+            let values: Vec<&str> = parsed
+                .entries()
+                .filter(|e| e.key == setting.key)
+                .map(|e| e.value)
+                .collect();
+            let want = match setting.key {
+                "frame_generation" => "2x",
+                "hdr" => "on",
+                _ => "default",
+            };
+            assert_eq!(values, [want], "{}", setting.key);
+        }
+        assert!(parsed.entries().any(|e| e.key == "from_the_future"));
+        assert!(from_launcher("[picture]\nframe_generation = 2x\n").is_none());
+        assert!(from_launcher("").is_none());
+        // The words are the launcher's: a change there has to be made here too.
+        let launcher = include_str!("../../../apps/launcher/src/core/gamesettings.rs");
+        assert!(launcher.contains(LAUNCHER_FILE));
+    }
+}
+
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
@@ -936,9 +1026,40 @@ fn apply_legacy_first_person(value: &str, source: &str) {
     }
 }
 
+/// How a settings file begins that the LarpCity Launcher made because the game
+/// had not run yet (`NEW_FILE` in its `gamesettings.rs`): a few lines only.
+const LAUNCHER_FILE: &str = "; Written by the LarpCity Launcher before the first start.";
+
+/// The file to go on with when `text` is such a short one: the usual commented
+/// file with every line of the short one in it. `None` for any other file.
+fn from_launcher(text: &str) -> Option<String> {
+    if text.lines().next()?.trim_end() != LAUNCHER_FILE {
+        return None;
+    }
+    let mut full = file::File::parse(&file::default_text());
+    for e in file::File::parse(text).entries() {
+        let page = SETTINGS
+            .iter()
+            .find(|s| s.key == e.key)
+            .map_or(larp_game::settings::Page::Picture, |s| s.page);
+        full.set(e.key, e.value, page);
+    }
+    Some(full.text())
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
-        Ok(text) => text,
+        // Still the first start of a new install, with some choices made.
+        Ok(text) => match from_launcher(&text) {
+            Some(full) => {
+                FRESH.store(true, Ordering::Relaxed);
+                if let Err(e) = save(&path, &full) {
+                    tracing::warn!("settings: {} not written ({e})", path.display());
+                }
+                full
+            }
+            None => text,
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
             FRESH.store(true, Ordering::Relaxed);

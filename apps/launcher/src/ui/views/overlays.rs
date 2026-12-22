@@ -2,6 +2,7 @@
 //! The Ctrl+K search and the "are you sure" dialog.
 
 use crate::core::search;
+use crate::core::timefmt;
 use crate::ui::app::{App, Confirm};
 use crate::ui::theme::{self, Palette};
 use crate::ui::widgets as w;
@@ -81,6 +82,18 @@ pub fn confirm(ctx: &egui::Context, app: &mut App, p: &Palette) {
             ),
             "Restore",
         ),
+        Confirm::BringInSaves(found) => (
+            "Bring in these saves?",
+            format!(
+                "Found in {}: {} files, {}, last saved {}.\nThey are copied to {}. If there are saves already, those are backed up first and then replaced. The folder they come from is not changed.",
+                found.folder.display(),
+                found.files,
+                timefmt::size(found.bytes),
+                timefmt::date_time(found.newest_unix),
+                app.saves_folder().display()
+            ),
+            "Copy them",
+        ),
         Confirm::Rollback => (
             "Go back to the previous version?",
             "The program files of the last update are put back. Saves, cache and your settings are not touched.".to_owned(),
@@ -88,7 +101,7 @@ pub fn confirm(ctx: &egui::Context, app: &mut App, p: &Palette) {
         ),
         Confirm::ResetSettings => (
             "Reset LARP settings?",
-            "Every setting on this page returns to LARP's default. Other lines in user.env, options.ini and controls.ini are kept.".to_owned(),
+            "Every setting on this page returns to LARP's default. What is set in the F10 menu for these goes back too. Everything else in the files is kept.".to_owned(),
             "Reset",
         ),
     };

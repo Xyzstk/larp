@@ -714,7 +714,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 && !special(o) {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
-                s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+                s.menu.note = Some(super::fixed_note(var));
             }
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
@@ -1605,7 +1605,7 @@ fn show_classic(s: &State) {
             (Some((text, _)), Some(var)) => (
                 larp_core::i18n::format("menu.effect.env", &[&var, text]),
                 Tone::Fixed,
-                String::new(),
+                super::fixed_note(var),
             ),
             _ => {
                 let when = o.when(s.live);

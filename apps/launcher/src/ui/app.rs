@@ -2,6 +2,7 @@
 //! Launcher state and everything the screens can ask it to do. No drawing here.
 
 use crate::core::config::{AppDirs, Config, Theme};
+use crate::core::gamesettings::{self, GameSettings, Shared};
 use crate::core::inifile::{Dialect, KeyValueFile};
 use crate::core::larp::{ConsoleBuffer, Ended, Running, Wake};
 use crate::core::releases::{Flavor, Freshness, Kind, Release, ReleaseCache};
@@ -11,7 +12,7 @@ use crate::core::stats::{Session, Stats};
 use crate::core::userenv::UserEnv;
 use crate::core::{
     Os, achievements, discord, download, game, gpu, install, larp, links, logs, mods, net::Net,
-    releases, saves, stats, sysinfo, timefmt, update,
+    releases, safemode, saves, stats, sysinfo, timefmt, update,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -70,6 +71,8 @@ pub enum Pick {
     Game,
     Saves,
     Cache,
+    /// A folder with saves to copy in.
+    OldSaves,
     LarpRoot,
     AchievementPack,
     /// A picture file for the Home banner.
@@ -108,6 +111,7 @@ pub enum ModsTab {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirm {
     RestoreSaves(PathBuf),
+    BringInSaves(saves::Found),
     Rollback,
     ResetSettings,
 }
@@ -119,6 +123,7 @@ pub enum Action {
     Stop,
     CollectLogs,
     BackupSaves,
+    BringInSaves,
     OpenSaves,
     OpenLogs,
     OpenMods,
@@ -130,6 +135,9 @@ pub enum Action {
     OpenUrl(String),
     Setting(&'static str),
 }
+
+/// The heading of the Settings section with the saves.
+pub const SAVES_SECTION: &str = "Save backups";
 
 pub struct App {
     pub dirs: AppDirs,
@@ -163,6 +171,18 @@ pub struct App {
     pub controls: KeyValueFile,
     /// controls.ini is optional; the launcher edits it only when the game has written one.
     pub controls_exists: bool,
+    /// The files of the game's own F10 menu, once the game folder is known.
+    pub game_settings: Option<GameSettings>,
+    /// The installed LARP version when they were read: an older one may lack a key.
+    game_settings_version: Option<String>,
+    /// When they were last read: F10 can change them at any time.
+    game_settings_read: std::time::Instant,
+    /// Settings that something the launcher does not write to sets, and what.
+    set_elsewhere: Vec<(&'static str, &'static str)>,
+    /// The run that is on, or the last one, started in LARP's safe mode.
+    pub safe_mode: Option<safemode::SafeMode>,
+    /// The folder typed under "Bring in existing saves".
+    pub old_saves_input: String,
     /// Why a settings file must not be written (it could not be read), by file.
     pub unreadable: Vec<(Target, String)>,
     /// Text being typed for text settings, by key.
@@ -293,6 +313,12 @@ impl App {
             options: KeyValueFile::parse("", Dialect::Ini),
             controls: KeyValueFile::parse("", Dialect::Ini),
             controls_exists: false,
+            game_settings: None,
+            game_settings_version: None,
+            game_settings_read: std::time::Instant::now(),
+            set_elsewhere: Vec::new(),
+            safe_mode: None,
+            old_saves_input: String::new(),
             unreadable: Vec::new(),
             edits: Default::default(),
             scroll_to: None,
@@ -406,6 +432,12 @@ impl App {
     pub fn data_dir(&self) -> PathBuf {
         self.places().data
     }
+    /// Where this game's saves are, or will be: its profile under the data folder.
+    pub fn saves_folder(&self) -> PathBuf {
+        self.game_settings
+            .as_ref()
+            .map_or_else(|| self.data_dir(), |g| g.dir.clone())
+    }
     pub fn build_line(&self) -> String {
         larp::build_line(&self.larp_root()).unwrap_or_default()
     }
@@ -480,6 +512,8 @@ impl App {
             &mut self.unreadable,
         );
         self.controls_exists = root.join("controls.ini").is_file();
+        self.set_elsewhere = self.find_set_elsewhere();
+        self.reload_game_settings();
         self.mod_folders = mods::Folders::of(&root, at.profile_mods.clone());
         self.mods = mods::list_all(&self.mod_folders);
         self.bin_hook = mods::bin_hook(&root);
@@ -515,6 +549,7 @@ impl App {
                 if self.larp_installed() {
                     let _ = larp::write_game_dir(&self.larp_root(), Path::new(&self.cfg.game_dir));
                 }
+                self.reload_game_settings();
                 self.save_cfg();
                 true
             }
@@ -745,12 +780,163 @@ impl App {
     /// Why a setting cannot be changed on this system, if it cannot: LARP's Linux
     /// start script passes on only some of the switches.
     pub fn setting_unused(&self, setting: &Setting) -> Option<&'static str> {
-        setting
-            .file_on(self.os)
-            .is_none()
+        (setting.file_on(self.os).is_none() && self.in_game_file(setting).is_none())
             .then_some(settings_schema::NOT_ON_LINUX)
     }
+    /// The folder name of the game's profile under the data folder.
+    pub fn profile(&self) -> Option<String> {
+        gamesettings::profile(&self.game.as_ref()?.exe)
+    }
+    fn reload_game_settings(&mut self) {
+        self.game_settings_read = std::time::Instant::now();
+        self.game_settings_version = self.larp_version();
+        self.game_settings = self
+            .profile()
+            .map(|profile| GameSettings::load(self.data_dir().join(profile)));
+    }
+    /// What sets a variable in a place the launcher only reads. It wins over F10's file.
+    fn find_set_elsewhere(&self) -> Vec<(&'static str, &'static str)> {
+        let script = match self.os {
+            Os::Windows => std::fs::read(self.larp_root().join("user.ps1"))
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default(),
+            Os::Linux => String::new(),
+        };
+        gamesettings::SHARED
+            .iter()
+            .filter_map(|s| {
+                let named = script.lines().any(|l| {
+                    let l = l.trim_start();
+                    !l.starts_with('#')
+                        && l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .any(|word| word.eq_ignore_ascii_case(s.var))
+                });
+                if named {
+                    Some((s.var, "user.ps1"))
+                } else if self.os == Os::Linux && self.linux_env.get(s.var).is_some() {
+                    Some((s.var, "linux.env"))
+                } else if self.os == Os::Linux && self.user.get(s.var).is_some() {
+                    Some((s.var, "the environment the launcher was started in"))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    /// The entry of F10's own files for `setting`, when that is where it belongs.
+    /// Without a game folder the files are not known, and the variable is used.
+    pub fn in_game_file(&self, setting: &Setting) -> Option<&'static Shared> {
+        self.game_settings.as_ref()?;
+        Shared::of(setting, self.os, self.game_settings_version.as_deref())
+    }
+    /// The line for `setting` among the variables, which wins over F10's file and
+    /// keeps F10 from changing it. An empty one sets nothing.
+    fn variable(&self, setting: &Setting) -> Option<String> {
+        if setting.target != Target::Env || setting.file_on(self.os) != Some(Target::Env) {
+            return None;
+        }
+        self.env.get(setting.key).filter(|v| !v.trim().is_empty())
+    }
+    /// Why a choice for `setting` on this page would not count, if it would not.
+    pub fn setting_overruled(&self, setting: &Setting) -> Option<String> {
+        self.in_game_file(setting)?;
+        let (_, by) = self.set_elsewhere.iter().find(|(k, _)| *k == setting.key)?;
+        Some(format!(
+            "Set in {by}, which wins over the choice here and in the F10 menu. Take {} out of it to choose here.",
+            setting.key
+        ))
+    }
+    /// The settings that a line among the variables fixes and that could be in F10's
+    /// file instead, with the value they have.
+    pub fn fixed_by_variables(&self) -> Vec<(&'static Setting, &'static str)> {
+        settings_schema::SETTINGS
+            .iter()
+            .filter_map(|s| {
+                let value = self.in_game_file(s)?.listed(&self.variable(s)?)?;
+                Some((s, value))
+            })
+            .collect()
+    }
+    /// The game holds F10's files in memory while it runs and writes them whole.
+    fn game_open(&self) -> bool {
+        self.running.is_some() || gamesettings::in_use(&self.larp_root().join("bin/larp.exe"))
+    }
+    const GAME_OPEN: &'static str = "The game is open. Change this in its F10 menu, or close the game first: while it runs it would write over what the launcher sets.";
+
+    /// Writes `value` to F10's file and takes the variable of the same meaning out.
+    /// Returns whether there was one. The file goes first: when it cannot be written
+    /// the variable still holds the choice. All files are read again before that.
+    fn write_game_file(
+        &mut self,
+        entry: &'static Shared,
+        setting: &'static Setting,
+        value: Option<&str>,
+    ) -> Result<bool, String> {
+        if let Some(why) = self.write_blocked(Target::Env) {
+            return Err(why);
+        }
+        let path = self.places().env_file;
+        let mut env = KeyValueFile::load(&path, larp::env_dialect(self.os))
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        self.reload_game_settings();
+        if let Some(files) = &mut self.game_settings {
+            files.write(entry, value)?;
+        }
+        let had = env.remove(setting.key);
+        if had {
+            env.save(&path)
+                .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+        }
+        self.env = env;
+        Ok(had)
+    }
+    /// Moves every choice that `fixed_by_variables` names into F10's file.
+    pub fn free_for_f10(&mut self) {
+        if self.game_open() {
+            self.notify(NoticeKind::Error, Self::GAME_OPEN);
+            return;
+        }
+        let mut moved = Vec::new();
+        for (setting, value) in self.fixed_by_variables() {
+            let Some(entry) = self.in_game_file(setting) else {
+                continue;
+            };
+            match self.write_game_file(entry, setting, Some(value)) {
+                Ok(_) => moved.push(format!(
+                    "{} ({})",
+                    setting.label,
+                    setting.describe(Some(value))
+                )),
+                Err(e) => {
+                    self.notify(NoticeKind::Error, e);
+                    break;
+                }
+            }
+        }
+        if !moved.is_empty() {
+            self.notify(
+                NoticeKind::Success,
+                format!(
+                    "The F10 menu can change these now, and they keep their values: {}.",
+                    moved.join(", ")
+                ),
+            );
+        }
+    }
+    /// The name of the file with the `LARP_*` lines.
+    pub fn variables_file(&self) -> &'static str {
+        match self.os {
+            Os::Windows => "user.env",
+            Os::Linux => "launch.ini",
+        }
+    }
     pub fn setting_value(&self, setting: &Setting) -> Option<String> {
+        if let Some(entry) = self.in_game_file(setting) {
+            return match self.variable(setting) {
+                Some(raw) => Some(entry.listed(&raw).map_or(raw, str::to_owned)),
+                None => self.game_settings.as_ref()?.value(entry),
+            };
+        }
         let target = setting.file_on(self.os)?;
         let value = self.file(target).get(setting.key)?;
         if target != Target::LinuxEnv {
@@ -765,6 +951,26 @@ impl App {
     }
     /// Writes one LARP setting (`None`: remove the line, LARP's default applies).
     pub fn set_setting(&mut self, setting: &'static Setting, value: Option<&str>) {
+        if let Some(entry) = self.in_game_file(setting) {
+            if self.game_open() {
+                self.notify(NoticeKind::Error, Self::GAME_OPEN);
+                return;
+            }
+            match self.write_game_file(entry, setting, value) {
+                Ok(false) => {}
+                Ok(true) => self.notify(
+                    NoticeKind::Info,
+                    format!(
+                        "{} is now kept where the F10 menu keeps it, so F10 can change it too. Its line {} was taken out of {}.",
+                        setting.label,
+                        setting.key,
+                        self.variables_file()
+                    ),
+                ),
+                Err(e) => self.notify(NoticeKind::Error, e),
+            }
+            return;
+        }
         let Some(target) = setting.file_on(self.os) else {
             self.notify(
                 NoticeKind::Error,
@@ -799,7 +1005,29 @@ impl App {
         }
     }
     pub fn reset_settings(&mut self) {
+        if self.game_settings.is_some() && self.game_open() {
+            self.notify(NoticeKind::Error, Self::GAME_OPEN);
+            return;
+        }
         let mut n = 0;
+        // F10's files first. A setting with a line among the variables as well is
+        // counted there.
+        for setting in settings_schema::SETTINGS {
+            let Some(entry) = self.in_game_file(setting) else {
+                continue;
+            };
+            let Some(files) = &mut self.game_settings else {
+                continue;
+            };
+            if files.value(entry).is_none() {
+                continue;
+            }
+            if let Err(e) = files.write(entry, None) {
+                self.notify(NoticeKind::Error, e);
+                break;
+            }
+            n += usize::from(self.env.get(setting.key).is_none());
+        }
         for target in [Target::Env, Target::Options, Target::Controls] {
             if self.write_blocked(target).is_some() {
                 continue;
@@ -890,6 +1118,7 @@ impl App {
             Running::start(&plan, &self.console, self.wake.clone())
         })();
         if let Some(run) = self.report(result, |_| String::new()) {
+            self.safe_mode = None;
             if self.cfg.discord_presence {
                 let title = if self.cfg.discord_show_title {
                     self.game
@@ -914,8 +1143,25 @@ impl App {
         }
     }
 
+    /// Tells the player when the run started at `since` is in safe mode. LARP says it
+    /// near the top of its log and nowhere else.
+    fn look_for_safe_mode(&mut self, since: std::time::SystemTime) {
+        if self.safe_mode.is_some() {
+            return;
+        }
+        if let Some(mode) = safemode::of_run(&self.places().play_log, since) {
+            self.safe_mode = Some(mode);
+            self.notify(NoticeKind::Info, mode.message());
+        }
+    }
+
     fn session_ended(&mut self, run: Running, ended: Ended) {
         let seconds = run.started.elapsed().as_secs();
+        self.look_for_safe_mode(run.began);
+        // STOP leaves the sign of a crash behind, and the next start would be in safe
+        // mode for it.
+        let forgotten =
+            ended.stopped && safemode::forget_stopped_run(&self.places().cache, run.began);
         let log = stats::summarize_log_file(&self.places().play_log).unwrap_or_default();
         // A run the player stopped did not fail, whatever code being stopped left.
         let code = if ended.stopped { 0 } else { ended.code };
@@ -944,7 +1190,15 @@ impl App {
         if ended.stopped {
             self.notify(
                 NoticeKind::Info,
-                format!("Stopped after {}.", timefmt::span(seconds)),
+                format!(
+                    "Stopped after {}.{}",
+                    timefmt::span(seconds),
+                    if forgotten {
+                        " If the game was stuck, Safe mode in Settings starts it without mods and frame generation."
+                    } else {
+                        ""
+                    }
+                ),
             );
         } else if let Some(signal) = ended.signal {
             self.notify(
@@ -964,6 +1218,8 @@ impl App {
         }
         let data = self.data_dir();
         self.load_achievements(&data);
+        // What F10 changed during the run.
+        self.reload_game_settings();
     }
 
     // ---------------------------------------------------------------- releases
@@ -1159,6 +1415,56 @@ impl App {
         self.backups = saves::list(&self.dirs.save_backups());
     }
 
+    /// Looks for saves in the folder chosen and asks before anything is copied.
+    pub fn look_for_old_saves(&mut self, dir: &str) {
+        let Some(profile) = self.profile() else {
+            self.notify(
+                NoticeKind::Error,
+                "Choose your game folder first: LARP names the folder of the saves after the game.",
+            );
+            return;
+        };
+        let dir = Path::new(dir.trim().trim_matches('"'));
+        match saves::look_in(dir, &profile) {
+            Ok(found) => self.confirm = Some(Confirm::BringInSaves(found)),
+            Err(e) => self.notify(NoticeKind::Error, e),
+        }
+    }
+
+    pub fn bring_in_saves(&mut self, found: &saves::Found) {
+        if self.game_open() {
+            self.notify(
+                NoticeKind::Error,
+                "Close the game before bringing in saves.",
+            );
+            return;
+        }
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let result = saves::bring_in(
+            &found.folder,
+            &self.data_dir(),
+            &profile,
+            &self.dirs.save_backups(),
+            timefmt::now_unix(),
+        );
+        self.report(result, |safety| {
+            let kept = match safety {
+                Some(p) => format!(
+                    " What was there before is in {}.",
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                None => String::new(),
+            };
+            format!(
+                "{} files copied. The next start uses these saves.{kept} The folder they came from was not changed.",
+                found.files
+            )
+        });
+        self.backups = saves::list(&self.dirs.save_backups());
+    }
+
     pub fn collect_logs(&mut self) {
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         let at = self.places();
@@ -1296,6 +1602,18 @@ impl App {
                 Msg::Problem(why) => self.notify(NoticeKind::Error, why),
             }
         }
+        if let Some((started, began)) = self.running.as_ref().map(|r| (r.started, r.began)) {
+            // The banner comes within seconds; later looks would only cost reading.
+            if started.elapsed().as_secs() < 120 {
+                self.look_for_safe_mode(began);
+            }
+        }
+        // While Settings is open it follows what is changed in the F10 menu.
+        if self.page == Page::Settings
+            && self.game_settings_read.elapsed() > std::time::Duration::from_secs(1)
+        {
+            self.reload_game_settings();
+        }
         if let Some(ended) = self.running.as_mut().and_then(|r| r.poll()) {
             if let Some(run) = self.running.take() {
                 self.session_ended(run, ended);
@@ -1327,6 +1645,10 @@ impl App {
             Pick::Banner => {
                 self.cfg.banner = dir;
                 self.save_cfg();
+            }
+            Pick::OldSaves => {
+                self.old_saves_input = dir.clone();
+                self.look_for_old_saves(&dir);
             }
             Pick::AchievementPack => {
                 self.cfg.achievements_pack = dir;
@@ -1407,6 +1729,12 @@ impl App {
                 Action::BackupSaves,
             ),
             e(
+                "Bring in existing saves",
+                "import old save copy transfer migrate move connect",
+                "Action",
+                Action::BringInSaves,
+            ),
+            e(
                 "Open saves folder",
                 "data save",
                 "Folder",
@@ -1482,6 +1810,12 @@ impl App {
             Action::Stop => self.stop(),
             Action::CollectLogs => self.collect_logs(),
             Action::BackupSaves => self.backup_saves(),
+            Action::BringInSaves => {
+                self.page = Page::Settings;
+                self.jump_to = Some(SAVES_SECTION);
+                self.jump_asked = std::time::Instant::now();
+                self.section_pick = Some(SAVES_SECTION);
+            }
             Action::OpenSaves => self.open_folder(&self.data_dir()),
             Action::OpenLogs => self.open_folder(&self.places().logs_dir()),
             Action::OpenMods => self.open_folder(&self.larp_root().join("mods")),
@@ -1515,6 +1849,7 @@ impl App {
     pub fn confirmed(&mut self, what: Confirm) {
         match what {
             Confirm::RestoreSaves(path) => self.restore_saves(&path),
+            Confirm::BringInSaves(found) => self.bring_in_saves(&found),
             Confirm::Rollback => self.rollback(),
             Confirm::ResetSettings => self.reset_settings(),
         }
