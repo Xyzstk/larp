@@ -296,10 +296,26 @@ fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
 /// `None` where the system reports no figures, with the count of looks it
 /// is from: without a look, for a caller under a lock of the title's, which
 /// a look (this module's lock, the system's figures, the heaps' count)
-/// must not be taken under (`crate::pager`'s loan). The room is the card's
-/// free memory under the target past everything on it now, whoever's.
+/// must not be taken under (`crate::pager`'s loan). The room is what the
+/// title's streamed memory may still grow by ([`pool_room`]).
 pub(crate) fn room() -> (u64, Option<u64>) {
     read_room(&ROOM_LOOK)
+}
+
+/// What the title's streamed memory may grow by with the card's use kept at
+/// or under the target: the card's free memory under it, past everything on
+/// the card now (whoever's) and the `pending` bytes admitted and not yet in
+/// the system's count, and `free`, the free space of the textures' heaps.
+/// Those heaps are in the card's use already, and a texture placed in their
+/// free space adds nothing to it. Textures the title gives back leave their
+/// space free there (a heap goes back only when it is empty), so without
+/// `free` a card at its target had no room for the next textures, with
+/// hundreds of MB held for them. Past the target by more than `free` there
+/// is no room: the space is then what the use is to come down by. A buffer
+/// takes none of that space: what the title streams of those instead can
+/// pass the target by up to `free`.
+fn pool_room(f: Figures, pending: u64, free: u64) -> u64 {
+    f.target().saturating_add(free).saturating_sub(f.used.saturating_add(pending))
 }
 
 /// A look at the card that gave `room` (`None`: no figures), for tests.
@@ -336,11 +352,12 @@ fn look_state() -> Look {
     let video_memory = host.video_memory();
     let sample_gen = sample.finish(video_memory.is_some());
     l.figures = video_memory.map(|v| Snapshot::from_video_memory(v, asked, host.uma_classification()));
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    l.heaps = heaps;
     let pending_card = crate::admission::pending_bytes(crate::hostmem::Place::Card);
     l.room_look = publish_room(
         &ROOM_LOOK,
-        l.figures.map(|s| s.local.target().saturating_sub(s.local.used.saturating_add(pending_card))),
+        l.figures.map(|s| pool_room(s.local, pending_card, heaps.saturating_sub(taken))),
     );
     l.sample_gen = sample_gen;
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -2289,6 +2306,33 @@ mod tests {
             let mut inflight = self.lock().unwrap_or_else(|e| e.into_inner());
             f(&mut inflight)
         }
+    }
+
+    /// The room of the title's streamed memory counts the free space of the
+    /// textures' heaps, which are in the card's use already: with the use at
+    /// the target, what the pool gave back is room for the next loads; past
+    /// the target, only what the space has over the excess. What is admitted
+    /// and not yet on the card takes from it, and with no free space it is
+    /// the card's own room.
+    #[test]
+    fn the_streamed_pools_room_counts_the_free_space_of_the_textures_heaps() {
+        const MB: u64 = 1 << 20;
+        let budget = 7000 * MB;
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        let at = |used| Figures { budget, system: budget, used };
+        assert_eq!(pool_room(at(target - 300 * MB), 0, 0), 300 * MB);
+        assert_eq!(pool_room(at(target), 0, 500 * MB), 500 * MB);
+        assert_eq!(pool_room(at(target - 200 * MB), 50 * MB, 500 * MB), 650 * MB);
+        assert_eq!(pool_room(at(target + 150 * MB), 0, 500 * MB), 350 * MB);
+        assert_eq!(pool_room(at(target + 600 * MB), 0, 500 * MB), 0);
+        // A load into that space takes from the room what it adds to the
+        // pool's use, and a release gives it back, with the card's use the
+        // same: the pause's ceiling (the use and the room) stands.
+        let (pool, moved) = (2000 * MB, 120 * MB);
+        let ceiling = |pool: u64, free: u64| pool + pool_room(at(target), 0, free);
+        assert_eq!(ceiling(pool, 500 * MB), 2500 * MB);
+        assert_eq!(ceiling(pool + moved, 500 * MB - moved), 2500 * MB);
+        assert_eq!(ceiling(pool - moved, 500 * MB + moved), 2500 * MB);
     }
 
     /// Figures that are not there, or with no budget, are no full card.
