@@ -295,6 +295,19 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// Active DLSS render scale (`render / output`) without mutating `TAKEN`, or
+/// `None` when DLSS is not answering (including FSR / Ditto / title TAA2).
+pub(crate) fn dlss_scale() -> Option<f32> {
+    if !wanted() || NOT_USED.get().is_some() {
+        return None;
+    }
+    let entry = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    (upscaler_of(entry) == DLSS).then(|| f32::from_bits(entry as u32))
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {

@@ -35,6 +35,14 @@ impl Fields {
     /// `aniso_point_mip`: whether the host supports anisotropic filtering
     /// with point mips ([`aniso_point_mip`]).
     fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+        self.host_with_upscale(aniso_point_mip, active_upscaler_scale())
+    }
+
+    fn host_with_upscale(
+        &self,
+        aniso_point_mip: bool,
+        upscaler_scale: Option<f32>,
+    ) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -64,6 +72,31 @@ impl Fields {
         } else {
             finite_lod(self.max_lod, min_lod).max(min_lod)
         };
+        // Filtered mipped samplers under active DLSS receive
+        // `log2(render / output) - 1.0` in the console's secondary bias word,
+        // which overshoots Nyquist by a full mip even at 1.0x (DLAA) because
+        // host descriptors cannot apply RDNA2 per-view `PERF_MOD` scaling.
+        // Cap negative secondary bias at `log2(scale)` (at most `0.0`) to
+        // stop distant water / grazing-angle specular aliasing while keeping
+        // primary material bias and non-filtered samplers untouched.
+        // Note: existing descriptors are only rewritten when recreated, so
+        // switching to or from DLSS at the same scale is complete only after
+        // a restart (or descriptor recreation).
+        // Above 4K, `dlss_scale()` is the requested scale; `lit_scale` may
+        // clamp the actual render size slightly lower.
+        let filtered_mipped = reduction == 0
+            && self.mip != 0
+            && min_lod < max_lod
+            && (aniso || linear(self.min) != 0 || linear(self.mag) != 0);
+        let secondary = if filtered_mipped
+            && self.bias[1].is_finite()
+            && self.bias[1] < 0.0
+            && let Some(floor) = nyquist_secondary_floor(upscaler_scale)
+        {
+            self.bias[1].max(floor)
+        } else {
+            self.bias[1]
+        };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address_mode(self.address[0]),
@@ -75,8 +108,8 @@ impl Fields {
             // is not first clamped to the range of the hardware's 6-bit
             // signed 1.4 field ([-2.0, 1.9375]), so aggressive upscaling
             // modes such as Ultra Performance (`log2(1/3) - 1`) keep their
-            // full bias within D3D12's range.
-            MipLODBias: larp_shader::emit::lod_bias(self.bias[0], self.bias[1]),
+            // full bias within D3D12's range when no attenuation applies.
+            MipLODBias: larp_shader::emit::lod_bias(self.bias[0], secondary),
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
             } else {
@@ -92,6 +125,20 @@ impl Fields {
             MaxLOD: max_lod,
         }
     }
+}
+
+/// Nyquist floor for negative console secondary LOD bias under an active
+/// upscaler of linear scale `render / output` (`log2(scale).min(0.0)`).
+fn nyquist_secondary_floor(upscaler_scale: Option<f32>) -> Option<f32> {
+    let scale = upscaler_scale?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    Some(scale.log2().min(0.0))
+}
+
+fn active_upscaler_scale() -> Option<f32> {
+    crate::dlss::dlss_scale()
 }
 
 /// Queries `device` directly for `D3D12_OPTIONS19::AnisoFilterWithPointMipSupported`.
@@ -575,5 +622,71 @@ mod tests {
         w[2] = 1;
         w[13] = 16;
         assert_eq!(console(&w, true).MaxAnisotropy, 1);
+    }
+
+    #[test]
+    fn upscaler_nyquist_floor_attenuates_filtered_mipped_secondary_bias_only() {
+        let filtered = |primary: f32, secondary: f32| Fields {
+            mag: 3,
+            min: 3,
+            mip: 2,
+            mode: 0,
+            address: [1, 1, 1],
+            anisotropy: 8,
+            compare: 0,
+            min_lod: 0.0,
+            max_lod: 12.0,
+            bias: [primary, secondary],
+            border: [0.0; 4],
+        };
+
+        // Without an active upscaler, console secondary bias passes through verbatim.
+        assert_eq!(filtered(0.0, -1.585).host_with_upscale(true, None).MipLODBias, -1.585);
+
+        // DLAA (1.0x): secondary -1.0 is lifted to 0.0, preserving primary bias.
+        assert_eq!(filtered(0.0, -1.0).host_with_upscale(true, Some(1.0)).MipLODBias, 0.0);
+        assert_eq!(filtered(-0.25, -1.0).host_with_upscale(true, Some(1.0)).MipLODBias, -0.25);
+
+        // Quality (2/3x): log2(2/3) ~= -0.5849625 lifts -1.585 while milder -0.25 stays intact.
+        let quality = 2.0f32 / 3.0;
+        let q_bias = filtered(0.0, -1.585).host_with_upscale(true, Some(quality)).MipLODBias;
+        assert!((q_bias - quality.log2()).abs() < 1e-5, "got {q_bias}");
+        assert_eq!(filtered(0.0, -0.25).host_with_upscale(true, Some(quality)).MipLODBias, -0.25);
+
+        // Performance (0.5x) and Ultra Performance (1/3x): floor follows true log2(scale)
+        // (-1.0 at 0.5x, -1.585 at 1/3x) so below-half modes stay at Nyquist sharpness.
+        assert_eq!(filtered(0.0, -2.0).host_with_upscale(true, Some(0.5)).MipLODBias, -1.0);
+        let ultra_perf = 1.0f32 / 3.0;
+        let up_bias = filtered(0.0, -2.585).host_with_upscale(true, Some(ultra_perf)).MipLODBias;
+        assert!((up_bias - ultra_perf.log2()).abs() < 1e-5, "got {up_bias}");
+
+        // Positive secondary bias is never modified.
+        assert_eq!(filtered(0.0, 0.75).host_with_upscale(true, Some(1.0)).MipLODBias, 0.75);
+
+        // Comparison, reduction, point-only, mip-none, and flat-LOD samplers stay untouched.
+        let mut cmp = filtered(0.0, -1.5);
+        cmp.compare = 4; // LESS_EQUAL
+        assert_eq!(cmp.host_with_upscale(true, Some(1.0)).MipLODBias, -1.5);
+
+        let mut red = filtered(0.0, -1.5);
+        red.mode = 2; // MAX reduction
+        assert_eq!(red.host_with_upscale(true, Some(1.0)).MipLODBias, -1.5);
+
+        let mut point = filtered(0.0, -1.5);
+        (point.mag, point.min) = (0, 0);
+        assert_eq!(point.host_with_upscale(true, Some(1.0)).MipLODBias, -1.5);
+
+        let mut no_mip = filtered(0.0, -1.5);
+        no_mip.mip = 0;
+        assert_eq!(no_mip.host_with_upscale(true, Some(1.0)).MipLODBias, -1.5);
+
+        let mut flat_lod = filtered(0.0, -1.5);
+        flat_lod.max_lod = 0.0;
+        assert_eq!(flat_lod.host_with_upscale(true, Some(1.0)).MipLODBias, -1.5);
+
+        // Invalid scales or NaN/Inf secondary bias degrade safely.
+        assert_eq!(filtered(0.0, -1.5).host_with_upscale(true, Some(0.0)).MipLODBias, -1.5);
+        assert_eq!(filtered(0.0, -1.5).host_with_upscale(true, Some(f32::NAN)).MipLODBias, -1.5);
+        assert_eq!(filtered(0.5, f32::NAN).host_with_upscale(true, Some(1.0)).MipLODBias, 0.5);
     }
 }
