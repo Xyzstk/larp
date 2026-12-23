@@ -7471,7 +7471,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
-        order_compute_output(list, p);
+        order_compute_output(self, list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -10462,7 +10462,7 @@ impl State {
             list.leave_mesh();
         }
         if kind == DISPATCH {
-            order_compute_output(list, p);
+            order_compute_output(self, list, p);
             if crate::rr::active() && crate::rr::water::enabled()
                 && p.stages.first().is_some_and(|s| crate::indirect::water_prepass(&s.shader.hash))
             {
@@ -10529,9 +10529,43 @@ impl State {
     }
 }
 
-fn order_compute_output(list: &HostList, pipeline: &HostPipeline) {
+// Use the very slots bound by root_uav. Heap-indexed, table, image and
+// raw-address stores cannot be proven complete by enumerating root slots.
+fn window_buffers<'a>(
+    state: &'a State,
+    pipeline: &HostPipeline,
+) -> Option<smallvec::SmallVec<[&'a ID3D12Resource; 8]>> {
+    let [stage] = pipeline.stages.as_slice() else { return None };
+    let t = stage.translated();
+    if t.replaced || t.stores_images || t.stores_by_address || stage.plan.uses_heap_buffers
+        || t.used.iter().any(|u| u.kind == ResourceType::Uav && u.root != RootType::Descriptor)
+        || state.heaps[0] == 0
+    {
+        return None;
+    }
+    let heap = std::ptr::from_ref(crate::descriptor::heap(state.heaps[0] as This)) as usize;
+    let mut buffers = smallvec::SmallVec::new();
+    for &(slot, _) in &stage.root_uavs {
+        if slot >= larp_shader::emit::sites::SLOT_RTAS {
+            return None;
+        }
+        let &Root::View(address, _) = state.roots_ref(true).get(usize::from(slot))? else { return None };
+        let (_, Some(shadow), true) = state.root_uav_slots.get(&(heap, address, 0))? else { return None };
+        if !crate::barriers::eligible_shadow_uav(shadow, address, address.checked_add(shadow.left(address))?) {
+            return None;
+        }
+        buffers.push(&shadow.buffer);
+    }
+    Some(buffers)
+}
+
+fn order_compute_output(state: &State, list: &HostList, pipeline: &HostPipeline) {
     if let Some(wait) = pipeline.first_stage_facts.as_ref().and_then(|facts| facts.after_compute) {
-        crate::barriers::wait(list, wait);
+        if list.pending_barriers.compiler && let Some(resources) = window_buffers(state, pipeline) {
+            crate::barriers::record_buffer_wait(list, wait, &resources);
+        } else {
+            crate::barriers::wait(list, wait);
+        }
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| tracing::info!("window visibility: ordered the culling dispatch's writes on the GPU"));
     }

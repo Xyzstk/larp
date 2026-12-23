@@ -24935,6 +24935,14 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
+        // The existing mapped fallback still charges the safety budget. Avoid
+        // both card transfers without dropping the clamp or its counters.
+        if crate::barrier_compiler::use_mapped_budget(
+            self.pending_barriers.compiler,
+            cfg!(feature = "diagnostics"),
+        ) {
+            return None;
+        }
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)

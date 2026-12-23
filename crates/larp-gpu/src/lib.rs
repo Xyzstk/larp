@@ -47,6 +47,7 @@ pub use affinity::set_preload_cores;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod barrier_compiler;
 mod barriers;
 mod byteviews;
 /// A hardware/capability report for `larp gpu-report`: adapter, D3D12 tiers,

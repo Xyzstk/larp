@@ -5555,6 +5555,21 @@ fn structure_copy_wait_if(l: &HostList, wait: crate::barriers::Wait, on_wine: bo
     }
 }
 
+// Only structure copies have a complete target set. Finish a pending
+// build batch first. Wine still needs explicit COPY_RTAS ordering.
+fn structure_mode(l: &HostList, wine: bool) -> RtBarrierMode {
+    if crate::barrier_compiler::scope_structure(
+        l.pending_barriers.compiler,
+        l.pending_barriers.is_enabled(),
+        wine,
+    ) {
+        crate::barriers::flush(l);
+        RtBarrierMode::Legacy
+    } else {
+        RtBarrierMode::for_list(l)
+    }
+}
+
 fn record_structure_copy_before_with_wine(
     l: &HostList,
     from_resource: &ID3D12Resource,
@@ -5566,7 +5581,7 @@ fn record_structure_copy_before_with_wine(
     on_wine: bool,
 ) {
     l.note_rt_write();
-    match RtBarrierMode::for_list(l) {
+    match structure_mode(l, on_wine) {
         RtBarrierMode::Legacy => {
             l.noted_barrier();
             structure_copy_wait_if(l, crate::barriers::Wait::StructureCopyBefore, on_wine);
@@ -5592,7 +5607,7 @@ fn record_structure_copy_after_with_wine(
     copy_positions: bool,
     on_wine: bool,
 ) {
-    match RtBarrierMode::for_list(l) {
+    match structure_mode(l, on_wine) {
         RtBarrierMode::Legacy => {
             // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
             unsafe {
@@ -9848,6 +9863,64 @@ mod rt_barrier_mode_tests {
         on_repeat_log.assert_no_failures();
         let repeat_ops = on_repeat_log.ops.lock().unwrap();
         assert_eq!(repeat_ops.len(), 3, "expected waits only at index 0 and repeat index 3: {repeat_ops:?}");
+    }
+
+    #[test]
+    fn barrier_compiler_scopes_deferred_structure_copy_after_pending_build() {
+        let (mut list, log) = mock_host_list();
+        list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        list.pending_barriers.compiler = true;
+        let (src, dst, pool) = (mock_resource(), mock_resource(), mock_resource());
+        crate::barriers::begin_rt(&list, false, [(1, 2)].into_iter());
+        record_structure_copy_before_with_wine(
+            &list,
+            &src,
+            &dst,
+            &pool,
+            true,
+            false,
+            [(3, 4)].into_iter(),
+            false,
+        );
+        record_structure_copy_after_with_wine(&list, &dst, &pool, true, false);
+        list.close();
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        assert!(matches!(ops[..2], [MockListPixOp::Global(_), MockListPixOp::Global(_)]));
+        assert_eq!(
+            &ops[2..],
+            &[
+                MockListPixOp::UavBarrier(src.as_raw() as usize),
+                MockListPixOp::UavBarrier(dst.as_raw() as usize),
+                MockListPixOp::UavBarrier(pool.as_raw() as usize),
+                MockListPixOp::UavBarrier(dst.as_raw() as usize),
+                MockListPixOp::UavBarrier(pool.as_raw() as usize),
+                MockListPixOp::Close,
+            ]
+        );
+
+        // Under Wine, explicit COPY_RTAS enhanced ordering is preserved.
+        let (mut wine_list, wine_log) = mock_host_list();
+        wine_list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        wine_list.pending_barriers.compiler = true;
+        record_structure_copy_before_with_wine(
+            &wine_list,
+            &src,
+            &dst,
+            &pool,
+            true,
+            false,
+            [(3, 4)].into_iter(),
+            true,
+        );
+        record_structure_copy_after_with_wine(&wine_list, &dst, &pool, true, true);
+        wine_list.close();
+        wine_log.assert_no_failures();
+        let wine_ops = wine_log.ops.lock().unwrap();
+        assert!(matches!(
+            wine_ops.as_slice(),
+            [MockListPixOp::Global(_), MockListPixOp::Global(_), MockListPixOp::Close]
+        ));
     }
 
     #[test]

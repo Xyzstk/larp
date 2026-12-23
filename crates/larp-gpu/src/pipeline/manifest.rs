@@ -272,6 +272,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Opt-in scoped RT/prelude/budget barriers (`barriers`, `rt`, `host`, `indirect`):
     // runtime synchronization only, never alters shader translation or PSO descriptions.
     "LARP_SCOPED_RT_BARRIERS",
+    // Opt-in barrier scope compiler (`barrier_compiler`, `barriers`, `draw`, `host`, `rt`):
+    // runtime synchronization only, never alters shader translation or PSO descriptions.
+    "LARP_BARRIER_COMPILER",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
@@ -2010,6 +2013,7 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_CLEAN_EXIT")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_SCOPED_RT_BARRIERS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_BARRIER_COMPILER"));
         assert!(!affects_blobs(OsStr::new("LARP_DEFER_LISTS")));
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {

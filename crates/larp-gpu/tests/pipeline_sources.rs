@@ -14,6 +14,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("affinity", "runtime CPU placement of background pipeline workers"),
     ("allocators", "D3D12 command allocator pool and list-type classification, not PSO descriptions"),
     ("askwhy", "stall diagnostics and GPU hang wait reporting"),
+    ("barrier_compiler", "runtime barrier narrowing, RT structure copy barrier scoping, and mapped card-budget selection; does not affect PSO descriptions"),
     ("barriers", "runtime resource state transition emission on command lists"),
     ("bufobj", "buffer allocation and GPU address placement, not PSO descriptions"),
     ("capture", "runtime frame capture triggers and PIX/RenderDoc markers"),
