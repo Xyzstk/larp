@@ -411,6 +411,8 @@
         "look.start.haptics_gain.label": "DualSense-Haptik-Pegel",
         "look.start.invert_y.about": "Maus nach vorn bewegen blickt nach unten.",
         "look.start.invert_y.label": "Maus-Y-Achse umkehren",
+        "look.start.lamp_contact_shadows.about": "Winzige Lampenschatten an Gras, Kieseln und den Füßen von Dingen, jedes Bild zufällig abgetastet. Mit DLSS oder FSR erscheinen sie als flackerndes Korn am Boden. Auto lässt sie mit DLSS, FSR und DittoSR weg und behält sie mit dem eigenen Upscaler des Spiels. Maßgeblich ist der beim Spielstart gewählte Upscaler. Erfordert einen Neustart des Spiels.",
+        "look.start.lamp_contact_shadows.label": "Kontaktschatten von Lampen",
         "look.start.mfg_unlocker.about": "Aktiviert den eingebauten Multi-Frame-Generation-Unlocker (2x bis 6x auf RTX 40/50) und lädt eine externe DLL aus dem Ordner mfg, falls vorhanden (RTX 30/20; benötigt die Dateien von NVIDIA Streamline im Ordner streamline).",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "Die Farbe des Hintergrunds hinter den Anzeigen. Wird sofort angewendet.",

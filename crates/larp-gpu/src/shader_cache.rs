@@ -167,7 +167,7 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 ///   `LARP_MESH_EDGE_FLAGS`, `LARP_HOST_NATIVE16`, `LARP_HOST_F32TOF16`,
 ///   `LARP_USER_DATA_DENSE` and `LARP_USER_TABLE_WORDS` are represented by typed
 ///   [`SettingsKeyInputs`] fields rather than raw strings.
-/// - `LARP_WIDE_JOINS_ANY_GROUP` is keyed by [`emit::static_rules_for`] and
+/// - `LARP_WIDE_JOINS_ANY_GROUP` and `LARP_LAMP_CONTACT_SHADOWS` are keyed by [`emit::static_rules_for`] and
 ///   [`emit::rules_for_with_code`] only for the programs it affects.
 /// - Any other switch is omitted when unset (`None`), and otherwise included
 ///   by name and raw bytes (including present-empty `Some("")`, since `!= "0"`
@@ -190,7 +190,7 @@ fn collect_extra_switches<'a>(
             | "LARP_HOST_F32TOF16"
             | "LARP_USER_DATA_DENSE"
             | "LARP_USER_TABLE_WORDS" => {}
-            "LARP_WIDE_JOINS_ANY_GROUP" => {}
+            "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_LAMP_CONTACT_SHADOWS" => {}
             _ => match lookup(name) {
                 Some(value) => {
                     extra.insert(name, value.as_encoded_bytes().to_vec());

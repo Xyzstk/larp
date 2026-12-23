@@ -118,6 +118,12 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
+    Start {
+        key: "lamp_contact_shadows",
+        store: Store::Menu,
+        values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
+        first: Some("LARP_LAMP_CONTACT_SHADOWS"),
+    },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start {
         key: "fg_backend",
@@ -1325,7 +1331,7 @@ mod tests {
     /// pipeline may depend on: an option added later is classified here.
     #[test]
     fn every_start_variable_is_classified_for_the_warm_manifest() {
-        const IN_THE_IDENTITY: [&str; 2] = ["LARP_MFG_UNLOCKER", "LARP_FG_BACKEND"];
+        const IN_THE_IDENTITY: [&str; 3] = ["LARP_MFG_UNLOCKER", "LARP_FG_BACKEND", "LARP_LAMP_CONTACT_SHADOWS"];
         let vars: Vec<&str> = STARTS.iter().filter_map(|o| o.first).filter(|f| f.starts_with("LARP_")).collect();
         for named in ["LARP_PANEL_COLOR", "LARP_DISPLAY_MODE"].iter().chain(&IN_THE_IDENTITY) {
             assert!(vars.contains(named), "{named} is no start option's variable: {vars:?}");

@@ -411,6 +411,8 @@
         "look.start.haptics_gain.label": "Gain haptique DualSense",
         "look.start.invert_y.about": "Pousser la souris vers l’avant regarde vers le bas.",
         "look.start.invert_y.label": "Inverser l’axe Y de la souris",
+        "look.start.lamp_contact_shadows.about": "Les minuscules ombres des lampes au pied de l’herbe, des cailloux et des objets, échantillonnées au hasard à chaque image. Avec DLSS ou FSR, elles forment un grain scintillant au sol. Auto les retire avec DLSS, FSR et DittoSR et les garde avec l’upscaler du jeu. Le choix suit l’upscaler sélectionné au démarrage du jeu. Nécessite un redémarrage du jeu.",
+        "look.start.lamp_contact_shadows.label": "Ombres de contact des lampes",
         "look.start.mfg_unlocker.about": "Charge le déblocage de génération multi-images (winmm.dll dans le dossier mfg), pour les cartes sans génération multi-images DLSS. Nécessite les fichiers NVIDIA Streamline (sl.interposer.dll et ses plugins) dans le dossier streamline.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "La couleur du fond derrière les panneaux. S’applique immédiatement.",

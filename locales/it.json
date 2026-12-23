@@ -408,6 +408,8 @@
         "look.start.haptics_gain.label": "Guadagno del feedback aptico DualSense",
         "look.start.invert_y.about": "Muovendo il mouse in avanti si guarda in basso.",
         "look.start.invert_y.label": "Inverti l'asse Y del mouse",
+        "look.start.lamp_contact_shadows.about": "Le minuscole ombre delle lampade su erba, sassolini e base degli oggetti, campionate a caso a ogni fotogramma. Con DLSS o FSR appaiono come grana tremolante sul terreno. Auto le toglie con DLSS, FSR e DittoSR e le mantiene con l’upscaler del gioco. Conta l’upscaler scelto all’avvio del gioco. Richiede il riavvio del gioco.",
+        "look.start.lamp_contact_shadows.label": "Ombre di contatto delle lampade",
         "look.start.mfg_unlocker.about": "Attiva lo sblocco integrato della generazione multi-frame (da 2x a 6x su RTX 40/50) e carica una DLL mfg\\ esterna se presente (RTX 30/20, richiede i file di NVIDIA Streamline nella cartella streamline).",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "Il colore dello sfondo dietro ai pannelli. Applicato subito.",

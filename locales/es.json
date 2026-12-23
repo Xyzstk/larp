@@ -409,6 +409,8 @@
         "look.start.haptics_gain.label": "Ganancia háptica DualSense",
         "look.start.invert_y.about": "Mover el ratón hacia delante mira hacia abajo.",
         "look.start.invert_y.label": "Invertir el eje Y del ratón",
+        "look.start.lamp_contact_shadows.about": "Las sombras diminutas de las lámparas en la hierba, las piedras y la base de los objetos, muestreadas al azar en cada fotograma. Con DLSS o FSR se ven como grano parpadeante en el suelo. Auto las quita con DLSS, FSR y DittoSR y las deja con el escalador del juego. Se guía por el escalador elegido al iniciar el juego. Requiere reiniciar el juego.",
+        "look.start.lamp_contact_shadows.label": "Sombras de contacto de lámparas",
         "look.start.mfg_unlocker.about": "Carga el desbloqueador de generación multifotograma (winmm.dll en la carpeta mfg), para tarjetas sin generación multifotograma de DLSS. Necesita los archivos de NVIDIA Streamline (sl.interposer.dll y sus plugins) en la carpeta streamline.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "El color del fondo de los paneles. Se aplica al momento.",

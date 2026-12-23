@@ -124,7 +124,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_stabilise", "upscaler_sharpening", "ray_reconstruction"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_stabilise", "upscaler_sharpening", "ray_reconstruction", "+lamp_contact_shadows"]),
             ("look.section.detail", &["taa", "texture_detail", "shadow_sharpness", "+graphics_preset"]),
         ],
     ),
@@ -2345,7 +2345,7 @@ pub(super) mod tests {
     fn the_upscaler_group_has_the_ray_reconstruction_row_after_the_sharpening() {
         let tab = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.upscaling").expect("upscaling tab");
         let rows = tab.1.iter().find(|(title, _)| *title == "look.section.upscaler").map(|(_, keys)| *keys).expect("upscaler group");
-        assert!(rows.ends_with(&["upscaler_sharpening", "ray_reconstruction"]), "{rows:?}");
+        assert!(rows.ends_with(&["upscaler_sharpening", "ray_reconstruction", "+lamp_contact_shadows"]), "{rows:?}");
         assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "ray_reconstruction"), "ray_reconstruction is no option");
         // Its strings are in the catalog (every locale has every English key: `larp_core::i18n`).
         for key in [

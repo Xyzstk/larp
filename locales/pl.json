@@ -407,6 +407,8 @@
         "look.start.haptics_gain.label": "Wzmocnienie haptyki DualSense",
         "look.start.invert_y.about": "Ruch myszy do przodu kieruje widok w dół.",
         "look.start.invert_y.label": "Odwróć oś Y myszy",
+        "look.start.lamp_contact_shadows.about": "Drobne cienie lamp przy trawie, kamykach i podstawach przedmiotów, losowane co klatkę. Przy DLSS i FSR widać je jako migoczące ziarno na ziemi. Auto wyłącza je przy DLSS, FSR i DittoSR, a zostawia przy skalerze gry. Liczy się skaler wybrany przy uruchomieniu gry. Wymaga ponownego uruchomienia gry.",
+        "look.start.lamp_contact_shadows.label": "Cienie kontaktowe lamp",
         "look.start.mfg_unlocker.about": "Włącza wbudowane odblokowanie generowania wielu klatek (2x do 6x na RTX 40/50) i wczytuje zewnętrzną bibliotekę DLL z folderu mfg\\, jeśli istnieje (RTX 30/20, wymaga plików NVIDIA Streamline w folderze streamline).",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "Kolor tła za panelami. Stosowane od razu.",

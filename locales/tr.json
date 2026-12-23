@@ -408,6 +408,8 @@
         "look.start.haptics_gain.label": "DualSense haptics kazancı",
         "look.start.invert_y.about": "Fareyi ileri itmek aşağı bakar.",
         "look.start.invert_y.label": "Fare Y eksenini ters çevir",
+        "look.start.lamp_contact_shadows.about": "Lambaların çimen, çakıl ve nesne diplerindeki küçük gölgeleri; her karede rastgele örneklenir. DLSS veya FSR ile yerde titreyen gren olarak görünür. Otomatik, bunları DLSS, FSR ve DittoSR ile kaldırır, oyunun kendi ölçekleyicisiyle korur. Oyun başlarken seçili olan ölçekleyici esas alınır. Oyunun yeniden başlatılması gerekir.",
+        "look.start.lamp_contact_shadows.label": "Lambaların temas gölgeleri",
         "look.start.mfg_unlocker.about": "Dahili çoklu kare üretimi kilit açıcıyı etkinleştirir (RTX 40/50 üzerinde 2x–6x) ve varsa harici bir mfg\\ DLL dosyası yükler (RTX 30/20; streamline klasöründe NVIDIA Streamline dosyaları gerekir).",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "Panellerin arkasındaki arka planın rengi. Hemen uygulanır.",

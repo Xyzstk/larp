@@ -52,6 +52,17 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// The lamps' contact shadows left out ([`lamp_contact_shadows_left_out`]): the branch past the
+/// march through the screen's depth of each `CS_GenerateShadowMasks*` program, taken always.
+const LAMP_CONTACT: &[Code] = include!("by_hash/lamp_contact.rs");
+
+/// Whether `LARP_LAMP_CONTACT_SHADOWS` is an off word: the programs of [`LAMP_CONTACT`], and
+/// no other, are translated without the march.
+fn lamp_contact_shadows_left_out() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| larp_core::switch::asked("LARP_LAMP_CONTACT_SHADOWS") == Some(false))
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -66,8 +77,14 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 
 /// [`code_rules`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
 fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    code_rules_with(len, fnv, lamp_contact_shadows_left_out())
+}
+
+/// [`code_rules_for_key`], with those of [`LAMP_CONTACT`] if `no_contact`.
+fn code_rules_with(len: usize, fnv: u64, no_contact: bool) -> impl Iterator<Item = &'static Code> {
     let wave32 = super::host_uses_wave32();
     CODE.iter()
+        .chain(if no_contact { LAMP_CONTACT } else { &[] })
         .filter(move |r| r.every_host || wave32)
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -92,10 +109,11 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Whether `code` matches any entry in [`CODE`] (on either wave width).
+/// Whether `code` matches any entry in [`CODE`] or [`LAMP_CONTACT`] (on either wave width,
+/// whether the switch is off or not).
 pub fn has_code_rule(code: Option<CodeKey>) -> bool {
     let Some((len, fnv)) = code else { return false };
-    CODE.iter().any(|r| r.len == len as usize && r.fnv == fnv)
+    CODE.iter().chain(LAMP_CONTACT).any(|r| r.len == len as usize && r.fnv == fnv)
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -1633,6 +1651,31 @@ mod tests {
         };
         check();
         crate::emit::lower::with_forced_wave32(check);
+    }
+
+    /// The switch adds one rule to each of its programs, a branch made one that is always taken
+    /// over the same distance, and nothing to any other.
+    #[test]
+    fn lamp_contact_rules_only_make_a_branch_unconditional() {
+        assert_eq!(LAMP_CONTACT.len(), 6);
+        for (n, rule) in LAMP_CONTACT.iter().enumerate() {
+            assert!(rule.every_host && rule.to == rule.from + 4 && rule.to < rule.len);
+            let &[word] = rule.words else { panic!("one word") };
+            let distance = word & 0xffff;
+            assert_eq!(word >> 16, 0xbf82, "s_branch");
+            assert!(rule.to + 4 * distance as usize <= rule.len && distance < 0x8000);
+            assert!(LAMP_CONTACT[..n].iter().all(|r| r.fnv != rule.fnv));
+            assert!(CODE.iter().all(|r| (r.len, r.fnv) != (rule.len, rule.fnv)));
+            assert!(has_code_rule(Some((rule.len as u32, rule.fnv))));
+            assert_eq!(code_rules_with(rule.len, rule.fnv, false).count(), 0);
+            assert_eq!(code_rules_with(rule.len, rule.fnv, true).count(), 1);
+        }
+        for rule in CODE {
+            assert_eq!(
+                code_rules_with(rule.len, rule.fnv, true).count(),
+                code_rules_with(rule.len, rule.fnv, false).count()
+            );
+        }
     }
 
     /// The decoration blur's two programs, and no other, read their table's SRV with bounds.

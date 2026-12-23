@@ -411,6 +411,8 @@
         "look.start.haptics_gain.label": "DualSense 触觉增益",
         "look.start.invert_y.about": "向前移动鼠标会向下看。",
         "look.start.invert_y.label": "反转鼠标 Y 轴",
+        "look.start.lamp_contact_shadows.about": "灯光在草、碎石和物体底部投下的细小阴影，每帧随机采样。使用 DLSS 或 FSR 时会在地面上显示为闪烁的颗粒。“自动”在使用 DLSS、FSR 和 DittoSR 时将其关闭，使用游戏自带的放大器时保留。以游戏启动时所选的放大器为准。需要重新启动游戏。",
+        "look.start.lamp_contact_shadows.label": "灯光接触阴影",
         "look.start.mfg_unlocker.about": "启用内置的多帧生成解锁器（RTX 40/50 上为 2x 到 6x）；若存在外部 mfg\\ DLL 也会加载（RTX 30/20，需要在 streamline 文件夹中放入 NVIDIA Streamline 的文件）。",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "面板背后的背景颜色。立即生效。",

@@ -405,6 +405,8 @@
     "look.start.haptics_gain.label": "Усиление отдачи DualSense",
     "look.start.invert_y.about": "Движение мыши вперёд опускает камеру вниз.",
     "look.start.invert_y.label": "Инверсия оси Y мыши",
+    "look.start.lamp_contact_shadows.about": "Мелкие тени от ламп у травы, камешков и оснований предметов, в каждом кадре выбираемые случайно. С DLSS или FSR они видны как мерцающее зерно на земле. «Авто» убирает их с DLSS, FSR и DittoSR и оставляет с апскейлером игры. Учитывается апскейлер, выбранный при запуске игры. Требуется перезапуск игры.",
+    "look.start.lamp_contact_shadows.label": "Контактные тени ламп",
     "look.start.mfg_unlocker.about": "Включает встроенный разблокировщик мультигенерации кадров (от 2x до 6x на RTX 40/50) и загружает внешнюю DLL из папки mfg\\, если она есть (RTX 30/20, нужны файлы NVIDIA Streamline в папке streamline).",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
     "look.start.panel_color.about": "Цвет фона панелей производительности. Применяется сразу.",

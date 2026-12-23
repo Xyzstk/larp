@@ -407,6 +407,8 @@
         "look.start.haptics_gain.label": "Ganho háptico DualSense",
         "look.start.invert_y.about": "Mover o mouse para frente olha para baixo.",
         "look.start.invert_y.label": "Inverter eixo Y do mouse",
+        "look.start.lamp_contact_shadows.about": "As sombras minúsculas das lâmpadas na grama, nas pedrinhas e na base dos objetos, amostradas ao acaso a cada quadro. Com DLSS ou FSR aparecem como granulação tremulante no chão. Auto as remove com DLSS, FSR e DittoSR e as mantém com o upscaler do jogo. Vale o upscaler escolhido ao iniciar o jogo. Requer reiniciar o jogo.",
+        "look.start.lamp_contact_shadows.label": "Sombras de contato das lâmpadas",
         "look.start.mfg_unlocker.about": "Ativa o desbloqueador embutido de geração de múltiplos quadros (2x a 6x nas RTX 40/50) e carrega uma DLL externa da pasta mfg\\ se houver (RTX 30/20, requer os arquivos do NVIDIA Streamline na pasta streamline).",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "A cor do fundo atrás dos painéis. Aplicado na hora.",

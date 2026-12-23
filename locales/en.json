@@ -408,6 +408,8 @@
         "look.start.haptics_gain.label": "DualSense haptics gain",
         "look.start.invert_y.about": "Moving the mouse forward looks down.",
         "look.start.invert_y.label": "Invert mouse Y axis",
+        "look.start.lamp_contact_shadows.about": "The tiny shadows lamps cast at grass, pebbles and the feet of things, sampled at random every frame. With DLSS or FSR they show as flickering grain on the ground. Auto leaves them out with DLSS, FSR and DittoSR and keeps them with the title’s own upscaler. It goes by the upscaler chosen when the game starts. Needs a restart of the game.",
+        "look.start.lamp_contact_shadows.label": "Contact shadows of lamps",
         "look.start.mfg_unlocker.about": "Enables the built-in multi-frame generation unlocker (2x to 6x on RTX 40/50) and loads an external mfg\\ DLL if present (RTX 30/20, needs NVIDIA Streamline's files in the streamline folder).",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "The colour of the background behind the panels. Applied at once.",

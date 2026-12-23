@@ -1153,6 +1153,22 @@ mod prompt_style_tests {
     }
 }
 
+/// The lamps' contact shadows: 12 samples a pixel, moved at random every frame, that only the
+/// title's own upscaler averages out of sight. On by default; the menu's `auto` leaves them out
+/// with any other.
+const LAMP_CONTACT_SHADOWS: &str = "LARP_LAMP_CONTACT_SHADOWS";
+
+/// Whether the `upscaler` asked for (as written, none for the default) is the title's own.
+fn title_upscales(upscaler: Option<&str>) -> bool {
+    upscaler.is_some_and(|u| u.trim() == "0" || u.trim().eq_ignore_ascii_case("off"))
+}
+
+/// Whether the menu's `choice` leaves the lamps' contact shadows out by the `upscaler` asked for:
+/// only `auto` does, as unset keeps the title's picture.
+fn auto_leaves_lamp_shadows_out(choice: Option<&str>, upscaler: Option<&str>) -> bool {
+    choice == Some("auto") && !title_upscales(upscaler)
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
@@ -1174,7 +1190,7 @@ pub(crate) fn menu_choices_from_settings(
     card: Option<u64>,
 ) -> (Option<u64>, Option<u64>) {
     let value = larp_hle::settings::menu_reader(settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "direct" => Some("direct"),
@@ -1221,6 +1237,11 @@ pub(crate) fn menu_choices_from_settings(
             "10" => Some("10"),
             "12" => Some("12"),
             "14" => Some("14"),
+            _ => None,
+        }),
+        ("lamp_contact_shadows", LAMP_CONTACT_SHADOWS, |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
@@ -1283,6 +1304,18 @@ pub(crate) fn menu_choices_from_settings(
             unsafe { std::env::set_var(var, to) };
             larp_hle::settings::set_by_menu(var);
             println!("settings       menu: {var}={to}");
+        }
+    }
+    let set = |var: &str| std::env::var_os(var).filter(|v| larp_hle::settings::env_chooses(Some(v)));
+    if set(LAMP_CONTACT_SHADOWS).is_none() {
+        let upscaler = set("LARP_UPSCALER")
+            .map(|v| v.to_string_lossy().into_owned())
+            .or_else(|| larp_hle::settings::layer_value(&settings, "upscaler"));
+        if auto_leaves_lamp_shadows_out(value("lamp_contact_shadows").as_deref(), upscaler.as_deref()) {
+            // SAFETY: as above.
+            unsafe { std::env::set_var(LAMP_CONTACT_SHADOWS, "0") };
+            larp_hle::settings::set_by_menu(LAMP_CONTACT_SHADOWS);
+            println!("settings       auto: {LAMP_CONTACT_SHADOWS}=0 (not the title's own upscaler)");
         }
     }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
@@ -1412,5 +1445,32 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod lamp_contact_shadows_tests {
+    use super::{auto_leaves_lamp_shadows_out, title_upscales};
+
+    /// Auto keeps them only where the title's own upscaler was chosen.
+    #[test]
+    fn only_off_is_the_titles_own_upscaler() {
+        for own in ["off", " OFF ", "0"] {
+            assert!(title_upscales(Some(own)), "{own:?}");
+        }
+        for other in [None, Some("default"), Some("dlss"), Some("fsr"), Some("dittosr"), Some("1")] {
+            assert!(!title_upscales(other), "{other:?}");
+        }
+    }
+
+    /// Unset keeps the shadows with every upscaler; only a chosen `auto` goes by it.
+    #[test]
+    fn only_a_chosen_auto_goes_by_the_upscaler() {
+        for upscaler in [None, Some("off"), Some("dlss"), Some("fsr"), Some("dittosr")] {
+            for choice in [None, Some("1"), Some("0")] {
+                assert!(!auto_leaves_lamp_shadows_out(choice, upscaler), "{choice:?} {upscaler:?}");
+            }
+            assert_eq!(auto_leaves_lamp_shadows_out(Some("auto"), upscaler), upscaler != Some("off"), "{upscaler:?}");
+        }
     }
 }
