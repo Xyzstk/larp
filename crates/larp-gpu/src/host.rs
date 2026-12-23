@@ -38026,6 +38026,15 @@ pub(crate) mod pix_test_support {
     }
 }
 
+/// Checks for an ASCII vendor marker without allocating a temporary string.
+fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|candidate| candidate.eq_ignore_ascii_case(needle))
+}
+
 /// Whether an adapter with this vendor id and description is AMD's
 /// (`VendorId == 0x1002`). Under Wine, DXVK's DXGI reports a card it hides
 /// with AMD's vendor id: an NVIDIA card unless NVAPI is enabled
@@ -38033,8 +38042,9 @@ pub(crate) mod pix_test_support {
 /// (`dxgi.hideIntelGpu`). The description keeps the card's name, so such a
 /// card is not taken for AMD.
 fn amd_adapter(vendor: u32, description: &str) -> bool {
-    let name = description.to_ascii_uppercase();
-    vendor == 0x1002 && !name.contains("NVIDIA") && !name.contains("INTEL")
+    vendor == 0x1002
+        && !contains_ascii_case_insensitive(description, b"NVIDIA")
+        && !contains_ascii_case_insensitive(description, b"INTEL")
 }
 
 /// Whether the adapter `desc` describes is AMD's ([`amd_adapter`]): the
@@ -38147,12 +38157,14 @@ mod amd_adapter_tests {
     fn an_nvidia_card_dxvk_reports_with_amds_vendor_id_is_not_amd() {
         assert!(!amd_adapter(0x1002, "NVIDIA GeForce GTX 1080 Ti"));
         assert!(!amd_adapter(0x1002, "NVIDIA GeForce RTX 4070"));
+        assert!(!amd_adapter(0x1002, "nViDiA GeForce RTX 4090"));
     }
 
     #[test]
     fn an_intel_card_dxvk_reports_with_amds_vendor_id_is_not_amd() {
         assert!(!amd_adapter(0x1002, "Intel(R) Arc(TM) A770 Graphics"));
         assert!(!amd_adapter(0x1002, "Intel(R) UHD Graphics 770"));
+        assert!(!amd_adapter(0x1002, "iNtEl(R) Arc(TM) A770 Graphics"));
     }
 
     #[test]
