@@ -159,11 +159,17 @@ fn linux_places(root: &Path, user: &UserEnv) -> Places {
     // linux.env is a shell file: it is read for plain assignments and never run.
     let text = std::fs::read_to_string(&linux_env).unwrap_or_default();
     let in_file = shell_assignments(&text, &|name| user.get(name));
-    // run.sh keeps what it was started with over what linux.env says.
+    // run.sh keeps the LARP_* variables and the prefix it was started with over what
+    // linux.env says. For the rest, as the XDG folders, linux.env is what counts.
     let var = |name: &str| {
-        user.get(name)
-            .or_else(|| in_file.get(name).cloned())
-            .filter(|v| !v.is_empty())
+        let started_with = || user.get(name);
+        let file = || in_file.get(name).cloned();
+        if name.starts_with("LARP_") || name == "WINEPREFIX" {
+            started_with().or_else(file)
+        } else {
+            file().or_else(started_with)
+        }
+        .filter(|v| !v.is_empty())
     };
     let folder = |name: &str| var(name).map(PathBuf::from);
     let larp_home = folder("LARP_HOME");
@@ -900,6 +906,20 @@ mod tests {
                 .unwrap()
                 .starts_with("/mnt/big/prefix/pfx/drive_c")
         );
+
+        // The XDG folders are not kept that way: linux.env has the last word on them.
+        std::fs::write(
+            cfg.join("linux.env"),
+            "XDG_CACHE_HOME=/file/cache LARP_LINUX_DATA=\"${LARP_HOME:-$HOME/mine}\"\n",
+        )
+        .unwrap();
+        let session = plain
+            .clone()
+            .with("XDG_CACHE_HOME", "/session/cache")
+            .with("XDG_CONFIG_HOME", &home.join(".config").to_string_lossy());
+        let at = places(&root, Os::Linux, &session);
+        assert_eq!(at.cache, PathBuf::from("/file/cache/larp"));
+        assert_eq!(at.data, home.join("mine").join("data"));
 
         // Another linux.env altogether: launch.ini is looked for beside it.
         let elsewhere = plain.clone().with("LARP_LINUX_CONFIG", "/etc/larp/my.env");

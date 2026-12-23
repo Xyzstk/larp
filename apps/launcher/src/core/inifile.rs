@@ -330,9 +330,10 @@ fn shell_line(body: &str) -> Option<(&str, &str, std::ops::Range<usize>)> {
 }
 
 /// What a shell file of `NAME=value` lines (LARP's `linux.env`) sets, as far as that
-/// can be told without running it. `$NAME`, `${NAME}` and a leading `~` are filled
-/// in from the lines above and then from `lookup`. A value only a shell can work
-/// out (a command, a `${NAME:-other}`) is left out, and so are lines inside `if`s.
+/// can be told without running it. `$NAME`, `${NAME}`, `${NAME:-other}` and a leading
+/// `~` are filled in from the lines above and then from `lookup`. A line may set
+/// several names. A value only a shell can work out (a command) is left out, and so
+/// is what stands behind another command on its line.
 pub fn shell_assignments(
     text: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -340,17 +341,19 @@ pub fn shell_assignments(
     let file = KeyValueFile::parse(text, Dialect::Shell);
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for line in &file.lines {
-        let Some((key, raw, _)) = file.split_line(split_ending(line).0) else {
-            continue;
-        };
-        match shell::word(raw) {
-            Some((_, pieces)) => {
-                let value = shell::value(&pieces, &|n| out.get(n).cloned().or_else(|| lookup(n)));
-                out.insert(key.to_owned(), value);
+        let mut rest = split_ending(line).0;
+        while let Some((key, raw, range)) = file.split_line(rest) {
+            match shell::word(raw) {
+                Some((_, pieces)) => {
+                    let value =
+                        shell::value(&pieces, &|n| out.get(n).cloned().or_else(|| lookup(n)));
+                    out.insert(key.to_owned(), value);
+                }
+                None => {
+                    out.remove(key);
+                }
             }
-            None => {
-                out.remove(key);
-            }
+            rest = rest[range.end..].trim_start_matches([' ', '\t', ';']);
         }
     }
     out
@@ -362,6 +365,8 @@ mod shell {
     pub enum Piece {
         Text(String),
         Var(String),
+        /// `${name:-other}`: `other` where the name is not set or empty.
+        VarOr(String, Vec<Piece>),
     }
 
     type Chars<'a> = std::iter::Peekable<std::str::CharIndices<'a>>;
@@ -373,25 +378,85 @@ mod shell {
         }
     }
 
+    /// After a `'`: everything up to the next one, as it is.
+    fn single_quoted(chars: &mut Chars, out: &mut Vec<Piece>) -> Option<()> {
+        loop {
+            match chars.next()?.1 {
+                '\'' => return Some(()),
+                c => push(out, c),
+            }
+        }
+    }
+
+    /// After a `"`: up to the next one, with variables and the escapes that count there.
+    fn double_quoted(chars: &mut Chars, out: &mut Vec<Piece>) -> Option<()> {
+        loop {
+            match chars.next()?.1 {
+                '"' => return Some(()),
+                '\\' => match chars.next()?.1 {
+                    c @ ('"' | '\\' | '$' | '`') => push(out, c),
+                    c => {
+                        push(out, '\\');
+                        push(out, c);
+                    }
+                },
+                '$' => var(chars, out, true)?,
+                '`' => return None,
+                c => push(out, c),
+            }
+        }
+    }
+
+    /// After `${name:-`: what stands for the name, up to the `}` that ends it.
+    /// `quoted`: the whole is inside double quotes, where a `~` is just that.
+    fn other(chars: &mut Chars, quoted: bool) -> Option<Vec<Piece>> {
+        let mut out = Vec::new();
+        let mut first = true;
+        loop {
+            match chars.next()?.1 {
+                '}' => return Some(out),
+                '$' => var(chars, &mut out, quoted)?,
+                '`' => return None,
+                // Quotes inside quotes, and an escape there, are rare: left to a shell.
+                '"' | '\'' | '\\' if quoted => return None,
+                '"' => double_quoted(chars, &mut out)?,
+                '\'' => single_quoted(chars, &mut out)?,
+                '\\' => push(&mut out, chars.next()?.1),
+                '~' if first
+                    && !quoted
+                    && chars.peek().is_some_and(|(_, next)| "/}".contains(*next)) =>
+                {
+                    out.push(Piece::Var("HOME".to_owned()));
+                }
+                c => push(&mut out, c),
+            }
+            first = false;
+        }
+    }
+
     /// After a `$`: a variable's name, or the `$` itself when none follows. `None`
-    /// for what only a shell can work out: `$(...)`, `${name:-other}`, `$1`.
-    fn var(chars: &mut Chars, out: &mut Vec<Piece>) -> Option<()> {
+    /// for what only a shell can work out: `$(...)`, `${name:?}`, `$1`.
+    fn var(chars: &mut Chars, out: &mut Vec<Piece>, quoted: bool) -> Option<()> {
         let in_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
         match chars.peek().map(|(_, c)| *c) {
             Some('{') => {
                 chars.next();
                 let mut name = String::new();
-                loop {
+                let instead = loop {
                     match chars.next()?.1 {
-                        '}' => break,
+                        '}' => break None,
+                        ':' if chars.next()?.1 == '-' => break Some(other(chars, quoted)?),
                         c if in_name(c) => name.push(c),
                         _ => return None,
                     }
-                }
-                if name.is_empty() {
+                };
+                if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
                     return None;
                 }
-                out.push(Piece::Var(name));
+                out.push(match instead {
+                    Some(other) => Piece::VarOr(name, other),
+                    None => Piece::Var(name),
+                });
             }
             Some(c) if c.is_ascii_digit() || "(?$!#@*-".contains(c) => return None,
             Some(c) if in_name(c) => {
@@ -420,29 +485,10 @@ mod shell {
                     end = i;
                     break;
                 }
-                '\'' => loop {
-                    match chars.next()?.1 {
-                        '\'' => break,
-                        c => push(&mut out, c),
-                    }
-                },
-                '"' => loop {
-                    match chars.next()?.1 {
-                        '"' => break,
-                        '\\' => match chars.next()?.1 {
-                            c @ ('"' | '\\' | '$' | '`') => push(&mut out, c),
-                            c => {
-                                push(&mut out, '\\');
-                                push(&mut out, c);
-                            }
-                        },
-                        '$' => var(&mut chars, &mut out)?,
-                        '`' => return None,
-                        c => push(&mut out, c),
-                    }
-                },
+                '\'' => single_quoted(&mut chars, &mut out)?,
+                '"' => double_quoted(&mut chars, &mut out)?,
                 '\\' => push(&mut out, chars.next()?.1),
-                '$' => var(&mut chars, &mut out)?,
+                '$' => var(&mut chars, &mut out, false)?,
                 '`' => return None,
                 '~' if first
                     && chars
@@ -465,6 +511,7 @@ mod shell {
             .map(|piece| match piece {
                 Piece::Text(text) => text.clone(),
                 Piece::Var(name) => format!("${name}"),
+                Piece::VarOr(name, other) => format!("${{{name}:-{}}}", shown(other)),
             })
             .collect()
     }
@@ -476,6 +523,9 @@ mod shell {
             .map(|piece| match piece {
                 Piece::Text(text) => text.clone(),
                 Piece::Var(name) => lookup(name).unwrap_or_default(),
+                Piece::VarOr(name, other) => lookup(name)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| value(other, lookup)),
             })
             .collect()
     }
@@ -633,7 +683,7 @@ mod tests {
 
     #[test]
     fn a_shell_file_is_read_without_running_it() {
-        let text = "# folders\nexport LARP_HOME=\"$HOME/larp data\"  # mine\nLARP_LINUX_CACHE='/fast disk/cache'\nWINEPREFIX=~/prefix\nLARP_LINUX_LOG=$LARP_HOME/play.log\nPROTONPATH=$(find-proton)\nLARP_DLSS_PATH=${X:-/opt}\nGAMEID=umu-1 other words\nif [ -n \"$A\" ]; then B=1; fi\n";
+        let text = "# folders\nexport LARP_HOME=\"$HOME/larp data\"  # mine\nLARP_LINUX_CACHE='/fast disk/cache'\nWINEPREFIX=~/prefix\nLARP_LINUX_LOG=$LARP_HOME/play.log\nPROTONPATH=$(find-proton)\nLARP_DLSS_PATH=${X:?}\nGAMEID=umu-1 other words\nif [ -n \"$A\" ]; then B=1; fi\n";
         let home = |name: &str| (name == "HOME").then(|| "/home/me".to_owned());
         let set = shell_assignments(text, &home);
         let get = |name: &str| set.get(name).map(String::as_str);
@@ -670,6 +720,88 @@ mod tests {
             Some("Z:\\home\\me\\saves")
         );
         assert!(f.remove("LARP_DATA_DIR") && !f.remove("LARP_DATA_DIR"));
+    }
+
+    /// A line of `linux.env`, and what a shell has for `A` and `B` after it.
+    const SHELL_LINES: &[(&str, Option<&str>, Option<&str>)] = &[
+        ("A=${NONE:-/opt}", Some("/opt"), None),
+        (
+            "A=\"${NONE:-$HOME/.cache}/larp\"",
+            Some("/home/me/.cache/larp"),
+            None,
+        ),
+        (
+            "A=\"${NONE:-${NOR_THIS:-$HOME}/x}/y\"",
+            Some("/home/me/x/y"),
+            None,
+        ),
+        ("A=\"${SET:-/opt}/larp\"", Some("/set/larp"), None),
+        ("A=${EMPTY:-/opt}", Some("/opt"), None),
+        ("A=${NONE:-}", Some(""), None),
+        ("A=${NONE:-~/x}", Some("/home/me/x"), None),
+        ("A=\"${NONE:-~/x}\"", Some("~/x"), None),
+        (
+            "A=${NONE:-'/my games'/\"$SET\"}",
+            Some("/my games//set"),
+            None,
+        ),
+        ("A=${A:-/first}; A=${A:-/second}", Some("/first"), None),
+        ("export A=/a B=/b", Some("/a"), Some("/b")),
+        (
+            "A=/a B=\"$HOME/b c\" # both",
+            Some("/a"),
+            Some("/home/me/b c"),
+        ),
+        ("A=/a; B=$A/b", Some("/a"), Some("/a/b")),
+        ("A=/a # B=/b", Some("/a"), None),
+        ("A='/a B=/b'", Some("/a B=/b"), None),
+    ];
+
+    #[test]
+    fn a_shell_line_sets_what_a_shell_makes_of_it() {
+        let env = [("HOME", "/home/me"), ("SET", "/set"), ("EMPTY", "")];
+        let known = |name: &str| {
+            let found = env.iter().find(|(key, _)| *key == name);
+            found.map(|(_, value)| (*value).to_owned())
+        };
+        for &(line, a, b) in SHELL_LINES {
+            let set = shell_assignments(line, &known);
+            let get = |name: &str| set.get(name).map(String::as_str);
+            assert_eq!((get("A"), get("B")), (a, b), "{line}");
+            // The table itself is checked where there is a shell to ask.
+            if cfg!(target_os = "linux") {
+                let script = format!("{line}\nprintf '%s|%s' \"${{A-unset}}\" \"${{B-unset}}\"");
+                let out = std::process::Command::new("bash")
+                    .args(["--norc", "-c", &script])
+                    .env_clear()
+                    .envs(env)
+                    .output()
+                    .unwrap();
+                let want = format!("{}|{}", a.unwrap_or("unset"), b.unwrap_or("unset"));
+                assert_eq!(String::from_utf8_lossy(&out.stdout), want, "bash: {line}");
+            }
+        }
+        // What only a shell can work out is not guessed at, nor is what follows it.
+        for line in [
+            "A=$(pwd) B=/b",
+            "A=${NONE:-$(pwd)}",
+            "A=${NONE:-`pwd`}",
+            "A=${NONE:=/opt}",
+            "A=${NONE:-/open",
+            "A=\"${NONE:-it's}\"",
+            "true && A=/a",
+        ] {
+            assert!(shell_assignments(line, &known).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_value_with_a_fallback_is_shown_and_replaced_as_a_whole() {
+        let text = "A=\"${B:-$HOME/x}/y\" # mine\n";
+        let mut f = KeyValueFile::parse(text, Dialect::Shell);
+        assert_eq!(f.get("A").as_deref(), Some("${B:-$HOME/x}/y"));
+        f.set("A", "/z");
+        assert_eq!(f.to_string(), "A='/z' # mine\n");
     }
 
     #[test]
