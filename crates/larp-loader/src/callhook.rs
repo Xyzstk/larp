@@ -341,4 +341,96 @@ mod tests {
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
     }
+
+    /// Measures the fixed cost of a call-site thunk with a no-op callback.
+    ///
+    /// Run on Windows x64 with:
+    /// cargo test --release -p larp-loader --lib benchmark_callhook_callsite_overhead -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn benchmark_callhook_callsite_overhead() {
+        const ITERATIONS: u64 = 500_000;
+        const SAMPLES: usize = 7;
+
+        unsafe extern "C" fn no_op(_: *mut Regs) {}
+
+        fn call_page(target: usize) -> usize {
+            // sub rsp,0x28; call target; add rsp,0x28; ret
+            let mut code = vec![
+                0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+            ];
+            let page = crate::tls::near(target, 0).unwrap() as usize;
+            code[5..9].copy_from_slice(&rel32(page + 9, target).unwrap());
+            // SAFETY: a fresh page returned by tls::near.
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len()) };
+            let mut old = 0;
+            // SAFETY: our fresh page.
+            assert_ne!(
+                unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) },
+                0
+            );
+            // SAFETY: the generated call sequence is executable now.
+            assert_ne!(
+                unsafe { FlushInstructionCache(GetCurrentProcess(), page as _, code.len()) },
+                0
+            );
+            page
+        }
+
+        fn measure(f: extern "C" fn(u64, u64, u64, u64) -> u64, iterations: u64) -> u128 {
+            let start = std::time::Instant::now();
+            let mut checksum = 0u64;
+            for i in 0..iterations {
+                checksum = checksum.wrapping_add(std::hint::black_box(f(
+                    std::hint::black_box(i),
+                    2,
+                    3,
+                    4,
+                )));
+            }
+            std::hint::black_box(checksum);
+            start.elapsed().as_nanos()
+        }
+
+        let target_addr = target as *const () as usize;
+        let direct_page = call_page(target_addr);
+        let hooked_page = call_page(target_addr);
+        // SAFETY: the fresh page contains a call to target and is not running.
+        unsafe { redirect_call(hooked_page + 4, target_addr, no_op) }.unwrap();
+        // SAFETY: both pages contain the same four-argument Win64 call sequence.
+        let direct: extern "C" fn(u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(direct_page) };
+        // SAFETY: the hooked page retains the same call/return ABI.
+        let hooked: extern "C" fn(u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(hooked_page) };
+
+        assert_eq!(direct(1, 2, 3, 4), 1234);
+        assert_eq!(hooked(1, 2, 3, 4), 1234);
+        for i in 0..100_000 {
+            std::hint::black_box(direct(i, 2, 3, 4));
+            std::hint::black_box(hooked(i, 2, 3, 4));
+        }
+
+        let mut direct_samples = Vec::with_capacity(SAMPLES);
+        let mut hooked_samples = Vec::with_capacity(SAMPLES);
+        for sample in 0..SAMPLES {
+            if sample % 2 == 0 {
+                direct_samples.push(measure(direct, ITERATIONS));
+                hooked_samples.push(measure(hooked, ITERATIONS));
+            } else {
+                hooked_samples.push(measure(hooked, ITERATIONS));
+                direct_samples.push(measure(direct, ITERATIONS));
+            }
+        }
+        direct_samples.sort_unstable();
+        hooked_samples.sort_unstable();
+
+        let direct_ns = direct_samples[SAMPLES / 2] as f64 / ITERATIONS as f64;
+        let hooked_ns = hooked_samples[SAMPLES / 2] as f64 / ITERATIONS as f64;
+        println!(
+            "call-site thunk ({ITERATIONS} calls x {SAMPLES} samples): direct {direct_ns:.1} ns/call, hooked {hooked_ns:.1} ns/call, added {:.1} ns/call ({:.2}x)",
+            hooked_ns - direct_ns,
+            hooked_ns / direct_ns,
+        );
+    }
 }
