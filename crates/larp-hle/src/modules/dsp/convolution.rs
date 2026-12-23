@@ -238,16 +238,43 @@ impl ConvolutionState {
         self.ring_head = ring_next(head, n);
     }
 
+    /// Consume the entire input before the caller borrows its output.
+    /// The returned block borrows only this stream, never the input slice.
+    #[inline]
+    pub(super) fn prepare<'state>(
+        &'state mut self,
+        input: &[f32; BLOCK_SIZE],
+    ) -> PreparedOutput<'state> {
+        let plan = fft_plan();
+        self.accumulate(input, plan);
+        PreparedOutput { state: self, plan }
+    }
+
+    #[cfg(test)]
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
         let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
         let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
-        let plan = fft_plan();
-        self.accumulate(input, plan);
+        self.prepare(input).write(output, gains);
+    }
+}
 
+/// A block ready for its inverse transform and output. Holding the mutable
+/// stream borrow prevents beginning any other block before writing this one.
+#[must_use]
+pub(super) struct PreparedOutput<'state> {
+    state: &'state mut ConvolutionState,
+    plan: &'static FftPlan,
+}
+
+impl PreparedOutput<'_> {
+    /// Write one output block after all input samples have been consumed.
+    #[inline]
+    pub(super) fn write(self, output: &mut [f32; BLOCK_SIZE], gains: [f32; 2]) {
+        let Self { state, plan } = self;
         // The oldest spectrum has contributed its last partition. The next
         // forward transform overwrites this slot even for a one-partition IR.
-        let time = &mut self.ring[self.ring_head];
-        c2r_pack(&self.fft_buf, time, plan);
+        let time = &mut state.ring[state.ring_head];
+        c2r_pack(&state.fft_buf, time, plan);
         fft1024::<true, false>(time, plan);
 
         let gain_start = gains[0];

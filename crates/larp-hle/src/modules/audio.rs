@@ -1248,6 +1248,45 @@ fn step_output_address(base: u32, write: u32) -> Option<u32> {
         .and_then(|offset| base.checked_add(offset))
 }
 
+/// Write the private PCM queue's at-most-two spans as one complete block.
+/// Keep the retained output allocation and publication protocol unchanged;
+/// no title/source alias is introduced by avoiding the temporary byte block.
+fn write_pcm_block(out: &HeapSlice, first: &[i16], second: &[i16], mut peak: i16) -> i16 {
+    assert_eq!(out.len, BLOCK_BYTES);
+    assert!(first.len() <= SAMPLES_PER_BLOCK && second.len() <= SAMPLES_PER_BLOCK - first.len());
+    #[cfg(target_endian = "little")]
+    if first.len() + second.len() == SAMPLES_PER_BLOCK {
+        fn bytes(samples: &[i16]) -> &[u8] {
+            // SAFETY: i16 has no padding; every initialized byte of these
+            // private PCM slices is readable as u8. No mutable borrow.
+            unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), size_of_val(samples)) }
+        }
+        let peak = first.iter().chain(second).fold(peak, |p, v| p.max(v.saturating_abs()));
+        if !first.is_empty() {
+            out.write_at(0, bytes(first));
+        }
+        if !second.is_empty() {
+            out.write_at(size_of_val(first), bytes(second));
+        }
+        return peak;
+    }
+
+    // Final partial blocks keep the single padded write. This is also the
+    // endian-independent fallback: the output is always little-endian PCM.
+    let mut pcm_bytes = [0u8; BLOCK_BYTES];
+    let (a, b) = pcm_bytes.as_chunks_mut::<2>().0.split_at_mut(first.len());
+    for (pair, &sample) in a.iter_mut().zip(first) {
+        peak = peak.max(sample.saturating_abs());
+        *pair = sample.to_le_bytes();
+    }
+    for (pair, &sample) in b.iter_mut().zip(second) {
+        peak = peak.max(sample.saturating_abs());
+        *pair = sample.to_le_bytes();
+    }
+    out.write_at(0, &pcm_bytes);
+    peak
+}
+
 /// Decode and publish at most one output block. The mixer can advance its
 /// read position throughout decoding; shared words are read from a snapshot.
 fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
@@ -1275,23 +1314,11 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     let Some(out) = heap_slice(address, BLOCK_BYTES) else {
         return false;
     };
-    let mut pcm_bytes = [0u8; BLOCK_BYTES];
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
     let (s0, s1) = voice.pcm.as_slices();
     let n0 = take.min(s0.len());
     let n1 = take - n0;
-    let dst = pcm_bytes.as_chunks_mut::<2>().0;
-    let mut peak = voice.trace.peak;
-    for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
-    }
-    for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
-    }
-    out.write_at(0, &pcm_bytes);
-    voice.trace.peak = peak;
+    voice.trace.peak = write_pcm_block(&out, &s0[..n0], &s1[..n1], voice.trace.peak);
     voice.pcm.drain(..take);
     voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
     publish(context, size, (write + 1) % size, ring);
@@ -4154,6 +4181,100 @@ mod tests {
         for (i, chunk) in written.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(i16::from_le_bytes(*chunk), (i as i16 - 64) * 10);
         }
+        ApuFree(output);
+    }
+
+    #[test]
+    fn direct_pcm_spans_match_old_bytes_peak_and_padded_tail_at_every_split() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        const GUARD: usize = 7; // unaligned output, guards on both sides
+        const LEN: usize = BLOCK_BYTES + 2 * GUARD;
+        assert_eq!(ApuAlloc(&mut output, &mut output_apu, LEN as u32, 0x100, 2), S_OK);
+        let allocation = heap_slice(output_apu, LEN).unwrap();
+        let out = heap_slice(output_apu + GUARD as u32, BLOCK_BYTES).unwrap();
+        let samples: Vec<_> = (0..SAMPLES_PER_BLOCK).map(|i| match i {
+            0 => 0,
+            1 => -17,
+            2 => 255,
+            i if i == SAMPLES_PER_BLOCK - 2 => i16::MIN,
+            i if i == SAMPLES_PER_BLOCK - 1 => i16::MAX,
+            _ => (i as i16).wrapping_mul(-257),
+        }).collect();
+
+        for take in 0..=SAMPLES_PER_BLOCK {
+            for split in 0..=take {
+                allocation.write_at(0, &[0xA7; LEN]);
+                let first = &samples[..split];
+                let second = &samples[split..take];
+                // Original byte block and peak loop, independent of the copy path.
+                let mut expected = [0u8; BLOCK_BYTES];
+                let mut peak = 123i16;
+                for (pair, sample) in expected.as_chunks_mut::<2>().0.iter_mut().zip(first.iter().chain(second)) {
+                    *pair = sample.to_le_bytes();
+                    peak = peak.max(sample.saturating_abs());
+                }
+                assert_eq!(write_pcm_block(&out, first, second, 123), peak);
+                assert_eq!(out.as_bytes(), expected);
+                assert_eq!(&allocation.as_bytes()[..GUARD], &[0xA7; GUARD]);
+                assert_eq!(&allocation.as_bytes()[GUARD + BLOCK_BYTES..], &[0xA7; GUARD]);
+            }
+        }
+        drop(out);
+        drop(allocation);
+        ApuFree(output);
+    }
+
+    /// Compare only the PCM block transport, not voice decoding or game time.
+    /// Run with `cargo test -p larp-hle --release bench_pcm_spans -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "component microbenchmark; run separately"]
+    fn bench_pcm_spans() {
+        use std::{hint::black_box, time::Instant};
+
+        fn staged(out: &HeapSlice, first: &[i16], second: &[i16], mut peak: i16) -> i16 {
+            let mut bytes = [0u8; BLOCK_BYTES];
+            let (a, b) = bytes.as_chunks_mut::<2>().0.split_at_mut(first.len());
+            for (dst, &sample) in a.iter_mut().zip(first) {
+                peak = peak.max(sample.saturating_abs());
+                *dst = sample.to_le_bytes();
+            }
+            for (dst, &sample) in b.iter_mut().zip(second) {
+                peak = peak.max(sample.saturating_abs());
+                *dst = sample.to_le_bytes();
+            }
+            out.write_at(0, &bytes);
+            peak
+        }
+
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut output, &mut output_apu, BLOCK_BYTES as u32 + 7, 0x100, 2), S_OK);
+        let out = heap_slice(output_apu + 3, BLOCK_BYTES).unwrap();
+        let data = std::array::from_fn::<_, 1024, _>(|i| (i as i16).wrapping_mul(4139));
+        type Write = fn(&HeapSlice, &[i16], &[i16], i16) -> i16;
+        const N: usize = 320_000;
+        for (case, n, split) in [("contiguous", 128, 128), ("half", 128, 64),
+            ("wrapped", 128, 0), ("end-contiguous", 79, 79), ("end-wrapped", 79, 0)] {
+            for round in 0..9 {
+                let both: [(&str, Write); 2] = [("staged", staged), ("candidate", write_pcm_block)];
+                for j in 0..2 {
+                    let (arm, write) = both[(j + round) % 2];
+                    let began = Instant::now();
+                    let mut checksum = 0i16;
+                    for i in 0..N {
+                        let k = (i * 17) & 255;
+                        let s = if split != 0 { split } else { (i * 7) % (n + 1) };
+                        checksum ^= write(black_box(&out), black_box(&data[k..k + s]),
+                            black_box(&data[512..512 + n - s]), black_box(127));
+                        black_box(out.as_bytes());
+                    }
+                    black_box(checksum);
+                    eprintln!("{case} round={round} {arm}: {:.2} ns/block", began.elapsed().as_nanos() as f64 / N as f64);
+                }
+            }
+        }
+        drop(out);
         ApuFree(output);
     }
 

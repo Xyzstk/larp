@@ -338,14 +338,27 @@ pub extern "system" fn XDspSubmitCommand(
         if let Some(conv) = stream.convolution.as_mut()
             && !command.input.is_null()
         {
-            // Snapshot before borrowing output: the title may use one buffer for both.
-            // SAFETY: a convolution stream consumes one aligned BLOCK_SIZE input block.
-            let input = unsafe { command.input.cast::<[f32; BLOCK_SIZE]>().read() };
-            // SAFETY: the title's output buffer holds one block of the stream.
-            let output = unsafe { std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE) };
             if reverb_enabled() {
-                conv.process(&input, output, command.gains);
+                // Consume the entire input before creating a mutable output
+                // reference. The title may use the same buffer or partially
+                // overlapping buffers; no input borrow survives prepare.
+                let prepared = {
+                    // SAFETY: the title supplies one aligned BLOCK_SIZE input
+                    // block, readable throughout this synchronous command.
+                    let input = unsafe { &*command.input.cast::<[f32; BLOCK_SIZE]>() };
+                    conv.prepare(input)
+                };
+                // SAFETY: the title supplies one aligned writable output block;
+                // prepare retained only the convolution state, not the input.
+                let output = unsafe { &mut *command.output.cast::<[f32; BLOCK_SIZE]>() };
+                prepared.write(output, command.gains);
             } else {
+                // Dry passthrough interleaves reading and writing, so keep its
+                // snapshot even when the title's input and output overlap.
+                // SAFETY: one aligned BLOCK_SIZE input block from the title.
+                let input = unsafe { command.input.cast::<[f32; BLOCK_SIZE]>().read() };
+                // SAFETY: the title's output buffer holds one block of the stream.
+                let output = unsafe { std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE) };
                 dry_passthrough(&input, output, command.gains);
             }
         } else {
@@ -490,6 +503,12 @@ mod tests {
 
     #[test]
     fn active_mono_convolution_runs_through_submit_command() {
+        if ran_wet_in_child(
+            "active_mono_convolution_runs_through_submit_command",
+            false,
+        ) {
+            return;
+        }
         let mut input = vec![0.0f32; BLOCK_SIZE];
         input[0] = 1.0;
         let mut output = vec![0.0f32; BLOCK_SIZE];
@@ -528,6 +547,201 @@ mod tests {
                 reference,
                 "input offset {src}, output offset {dst}"
             );
+        }
+    }
+
+    /// Own a real connection and one mono stream across successive blocks.
+    /// Keeping the title memory alive also makes this fixture usable for A/B.
+    struct WetStreamProbe {
+        dsp: *mut Dsp,
+        stream: *mut StreamHandle,
+        status: *const Status,
+        ticket: u32,
+        _dsp_mem: Vec<u8>,
+    }
+
+    impl WetStreamProbe {
+        fn new(ir: &[f32]) -> Self {
+            let mut dsp_mem = vec![0u8; 0x1_0000];
+            let mut dsp = std::ptr::null_mut();
+            assert_eq!(XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(), dsp_mem.len() as u32, 1, 1, 2, &mut dsp
+            ), S_OK);
+            let mut probe = Self {
+                dsp,
+                stream: std::ptr::null_mut(),
+                status: std::ptr::null(),
+                ticket: 0,
+                _dsp_mem: dsp_mem,
+            };
+            let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, ir);
+            assert_eq!(XDspActivate(dsp, &desc, &mut probe.status, &mut probe.stream), S_OK);
+            probe
+        }
+
+        fn submit(&mut self, input: *const f32, output: *mut f32, gains: [f32; 2]) {
+            let cmd = Command { gains, input, output, reserved: 0 };
+            let mut ticket = 0;
+            assert_eq!(XDspSubmitCommand(self.stream, &cmd, &mut ticket), S_OK);
+            self.ticket += 1;
+            assert_eq!(ticket, self.ticket);
+            // SAFETY: this test-owned stream retains its status until deactivation.
+            let status = unsafe { &*self.status };
+            assert_eq!((status.submitted, status.completed, status.result), (ticket, ticket, S_OK));
+        }
+    }
+
+    impl Drop for WetStreamProbe {
+        fn drop(&mut self) {
+            if !self.stream.is_null() {
+                XDspDeactivate(self.stream);
+            }
+            XDspDisconnect(self.dsp);
+        }
+    }
+
+    fn probe_ir(partitions: usize) -> Vec<f32> {
+        let mut ir = vec![0.0; partitions * FFT_SIZE];
+        for (partition, values) in ir.chunks_exact_mut(FFT_SIZE).enumerate() {
+            values[2 * (4 + partition % 32)] = 1.0 / (partition + 1) as f32;
+            values[2 * (7 + partition % 32) + 1] = -0.5 / (partition + 1) as f32;
+        }
+        ir
+    }
+
+    // The production switch is latched process-wide. Do not set it in the parent
+    // test binary, and do not silently skip the wet path when it is off.
+    fn ran_wet_in_child(name: &str, ignored: bool) -> bool {
+        if reverb_enabled() {
+            return false;
+        }
+        // A broken parser must fail instead of spawning unbounded children.
+        assert_ne!(
+            std::env::var_os("LARP_DSP_REVERB").as_deref(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        let (_, module) = module_path!().split_once("::").expect("test module");
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test executable"));
+        cmd.env("LARP_DSP_REVERB", "1")
+            .arg("--exact")
+            .arg(format!("{module}::{name}"))
+            .arg("--nocapture");
+        if ignored {
+            cmd.arg("--ignored");
+        }
+        let child = cmd.output().expect("run wet DSP fixture");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        // libtest also exits zero when an exact name matches no tests.
+        assert!(
+            child.status.success()
+                && stdout.lines().any(|line| line.starts_with("test result: ok. 1 passed;")),
+            "wet fixture {name} did not run successfully:\n{stdout}{stderr}"
+        );
+        if ignored {
+            print!("{stdout}");
+        }
+        true
+    }
+
+    /// The wet stream consumes each full block before writing another.
+    /// Keep actual multi-partition history across eight distinct commands
+    /// and compare both directions of partial overlap, not just in-place.
+    #[test]
+    fn wet_overlap_across_blocks_matches_disjoint_bit_for_bit() {
+        if ran_wet_in_child("wet_overlap_across_blocks_matches_disjoint_bit_for_bit", false) {
+            return;
+        }
+        let ir = probe_ir(3);
+        let mut disjoint = WetStreamProbe::new(&ir);
+        let layouts = [(1, 1), (1, 2), (2, 1), (1, 258), (258, 1)];
+        let mut overlapping: Vec<_> = layouts.iter().map(|_| WetStreamProbe::new(&ir)).collect();
+        let mut saw_nonzero = false;
+        for round in 0..8 {
+            let mut input = [0.0; BLOCK_SIZE];
+            for (i, sample) in input.iter_mut().enumerate() {
+                *sample = if (round + i) % 17 == 0 { -0.0 } else { ((round * 31 + i) % 257) as f32 / 128.0 - 1.0 };
+            }
+            // The input sanitizer and history must remain identical too.
+            input[17] = f32::NAN;
+            input[83] = f32::INFINITY;
+            input[99] = f32::NEG_INFINITY;
+            input[127] = f32::from_bits(1);
+            let gains = match round % 3 {
+                0 => [0.25, 0.75],
+                1 => [-0.5, 0.125],
+                _ => [1.0, 1.0],
+            };
+            let mut expected = [0.0; BLOCK_SIZE];
+            disjoint.submit(input.as_ptr(), expected.as_mut_ptr(), gains);
+            assert!(expected.iter().all(|sample| sample.is_finite()));
+            saw_nonzero |= expected.iter().any(|&v| v != 0.0);
+            for ((src, dst), probe) in layouts.into_iter().zip(&mut overlapping) {
+                let mut samples = vec![23.0; BLOCK_SIZE + 260];
+                samples[src..src + BLOCK_SIZE].copy_from_slice(&input);
+                let before = samples.clone();
+                let base = samples.as_mut_ptr();
+                probe.submit(base.wrapping_add(src), base.wrapping_add(dst), gains);
+                assert!(samples[dst..dst + BLOCK_SIZE].iter().map(|v| v.to_bits())
+                    .eq(expected.iter().map(|v| v.to_bits())),
+                    "block {round}, input offset {src}, output offset {dst}");
+                assert!(samples[..dst].iter().chain(&samples[dst + BLOCK_SIZE..])
+                    .map(|v| v.to_bits()).eq(before[..dst].iter().chain(&before[dst + BLOCK_SIZE..])
+                    .map(|v| v.to_bits())), "writes must stay inside the output block");
+            }
+        }
+        assert!(saw_nonzero, "IR fixture must exercise actual wet output");
+    }
+
+    /// Transplant this fixture unchanged into the exact base and alternate
+    /// fresh quiet-host runs. Times cover actual submit/status/ring processing,
+    /// not source buffer setup, device playback, or frame rate.
+    /// Run one side on an idle Windows device with:
+    /// `cargo test -p larp-hle --release wet_command_snapshot_cost -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "component A/B; run separately on a quiet machine"]
+    fn wet_command_snapshot_cost() {
+        use std::{hint::black_box, time::Instant};
+        if ran_wet_in_child("wet_command_snapshot_cost", true) {
+            return;
+        }
+        const BATCH: usize = 128;
+        for partitions in [1, 4, 16, 40] {
+            let ir = probe_ir(partitions);
+            for (src, dst) in [(0, BLOCK_SIZE), (0, 0), (0, 1)] {
+                let mut fixture = WetStreamProbe::new(&ir);
+                // Each command has a distinct prepared buffer. Restore title
+                // input outside timed batches, including the in-place case.
+                let mut blocks = vec![[0.0f32; 2 * BLOCK_SIZE]; BATCH];
+                let mut times = Vec::new();
+                for pass in 0..8 {
+                    for (n, block) in blocks.iter_mut().enumerate() {
+                        for (i, sample) in block[src..src + BLOCK_SIZE].iter_mut().enumerate() {
+                            *sample = ((n * 31 + i) % 257) as f32 / 128.0 - 1.0;
+                        }
+                    }
+                    let started = Instant::now();
+                    for block in black_box(&mut blocks) {
+                        let base = block.as_mut_ptr();
+                        fixture.submit(
+                            base.wrapping_add(src),
+                            base.wrapping_add(dst),
+                            [0.25, 0.75],
+                        );
+                    }
+                    let ns = started.elapsed().as_nanos() / BATCH as u128;
+                    black_box(&blocks);
+                    if pass != 0 {
+                        times.push(ns);
+                    }
+                }
+                times.sort_unstable();
+                let median = times[times.len() / 2];
+                let spread = times[times.len() - 1] - times[0];
+                println!(
+                    "wet partitions={partitions} src={src} dst={dst}: median={median} ns/command spread={spread} ns samples={times:?}"
+                );
+            }
         }
     }
 
@@ -661,6 +875,12 @@ mod tests {
     /// while a third stream is rejected.
     #[test]
     fn duplicate_deactivate_keeps_other_stream_playing_and_frees_one_slot_for_replacement() {
+        if ran_wet_in_child(
+            "duplicate_deactivate_keeps_other_stream_playing_and_frees_one_slot_for_replacement",
+            false,
+        ) {
+            return;
+        }
         let mut dsp_mem = vec![0u8; 0x1_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
