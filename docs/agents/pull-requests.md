@@ -41,6 +41,17 @@ Missing evidence is not proof that the implementation is harmful.
 
 A PR must still not merge while a required safety or correctness check remains unresolved. Keeping useful work open is not permission to bypass the gate.
 
+## After pushing a review fix
+
+A commit is **not** a re-review request. GitHub can keep an earlier `CHANGES_REQUESTED` decision active after the code is fixed, and a push alone does not reliably put the PR back in front of its reviewers. The PR can therefore remain blocked or be abandoned unless the author completes this handoff:
+
+1. Re-fetch the PR head and all reviews. Verify every blocking finding against the exact new head; do not assume a fix from the commit message.
+2. Trigger **Re-request review** for **every previous reviewer** whose review needs another pass, including community reviewers wherever GitHub exposes the action. Do not stop after requesting only one reviewer. If GitHub does not offer the action for an account, ask a maintainer to route the re-review and state who is still outstanding.
+3. Retire each resolved `CHANGES_REQUESTED` review with **Dismiss review** and a specific reason, for example: `Resolved on <head SHA>: <finding(s) fixed>`. Dismiss only a review you are authorized to dismiss; otherwise ask its reviewer or a maintainer to dismiss that exact review with the same evidence. Never dismiss an unresolved finding or another reviewer's decision just to make the PR green.
+4. Re-fetch reviews and requested reviewers to confirm the handoff. A new commit, a new `COMMENT`, or a label change does not by itself clear an older change request. Keep the PR marked as blocked until every active change request is resolved and required reviewers have been re-requested.
+
+If dismissal or re-review is awaiting someone else, say exactly which review/reviewer and what action is needed in the PR thread. Do not silently treat the request as cleared.
+
 ## PR description
 Keep the summary short and lead with the benefit. Include:
 
