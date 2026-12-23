@@ -747,8 +747,10 @@ fn with_locked_mips<R>(guard: std::sync::MutexGuard<'_, Option<Mips>>, f: impl F
     let mips = guard.get_or_insert_with(Mips::default);
     let result = f(mips);
     let deferred = std::mem::take(&mut mips.store.deferred);
+    let pending_residency = std::mem::take(&mut mips.store.pending_residency);
     drop(guard);
     drop(deferred);
+    crate::texheap::apply_residency_batch(pending_residency);
     result
 }
 
@@ -2332,6 +2334,10 @@ struct Store<T = Arc<Hosted>> {
     tick: u64,
     kept_bytes: u64,
     sweep: maintenance::Sweep,
+    cold_residency: maintenance::ColdResidency,
+    /// WDDM residency priority ops queued under `MIPS` and applied strictly
+    /// after `MIPS` drops in [`with_locked_mips`].
+    pending_residency: Vec<crate::texheap::ResidencyOp>,
     /// Fallback for non-pooled drops. Pooled pieces are counted by the
     /// allocator through actual destruction, never in both places.
     going: VecDeque<(u64, u64, u64)>,
@@ -2364,6 +2370,8 @@ impl<T> Default for Store<T> {
             tick: 0,
             kept_bytes: 0,
             sweep: maintenance::Sweep::default(),
+            cold_residency: maintenance::ColdResidency::default(),
+            pending_residency: Vec::new(),
             going: VecDeque::new(),
             looked: None,
             card_look: 0,
@@ -2478,6 +2486,15 @@ impl<T: StoreTexture> Store<T> {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if let Some(p) = s.hosted.placement() {
+                let (pool, heap, generation) = (p.pool(), p.heap(), p.generation());
+                if !self.cold_residency.cold_heaps.is_empty()
+                    && self.cold_residency.cold_heaps.remove(&(pool, heap, generation))
+                    && let Some(op) = crate::texheap::mark_warm(pool, heap, generation)
+                {
+                    self.pending_residency.push(op);
+                }
+            }
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -2658,6 +2675,7 @@ impl<T: StoreTexture> Store<T> {
         if had_kept {
             self.trim_to_limit(&mut drop_oldest);
         }
+        self.maintain_cold_residency(frame, figures);
         let Some(f) = figures else {
             if had_kept {
                 premise(KEPT_NO_BUDGET, || {

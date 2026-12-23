@@ -54,6 +54,7 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
+        if (SUCCEEDED(hr)) made.pools[i]->LarpSetPoolIndex(static_cast<UINT32>(i));
     }
     if (FAILED(hr)) {
         for (D3D12MA::Pool* pool : made.pools)
@@ -143,14 +144,35 @@ static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
+struct WarmedOut {
+    ID3D12Heap* heaps[2];
+    UINT32 pools[2];
+    UINT64 gens[2];
+    UINT32 count;
+};
+
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+                     ID3D12Resource** texture, UINT32* how, WarmedOut* warmed) {
     *texture = nullptr;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr = allocate(heaps, info, on_small, target, grow, &piece, how);
     if (FAILED(hr)) return hr;
+    // Capture any woken cold heap BEFORE CreatePlacedResource / SetPrivateDataInterface
+    // so even a failed placement (including 4 KiB -> default alignment fallback) still
+    // restores WDDM NORMAL priority on the woken heap.
+    if (warmed && warmed->count < 2) {
+        ID3D12Heap* wh = nullptr;
+        UINT32 wp = 0;
+        UINT64 wg = 0;
+        if (piece->LarpTakeWarmed(&wh, &wp, &wg) && wh) {
+            warmed->heaps[warmed->count] = wh;
+            warmed->pools[warmed->count] = wp;
+            warmed->gens[warmed->count] = wg;
+            ++warmed->count;
+        }
+    }
     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
     // The texture holds the piece now; where it does not, this gives the piece back.
@@ -170,10 +192,28 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // device said it places on 4 KiB and then does not is placed at the default alignment.
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+                                           UINT64* bytes, UINT32* how, UINT64* saved,
+                                           ID3D12Heap** warmed_heaps, UINT32* warmed_pools, UINT64* warmed_gens,
+                                           UINT32* warmed_count) {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
+    if (warmed_count) *warmed_count = 0;
+    WarmedOut warmed = {};
+    auto flush_warmed = [&]() {
+        if (warmed_count && warmed_heaps && warmed_pools && warmed_gens) {
+            *warmed_count = warmed.count;
+            for (UINT32 i = 0; i < warmed.count; ++i) {
+                warmed_heaps[i] = warmed.heaps[i];
+                warmed_pools[i] = warmed.pools[i];
+                warmed_gens[i] = warmed.gens[i];
+            }
+        } else {
+            for (UINT32 i = 0; i < warmed.count; ++i) {
+                if (warmed.heaps[i]) warmed.heaps[i]->Release();
+            }
+        }
+    };
     D3D12_RESOURCE_DESC desc = *asked;
     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
@@ -182,15 +222,18 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     // count small-alignment savings when the default footprint exceeds a block.
     if (whole.SizeInBytes <= heaps->block && on_4k(device, &desc, &info)) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how, &warmed))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
+            flush_warmed();
             return S_OK;
         }
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+    const HRESULT hr = place(heaps, device, &desc, &whole, false, state, grow, texture, how, &warmed);
+    flush_warmed();
+    return hr;
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
@@ -310,13 +353,53 @@ extern "C" HRESULT larp_d3d12ma_attach(D3D12MA::Allocation* piece, ID3D12Resourc
 
 // GetPrivateData gives the caller one reference. Query before publishing the
 // resource, so maintenance never queries a driver under the handles' lock.
-extern "C" D3D12MA::Allocation* larp_d3d12ma_location(ID3D12Resource* texture, UINT64* heap, UINT64* bytes) noexcept {
+extern "C" D3D12MA::Allocation* larp_d3d12ma_location(ID3D12Resource* texture, UINT64* heap, UINT64* bytes,
+                                                      UINT32* pool, UINT64* gen) noexcept {
     D3D12MA::Allocation* piece = nullptr;
     UINT size = sizeof(piece);
     if (FAILED(texture->GetPrivateData(PIECE, &size, &piece)) || !piece) return nullptr;
     *heap = reinterpret_cast<UINT64>(piece->GetHeap());
     *bytes = piece->GetSize();
+    piece->LarpBlockInfo(pool, gen);
     return piece;
+}
+
+extern "C" BOOL larp_d3d12ma_take_warmed_piece(D3D12MA::Allocation* piece, ID3D12Heap** heap, UINT32* pool,
+                                               UINT64* gen) noexcept {
+    *heap = nullptr;
+    *pool = 0;
+    *gen = 0;
+    return piece ? piece->LarpTakeWarmed(heap, pool, gen) : FALSE;
+}
+
+extern "C" BOOL larp_d3d12ma_residency_blocks(Heaps* heaps, UINT32 pool, UINT64* rows, UINT64 capacity,
+                                              UINT64* count) noexcept {
+    return (pool == 0 || pool == 2) && heaps->pools[pool]->LarpResidencyBlocks(rows, capacity, count);
+}
+
+extern "C" BOOL larp_d3d12ma_mark_cold(Heaps* heaps, UINT32 pool, UINT64 heap, UINT64 gen, UINT64 expected_taken,
+                                       ID3D12Heap** out_heap) noexcept {
+    *out_heap = nullptr;
+    return (pool == 0 || pool == 2) && heaps->pools[pool]->LarpMarkCold(heap, gen, expected_taken, out_heap);
+}
+
+extern "C" BOOL larp_d3d12ma_mark_warm(Heaps* heaps, UINT32 pool, UINT64 heap, UINT64 gen,
+                                       ID3D12Heap** out_heap) noexcept {
+    *out_heap = nullptr;
+    return (pool == 0 || pool == 2) && heaps->pools[pool]->LarpMarkWarm(heap, gen, out_heap);
+}
+
+extern "C" void larp_d3d12ma_warm_all(Heaps* heaps, UINT32 pool, ID3D12Heap** out_heaps, UINT64* out_gens,
+                                      UINT64 capacity, UINT64* count) noexcept {
+    *count = 0;
+    if (pool == 0 || pool == 2) {
+        heaps->pools[pool]->LarpWarmAll(out_heaps, out_gens, capacity, count);
+    }
+}
+
+extern "C" INT32 larp_d3d12ma_is_cold(Heaps* heaps, UINT32 pool, UINT64 gen) noexcept {
+    if (pool != 0 && pool != 2) return -1;
+    return heaps->pools[pool]->LarpIsCold(gen);
 }
 
 extern "C" BOOL larp_d3d12ma_leaving(D3D12MA::Allocation* piece) noexcept {

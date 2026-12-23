@@ -36,7 +36,8 @@ use std::sync::atomic::AtomicU64;
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
-    ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_RESIDENCY_PRIORITY_NORMAL, ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable,
+    ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -53,8 +54,11 @@ pub(crate) enum Priority {
     /// Shader-writable UAV textures, card UAV buffers, and CPU-visible VRAM
     /// buffers (strictly above WDDM `NORMAL`, below `Critical`).
     Elevated,
-    /// System-memory upload, read-back, and shared staging allocations
-    /// (`D3D12_RESIDENCY_PRIORITY_LOW`).
+    /// Standard WDDM default residency priority (`D3D12_RESIDENCY_PRIORITY_NORMAL`),
+    /// used when restoring a previously demoted cold texture heap back to active use.
+    Normal,
+    /// System-memory upload, read-back, and shared staging allocations, and
+    /// cold texture heaps demoted under VRAM pressure (`D3D12_RESIDENCY_PRIORITY_LOW`).
     Low,
 }
 
@@ -64,6 +68,7 @@ impl Priority {
         match self {
             Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
             Self::Elevated => PRIORITY_ELEVATED,
+            Self::Normal => D3D12_RESIDENCY_PRIORITY_NORMAL,
             Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
         }
     }
@@ -75,13 +80,14 @@ impl Priority {
             Self::Critical => 0,
             Self::Elevated => 1,
             Self::Low => 2,
+            Self::Normal => 4,
         }
     }
 }
 
-/// Applied residency priority calls by tier (`[Critical, Elevated, Low]`) plus failures.
+/// Applied residency priority calls by tier (`[Critical, Elevated, Low, failures, Normal]`).
 #[cfg(test)]
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
@@ -105,6 +111,31 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| {
         let on = flag_on(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
         tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
+        on
+    })
+}
+
+fn flag_opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| {
+            v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+        })
+}
+
+/// Whether completely cold texture heaps may be softly demoted to
+/// [`Priority::Low`] under VRAM pressure (85% engage / 80% release) and
+/// restored to [`Priority::Normal`] on reuse (`LARP_RESIDENCY_COLD_HEAPS`,
+/// opt-in, default off; requires `LARP_RESIDENCY_PRIORITY` on).
+pub(crate) fn cold_heaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = enabled() && flag_opt_in(std::env::var_os("LARP_RESIDENCY_COLD_HEAPS").as_deref());
+        tracing::info!(on, "residency: cold texture heap demotion (LARP_RESIDENCY_COLD_HEAPS)");
         on
     })
 }
@@ -294,6 +325,20 @@ mod tests {
         assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
         // Compute UAV-only texture -> Elevated.
         assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+    }
+
+    #[test]
+    fn cold_heaps_flag_is_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!super::flag_opt_in(None));
+        assert!(!super::flag_opt_in(Some(OsStr::new(""))));
+        assert!(!super::flag_opt_in(Some(OsStr::new("0"))));
+        assert!(!super::flag_opt_in(Some(OsStr::new("off"))));
+        assert!(!super::flag_opt_in(Some(OsStr::new("false"))));
+        assert!(super::flag_opt_in(Some(OsStr::new("1"))));
+        assert!(super::flag_opt_in(Some(OsStr::new("on"))));
+        assert!(super::flag_opt_in(Some(OsStr::new("true"))));
+        assert!(super::flag_opt_in(Some(OsStr::new("YES"))));
     }
 
     #[test]
