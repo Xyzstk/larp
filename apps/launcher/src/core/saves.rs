@@ -27,6 +27,37 @@ pub fn profiles(data_dir: &Path) -> Vec<String> {
     out
 }
 
+/// Whether a profile under `data_dir` holds a save or storage. What is there and cannot
+/// be read counts as one.
+pub fn any(data_dir: &Path) -> bool {
+    match fs::read_dir(data_dir) {
+        Ok(entries) => entries.map(|e| e.map(|e| e.path())).any(holds_saves),
+        Err(e) => unread(&e),
+    }
+}
+
+/// [`any`] for one entry of the data folder. An entry the listing failed at counts too.
+fn holds_saves(entry: std::io::Result<PathBuf>) -> bool {
+    let Ok(profile) = entry else { return true };
+    // (Follows links: a profile may be a link to a folder on another drive.)
+    match fs::metadata(&profile) {
+        Ok(meta) if !meta.is_dir() => return false,
+        Ok(_) => {}
+        Err(e) => return unread(&e),
+    }
+    PARTS
+        .iter()
+        .any(|part| match fs::read_dir(profile.join(part)) {
+            Ok(mut held) => held.next().is_some(),
+            Err(e) => unread(&e),
+        })
+}
+
+/// Whether what failed with `e` is there all the same.
+fn unread(e: &std::io::Error) -> bool {
+    e.kind() != std::io::ErrorKind::NotFound
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Backup {
     pub path: PathBuf,
@@ -625,6 +656,27 @@ mod tests {
         assert_eq!(read(data.join("AB12/saves/0001/extra.bin")), "new file");
         assert_eq!(list(&backups).len(), 3);
         assert!(list(&backups).iter().all(|b| b.size > 0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_cannot_be_read_counts_as_a_save() {
+        use std::io::{Error, ErrorKind};
+        assert!(holds_saves(Err(Error::from(ErrorKind::PermissionDenied))));
+        assert!(unread(&Error::from(ErrorKind::PermissionDenied)));
+        assert!(!unread(&Error::from(ErrorKind::NotFound)));
+
+        let dir = temp_dir("saves-unread");
+        assert!(!holds_saves(Ok(dir.join("gone"))));
+        fs::write(dir.join("file"), "x").unwrap();
+        assert!(!holds_saves(Ok(dir.join("file"))));
+        fs::create_dir_all(dir.join("P/saves")).unwrap();
+        assert!(!holds_saves(Ok(dir.join("P"))));
+        assert!(!any(&dir));
+        // A file where the folder should be cannot be listed.
+        fs::write(dir.join("P/storage"), "x").unwrap();
+        assert!(holds_saves(Ok(dir.join("P"))));
+        assert!(any(&dir));
         fs::remove_dir_all(dir).unwrap();
     }
 

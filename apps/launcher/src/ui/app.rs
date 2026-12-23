@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Launcher state and everything the screens can ask it to do. No drawing here.
 
-use crate::core::config::{AppDirs, Config, Theme};
+use crate::core::config::{AppDirs, Config, ConsoleProfile, Theme};
 use crate::core::gamesettings::{self, GameSettings, Shared};
 use crate::core::inifile::{Dialect, KeyValueFile};
 use crate::core::larp::{ConsoleBuffer, Ended, Running, Wake};
@@ -590,6 +590,15 @@ impl App {
 
     pub fn finish_onboarding(&mut self) {
         self.cfg.onboarded = true;
+        // The first choice of console, and only for a player who starts from nothing: the
+        // two consoles do not share all they keep, so a folder with saves decides for itself.
+        if self.gpu.needs_series_s() && !saves::any(&self.places().data) {
+            self.cfg.profile = ConsoleProfile::SeriesS;
+            self.notify(
+                NoticeKind::Info,
+                "Series S was chosen for this graphics card, because Series X needs more card memory. You can change it under Console on Home.",
+            );
+        }
         self.page = if self.larp_installed() {
             Page::Home
         } else {

@@ -2,6 +2,7 @@
 //! Graphics card detection. Read once from the registry (Windows) or sysfs
 //! (Linux), with no child process, and cached for the life of the program.
 
+use super::config::ConsoleProfile;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,6 +39,12 @@ impl Vendor {
         }
     }
 }
+
+/// Dedicated memory under which Home advises Series S, as `docs/recommended-settings.md`
+/// does. The same line LARP draws for its automatic streaming budget (`SMALL_CARD` in
+/// `crates/larp-gpu/src/cardmem.rs`): 6 and 8 GB cards, and a 10 GB card that reports a
+/// little less. The guide's advice for 12 GB cards is less certain, so nothing is said there.
+const SERIES_S_UNDER: u64 = 10 << 30;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Adapter {
@@ -88,6 +95,27 @@ pub struct GpuInfo {
 }
 
 impl GpuInfo {
+    /// The card, if it has too little memory for Series X. Never one whose memory is
+    /// not known, nor built-in graphics, whose memory is the PC's.
+    fn small_card(&self) -> Option<&Adapter> {
+        self.primary()
+            .filter(|a| a.is_discrete() && a.vram > 0 && a.vram < SERIES_S_UNDER)
+    }
+    /// Whether a new player should start with Series S.
+    pub fn needs_series_s(&self) -> bool {
+        self.small_card().is_some()
+    }
+    /// What Home says under PLAY while Series X is chosen on a card with too little
+    /// memory for it, or nothing.
+    pub fn console_advice(&self, chosen: ConsoleProfile) -> Option<String> {
+        let card = self.small_card()?;
+        (chosen == ConsoleProfile::SeriesX).then(|| {
+            format!(
+                "Note: Series S is recommended for this graphics card ({} GB). Series X needs more card memory and can run much slower.",
+                gigabytes(card.vram)
+            )
+        })
+    }
     /// Orders adapters: a discrete card before built-in graphics, then by memory.
     /// Software and remote-display adapters (unknown vendor) are dropped.
     pub fn from_adapters(mut adapters: Vec<Adapter>) -> GpuInfo {
@@ -104,11 +132,16 @@ impl GpuInfo {
     }
     pub fn summary(&self) -> String {
         match self.primary() {
-            Some(a) if a.vram > 0 => format!("{} ({} GB)", a.name, (a.vram + (1 << 29)) >> 30),
+            Some(a) if a.vram > 0 => format!("{} ({} GB)", a.name, gigabytes(a.vram)),
             Some(a) => a.name.clone(),
             None => "No graphics card recognised".into(),
         }
     }
+}
+
+/// Whole gigabytes, rounded: a card reports a little less than it is sold with.
+fn gigabytes(bytes: u64) -> u64 {
+    (bytes + (1 << 29)) >> 30
 }
 
 /// Parses `PCI\VEN_10DE&DEV_2684&...` (Windows) or `0x10de` (sysfs).
@@ -350,6 +383,34 @@ mod tests {
             Vendor::Intel,
             "an Arc card beside AMD built-in graphics gets the Arc build"
         );
+    }
+
+    #[test]
+    fn series_s_is_advised_only_for_a_known_small_card_set_to_series_x() {
+        let with = |vendor, name: &str, vram| {
+            GpuInfo::from_adapters(vec![Adapter {
+                name: name.into(),
+                vendor,
+                vram,
+                driver: String::new(),
+            }])
+        };
+        let card = |mib: u64| with(Vendor::Nvidia, "Test card", mib << 20);
+        let x = ConsoleProfile::SeriesX;
+        // Cards report a little under the size they are sold with.
+        for (mib, gb) in [(5_980, 6), (7_956, 8), (10_053, 10)] {
+            let advice = card(mib).console_advice(x).expect("a small card");
+            assert!(advice.contains(&format!("({gb} GB)")), "{advice}");
+            assert_eq!(card(mib).console_advice(ConsoleProfile::SeriesS), None);
+        }
+        for mib in [10_240, 11_264, 12_010, 16_048, 24_142] {
+            assert_eq!(card(mib).console_advice(x), None, "{mib} MiB");
+        }
+        // Memory not known, built-in graphics, no card.
+        assert_eq!(card(0).console_advice(x), None);
+        let built_in = with(Vendor::Amd, "AMD Radeon(TM) Graphics", 512 << 20);
+        assert_eq!(built_in.console_advice(x), None);
+        assert_eq!(GpuInfo::default().console_advice(x), None);
     }
 
     #[test]

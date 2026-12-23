@@ -8,8 +8,8 @@ use common::scratch;
 use eframe::egui::{self, Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use larpcity_launcher::core::config::{AppDirs, Config, Theme};
-use larpcity_launcher::core::gpu::GpuInfo;
+use larpcity_launcher::core::config::{AppDirs, Config, ConsoleProfile, Theme};
+use larpcity_launcher::core::gpu::{Adapter, GpuInfo, Vendor};
 use larpcity_launcher::core::net::Net;
 use larpcity_launcher::demo;
 use larpcity_launcher::ui::Shell;
@@ -452,6 +452,80 @@ fn a_setting_that_f10_cannot_change_is_named_with_a_way_out() {
             .contains("frame_generation = 2x\n")
     );
     assert!(!has(&h, "the F10 menu cannot change Frame generation"));
+}
+
+#[test]
+fn home_advises_series_s_on_a_small_card() {
+    const ADVICE: &str = "Series S is recommended for this graphics card";
+    let card = |gb: u64| {
+        GpuInfo::from_adapters(vec![Adapter {
+            name: "Test card".into(),
+            vendor: Vendor::Nvidia,
+            vram: gb << 30,
+            driver: String::new(),
+        }])
+    };
+    let mut app = demo_app("ui-console-advice");
+    app.gpu = card(8);
+    assert_eq!(app.cfg.profile, ConsoleProfile::SeriesX, "the default");
+    // The narrow window puts the choice on a line of its own.
+    let mut h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, ADVICE) && has(&h, "(8 GB)"));
+    h.set_size(egui::vec2(760.0, 560.0));
+    h.run_steps(3);
+    assert!(has(&h, ADVICE));
+    assert_eq!(
+        h.state().app.cfg.profile,
+        ConsoleProfile::SeriesX,
+        "it only advises"
+    );
+
+    h.state_mut().app.cfg.profile = ConsoleProfile::SeriesS;
+    h.run_steps(3);
+    assert!(!has(&h, ADVICE), "gone once Series S is chosen");
+
+    h.state_mut().app.cfg.profile = ConsoleProfile::SeriesX;
+    h.state_mut().app.gpu = card(16);
+    h.run_steps(3);
+    assert!(!has(&h, ADVICE), "nothing to say about a larger card");
+}
+
+#[test]
+fn only_a_new_player_with_a_small_card_starts_as_series_s() {
+    let finish = |tag: &str, gb: u64, there: &[&str]| {
+        let mut app = demo_app(tag);
+        app.gpu = GpuInfo::from_adapters(vec![Adapter {
+            name: "Test card".into(),
+            vendor: Vendor::Nvidia,
+            vram: gb << 30,
+            driver: String::new(),
+        }]);
+        app.cfg.onboarded = false;
+        let data = app.places().data;
+        let _ = std::fs::remove_dir_all(&data);
+        for path in there {
+            std::fs::create_dir_all(data.join(path)).unwrap();
+        }
+        app.finish_onboarding();
+        let told = app.notices.iter().any(|n| n.text.contains("Series S was chosen"));
+        assert_eq!(told, app.cfg.profile == ConsoleProfile::SeriesS);
+        assert_eq!(Config::load(&app.dirs).profile, app.cfg.profile, "saved");
+        app.cfg.profile
+    };
+    let new: &[&[&str]] = &[
+        &[],
+        &["not a profile"],
+        &["0A1B2C3D"],
+        &["0A1B2C3D/saves", "0A1B2C3D/storage", "not a profile"],
+    ];
+    for there in new {
+        assert_eq!(finish("ui-new-small", 8, there), ConsoleProfile::SeriesS, "{there:?}");
+    }
+    for there in [["0A1B2C3D/saves/a save"], ["0A1B2C3D/storage/a file"]] {
+        assert_eq!(finish("ui-old-small", 8, &there), ConsoleProfile::SeriesX, "{there:?}");
+    }
+    assert_eq!(finish("ui-new-large", 16, &[]), ConsoleProfile::SeriesX);
+    assert_eq!(finish("ui-new-unknown", 0, &[]), ConsoleProfile::SeriesX);
 }
 
 #[test]

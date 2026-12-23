@@ -14,7 +14,7 @@ If the launcher is started from inside an unpacked LARP release (it sits in the 
 
 ## Home
 
-- **PLAY** starts the profile chosen under **Console**: Series X or Series S. It runs LARP's own `series-x.cmd` or `series-s.cmd` (on Linux `linux/run.sh`), exactly as a double-click would. While the game runs the button reads **STOP**, which ends the game and whatever it started, and nothing else; afterwards the launcher says "Stopped", not that the game failed.
+- **PLAY** starts the profile chosen under **Console**: Series X or Series S. It runs LARP's own `series-x.cmd` or `series-s.cmd` (on Linux `linux/run.sh`), exactly as a double-click would. While the game runs the button reads **STOP**, which ends the game and whatever it started, and nothing else; afterwards the launcher says "Stopped", not that the game failed. While Series X is chosen on a card with less than 10 GB of memory, a line under PLAY recommends Series S (see [Recommended settings](recommended-settings.md)); the choice stays yours. On such a card the launcher starts with Series S if the saves folder is still empty when the first setup ends.
 - **Playtime**, **Last Played**, **Sessions Played**, **Longest Session** and **Average FPS** come from LARP's `playtime.txt`, from `logs\play.log` and from the sessions the launcher saw. Average FPS counts only frames of the 3D scene, not menus and loading screens.
 - **Achievements** shows the progress LARP recorded on this PC: as many as fit in a row, and **View all** for the rest.
 - The banner is the picture your game's manifest names. Right-click it, or use **Banner picture** in Settings, to choose another picture of your own; only its path is remembered.
