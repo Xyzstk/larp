@@ -1677,18 +1677,294 @@ const PIECE: usize = 64 << 10;
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Threads kept for [`wide`]: what they are to do, a batch to each call
-/// of it, and the word that there is something.
+const WIDE_CHUNK_MAX: usize = 4;
+
+/// Work submitted to the shared worker pool. Retry chunks are fixed-size
+/// stack batches returned by a panicking worker; normal batches own the input Vec.
+struct WideWorkQueue {
+    batches: Vec<WideBatch>,
+    retry: Vec<WideDispatchChunk>,
+}
+
+/// Threads kept for wide copy/refresh work.
 struct Workers {
-    jobs: Mutex<Vec<WideBatch>>,
+    jobs: Mutex<WideWorkQueue>,
     more: std::sync::Condvar,
 }
 
-/// The jobs of one call of [`wide`] not yet taken: the call's number and
-/// the jobs.
+/// One submission. Jobs are independent copy/refresh work; only batch
+/// completion is observable, not the order in which jobs are claimed. They
+/// are claimed from the back of `jobs`; nothing depends on the order (the
+/// compares sort what they find).
 struct WideBatch {
     id: u64,
-    jobs: std::collections::VecDeque<Job>,
+    jobs: Vec<Job>,
+    chunk_size: usize,
+    state: Arc<WideDispatchState>,
+}
+
+struct WideDispatchState {
+    remaining: AtomicUsize,
+    done: (Mutex<bool>, std::sync::Condvar),
+    panicked: AtomicBool,
+}
+
+impl WideDispatchState {
+    fn new(total: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(total),
+            done: (Mutex::new(false), std::sync::Condvar::new()),
+            panicked: AtomicBool::new(false),
+        }
+    }
+
+    /// The AcqRel RMW chain publishes each job's writes before the last
+    /// completion signals the batch condvar.
+    fn complete(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let before = self.remaining.fetch_sub(count, Ordering::AcqRel);
+        debug_assert!(
+            before >= count,
+            "wide dispatch completed more jobs than the batch contained"
+        );
+        if before == count {
+            let mut done = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            self.done.1.notify_all();
+        }
+    }
+
+    /// Waits for the batch of call `id` on its submitter, which also
+    /// runs the call's chunks that come back meanwhile (siblings of a job
+    /// that panicked on a kept thread), so the batch drains even if no kept
+    /// thread is left to take them. A retry is queued before its notify, and
+    /// the queue is checked with `done` held, so the notify is not missed.
+    /// `unwinding`: this thread is already panicking, so a job that panics
+    /// here too is caught (its siblings come back as a retry, as on a kept
+    /// thread).
+    fn wait_helping(&self, id: u64, workers: &Workers, unwinding: bool) {
+        let mut done = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let chunk = {
+                let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                wide_next_chunk(&mut queue, Some(id))
+            };
+            if let Some(chunk) = chunk {
+                drop(done);
+                if unwinding {
+                    let run = std::panic::AssertUnwindSafe(|| wide_run_chunk(chunk, workers));
+                    let _ = std::panic::catch_unwind(run);
+                } else {
+                    wide_run_chunk(chunk, workers);
+                }
+                done = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            done = self.done.1.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct WideDispatchChunk {
+    id: u64,
+    jobs: [Option<Job>; WIDE_CHUNK_MAX],
+    len: usize,
+    state: Arc<WideDispatchState>,
+}
+
+/// Claim up to four independent jobs while holding the queue mutex once.
+/// The input Vec is moved into its batch, and each fixed-size chunk stays on
+/// the stack: no wrapper Box or heap buffer is created per job or per chunk.
+/// `only`: the call whose jobs a submitter may take. A submitter runs only
+/// its own call's jobs and retries, so another call's panic never unwinds it;
+/// the kept threads (`None`) take any.
+fn wide_next_chunk(queue: &mut WideWorkQueue, only: Option<u64>) -> Option<WideDispatchChunk> {
+    let mine = |id: u64| only.is_none_or(|only| only == id);
+    if let Some(at) = queue.retry.iter().rposition(|chunk| mine(chunk.id)) {
+        return Some(queue.retry.swap_remove(at));
+    }
+
+    let pick = queue
+        .batches
+        .iter()
+        .position(|batch| mine(batch.id) && !batch.jobs.is_empty())?;
+    let (id, len, state, jobs, empty) = {
+        let batch = &mut queue.batches[pick];
+        let len = batch.jobs.len().min(batch.chunk_size);
+        let mut jobs: [Option<Job>; WIDE_CHUNK_MAX] = std::array::from_fn(|_| None);
+        for slot in jobs.iter_mut().take(len) {
+            *slot = Some(
+                batch
+                    .jobs
+                    .pop()
+                    .expect("chunk length was taken from the same job Vec"),
+            );
+        }
+        (
+            batch.id,
+            len,
+            batch.state.clone(),
+            jobs,
+            batch.jobs.is_empty(),
+        )
+    };
+    if empty {
+        queue.batches.remove(pick);
+    }
+    Some(WideDispatchChunk {
+        id,
+        jobs,
+        len,
+        state,
+    })
+}
+
+/// Owns a claimed chunk. If one job panics, its unstarted siblings are put
+/// back as a fixed-size retry chunk, so the batch still drains without
+/// catching or suppressing the panic.
+struct WideDispatchDone<'a> {
+    workers: &'a Workers,
+    id: u64,
+    jobs: [Option<Job>; WIDE_CHUNK_MAX],
+    len: usize,
+    state: Arc<WideDispatchState>,
+}
+
+impl WideDispatchDone<'_> {
+    fn finish(mut self) {
+        let count = std::mem::replace(&mut self.len, 0);
+        self.state.complete(count);
+    }
+}
+
+impl Drop for WideDispatchDone<'_> {
+    fn drop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+
+        let panicked = std::thread::panicking();
+        if panicked {
+            self.state.panicked.store(true, Ordering::Release);
+        }
+
+        let mut retry_jobs: [Option<Job>; WIDE_CHUNK_MAX] = std::array::from_fn(|_| None);
+        let mut retry_len = 0;
+        for slot in self.jobs.iter_mut().take(self.len) {
+            if let Some(job) = slot.take() {
+                retry_jobs[retry_len] = Some(job);
+                retry_len += 1;
+            }
+        }
+
+        let completed = self.len - retry_len;
+        self.len = 0;
+        self.state.complete(completed);
+
+        if retry_len > 0 {
+            let retry = WideDispatchChunk {
+                id: self.id,
+                jobs: retry_jobs,
+                len: retry_len,
+                state: self.state.clone(),
+            };
+            let mut queue = self.workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            queue.retry.push(retry);
+            drop(queue);
+            // Its submitter may be waiting with no kept thread left to take it.
+            let _done = self.state.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.state.done.1.notify_all();
+        }
+        if panicked || retry_len > 0 {
+            self.workers.more.notify_all();
+        }
+    }
+}
+
+fn wide_run_chunk(chunk: WideDispatchChunk, workers: &Workers) -> usize {
+    let ran = chunk.len;
+    let mut done = WideDispatchDone {
+        workers,
+        id: chunk.id,
+        jobs: chunk.jobs,
+        len: chunk.len,
+        state: chunk.state,
+    };
+    // Vec::pop claims from the end. Reverse within the chunk to preserve
+    // the original order of the jobs that this chunk executes.
+    for slot in done.jobs.iter_mut().take(done.len).rev() {
+        let job = slot
+            .take()
+            .expect("wide chunk slot was filled under queue lock");
+        let _zone = larp_tracy::zone!("refresh job");
+        job();
+    }
+    done.finish();
+    ran
+}
+
+/// If the submitting thread unwinds, wake workers and drain the whole batch,
+/// including retry chunks, before unwinding out of `wide`. It runs its own
+/// call's chunks too: a kept thread that panicked may have had no
+/// replacement (a failed spawn), and then nothing else would take them.
+struct WideDispatchWait<'a> {
+    workers: &'a Workers,
+    id: u64,
+    state: &'a Arc<WideDispatchState>,
+}
+
+impl Drop for WideDispatchWait<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        self.state.panicked.store(true, Ordering::Release);
+        self.workers.more.notify_all();
+        self.state.wait_helping(self.id, self.workers, true);
+    }
+}
+
+struct WideWorkerRestart {
+    workers: &'static Workers,
+    index: usize,
+}
+
+impl Drop for WideWorkerRestart {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            spawn_wide_worker(self.workers, self.index);
+        }
+    }
+}
+
+fn spawn_wide_worker(workers: &'static Workers, index: usize) {
+    let spawned = std::thread::Builder::new()
+        .name(format!("larp-wide-{index}"))
+        .spawn(move || {
+            crate::host::frame_thread();
+            #[cfg(test)]
+            WIDE_WORKER_STARTS.fetch_add(1, Ordering::Relaxed);
+            loop {
+                let chunk = {
+                    let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                    loop {
+                        if let Some(chunk) = wide_next_chunk(&mut queue, None) {
+                            break chunk;
+                        }
+                        queue = workers.more.wait(queue).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let _restart = WideWorkerRestart { workers, index };
+                wide_run_chunk(chunk, workers);
+            }
+        });
+    if let Err(e) = spawned {
+        // Each submitter still drains its own call ([`WideDispatchState::wait_helping`]).
+        tracing::warn!("could not start kept thread larp-wide-{index}: {e}");
+    }
 }
 
 thread_local! {
@@ -1706,8 +1982,11 @@ pub(crate) fn wide_behind() {
 /// calls of the submitting side and their wall time (microseconds), the
 /// time those callers waited for the kept threads after their own jobs;
 /// the same for calls from behind ([`wide_behind`]); jobs of another call
-/// run by a caller.
+/// run by a caller (none since a caller runs only its own call's jobs).
 static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+#[cfg(test)]
+static WIDE_WORKER_STARTS: AtomicUsize = AtomicUsize::new(0);
 
 /// [`WIDE_POOL`], taken.
 #[cfg(feature = "diagnostics")]
@@ -1715,50 +1994,43 @@ pub(crate) fn wide_stats() -> [u64; 7] {
     std::array::from_fn(|i| WIDE_POOL[i].swap(0, Ordering::Relaxed))
 }
 
-/// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
-    let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
-    batches.retain(|b| !b.jobs.is_empty());
-    job
+fn wide_chunk_size(total: usize) -> usize {
+    (total / 16).clamp(1, WIDE_CHUNK_MAX)
+}
+
+fn wide_worker_target() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get() / 4)
+        .clamp(2, 6)
 }
 
 fn workers() -> &'static Workers {
-    static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
-    static STARTED: std::sync::Once = std::sync::Once::new();
+    static WORKERS: OnceLock<Workers> = OnceLock::new();
+    static STARTED: Once = Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(Vec::new()),
+        jobs: Mutex::new(WideWorkQueue {
+            batches: Vec::new(),
+            retry: Vec::new(),
+        }),
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
-        for i in 0..n {
-            let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
-                crate::host::frame_thread();
-                let workers = WORKERS.get().expect("made above");
-                loop {
-                    let job = {
-                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                        let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                        loop {
-                            if let Some(job) = next_job(&mut jobs) {
-                                break job;
-                            }
-                            jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
-                        }
-                    };
-                    let _zone = larp_tracy::zone!("refresh job");
-                    job();
-                }
-            });
+        for i in 0..wide_worker_target() {
+            spawn_wide_worker(workers, i);
         }
     });
     workers
 }
 
-/// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
+/// Runs jobs on the kept threads and on this one, and returns when all are
+/// done. A worker panic is reported on the submitting thread after every
+/// job drains; a panic on this thread runs or waits for the remaining jobs
+/// before unwinding.
 fn wide(jobs: Vec<Job>) {
+    wide_with_workers(jobs, workers());
+}
+
+fn wide_with_workers(jobs: Vec<Job>, workers: &Workers) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
     if jobs.len() < 2 {
         for job in jobs {
@@ -1770,53 +2042,45 @@ fn wide(jobs: Vec<Job>) {
     let id = CALLS.fetch_add(1, Ordering::Relaxed);
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
-    let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let total = jobs.len();
+    let state = Arc::new(WideDispatchState::new(total));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let jobs = jobs
-            .into_iter()
-            .map(|job| {
-                let left = left.clone();
-                Box::new(move || {
-                    job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
-                }) as Job
-            })
-            .collect();
-        queue.push(WideBatch { id, jobs });
+        queue.batches.push(WideBatch {
+            id,
+            jobs,
+            chunk_size: wide_chunk_size(total),
+            state: state.clone(),
+        });
     }
+    let _wait = WideDispatchWait {
+        workers,
+        id,
+        state: &state,
+    };
     workers.more.notify_all();
     loop {
-        let job = {
-            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            // Whatever is at the head of the line.
-            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
-            let job = next_job(&mut queue);
-            if foreign && job.is_some() {
-                WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
-            }
-            job
-        };
-        match job {
-            Some(job) => {
-                let _zone = larp_tracy::zone!("refresh job");
-                job()
-            }
-            None => break,
+        if state.remaining.load(Ordering::Acquire) == 0 {
+            break;
         }
+        let chunk = {
+            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            wide_next_chunk(&mut queue, Some(id))
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        wide_run_chunk(chunk, workers);
     }
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    let _noted = crate::stall::doing(
+        crate::stall::Doing::WideWait,
+        state.remaining.load(Ordering::Acquire) as u64,
+    );
+    state.wait_helping(id, workers, false);
+    if state.panicked.load(Ordering::Acquire) {
+        panic!("a wide copy job panicked");
     }
-    drop(n);
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -11034,5 +11298,415 @@ mod pending_and_shed_tests {
         note_mirrored_slab_in(&counts, false);
         assert_eq!(take_mirrored_slab_in(&counts), (1, 2));
         assert_eq!(take_mirrored_slab_in(&counts), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod wide_dispatch_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn run_wide_with_timeout(jobs: Vec<Job>) {
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || wide(jobs));
+        std::thread::spawn(move || {
+            let _ = tx.send(handle.join().is_ok());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("wide call did not finish")
+        );
+    }
+
+    #[test]
+    fn chunk_size_is_bounded_and_scales_with_batch() {
+        assert_eq!(wide_chunk_size(2), 1);
+        assert_eq!(wide_chunk_size(15), 1);
+        assert_eq!(wide_chunk_size(32), 2);
+        assert_eq!(wide_chunk_size(64), 4);
+        assert_eq!(wide_chunk_size(1024), 4);
+    }
+
+    #[test]
+    fn worker_panics_requeue_siblings_and_restart_workers() {
+        let workers = workers();
+        let target = wide_worker_target();
+        let startup_deadline = Instant::now() + Duration::from_secs(10);
+        while WIDE_WORKER_STARTS.load(Ordering::Relaxed) < target
+            && Instant::now() < startup_deadline
+        {
+            std::thread::yield_now();
+        }
+        assert!(
+            WIDE_WORKER_STARTS.load(Ordering::Relaxed) >= target,
+            "worker pool did not start"
+        );
+        let starts_before = WIDE_WORKER_STARTS.load(Ordering::Relaxed);
+
+        let total = 64;
+        let state = Arc::new(WideDispatchState::new(total));
+        let seen = Arc::new((0..total).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let jobs: Vec<Job> = (0..total)
+            .map(|i| {
+                let seen = seen.clone();
+                let should_panic = [0, 5, 18, 63].contains(&i);
+                Box::new(move || {
+                    seen[i].fetch_add(1, Ordering::Relaxed);
+                    if should_panic {
+                        panic!("injected wide worker panic");
+                    }
+                }) as Job
+            })
+            .collect();
+
+        {
+            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            queue.batches.push(WideBatch {
+                id: u64::MAX,
+                jobs,
+                chunk_size: wide_chunk_size(total),
+                state: state.clone(),
+            });
+        }
+        workers.more.notify_all();
+
+        let (tx, rx) = mpsc::channel();
+        let waiter = state.clone();
+        std::thread::spawn(move || {
+            // Only the kept threads run this batch: it has no submitter.
+            let mut done = waiter.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                done = waiter.done.1.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("wide worker batch did not drain");
+
+        assert!(state.panicked.load(Ordering::Acquire));
+        assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+
+        let restart_deadline = Instant::now() + Duration::from_secs(10);
+        while WIDE_WORKER_STARTS.load(Ordering::Relaxed) <= starts_before
+            && Instant::now() < restart_deadline
+        {
+            std::thread::yield_now();
+        }
+        assert!(
+            WIDE_WORKER_STARTS.load(Ordering::Relaxed) > starts_before,
+            "panicked worker was not replaced"
+        );
+
+        let followup = Arc::new((0..total).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let jobs: Vec<Job> = (0..total)
+            .map(|i| {
+                let followup = followup.clone();
+                Box::new(move || {
+                    followup[i].fetch_add(1, Ordering::Relaxed);
+                }) as Job
+            })
+            .collect();
+        run_wide_with_timeout(jobs);
+        assert!(
+            followup
+                .iter()
+                .all(|count| count.load(Ordering::Relaxed) == 1)
+        );
+    }
+
+    #[test]
+    fn submitting_thread_panic_waits_for_all_jobs() {
+        let total = 64;
+        let state = Arc::new(WideDispatchState::new(total));
+        let seen = Arc::new((0..total).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let jobs: Vec<Job> = (0..total)
+            .map(|i| {
+                let seen = seen.clone();
+                let should_panic = i == 61;
+                Box::new(move || {
+                    seen[i].fetch_add(1, Ordering::Relaxed);
+                    if should_panic {
+                        panic!("injected submitting-thread panic");
+                    }
+                }) as Job
+            })
+            .collect();
+        let workers = Arc::new(Workers {
+            jobs: Mutex::new(WideWorkQueue {
+                batches: vec![WideBatch {
+                    id: u64::MAX - 1,
+                    jobs,
+                    chunk_size: wide_chunk_size(total),
+                    state: state.clone(),
+                }],
+                retry: Vec::new(),
+            }),
+            more: std::sync::Condvar::new(),
+        });
+
+        let chunk = {
+            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            wide_next_chunk(&mut queue, None).expect("test batch should yield its first chunk")
+        };
+        workers.more.notify_all();
+
+        let drain_workers = workers.clone();
+        let drain_state = state.clone();
+        let drain = std::thread::spawn(move || {
+            loop {
+                if drain_state.remaining.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                let chunk = {
+                    let mut queue = drain_workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(chunk) = wide_next_chunk(&mut queue, None) {
+                            break Some(chunk);
+                        }
+                        if drain_state.remaining.load(Ordering::Acquire) == 0 {
+                            break None;
+                        }
+                        queue = drain_workers
+                            .more
+                            .wait(queue)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                wide_run_chunk(chunk, &drain_workers);
+            }
+        });
+
+        let submit_workers = workers.clone();
+        let submit_state = state.clone();
+        let submitter = std::thread::spawn(move || {
+            let _wait = WideDispatchWait {
+                workers: &submit_workers,
+                id: u64::MAX - 1,
+                state: &submit_state,
+            };
+            wide_run_chunk(chunk, &submit_workers);
+        });
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(submitter.join().is_err());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("submitting thread did not drain its batch")
+        );
+        // The submitter may have run the last chunk itself while the drain
+        // thread slept: wake it to see the batch done (the lock first, so
+        // the wake cannot fall between its check and its wait).
+        drop(workers.jobs.lock().unwrap_or_else(|e| e.into_inner()));
+        workers.more.notify_all();
+        drain.join().expect("drain worker should finish normally");
+
+        assert!(state.panicked.load(Ordering::Acquire));
+        assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+    }
+
+    #[test]
+    fn concurrent_batches_execute_each_job_once() {
+        const CALLERS: usize = 4;
+        const ROUNDS: usize = 8;
+        const JOBS: usize = 64;
+        let total = CALLERS * ROUNDS * JOBS;
+        let seen = Arc::new((0..total).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let (tx, rx) = mpsc::channel();
+
+        for caller in 0..CALLERS {
+            let seen = seen.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for round in 0..ROUNDS {
+                    let base = (caller * ROUNDS + round) * JOBS;
+                    let jobs: Vec<Job> = (0..JOBS)
+                        .map(|job| {
+                            let seen = seen.clone();
+                            Box::new(move || {
+                                seen[base + job].fetch_add(1, Ordering::Relaxed);
+                            }) as Job
+                        })
+                        .collect();
+                    wide(jobs);
+                }
+                let _ = tx.send(());
+            });
+        }
+        drop(tx);
+
+        for _ in 0..CALLERS {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("concurrent wide caller stalled");
+        }
+        assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+    }
+
+    /// Joins `handle` within 10 s; whether it panicked.
+    fn panicked_within(handle: std::thread::JoinHandle<()>, what: &str) -> bool {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(handle.join().is_err());
+        });
+        rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{what} did not finish"))
+    }
+
+    fn fail() {
+        panic!("injected panic in call A");
+    }
+
+    #[test]
+    fn a_panic_in_one_call_does_not_unwind_another() {
+        // Keep this test's panicking workers away from the global pool used by other tests.
+        let workers: &'static Workers = Box::leak(Box::new(Workers {
+            jobs: Mutex::new(WideWorkQueue {
+                batches: Vec::new(),
+                retry: Vec::new(),
+            }),
+            more: std::sync::Condvar::new(),
+        }));
+        for index in 0..wide_worker_target() {
+            spawn_wide_worker(workers, index);
+        }
+
+        for _ in 0..10 {
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let failing = {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    let jobs: Vec<Job> = (0..16)
+                        .map(|_| Box::new(fail) as Job)
+                        .collect();
+                    start.wait();
+                    wide_with_workers(jobs, workers);
+                })
+            };
+            let seen = Arc::new((0..64).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+            let other = {
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let jobs: Vec<Job> = (0..64)
+                        .map(|i| {
+                            let seen = seen.clone();
+                            Box::new(move || {
+                                std::thread::sleep(Duration::from_micros(200));
+                                seen[i].fetch_add(1, Ordering::Relaxed);
+                            }) as Job
+                        })
+                        .collect();
+                    start.wait();
+                    wide_with_workers(jobs, workers);
+                })
+            };
+            assert!(panicked_within(failing, "call A"), "call A reports its own panic");
+            assert!(!panicked_within(other, "call B"), "call B returns normally");
+            assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+        }
+    }
+
+    #[test]
+    fn a_submitter_drains_its_call_when_no_kept_thread_is_left() {
+        // A pool whose threads are all gone: nobody but the submitter takes work.
+        let workers = Arc::new(Workers {
+            jobs: Mutex::new(WideWorkQueue {
+                batches: Vec::new(),
+                retry: Vec::new(),
+            }),
+            more: std::sync::Condvar::new(),
+        });
+        let total = 8;
+        let id = u64::MAX - 2;
+        let state = Arc::new(WideDispatchState::new(total));
+        let seen = Arc::new((0..total).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let jobs: Vec<Job> = (0..total)
+            .map(|i| {
+                let seen = seen.clone();
+                Box::new(move || {
+                    seen[i].fetch_add(1, Ordering::Relaxed);
+                    if i == 5 {
+                        panic!("injected panic on the last kept thread");
+                    }
+                }) as Job
+            })
+            .collect();
+        workers.jobs.lock().unwrap().batches.push(WideBatch {
+            id,
+            jobs,
+            chunk_size: 4,
+            state: state.clone(),
+        });
+        // The last kept thread claims jobs 7-4 (from the back), runs 4 and
+        // panics at 5, leaving 6 and 7 as a retry that no thread is left to take.
+        let chunk = wide_next_chunk(&mut workers.jobs.lock().unwrap(), None).unwrap();
+        let submitter = {
+            let (workers, state) = (workers.clone(), state.clone());
+            std::thread::spawn(move || state.wait_helping(id, &workers, false))
+        };
+        let last = {
+            let workers = workers.clone();
+            std::thread::spawn(move || {
+                wide_run_chunk(chunk, &workers);
+            })
+        };
+        assert!(panicked_within(last, "the kept thread"));
+        assert!(!panicked_within(submitter, "the submitter"), "the submitter drains the call");
+        assert!(state.panicked.load(Ordering::Acquire));
+        assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+    }
+
+    #[test]
+    fn a_panicking_submitter_drains_its_call_when_no_kept_thread_is_left() {
+        // Every replacement failed to start (the commit limit, say): only
+        // the submitter is left, and it panics in its own first chunk.
+        let workers = Arc::new(Workers {
+            jobs: Mutex::new(WideWorkQueue {
+                batches: Vec::new(),
+                retry: Vec::new(),
+            }),
+            more: std::sync::Condvar::new(),
+        });
+        let total = 12;
+        let id = u64::MAX - 3;
+        let state = Arc::new(WideDispatchState::new(total));
+        let seen = Arc::new((0..total).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let jobs: Vec<Job> = (0..total)
+            .map(|i| {
+                let seen = seen.clone();
+                Box::new(move || {
+                    seen[i].fetch_add(1, Ordering::Relaxed);
+                    if i == 9 || i == 2 {
+                        panic!("injected panic on the submitter");
+                    }
+                }) as Job
+            })
+            .collect();
+        workers.jobs.lock().unwrap().batches.push(WideBatch {
+            id,
+            jobs,
+            chunk_size: 4,
+            state: state.clone(),
+        });
+        // Its chunk is jobs 11-8: 9 panics and 10 and 11 come back as a
+        // retry; 0-7 are unclaimed, and 2 panics again while it unwinds.
+        let chunk = wide_next_chunk(&mut workers.jobs.lock().unwrap(), Some(id)).unwrap();
+        let submitter = {
+            let (workers, state) = (workers.clone(), state.clone());
+            std::thread::spawn(move || {
+                let _wait = WideDispatchWait {
+                    workers: &workers,
+                    id,
+                    state: &state,
+                };
+                wide_run_chunk(chunk, &workers);
+            })
+        };
+        assert!(panicked_within(submitter, "the panicking submitter"));
+        assert!(state.panicked.load(Ordering::Acquire));
+        assert_eq!(state.remaining.load(Ordering::Acquire), 0);
+        assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 1));
     }
 }
