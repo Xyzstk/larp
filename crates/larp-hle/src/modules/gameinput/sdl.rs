@@ -1,5 +1,6 @@
 //! Host pads through SDL3's gamepad API: XInput's pads, and those XInput
-//! does not see, the DualShock 4 and the DualSense over USB and Bluetooth.
+//! does not see (Switch Pro, 8BitDo, generic pads). DualShock 4 and DualSense
+//! remain on `super::playstation`'s direct HID reader unless `LARP_DUALSENSE=0`.
 //! `SDL3.dll` is loaded at run time from the folder `LARP_SDL_PATH` names,
 //! else from beside the executable; without it, or when SDL's gamepads do
 //! not start, the pads come from XInput (`super::host`). The keyboard is
@@ -24,7 +25,7 @@
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
@@ -36,6 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
+use super::playstation::Sony;
 use super::{
     A, B, DOWN, KeyState, LastInput, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
@@ -108,14 +110,97 @@ const HINTS: [(&CStr, &CStr); 3] = [
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
 ];
 
+/// Hints keeping SDL away from Sony PlayStation pads so `playstation.rs`'s
+/// direct HID reader owns them and can send adaptive-trigger, light-bar, and
+/// PS5 rumble output reports.
+const PS_IGNORE_HINTS: [(&CStr, &CStr); 2] = [
+    (c"SDL_JOYSTICK_HIDAPI_PS4", c"0"),
+    (c"SDL_JOYSTICK_HIDAPI_PS5", c"0"),
+];
+
+/// The pads `playstation::Sony::of` knows, as SDL's device lists write them
+/// (`0xVVVV/0xPPPP`, between commas).
+const PS_IGNORE_DEVICES: &str = "0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x054C/0x0DF2";
+
+/// `SDL_HintPriority`'s `SDL_HINT_OVERRIDE`: a hint set at it is used over an
+/// environment variable of the same name. At `SDL_SetHint`'s priority the
+/// variable wins: the call fails ("An environment variable is taking
+/// priority") and `SDL_GetHint` gives the variable's value.
+const SDL_HINT_OVERRIDE: c_int = 2;
+
+/// `SDL_GAMECONTROLLER_IGNORE_DEVICES` with the PlayStation pads in it: the
+/// pairs of [`PS_IGNORE_DEVICES`], then the list the variable already held
+/// (`existing`), as written. SDL takes a value of `@` and a path for the file
+/// there holding the list; `read` gives that file's text, `None` when it
+/// cannot be read (SDL then has no list from it either).
+///
+/// Ours go first because SDL reads the list by looking for `0x` (a vendor),
+/// then for the next `/` (a product): a pair left unfinished at the end of
+/// the user's list would take the `/` of a pair after it. A pair of ours the
+/// user's list has already is not added again when that list is only pairs
+/// between commas and white space; other text is not looked into, and a pair
+/// it repeats does no harm.
+fn build_ignore_devices_hint(existing: Option<&str>, read: impl FnOnce(&str) -> Option<String>) -> CString {
+    let theirs = match existing {
+        Some(value) => match value.strip_prefix('@') {
+            Some(path) => read(path).unwrap_or_default(),
+            None => value.to_owned(),
+        },
+        None => String::new(),
+    };
+    // SDL reads a C string: nothing after a NUL, which a file can hold.
+    let theirs = theirs.split('\0').next().unwrap_or_default().trim();
+    let listed = plain_pairs(theirs).unwrap_or_default();
+    let mut list: Vec<&str> = PS_IGNORE_DEVICES
+        .split(',')
+        .filter(|ours| !pair(ours).is_some_and(|ours| listed.contains(&ours)))
+        .collect();
+    if !theirs.is_empty() {
+        list.push(theirs);
+    }
+    CString::new(list.join(",")).expect("no NUL is left")
+}
+
+/// A pair written `0xVVVV/0xPPPP`, with one to four hex digits each.
+fn pair(text: &str) -> Option<(u16, u16)> {
+    let hex = |part: &str| {
+        let digits = part.strip_prefix("0x")?;
+        if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u16::from_str_radix(digits, 16).ok()
+    };
+    let (vendor, product) = text.split_once('/')?;
+    Some((hex(vendor)?, hex(product)?))
+}
+
+/// The pairs of a list that is only pairs between commas and white space,
+/// which SDL reads as they are written; `None` for any other text.
+fn plain_pairs(list: &str) -> Option<Vec<(u16, u16)>> {
+    list.split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|item| !item.is_empty())
+        .map(pair)
+        .collect()
+}
+
+fn should_ignore_playstation(mode: super::playstation::Mode) -> bool {
+    mode != super::playstation::Mode::Off
+}
+
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
+/// One marked `#[optional]` is `None` in an `SDL3.dll` without it, which is
+/// used all the same.
 macro_rules! api {
-    ($($field:ident: $name:literal => $ty:ty,)*) => {
+    (
+        $($field:ident: $name:literal => $ty:ty,)*
+        $(#[optional] $optional:ident: $optional_name:literal => $optional_ty:ty,)*
+    ) => {
         struct Api {
             $($field: $ty,)*
+            $($optional: Option<$optional_ty>,)*
         }
 
         impl Api {
@@ -126,6 +211,10 @@ macro_rules! api {
                         // SAFETY: SDL's export of that name, of that signature.
                         unsafe { std::mem::transmute::<Export, $ty>(f) }
                     },)*
+                    $($optional: find($optional_name).ok().map(|f| {
+                        // SAFETY: as above.
+                        unsafe { std::mem::transmute::<Export, $optional_ty>(f) }
+                    }),)*
                 })
             }
         }
@@ -148,10 +237,15 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    steam_handle: c"SDL_GetGamepadSteamHandle" => unsafe extern "C" fn(Gamepad) -> u64,
     get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    // Every SDL3 has it; without it the PlayStation hints are set at
+    // SDL_SetHint's priority (`leave_playstation_pads`).
+    #[optional]
+    set_hint_with_priority: c"SDL_SetHintWithPriority" => unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> bool,
 }
 
 impl Api {
@@ -232,11 +326,25 @@ fn input_kind(gamepad_type: c_int) -> LastInput {
     }
 }
 
+// SDL_GetGamepadType reports the original family for Steam virtual pads.
+// A type alone cannot distinguish a virtual pad from an ordinary SDL pad.
+fn steam_family(handle: u64, kind: c_int) -> Option<Sony> {
+    const PS4: c_int = 5;
+    const PS5: c_int = 6;
+    match (handle, kind) {
+        (0, _) => None,
+        (_, PS4) => Some(Sony::DualShock4),
+        (_, PS5) => Some(Sony::DualSense),
+        _ => None,
+    }
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
     state: PadState,
     input: LastInput,
+    steam: Option<Sony>,
     /// What is down, in [`Packets`]' layout.
     down: u32,
     /// The changes of the slot's state the thread has seen.
@@ -255,16 +363,23 @@ struct Shared {
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    steam: [Option<Sony>; PADS],
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         let Some(pad) = lock(&self.shared.pads)[slot] else {
+            self.steam[slot] = None;
             self.packets.gone(slot);
             return None;
         };
+        self.steam[slot] = pad.steam;
         self.packets.read_as(slot, pad.changes, pad.down, &pad.state, pad.input);
         Some(pad.state)
+    }
+
+    fn steam_pads(&self) -> [Option<Sony>; PADS] {
+        self.steam
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
@@ -299,6 +414,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                steam: [None; PADS],
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -321,6 +437,9 @@ fn sdl() -> Result<(Api, String), String> {
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
         }
+        if should_ignore_playstation(super::playstation::mode()) {
+            leave_playstation_pads(&api);
+        }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
             (api.quit)();
@@ -342,12 +461,52 @@ fn sdl() -> Result<(Api, String), String> {
     Ok((api, what))
 }
 
+/// Has SDL leave the PlayStation pads to `playstation.rs`'s HID reader, before
+/// SDL_Init. The hints are set at [`SDL_HINT_OVERRIDE`], since a variable of
+/// the same name in the environment (from `user.ps1` or a launcher) would
+/// otherwise be used instead; the pads a `SDL_GAMECONTROLLER_IGNORE_DEVICES`
+/// there lists stay ignored ([`build_ignore_devices_hint`]).
+fn leave_playstation_pads(api: &Api) {
+    let existing = std::env::var_os("SDL_GAMECONTROLLER_IGNORE_DEVICES")
+        .map(|value| value.to_string_lossy().into_owned());
+    let devices = build_ignore_devices_hint(existing.as_deref(), |path| {
+        std::fs::read(path).ok().map(|text| String::from_utf8_lossy(&text).into_owned())
+    });
+    let set = |name: &CStr, value: &CStr| {
+        // SAFETY: SDL's functions, on the one thread that calls SDL, with
+        // terminated strings.
+        let taken = unsafe {
+            match api.set_hint_with_priority {
+                Some(set_with_priority) => set_with_priority(name.as_ptr(), value.as_ptr(), SDL_HINT_OVERRIDE),
+                None => (api.set_hint)(name.as_ptr(), value.as_ptr()),
+            }
+        };
+        if !taken {
+            tracing::warn!(
+                "host pads: SDL refused {}, so it may read a PlayStation pad the HID reader reads too: {}",
+                name.to_string_lossy(),
+                api.error()
+            );
+        }
+        taken
+    };
+    for (name, value) in PS_IGNORE_HINTS {
+        set(name, value);
+    }
+    if set(c"SDL_GAMECONTROLLER_IGNORE_DEVICES", &devices) && existing.is_some() {
+        // Not the merged value: an `@file` list can carry the user's own
+        // comments and lines into a play.log that gets shared.
+        tracing::info!("host pads: SDL_GAMECONTROLLER_IGNORE_DEVICES was set, the PlayStation pads are added to it");
+    }
+}
+
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
     input: LastInput,
+    steam: Option<Sony>,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -580,6 +739,8 @@ impl Thread<'_> {
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             // SAFETY: this thread owns the opened SDL gamepad.
             let gamepad_type = unsafe { (self.api.get_gamepad_type)(gamepad) };
+            // SAFETY: the SDL thread owns this open gamepad.
+            let steam = steam_family(unsafe { (self.api.steam_handle)(gamepad) }, gamepad_type);
             let input = input_kind(gamepad_type);
             tracing::info!(slot, gamepad_type, ?input, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
@@ -588,6 +749,7 @@ impl Thread<'_> {
                 gamepad,
                 name,
                 input,
+                steam,
                 raw,
                 rumble: None,
             });
@@ -595,6 +757,7 @@ impl Thread<'_> {
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 state: raw.state(),
                 input,
+                steam,
                 down: raw.down(),
                 changes: self.changes[slot],
             });
@@ -610,12 +773,24 @@ impl Thread<'_> {
                 continue;
             };
             let raw = Raw::read(&self.api, pad.gamepad);
-            if raw != pad.raw {
+            // Steam can attach or detach without a button change or a reconnect.
+            // SAFETY: this thread owns the open pad until plug or stop closes it.
+            let steam = unsafe {
+                let handle = (self.api.steam_handle)(pad.gamepad);
+                if handle == 0 {
+                    None
+                } else {
+                    steam_family(handle, (self.api.get_gamepad_type)(pad.gamepad))
+                }
+            };
+            if raw != pad.raw || steam != pad.steam {
+                pad.steam = steam;
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
                     state: raw.state(),
                     input: pad.input,
+                    steam,
                     down: raw.down(),
                     changes: self.changes[slot],
                 });
@@ -696,6 +871,17 @@ fn pump() {
 mod tests {
     use super::*;
 
+    unsafe extern "C" fn no_steam(_: Gamepad) -> u64 { 0 }
+
+    #[test]
+    fn steam_routing_requires_both_a_handle_and_a_playstation_family() {
+        assert_eq!(steam_family(0, 6), None);
+        assert_eq!(steam_family(91, 3), None);
+        assert_eq!(steam_family(91, 0), None);
+        assert_eq!(steam_family(91, 5), Some(Sony::DualShock4));
+        assert_eq!(steam_family(91, 6), Some(Sony::DualSense));
+    }
+
     #[test]
     fn plug_scan_starts_immediately_then_waits_eight_ms() {
         let start = Instant::now();
@@ -756,6 +942,102 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn playstation_ignore_hints_follow_dualsense_mode() {
+        use super::super::playstation::{Mode, Sony};
+
+        assert!(!should_ignore_playstation(Mode::Off));
+        assert!(should_ignore_playstation(Mode::Auto));
+        assert!(should_ignore_playstation(Mode::Both));
+        assert_eq!(PS_IGNORE_HINTS.len(), 2);
+
+        for entry in PS_IGNORE_DEVICES.split(',') {
+            let (vid, pid) = entry.split_once('/').expect("VID/PID pair");
+            let vid = u16::from_str_radix(vid.trim_start_matches("0x"), 16).unwrap();
+            let pid = u16::from_str_radix(pid.trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(vid, 0x054C);
+            assert!(Sony::of(vid, pid).is_some(), "unexpected Sony PID in ignore list: {entry}");
+            assert_eq!(pair(entry), Some((vid, pid)));
+        }
+        assert_eq!(plain_pairs(PS_IGNORE_DEVICES).map(|pairs| pairs.len()), Some(5));
+    }
+
+    #[test]
+    fn the_playstation_pads_join_the_ignore_list_the_user_set() {
+        let merged = |existing| {
+            build_ignore_devices_hint(existing, |_| panic!("no file is named")).into_string().unwrap()
+        };
+        // Unset, empty (a variable set empty still outweighs SDL_SetHint) or
+        // blank: ours alone.
+        assert_eq!(merged(None), PS_IGNORE_DEVICES);
+        assert_eq!(merged(Some("")), PS_IGNORE_DEVICES);
+        assert_eq!(merged(Some(" \t ")), PS_IGNORE_DEVICES);
+        // The user's list is kept as written, after ours.
+        assert_eq!(merged(Some("0x1234/0x5678")), format!("{PS_IGNORE_DEVICES},0x1234/0x5678"));
+        assert_eq!(
+            merged(Some(" 0x057E/0x2009, 0x2DC8/0x6001\n")),
+            format!("{PS_IGNORE_DEVICES},0x057E/0x2009, 0x2DC8/0x6001")
+        );
+        // A pad of ours it lists already, in either case of hex digit, is not
+        // added again.
+        assert_eq!(
+            merged(Some("0x054c/0x0ce6,0x1234/0x5678")),
+            "0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0DF2,0x054c/0x0ce6,0x1234/0x5678"
+        );
+        assert_eq!(
+            merged(Some("0x54C/0x5C4 0x054C/0x0DF2")),
+            "0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x54C/0x5C4 0x054C/0x0DF2"
+        );
+        assert_eq!(merged(Some(PS_IGNORE_DEVICES)), PS_IGNORE_DEVICES);
+        // SDL looks for a lower-case `0x`: to it `0X054C/0X0CE6` names no pad,
+        // so all of ours are added.
+        assert_eq!(merged(Some("0X054C/0X0CE6")), format!("{PS_IGNORE_DEVICES},0X054C/0X0CE6"));
+        // Text that is not only pairs is kept after all of ours, so a pair it
+        // leaves unfinished cannot take the `/` of one of ours.
+        assert_eq!(merged(Some("0x1234")), format!("{PS_IGNORE_DEVICES},0x1234"));
+        assert_eq!(merged(Some("pads: 0x054C/0x0CE6")), format!("{PS_IGNORE_DEVICES},pads: 0x054C/0x0CE6"));
+        assert_eq!(merged(Some("0x054C/0x0CE6/0x1234")), format!("{PS_IGNORE_DEVICES},0x054C/0x0CE6/0x1234"));
+    }
+
+    #[test]
+    fn an_ignore_list_in_a_file_is_merged_in_place_of_its_name() {
+        // `@` and a path: SDL reads the list from that file.
+        let file = |path: &str| {
+            assert_eq!(path, r"C:\pads.txt");
+            Some("0x054C/0x05C4\r\n0x1234/0x5678\r\n".to_owned())
+        };
+        assert_eq!(
+            build_ignore_devices_hint(Some(r"@C:\pads.txt"), file).to_str().unwrap(),
+            "0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x054C/0x0DF2,0x054C/0x05C4\r\n0x1234/0x5678"
+        );
+        // A file that cannot be read gives SDL no list: ours alone.
+        assert_eq!(build_ignore_devices_hint(Some("@missing.txt"), |_| None).to_str().unwrap(), PS_IGNORE_DEVICES);
+        // SDL reads a file's text up to a NUL.
+        assert_eq!(
+            build_ignore_devices_hint(Some("@pads.txt"), |_| Some("0x1234/0x5678\0 0x2DC8/0x6001".to_owned()))
+                .to_str()
+                .unwrap(),
+            format!("{PS_IGNORE_DEVICES},0x1234/0x5678")
+        );
+        // Only a value that starts with `@` names a file.
+        assert_eq!(
+            build_ignore_devices_hint(Some(" @pads.txt"), |_| panic!("not a file")).to_str().unwrap(),
+            format!("{PS_IGNORE_DEVICES},@pads.txt")
+        );
+    }
+
+    #[test]
+    fn an_sdl3_dll_without_set_hint_with_priority_is_still_used() {
+        unsafe extern "system" fn export() -> isize { 0 }
+        fn without(missing: &'static CStr) -> impl Fn(&CStr) -> Result<Export, String> {
+            move |name: &CStr| if name == missing { Err("not exported".into()) } else { Ok(export as Export) }
+        }
+        let api = Api::bind(without(c"SDL_SetHintWithPriority")).expect("not needed");
+        assert!(api.set_hint_with_priority.is_none());
+        assert!(Api::bind(without(c"SDL_SetHint")).is_err(), "needed");
+        assert!(Api::bind(|_| Ok(export as Export)).unwrap().set_hint_with_priority.is_some());
     }
 
     #[test]
@@ -837,8 +1119,9 @@ mod tests {
             set_joystick_events_enabled: events, set_gamepad_events_enabled: events,
             update_gamepads: noop, get_gamepads: gamepads, open_gamepad: open,
             close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
+            steam_handle: no_steam,
             get_gamepad_type: gamepad_type, get_gamepad_button: button,
-            get_gamepad_axis: axis, rumble_gamepad: rumble,
+            get_gamepad_axis: axis, rumble_gamepad: rumble, set_hint_with_priority: None,
         };
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
@@ -880,6 +1163,7 @@ mod tests {
         use std::cell::{Cell, RefCell};
         thread_local! {
             static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+            static STEAM: Cell<u64> = const { Cell::new(0) };
             static LEFT_X: Cell<i16> = const { Cell::new(0) };
             static SCANS: Cell<usize> = const { Cell::new(0) };
         }
@@ -898,8 +1182,9 @@ mod tests {
         unsafe extern "C" fn connected(pad: Gamepad) -> bool {
             CONNECTED.with_borrow(|ids| ids.contains(&(pad.addr() as u32)))
         }
+        unsafe extern "C" fn steam_handle(_: Gamepad) -> u64 { STEAM.get() }
         unsafe extern "C" fn gamepad_type(pad: Gamepad) -> c_int {
-            match pad.addr() { 20 => 7, 23 => 10, 21 => 3, _ => 0 }
+            match pad.addr() { 20 => 7, 23 => 10, 21 => 3, 24 => 6, _ => 0 }
         }
         unsafe extern "C" fn noop() {}
         unsafe extern "C" fn version() -> c_int { 3_004_020 }
@@ -922,8 +1207,9 @@ mod tests {
             set_joystick_events_enabled: events, set_gamepad_events_enabled: events,
             update_gamepads: noop, get_gamepads: gamepads, open_gamepad: open,
             close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
+            steam_handle,
             get_gamepad_type: gamepad_type, get_gamepad_button: button,
-            get_gamepad_axis: axis, rumble_gamepad: rumble,
+            get_gamepad_axis: axis, rumble_gamepad: rumble, set_hint_with_priority: None,
         };
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
@@ -968,6 +1254,15 @@ mod tests {
         thread.tick();
         assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
         assert!(lock(&shared.pads)[1].is_none());
+        connect(&[24]);
+        thread.tick();
+        assert_eq!(lock(&shared.pads)[0].unwrap().steam, None);
+        STEAM.set(91);
+        thread.tick();
+        assert_eq!(lock(&shared.pads)[0].unwrap().steam, Some(Sony::DualSense));
+        STEAM.set(0);
+        thread.tick();
+        assert_eq!(lock(&shared.pads)[0].unwrap().steam, None);
         thread.stop();
     }
 }

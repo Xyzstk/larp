@@ -4,8 +4,8 @@
 //! Input, DS4Windows) XInput never lists them. Reports can be USB or
 //! Bluetooth. A scan thread looks for new pads every [`SCAN`]; each pad has a
 //! reader thread that keeps its latest state until the pad goes away, and
-//! sends the pad the motor speeds the title last asked for. By default XInput
-//! has priority over HID, since a remapper can present the same pad twice.
+//! sends the pad the motor speeds the title last asked for. Auto mode uses SDL Steam Input metadata
+//! to avoid routing a mirrored PlayStation pad twice.
 //!
 //! Unset, `LARP_DS_TRIGGERS` defaults to on when a PlayStation controller is
 //! detected (forwarding the title's PS5 adaptive-trigger effects, light bar, R2
@@ -1075,6 +1075,8 @@ pub(super) fn release_report(
 
 #[cfg(windows)]
 pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+#[cfg(all(windows, test))]
+pub(super) use host::test_states;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1102,7 +1104,7 @@ fn parse_dualsense_mode(raw: Option<&str>) -> Mode {
 
 /// `LARP_DUALSENSE`, named before the DualShock 4 was read and kept for
 /// both: 0 reads no PlayStation pad, 1 reads them beside XInput's pads, and
-/// anything else only while XInput lists none.
+/// anything else prefers Steam Input for a matching PlayStation family.
 #[cfg(windows)]
 pub(super) fn mode() -> Mode {
     static MODE: std::sync::LazyLock<Mode> = std::sync::LazyLock::new(|| {
@@ -1148,16 +1150,18 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
 }
 
 /// Read every XInput slot first: a takeover must release its HID owner before
-/// even the lowest vacant slot tries to claim that device in this poll.
+/// even the lowest vacant slot tries to claim that device in this poll. The
+/// release callback receives the new state so it can preserve activity only
+/// when the inner pad actually reports input.
 #[cfg(any(windows, test))]
 pub(super) fn read_xinput_slots<T>(
     mut read: impl FnMut(usize) -> Option<T>,
-    mut release_hid: impl FnMut(usize),
+    mut release_hid: impl FnMut(usize, &T),
 ) -> [Option<T>; super::PADS] {
     std::array::from_fn(|slot| {
         let state = read(slot);
-        if state.is_some() {
-            release_hid(slot);
+        if let Some(inner_pad) = state.as_ref() {
+            release_hid(slot, inner_pad);
         }
         state
     })
@@ -1178,43 +1182,6 @@ pub(super) fn hid_for_slot(
         .find(|(id, _)| *id == current)
         .or_else(|| pads.iter().find(|(id, _)| !(0..super::PADS).any(|i| owner(i) == *id)))
         .copied()
-}
-
-/// XInput does not identify the corresponding physical HID device. Prefer
-/// it in automatic mode. If both sources are requested, retain the slot of
-/// every connected HID pad unless that slot has been claimed by XInput.
-#[cfg(test)]
-pub(super) fn slots(
-    mode: Mode,
-    mut xinput: [Option<PadState>; super::PADS],
-    assigned: &mut [Option<u64>; super::PADS],
-    hid: impl FnOnce() -> Vec<(u64, PadState)>,
-) -> [Option<PadState>; super::PADS] {
-    if mode == Mode::Off || mode == Mode::Auto && xinput.iter().any(Option::is_some) {
-        assigned.fill(None);
-        return xinput;
-    }
-    let pads = hid();
-    for (slot, owner) in xinput.iter_mut().zip(assigned.iter_mut()) {
-        if slot.is_none()
-            && let Some((_, state)) = pads.iter().find(|(id, _)| Some(*id) == *owner)
-        {
-            *slot = Some(*state);
-        } else {
-            *owner = None;
-        }
-    }
-    for (id, state) in pads {
-        if assigned.contains(&Some(id)) {
-            continue;
-        }
-        let Some(slot) = xinput.iter().position(Option::is_none) else {
-            break;
-        };
-        xinput[slot] = Some(state);
-        assigned[slot] = Some(id);
-    }
-    xinput
 }
 
 #[cfg(windows)]
@@ -1267,6 +1234,7 @@ mod host {
     const WRITE_MS: u32 = 100;
 
     struct Pad {
+        family: Sony,
         /// This connection's: a pad that reconnects gets a new one.
         id: u64,
         /// The open HID handle (`HANDLE` as `usize`); valid while listed in [`PADS`].
@@ -1302,10 +1270,19 @@ mod host {
     /// and a log line each time) while that pad stays open.
     static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
 
-    fn fill_states_at(pads: &[Pad], now: Instant, out: &mut Vec<(u64, PadState)>) {
+    fn fill_states_at(pads: &[Pad], now: Instant, out: &mut Vec<(u64, PadState)>, steam: &[Option<Sony>]) {
         out.clear();
         out.extend(pads.iter().filter_map(|pad| {
             let mut state = pad.state?;
+            // Steam does not expose the HID connection id. Drop HID pads of a
+            // family only when Steam reports at least as many virtual pads of
+            // that family; leave ambiguous groups alone rather than dropping
+            // another player.
+            let hid_count = pads.iter().filter(|p| p.family == pad.family).count();
+            let steam_count = steam.iter().filter(|s| **s == Some(pad.family)).count();
+            if steam_count > 0 && hid_count <= steam_count {
+                return None;
+            }
             if let Some((buttons, expires)) = pad.touch_pulse
                 && now < expires
             {
@@ -1315,14 +1292,10 @@ mod host {
         }));
     }
 
-    fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>) {
-        fill_states_at(pads, Instant::now(), out);
-    }
-
     /// Fills `out` with the open pads' latest states and connection ids, oldest
     /// connection first, without the pads that are silent or yet to report;
     /// the first call starts looking for them.
-    pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
+    pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>, steam: [Option<Sony>; super::super::PADS]) {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
                 while !RELEASING.load(Ordering::Acquire) {
@@ -1333,7 +1306,7 @@ mod host {
         });
         LazyLock::force(&STARTED);
         let pads = lock();
-        fill_states(&pads, out)
+        fill_states_at(&pads, Instant::now(), out, &steam)
     }
 
     /// Asks pad `id` (a connection id from [`pads_into`]) to run its motors at
@@ -1417,6 +1390,7 @@ mod host {
     pub(super) fn insert_test_pad(id: u64, releasing: bool) {
         lock().push(Pad {
             id,
+            family: Sony::DualSense,
             handle: 0,
             path: Vec::new(),
             mac: None,
@@ -1435,6 +1409,61 @@ mod host {
         lock().iter().any(|pad| pad.id == id && pad.rumble == (0, 0))
     }
 
+    /// What [`pads_into`] gives the source for reporting pads of these connection ids,
+    /// families and states under `steam` ([`fill_states_at`]), for the source's routing tests.
+    #[cfg(test)]
+    pub(in super::super) fn test_states(pads: &[(u64, Sony, PadState)], steam: &[Option<Sony>]) -> Vec<(u64, PadState)> {
+        let pads: Vec<Pad> = pads.iter().map(|&(id, family, state)| Pad {
+            id, family, handle: 0, path: Vec::new(), mac: None,
+            state: Some(state), touch_pulse: None,
+            rumble: (0, 0), releasing: false,
+        }).collect();
+        let mut out = Vec::new();
+        fill_states_at(&pads, Instant::now(), &mut out, steam);
+        out
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn steam_mirror_keeps_the_other_family_and_restores_hid_on_detach() {
+        let pad = |id, family| Pad {
+            id, family, handle: 0, path: Vec::new(), mac: None,
+            state: Some(PadState::default()), touch_pulse: None,
+            rumble: (0, 0), releasing: false,
+        };
+        let mut pads = [pad(1, Sony::DualSense), pad(2, Sony::DualShock4)];
+        let mut out = Vec::new();
+        let now = Instant::now();
+        let steam = [Some(Sony::DualSense)];
+        fill_states_at(&pads, now, &mut out, &steam);
+        assert_eq!(out, [(2, PadState::default())]);
+        fill_states_at(&pads, now, &mut out, &[]);
+        assert_eq!(out.len(), 2);
+        fill_states_at(&pads, now, &mut out, &[Some(Sony::DualShock4)]);
+        assert_eq!(out, [(1, PadState::default())]);
+        // 1 DualSense HID + 2 Steam PS5 routes: hid_count (1) <= steam_count (2) -> HID suppressed.
+        fill_states_at(&pads, now, &mut out, &[steam[0], steam[0]]);
+        assert_eq!(out, [(2, PadState::default())]);
+        // 2 DualSense HID + 2 Steam PS5 routes: hid_count (2) <= steam_count (2) -> both suppressed.
+        pads[1].family = Sony::DualSense;
+        fill_states_at(&pads, now, &mut out, &[steam[0], steam[0]]);
+        assert!(out.is_empty());
+        // 2 DualSense HID + 1 Steam PS5 route: ambiguous (2 > 1) -> both kept.
+        fill_states_at(&pads, now, &mut out, &steam);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn usb_precedes_the_bluetooth_twin_without_reordering_wired_pads() {
+        let path = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let bt = path("HID#{00001124-0000}_VID&0002054C_PID&0CE6");
+        let usb = path("HID#VID_054C&PID_0CE6");
+        let ds4 = path("HID#VID_054C&PID_09CC");
+        let ordered = discovery_order(vec![bt.clone(), ds4.clone(), path("HID#VID_045E"), usb.clone()]);
+        assert_eq!(ordered.into_iter().map(|(p, _)| p).collect::<Vec<_>>(), [ds4, usb, bt]);
+    }
+
     #[cfg(test)]
     #[test]
     fn fill_states_reuses_capacity_and_skips_silent_pads() {
@@ -1444,6 +1473,7 @@ mod host {
         };
         let pad = |id, state, touch_pulse| Pad {
             id,
+            family: Sony::DualSense,
             handle: 0,
             path: Vec::new(),
             mac: None,
@@ -1462,7 +1492,7 @@ mod host {
         let pointer = out.as_ptr();
         let capacity = out.capacity();
 
-        fill_states_at(&pads, t0 + Duration::from_millis(20), &mut out);
+        fill_states_at(&pads, t0 + Duration::from_millis(20), &mut out, &[]);
         assert_eq!(
             out,
             [(
@@ -1477,7 +1507,7 @@ mod host {
         assert_eq!(out.as_ptr(), pointer);
 
         // Once expired, the swipe pulse stops merging automatically even without new HID reports.
-        fill_states_at(&pads, t0 + Duration::from_millis(80), &mut out);
+        fill_states_at(&pads, t0 + Duration::from_millis(80), &mut out, &[]);
         assert_eq!(out, [(1, state)]);
     }
 
@@ -1612,6 +1642,18 @@ mod host {
         false
     }
 
+    // The first path opened owns the connection until it goes away. Windows
+    // may list Bluetooth first even with a USB cable attached. Prefer the
+    // wired path at discovery, without reopening an already active pad.
+    fn discovery_order(paths: Vec<Vec<u16>>) -> Vec<(Vec<u16>, String)> {
+        let mut sony: Vec<_> = paths.into_iter().filter_map(|path| {
+            let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
+            lower.contains("054c").then_some((path, lower))
+        }).collect();
+        sony.sort_by_key(|(_, lower)| lower.contains("{00001124-"));
+        sony
+    }
+
     /// Opens the pads not open yet, each with a reader thread.
     fn scan() {
         if RELEASING.load(Ordering::Acquire) {
@@ -1629,15 +1671,9 @@ mod host {
                     paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac))
                 });
         }
-        for path in paths {
+        for (path, lower) in discovery_order(paths) {
             if RELEASING.load(Ordering::Acquire) {
                 return;
-            }
-            // Cheap filter before opening anything: Sony's vendor id is in
-            // the path, as `vid_054c` (USB) or `vid&0002054c` (Bluetooth).
-            let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
-            if !lower.contains("054c") {
-                continue;
             }
             if lock().iter().any(|pad| pad.path == path)
                 || TWINS
@@ -1682,6 +1718,7 @@ mod host {
                         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                         pads.push(Pad {
                             id,
+                            family: pad,
                             handle: raw,
                             path: path.clone(),
                             mac,
@@ -2191,37 +2228,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automatic_input_prefers_the_remapper_in_any_slot_and_falls_back_to_hid() {
-        let physical = PadState {
-            buttons: A,
-            ..PadState::default()
-        };
-        let remapped = PadState {
-            buttons: Y,
-            ..PadState::default()
-        };
-        let mut assigned = [None; super::super::PADS];
-        let none = [None; super::super::PADS];
-        let xinput = [None, None, Some(remapped), None];
-
-        assert_eq!(
-            slots(Mode::Auto, none, &mut assigned, || vec![(1, physical)])[0],
-            Some(physical)
+    fn an_unidentified_xinput_pad_does_not_hide_an_independent_hid_pad() {
+        let physical = PadState { buttons: A, ..Default::default() };
+        let other = PadState { buttons: Y, ..Default::default() };
+        let mut owners = [u64::MAX; super::super::PADS];
+        let xinput = read_xinput_slots(
+            |i| (i == 2).then_some(other),
+            |i, _| owners[i] = u64::MAX,
         );
-        assert_eq!(
-            slots(Mode::Auto, xinput, &mut assigned, || panic!(
-                "HID not needed"
-            )),
-            xinput
-        );
-        assert_eq!(
-            slots(Mode::Off, none, &mut assigned, || panic!("HID disabled")),
-            none
-        );
-        assert_eq!(
-            slots(Mode::Auto, none, &mut assigned, || vec![(2, physical)])[0],
-            Some(physical)
-        );
+        assert_eq!(xinput[2], Some(other));
+        assert_eq!(hid_for_slot(0, &[(1, physical)], |i| owners[i]), Some((1, physical)));
     }
 
     #[test]
@@ -2253,7 +2269,7 @@ mod tests {
         // XInput moved from slot 0 to slot 3 between polls.
         let xinput = read_xinput_slots(
             |slot| (slot == 3).then_some(other),
-            |slot| owners[slot] = u64::MAX,
+            |slot, _| owners[slot] = u64::MAX,
         );
         let readings = std::array::from_fn(|slot| xinput[slot].or_else(|| {
             let (id, state) = hid_for_slot(slot, &pads, |i| owners[i])?;
@@ -2279,19 +2295,17 @@ mod tests {
             ..PadState::default()
         };
         let xinput = [None, Some(x), None, None];
-        let mut assigned = [None; super::super::PADS];
-        assert_eq!(
-            slots(Mode::Both, xinput, &mut assigned, || vec![(7, a), (8, b)]),
-            [Some(a), Some(x), Some(b), None]
-        );
-        assert_eq!(
-            slots(Mode::Both, xinput, &mut assigned, || vec![(8, b)]),
-            [None, Some(x), Some(b), None]
-        );
-        assert_eq!(
-            slots(Mode::Both, xinput, &mut assigned, || vec![(8, b), (9, a)]),
-            [Some(a), Some(x), Some(b), None]
-        );
+        let mut owners = [u64::MAX; super::super::PADS];
+        let mut poll = |pads: &[(u64, PadState)]| {
+            std::array::from_fn(|slot| xinput[slot].or_else(|| {
+                let reading = hid_for_slot(slot, pads, |i| owners[i]);
+                owners[slot] = reading.map_or(u64::MAX, |(id, _)| id);
+                reading.map(|(_, state)| state)
+            }))
+        };
+        assert_eq!(poll(&[(7, a), (8, b)]), [Some(a), Some(x), Some(b), None]);
+        assert_eq!(poll(&[(8, b)]), [None, Some(x), Some(b), None]);
+        assert_eq!(poll(&[(8, b), (9, a)]), [Some(a), Some(x), Some(b), None]);
     }
 
     #[test]
@@ -2700,7 +2714,7 @@ mod tests {
     #[cfg(windows)]
     fn pads() -> Vec<(u64, PadState)> {
         let mut out = Vec::new();
-        pads_into(&mut out);
+        pads_into(&mut out, [None; super::super::PADS]);
         out
     }
 
