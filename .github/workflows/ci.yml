@@ -115,6 +115,9 @@ jobs:
       - name: Test PR guardrail and issue triage scripts
         run: node --test .github/tests/pr-guardrails-cache.test.cjs .github/tests/issue-triage.test.cjs
 
+      - name: Test Windows test-binary build diagnostics
+        run: bash .github/tests/test_xwin_build_diagnostics.sh
+
   # Shellcheck and the test suites of the Linux scripts. The tests run the
   # scripts against stand-ins (Steam, Proton, Nix, xset, D-Bus): no GPU, game
   # or network needed. Skipped when the branch has no linux/ folder.
@@ -581,8 +584,22 @@ jobs:
       - name: Build Windows test binaries
         if: steps.filter.outputs.code_changed == 'true'
         run: |
+          # BEGIN xwin-build-diagnostics
+          set +e
           cargo xwin test --workspace --locked --no-run \
             --target x86_64-pc-windows-msvc --message-format=json > "$RUNNER_TEMP/build.json"
+          cargo_status=$?
+          set -e
+          if [ "$cargo_status" -ne 0 ]; then
+            echo "::group::Cargo compiler errors"
+            token="$(openssl rand -hex 16)"
+            echo "::stop-commands::$token"
+            jq -r 'select(.reason == "compiler-message" and .message.level == "error")
+              | (.message.rendered // .message.message)' "$RUNNER_TEMP/build.json" || true
+            echo "::$token::"
+            echo "::endgroup::"
+            exit "$cargo_status"
+          fi
           jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable)
             | "\(.manifest_path)\t\(.executable)"' "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/tests.tsv"
           cat "$RUNNER_TEMP/tests.tsv"
@@ -590,6 +607,7 @@ jobs:
             echo "::error::no test binaries found in the cargo build output"
             exit 1
           fi
+          # END xwin-build-diagnostics
 
       - name: Create a Wine prefix for this job
         if: steps.filter.outputs.code_changed == 'true'
