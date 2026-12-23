@@ -262,6 +262,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INPUT_SCRIPT",
     "LARP_WARM_MANIFEST",
     "LARP_TITLE_TEXTURES_IN_HEAPS",
+    // Eviction of CPU-backed buffer copies is independent of pipeline identity.
+    "LARP_SHED_UPLOADED_COPIES",
     // Alias-pool sharing selects resource backing memory, independent of the PSO description.
     "LARP_ALIAS_SHARE",
     // Copy-list submission strategy only; it changes no pipeline description or translation.
@@ -2000,6 +2002,7 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_COMPUTE_RUN")));
         assert!(RUNTIME_ONLY.contains(&"LARP_RECORD_POOL"));
         assert!(!affects_blobs(OsStr::new("larp_record_pool")));
+        assert!(!affects_blobs(OsStr::new("LARP_SHED_UPLOADED_COPIES")));
         assert!(!affects_blobs(OsStr::new("LARP_CLEAN_EXIT")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
         assert!(!affects_blobs(OsStr::new("LARP_DEFER_LISTS")));

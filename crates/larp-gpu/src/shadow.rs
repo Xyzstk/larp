@@ -99,9 +99,10 @@ pub(crate) struct Shadow {
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
     /// are set (and read).
     before: Mutex<Option<Vec<u8>>>,
-    /// When the copy was last asked for (`crate::host::moment`): a window
-    /// outside buffers nothing asked for in a while, and nothing holds, is
-    /// let go ([`let_go_idle`]).
+    /// When the copy was last asked for (`crate::host::moment`): a loose
+    /// window nothing asked for in a while, and nothing holds, is let go
+    /// ([`let_go_idle`]); cold `uploaded` copies use the same stamp in
+    /// [`shed_card_copies`] under VRAM pressure.
     used: AtomicU64,
     /// Set under the table's exclusive lock while a sweep checks COM ownership
     /// outside it. A lookup can leave a descriptor behind after dropping its Arc.
@@ -162,6 +163,9 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Tracks idle age only when uploaded-copy shedding was enabled at creation and
+    /// the copy isn't in a shared heap. Evicting one packed slot frees no heap.
+    shed_uploaded: bool,
     /// Of such a copy: its buffer is a piece of a card heap
     /// ([`uploaded_buffer`]), which was not made zeroed: it holds what a
     /// former buffer left there until the object's bytes go up to it. A
@@ -3077,12 +3081,12 @@ fn shed_loose_from<T: SweepCopy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shed_buffers_from(
+fn shed_buffers_from<K: Ord>(
     buffers: &RwLock<Buffers>,
     max_bytes: u64,
     hot_limit: u64,
     mut on_write_open: impl FnMut(),
-    pre_check: impl Fn(&Arc<Shadow>) -> Option<(u64, std::cmp::Reverse<u64>)>,
+    pre_check: impl Fn(&Arc<Shadow>) -> Option<K>,
     eligible: impl Fn(&Arc<Shadow>) -> Option<u64>,
     hot_size: impl Fn(&Arc<Shadow>) -> Option<u64>,
     mut on_remove: impl FnMut(u64, &mut Entry, &Shadow),
@@ -3096,8 +3100,8 @@ fn shed_buffers_from(
         map.iter()
             .filter_map(|(&key, entry)| {
                 let s = entry.shadow.as_ref()?;
-                let (used, size) = pre_check(s)?;
-                Some((key, (hot_size(s).is_some(), used, size), begin_probe(s)?))
+                let order = pre_check(s)?;
+                Some((key, order, begin_probe(s)?))
             })
             .collect()
     };
@@ -3105,7 +3109,7 @@ fn shed_buffers_from(
     if candidates.is_empty() {
         return 0;
     }
-    candidates.sort_unstable_by_key(|&(_, order, _)| order);
+    candidates.sort_unstable_by(|(_, a, _), (_, b, _)| a.cmp(b));
     let mut shed = 0u64;
     let mut gone = Vec::with_capacity(candidates.len());
     {
@@ -3152,11 +3156,45 @@ fn shed_buffers_from(
     shed
 }
 
-/// Evicts unreferenced mapped/card-backed loose windows and demotes clean
-/// card-mirrored buffer copies back to PC memory (`shadow: None`) under VRAM
-/// pressure, protecting hot shader-write copies within `hot_copy_limit()` while
-/// `used <= budget`. Never touches `owned` copies and retires all resources
-/// strictly outside `LOOSE` / `BUFFERS` locks.
+/// Minimum idle age before a cold `Shadow::uploaded_copy` may be shed under
+/// VRAM pressure. 2 s (and at least 4 frames) avoids churning buffers touched
+/// across consecutive frames or brief stalls while still allowing genuinely
+/// idle off-screen copies to be reclaimed when pressure persists. Title memory
+/// stays authoritative while `obj.in_class()`.
+const UPLOADED_SHED_IDLE_MS: u64 = 2_000;
+const UPLOADED_SHED_IDLE_FRAMES: u64 = 4;
+
+fn shed_uploaded_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SHED_UPLOADED_COPIES").unwrap_or(false))
+}
+
+fn uploaded_copy_shed_size(s: &Shadow, is_idle: impl FnOnce(u64) -> bool) -> Option<u64> {
+    let obj = s.uploaded.as_ref()?;
+    if !s.shed_uploaded
+        || s.fed
+        || s.taken
+        || s.pieces
+        || s.lines.is_some()
+        || s.readback.is_some()
+        || s.card.is_some()
+    {
+        return None;
+    }
+    if !obj.in_class() || obj.lock_open() || s.writes_pending() {
+        return None;
+    }
+    if !is_idle(s.used.load(Ordering::Relaxed)) {
+        return None;
+    }
+    Some(s.len.checked_next_multiple_of(1 << 16).unwrap_or(u64::MAX))
+}
+
+/// Sheds up to `max_bytes` of clean card/mapped shadow copies (loose windows
+/// first, then registered buffers: cold card mirrors, hot card mirrors above
+/// `hot_copy_limit()`, and finally cold non-packed `Shadow::uploaded_copy`
+/// buffers in a single `BUFFERS` pass) under VRAM pressure.
+/// Callers may invoke this at any time outside `LOOSE` / `BUFFERS` locks.
 pub(crate) fn shed_card_copies(max_bytes: u64) -> u64 {
     if max_bytes == 0 {
         return 0;
@@ -3192,6 +3230,9 @@ pub(crate) fn shed_card_copies(max_bytes: u64) -> u64 {
     if shed < max_bytes {
         let hot_limit = crate::cardmem::hot_copy_limit();
         let now_frame = crate::frame::current();
+        let is_uploaded_idle = |used: u64| {
+            crate::host::long_ago(used, UPLOADED_SHED_IDLE_MS, UPLOADED_SHED_IDLE_FRAMES)
+        };
         shed = shed.saturating_add(shed_buffers_from(
             &BUFFERS,
             max_bytes - shed,
@@ -3200,22 +3241,32 @@ pub(crate) fn shed_card_copies(max_bytes: u64) -> u64 {
                 OPENED.fetch_add(1, Ordering::Release);
             },
             |s| {
-                (!s.owned && !s.writes_pending())
-                    .then(|| s.card.as_ref().map(|c| (s.used.load(Ordering::Relaxed), std::cmp::Reverse(c.size))))
-                    .flatten()
+                if !s.owned && !s.writes_pending()
+                    && let Some(c) = s.card.as_ref()
+                {
+                    let tier = if is_hot_write(s.last_write.load(Ordering::Relaxed), now_frame) { 1u8 } else { 0u8 };
+                    return Some((tier, s.used.load(Ordering::Relaxed), std::cmp::Reverse(c.size)));
+                }
+                uploaded_copy_shed_size(s, is_uploaded_idle)
+                    .map(|size| (2u8, s.used.load(Ordering::Relaxed), std::cmp::Reverse(size)))
             },
             |s| {
-                if s.owned {
-                    return None;
-                }
-                let card = s.card.as_ref()?;
-                if s.writes_pending()
-                    || crate::host::flights_write(s.start as usize, (s.start + s.len) as usize)
-                    || card_has_pending_sync(card)
+                if !s.owned
+                    && let Some(card) = s.card.as_ref()
                 {
+                    if s.writes_pending()
+                        || crate::host::flights_write(s.start as usize, (s.start + s.len) as usize)
+                        || card_has_pending_sync(card)
+                    {
+                        return None;
+                    }
+                    return Some(card.size);
+                }
+                let size = uploaded_copy_shed_size(s, is_uploaded_idle)?;
+                if crate::host::flights_write(s.start as usize, s.start.saturating_add(s.len) as usize) {
                     return None;
                 }
-                Some(card.size)
+                Some(size)
             },
             |s| {
                 (!s.owned)
@@ -3228,7 +3279,9 @@ pub(crate) fn shed_card_copies(max_bytes: u64) -> u64 {
                     .flatten()
             },
             |start, entry, old| {
-                entry.hot_write_frame = old.last_write.load(Ordering::Relaxed);
+                if old.card.is_some() {
+                    entry.hot_write_frame = old.last_write.load(Ordering::Relaxed);
+                }
                 crate::descriptor::stage::changed(start, entry.end);
             },
             |gone| {
@@ -3511,11 +3564,11 @@ impl Shadow {
         self.id
     }
 
-    /// An answer of [`find`] the bind path kept (`crate::draw`) is used again: a window's use is noted
-    /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
-    /// after the idle time from its last use.
+    /// An answer of [`find`] the bind path kept (`crate::draw`) is used again:
+    /// a window's or eligible uploaded copy's use is noted so [`let_go_idle`] and
+    /// [`shed_card_copies`] treat it as active.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        if self.window || self.shed_uploaded {
             crate::host::note_used(&self.used);
         }
     }
@@ -3604,6 +3657,7 @@ impl Shadow {
         // noted (the open-lock count), and the first use of each list said
         // to the open-lock diagnostic of the two watched rings.
         if let Some(object) = &self.uploaded {
+            self.used_again();
             if object.lock_open() && list.note_open_use(object) {
                 #[cfg(feature = "diagnostics")]
                 crate::bufobj::rings::used(object, address, asked, len, ask.who_words());
@@ -3694,6 +3748,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            shed_uploaded: false,
             unzeroed: false,
             tail_zeroed: AtomicBool::new(false),
             upload_ready: AtomicBool::new(false),
@@ -4031,17 +4086,39 @@ impl Shadow {
     /// copies up to 192 KiB), a small one goes to those heaps first, as
     /// before: they are made zeroed and a place in them is used once.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
+        let host = host()?;
+        // Where small copies are packed, a small one is: its place is new
+        // and zeroed, so it serves a zeroed one as well.
+        let size = (object.len as u64).next_multiple_of(1 << 16);
+        let packed = crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
+        let zeros_missing = packed.is_none() && host.zeros().is_none();
+        Self::uploaded_copy_with(
+            object,
+            zeroed,
+            &host.device,
+            zeros_missing,
+            packed,
+            shed_uploaded_copies(),
+            || host.uav_buffer(crate::hostmem::Pool::Copies, size),
+        )
+    }
+
+    fn uploaded_copy_with(
+        object: Arc<crate::bufobj::Object>,
+        zeroed: bool,
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        zeros_missing: bool,
+        packed: Option<ID3D12Resource>,
+        allow_shed: bool,
+        committed: impl FnOnce() -> Option<ID3D12Resource>,
+    ) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let host = host()?;
-        let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
-        // Where small copies are packed, a small one is: its place is new
-        // and zeroed, so it serves a `zeroed` one as well.
-        let packed = crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
+        let shed_uploaded = allow_shed && packed.is_none();
         let (buffer, made_zeroed) = match packed {
             Some(buffer) => (buffer, true),
             // No piece without the zeros its tail takes.
-            None => uploaded_buffer(&host.device, size, zeroed || host.zeros().is_none(), committed)?,
+            None => uploaded_buffer(device, size, zeroed || zeros_missing, committed)?,
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -4050,6 +4127,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.shed_uploaded = shed_uploaded;
         shadow.unzeroed = !made_zeroed;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -5726,6 +5804,10 @@ pub(crate) fn object_lock_written(object: &Arc<crate::bufobj::Object>, window: O
             .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
             .and_then(|(_, e)| e.shadow.clone())
             .filter(|s| s.uploaded.is_some())
+            .inspect(|s| {
+                s.cancel_probe();
+                s.used_again();
+            })
     };
     match shadow {
         Some(shadow) => {
@@ -6924,6 +7006,33 @@ enum Plan {
     Mirrored(bool),
 }
 
+// Kept separate so the post-eviction Plan::Uploaded choice can be tested
+// without initializing the process-wide D3D12 host.
+fn plan_for_entry(map: &Buffers, key: (u64, usize), entry: &Entry, bytes: u64) -> Plan {
+    match &entry.object {
+        // A buffer object in its class: its copy is made at its first use.
+        Some(object) if object.in_class() => Plan::Uploaded(object.clone()),
+        _ if crate::regions::owned(key.0 as usize, bytes as usize) => Plan::Owned,
+        // The title's graphics heap, whatever the size: fed in the card's
+        // memory, another title buffer inside it sharing its copy. While the
+        // card buffer is not yet made, the heap's own title buffer is what is
+        // fed, whichever buffer of the heap is asked for first.
+        _ if crate::regions::in_graphics_heap(key.0 as usize, (key.0 + bytes) as usize)
+            && crate::heapfeed::feeding(key.0, bytes) =>
+        {
+            let heap = if crate::heapfeed::on() && !crate::heapfeed::made() { heap_buffer(map, key) } else { None };
+            let (from, to) = heap.unwrap_or((key.0, key.0 + bytes));
+            Plan::Fed(from, to)
+        }
+        _ => {
+            let now_frame = crate::frame::current();
+            let hot = is_hot_write(entry.hot_write_frame, now_frame)
+                || entry.shadow.as_ref().is_some_and(|s| is_hot_write(s.last_write.load(Ordering::Relaxed), now_frame));
+            Plan::Mirrored(hot)
+        }
+    }
+}
+
 /// What [`lookup`] read of a table entry when it decided its [`Plan`]:
 /// the copy made is stored only in an entry that is still so.
 struct Seen {
@@ -7010,7 +7119,10 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
                 }
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    Some(object) if object.in_class() => {
+                        shadow.used_again();
+                        return Some(shadow.clone());
+                    }
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
@@ -7021,33 +7133,7 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
                 }
             }
             let bytes = entry.end - key.0;
-            let plan = match &entry.object {
-                // A buffer object in its class: its copy is made at its first
-                // use, and title memory's bytes go up to it ahead of the next
-                // submission. Once it has left the class: its copy goes (the
-                // lists and views holding it keep it) and another is made as
-                // for any title buffer.
-                Some(object) if object.in_class() => Plan::Uploaded(object.clone()),
-                _ if crate::regions::owned(key.0 as usize, bytes as usize) => Plan::Owned,
-                // The title's graphics heap, whatever the size: fed in the
-                // card's memory, another title buffer inside it sharing its
-                // copy. While the card buffer is not yet made, the heap's own
-                // title buffer is what is fed, whichever buffer of the heap is
-                // asked for first ([`heap_buffer`]).
-                _ if crate::regions::in_graphics_heap(key.0 as usize, (key.0 + bytes) as usize)
-                    && crate::heapfeed::feeding(key.0, bytes) =>
-                {
-                    let heap = if crate::heapfeed::on() && !crate::heapfeed::made() { heap_buffer(&map, key) } else { None };
-                    let (from, to) = heap.unwrap_or((key.0, key.0 + bytes));
-                    Plan::Fed(from, to)
-                }
-                _ => {
-                    let now_frame = crate::frame::current();
-                    let hot = is_hot_write(entry.hot_write_frame, now_frame)
-                        || entry.shadow.as_ref().is_some_and(|s| is_hot_write(s.last_write.load(Ordering::Relaxed), now_frame));
-                    Plan::Mirrored(hot)
-                }
-            };
+            let plan = plan_for_entry(&map, key, entry, bytes);
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
@@ -7087,6 +7173,7 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
                 |s| {
                     // This path may hand out a concurrent winner under the write lock.
                     s.cancel_probe();
+                    s.used_again();
                     !seen.in_class && s.uploaded.is_some()
                 },
                 copy,
@@ -10832,13 +10919,17 @@ mod pending_and_shed_tests {
     }
 
     fn warp_buffer(device: &ID3D12Device) -> ID3D12Resource {
+        warp_buffer_sized(device, 64 << 10)
+    }
+
+    fn warp_buffer_sized(device: &ID3D12Device, size: u64) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: 64 << 10,
+            Width: size,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -11203,7 +11294,11 @@ mod pending_and_shed_tests {
         };
         let pre_check = |s: &Arc<Shadow>| {
             (!s.owned && !s.writes_pending())
-                .then(|| s.card.as_ref().map(|c| (s.used.load(Ordering::Relaxed), std::cmp::Reverse(c.size))))
+                .then(|| {
+                    s.card
+                        .as_ref()
+                        .map(|c| (hot_size(s).is_some(), s.used.load(Ordering::Relaxed), std::cmp::Reverse(c.size)))
+                })
                 .flatten()
         };
         let eligible = |s: &Arc<Shadow>| {
@@ -11298,6 +11393,390 @@ mod pending_and_shed_tests {
         note_mirrored_slab_in(&counts, false);
         assert_eq!(take_mirrored_slab_in(&counts), (1, 2));
         assert_eq!(take_mirrored_slab_in(&counts), (0, 0));
+    }
+
+    fn make_uploaded_shadow(
+        device: &ID3D12Device,
+        obj: Arc<crate::bufobj::Object>,
+        packed: bool,
+    ) -> Arc<Shadow> {
+        make_uploaded_shadow_with_policy(device, obj, packed, true)
+    }
+
+    fn make_uploaded_shadow_with_policy(
+        device: &ID3D12Device,
+        obj: Arc<crate::bufobj::Object>,
+        packed: bool,
+        allow_shed: bool,
+    ) -> Arc<Shadow> {
+        let size = (obj.len as u64).next_multiple_of(1 << 16);
+        let packed_buffer = packed.then(|| warp_buffer_sized(device, size));
+        let shadow = Shadow::uploaded_copy_with(
+            obj,
+            false,
+            device,
+            true,
+            packed_buffer,
+            allow_shed,
+            || Some(warp_buffer_sized(device, size)),
+        )
+        .expect("WARP uploaded copy");
+        Arc::new(shadow)
+    }
+
+    #[test]
+    fn shed_buffers_evicts_cold_uploaded_copies_and_protects_busy_or_left_objects() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let _lock = GLOBAL_SHED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let len = 2usize << 20;
+        let aligned = (len as u64).next_multiple_of(1 << 16);
+        let mk_obj = |start: usize, obj_len: usize| {
+            crate::bufobj::Object::new(
+                start,
+                obj_len,
+                0,
+                0,
+                crate::bufobj::Heap::WcHeap,
+                false,
+                false,
+            )
+        };
+        let mk_entry = |start: u64, obj: Arc<crate::bufobj::Object>, shadow: Arc<Shadow>| Entry {
+            end: start + obj.len as u64,
+            shadow: Some(shadow),
+            taken: false,
+            upload: false,
+            object: Some(obj),
+            hot_write_frame: u64::MAX,
+        };
+
+        let cold_obj = mk_obj(0x9800_0000, len);
+        let cold = make_uploaded_shadow(&device, cold_obj.clone(), false);
+        cold.used.store(1, Ordering::Relaxed);
+
+        // Identical standalone placement, but created with the rollout disabled.
+        let retained_obj = mk_obj(0x9e00_0000, len);
+        let retained =
+            make_uploaded_shadow_with_policy(&device, retained_obj.clone(), false, false);
+        retained.used.store(1, Ordering::Relaxed);
+        retained.used_again();
+        assert_eq!(
+            retained.used.load(Ordering::Relaxed),
+            1,
+            "disabled mode does not timestamp binds"
+        );
+
+        let packed_obj = mk_obj(0x9840_0000, 64 << 10);
+        let packed = make_uploaded_shadow(&device, packed_obj.clone(), true);
+        packed.used.store(1, Ordering::Relaxed);
+
+        let pending_obj = mk_obj(0x9880_0000, len);
+        let pending = make_uploaded_shadow(&device, pending_obj.clone(), false);
+        pending.used.store(1, Ordering::Relaxed);
+        pending.has_pending.store(true, Ordering::Release);
+
+        let warm_obj = mk_obj(0x9900_0000, len);
+        let warm = make_uploaded_shadow(&device, warm_obj.clone(), false);
+        warm.used.store(100, Ordering::Relaxed);
+
+        let open_obj = mk_obj(0x9a00_0000, len);
+        crate::bufobj::lock_opened(&open_obj);
+        let open = make_uploaded_shadow(&device, open_obj.clone(), false);
+        open.used.store(1, Ordering::Relaxed);
+
+        let left_obj = mk_obj(0x9b00_0000, len);
+        left_obj.leave(crate::bufobj::Leave::LayerWrite);
+        let left = make_uploaded_shadow(&device, left_obj.clone(), false);
+        left.used.store(1, Ordering::Relaxed);
+
+        let viewed_obj = mk_obj(0x9c00_0000, len);
+        let viewed = make_uploaded_shadow(&device, viewed_obj.clone(), false);
+        viewed.used.store(1, Ordering::Relaxed);
+        let held_view = viewed.buffer.clone();
+
+        let fed = make_owned_shadow(&device, 0x9d00_0000, len as u64, false);
+        let buffers = RwLock::new(Buffers::from([
+            ((0x9800_0000, 1), mk_entry(0x9800_0000, cold_obj.clone(), cold)),
+            ((0x9840_0000, 7), mk_entry(0x9840_0000, packed_obj, packed)),
+            ((0x9e00_0000, 9), mk_entry(0x9e00_0000, retained_obj, retained)),
+            ((0x9880_0000, 8), mk_entry(0x9880_0000, pending_obj, pending)),
+            ((0x9900_0000, 2), mk_entry(0x9900_0000, warm_obj, warm)),
+            ((0x9a00_0000, 3), mk_entry(0x9a00_0000, open_obj.clone(), open)),
+            ((0x9b00_0000, 4), mk_entry(0x9b00_0000, left_obj, left)),
+            ((0x9c00_0000, 5), mk_entry(0x9c00_0000, viewed_obj, viewed)),
+            ((0x9d00_0000, 6), Entry {
+                end: 0x9d00_0000 + len as u64,
+                shadow: Some(fed),
+                taken: false,
+                upload: false,
+                object: None,
+                hot_write_frame: u64::MAX,
+            }),
+        ]));
+
+        let is_idle = |used: u64| used < 50;
+        let mut invalidated = Vec::new();
+        let mut retired = Vec::new();
+        let shed = shed_buffers_from(
+            &buffers,
+            64 << 20,
+            0,
+            || {},
+            |s| {
+                uploaded_copy_shed_size(s, is_idle)
+                    .map(|sz| (2u8, s.used.load(Ordering::Relaxed), std::cmp::Reverse(sz)))
+            },
+            |s| uploaded_copy_shed_size(s, is_idle),
+            |_| None,
+            |start, entry, _| invalidated.push((start, entry.end)),
+            |gone| retired = gone,
+        );
+        assert_eq!(shed, aligned);
+        assert_eq!(invalidated, vec![(0x9800_0000, 0x9800_0000 + len as u64)]);
+        drop(retired);
+        {
+            let map = buffers.read().unwrap();
+            // Cold committed uploaded copy is shed, while its bufobj::Object stays registered for lazy rebuild.
+            assert!(map[&(0x9800_0000, 1)].shadow.is_none());
+            assert!(
+                map[&(0x9800_0000, 1)]
+                    .object
+                    .as_ref()
+                    .is_some_and(|o| Arc::ptr_eq(o, &cold_obj))
+            );
+            // Packed copyheap, pending-write, warm, lock-open, left-class, viewed, and plain owned copies stay resident.
+            assert!(map[&(0x9840_0000, 7)].shadow.is_some());
+            assert!(
+                map[&(0x9e00_0000, 9)].shadow.is_some(),
+                "off retains the cold standalone copy"
+            );
+            assert!(map[&(0x9880_0000, 8)].shadow.is_some());
+            assert!(map[&(0x9900_0000, 2)].shadow.is_some());
+            assert!(map[&(0x9a00_0000, 3)].shadow.is_some());
+            assert!(map[&(0x9b00_0000, 4)].shadow.is_some());
+            assert!(map[&(0x9c00_0000, 5)].shadow.is_some());
+            assert!(map[&(0x9d00_0000, 6)].shadow.is_some());
+        }
+        // Releasing the descriptor view and closing the write lock makes both eligible on the next pass;
+        // packed and pending-write copies still remain protected.
+        drop(held_view);
+        crate::bufobj::lock_closing(&open_obj);
+        let mut retired2 = Vec::new();
+        let shed2 = shed_buffers_from(
+            &buffers,
+            64 << 20,
+            0,
+            || {},
+            |s| {
+                uploaded_copy_shed_size(s, is_idle)
+                    .map(|sz| (2u8, s.used.load(Ordering::Relaxed), std::cmp::Reverse(sz)))
+            },
+            |s| uploaded_copy_shed_size(s, is_idle),
+            |_| None,
+            |_, _, _| {},
+            |gone| retired2 = gone,
+        );
+        assert_eq!(shed2, 2 * aligned);
+        drop(retired2);
+        let map = buffers.read().unwrap();
+        assert!(map[&(0x9a00_0000, 3)].shadow.is_none());
+        assert!(map[&(0x9c00_0000, 5)].shadow.is_none());
+        assert!(map[&(0x9840_0000, 7)].shadow.is_some());
+        assert!(map[&(0x9880_0000, 8)].shadow.is_some());
+        assert!(map[&(0x9900_0000, 2)].shadow.is_some());
+        assert!(map[&(0x9b00_0000, 4)].shadow.is_some());
+        assert!(map[&(0x9d00_0000, 6)].shadow.is_some());
+    }
+
+    #[test]
+    fn shed_uploaded_copy_rebuilds_and_reuploads_full_title_bytes() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let _lock = GLOBAL_SHED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let len = 256usize << 10;
+        let aligned = (len as u64).next_multiple_of(1 << 16);
+        let mut backing: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let start = backing.as_ptr() as u64;
+        let end = start + len as u64;
+        let key = (start, 1usize);
+
+        let obj = crate::bufobj::Object::new(
+            start as usize,
+            len,
+            0,
+            0,
+            crate::bufobj::Heap::WcHeap,
+            false,
+            false,
+        );
+        let initial = make_uploaded_shadow(&device, obj.clone(), false);
+        initial.used.store(1, Ordering::Relaxed);
+        let initial_id = initial.id;
+
+        let buffers = RwLock::new(Buffers::from([(
+            key,
+            Entry {
+                end,
+                shadow: Some(initial),
+                taken: false,
+                upload: false,
+                object: Some(obj.clone()),
+                hot_write_frame: u64::MAX,
+            },
+        )]));
+
+        // 1) Evict the cold uploaded copy.
+        let is_idle = |used: u64| used < 50;
+        let mut retired = Vec::new();
+        let shed = shed_buffers_from(
+            &buffers,
+            64 << 20,
+            0,
+            || {},
+            |s| {
+                uploaded_copy_shed_size(s, is_idle)
+                    .map(|sz| (2u8, s.used.load(Ordering::Relaxed), std::cmp::Reverse(sz)))
+            },
+            |s| uploaded_copy_shed_size(s, is_idle),
+            |_| None,
+            |_, _, _| {},
+            |gone| retired = gone,
+        );
+        assert_eq!(shed, aligned);
+        drop(retired);
+        assert!(buffers.read().unwrap()[&key].shadow.is_none());
+
+        // The same production planner used by lookup must retain the registered
+        // buffer object and choose its uploaded-copy path after the shadow is shed.
+        let plan_map = Buffers::from([(
+            key,
+            Entry {
+                end,
+                shadow: None,
+                taken: false,
+                upload: false,
+                object: Some(obj.clone()),
+                hot_write_frame: u64::MAX,
+            },
+        )]);
+        let rebuild_obj = match plan_for_entry(&plan_map, key, &plan_map[&key], len as u64) {
+            Plan::Uploaded(object) => object,
+            _ => panic!("evicted buffer object should use Plan::Uploaded"),
+        };
+        assert!(Arc::ptr_eq(&rebuild_obj, &obj));
+
+        // 2) Mutate title memory while evicted, then rebuild with the production
+        // uploaded-copy builder before the real publish + first-upload path.
+        for (i, byte) in backing.iter_mut().enumerate() {
+            *byte = ((i * 17 + 0x5a) & 0xff) as u8;
+        }
+        let rebuilt = make_uploaded_shadow(&device, rebuild_obj, false);
+        assert_ne!(rebuilt.id, initial_id);
+        rebuilt.used.store(100, Ordering::Relaxed);
+
+        let upload_buf = {
+            let props = windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES {
+                Type: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let desc = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+                Dimension: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: len as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &props,
+                        windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut res,
+                    )
+                    .expect("WARP upload buffer");
+            }
+            res.unwrap()
+        };
+        let mut mapped_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        unsafe {
+            upload_buf.Map(0, None, Some(&mut mapped_ptr)).expect("map WARP upload buffer");
+        }
+        let piece = crate::staging::Piece {
+            buffer: upload_buf.clone(),
+            offset: 0,
+            arena: None,
+            data: mapped_ptr as *mut u8,
+        };
+
+        let carded = Mutex::new(Vec::new());
+        let seen = Seen::of(&buffers.read().unwrap()[&key]);
+        let outcome = try_publish_in(
+            None::<crate::cardmem::HotPlaceReservation<'_, AtomicU64, Mutex<u64>>>,
+            buffers.write().unwrap(),
+            &carded,
+            Some(&key),
+            |e| seen.holds(e),
+            |_| false,
+            rebuilt.clone(),
+            false,
+            |_entry, copy, _stale| {
+                assert!(copy.uploaded.is_some());
+                let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                Ok::<_, ()>(sends)
+            },
+            |_| {},
+        );
+        match outcome {
+            PublishOutcome::Published { copy, old, extra: sends } => {
+                assert!(old.is_none());
+                assert!(Arc::ptr_eq(&copy, &rebuilt));
+                owned_upload_held(sends, piece, &copy, Upload::First);
+                // Drain the queued test upload so global OWNED_SENDS stays clean.
+                let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                sends.sends.retain(|s| !Arc::ptr_eq(&s.copy, &rebuilt));
+            }
+            _ => panic!("expected Published after cold eviction"),
+        }
+
+        // Verify the rebuilt upload captured every byte of the updated title memory.
+        let uploaded_bytes = unsafe { std::slice::from_raw_parts(mapped_ptr as *const u8, len) };
+        assert_eq!(uploaded_bytes, backing.as_slice());
+        unsafe {
+            upload_buf.Unmap(0, None);
+        }
+
+        // 3) Rebuilt copy is now warm and must not be immediately re-evicted.
+        let shed_again = shed_buffers_from(
+            &buffers,
+            64 << 20,
+            0,
+            || {},
+            |s| {
+                uploaded_copy_shed_size(s, is_idle)
+                    .map(|sz| (2u8, s.used.load(Ordering::Relaxed), std::cmp::Reverse(sz)))
+            },
+            |s| uploaded_copy_shed_size(s, is_idle),
+            |_| None,
+            |_, _, _| {},
+            |_| {},
+        );
+        assert_eq!(shed_again, 0);
+        assert!(buffers.read().unwrap()[&key].shadow.is_some());
     }
 }
 
