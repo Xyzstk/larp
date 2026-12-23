@@ -81,6 +81,41 @@ pub(super) fn same_binding(a: &str, b: &str) -> bool {
     }
 }
 
+fn same_binding_ordered(a: &str, b: &str) -> bool {
+    match (actions::parse_sources(a), actions::parse_sources(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn binding_parts(value: &str) -> Vec<String> {
+    value.split(',').map(str::trim)
+        .filter(|part| !part.is_empty() && !matches!(part.to_ascii_lowercase().as_str(), "none" | "unbound"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn edit_binding_slot(value: &str, slot: usize, key: Option<&str>) -> Option<String> {
+    if slot > 1 { return None; }
+    let mut parts = binding_parts(value);
+    match key {
+        Some(key) => {
+            // An alternate has no position until a primary exists; never create a hole.
+            if slot == 1 && parts.is_empty() { return None; }
+            if slot < parts.len() { parts[slot] = key.to_owned(); }
+            else { parts.push(key.to_owned()); }
+        }
+        None => {
+            if slot >= parts.len() { return None; }
+            // Removing the first entry promotes the next entry to Primary.
+            parts.remove(slot);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    parts.retain(|part| seen.insert(part.to_ascii_lowercase()));
+    Some(if parts.is_empty() { "none".to_owned() } else { parts.join(", ") })
+}
+
 fn axis_part(value: &str, sign: f32) -> String {
     let parts: Vec<_> = value.split(',').map(str::trim).filter(|p| {
         !matches!(p.to_ascii_lowercase().as_str(), "none" | "unbound") && p.starts_with('-') == (sign < 0.0)
@@ -98,10 +133,23 @@ fn replace_axis(value: &str, sign: f32, replacement: &str) -> String {
     if parts.is_empty() { "none".into() } else { parts.join(", ") }
 }
 
+#[derive(Debug)]
+pub(super) enum BindingError {
+    Invalid(String),
+    Save(String),
+}
+fn set_action_values(edits: &[(usize, String)]) -> Result<std::path::PathBuf, BindingError> {
+    mouse::validate_action_values(edits).map_err(BindingError::Invalid)?;
+    mouse::set_action_values(edits).map_err(BindingError::Save)
+}
 impl Row {
     pub fn changed_with(&self, get: impl Fn(usize) -> String) -> bool {
-        self.actions.iter().any(|&i| !same_binding(&get(i), actions::binding_default(i)))
-            || self.axis.is_some_and(|(i, sign)| !same_binding(&axis_part(&get(i), sign), &axis_part(actions::binding_default(i), sign)))
+        self.actions.iter().any(|&i| {
+            let current = get(i);
+            let default = actions::binding_default(i);
+            if self.supports_alternates() { !same_binding_ordered(&current, default) }
+            else { !same_binding(&current, default) }
+        }) || self.axis.is_some_and(|(i, sign)| !same_binding(&axis_part(&get(i), sign), &axis_part(actions::binding_default(i), sign)))
     }
 
     pub fn changed(&self) -> bool { self.changed_with(mouse::action_binding) }
@@ -122,6 +170,45 @@ impl Row {
 
     pub fn display(&self) -> String { self.display_with(mouse::action_binding) }
 
+    /// Only a single, non-axis, non-double-tap digital action has independent slots.
+    pub fn supports_alternates(&self) -> bool {
+        self.actions.len() == 1 && self.axis.is_none() && !self.double_tap
+    }
+
+    /// The first two ordered sources, plus whether an Alternate can be selected.
+    pub fn slots_with(&self, get: impl Fn(usize) -> String) -> (String, String, bool) {
+        let parts = binding_parts(&get(self.actions[0]));
+        (
+            parts.first().cloned().unwrap_or_else(|| "-".into()),
+            parts.get(1).cloned().unwrap_or_else(|| "-".into()),
+            !parts.is_empty(),
+        )
+    }
+
+    pub fn slot_edits_with(
+        &self,
+        slot: usize,
+        key: Option<&str>,
+        get: impl Fn(usize) -> String,
+    ) -> Option<Vec<(usize, String)>> {
+        if !self.supports_alternates() { return None; }
+        let index = self.actions[0];
+        Some(vec![(index, edit_binding_slot(&get(index), slot, key)?)])
+    }
+
+    pub fn apply_slot(&self, slot: usize, key: &str) -> Result<std::path::PathBuf, BindingError> {
+        let edits = self.slot_edits_with(slot, Some(key), mouse::action_binding)
+            .ok_or_else(|| BindingError::Invalid(larp_core::i18n::text("bindings.alternate_requires_primary").to_owned()))?;
+        set_action_values(&edits)
+    }
+
+    pub fn clear_slot(&self, slot: usize) -> Result<Option<std::path::PathBuf>, BindingError> {
+        let Some(edits) = self.slot_edits_with(slot, None, mouse::action_binding) else {
+            return Ok(None);
+        };
+        set_action_values(&edits).map(Some)
+    }
+
     pub fn edits(&self, key: Option<&str>, get: impl Fn(usize) -> String) -> Vec<(usize, String)> {
         let mut edits: Vec<_> = self.actions.iter().map(|&i| (i, key.unwrap_or(actions::binding_default(i)).to_owned())).collect();
         if let Some((i, sign)) = self.axis {
@@ -134,8 +221,8 @@ impl Row {
         edits
     }
 
-    pub fn apply(&self, key: Option<&str>) -> Result<std::path::PathBuf, String> {
-        mouse::set_action_values(&self.edits(key, mouse::action_binding))
+    pub fn apply(&self, key: Option<&str>) -> Result<std::path::PathBuf, BindingError> {
+        set_action_values(&self.edits(key, mouse::action_binding))
     }
 }
 
@@ -149,6 +236,11 @@ pub(super) fn capture_key(keys: &[u8], clicked: Option<u8>) -> Option<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn invalid_binding_is_classified_as_validation_not_save_failure() {
+        let error = set_action_values(&[(49, "NotARealInputSource".to_owned())]).unwrap_err();
+        assert!(matches!(error, BindingError::Invalid(_)));
+    }
     #[test]
     fn curated_rows_are_grouped_without_duplicate_actions() {
         assert!(ROWS.len() < 80);
@@ -245,4 +337,78 @@ mod tests {
             assert_eq!(row.edits(Some("K"), defaults), indices.iter().map(|&index| (index, "K".to_owned())).collect::<Vec<_>>());
         }
     }
+    #[test]
+    fn only_simple_digital_actions_offer_primary_and_alternate_slots() {
+        let jump = ROWS.iter().find(|r| r.label == "bindings.action.jump").unwrap();
+        let forward = ROWS.iter().find(|r| r.label == "bindings.action.forward").unwrap();
+        let sprint = ROWS.iter().find(|r| r.label == "bindings.action.sprint").unwrap();
+        let interact = ROWS.iter().find(|r| r.label == "bindings.action.interact").unwrap();
+        assert!(jump.supports_alternates());
+        assert!(!forward.supports_alternates()); // signed axis pair
+        assert!(!sprint.supports_alternates()); // double-tap action
+        assert!(!interact.supports_alternates()); // grouped action indices
+    }
+
+    #[test]
+    fn alternate_edits_preserve_primary_and_every_later_source() {
+        let jump = ROWS.iter().find(|r| r.label == "bindings.action.jump").unwrap();
+        let edits = jump.slot_edits_with(1, Some("Mouse5"), |_| "Space, Mouse4, Mouse6".into()).unwrap();
+        assert_eq!(edits, vec![(49, "Space, Mouse5, Mouse6".into())]);
+        let displayed = jump.display_with(|_| edits[0].1.clone());
+        assert_eq!(displayed, "Space, Mouse5, Mouse6");
+        assert_eq!(jump.slots_with(|_| edits[0].1.clone()), ("Space".into(), "Mouse5".into(), true));
+    }
+
+    #[test]
+    fn assigning_an_existing_key_never_duplicates_a_slot() {
+        assert_eq!(
+            edit_binding_slot("Space, Mouse4, Mouse5", 1, Some("space")).as_deref(),
+            Some("Space, Mouse5"),
+        );
+        assert_eq!(
+            edit_binding_slot("Space, Mouse4, Mouse5", 0, Some("Mouse5")).as_deref(),
+            Some("Mouse5, Mouse4"),
+        );
+    }
+    #[test]
+    fn clearing_primary_promotes_alternate_and_keeps_later_sources() {
+        let jump = ROWS.iter().find(|r| r.label == "bindings.action.jump").unwrap();
+        let edits = jump.slot_edits_with(0, None, |_| "Space, Mouse4, Mouse5".into()).unwrap();
+        assert_eq!(edits, vec![(49, "Mouse4, Mouse5".into())]);
+        assert_eq!(jump.slots_with(|_| edits[0].1.clone()), ("Mouse4".into(), "Mouse5".into(), true));
+    }
+
+    #[test]
+    fn clearing_alternate_keeps_primary_and_shifts_later_sources_forward() {
+        let jump = ROWS.iter().find(|r| r.label == "bindings.action.jump").unwrap();
+        let edits = jump.slot_edits_with(1, None, |_| "Space, Mouse4, Mouse5".into()).unwrap();
+        assert_eq!(edits, vec![(49, "Space, Mouse5".into())]);
+        assert_eq!(jump.slots_with(|_| edits[0].1.clone()), ("Space".into(), "Mouse5".into(), true));
+    }
+
+    #[test]
+    fn alternate_requires_primary_but_primary_can_be_added_to_an_empty_action() {
+        let jump = ROWS.iter().find(|r| r.label == "bindings.action.jump").unwrap();
+        assert!(jump.slot_edits_with(1, Some("Mouse4"), |_| "none".into()).is_none());
+        let edits = jump.slot_edits_with(0, Some("Space"), |_| "none".into()).unwrap();
+        assert_eq!(edits, vec![(49, "Space".into())]);
+        assert!(jump.slot_edits_with(2, Some("Mouse4"), |_| "Space".into()).is_none());
+    }
+
+    #[test]
+    fn restore_edits_return_the_default_binding_list() {
+        let jump = ROWS.iter().find(|r| r.label == "bindings.action.jump").unwrap();
+        assert_eq!(
+            jump.edits(None, |_| "Space, Mouse4, Mouse5".into()),
+            vec![(49, actions::binding_default(49).to_owned())],
+        );
+    }
+
+    #[test]
+    fn primary_and_alternate_order_is_significant_for_modified_state() {
+        assert!(same_binding("Space, Mouse4", "Mouse4, Space"));
+        assert!(!same_binding_ordered("Space, Mouse4", "Mouse4, Space"));
+        assert!(same_binding_ordered("Space, Mouse4", "Space, Mouse4"));
+    }
+
 }

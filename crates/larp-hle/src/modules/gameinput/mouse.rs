@@ -2227,11 +2227,15 @@ pub(crate) fn action_binding(index: usize) -> String {
         .cloned().unwrap_or_else(|| default.to_owned())
 }
 
-pub(crate) fn set_action_values(values: &[(usize, String)]) -> Result<PathBuf, String> {
+pub(crate) fn validate_action_values(values: &[(usize, String)]) -> Result<(), String> {
     for (index, value) in values {
         if *index > super::actions::VEHICLE_MENU_INDEX { return Err(format!("unknown action: {index}")); }
         super::actions::parse_sources(value)?;
     }
+    Ok(())
+}
+pub(crate) fn set_action_values(values: &[(usize, String)]) -> Result<PathBuf, String> {
+    validate_action_values(values)?;
     mutate_and_save(|s| edit_action_values(&mut s.entries, &mut s.raw_text, values))
 }
 
@@ -7388,20 +7392,57 @@ mod tests {
     }
 
     #[test]
+    fn direct_binding_slot_edits_round_trip_through_controls_ini() {
+        let dir = std::env::temp_dir().join(format!("larp-controls-slot-roundtrip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        let initial = "input_jump = Space, Mouse4, Mouse5\n";
+        save_atomic(&path, initial, false).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(entries.get("input_jump").map(String::as_str), Some("Space, Mouse4, Mouse5"));
+
+        let mut apply_and_reload = |value: &str| {
+            edit_action_values(&mut entries, &mut text, &[(49, value.to_owned())]);
+            save_atomic(&path, &text, true).unwrap();
+            text = std::fs::read_to_string(&path).unwrap();
+            entries = parse_ini_text(&text);
+            assert_eq!(entries.get("input_jump").map(String::as_str), Some(value));
+            let binding = build_action_bindings(&entries).unwrap().into_iter()
+                .find(|binding| binding.name == "input_jump").unwrap();
+            assert_eq!(binding.sources, super::super::actions::parse_sources(value).unwrap());
+        };
+
+        // Start with three sources, edit and clear Alternate, clear Primary (promoting
+        // the next source), then restore the action's default. Reload after every save.
+        apply_and_reload("Space, Mouse3, Mouse5");
+        apply_and_reload("Space, Mouse5");
+        apply_and_reload("Mouse5");
+        apply_and_reload(super::super::actions::binding_default(49));
+        drop(apply_and_reload);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn first_controls_save_creates_a_missing_file_and_preserves_an_unread_file() {
         let dir = std::env::temp_dir().join(format!("larp-controls-first-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("controls.ini");
         let stale = dir.join(format!("controls.ini.{}.0.new", std::process::id()));
         std::fs::write(&stale, "interrupted save").unwrap();
-        save_atomic(&path, "jump = E", false).unwrap();
+        save_atomic(&path, "input_attack = Mouse1", false).unwrap();
         assert_eq!(std::fs::read_to_string(&stale).unwrap(), "interrupted save");
         // Another writer won after our complete first save was staged.
         let other = dir.join("other.new");
         std::fs::write(&other, "invert_y = 1").unwrap();
         assert!(publish_new(&other, &path).is_err());
-        assert!(save_atomic(&path, "invert_y = 1", false).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jump = E");
+        assert!(save_atomic(&path, "input_attack = Mouse2", false).is_err());
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, "input_attack = Mouse1");
+        let loaded = parse_ini_text(&saved);
+        let attack = build_action_bindings(&loaded).unwrap().into_iter()
+            .find(|binding| binding.name == "input_attack").unwrap();
+        assert_eq!(attack.sources, super::super::actions::parse_sources("Mouse1").unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -261,8 +261,37 @@ fn t(key: &str) -> &str {
 
 pub(super) fn text(key: &str) -> &str { t(key) }
 
-fn binding_button(current: usize, changed: bool, act: u32) -> usize {
-    if act & LEFT != 0 { 0 } else if act & RIGHT != 0 { usize::from(changed) } else { current.min(usize::from(changed)) }
+pub(super) fn unsaved_binding_note(error: &str) -> String {
+    larp_core::i18n::format("bindings.active_unsaved", &[&error])
+}
+pub(super) fn binding_error_note(error: super::bindings::BindingError) -> String {
+    match error {
+        super::bindings::BindingError::Invalid(message) => message,
+        super::bindings::BindingError::Save(message) => unsaved_binding_note(&message),
+    }
+}
+
+fn binding_button(current: usize, changed: bool, slot_mode: bool, alternate_enabled: bool, act: u32) -> usize {
+    let choices: &[usize] = if slot_mode {
+        match (alternate_enabled, changed) {
+            (true, true) => &[0, 1, 2],
+            (true, false) => &[0, 1],
+            (false, true) => &[0, 2],
+            (false, false) => &[0],
+        }
+    } else if changed {
+        &[0, 1]
+    } else {
+        &[0]
+    };
+    let at = choices.iter().position(|&choice| choice == current).unwrap_or(0);
+    if act & LEFT != 0 {
+        choices[at.saturating_sub(1)]
+    } else if act & RIGHT != 0 {
+        choices[(at + 1).min(choices.len() - 1)]
+    } else {
+        choices[at]
+    }
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
@@ -336,16 +365,35 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
     s.menu.note = None;
     if let Some(&Item::Binding(i)) = list.get(at) {
-        let changed = super::bindings::ROWS[i].changed();
-        s.menu.look.binding_button = binding_button(s.menu.look.binding_button, changed, act);
+        let row = &super::bindings::ROWS[i];
+        let slot_mode = row.supports_alternates();
+        let (_, _, alternate_enabled) = if slot_mode {
+            row.slots_with(mouse::action_binding)
+        } else {
+            (String::new(), String::new(), false)
+        };
+        let changed = row.changed();
+        s.menu.look.binding_button = binding_button(
+            s.menu.look.binding_button, changed, slot_mode, alternate_enabled, act,
+        );
         if act & (LEFT | RIGHT | CONFIRM | RESET | RESET_ALL) != 0 {
-            if act & CONFIRM != 0 && act & (LEFT | RIGHT) == 0 {
-                if s.menu.look.binding_button == 0 {
-                    menu::begin_binding(s, i);
+            let button = s.menu.look.binding_button;
+            if slot_mode && act & RESET != 0 && act & (LEFT | RIGHT | CONFIRM) == 0 && button < 2 {
+                let slot_name = t(if button == 0 { "bindings.primary" } else { "bindings.alternate" });
+                s.menu.note = match row.clear_slot(button) {
+                    Ok(Some(_)) => Some(larp_core::i18n::format("bindings.cleared", &[&slot_name])),
+                    Ok(None) => None,
+                    Err(error) => Some(binding_error_note(error)),
+                };
+            } else if act & CONFIRM != 0 && act & (LEFT | RIGHT) == 0 {
+                if slot_mode && button < 2 {
+                    menu::begin_binding(s, i, Some(button));
+                } else if !slot_mode && button == 0 {
+                    menu::begin_binding(s, i, None);
                 } else {
-                    s.menu.note = Some(match super::bindings::ROWS[i].apply(None) {
+                    s.menu.note = Some(match row.apply(None) {
                         Ok(_) => t("bindings.restored").to_owned(),
-                        Err(error) => error,
+                        Err(error) => binding_error_note(error),
                     });
                     s.menu.look.binding_button = 0;
                 }
@@ -534,7 +582,10 @@ enum Control {
 enum Line {
     Heading(String),
     Scene(String),
-    Binding { label: String, value: String, changed: bool, button: usize, capturing: bool },
+    Binding {
+        label: String, value: String, changed: bool, button: usize, capturing: bool,
+        slot_mode: bool, alternate_enabled: bool,
+    },
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
 
@@ -696,13 +747,31 @@ fn view(s: &mut State) -> View {
                 Item::Binding(i) => {
                     let row = &super::bindings::ROWS[i];
                     let changed = row.changed();
+                    let slot_mode = row.supports_alternates();
+                    let (primary, alternate, alternate_enabled) = if slot_mode {
+                        row.slots_with(mouse::action_binding)
+                    } else {
+                        (String::new(), String::new(), false)
+                    };
                     let capturing = menu::capturing_binding(s, i);
+                    let capturing_slot = menu::capturing_binding_slot(s, i);
+                    let value = if slot_mode {
+                        let primary = if capturing_slot == Some(0) { String::new() } else { primary };
+                        let alternate = if capturing_slot == Some(1) { String::new() } else { alternate };
+                        format!("{}: {}  {}: {}", t("bindings.primary"), primary, t("bindings.alternate"), alternate)
+                    } else if capturing {
+                        String::new()
+                    } else {
+                        row.display()
+                    };
                     Line::Binding {
                         label: t(row.label).into(),
-                        value: if capturing { String::new() } else { row.display() },
+                        value,
                         changed,
-                        button: s.menu.look.binding_button.min(usize::from(changed)),
+                        button: binding_button(s.menu.look.binding_button, changed, slot_mode, alternate_enabled, 0),
                         capturing,
+                        slot_mode,
+                        alternate_enabled,
                     }
                 }
                 Item::Style => Line::Row {
@@ -857,6 +926,7 @@ fn view(s: &mut State) -> View {
                 format!("\t{}", t("bindings.help.restore")),
                 format!("\t{}", t("bindings.help.cancel")),
             ];
+            if row.supports_alternates() { notes.push(format!("\t{}", t("bindings.help.clear"))); }
             if row.double_tap { notes.push(format!("\t{}", t("bindings.help.sprint"))); }
             if menu::capturing_binding(s, i) { notes.insert(0, t("bindings.listening").into()); }
             (t(row.label).into(), format!("{} / {}", t(row.scene), t(row.category)), Vec::new(), notes)
@@ -1913,7 +1983,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE);
                 c.rect(geo.x(lx0), geo.y(y1 - 4.0), geo.x(lx1), geo.y(y1 - 2.0), PINK, 0.7, true);
             }
-            Line::Binding { label, value, changed, button, capturing } => {
+            Line::Binding { label, value, changed, button, capturing, slot_mode, alternate_enabled } => {
                 let picked = i == v.picked;
                 let ink = if picked { INK } else { WHITE };
                 if picked {
@@ -1925,25 +1995,49 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                     if picked { c.rect(geo.x(44.0), mid - geo.s(19.0), geo.x(82.0), mid + geo.s(19.0), PLUM_BL, 1.0, true); }
                     c.wrench(geo.x(63.0), mid, geo.s(27.0));
                 }
-                let label = c.fitted(label, label_font, geo.s(285.0));
+                let (label_width, value_width, value_right) = if *slot_mode { (220.0, 290.0, 620.0) } else { (285.0, 335.0, 722.0) };
+                let label = c.fitted(label, label_font, geo.s(label_width));
                 c.text(geo.x(94.0), mid, &label, label_font, ink);
                 let value_font = (BODY_FACE, geo.px(22.0), 400);
-                let value = c.fitted(value, value_font, geo.s(335.0));
-                c.text_right(geo.x(722.0), mid, &value, value_font, ink);
-                for (j, (x0, x1, key)) in [(744.0, 846.0, "bindings.change"), (856.0, 958.0, "bindings.restore")].into_iter().enumerate() {
-                    if j == 1 && !changed { continue; }
-                    let selected = picked && *button == j;
-                    if selected { c.rect(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), INK, 1.0, true); }
-                    c.outline(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), line_t, ink, if selected { 1.0 } else { 0.55 });
-                    let word = t(key);
-                    let mut font = (BODY_FACE, geo.px(20.0), 400);
-                    let room = geo.s(x1 - x0 - 12.0);
-                    font.1 = ((font.1 as f32 * (room / c.width(word, font).max(1.0)).min(1.0)).floor() as u32).max(8);
-                    let word = c.fitted(word, font, room);
-                    let width = c.width(&word, font);
-                    c.text(geo.x((x0 + x1) / 2.0) - width / 2.0, mid, &word, font, if selected { WHITE } else { ink });
+                let value = c.fitted(value, value_font, geo.s(value_width));
+                c.text_right(geo.x(value_right), mid, &value, value_font, ink);
+                if *slot_mode {
+                    for (j, (x0, x1, key)) in [
+                        (630.0, 732.0, "bindings.primary"),
+                        (742.0, 844.0, "bindings.alternate"),
+                        (854.0, 958.0, "bindings.restore"),
+                    ].into_iter().enumerate() {
+                        if (j == 1 && !alternate_enabled) || (j == 2 && !changed) { continue; }
+                        let selected = picked && *button == j;
+                        if selected { c.rect(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), INK, 1.0, true); }
+                        c.outline(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), line_t, ink, if selected { 1.0 } else { 0.55 });
+                        let word = t(key);
+                        let mut font = (BODY_FACE, geo.px(20.0), 400);
+                        let room = geo.s(x1 - x0 - 12.0);
+                        font.1 = ((font.1 as f32 * (room / c.width(word, font).max(1.0)).min(1.0)).floor() as u32).max(8);
+                        let word = c.fitted(word, font, room);
+                        let width = c.width(&word, font);
+                        c.text(geo.x((x0 + x1) / 2.0) - width / 2.0, mid, &word, font, if selected { WHITE } else { ink });
+                    }
+                } else {
+                    for (j, (x0, x1, key)) in [(744.0, 846.0, "bindings.change"), (856.0, 958.0, "bindings.restore")].into_iter().enumerate() {
+                        if j == 1 && !changed { continue; }
+                        let selected = picked && *button == j;
+                        if selected { c.rect(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), INK, 1.0, true); }
+                        c.outline(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), line_t, ink, if selected { 1.0 } else { 0.55 });
+                        let word = t(key);
+                        let mut font = (BODY_FACE, geo.px(20.0), 400);
+                        let room = geo.s(x1 - x0 - 12.0);
+                        font.1 = ((font.1 as f32 * (room / c.width(word, font).max(1.0)).min(1.0)).floor() as u32).max(8);
+                        let word = c.fitted(word, font, room);
+                        let width = c.width(&word, font);
+                        c.text(geo.x((x0 + x1) / 2.0) - width / 2.0, mid, &word, font, if selected { WHITE } else { ink });
+                    }
                 }
-                if *capturing { c.outline(geo.x(386.0), mid - geo.s(22.0), geo.x(728.0), mid + geo.s(22.0), line_t, ink, 0.7); }
+                if *capturing {
+                    let (x0, x1) = if *slot_mode { (330.0, 620.0) } else { (386.0, 728.0) };
+                    c.outline(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), line_t, ink, 0.7);
+                }
             }
             Line::Heading(title) => {
                 let font = if v.bindings { help_strong } else { heading_font };
@@ -2064,10 +2158,16 @@ pub(super) mod tests {
 
     #[test]
     fn binding_buttons_select_only_visible_actions() {
-        assert_eq!(binding_button(0, false, RIGHT), 0);
-        assert_eq!(binding_button(0, true, RIGHT), 1);
-        assert_eq!(binding_button(1, true, LEFT), 0);
-        assert_eq!(binding_button(1, false, CONFIRM), 0);
+        assert_eq!(binding_button(0, false, false, false, RIGHT), 0);
+        assert_eq!(binding_button(0, true, false, false, RIGHT), 1);
+        assert_eq!(binding_button(1, true, false, false, LEFT), 0);
+        assert_eq!(binding_button(1, false, false, false, CONFIRM), 0);
+        assert_eq!(binding_button(0, false, true, false, RIGHT), 0);
+        assert_eq!(binding_button(0, true, true, false, RIGHT), 2);
+        assert_eq!(binding_button(2, true, true, false, LEFT), 0);
+        assert_eq!(binding_button(0, false, true, true, RIGHT), 1);
+        assert_eq!(binding_button(1, true, true, true, RIGHT), 2);
+        assert_eq!(binding_button(2, true, true, true, LEFT), 1);
     }
 
     #[test]
@@ -2654,9 +2754,23 @@ pub(super) mod tests {
         v.tab = 2;
         v.lines = vec![Line::Scene(t("bindings.scene.onfoot").into()), Line::Heading(t("bindings.category.movement").into())];
         for r in super::super::bindings::ROWS.iter().filter(|r| r.scene == "bindings.scene.onfoot") {
+            let slot_mode = r.supports_alternates();
+            let (primary, alternate, alternate_enabled) = if slot_mode {
+                r.slots_with(|i| crate::modules::gameinput::actions::binding_default(i).into())
+            } else {
+                (String::new(), String::new(), false)
+            };
+            let is_capturing = capturing && r.double_tap;
+            let value = if slot_mode {
+                format!("{}: {}  {}: {}", t("bindings.primary"), primary, t("bindings.alternate"), alternate)
+            } else if is_capturing {
+                String::new()
+            } else {
+                r.display_with(|i| if r.double_tap { "K".into() } else { crate::modules::gameinput::actions::binding_default(i).into() })
+            };
             v.lines.push(Line::Binding {
-                label: t(r.label).into(), value: if capturing && r.double_tap { String::new() } else { r.display_with(|i| if r.double_tap { "K".into() } else { crate::modules::gameinput::actions::binding_default(i).into() }) },
-                changed: r.double_tap, button: 0, capturing: capturing && r.double_tap,
+                label: t(r.label).into(), value, changed: r.double_tap, button: 0,
+                capturing: is_capturing, slot_mode, alternate_enabled,
             });
         }
         v.picked = 6;
@@ -2664,7 +2778,7 @@ pub(super) mod tests {
         v.help_title = t("bindings.action.sprint").into();
         v.help_text = format!("{} / {}", t("bindings.scene.onfoot"), t("bindings.category.movement"));
         v.options.clear();
-        v.notes = ["bindings.help.navigate", "bindings.help.change", "bindings.help.restore", "bindings.help.cancel", "bindings.help.sprint"]
+        v.notes = ["bindings.help.navigate", "bindings.help.change", "bindings.help.restore", "bindings.help.cancel", "bindings.help.clear", "bindings.help.sprint"]
             .map(|key| format!("\t{}", t(key))).to_vec();
         v.foot_note = capturing.then(|| t("bindings.listening").into());
         v.words.buttons[0] = (t("bindings.foot.rows").into(), 'U');

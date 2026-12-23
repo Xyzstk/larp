@@ -150,6 +150,8 @@ fn control_rows() -> Vec<ControlRow> {
 struct Rebind {
     control_idx: usize,
     grouped: bool,
+    /// Primary/Alternate slot for grouped Direct KBM bindings; None for legacy controls.
+    slot: Option<usize>,
     /// Wait for the Enter/A press that started rebinding to be released first.
     wait_release: bool,
 }
@@ -473,9 +475,14 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                     s.menu.note = Some(super::look::text("bindings.cancelled").into());
                 } else {
                     let name = mouse::vk_name(vk);
-                    s.menu.note = Some(match super::bindings::ROWS[rb.control_idx].apply(Some(&name)) {
+                    let row = &super::bindings::ROWS[rb.control_idx];
+                    let result = match rb.slot {
+                        Some(slot) => row.apply_slot(slot, &name),
+                        None => row.apply(Some(&name)),
+                    };
+                    s.menu.note = Some(match result {
                         Ok(_) => super::look::text("bindings.saved").into(),
-                        Err(error) => error,
+                        Err(error) => super::look::binding_error_note(error),
                     });
                 }
                 s.menu.repeat = None;
@@ -634,14 +641,18 @@ pub(super) fn close(s: &mut State) {
     overlay::hide();
 }
 
-pub(super) fn begin_binding(s: &mut State, row: usize) {
+pub(super) fn begin_binding(s: &mut State, row: usize, slot: Option<usize>) {
     mouse::set_capturing_action_rebind();
     s.menu.repeat = None;
-    s.menu.rebind = Some(Rebind { control_idx: row, grouped: true, wait_release: true });
+    s.menu.rebind = Some(Rebind { control_idx: row, grouped: true, slot, wait_release: true });
 }
 
 pub(super) fn capturing_binding(s: &State, row: usize) -> bool {
     s.menu.rebind.is_some_and(|r| r.grouped && r.control_idx == row)
+}
+
+pub(super) fn capturing_binding_slot(s: &State, row: usize) -> Option<usize> {
+    s.menu.rebind.filter(|r| r.grouped && r.control_idx == row).and_then(|r| r.slot)
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -972,6 +983,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                 s.menu.rebind = Some(Rebind {
                     control_idx,
                     grouped: false,
+                    slot: None,
                     wait_release: true,
                 });
                 s.menu.note = Some(larp_core::i18n::text("controls.note.press_key").to_owned());

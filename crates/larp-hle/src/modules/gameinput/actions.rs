@@ -3087,7 +3087,11 @@ mod tests {
         let binding = Binding { name: "input_attack".into(), sources: parse_sources("Mouse1, Z").unwrap() };
         assert_eq!(evaluate(&binding, &[], 1, 0.0, 0.0, 0), 1.0);
         let key = KeyState { virtual_key: b'Z', ..KeyState::default() };
+        // Both sources held, then each source released independently: either one
+        // continues to hold the same action until both are released.
+        assert_eq!(evaluate(&binding, &[key], 1, 0.0, 0.0, 0), 1.0);
         assert_eq!(evaluate(&binding, &[key], 0, 0.0, 0.0, 0), 1.0);
+        assert_eq!(evaluate(&binding, &[], 1, 0.0, 0.0, 0), 1.0);
         assert_eq!(evaluate(&binding, &[], 0, 0.0, 0.0, 0), 0.0);
         let mut hashes = vec![0; 52];
         hashes[51] = name_hash("input_attack");
