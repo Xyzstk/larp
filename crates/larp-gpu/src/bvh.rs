@@ -15,9 +15,20 @@
 //! or not at all (`apps/larp` `bvh_builder`); without them nothing builds the title's
 //! structures, and the builder's own programs never run (`crate::pipeline`, `of_builder`).
 
+use std::cell::RefCell;
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+// The packed-index header caps records at 0x1FFFF * 16 bytes (~2 MiB). Keep
+// the most recent record buffer per caller thread to avoid per-prebuild
+// allocation and zero-fill; thread exit releases the retained capacity.
+std::thread_local! {
+    static PACKED_INDEX_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "diagnostics")]
+static PACKED_INDEX_SCRATCH_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 /// Set once the four are in place (see [`hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -51,6 +62,24 @@ fn decode_packed_header(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((d0, d1))
 }
 
+/// Runs a packed-index read with a reusable per-thread record buffer.
+/// The backing vector only grows; the closure receives a slice limited to `len`.
+/// `None` means the buffer is already borrowed (reentrant call) or the thread-local is exiting.
+fn with_packed_index_scratch<T>(len: usize, read: impl FnOnce(&mut [u8]) -> T) -> Option<T> {
+    PACKED_INDEX_SCRATCH
+        .try_with(|scratch| {
+            let Ok(mut scratch) = scratch.try_borrow_mut() else {
+                return None;
+            };
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            Some(read(&mut scratch[..len]))
+        })
+        .ok()
+        .flatten()
+}
+
 /// The bytes of an index buffer in the console's packed format (DXGI
 /// format 53 in a geometry description), at `ib`, as the builder's
 /// triangle loaders read it (`ReloadTriangles.ll`, `LoadTriangles.ll`): a
@@ -72,12 +101,28 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
-    let mut records = vec![0u8; (blocks * 16) as usize];
+    let records_bytes = (blocks * 16) as usize;
+    if let Some(result) = with_packed_index_scratch(records_bytes, |records| {
+        if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, records) {
+            packed_indices_len(d0, d1, records)
+        } else {
+            // The records could not be read: the furthest placement falls back
+            // to the format's maximum.
+            packed_indices_len(d0, d1, &[])
+        }
+    }) {
+        return result;
+    }
+
+    // Reentrant calls or thread teardown can make the per-thread buffer
+    // unavailable. Preserve the old allocation path rather than panic through
+    // the title's system-call hook.
+    #[cfg(feature = "diagnostics")]
+    PACKED_INDEX_SCRATCH_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    let mut records = vec![0u8; records_bytes];
     if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
         packed_indices_len(d0, d1, &records)
     } else {
-        // The records could not be read: the furthest placement falls back
-        // to the format's maximum.
         packed_indices_len(d0, d1, &[])
     }
 }
@@ -353,6 +398,12 @@ pub(crate) fn walker_bound(hash: &str) {
 /// The frame line (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
+    let scratch_fallbacks = PACKED_INDEX_SCRATCH_FALLBACKS.swap(0, Ordering::Relaxed);
+    if scratch_fallbacks != 0 {
+        tracing::debug!(
+            "  ray tracing: {scratch_fallbacks} packed-index scratch fallbacks since the last report"
+        );
+    }
     let mut walks = std::mem::take(&mut *WALKS.lock().unwrap_or_else(|e| e.into_inner()));
     if !walks.is_empty() {
         walks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -438,6 +489,146 @@ mod tests {
         r[0..4].copy_from_slice(&x.to_le_bytes());
         r[4..8].copy_from_slice(&y.to_le_bytes());
         r
+    }
+
+    #[test]
+    fn packed_index_scratch_reuses_capacity_for_smaller_reads() {
+        const LARGE: usize = 64 * 1024;
+        const SMALL: usize = 16 * 1024;
+
+        assert_eq!(
+            super::with_packed_index_scratch(LARGE, |records| {
+                records.fill(0xA5);
+                records.len()
+            }),
+            Some(LARGE)
+        );
+        let (capacity, retained_len) = super::PACKED_INDEX_SCRATCH.with(|scratch| {
+            let scratch = scratch.borrow();
+            (scratch.capacity(), scratch.len())
+        });
+        assert_eq!(retained_len, LARGE);
+
+        assert_eq!(
+            super::with_packed_index_scratch(SMALL, |records| records.len()),
+            Some(SMALL)
+        );
+        let (capacity_after, retained_len_after) = super::PACKED_INDEX_SCRATCH.with(|scratch| {
+            let scratch = scratch.borrow();
+            (scratch.capacity(), scratch.len())
+        });
+        assert_eq!(capacity_after, capacity);
+        assert_eq!(retained_len_after, LARGE);
+        assert_eq!(
+            super::with_packed_index_scratch(LARGE, |records| records[SMALL]),
+            Some(0xA5)
+        );
+    }
+
+    #[test]
+    fn packed_index_scratch_busy_returns_without_panicking() {
+        super::PACKED_INDEX_SCRATCH.with(|scratch| {
+            let _borrow = scratch.borrow_mut();
+            assert!(super::with_packed_index_scratch(16, |_| ()).is_none());
+        });
+    }
+
+    /// Compares the old per-call allocation/zero-fill with the reusable buffer.
+    /// Run in release mode for a stable throughput comparison:
+    /// `cargo test -p larp-gpu --release --lib bvh::tests::packed_index_scratch_benchmark -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "focused allocation and throughput benchmark"]
+    fn packed_index_scratch_benchmark() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        const RECORD_BYTES: usize = 256 * 1024;
+        const ITERATIONS: usize = 1_000;
+        const ROUNDS: usize = 7;
+
+        let pattern = record(0, 0x1234);
+        let mut source = vec![0u8; RECORD_BYTES];
+        for chunk in source.chunks_exact_mut(16) {
+            chunk.copy_from_slice(&pattern);
+        }
+        let blocks = u32::try_from(RECORD_BYTES / 16).expect("benchmark record count fits u32");
+        let d1 = 1024u32;
+        assert_eq!(
+            super::with_packed_index_scratch(RECORD_BYTES, |buffer| {
+                buffer.copy_from_slice(&source)
+            }),
+            Some(())
+        );
+
+        let mut fresh_samples = [Duration::ZERO; ROUNDS];
+        let mut scratch_samples = [Duration::ZERO; ROUNDS];
+        let mut fresh_checksum = 0u64;
+        let mut scratch_checksum = 0u64;
+        for round in 0..ROUNDS {
+            let measure_fresh = || {
+                let start = Instant::now();
+                let mut checksum = 0u64;
+                for _ in 0..ITERATIONS {
+                    let mut records = vec![0u8; RECORD_BYTES];
+                    records.copy_from_slice(&source);
+                    checksum = checksum
+                        .wrapping_add(black_box(packed_indices_len(blocks, d1, &records)));
+                }
+                (start.elapsed(), checksum)
+            };
+            let measure_scratch = || {
+                let start = Instant::now();
+                let mut checksum = 0u64;
+                for _ in 0..ITERATIONS {
+                    let Some(value) = super::with_packed_index_scratch(RECORD_BYTES, |buffer| {
+                        buffer.copy_from_slice(&source);
+                        black_box(packed_indices_len(blocks, d1, buffer))
+                    }) else {
+                        panic!("scratch unavailable in isolated benchmark");
+                    };
+                    checksum = checksum.wrapping_add(value);
+                }
+                (start.elapsed(), checksum)
+            };
+
+            if round % 2 == 0 {
+                let (elapsed, checksum) = measure_fresh();
+                fresh_samples[round] = elapsed;
+                fresh_checksum = fresh_checksum.wrapping_add(checksum);
+                let (elapsed, checksum) = measure_scratch();
+                scratch_samples[round] = elapsed;
+                scratch_checksum = scratch_checksum.wrapping_add(checksum);
+            } else {
+                let (elapsed, checksum) = measure_scratch();
+                scratch_samples[round] = elapsed;
+                scratch_checksum = scratch_checksum.wrapping_add(checksum);
+                let (elapsed, checksum) = measure_fresh();
+                fresh_samples[round] = elapsed;
+                fresh_checksum = fresh_checksum.wrapping_add(checksum);
+            }
+        }
+
+        assert_eq!(fresh_checksum, scratch_checksum);
+        let mut fresh_sorted = fresh_samples;
+        fresh_sorted.sort_unstable();
+        let mut scratch_sorted = scratch_samples;
+        scratch_sorted.sort_unstable();
+        let fresh_min = fresh_sorted[0];
+        let fresh_median = fresh_sorted[ROUNDS / 2];
+        let fresh_max = fresh_sorted[ROUNDS - 1];
+        let scratch_min = scratch_sorted[0];
+        let scratch_median = scratch_sorted[ROUNDS / 2];
+        let scratch_max = scratch_sorted[ROUNDS - 1];
+        println!(
+            "packed-index scratch benchmark: {RECORD_BYTES} bytes, {ITERATIONS} iterations x {ROUNDS} alternating rounds; fresh median {:.2} ms [{:.2}, {:.2}], reused median {:.2} ms [{:.2}, {:.2}] ({:.2}x)",
+            fresh_median.as_secs_f64() * 1000.0,
+            fresh_min.as_secs_f64() * 1000.0,
+            fresh_max.as_secs_f64() * 1000.0,
+            scratch_median.as_secs_f64() * 1000.0,
+            scratch_min.as_secs_f64() * 1000.0,
+            scratch_max.as_secs_f64() * 1000.0,
+            fresh_median.as_secs_f64() / scratch_median.as_secs_f64()
+        );
     }
 
     /// A packed index buffer the old 4096-record cap handled correctly: every
