@@ -82,9 +82,13 @@ pub fn parse_rfc3339(s: &str) -> Option<f64> {
     }
     let mut frac = 0.0;
     if b.get(19) == Some(&b'.') {
-        let digits: String = s[20..].chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            frac = format!("0.{digits}").parse().unwrap_or(0.0);
+        let end = 20
+            + b[20..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+        if end > 20 {
+            frac = s[19..end].parse().unwrap_or(0.0);
         }
     }
     let days = days_from_civil(y as i64, mo, d);
@@ -141,6 +145,30 @@ pub fn size(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    /// Run with `cargo test --manifest-path apps/launcher/Cargo.toml --release --lib bench_parse_rfc3339_fractional -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual microbenchmark"]
+    fn bench_parse_rfc3339_fractional() {
+        let line = "2026-12-21T05:29:44.932527Z  INFO larp_gpu::host: 58.0 fps, 17.2 ms/frame, 2400 draws/frame";
+        for sample in 0..5 {
+            let start = Instant::now();
+            let mut sum = 0.0;
+            for _ in 0..500_000 {
+                sum += black_box(parse_rfc3339(black_box(line)).unwrap());
+            }
+            let elapsed = start.elapsed();
+            black_box(sum);
+            eprintln!(
+                "sample={} ns_per_parse={:.1} total_ms={:.3}",
+                sample + 1,
+                elapsed.as_nanos() as f64 / 500_000.0,
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+    }
 
     #[test]
     fn formats_and_parses_dates() {
@@ -151,6 +179,24 @@ mod tests {
         assert!((t - 1_797_225_583.5).abs() < 1e-6);
         assert!(parse_rfc3339("larp           build").is_none());
         assert!(parse_rfc3339("2026-13-01T00:00:00Z").is_none());
+    }
+
+    #[test]
+    fn parses_fractional_seconds_with_log_suffix() {
+        let prefix = "2026-12-14T05:19:43.";
+        for (digits, expected) in [
+            ("500000", 1_797_225_583.5),
+            ("932527", 1_797_225_583.932527),
+            ("000001", 1_797_225_583.000001),
+        ] {
+            let line = format!("{prefix}{digits}Z  INFO");
+            assert_eq!(parse_rfc3339(&line), Some(expected), "{digits}");
+        }
+        assert_eq!(
+            parse_rfc3339(&format!("{prefix}Z")),
+            Some(1_797_225_583.0),
+            "a decimal point without digits keeps the zero fraction"
+        );
     }
 
     #[test]
