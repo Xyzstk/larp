@@ -1233,9 +1233,7 @@ struct Built {
     prior: bool,
     layout: u64,
     records: Vec<Option<[u64; 4]>>,
-    /// The entries and the bytes' slots of the list before, while a build
-    /// reads them (kept for their room).
-    before: Vec<u32>,
+    /// The bytes' slots of the list before, while a build reads them (kept for their room).
     before_bytes: Vec<TableSlot>,
     /// During the bind that built the list from the list before: the
     /// entries the build found anew, a bit by the entry's slot of the table
@@ -1328,7 +1326,6 @@ impl Built {
         reuse_built_vec(&mut self.words);
         reuse_built_vec(&mut self.bytes);
         reuse_built_vec(&mut self.records);
-        reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
     }
@@ -1340,7 +1337,6 @@ impl Built {
             .saturating_add(retained_vec_payload_bytes(&self.words))
             .saturating_add(retained_vec_payload_bytes(&self.bytes))
             .saturating_add(retained_vec_payload_bytes(&self.records))
-            .saturating_add(retained_vec_payload_bytes(&self.before))
             .saturating_add(retained_vec_payload_bytes(&self.before_bytes))
             .saturating_add(retained_vec_payload_bytes(&self.found))
     }
@@ -4379,40 +4375,65 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
     first..new.len() - tail
 }
 #[cfg(test)]
-mod names_the_same_tests {
-    use super::{OWED, names_the_same, sized_for};
-    use crate::tablefill::{CBV, CLASS_SHIFT, SRV, UAV};
+mod name_again_tests {
+    use super::{OWED, SHAPE, name_again, sized_for, whole};
+    use crate::tablefill::{self, CBV, CLASS_SHIFT, Described, SRV, UAV};
 
     fn entry(k: u32, class: u32) -> u32 {
         k | class << CLASS_SHIFT
     }
 
-    #[test]
-    fn the_same_entries_with_a_record_each_carry() {
-        let now = [entry(0, SRV), entry(1, SRV), entry(4, UAV), entry(7, CBV)];
-        // (The list before keeps its entries' other bits: they are not the shape.)
-        let before =
-            [entry(0, SRV) | OWED, entry(1, SRV), entry(4, UAV) | 1 << 30, entry(7, CBV)];
-        assert!(names_the_same(&now, &before, 4));
-        assert!(names_the_same(&[], &[], 0));
+    fn named(now: &[u32], before: &[u32]) -> (bool, Vec<u32>) {
+        let mut entries = before.to_vec();
+        let same = name_again(&mut entries, now.iter().copied(), now.len());
+        (same, entries)
     }
 
     #[test]
-    fn another_index_class_or_length_does_not_carry() {
-        let now = [entry(0, SRV), entry(1, SRV)];
-        assert!(!names_the_same(&now, &[entry(0, SRV), entry(2, SRV)], 2));
-        assert!(!names_the_same(&now, &[entry(0, SRV), entry(1, UAV)], 2));
-        assert!(!names_the_same(&now, &[entry(0, SRV)], 2));
+    fn the_same_entries_keep_what_the_walks_found() {
+        let now = [entry(0, SRV), entry(1, SRV), entry(4, UAV), entry(7, CBV)];
+        // (The list before keeps its entries' other bits: they are not the shape.)
+        let before = [
+            entry(0, SRV) | OWED,
+            entry(1, SRV),
+            entry(4, UAV) | 1 << 30,
+            entry(7, CBV),
+        ];
+        assert_eq!(named(&now, &before), (true, before.to_vec()));
+        assert_eq!(named(&[], &[]), (true, vec![]));
+    }
+
+    /// Whatever differs, the entries are those of the layout now, with
+    /// nothing of the walks of the list before.
+    #[test]
+    fn another_index_class_or_length_is_named_anew() {
+        let now = [entry(0, SRV), entry(1, SRV), entry(2, CBV)];
+        let marked = |k, class| entry(k, class) | OWED | 1 << 30 | 1 << 27;
+        for before in [
+            vec![marked(0, SRV), marked(3, SRV), marked(2, CBV)],
+            vec![marked(0, SRV), marked(1, UAV), marked(2, CBV)],
+            vec![marked(0, SRV), marked(1, SRV)],
+            vec![
+                marked(0, SRV),
+                marked(1, SRV),
+                marked(2, CBV),
+                marked(3, CBV),
+            ],
+            vec![],
+        ] {
+            assert_eq!(named(&now, &before), (false, now.to_vec()), "{before:x?}");
+        }
+        assert_eq!(named(&[], &[marked(0, SRV)]), (false, vec![]));
     }
 
     /// Issue 3844: seven entries and seven before them, with six records,
     /// was built from the list before and wrote a seventh record.
     #[test]
     fn a_list_before_short_of_records_does_not_carry() {
-        let now: Vec<u32> = (0..7).map(|k| entry(k, SRV)).collect();
-        assert!(!names_the_same(&now, &now, 6));
-        assert!(!names_the_same(&now, &now, 8));
-        assert!(names_the_same(&now, &now, 7));
+        assert!(!whole(7, 7, 6, 7, 7));
+        assert!(!whole(7, 7, 8, 7, 7));
+        assert!(!whole(7, 7, 7, 6, 7));
+        assert!(whole(7, 7, 7, 7, 7));
     }
 
     /// The words and the places are read and written by an entry's index
@@ -4426,6 +4447,239 @@ mod names_the_same_tests {
         assert!(!sized_for(7, 8, 8));
         assert!(!sized_for(7, 7, 6));
         assert!(!sized_for(0, 0, 0));
+    }
+
+    // Build the transient layout byte format consumed by tablefill::iter.
+    fn synthetic_layout(entries: usize, changed: Option<usize>) -> Vec<u8> {
+        assert!((1..=765).contains(&entries));
+        let mut layout = vec![0; 24 + entries * std::mem::size_of::<u32>()];
+        layout[8..10].copy_from_slice(&1024u16.to_le_bytes());
+        let srv = entries.min(u8::MAX as usize);
+        let uav = (entries - srv).min(u8::MAX as usize);
+        let cbv = entries - srv - uav;
+        layout[11] = srv as u8;
+        layout[13] = uav as u8;
+        layout[15] = cbv as u8;
+        for (i, word) in layout[24..].chunks_exact_mut(4).enumerate() {
+            let slot = if Some(i) == changed { 1023 } else { i as u32 };
+            word.copy_from_slice(&(slot << 16).to_le_bytes());
+        }
+        layout
+    }
+
+    fn described(layout: &[u8]) -> Described {
+        Described::Transient(layout.as_ptr() as usize as u64)
+    }
+
+    fn old_names_the_same(entries: &[u32], before: &[u32]) -> bool {
+        entries.len() == before.len()
+            && entries
+                .iter()
+                .zip(before)
+                .all(|(e, old)| (e ^ old) & SHAPE == 0)
+    }
+
+    // Mirrors the former swap, materialize, and second-pass comparison.
+    fn old_build(
+        entries: &mut Vec<u32>,
+        before: &mut Vec<u32>,
+        described: Described,
+        records: usize,
+    ) -> bool {
+        std::mem::swap(entries, before);
+        entries.clear();
+        let count = tablefill::entries(described, entries).expect("synthetic descriptor layout");
+        std::hint::black_box(count);
+        old_names_the_same(entries, before)
+            && whole(
+                count,
+                entries.len(),
+                records,
+                count.max(1) as usize,
+                count.max(1) as usize,
+            )
+    }
+
+    // Runs the production streaming iterator and name comparison.
+    fn new_build(entries: &mut Vec<u32>, described: Described, records: usize) -> bool {
+        let (count, layout) = tablefill::iter(described).expect("synthetic descriptor layout");
+        let most = layout.remaining_upper_bound();
+        std::hint::black_box(count);
+        name_again(entries, layout, most)
+            && whole(
+                count,
+                entries.len(),
+                records,
+                count.max(1) as usize,
+                count.max(1) as usize,
+            )
+    }
+
+    fn reset_old(entries: &mut Vec<u32>, before: &mut Vec<u32>, described: Described) {
+        entries.clear();
+        tablefill::entries(described, entries).expect("synthetic descriptor layout");
+        before.clear();
+    }
+
+    fn reset_new(entries: &mut Vec<u32>, described: Described) {
+        entries.clear();
+        tablefill::entries(described, entries).expect("synthetic descriptor layout");
+    }
+
+    fn time_old(
+        entries: &mut Vec<u32>,
+        before: &mut Vec<u32>,
+        a: Described,
+        b: Described,
+        records: usize,
+        changed: bool,
+        iterations: usize,
+    ) -> (f64, usize) {
+        let start = std::time::Instant::now();
+        let mut same = 0;
+        for i in 0..iterations {
+            let layout = if changed && i % 2 == 0 { b } else { a };
+            same += usize::from(old_build(entries, before, layout, records));
+        }
+        std::hint::black_box(same);
+        (start.elapsed().as_nanos() as f64 / iterations as f64, same)
+    }
+
+    fn time_new(
+        entries: &mut Vec<u32>,
+        a: Described,
+        b: Described,
+        records: usize,
+        changed: bool,
+        iterations: usize,
+    ) -> (f64, usize) {
+        let start = std::time::Instant::now();
+        let mut same = 0;
+        for i in 0..iterations {
+            let layout = if changed && i % 2 == 0 { b } else { a };
+            same += usize::from(new_build(entries, layout, records));
+        }
+        std::hint::black_box(same);
+        (start.elapsed().as_nanos() as f64 / iterations as f64, same)
+    }
+
+    fn median(samples: &mut [f64]) -> f64 {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[samples.len() / 2]
+    }
+
+    /// Compares materialize/compare plus `whole` with streaming name matching plus the same guard.
+    /// Run with cargo test --release -p larp-gpu --lib draw::name_again_tests::descriptor_layout_name_check_benchmark -- --ignored --nocapture.
+    /// Retained bytes include Vec headers and capacity payload; capacity growth excludes allocator metadata.
+    #[test]
+    #[ignore = "manual descriptor-layout hot-path benchmark"]
+    fn descriptor_layout_name_check_benchmark() {
+        const SAMPLES: usize = 5;
+        const ITERATIONS: usize = 5_000;
+        println!(
+            "warmup_builds=2, samples={SAMPLES}, iterations_per_sample={ITERATIONS}; retained includes Vec headers; capacity growth excludes allocator metadata"
+        );
+        println!(
+            "entries,mode,old_ns_per_build,old_Mentries_per_s,new_ns_per_build,new_Mentries_per_s,old_retained_vec_bytes,new_retained_vec_bytes,old_warmup_capacity_growth_bytes_over_2_builds,new_warmup_capacity_growth_bytes_over_2_builds,old_steady_capacity_growth_bytes_per_build,new_steady_capacity_growth_bytes_per_build"
+        );
+
+        for count in [16, 64, 256, 512, 765] {
+            let layout_a = synthetic_layout(count, None);
+            let layout_b = synthetic_layout(count, Some(count - 1));
+            let a = described(&layout_a);
+            let b = described(&layout_b);
+
+            let mut old_entries = Vec::new();
+            let mut old_before = Vec::new();
+            tablefill::entries(a, &mut old_entries).expect("initial old layout");
+            let mut new_entries = Vec::new();
+            tablefill::entries(a, &mut new_entries).expect("initial new layout");
+
+            let old_initial_capacity = old_entries.capacity() + old_before.capacity();
+            let new_initial_capacity = new_entries.capacity();
+            for i in 0..2 {
+                let next = if i % 2 == 0 { b } else { a };
+                std::hint::black_box(old_build(&mut old_entries, &mut old_before, next, count));
+                std::hint::black_box(new_build(&mut new_entries, next, count));
+            }
+
+            let old_capacity = old_entries.capacity() + old_before.capacity();
+            let new_capacity = new_entries.capacity();
+            let old_warmup_growth =
+                (old_capacity - old_initial_capacity) * std::mem::size_of::<u32>();
+            let new_warmup_growth =
+                (new_capacity - new_initial_capacity) * std::mem::size_of::<u32>();
+            let old_retained =
+                2 * std::mem::size_of::<Vec<u32>>() + old_capacity * std::mem::size_of::<u32>();
+            let new_retained =
+                std::mem::size_of::<Vec<u32>>() + new_capacity * std::mem::size_of::<u32>();
+
+            for (changed, mode) in [(false, "stable"), (true, "late-change")] {
+                let mut old_samples = Vec::with_capacity(SAMPLES);
+                let mut new_samples = Vec::with_capacity(SAMPLES);
+                let old_capacity_before = old_entries.capacity() + old_before.capacity();
+                let new_capacity_before = new_entries.capacity();
+
+                for sample in 0..SAMPLES {
+                    if sample % 2 == 0 {
+                        reset_old(&mut old_entries, &mut old_before, a);
+                        let (ns, same) = time_old(
+                            &mut old_entries,
+                            &mut old_before,
+                            a,
+                            b,
+                            count,
+                            changed,
+                            ITERATIONS,
+                        );
+                        assert_eq!(same, if changed { 0 } else { ITERATIONS });
+                        old_samples.push(ns);
+
+                        reset_new(&mut new_entries, a);
+                        let (ns, same) =
+                            time_new(&mut new_entries, a, b, count, changed, ITERATIONS);
+                        assert_eq!(same, if changed { 0 } else { ITERATIONS });
+                        new_samples.push(ns);
+                    } else {
+                        reset_new(&mut new_entries, a);
+                        let (ns, same) =
+                            time_new(&mut new_entries, a, b, count, changed, ITERATIONS);
+                        assert_eq!(same, if changed { 0 } else { ITERATIONS });
+                        new_samples.push(ns);
+
+                        reset_old(&mut old_entries, &mut old_before, a);
+                        let (ns, same) = time_old(
+                            &mut old_entries,
+                            &mut old_before,
+                            a,
+                            b,
+                            count,
+                            changed,
+                            ITERATIONS,
+                        );
+                        assert_eq!(same, if changed { 0 } else { ITERATIONS });
+                        old_samples.push(ns);
+                    }
+                }
+
+                let old_steady_growth = (old_entries.capacity() + old_before.capacity()
+                    - old_capacity_before)
+                    * std::mem::size_of::<u32>();
+                let new_steady_growth =
+                    (new_entries.capacity() - new_capacity_before) * std::mem::size_of::<u32>();
+                let builds = (SAMPLES * ITERATIONS) as f64;
+                let old_ns = median(&mut old_samples);
+                let new_ns = median(&mut new_samples);
+                let old_rate = count as f64 * 1_000.0 / old_ns;
+                let new_rate = count as f64 * 1_000.0 / new_ns;
+
+                println!(
+                    "{count},{mode},{old_ns:.1},{old_rate:.3},{new_ns:.1},{new_rate:.3},{old_retained},{new_retained},{old_warmup_growth},{new_warmup_growth},{:.3},{:.3}",
+                    old_steady_growth as f64 / builds,
+                    new_steady_growth as f64 / builds,
+                );
+            }
+        }
     }
 }
 
@@ -4574,16 +4828,40 @@ fn rects_scratch_len(rects: u64, factor: u64, stride: u64) -> Option<u64> {
     rects.checked_mul(factor)?.checked_mul(stride)
 }
 
-/// Whether a list can be built from the list before it ([`State::stand`]):
-/// the layout, read now, names the same entries in the same order (each
-/// its index and class), and the list before holds a record for each. The
-/// last is the list's own invariant, and a list that breaks it is built
-/// whole: a build from it would read and write records it does not have.
-fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
-    const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
-    entries.len() == before.len()
-        && records == entries.len()
-        && entries.iter().zip(before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+/// The bits of a list's entry its table's layout gives: its index and class.
+const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+
+/// Makes `entries`, those of the list before with what its walks found, the
+/// entries `layout` names now (`most` at most). True where they are the same
+/// ones in the same order: only then can a list be built from the list before
+/// ([`State::stand`]), and only then do they keep what the walks found.
+fn name_again(entries: &mut Vec<u32>, mut layout: impl Iterator<Item = u32>, most: usize) -> bool {
+    let mut at = 0;
+    let other = loop {
+        match layout.next() {
+            Some(e) if entries.get(at).is_some_and(|old| (e ^ old) & SHAPE == 0) => at += 1,
+            e => break e,
+        }
+    };
+    if other.is_none() && at == entries.len() {
+        return true;
+    }
+    entries.truncate(at);
+    entries.iter_mut().for_each(|e| *e &= SHAPE);
+    if let Some(e) = other {
+        entries.reserve(most.saturating_sub(at));
+        entries.push(e);
+        entries.extend(layout);
+    }
+    false
+}
+
+/// Whether the list before holds a record for each of its entries, and words
+/// and places for a table of `count` slots ([`sized_for`]). That is the
+/// list's own invariant, and a list that breaks it is built whole: a build
+/// from it would read and write records it does not have.
+fn whole(count: u32, entries: usize, records: usize, words: usize, at: usize) -> bool {
+    records == entries && sized_for(count, words, at)
 }
 
 /// Whether the words of the list before, and the places of their entries,
@@ -8522,17 +8800,22 @@ impl State {
                 && built.counts.moved == now.moved;
             built.made = false;
             if from_before {
-                std::mem::swap(&mut built.entries, &mut built.before);
                 std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             }
-            built.entries.clear();
             built.bytes.clear();
-            let count = tablefill::entries(described, &mut built.entries)?;
-            if from_before
-                && built.entries.len() == built.before.len()
-                && (built.records.len() != built.entries.len()
-                    || !sized_for(count, built.words.len(), built.at.len()))
-            {
+            let (count, layout_iter) = tablefill::iter(described)?;
+            let same_layout = if from_before && count == built.count {
+                let most = layout_iter.remaining_upper_bound();
+                name_again(&mut built.entries, layout_iter, most)
+            } else {
+                built.entries.clear();
+                built.entries.reserve(layout_iter.remaining_upper_bound());
+                built.entries.extend(layout_iter);
+                false
+            };
+            let from_before = same_layout
+                && whole(count, built.entries.len(), built.records.len(), built.words.len(), built.at.len());
+            if same_layout && !from_before {
                 // (Issue 3844: such a build wrote a record past the end.)
                 once!(
                     entries = built.entries.len(),
@@ -8542,11 +8825,8 @@ impl State {
                     count,
                     "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
                 );
+                built.entries.iter_mut().for_each(|e| *e &= SHAPE);
             }
-            let from_before = from_before
-                && count == built.count
-                && names_the_same(&built.entries, &built.before, built.records.len())
-                && sized_for(count, built.words.len(), built.at.len());
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -8579,7 +8859,7 @@ impl State {
                     // The entry of the list before, if its word was found from
                     // this very record; and whether its word names bytes by
                     // their place (the slots of those are in the entries' order).
-                    let before = (record.is_some() && built.records[i] == record).then(|| built.before[i]);
+                    let before = (record.is_some() && built.records[i] == record).then_some(e);
                     // Carried: a staged view's slot or the null slot, bytes'
                     // place, the place of constants the card reads in place.
                     let carries = |old: u32| match Own::of(old) {

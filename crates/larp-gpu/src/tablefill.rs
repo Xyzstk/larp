@@ -113,50 +113,51 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
-/// The size in slots of the table `described` describes, with its entries
-/// put into `out` (each its index in the table, its class at
-/// [`CLASS_SHIFT`]), read from its layout now. None for no description or
-/// no layout. An entry at or past the table's size is left out (said once).
-pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
-    let (layout, persistent) = match described {
-        Described::None => return None,
-        Described::Transient(layout) => (layout, false),
-        Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
-    };
-    entries_in_layout(layout, persistent, out)
+/// Streaming iterator over a descriptor layout's `(slot | class << CLASS_SHIFT)`
+/// entries, avoiding an intermediate `Vec<u32>` when verifying against a prior
+/// built list in `crate::draw`.
+pub(crate) struct LayoutEntries {
+    layout: u64,
+    count: u32,
+    runs: [(u32, u32); 3],
+    run: usize,
+    rem: u32,
+    at: u64,
 }
 
-fn entries_in_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> Option<u32> {
-    if layout == 0 {
-        return None;
+impl LayoutEntries {
+    pub(crate) fn remaining_upper_bound(&self) -> usize {
+        let mut total = self.rem as usize;
+        for &(_, n) in &self.runs[self.run..] {
+            total += n as usize;
+        }
+        total
     }
-    let byte = |at: u64| -> u32 {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
-    };
-    // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
-    // The runs as the title's code that fills such a table reads them.
-    let runs = if persistent {
-        [
-            (SRV, byte(10) + byte(11)),
-            (UAV, byte(12) + byte(13)),
-            (CBV, byte(15)),
-        ]
-    } else {
-        [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
-    };
-    let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
-    for (class, n) in runs {
-        for _ in 0..n {
-            // SAFETY: as above, the layout's words.
-            let word = unsafe { (at as *const u32).read_unaligned() };
-            at += 4;
+}
+
+impl Iterator for LayoutEntries {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        loop {
+            while self.rem == 0 {
+                if self.run >= self.runs.len() {
+                    return None;
+                }
+                self.rem = self.runs[self.run].1;
+                self.run += 1;
+            }
+            let class = self.runs[self.run - 1].0;
+            self.rem -= 1;
+            // SAFETY: layout pointer came from `Described` (title data live for
+            // the program or persistent table object).
+            let word = unsafe { (self.at as *const u32).read_unaligned() };
+            self.at += 4;
             let k = word >> 16 & 0x3FF;
-            if k >= count {
+            if k >= self.count {
                 static ONCE: std::sync::Once = std::sync::Once::new();
+                let layout = self.layout;
+                let count = self.count;
                 ONCE.call_once(|| {
                     tracing::warn!(
                         layout = format_args!("{layout:#x}"),
@@ -167,9 +168,67 @@ fn entries_in_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> Optio
                 });
                 continue;
             }
-            out.push(k | class << CLASS_SHIFT);
+            return Some(k | class << CLASS_SHIFT);
         }
     }
+}
+
+fn iter_in_layout(layout: u64, persistent: bool) -> Option<(u32, LayoutEntries)> {
+    if layout == 0 {
+        return None;
+    }
+    let byte = |at: u64| -> u32 {
+        // SAFETY: a layout the title's fill or table object names, title
+        // data that lives as long as the program or the object using it.
+        u32::from(unsafe { ((layout + at) as *const u8).read() })
+    };
+    // SAFETY: as above, its slot count.
+    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+    let runs = if persistent {
+        [
+            (SRV, byte(10) + byte(11)),
+            (UAV, byte(12) + byte(13)),
+            (CBV, byte(15)),
+        ]
+    } else {
+        [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
+    };
+    Some((
+        count,
+        LayoutEntries {
+            layout,
+            count,
+            runs,
+            run: 0,
+            rem: 0,
+            at: layout + 24,
+        },
+    ))
+}
+
+/// Returns `(slot_count, LayoutEntries)` for `described` without allocating.
+pub(crate) fn iter(described: Described) -> Option<(u32, LayoutEntries)> {
+    let (layout, persistent) = match described {
+        Described::None => return None,
+        Described::Transient(layout) => (layout, false),
+        Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
+    };
+    iter_in_layout(layout, persistent)
+}
+
+#[cfg(test)]
+pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+    let (count, it) = iter(described)?;
+    out.reserve(it.remaining_upper_bound());
+    out.extend(it);
+    Some(count)
+}
+
+#[cfg(test)]
+fn entries_in_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> Option<u32> {
+    let (count, it) = iter_in_layout(layout, persistent)?;
+    out.reserve(it.remaining_upper_bound());
+    out.extend(it);
     Some(count)
 }
 
