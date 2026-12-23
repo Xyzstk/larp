@@ -14,6 +14,9 @@
 mod pcm;
 mod tables;
 
+#[cfg(all(test, target_arch = "x86_64", not(target_feature = "avx2")))]
+mod imdct_dispatch_tests;
+
 use std::sync::OnceLock;
 
 use tables::*;
@@ -875,7 +878,28 @@ impl Rotations {
 
     /// The butterfly stages of an in-place radix-2 forward DFT
     /// (`exp(-2πi nk/N)`) on points already in bit-reversed order.
+    #[inline(always)]
     fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: detection checks hardware and OS vector state. The same
+            // Rust stages, twiddles and separate mul/add operations are used.
+            return unsafe { self.butterflies_avx2(re, im) };
+        }
+        self.butterflies_portable(re, im)
+    }
+
+    // Only the portable x64 binary needs a second copy. V3 and non-x86
+    // targets compile the existing routine directly, without runtime dispatch.
+    // AVX2 here deliberately does not enable FMA or change rounding.
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn butterflies_avx2(&self, re: &mut [f64], im: &mut [f64]) {
+        self.butterflies_portable(re, im);
+    }
+
+    #[cfg_attr(all(target_arch = "x86_64", not(target_feature = "avx2")), inline(always))]
+    fn butterflies_portable(&self, re: &mut [f64], im: &mut [f64]) {
         let m = re.len().min(im.len());
         if m < 2 {
             return;
