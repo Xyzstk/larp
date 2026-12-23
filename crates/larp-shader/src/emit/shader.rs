@@ -303,6 +303,10 @@ pub fn set_view_heap_limit(null_slot: u32) {
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    #[cfg(test)]
+    if let Some((heap, _)) = TEST_VIEW_LIMITS.get() {
+        return heap;
+    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -315,6 +319,14 @@ static TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// See [`TITLE_LIMIT`].
 pub fn set_view_title_limit(null_slot: u32) {
     TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`VIEW_LIMIT`] and [`TITLE_LIMIT`] for the translations of this thread only: tests run
+    /// side by side, and a limit set for the process would change what the others translate.
+    pub(super) static TEST_VIEW_LIMITS: std::cell::Cell<Option<(u32, u32)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether a translated function returns from one block only
@@ -334,6 +346,10 @@ pub fn single_return() -> bool {
 
 /// See [`TITLE_LIMIT`].
 pub fn view_title_limit() -> u32 {
+    #[cfg(test)]
+    if let Some((_, title)) = TEST_VIEW_LIMITS.get() {
+        return title;
+    }
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -843,7 +859,7 @@ impl Shader {
             index
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        let limit = view_heap_limit();
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);

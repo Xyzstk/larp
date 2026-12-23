@@ -3445,11 +3445,7 @@ mod let_go_tests {
             front
         });
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while recording.handed.load(Acquire) == 0 {
-            assert!(std::time::Instant::now() < deadline, "deferred prefix is handed over");
-            std::thread::yield_now();
-        }
+        wait_until_queued(&recording, "deferred prefix is handed over");
         {
             let mut inner = held(&recording.inner);
             assert_eq!(inner.back, 0);

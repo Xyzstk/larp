@@ -599,7 +599,6 @@ pub(super) mod gpu {
             impl FnOnce(&lower::Lowered),
         ),
     ) -> HostShader {
-        let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let native = cs_native(body, heap, compute, wave64, extra_view, lds_bytes);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
@@ -725,10 +724,6 @@ pub(super) mod gpu {
     /// Held by the loop-exit GPU tests (`loop_exit_tests.rs`) while they dispatch: two of
     /// them at once on WARP have hung or crashed the test process in cool_fox's runs.
     pub(in crate::emit) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Serializes tests that temporarily modify global `VIEW_LIMIT` / `TITLE_LIMIT`
-    /// against concurrent shader-lowering tests in this module.
-    static VIEW_LIMIT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
@@ -3152,7 +3147,6 @@ pub(super) mod gpu {
                 assert_eq!(&native.code[12..16], &clobber_v1);
                 native.code.drain(12..16);
             }
-            let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
             let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
             let st = structure::structure(&p).expect("structure");
             let res = resource::track(&p, &native.layout, native.stage, Some(&st))
@@ -6869,7 +6863,6 @@ pub(super) mod gpu {
             })
         };
 
-        let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         // Constant small offset (16 <= 0xffc0, soffset = NULL = 125):
         // omits BOTH `shifted()` wrap check AND `UMin(0x7fff_ffc0)` on the SRV load!
         let (small, small_ops) = lower_with_soffset(125);
@@ -7091,22 +7084,20 @@ pub(super) mod gpu {
 
     #[test]
     fn p3c1_table_raw_views_take_the_t253_shift_not_the_packed_bits() {
-        struct ResetLimits(u32, u32);
+        use super::super::shader::TEST_VIEW_LIMITS;
+
+        /// Puts the limits of this thread back, a failed assertion included.
+        struct ResetLimits(Option<(u32, u32)>);
         impl Drop for ResetLimits {
             fn drop(&mut self) {
-                super::super::set_view_heap_limit(self.0);
-                super::super::set_view_title_limit(self.1);
+                TEST_VIEW_LIMITS.set(self.0);
             }
         }
 
         let _gpu_lock = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _limit_write = VIEW_LIMIT_LOCK.write().unwrap_or_else(|e| e.into_inner());
-        let _reset = ResetLimits(
-            super::super::view_heap_limit(),
-            super::super::view_title_limit(),
-        );
+        let _reset = ResetLimits(TEST_VIEW_LIMITS.get());
 
         let lower_program = |native: &NativeProgram| -> (HostShader, Vec<String>) {
             let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -7215,8 +7206,7 @@ pub(super) mod gpu {
 
         // At VIEW_LIMIT = 0: no heap-index UMin. A table word's shift is its
         // slot's t253 dword (the bits packed into the word can be stale).
-        super::super::set_view_heap_limit(0);
-        super::super::set_view_title_limit(0);
+        TEST_VIEW_LIMITS.set(Some((0, 0)));
         let (pure_nolim, nolim_ops) = lower_program(&pure_native);
         assert!(
             pure_nolim.root_srvs.contains(&super::super::SLOT_SHIFTS),
@@ -7229,8 +7219,10 @@ pub(super) mod gpu {
         // both list words clamp to the null slot, UMin(15): the raw SRV's
         // (`props == (11, 0)`, pure table) as well as the raw UAV's. A list word is read
         // at an offset the title computes, so neither is known to be in the heap.
-        super::super::set_view_heap_limit(15);
-        super::super::set_view_title_limit(13);
+        TEST_VIEW_LIMITS.set(Some((15, 13)));
+        // Tests on other threads translate with the limits they had.
+        let elsewhere = std::thread::spawn(|| (super::super::view_heap_limit(), super::super::view_title_limit()));
+        assert_eq!(elsewhere.join().expect("the other thread"), (0, 0));
         let (pure_shader, lim_ops) = lower_program(&pure_native);
         assert!(
             pure_shader.root_srvs.contains(&super::super::SLOT_SHIFTS),
@@ -8537,7 +8529,6 @@ pub(super) mod gpu {
                 _ => 0,
             }
         }
-        let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let (native, p, st, io, res) = build_lane_phi_ir(0x81, false);
         let expected_lane_phis = res
             .descriptors
@@ -8576,7 +8567,6 @@ pub(super) mod gpu {
     /// dword 0, and iteration 1 loads through heap byte offset `s3` (latch
     /// back-edge) into output dword 1.
     fn build_loop_header_phi_cs(load_op: u8) -> HostShader {
-        let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let mut words = vec![
             s_mov_b32(5, 0x80),
             s_mov_b32(7, 0x80),
@@ -8891,7 +8881,6 @@ pub(super) mod gpu {
     }
 
     fn build_lane_phi_cs(load_op: u8, wave64: bool) -> HostShader {
-        let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let (native, p, st, io, res) = build_lane_phi_ir(load_op, wave64);
         let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
         let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
@@ -9147,7 +9136,6 @@ pub(super) mod gpu {
     }
 
     fn build_mixed_heap_table_scalar_cs(load_op: u8, use_phi: bool, table_first: bool) -> HostShader {
-        let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let table_load = |dst: u8| -> [u32; 2] {
             let mut w = s_load_dwordx4(dst, 4);
             w[1] |= 32;
@@ -9249,7 +9237,6 @@ pub(super) mod gpu {
     }
 
     fn build_mixed_lane_phi_cs(load_op: u8, wave64: bool, heap_on_even: bool) -> HostShader {
-        let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let s_mov_mask = |dst: u8, src: u8| -> u32 {
             let op = if wave64 { 0x04 } else { 0x03 };
             0xBE80_0000 | u32::from(dst) << 16 | op << 8 | u32::from(src)

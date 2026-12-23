@@ -3582,6 +3582,44 @@ impl FreedSlots {
     }
 }
 
+/// The condvar of a [`FreeSignal`]. Tests count its notifications here: a waiter can wake and
+/// go back to its wait while its guard stays alive.
+struct SignalCondvar {
+    inner: Condvar,
+    #[cfg(test)]
+    notifications: AtomicUsize,
+}
+
+impl SignalCondvar {
+    const fn new() -> Self {
+        Self {
+            inner: Condvar::new(),
+            #[cfg(test)]
+            notifications: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn notify_all(&self) {
+        #[cfg(test)]
+        self.notifications.fetch_add(1, Relaxed);
+        self.inner.notify_all();
+    }
+
+    #[cfg(test)]
+    fn notifications(&self) -> usize {
+        self.notifications.load(Relaxed)
+    }
+}
+
+impl std::ops::Deref for SignalCondvar {
+    type Target = Condvar;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
 /// Generation and condvar family woken by [`free_map`] after releasing the
 /// title's pager lock. Keeping separate signals for budget headroom and
 /// per-class/per-run small-page slot availability stops unrelated slot churn
@@ -3589,7 +3627,7 @@ impl FreedSlots {
 struct FreeSignal<const N: usize> {
     generations: [AtomicU64; N],
     waiters: [AtomicUsize; N],
-    wait: (Mutex<u64>, Condvar),
+    wait: (Mutex<u64>, SignalCondvar),
 }
 
 impl<const N: usize> FreeSignal<N> {
@@ -3597,12 +3635,17 @@ impl<const N: usize> FreeSignal<N> {
         Self {
             generations: [const { AtomicU64::new(0) }; N],
             waiters: [const { AtomicUsize::new(0) }; N],
-            wait: (Mutex::new(0), Condvar::new()),
+            wait: (Mutex::new(0), SignalCondvar::new()),
         }
     }
 
     fn epoch(&self, idx: usize) -> u64 {
         self.generations[idx].load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn wake_count(&self) -> usize {
+        self.wait.1.notifications()
     }
 
     fn notify_up_to(&self, count: usize) {
@@ -5894,18 +5937,26 @@ mod tests {
         // It must advance `CPU_SLOT_FREE` without advancing `BUDGET_FREE` or `GPU_SLOT_FREE`,
         // and without waking or resetting a budget-refused waiter.
         let budget_epoch_before = BUDGET_FREE.epoch(0);
+        let budget_notifications_before = BUDGET_FREE.wake_count();
         let cpu_epoch_before = CPU_SLOT_FREE.epoch(0);
         let gpu_epoch_before = GPU_SLOT_FREE.epoch(0);
 
-        let budget_waiters = RefusalKind::Budget.waiters().load(Ordering::SeqCst);
         let cpu_slot_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(10));
-        let budget_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_millis(250));
+        // Its own backoff is far longer than the test: only the free of the last slot, below,
+        // may end this wait.
+        let budget_waiter =
+            spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(600));
 
         // SAFETY: `map_a` holds a live 4 KiB allocation from `alloc_map` above.
         unsafe { free_map(map_a.as_mut_ptr()) };
 
         assert_eq!(TEST_USED.load(Relaxed), PAGE as u64, "partially occupied small page stays charged");
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before, "slot-only free must not advance BUDGET_FREE");
+        assert_eq!(
+            BUDGET_FREE.wake_count(),
+            budget_notifications_before,
+            "slot-only free must not notify budget waiters"
+        );
         assert_eq!(GPU_SLOT_FREE.epoch(0), gpu_epoch_before, "CPU slot-only free must not advance GPU_SLOT_FREE");
         assert_eq!(CPU_SLOT_FREE.epoch(0), cpu_epoch_before + 1, "CPU slot-only free must advance CPU_SLOT_FREE");
 
@@ -5915,21 +5966,6 @@ mod tests {
             cpu_slot_waiter.join(),
             WaitEnd::Freed,
             "a CPU slot-only free must wake a parked CpuSlots(1) waiter"
-        );
-
-        // The budget waiter is still parked: its epoch did not move and its waiter
-        // count says it is in the wait, not out of it. Its own timeout ends it.
-        assert_eq!(
-            RefusalKind::Budget.waiters().load(Ordering::SeqCst),
-            budget_waiters + 1,
-            "a slot-only free must leave the parked budget waiter waiting"
-        );
-        // It was never woken, so it ends by its own backoff expiring: the same
-        // conclusion, from a second independent observation.
-        assert_eq!(
-            budget_waiter.join(),
-            WaitEnd::Timeout,
-            "a slot-only free must not wake the parked budget waiter"
         );
 
         // Repeated slot churn on another thread inside the still-charged page must leave
@@ -5946,6 +5982,11 @@ mod tests {
         churner.join().expect("churn thread should join");
         assert_eq!(TEST_USED.load(Relaxed), PAGE as u64);
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before);
+        assert_eq!(
+            BUDGET_FREE.wake_count(),
+            budget_notifications_before,
+            "slot-only churn must not notify budget waiters"
+        );
         // Still throttled means it parks again: the hook that runs on the way into
         // the wait says so, without a clock.
         let parked = Cell::new(false);
@@ -5953,9 +5994,8 @@ mod tests {
         assert!(parked.get(), "slot-only churn on another thread must not reset the budget refusal streak");
 
         // Companion case: freeing the last live slot (`map_b`) empties the 64 KiB page,
-        // lowers `g_mem_stream_pool_used`, advances `BUDGET_FREE`, and wakes a parked
-        // budget waiter immediately.
-        let empty_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(10));
+        // lowers `g_mem_stream_pool_used`, advances `BUDGET_FREE`, and wakes the budget
+        // waiter, which has been parked through all of the slot churn.
 
         // SAFETY: `map_b` holds the last live slot in the 64 KiB small page.
         unsafe { free_map(map_b.as_mut_ptr()) };
@@ -5963,7 +6003,12 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0, "emptying the small page must return charged bytes");
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before + 1, "returning charged bytes must advance BUDGET_FREE");
         assert_eq!(
-            empty_waiter.join(),
+            BUDGET_FREE.wake_count(),
+            budget_notifications_before + 1,
+            "freeing the last slot must notify budget waiters exactly once"
+        );
+        assert_eq!(
+            budget_waiter.join(),
             WaitEnd::Freed,
             "freeing the last slot must wake a parked budget waiter via the generation change"
         );
