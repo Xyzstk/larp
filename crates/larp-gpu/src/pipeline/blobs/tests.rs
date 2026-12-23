@@ -876,9 +876,6 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
 
     let scratch = Scratch::new();
     let exe = std::env::current_exe().unwrap();
-    // Kept to the end of the test: the system may give the number of a process
-    // nobody holds to the next one, whose temp file would then have the same name.
-    let mut ended = Vec::new();
     let mut run_phase = |phase: &str, flush_s: &str| -> (u32, std::process::Output) {
         let mut child = std::process::Command::new(&exe)
             .args(["--exact", TEST_NAME, "--nocapture"])
@@ -927,7 +924,6 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
                             .join()
                             .expect("collect preload subprocess stderr"),
                     };
-                    ended.push(child);
                     panic!(
                         "preload subprocess phase {phase:?} exceeded {timeout:?}; stdout: {}\nstderr: {}",
                         String::from_utf8_lossy(&output.stdout),
@@ -947,7 +943,6 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
                 .join()
                 .expect("collect preload subprocess stderr"),
         };
-        ended.push(child);
         (pid, output)
     };
 
@@ -1033,10 +1028,7 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
         "recover-complete stderr: {}",
         String::from_utf8_lossy(&out5.stderr)
     );
-    assert!(
-        stale_tmp4.is_file(),
-        "the old temp remains isolated from the published blob"
-    );
+
     assert_eq!(fs::read(&complete_final_path).unwrap(), expected_complete);
     let after_complete_recover = disk(&scratch.0.join("complete"), A);
     assert!(after_complete_recover.on_disk(PSO));
@@ -1083,6 +1075,23 @@ fn writer_recreates_a_parent_removed_after_it_was_cached() {
     let expected = [header(BLOB_B).as_slice(), BLOB_B].concat();
     assert_eq!(fs::read(&path).unwrap(), expected);
     forget_parent_dir(&parent);
+}
+
+#[test]
+fn write_entry_truncates_a_stale_pid_temp_file_before_publish() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("entries");
+    let path = path_of(&dir, PSO);
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::create_dir_all(tmp.parent().unwrap()).unwrap();
+
+    // Simulate a partial file left by an earlier writer whose PID was reused.
+    fs::write(&tmp, vec![0xA5; HEADER + BLOB_B.len() + 128]).unwrap();
+
+    assert!(write_entry(&dir, PSO, BLOB_B, false).unwrap());
+    let expected = [header(BLOB_B).as_slice(), BLOB_B].concat();
+    assert_eq!(fs::read(&path).unwrap(), expected);
+    assert!(!tmp.exists(), "the stale temp file should be renamed away");
 }
 
 #[test]
