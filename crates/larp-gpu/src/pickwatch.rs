@@ -70,7 +70,7 @@ fn parse(text: &str) -> Option<Watch> {
 /// The switch, if it is set and reads as one.
 pub(crate) fn wanted() -> Option<&'static Watch> {
     static WANTED: OnceLock<Option<Watch>> = OnceLock::new();
-    WANTED
+    let watch = WANTED
         .get_or_init(|| {
             let text = std::env::var("LARP_WATCH_PICKS").ok()?;
             let watch = parse(text.trim());
@@ -90,7 +90,16 @@ pub(crate) fn wanted() -> Option<&'static Watch> {
             }
             watch
         })
-        .as_ref()
+        .as_ref()?;
+    let said = SAID.load(Relaxed);
+    if !tracking_enabled(said) {
+        // The next draw after the last permitted line announces the stop.
+        if said == MOST {
+            let _ = may_say();
+        }
+        return None;
+    }
+    Some(watch)
 }
 
 /// A value of title memory at `at`, if it is readable.
@@ -117,6 +126,15 @@ static FLOATS: Mutex<Option<HashMap<u64, [u32; 4]>>> = Mutex::new(None);
 static SAID: AtomicU64 = AtomicU64::new(0);
 const MOST: u64 = 20_000;
 
+/// Keep the watched draw path out once its line budget has been spent.
+fn tracking_enabled(said: u64) -> bool {
+    said < MOST
+}
+
+fn may_track() -> bool {
+    tracking_enabled(SAID.load(Relaxed))
+}
+
 /// Whether another line may be said (the last one says they end).
 fn may_say() -> bool {
     let n = SAID.fetch_add(1, Relaxed);
@@ -130,13 +148,19 @@ fn may_say() -> bool {
 /// which is `key` now: whether that is new or changed (it is then said,
 /// [`say_pick`]).
 pub(crate) fn pick_changed(table: u64, offset: u32, slot: u32, key: (u64, usize, u64, u8)) -> bool {
+    if !may_track() {
+        return false;
+    }
     let mut picks = PICKS.lock().unwrap_or_else(|e| e.into_inner());
-    picks.get_or_insert_with(HashMap::new).insert((table, offset), (slot, key)) != Some((slot, key))
+    picks
+        .get_or_insert_with(HashMap::new)
+        .insert((table, offset), (slot, key))
+        != Some((slot, key))
 }
 
 /// A changed pick ([`pick_changed`]), with what its slot holds.
 pub(crate) fn say_pick(program: &str, table: u64, offset: u32, slot: u32, holds: &str) {
-    if may_say() {
+    if may_track() && may_say() {
         tracing::debug!(
             frame = crate::frame::current(),
             presented = crate::queue::presented(),
@@ -153,6 +177,9 @@ pub(crate) fn say_pick(program: &str, table: u64, offset: u32, slot: u32, holds:
 /// when one is below 1 and they are not those last said for it, and when
 /// they are all 1 or more again.
 pub(crate) fn floats(program: &str, table: u64, values: [f32; 4]) {
+    if !may_track() {
+        return;
+    }
     let bits = values.map(f32::to_bits);
     let below = values.iter().any(|v| !(*v >= 1.0));
     let mut said = FLOATS.lock().unwrap_or_else(|e| e.into_inner());
@@ -169,7 +196,7 @@ pub(crate) fn floats(program: &str, table: u64, values: [f32; 4]) {
     } else {
         said.remove(&table);
     }
-    if may_say() {
+    if may_track() && may_say() {
         tracing::debug!(
             frame = crate::frame::current(),
             presented = crate::queue::presented(),
@@ -178,5 +205,18 @@ pub(crate) fn floats(program: &str, table: u64, values: [f32; 4]) {
             "picks watch: the draw's four floats are {values:?}{}",
             if below { " (one below 1)" } else { " (all 1 or more again)" }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_watch_stops_at_line_budget() {
+        assert!(tracking_enabled(MOST - 1));
+        assert!(!tracking_enabled(MOST));
+        assert!(!tracking_enabled(MOST + 1));
+        assert!(!tracking_enabled(u64::MAX));
     }
 }
