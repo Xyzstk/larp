@@ -1,0 +1,71 @@
+name: Windows tests on request
+
+# The Windows tests of `ci.yml`, for a pull request with the label
+# `test on Windows`: when the label is added and after each push. Removing the
+# label cancels an in-flight run. Without the label they run in the merge queue
+# only. Not a required check: the queue runs the full Windows job anyway.
+#
+# A workflow of its own, because labels are added all the time: a label event in
+# `ci.yml` would cancel the PR's CI run, or replace its results by skipped jobs.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled, closed]
+
+concurrency:
+  # One run per PR. Closing the PR or removing the requested label cancels it.
+  # Unrelated label changes get their own group and do not cancel the run.
+  group: >-
+    windows-on-request-${{ github.event.pull_request.number }}${{
+    (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+    github.event.label.name != 'test on Windows' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-tests:
+    name: Windows Tests (on request)
+    if: >-
+      github.event.action != 'closed' &&
+      contains(github.event.pull_request.labels.*.name, 'test on Windows') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'test on Windows') &&
+      (github.event.action != 'unlabeled' || github.event.label.name == 'test on Windows')
+    runs-on: [self-hosted, larp-win]
+    timeout-minutes: 60
+    # As in the Windows job of `ci.yml`, whose comments give the reasons.
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      # Match the profile marker/cleanup used by `ci.yml` so an old full-debug
+      # target tree is not retained beside the line-tables-only test artifacts.
+      - name: Use the runner's build folder outside the workspace
+        shell: bash
+        run: |
+          dir="C:/cargo-target/${RUNNER_NAME:?}"
+          mkdir -p "$dir"
+          if [ ! -e "$dir/line-tables-only" ]; then
+            rm -rf "$dir/debug"
+            touch "$dir/line-tables-only"
+          fi
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
+
+      # Keep these three the same as in `ci.yml`.
+      - name: Run workspace unit tests (includes PSO blob scoping regression)
+        run: cargo test --locked --workspace
+
+      - name: Check diagnostics feature build
+        run: cargo check --locked --workspace --features diagnostics --tests
+
+      - name: Run shader tests with diagnostics
+        run: cargo test --locked -p larp-shader --features diagnostics

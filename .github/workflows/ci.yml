@@ -208,9 +208,16 @@ jobs:
             grep -zvx tools/shader_replacement_audit |
             xargs -0 -r -n1 -t "$PYTHON" -m unittest discover -s
 
+  # Not on a pull request to main: the merge queue runs it on the commit that
+  # main moves to, and nothing gets into main without it. A skipped job counts
+  # as passed for the required check, so such a PR can enter the queue. To test
+  # a PR on Windows before that, give it the label `test on Windows`
+  # (windows-on-request.yml). Other base branches have no merge queue: their
+  # pull requests are still tested here.
   windows-build-test:
     name: Windows Build & Tests
     needs: hygiene
+    if: github.event_name != 'pull_request' || github.base_ref != 'main'
     runs-on: [self-hosted, "${{ github.event_name == 'merge_group' && 'larp-win-mq' || 'larp-win' }}"]
     # A cold build on a busy runner has taken 45 minutes; 60 leaves room and
     # still stops a hung job well inside the merge queue's own timeout.
@@ -229,7 +236,8 @@ jobs:
 
       # What a run does, by event. Each commit on main is tested once, in the
       # merge queue, and built once more for its binary:
-      #   pull_request        the tests, no release build (docs/locales-only: no Rust at all)
+      #   pull_request        not to main (see above); to another branch the tests, no
+      #                       release build (docs/locales-only: no Rust at all)
       #   merge_group         the tests and the release build: the full check before main moves
       #   push to main        the release build and its upload only; the merge queue has
       #                       already run the tests on this very commit
