@@ -601,6 +601,15 @@ pub const SETTINGS: &[Setting] = &[
         "A and D turn the wheel gradually instead of at once.",
     ),
     s(
+        "smooth_throttle",
+        "Progressive keyboard throttle and brake",
+        GROUP_CONTROLS,
+        Target::Controls,
+        Kind::Choice(ON_OFF),
+        "off",
+        "At the wheel, throttle and brake build up gradually instead of at once.",
+    ),
+    s(
         "flight_mouse",
         "Mouse flight control",
         GROUP_CONTROLS,
@@ -727,7 +736,7 @@ mod tests {
             }
         }
         assert_eq!(groups().len(), 7);
-        assert_eq!(SETTINGS.len(), 36);
+        assert_eq!(SETTINGS.len(), 37);
         for key in [
             "LARP_UPSCALER",
             "LARP_FRAME_GENERATION",

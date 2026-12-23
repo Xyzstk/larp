@@ -374,6 +374,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Title code of the camera; no pipeline.
     "LARP_TURN_LIMIT",
     "LARP_SMOOTH_STEERING",
+    "LARP_SMOOTH_THROTTLE",
     // The water disturbers' order (`larp_hle::water_order`): hooks on the
     // title's CPU code that order its disturber records and count reads. It
     // reaches no pipeline's description, and its off and on runs must start

@@ -1832,15 +1832,22 @@ fn store() -> &'static Mutex<LiveStore> {
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
         set_smooth_steering_ms(smooth_steering_ms);
+        let throttle_env = std::env::var("LARP_SMOOTH_THROTTLE").ok();
+        let smooth_throttle_ms = custom
+            .get("smooth_throttle")
+            .or(throttle_env.as_ref())
+            .and_then(|raw| super::pedals::parse(raw));
+        super::pedals::set(smooth_throttle_ms);
 
         let bindings = Arc::new(build_bindings(&custom));
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() {
+        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() || smooth_throttle_ms.is_some() {
             tracing::info!(
                 lmb_melee,
                 ads_sensitivity = ads_sens,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
                 walk_scale,
                 smooth_steering_ms,
+                smooth_throttle_ms,
                 "mouse & keyboard extras on"
             );
         }
@@ -3011,6 +3018,7 @@ pub(super) fn discard_motion() {
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
+    super::pedals::let_go();
     crate::mousehook::clear_motion();
     clear_radial_wheel();
     reset_look_filter();
@@ -5523,6 +5531,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
         );
     }
+    // (The F11 keys set the levels themselves.)
+    let pedals = driving && !wheel_open && !map_open && !ANALOG_TRIGGERS.load(Ordering::Relaxed);
+    [left_trigger, right_trigger] = super::pedals::poll([left_trigger, right_trigger], pedals, super::now);
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
     // LB, RB and the triggers.

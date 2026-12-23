@@ -28,6 +28,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod pedals;
 pub(crate) mod actions;
 mod connection;
 mod drop_pause;
