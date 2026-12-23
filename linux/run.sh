@@ -441,6 +441,10 @@ EOF
 fi
 
 mkdir -p "$(dirname "$LARP_LINUX_LOG")" "$LARP_LINUX_DATA/data" "$LARP_LINUX_CACHE/gl-shader-cache"
+# Only in larp's own folder: one named by the player may serve other programs.
+if [[ "$GPU_VENDOR" == "nvidia" ]]; then
+  larp_drop_full_nvidia_cache "$LARP_LINUX_CACHE/gl-shader-cache"
+fi
 : > "$LARP_LINUX_LOG"
 
 BATCH_ARGS=()

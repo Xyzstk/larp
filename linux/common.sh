@@ -957,6 +957,23 @@ larp_nvidia_memory_mb() {
   fi
 }
 
+# NVIDIA's driver keeps the place of a stored shader in the cache's .bin file as
+# 32 bits in the .toc file beside it. In a .bin of 4 GiB or more it still stores
+# every new shader but can index none, so each start compiles them again, and
+# neither its clean-up nor its size limit makes the file smaller. Removes such
+# pairs below the given folder; the driver then starts new ones.
+larp_drop_full_nvidia_cache() {
+  local dir="$1" bin
+  [[ -d "$dir" ]] || return 0
+  while IFS= read -r -d '' bin; do
+    if rm -f -- "$bin" "${bin%.bin}.toc"; then
+      printf 'Removed a full NVIDIA shader cache (the driver can index 4 GiB of it): %s\nShaders compile again during this session and are kept from then on.\n' "$bin"
+    else
+      printf 'warning: %s has reached the 4 GiB the NVIDIA driver can index and could not be removed: new shaders compile again at every start.\n' "$bin" >&2
+    fi
+  done < <(find "$dir/" -type f -name '*.bin' -size +4294967295c -print0 2>/dev/null)
+}
+
 larp_wine_system32_dir() {
   printf '%s/pfx/drive_c/windows/system32\n' "$WINEPREFIX"
 }
