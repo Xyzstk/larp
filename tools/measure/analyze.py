@@ -1039,6 +1039,14 @@ def _sibling(summary_path: Path, suffix: str) -> Path:
     return summary_path.with_name(name + suffix)
 
 
+def _same_file(left: Path, right: Path) -> bool:
+    """Compare existing file identity, or normalized paths for outputs not created yet."""
+    try:
+        return left.samefile(right)
+    except FileNotFoundError:
+        return left.resolve() == right.resolve()
+
+
 def _run(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="analyze.py",
@@ -1069,6 +1077,19 @@ def _run(argv: list[str]) -> int:
     log_path = Path(args.log) if args.log else _sibling(summary_path, ".log")
     report_path = Path(args.report) if args.report else _sibling(summary_path, ".report.json")
     markdown_path = Path(args.summary_md) if args.summary_md else _sibling(summary_path, ".summary.md")
+
+    input_paths = [summary_path, csv_path, log_path]
+    input_paths.extend(
+        Path(value)
+        for value in (args.presentmon, args.game, args.save, args.settings, args.options)
+        if value
+    )
+    for output_path in (report_path, markdown_path):
+        for input_path in input_paths:
+            if _same_file(output_path, input_path):
+                raise ValueError(f"output path {output_path} would overwrite input {input_path}")
+    if _same_file(report_path, markdown_path):
+        raise ValueError("report and summary markdown output paths must be different")
 
     summary, summary_error = load_summary(summary_path)
     summary = summary or {}

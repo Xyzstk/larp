@@ -237,6 +237,101 @@ class AnalyzeTests(unittest.TestCase):
         self.assertTrue(md_path.is_file())
         support.assert_valid_report(self, json.loads(report_path.read_text(encoding="utf-8")))
 
+    def test_report_path_cannot_overwrite_summary(self):
+        paths = support.write_run(self.dir)
+        before = paths["summary"].read_bytes()
+        code, report, _ = support.run_analyze(paths, args=["--report", str(paths["summary"])])
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertEqual(paths["summary"].read_bytes(), before)
+
+    def test_report_path_cannot_overwrite_hard_link_to_summary(self):
+        paths = support.write_run(self.dir)
+        alias = self.dir / "summary-hardlink.json"
+        os.link(paths["summary"], alias)
+        self.assertTrue(paths["summary"].samefile(alias))
+        before = paths["summary"].read_bytes()
+        code, report, _ = support.run_analyze(paths, args=["--report", str(alias)])
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertEqual(paths["summary"].read_bytes(), before)
+        self.assertEqual(alias.read_bytes(), before)
+
+    def test_report_path_cannot_overwrite_presentmon_csv(self):
+        paths = support.write_run(self.dir)
+        before = paths["csv"].read_bytes()
+        code, report, _ = support.run_analyze(paths, args=["--report", str(paths["csv"])])
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertEqual(paths["csv"].read_bytes(), before)
+
+    def test_summary_markdown_cannot_overwrite_log(self):
+        paths = support.write_run(self.dir)
+        before = paths["log"].read_bytes()
+        code, report, _ = support.run_analyze(paths, args=["--summary-md", str(paths["log"])])
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertEqual(paths["log"].read_bytes(), before)
+
+    def test_summary_markdown_cannot_overwrite_hard_link_to_log(self):
+        paths = support.write_run(self.dir)
+        alias = self.dir / "log-hardlink.txt"
+        os.link(paths["log"], alias)
+        self.assertTrue(paths["log"].samefile(alias))
+        before = paths["log"].read_bytes()
+        code, report, _ = support.run_analyze(paths, args=["--summary-md", str(alias)])
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertEqual(paths["log"].read_bytes(), before)
+        self.assertEqual(alias.read_bytes(), before)
+
+    def test_outputs_cannot_overwrite_optional_evidence_inputs(self):
+        paths = support.write_run(self.dir)
+        input_options = ("--presentmon", "--game", "--save", "--settings", "--options")
+        output_options = ("--report", "--summary-md")
+        original = b"preserve analyzer evidence"
+
+        for input_option in input_options:
+            for output_option in output_options:
+                with self.subTest(input=input_option, output=output_option):
+                    evidence_path = self.dir / f"{input_option[2:]}-{output_option[2:]}.bin"
+                    evidence_path.write_bytes(original)
+                    code, report, _ = support.run_analyze(
+                        paths,
+                        args=[
+                            input_option,
+                            str(evidence_path),
+                            output_option,
+                            str(evidence_path),
+                        ],
+                    )
+                    self.assertEqual(code, 2)
+                    self.assertIsNone(report)
+                    self.assertEqual(evidence_path.read_bytes(), original)
+
+    def test_output_path_cannot_alias_a_missing_evidence_input(self):
+        paths = support.write_run(self.dir)
+        missing_input = self.dir / "missing-evidence.bin"
+        output = self.dir / "not-created" / ".." / missing_input.name
+        code, report, _ = support.run_analyze(
+            paths,
+            args=["--presentmon", str(missing_input), "--report", str(output)],
+        )
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertFalse(missing_input.exists())
+
+    def test_report_and_markdown_paths_must_be_distinct(self):
+        paths = support.write_run(self.dir)
+        output = self.dir / "same-output"
+        code, report, md = support.run_analyze(
+            paths, args=["--report", str(output), "--summary-md", str(output)]
+        )
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertEqual(md, "")
+        self.assertFalse(output.exists())
+
     def test_unreadable_csv_still_writes_a_report(self):
         # PresentMon can still hold the CSV open (a sharing violation on Windows).
         real = analyze.read_text
