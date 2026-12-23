@@ -334,39 +334,73 @@ fn has_part(dir: &Path) -> bool {
     PARTS.iter().any(|p| dir.join(p).is_dir())
 }
 
-/// Every file under `dir`, relative to it, with its size and the time it was written.
-/// A link is refused: what it leads to is not in the folder, and leaving it out
-/// quietly would bring in half a save.
-fn files_under(dir: &Path) -> Result<Vec<(PathBuf, u64, u64)>, String> {
+/// Visits regular files under `dir` without materializing the file list.
+/// The callback receives the relative parent directory, entry, and metadata.
+/// Links are rejected because their targets are outside the selected folder.
+fn walk_files(
+    dir: &Path,
+    mut visit: impl FnMut(&Path, &fs::DirEntry, &fs::Metadata) -> Result<(), String>,
+) -> Result<(), String> {
     let io = |at: &Path, e: std::io::Error| format!("Could not read {}: {e}", at.display());
-    let mut out = Vec::new();
     let mut todo = vec![PathBuf::new()];
     while let Some(rel) = todo.pop() {
         let at = dir.join(&rel);
         for entry in fs::read_dir(&at).map_err(|e| io(&at, e))? {
             let entry = entry.map_err(|e| io(&at, e))?;
-            let path = entry.path();
-            let kind = entry.file_type().map_err(|e| io(&path, e))?;
-            let rel = rel.join(entry.file_name());
+            let kind = entry.file_type().map_err(|e| io(&entry.path(), e))?;
             if kind.is_dir() {
-                todo.push(rel);
+                todo.push(rel.join(entry.file_name()));
             } else if kind.is_file() {
-                let meta = entry.metadata().map_err(|e| io(&path, e))?;
-                let written = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs());
-                out.push((rel, meta.len(), written));
+                let meta = entry.metadata().map_err(|e| io(&entry.path(), e))?;
+                visit(&rel, &entry, &meta)?;
             } else {
                 return Err(format!(
                     "{} is a link. Copy the real files into that folder first.",
-                    path.display()
+                    entry.path().display()
                 ));
             }
         }
     }
+    Ok(())
+}
+
+fn file_written_unix(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Collects each regular file's relative path, size, and modified time.
+fn files_under(dir: &Path) -> Result<Vec<(PathBuf, u64, u64)>, String> {
+    let mut out = Vec::new();
+    walk_files(dir, |rel, entry, meta| {
+        out.push((
+            rel.join(entry.file_name()),
+            meta.len(),
+            file_written_unix(meta),
+        ));
+        Ok(())
+    })?;
     Ok(out)
+}
+
+#[derive(Default)]
+struct TreeSummary {
+    files: usize,
+    bytes: u64,
+    newest_unix: u64,
+}
+
+fn summarize_tree(dir: &Path) -> Result<TreeSummary, String> {
+    let mut summary = TreeSummary::default();
+    walk_files(dir, |_, _, meta| {
+        summary.files = summary.files.saturating_add(1);
+        summary.bytes = summary.bytes.saturating_add(meta.len());
+        summary.newest_unix = summary.newest_unix.max(file_written_unix(meta));
+        Ok(())
+    })?;
+    Ok(summary)
 }
 
 /// Looks for the saves of `profile` in `chosen`: that profile's folder itself, its
@@ -431,18 +465,18 @@ pub fn look_in(chosen: &Path, profile: &str) -> Result<Found, String> {
 }
 
 fn count(folder: PathBuf) -> Result<Found, String> {
-    let saves = files_under(&folder.join(PARTS[0]))?;
-    if saves.is_empty() {
+    let saves = summarize_tree(&folder.join(PARTS[0]))?;
+    if saves.files == 0 {
         return Err(format!(
             "The saves folder in {} is empty, so there is nothing to bring in.",
             folder.display()
         ));
     }
-    let storage = files_under(&folder.join(PARTS[1]))?;
+    let storage = summarize_tree(&folder.join(PARTS[1]))?;
     Ok(Found {
-        files: saves.len() + storage.len(),
-        bytes: saves.iter().chain(&storage).map(|f| f.1).sum(),
-        newest_unix: saves.iter().map(|f| f.2).max().unwrap_or(0),
+        files: saves.files.saturating_add(storage.files),
+        bytes: saves.bytes.saturating_add(storage.bytes),
+        newest_unix: saves.newest_unix,
         folder,
     })
 }
@@ -774,6 +808,46 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    /// Run with `cargo test --manifest-path apps/launcher/Cargo.toml --locked --lib core::saves::tests::bench_look_in_large_tree -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual filesystem traversal benchmark"]
+    fn bench_look_in_large_tree() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let dir = temp_dir("saves-bench");
+        let profile = "0A1B2C3D";
+        let folder = dir.join(profile);
+        for part in ["saves", "storage"] {
+            let root = folder.join(part);
+            for bucket in 0..64 {
+                fs::create_dir_all(root.join(format!("bucket-{bucket:02}"))).unwrap();
+            }
+            for file in 0..5_000 {
+                let path = root
+                    .join(format!("bucket-{:02}", file % 64))
+                    .join(format!("slot-{file:05}.bin"));
+                fs::write(path, [file as u8]).unwrap();
+            }
+        }
+
+        let warm = look_in(&folder, profile).unwrap();
+        assert_eq!((warm.files, warm.bytes), (10_000, 10_000));
+        black_box(warm);
+        for sample in 0..7 {
+            let start = Instant::now();
+            let found = look_in(&folder, profile).unwrap();
+            black_box((found.files, found.bytes, found.newest_unix));
+            eprintln!(
+                "sample={} files={} ns_per_scan={}",
+                sample + 1,
+                found.files,
+                start.elapsed().as_nanos()
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
