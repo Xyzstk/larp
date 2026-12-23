@@ -2504,7 +2504,9 @@ fn drain_for_send(number: u64, live: &[(u64, u64)]) -> Option<(Vec<Queued>, ID3D
         None
     } else {
         let queued = std::mem::take(&mut guard.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+        if guard.heap.is_none() || !crate::staging::copy_retire() {
+            take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+        }
         guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
     };
     drop(guard);
@@ -2567,7 +2569,9 @@ fn drain_with(number: u64, live: &[(u64, u64)], mut make: impl FnMut(Want) -> Op
     let buffer = batch.heap.as_ref().map(|h| h.shadow.buffer.clone());
     let mut guard = feed();
     let held = HeldTimer::start();
-    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+    if buffer.is_none() || !crate::staging::copy_retire() {
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+    }
     guard.drain = Some(batch);
     QUEUED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
     // Release pairs with queued() so a concurrent announcement stays visible.
@@ -2626,6 +2630,19 @@ pub(crate) fn take_disjoint(number: u64, live: &[(u64, u64)]) -> Option<(Vec<Que
     Some((queued, buffer))
 }
 
+/// Under the submission lock, finalize deferred cuts on their actual queue.
+pub(crate) fn dispatched(queued: &[Queued], inline: Option<u64>) {
+    if crate::staging::copy_retire() && !queued.is_empty() {
+        let mut guard = feed();
+        take_queued_pieces(queued, |q| (q.arena, q.pieces), |arena| guard.staging.dispatched(arena, inline));
+    }
+}
+
+/// Submission lock precedes FEED, as in the drain.
+pub(crate) fn copy_signalled(value: u64) {
+    feed().staging.signalled(value);
+}
+
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
@@ -2649,6 +2666,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         })
         .collect();
     host.copy_send_refs(number, &copies);
+    dispatched(&queued, None);
     drop(copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.

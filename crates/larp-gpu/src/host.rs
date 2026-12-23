@@ -2597,6 +2597,11 @@ mod copy_runs_tests {
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
 pub(crate) fn copy_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    if crate::staging::copy_retire() {
+        let [copy, dual] = crate::staging::take_retired();
+        tracing::debug!("staging: {copy} COPY-only arenas and {dual} dual-fence arenas retired since last report");
+    }
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
@@ -2928,6 +2933,16 @@ fn sweep() {
     crate::sharpen::reclaim_idle();
     crate::stabilise::reclaim_idle();
     trim_card_work(now);
+}
+
+// Publish existing fence samples so arena checks under producer locks
+// never call the driver. An older sample can only delay a rewind.
+static UPLOAD_COMPLETED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Latest COPY completion observed outside the staging locks.
+pub(crate) fn completed_uploads() -> u64 {
+    // Acquire pairs with the Release in Host::copied before CPU reuse.
+    UPLOAD_COMPLETED.load(Ordering::Acquire)
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -5657,9 +5672,8 @@ type EarlyBuffers = (u64, Vec<ID3D12Resource>);
 static EARLY_BUFFERS: Mutex<Vec<EarlyBuffers>> = Mutex::new(Vec::new());
 
 fn release_early(host: &Host) {
-    // SAFETY: query only, with the host fence alive. A later append can
-    // safely wait for the next sweep if this snapshot misses it.
-    let completed = unsafe { host.copy_fence.GetCompletedValue() };
+    // A later append missed by this snapshot can wait for the next sweep.
+    let completed = host.copied();
     let mut held = EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     let ready = held.partition_point(|(at, _)| *at <= completed);
     let expired: Vec<_> = held.drain(..ready).collect();
@@ -6013,6 +6027,7 @@ impl Host {
             copy_stream::Runs::Indexed(copy_runs(&copies))
         };
         self.copy_send_runs(number, &copies, runs);
+        crate::heapfeed::dispatched(&queued, None);
         drop(_zone);
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
@@ -18100,7 +18115,12 @@ impl Host {
     /// What the copy queue's fence has reached.
     fn copied(&self) -> u64 {
         // SAFETY: a plain query.
-        unsafe { self.copy_fence.GetCompletedValue() }
+        let value = unsafe { self.copy_fence.GetCompletedValue() };
+        if crate::staging::copy_retire() && let Some(done) = completed_fence(value) {
+            // Release pairs with completed_uploads on producer threads.
+            UPLOAD_COMPLETED.fetch_max(done, Ordering::Release);
+        }
+        value
     }
 
     /// On the lander, once submissions have finished: the lists sent ahead
@@ -18254,8 +18274,13 @@ impl Host {
                     });
                 }
             }
-            if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
+            let inline = can_inline && self.copy_send_inline_graphics(number, &copies);
+            if !inline {
                 self.copy_send_refs(number, &copies);
+            }
+            crate::shadow::uploads_dispatched(&up, inline.then_some(number));
+            if let Some((queued, _)) = &heap {
+                crate::heapfeed::dispatched(queued, inline.then_some(number));
             }
             drop(copies);
             if !pieces.is_empty() {
@@ -18365,6 +18390,7 @@ impl Host {
                 }
             }
             self.copy_send(number, &copies);
+            crate::shadow::uploads_dispatched(&up, None);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -18671,6 +18697,10 @@ impl Host {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
+            if crate::staging::copy_retire() {
+                crate::heapfeed::copy_signalled(value);
+                crate::shadow::copy_signalled(value);
+            }
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
             if crate::cardzones::times() {
                 let bits = COPY_PENDING.swap(0, Ordering::Relaxed);
@@ -18716,8 +18746,7 @@ impl Host {
             return;
         }
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        let reached = unsafe { self.copy_fence.GetCompletedValue() };
+        let reached = self.copied();
         let not_run = if crate::cardzones::times() {
             classes_not_run(&mut COPY_SIGNALLED.lock().unwrap_or_else(|e| e.into_inner()), reached, value)
         } else {

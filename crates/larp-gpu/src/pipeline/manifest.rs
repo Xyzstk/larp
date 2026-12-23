@@ -267,6 +267,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Alias-pool sharing selects resource backing memory, independent of the PSO description.
     "LARP_ALIAS_SHARE",
     // Copy-list submission strategy only; it changes no pipeline description or translation.
+    "LARP_COPY_ARENA_RETIRE",
     "LARP_COPY_ENHANCED_BARRIER",
     // Opt-in scoped RT/prelude/budget barriers (`barriers`, `rt`, `host`, `indirect`):
     // runtime synchronization only, never alters shader translation or PSO descriptions.

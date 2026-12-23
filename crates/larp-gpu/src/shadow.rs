@@ -6383,8 +6383,8 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// The uploads waiting, in the order they were made, taken by submission
 /// `number`: the caller copies each ahead of the submission's lists and
 /// retires the upload buffers of their own once they are on the queue. The
-/// arenas they were cut from are used again once that submission has
-/// finished.
+/// arenas they were cut from wait for that submission by default. With
+/// COPY retirement enabled, finalize non-readbacks via `uploads_dispatched`.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
@@ -6392,10 +6392,29 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         if send.first_range {
-            s.staging.taken(send.arena, number);
+            // Readbacks always use Graphics. Other cuts stay waiting until
+            // the inline attempt (if any) has selected their actual queue.
+            if !crate::staging::copy_retire() || send.copy.readback().is_some() {
+                s.staging.taken(send.arena, number);
+            }
         }
     }
     sends
+}
+
+/// Account once per staging cut, even when it produced several ranges.
+pub(crate) fn uploads_dispatched(up: &[OwnedSend], inline: Option<u64>) {
+    if crate::staging::copy_retire() && !up.is_empty() {
+        let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        for send in up.iter().filter(|send| send.first_range) {
+            s.staging.dispatched(send.arena, inline);
+        }
+    }
+}
+
+/// Submission lock precedes OWNED_SENDS, as in owned_sends.
+pub(crate) fn copy_signalled(value: u64) {
+    OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()).staging.signalled(value);
 }
 
 fn insert_entry<S>(

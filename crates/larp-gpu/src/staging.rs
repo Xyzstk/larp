@@ -7,7 +7,8 @@
 //! plus lock-free RAII [`Pin`]s for concurrent readers/writers). An arena is
 //! reused once nothing waits in it (`waiting == 0`), no [`Pin`] references it,
 //! and the highest submission that took a piece from it has finished
-//! (`sent_in <= finished`). A piece exceeding the arena threshold, or whose
+//! (`sent_in <= finished`). Opt-in COPY readers use their own fence.
+//! A piece exceeding the arena threshold, or whose
 //! arena allocation fails, gets an upload buffer of its own, which the caller
 //! retires after its copy is queued.
 //!
@@ -20,6 +21,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
+
+/// Whether COPY sources use the queue fence independently of consumers.
+pub(crate) fn copy_retire() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| copy_retire_in(std::env::var_os("LARP_COPY_ARENA_RETIRE").as_deref()))
+}
+
+fn copy_retire_in(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_COPY_ARENA_RETIRE", value).unwrap_or(false)
+}
+
+#[cfg(feature = "diagnostics")]
+static RETIRED: [PaddedCounter; 2] = [const { PaddedCounter(AtomicU64::new(0)) }; 2];
+
+/// Rewinds and releases since the previous report, COPY-only then mixed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_retired() -> [u64; 2] {
+    RETIRED.each_ref().map(|n| n.0.swap(0, Relaxed))
+}
 
 /// Bytes of a standard [`Staging`] upload arena.
 const ARENA: u64 = 16 << 20;
@@ -162,13 +182,15 @@ struct Arena<B, W: PinWord = AtomicUsize> {
     used: u64,
     waiting: u32,
     sent_in: u64,
+    copy_until: u64,
+    awaiting_signal: bool,
     idle_since: Option<u64>,
     pins: PinGate<W>,
 }
 
 // SAFETY: `Arena::data` points to mapped upload memory owned by `Arena::buffer`
 // whose suballocated slices are written only by the cutting thread and kept
-// unrecycled by `waiting > 0`, `Pin`, or `sent_in > finished`.
+// unrecycled by `waiting > 0`, `Pin`, or outstanding submission and COPY fences.
 unsafe impl<B: Send, W: PinWord + Send + Sync> Send for Arena<B, W> {}
 
 impl<B, W: PinWord> Arena<B, W> {
@@ -179,15 +201,34 @@ impl<B, W: PinWord> Arena<B, W> {
             used: 0,
             waiting: 0,
             sent_in: 0,
+            copy_until: 0,
+            awaiting_signal: false,
             idle_since: None,
             pins: PinGate::new(),
         }
     }
 
     fn reusable(&self, finished: u64) -> bool {
+        self.ready(finished, crate::host::completed_uploads)
+    }
+
+    fn ready(&self, finished: u64, copied: impl FnOnce() -> u64) -> bool {
         // Acquire: pairs with `Pin::drop` Release via `PinGate::is_pinned` so
         // prior writes/reads complete before resetting `used` or releasing.
         self.waiting == 0 && !self.pins.is_pinned() && self.sent_in <= finished
+            && !self.awaiting_signal && (self.copy_until == 0 || self.copy_until <= copied())
+    }
+
+    fn retired(&mut self) {
+        if self.copy_until != 0 {
+            #[cfg(feature = "diagnostics")]
+            RETIRED[usize::from(self.sent_in != 0)].0.fetch_add(1, Relaxed);
+            self.copy_until = 0;
+        }
+        // A subsequent generation may have only COPY readers.
+        if copy_retire() {
+            self.sent_in = 0;
+        }
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
@@ -248,6 +289,7 @@ struct RingCore<B> {
     align: u64,
     arenas: Vec<Option<Arena<B>>>,
     current: Option<usize>,
+    pending_copy: Vec<usize>,
     made_arenas: u64,
     reused_arenas: u64,
     made_own: u64,
@@ -261,6 +303,7 @@ impl<B: Clone> RingCore<B> {
             align: if align == 0 { 1 } else { align },
             arenas: Vec::new(),
             current: None,
+            pending_copy: Vec::new(),
             made_arenas: 0,
             reused_arenas: 0,
             made_own: 0,
@@ -319,6 +362,7 @@ impl<B: Clone> RingCore<B> {
                 return Ok(self.cut_current(piece, pinned));
             };
             let arena = self.arenas[i].as_mut().expect("reusable slot exists");
+            arena.retired();
             arena.used = 0;
             arena.idle_since = None;
             self.current = Some(i);
@@ -411,12 +455,30 @@ impl<B: Clone> RingCore<B> {
     }
 
     fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.route(arena, Some(number));
+    }
+
+    // None means COPY was submitted but its covering signal is still pending.
+    fn route(&mut self, arena: Option<usize>, submission: Option<u64>) {
         if let Some(i) = arena
             && let Some(Some(a)) = self.arenas.get_mut(i)
         {
             a.waiting = a.waiting.saturating_sub(1);
-            a.sent_in = a.sent_in.max(number);
+            if let Some(number) = submission {
+                a.sent_in = a.sent_in.max(number);
+            } else if !a.awaiting_signal {
+                a.awaiting_signal = true;
+                self.pending_copy.push(i);
+            }
             a.idle_since = None;
+        }
+    }
+
+    fn signalled(&mut self, value: u64) {
+        for i in self.pending_copy.drain(..) {
+            let a = self.arenas[i].as_mut().expect("pending COPY prevents trim");
+            a.copy_until = a.copy_until.max(value);
+            a.awaiting_signal = false;
         }
     }
 
@@ -436,7 +498,9 @@ impl<B: Clone> RingCore<B> {
                 continue;
             }
             if slot.as_mut().is_some_and(|a| a.expired(finished, now)) {
-                released.push(slot.take().expect("slot checked Some").buffer);
+                let mut arena = slot.take().expect("slot checked Some");
+                arena.retired();
+                released.push(arena.buffer);
             }
         }
         // Only discard the absent suffix: queued cuts and pins keep the
@@ -581,7 +645,7 @@ pub(crate) struct Staging {
 
 // SAFETY: the user lock serializes ring metadata. Each cutter exclusively
 // writes [data, data + len), including after unlocking. Arena::waiting
-// prevents reuse and trim until taken, then sent_in protects the GPU read.
+// prevents reuse and trim until taken, then the submission or COPY fence protects the GPU read.
 // The owner must keep Staging alive through completion (waiting cannot
 // prevent Drop). Dedicated pieces retain their own free-threaded resource.
 unsafe impl Send for Staging {}
@@ -645,6 +709,17 @@ impl Staging {
     /// Records that a cut from `arena` was queued in submission `number`.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
         self.core.taken(arena, number);
+    }
+
+    /// Finalizes a deferred cut after dispatch. Only successful inline sends
+    /// supply a submission. COPY cuts remain busy through the next signal.
+    pub(crate) fn dispatched(&mut self, arena: Option<usize>, inline: Option<u64>) {
+        self.core.route(arena, inline);
+    }
+
+    /// Attaches the successful queue signal to all pending COPY readers.
+    pub(crate) fn signalled(&mut self, value: u64) {
+        self.core.signalled(value);
     }
 
     /// Releases spare arenas idle past [`IDLE_MS`] for unlocked drop.
@@ -1125,6 +1200,58 @@ mod tests {
 
     fn arena(id: u64, backing: &mut [u8]) -> MadeKind<u64> {
         MadeKind::Arena(id, backing.as_mut_ptr())
+    }
+
+    fn waiting_ring(waiting: u32) -> RingCore<u64> {
+        let mut ring = make_ring(16);
+        let mut slot = Arena::new(1, std::ptr::null_mut());
+        slot.waiting = waiting;
+        ring.arenas.push(Some(slot));
+        ring
+    }
+
+    #[test]
+    fn default_retirement_uses_only_the_last_submission() {
+        assert!(!copy_retire_in(None));
+        assert!(!copy_retire_in(Some("0".as_ref())));
+        assert!(copy_retire_in(Some("1".as_ref())));
+        let mut ring = waiting_ring(2);
+        ring.taken(Some(0), 19);
+        ring.taken(Some(0), 15);
+        ring.signalled(31);
+        let slot = ring.arenas[0].as_ref().unwrap();
+        assert!(!slot.ready(18, || 31));
+        assert!(slot.ready(19, || panic!("legacy path queried COPY")));
+    }
+
+    #[test]
+    fn copy_only_retires_at_actual_signal_with_graphics_pending() {
+        let mut ring = waiting_ring(2);
+        ring.route(Some(0), None);
+        ring.route(Some(0), None);
+        assert_eq!(ring.pending_copy, [0]);
+        assert!(!ring.arenas[0].as_ref().unwrap().ready(100, || 100));
+        ring.signalled(11);
+        let slot = ring.arenas[0].as_ref().unwrap();
+        assert!(!slot.ready(100, || 10));
+        assert!(slot.ready(0, || 11));
+    }
+
+    #[test]
+    fn inline_and_copy_readers_require_both_fences_and_no_pins() {
+        let mut ring = waiting_ring(3);
+        ring.route(Some(0), None);
+        ring.signalled(7);
+        ring.route(Some(0), Some(23));
+        ring.route(Some(0), None);
+        ring.signalled(12);
+        let slot = ring.arenas[0].as_ref().unwrap();
+        assert!(!slot.ready(22, || 12));
+        assert!(!slot.ready(23, || 11));
+        let pin = slot.pins.issue();
+        assert!(!slot.ready(23, || 12));
+        drop(pin);
+        assert!(slot.ready(23, || 12));
     }
 
     #[test]
