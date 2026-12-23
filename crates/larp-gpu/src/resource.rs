@@ -536,6 +536,23 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether a depth texture's colour twin waits for the first view or barrier
+/// that needs it ([`ensure_twin`]); else it is made with the host copy.
+/// To become the default, or go, with the 8 GiB in-game comparison.
+pub(crate) fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_LAZY_DEPTH_TWIN"))
+}
+
+fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
+    let (host, _) = hosted(this, true)?;
+    let r = resource(this);
+    r.host
+        .lazy_twin
+        .get_or_init(|| twin_texture(&r.desc, &host.texture))
+        .clone()
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
     this: This,
@@ -543,7 +560,7 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let twin = ensure_twin(this);
     #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -561,8 +578,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let twin = ensure_twin(this)?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1595,6 +1611,9 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only when the
     /// title releases the resource.
     made: std::sync::OnceLock<Option<Made>>,
+    /// Depth-UAV colour twin: made with the host copy, or on the first
+    /// UAV/barrier need ([`lazy_twins`], `vodka#3748`).
+    lazy_twin: std::sync::OnceLock<Option<std::sync::Arc<Twin>>>,
     /// Number of callers inside `get_or_init`, incremented before entering
     /// `OnceLock::get_or_init` and decremented in a drop guard after it
     /// returns or unwinds. Orders lookups against the start of the initial fill.
@@ -2087,7 +2106,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     if !make {
-        return r.host.wait_if_started().and_then(Clone::clone);
+        return r
+            .host
+            .wait_if_started()
+            .and_then(Clone::clone)
+            .map(|(h, _)| (h, r.host.lazy_twin.get().cloned().flatten()));
     }
     let made = r.host.get_or_init(|| {
         let clear = r
@@ -2118,7 +2141,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
             )
         });
-        let twin = twin_texture(&r.desc, &texture);
+        // The twin is in its own cell (`lazy_twin`), whenever it is made.
+        let twin: Option<std::sync::Arc<Twin>> = None;
+        if !lazy_twins() {
+            r.host.lazy_twin.get_or_init(|| twin_texture(&r.desc, &texture));
+        }
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -2126,7 +2153,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             tracing::debug!(
                 resource = ?this,
                 desc = ?r.desc,
-                twin = twin.is_some(),
+                twin = r.host.lazy_twin.get().is_some_and(Option::is_some),
                 "depth textures: one with unordered access made"
             );
         }
@@ -2154,7 +2181,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         crate::descriptor::texture_made(this as usize);
         Some((host, twin))
     });
-    made.clone()
+    made.as_ref()
+        .map(|(h, _)| (h.clone(), r.host.lazy_twin.get().cloned().flatten()))
 }
 
 /// A statement of the title's said the memory of texture `resource` written
@@ -2271,6 +2299,7 @@ pub(crate) fn census() -> Census {
         let start = r.data() as usize;
         let place = usize::from(!(matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e)));
         let made = r.host.made.get().and_then(Option::as_ref);
+        let lazy_twin = r.host.lazy_twin.get().and_then(Option::as_ref);
         if place == 0 {
             let kind = match r.desc.flags {
                 f if f & 2 != 0 => 0,
@@ -2282,7 +2311,8 @@ pub(crate) fn census() -> Census {
             c.pool_all.push((start, start + title, made.as_ref().map_or(0, |(host, _)| host.bytes), kind));
         }
         match made.as_ref() {
-            Some((host, twin)) => {
+            Some((host, _)) => {
+                let twin = lazy_twin;
                 let kind = if host.filled { 4 } else { 0 };
                 count[kind] += 1;
                 count[kind + 1] += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
@@ -2690,6 +2720,17 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted(this, true).map(|made| made.0)
+}
+
+/// Like [`host_side`], also ensuring the depth-UAV twin exists when the
+/// texture has `DEPTH | UNORDERED_ACCESS` flags (`vodka#3748`).
+pub(crate) fn host_side_with_twin(this: This) -> Option<Made> {
+    if this.is_null() {
+        return None;
+    }
+    let (host, twin) = hosted(this, true)?;
+    let twin = if twin.is_none() && depth_and_unordered(this) { ensure_twin(this) } else { twin };
+    Some((host, twin))
 }
 
 /// A title texture's host copy and twin, made now if this is its first use,
@@ -3288,6 +3329,7 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::OnceLock::new(),
+            lazy_twin: std::sync::OnceLock::new(),
             active_makers: std::sync::Mutex::new(0),
             ready: std::sync::Condvar::new(),
             layout,
@@ -3342,15 +3384,18 @@ impl Drop for Resource {
         }
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
+        let lazy_twin = self.host.lazy_twin.take().flatten();
         if let Some((host, twin)) = made {
             #[cfg(test)]
             if let Some(probe) = copyback_tests::BEFORE_TEXTURE_RETIRE.take() {
                 probe();
             }
             host.retire();
-            if let Some(twin) = twin {
+            if let Some(twin) = twin.or(lazy_twin) {
                 twin.retire();
             }
+        } else if let Some(twin) = lazy_twin {
+            twin.retire();
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {

@@ -600,6 +600,65 @@ fn read_twin_texel(host: &Host, depth: &TitleTexture) -> u32 {
     u32::from_le_bytes(texel)
 }
 
+/// A barrier between unordered accesses of a depth texture is recorded before
+/// the colour twin is made: the list that makes and writes the twin can be
+/// recorded later and run first. A global barrier still orders the twin's
+/// accesses. (With `LARP_LAZY_DEPTH_TWIN=1`; without it the twin is there from
+/// the start, and the barrier is the same.)
+#[test]
+#[ignore = "requires a D3D12 device; run with and without LARP_LAZY_DEPTH_TWIN=1"]
+fn an_unordered_barrier_ahead_of_the_twin_still_orders_it() {
+    let host = host().expect("D3D12 host");
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    let texture = |flags| TitleTexture::new(DXGI_FORMAT_D32_FLOAT, flags, 1, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    let unordered = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let twin = |t: &TitleTexture| resource::host_side(t.guest()).expect("host texture").1;
+    let read = |t: &TitleTexture, from: u32, sync: [u32; 2], access: [u32; 2]| {
+        let entry = TextureRecord {
+            sync,
+            access,
+            layout: [from, LAYOUT_UNORDERED_ACCESS],
+            resource: t.guest() as usize,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        };
+        let mut read = super::Read::default();
+        read.texture(&entry);
+        assert_eq!(read.refused, 0);
+        read.kept
+    };
+    let scope = ([SYNC_COMPUTE_SHADING; 2], [ACCESS_UNORDERED_ACCESS; 2]);
+    let expected = super::Global { sync: scope.0, access: scope.1 };
+    for from in [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED] {
+        let depth = texture(unordered);
+        assert_eq!(twin(&depth).is_none(), resource::lazy_twins(), "waits for its first need only if asked to");
+        assert!(read(&depth, from, scope.0, scope.1).contains(&expected), "from layout {from}");
+        assert_eq!(twin(&depth).is_none(), resource::lazy_twins(), "this barrier copies nothing, so it makes no twin");
+    }
+    // A depth texture with no unordered access has no twin to order.
+    let plain = texture(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    let depth_write = ([SYNC_DEPTH_STENCIL; 2], [ACCESS_DEPTH_STENCIL_WRITE; 2]);
+    let entry = TextureRecord {
+        sync: depth_write.0,
+        access: depth_write.1,
+        layout: [LAYOUT_DEPTH_STENCIL_WRITE; 2],
+        resource: plain.guest() as usize,
+        sub: WHOLE,
+        flags: 0,
+        _pad: 0,
+    };
+    let mut other = super::Read::default();
+    other.texture(&entry);
+    assert!(other.kept.is_empty());
+
+    // A use that needs the twin gets it, made then.
+    let viewed = texture(unordered);
+    assert!(resource::host_side_with_twin(viewed.guest()).expect("host texture").1.is_some());
+    assert!(twin(&viewed).is_some());
+    assert!(resource::host_side_with_twin(plain.guest()).expect("host texture").1.is_none());
+}
+
 #[test]
 #[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
 fn terminal_depth_uav_twin_copy_on_hardware() {

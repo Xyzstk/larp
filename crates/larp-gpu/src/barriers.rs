@@ -1327,7 +1327,23 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let depth_unordered = !resource.is_null() && crate::resource::depth_and_unordered(resource);
+        let [from, to] = r.layout;
+        let need_twin = depth_unordered
+            && ((to == LAYOUT_UNORDERED_ACCESS
+                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED))
+                || (from == LAYOUT_UNORDERED_ACCESS
+                    && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)));
+        let Some((copy, twin)) = (!resource.is_null())
+            .then(|| {
+                if need_twin {
+                    crate::resource::host_side_with_twin(resource)
+                } else {
+                    crate::resource::host_side(resource)
+                }
+            })
+            .flatten()
+        else {
             self.refused += 1;
             return;
         };
@@ -1336,17 +1352,20 @@ impl Read {
         if copy.rest().is_some() {
             return;
         }
-        let depth_unordered = crate::resource::depth_and_unordered(resource);
         let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
         let (after, terminal) = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
         // Title resources each own their host copy; layer-owned textures returned
         // above. Distinct resources cannot alias a copy on this path.
         let at = self.copy_index(&copy);
+        if depth_unordered {
+            // The entry's texture barrier does not name the twin, so a global
+            // one orders its accesses. The twin may not be made yet: a list
+            // recorded later and run ahead of this one can make and write it.
+            self.take(Global { sync: r.sync, access: r.access });
+        }
         if let Some(twin) = twin {
             // The twin has its own transitions around the generated copy. A
             // global barrier cannot express a depth-to-colour layout change.
-            self.take(Global { sync: r.sync, access: r.access });
-            let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {

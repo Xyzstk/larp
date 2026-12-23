@@ -307,6 +307,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // (`dlss`): an input of the evaluation, never a pipeline.
     "LARP_DLSS_BIAS_MASK",
     "LARP_RR_WATER",
+    "LARP_COMPACT_CARD_HEAPS",
+    "LARP_LAZY_DEPTH_TWIN",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
