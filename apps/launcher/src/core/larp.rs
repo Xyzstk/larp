@@ -806,11 +806,13 @@ mod tests {
             Some(dir.join("home/AppData/Local/larp/mods"))
         );
         let mut f = KeyValueFile::parse("", Dialect::Env);
-        set_data_dirs(&mut f, Some("E:\\Saves"), Some(" "));
+        // Path::join uses the host's rules even when testing the Windows layout.
+        let saves = std::path::absolute(dir.join("Saves")).unwrap();
+        set_data_dirs(&mut f, Some(saves.to_str().unwrap()), Some(" "));
         assert_eq!(f.get("LARP_CACHE_DIR"), None);
         f.save(&at.env_file).unwrap();
         let moved = places(&dir, Os::Windows, &user);
-        assert_eq!(moved.data, PathBuf::from("E:\\Saves"));
+        assert_eq!(moved.data, saves);
         assert_eq!(moved.cache, dir.join("cache"));
         // A relative folder is one in the Larp folder, not in the launcher's own.
         set_data_dirs(&mut f, Some("my saves"), None);

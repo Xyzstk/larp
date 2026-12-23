@@ -1037,6 +1037,10 @@ fn windows_app(tag: &str) -> (demo::Demo, TestApp) {
     let d = demo::build(&scratch(tag).join("demo"));
     let mut app = App::new(d.dirs.clone(), Net::new(true), nvidia());
     app.dry_open = true;
+    // The demo made its profile in the host's data folder.
+    if app.os != Os::Windows {
+        std::fs::rename(app.data_dir(), d.larp_root.join("data")).unwrap();
+    }
     app.os = Os::Windows;
     std::fs::write(
         d.larp_root.join("user.env"),
