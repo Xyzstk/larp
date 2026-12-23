@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;
@@ -126,9 +127,15 @@ const WRAPPERS: [Export; 9] = [
 static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
-/// Read-mostly cache of open movie skip decisions.
-/// Entries are immutable after first classification.
-static MOVIES: RwLock<Option<HashMap<usize, bool>>> = RwLock::new(None);
+#[derive(Clone, Copy)]
+enum Seen {
+    Played,
+    Skipped,
+    SkippedLooping { frame: Duration, due: Option<Instant> },
+}
+
+/// Read-mostly cache; only skipped looping waits update an existing entry.
+static MOVIES: RwLock<Option<HashMap<usize, Seen>>> = RwLock::new(None);
 
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
@@ -177,19 +184,23 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
-fn movies_read() -> std::sync::RwLockReadGuard<'static, Option<HashMap<usize, bool>>> {
+fn movies_read() -> std::sync::RwLockReadGuard<'static, Option<HashMap<usize, Seen>>> {
     MOVIES.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn movies_write() -> std::sync::RwLockWriteGuard<'static, Option<HashMap<usize, bool>>> {
+fn movies_write() -> std::sync::RwLockWriteGuard<'static, Option<HashMap<usize, Seen>>> {
     MOVIES.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether `movie` is skipped, deciding it the first time. A skipped movie
 /// has its terminal frame fields initialized once; cached hits are read-only.
 fn skipped(movie: *mut Movie) -> bool {
+    !matches!(seen(movie), Seen::Played)
+}
+
+fn seen(movie: *mut Movie) -> Seen {
     if movie.is_null() {
-        return false;
+        return Seen::Played;
     }
     let key = movie as usize;
     if let Some(skip) = movies_read()
@@ -200,7 +211,7 @@ fn skipped(movie: *mut Movie) -> bool {
         return skip;
     }
 
-    let (skip, width, height, frames, looping) = {
+    let (decision, width, height, frames, looping) = {
         let mut guard = movies_write();
         let movies = guard.get_or_insert_with(HashMap::new);
         if let Some(&skip) = movies.get(&key) {
@@ -222,19 +233,71 @@ fn skipped(movie: *mut Movie) -> bool {
             !looping || mode == Mode::All as u8
         };
         let skip = frames > 0 && wanted;
-        if skip {
+        let decision = if skip {
             // SAFETY: Bink supplied a live handle. The MOVIES write lock
             // serializes this first classification; skipped frame exports
             // return before calling the DLL, and the title reads these fields.
             let movie = unsafe { &mut *movie };
             movie.frame_num = frames;
             movie.last_frame_num = frames;
-        }
-        movies.insert(key, skip);
-        (skip, width, height, frames, looping)
+            if looping {
+                Seen::SkippedLooping { frame: frame_time(movie.frame_rate, movie.frame_rate_div), due: None }
+            } else {
+                Seen::Skipped
+            }
+        } else {
+            Seen::Played
+        };
+        movies.insert(key, decision);
+        (decision, width, height, frames, looping)
     };
+    let skip = !matches!(decision, Seen::Played);
     tracing::info!(width, height, frames, looping, skip, "Bink movie");
-    skip
+    decision
+}
+
+fn frame_time(rate: u32, div: u32) -> Duration {
+    if rate == 0 || div == 0 {
+        return Duration::from_secs(1) / 30;
+    }
+    (Duration::from_secs(u64::from(div)) / rate)
+        .clamp(Duration::from_nanos(1), Duration::from_secs(1))
+}
+
+fn skipped_wait(movie: *mut Movie, now: impl FnOnce() -> Instant) -> Option<usize> {
+    match seen(movie) {
+        Seen::Played => None,
+        Seen::Skipped => Some(0),
+        Seen::SkippedLooping { due, .. } => {
+            let now = now();
+            if due.is_some_and(|due| now < due) {
+                return Some(1);
+            }
+            // Another waiter may advance the deadline, or close may remove
+            // this entry. Recheck under the write lock without touching the
+            // movie's fields or classifying the address again.
+            let mut movies = movies_write();
+            let Some(entry) = movies.as_mut().and_then(|movies| movies.get_mut(&(movie as usize))) else {
+                return Some(1);
+            };
+            match entry {
+                Seen::Played => None,
+                Seen::Skipped => Some(0),
+                Seen::SkippedLooping { frame, due } => {
+                    if due.is_some_and(|due| now < due) {
+                        Some(1)
+                    } else {
+                        *due = Some(now + *frame);
+                        Some(0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "system" fn wait(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    skipped_wait(movie, Instant::now).unwrap_or_else(|| forward(1, movie, a, b, c))
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
@@ -260,10 +323,9 @@ macro_rules! wrapper {
     };
 }
 
-// No waiting for the frame's time; nothing to skip; decoding done at once
+// Nothing to skip; decoding done at once
 // (a started asynchronous decode is reported started and finished); no
 // advancing or seeking off the last frame.
-wrapper!(wait, 1, 0);
 wrapper!(should_skip, 2, 0);
 wrapper!(do_frame, 3, 0);
 wrapper!(do_frame_async, 4, 1);
@@ -310,6 +372,16 @@ mod tests {
         assert_eq!(mode("all"), Mode::All);
         assert_eq!(mode(" ALL "), Mode::All);
         assert_eq!(mode("yes"), Mode::Off);
+    }
+
+    #[test]
+    fn loop_pacing_uses_the_movie_rate_and_bounds_extremes() {
+        assert_eq!(frame_time(30, 1), Duration::from_secs(1) / 30);
+        assert_eq!(frame_time(30_000, 1001), Duration::from_secs(1001) / 30_000);
+        assert_eq!(frame_time(0, 1), Duration::from_secs(1) / 30);
+        assert_eq!(frame_time(30, 0), Duration::from_secs(1) / 30);
+        assert_eq!(frame_time(1, 10), Duration::from_secs(1));
+        assert_eq!(frame_time(u32::MAX, 1), Duration::from_nanos(1));
     }
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -436,8 +508,25 @@ mod tests {
         bind(Mode::All, dll, "BinkWait", dll_wait);
         let mut menu = movie(120, WILL_LOOP);
         let menu_ptr: *mut Movie = &mut *menu;
-        assert_eq!(wait(menu_ptr, 0, 0, 0), 0);
+        let start = Instant::now();
+        let frame = frame_time(30, 1);
+        assert_eq!(skipped_wait(menu_ptr, || start), Some(0));
+        assert_eq!(skipped_wait(menu_ptr, || start), Some(1));
+        assert_eq!(skipped_wait(menu_ptr, || start + frame / 2), Some(1));
+        // Another waiter can publish the deadline between the cached read
+        // and the write lock; the outer waiter must recheck it.
+        assert_eq!(skipped_wait(menu_ptr, || {
+            assert_eq!(skipped_wait(menu_ptr, || start + frame), Some(0));
+            start + frame
+        }), Some(1));
+        assert_eq!(skipped_wait(menu_ptr, || start + frame * 10), Some(0));
+        assert_eq!(skipped_wait(menu_ptr, || start + frame * 10), Some(1));
         assert_eq!(menu.frame_num, 120);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        close(menu_ptr, 0, 0, 0);
+        assert!(movies_empty());
+        // Reopening, even at the same address, has no old deadline.
+        assert_eq!(skipped_wait(menu_ptr, || start), Some(0));
         close(menu_ptr, 0, 0, 0);
         // A null handle (a failed open) goes to the DLL.
         assert_eq!(wait(std::ptr::null_mut(), 0, 0, 0), 7);
