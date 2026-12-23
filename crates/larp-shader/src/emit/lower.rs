@@ -1751,6 +1751,9 @@ struct Lower<'a> {
     lane_fail: FxHashMap<Value, Why>,
     vals: FxHashMap<Value, Val>,
     floats: FxHashMap<Value, V>,
+    /// Pre-rounding f32 inputs for halves in a packed FMA chain, keyed by
+    /// the emitted dword. A select or phi has its own V and cannot hit.
+    half_inputs: FxHashMap<V, [Option<V>; 2]>,
     /// Phis of `half` beside phis of dwords, by dword phi, half (`true`: high), and
     /// whether guarded NaN payloads are kept (`keep_nan_payload`): see [`Module::packed_half`].
     half_phis: FxHashMap<(V, bool, bool), V>,
@@ -7714,6 +7717,7 @@ impl<'a> Lower<'a> {
             lane_fail: FxHashMap::default(),
             vals: FxHashMap::default(),
             floats: FxHashMap::default(),
+            half_inputs: FxHashMap::default(),
             half_phis: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
@@ -10362,6 +10366,39 @@ impl<'a> Lower<'a> {
         false
     }
 
+    /// Multiply two half inputs and add a third without losing the side of a half
+    /// rounding boundary. The product is exact in f32 (at most 22 significant
+    /// bits). TwoSum recovers the signed error of adding the two f32 terms.
+    /// Every term is a multiple of 2^-48 (a half is one of 2^-24), so none is an
+    /// f32 subnormal: a host that flushes those to zero changes no subtraction.
+    fn fused_half_sum(&mut self, a: V, b: V, addend: V) -> V {
+        let c = self.cur;
+        let product = self.s.m.bin(c, Bin::Mul, a, b);
+        let sum = self.fmad(a, b, addend);
+        let addend_part = self.s.m.bin(c, Bin::Sub, sum, product);
+        let product_part = self.s.m.bin(c, Bin::Sub, sum, addend_part);
+        let product_error = self.s.m.bin(c, Bin::Sub, product, product_part);
+        let addend_error = self.s.m.bin(c, Bin::Sub, addend, addend_part);
+        let error = self.s.m.bin(c, Bin::Add, product_error, addend_error);
+
+        // Round to odd before narrowing. For an inexact sum, set its low bit
+        // on the side toward the exact value. An already odd sum stays put.
+        let bits = self.as_int(sum);
+        let error_bits = self.as_int(error);
+        let signs = self.s.m.bin(c, Bin::Xor, bits, error_bits);
+        let shift = self.s.m.i32(31);
+        let down = self.s.m.bin(c, Bin::AShr, signs, shift);
+        let towards = self.s.m.bin(c, Bin::Add, bits, down);
+        let one = self.s.m.i32(1);
+        let odd = self.s.m.bin(c, Bin::Or, towards, one);
+        let magnitude = self.unary(6, error);
+        let zero = self.s.m.f32(0);
+        // Ordered comparison also preserves the original result for infinities and NaNs.
+        let inexact = self.s.m.cmp(c, pred::OGT, magnitude, zero);
+        let result = self.s.m.select(c, inexact, odd, bits);
+        self.as_float(result)
+    }
+
     /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
     /// to nearest. With `a = ma * 2^i` and `r = mr * 2^j` (24-bit mantissas, the hidden bit
     /// set), `ma * mr` is near 2^46 or 2^47, both multiples of 2^32, so its low 32 bits
@@ -10423,9 +10460,8 @@ impl<'a> Lower<'a> {
     /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
     /// rounded as MODE's field for them says at this point ([`FloatMode`]), toward zero
     /// where the program set that (the title does around its 16-bit interpolation), else
-    /// to nearest even ([`Self::f16_bits`]). (`f` is an f32 result of halves here;
-    /// rounding it again to 16 bits gives the rounding of the exact result, 24 bits being
-    /// more than twice 11 and two.)
+    /// to nearest even ([`Self::f16_bits`]). Fused half results preserve the side of
+    /// rounding boundaries in their f32 intermediate (see [`Self::fused_half_sum`]).
     // shortcut: rounding toward +-infinity, or a mode not known at this point (paths that
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
@@ -10556,14 +10592,14 @@ impl<'a> Lower<'a> {
         let x = self.as_int(f);
         let m = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, m);
-        let top = k(self, 0x477F_F000);
+        let top = k(self, F16_RNE_OVERFLOW);
         let ac = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, top]); // UMin
         let k23 = k(self, 23);
         let n = self.s.m.bin(c, Bin::LShr, ac, k23);
-        let lo = k(self, 113);
+        let lo = k(self, F16_RNE_MIN_EXP);
         let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, lo]); // UMax
         let cb = self.s.m.bin(c, Bin::Shl, n, k23);
-        let k13 = k(self, 13 << 23);
+        let k13 = k(self, F16_RNE_BIAS);
         let cb = self.s.m.bin(c, Bin::Add, cb, k13);
         let (af, cf) = (self.as_float(ac), self.as_float(cb));
         // This add must stay a plain, flagless fadd: fast-math flags or a
@@ -18208,6 +18244,11 @@ impl<'a> Lower<'a> {
     }
 
     fn half_of(&mut self, inst: &Inst, k: usize, int: bool) -> Result<V, Why> {
+        let (x, high) = self.half_input(inst, k, int)?;
+        Ok(self.half_bits_of(x, high))
+    }
+
+    fn half_input(&mut self, inst: &Inst, k: usize, int: bool) -> Result<(V, bool), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -18226,6 +18267,10 @@ impl<'a> Lower<'a> {
             _ if int => self.operand(inst, &op)?,
             _ => self.f16_operand(inst, &op)?,
         };
+        Ok((x, high))
+    }
+
+    fn half_bits_of(&mut self, x: V, high: bool) -> V {
         let c = self.cur;
         let x = if high {
             let k16 = self.s.m.i32(16);
@@ -18234,7 +18279,73 @@ impl<'a> Lower<'a> {
             x
         };
         let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+        self.s.m.bin(c, Bin::And, x, m)
+    }
+
+    fn widen_half(&mut self, x: V, high: bool) -> V {
+        if let Some(f) = self.half_inputs.get(&x).and_then(|lanes| lanes[usize::from(high)]) {
+            return self.round_half_as_float(f);
+        }
+        let h = self.half_bits_of(x, high);
+        self.f16_to_f32(h)
+    }
+
+    fn vector_readers(&self, inst: &Inst) -> impl Iterator<Item = &Inst> {
+        let result = inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)));
+        let sites = result.and_then(|(_, value)| self.readers.insts.get(value));
+        sites.into_iter().flatten().map(|&(b, i)| &self.x.p.blocks[b].insts[i])
+    }
+
+    /// Start at a packed product feeding a fused pair and a scalar sum,
+    /// as in the matrix kernels.
+    fn feeds_half_reduction(&self, inst: &Inst) -> bool {
+        self.vector_readers(inst).any(|fma| {
+            fma.name() == "v_pk_fma_f16"
+                && self.vector_readers(fma).any(|add| add.name() == "v_add_f16")
+        })
+    }
+
+    fn reads_half_input(&self, inst: &Inst) -> bool {
+        inst.reads.iter().any(|&(_, src)| {
+            matches!(self.vals.get(&src), Some(Val::I32(x)) if self.half_inputs.contains_key(x))
+        })
+    }
+
+    /// Round to a half and widen it without packing. As in [`Self::f16_bits_rne`],
+    /// adding C rounds to the half grid, including its subnormal range.
+    /// The sum stays in C's binade, so subtracting C is exact. Keep both
+    /// operations flagless. A reassociation would lose this rounding.
+    fn round_half_as_float(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let mag = self.unary(6, f);
+        let a = self.as_int(mag);
+        let infinity = self.s.m.i32(0x7F80_0000);
+        let e = self.s.m.bin(c, Bin::And, x, infinity);
+        let lo = self.s.m.i32(F16_RNE_MIN_EXP << 23);
+        let e = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 39, &[e, lo]);
+        let step = self.s.m.i32(F16_RNE_BIAS);
+        let bias = self.s.m.bin(c, Bin::Add, e, step);
+        let bias = self.as_float(bias);
+        let sum = self.s.m.bin(c, Bin::Add, mag, bias);
+        let rounded = self.s.m.bin(c, Bin::Sub, sum, bias);
+        let rounded = self.as_int(rounded);
+        // At 65520 the nearest half overflows. Ignore the arithmetic above
+        // for all larger magnitudes, preserving the upper NaN payload bits.
+        let cutoff = self.s.m.i32(F16_RNE_OVERFLOW);
+        let over = self.s.m.cmp(c, pred::IUGE, a, cutoff);
+        let nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let keep = self.s.m.i32(0x7FFF_E000);
+        let payload = self.s.m.bin(c, Bin::And, x, keep);
+        let quiet = self.s.m.i32(0x0040_0000);
+        let payload = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let special = self.s.m.select(c, nan, payload, infinity);
+        let bits = self.s.m.select(c, over, special, rounded);
+        // Restore the sign even if a tiny negative rounded to zero.
+        let mask = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, x, mask);
+        let signed = self.s.m.bin(c, Bin::Or, bits, sign);
+        self.as_float(signed)
     }
 
     /// An f16 source as an f32 (exact), with its abs/neg modifiers.
@@ -18242,8 +18353,8 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let h = self.half_src(inst, k)?;
-        let mut f = self.f16_to_f32(h);
+        let (x, high) = self.half_input(inst, k, false)?;
+        let mut f = self.widen_half(x, high);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
@@ -18258,6 +18369,12 @@ impl<'a> Lower<'a> {
     /// half, or its high half with op_sel bit 3 (or an SDWA WORD_1 select);
     /// the other half is kept (GFX10).
     fn write_half(&mut self, inst: &Inst, x: V, guard: Option<V>) -> Result<(), Why> {
+        self.write_half_result(inst, x, guard, None)
+    }
+
+    fn write_half_result(
+        &mut self, inst: &Inst, x: V, guard: Option<V>, input: Option<V>,
+    ) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -18297,6 +18414,13 @@ impl<'a> Lower<'a> {
             let o = self.s.m.bin(c, Bin::And, old, keep);
             self.s.m.bin(c, Bin::Or, o, x)
         };
+        // Keep a scalar reduction of a packed result in the same form.
+        // The other half is still read from the actual register bits.
+        if let Some(f) = input && inst.name() == "v_add_f16" && self.reads_half_input(inst) {
+            let mut lanes = [None; 2];
+            lanes[usize::from(high)] = Some(f);
+            self.half_inputs.insert(r, lanes);
+        }
         self.write_placed(inst, Reg::V(reg), r, guard);
         Ok(())
     }
@@ -18404,7 +18528,7 @@ impl<'a> Lower<'a> {
             }
             // Rounded as MODE says ([`Self::f16_narrow`]).
             let h = l.f16_narrow(f);
-            l.write_half(inst, h, guard)
+            l.write_half_result(inst, h, guard, (l.float_mode.round16 == Some(0)).then_some(f))
         };
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
@@ -18447,10 +18571,10 @@ impl<'a> Lower<'a> {
                 self.half_fsrc(inst, 2)?
             };
             let r = match name {
-                // shortcut: fused f16 multiply-adds as FMad in f32 (the
-                // product is exact; the sum rounds twice), except in
-                // `half_result`, where the host fuses them in 16 bits.
-                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
+                // Fused f16 multiply-adds round once: in `half_result`, where the
+                // host fuses them in 16 bits, and here, where it left them.
+                "v_fma_f16" | "v_fmac_f16" => self.fused_half_sum(a, b, acc),
+                "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
                     self.max_min(true, t, acc)
@@ -18661,10 +18785,9 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, r, m16))
     }
 
-    /// Half `high` of source `k` of a packed (VOP3P) operation, in the low
-    /// 16 bits: op_sel picks the half the low result reads, op_sel_hi the
-    /// half the high result reads. Packed integer instructions see the f32
-    /// bits of an inline float constant.
+    /// Source `k` of a packed operation as a widened float or the low
+    /// 16 integer bits. op_sel and op_sel_hi pick the low and high inputs.
+    /// Packed integers see the f32 bits of an inline float constant.
     fn packed_src(&mut self, inst: &Inst, k: usize, high: bool, float: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -18676,15 +18799,11 @@ impl<'a> Lower<'a> {
         } else {
             self.operand(inst, &op)?
         };
-        let c = self.cur;
-        let x = if sel {
-            let k16 = self.s.m.i32(16);
-            self.s.m.bin(c, Bin::LShr, x, k16)
+        Ok(if float {
+            self.widen_half(x, sel)
         } else {
-            x
-        };
-        let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+            self.half_bits_of(x, sel)
+        })
     }
 
     /// Packed 16-bit operations (`v_pk_*`): each half computed as the
@@ -18705,6 +18824,7 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
+        let mut inputs = [None; 2];
         let mut halves = Vec::new();
         for high in [false, true] {
             if float && let Some(h) = self.packed_half_result(inst, op, high)? {
@@ -18713,18 +18833,15 @@ impl<'a> Lower<'a> {
             }
             let mut xs = Vec::new();
             for k in 0..n {
-                let h = self.packed_src(inst, k, high, float)?;
+                let mut x = self.packed_src(inst, k, high, float)?;
                 if float {
-                    let mut f = self.f16_to_f32(h);
                     let neg = if high { v.neg_hi } else { v.neg };
                     if neg >> k & 1 != 0 {
                         let z = self.s.m.f32(0x8000_0000);
-                        f = self.s.m.bin(c, Bin::Sub, z, f);
+                        x = self.s.m.bin(c, Bin::Sub, z, x);
                     }
-                    xs.push(f);
-                } else {
-                    xs.push(h);
                 }
+                xs.push(x);
             }
             let r = if float {
                 let mut f = match op {
@@ -18732,12 +18849,12 @@ impl<'a> Lower<'a> {
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
                     "min_f16" => self.max_min(false, xs[0], xs[1]),
                     "max_f16" => self.max_min(true, xs[0], xs[1]),
-                    // shortcut: FMad in f32, as v_fma_f16.
-                    _ => self.fmad(xs[0], xs[1], xs[2]),
+                    _ => self.fused_half_sum(xs[0], xs[1], xs[2]),
                 };
                 if v.clamp {
                     f = self.unary(7, f);
                 }
+                inputs[usize::from(high)] = Some(f);
                 self.f16_narrow(f)
             } else {
                 let k16 = self.s.m.i32(16);
@@ -18794,6 +18911,17 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a packed result outside a VGPR");
         };
+        // Keep the normal packed result for bit readers. When the only
+        // readers want floats the dead-code pass removes the packing.
+        if self.float_mode.round16 == Some(0)
+            && match op {
+                "mul_f16" => self.feeds_half_reduction(inst),
+                "fma_f16" => self.reads_half_input(inst),
+                _ => false,
+            }
+        {
+            self.half_inputs.insert(r, inputs);
+        }
         self.write(inst, Reg::V(reg), r, guard);
         Ok(())
     }
@@ -22789,18 +22917,23 @@ const RCP_CARRIERS: &[&str] = &[
     "v_min_f32",
     "v_max_f32",
 ];
+
+// The smallest normal half exponent in f32, the grid shift and the overflow midpoint.
+const F16_RNE_MIN_EXP: u32 = 113;
+const F16_RNE_BIAS: u32 = 13 << 23;
+const F16_RNE_OVERFLOW: u32 = 0x477F_F000;
 /// [`Lower::f16_bits_rne`]: `n * STEP + bits(s)` is `bits(s) - n * 2^23 + n * 2^10`.
 const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
 /// [`Lower::f16_bits_rne`]: `bits(C) - (n - 113) * 2^10 - n * (2^23 - 2^10)`.
-const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
+const F16_RNE_K: u32 = F16_RNE_BIAS + (F16_RNE_MIN_EXP << 10);
 
 /// [`Lower::f16_bits_rne`] on the CPU, op for op; `ftz` flushes the `fadd`'s denormals.
 pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
     let flush = |v: u32| if ftz && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v };
     let a = x & 0x7FFF_FFFF;
-    let ac = a.min(0x477F_F000);
-    let n = (ac >> 23).max(113);
-    let cb = (n << 23).wrapping_add(13 << 23);
+    let ac = a.min(F16_RNE_OVERFLOW);
+    let n = (ac >> 23).max(F16_RNE_MIN_EXP);
+    let cb = (n << 23).wrapping_add(F16_RNE_BIAS);
     let s = flush((f32::from_bits(flush(ac)) + f32::from_bits(cb)).to_bits());
     let h = n.wrapping_mul(F16_RNE_STEP).wrapping_add(s);
     let nan = ((a >> 13) | 0x200).wrapping_add(F16_RNE_K.wrapping_sub(0x38000));
