@@ -127,6 +127,10 @@ fn register_batch() -> Vec<Arc<Shader>> {
 #[test]
 fn catalog_shares_registered_shader_payloads() {
     let dir = TestDir::new();
+    // The sweep of a host that another test made has the blobs' writer save
+    // what is noted (`blobs::save_soon`), which would take entries this test
+    // counts. A save waits for this lock first.
+    let mut saves = DISK.lock().unwrap_or_else(|e| e.into_inner());
     super::super::blobs::use_pipeline_cache(dir.0.clone());
     let live = register_batch();
     let copied_bytes = {
@@ -148,7 +152,12 @@ fn catalog_shares_registered_shader_payloads() {
 
     let capacity = buffered_writer(std::io::sink()).capacity();
     assert!(capacity <= 1024 * 1024);
-    assert_eq!(save().unwrap().unwrap(), (CONTAINER_COUNT, CONTAINER_COUNT));
+    assert_eq!(
+        save_to(&dir.0, &mut saves, &NOTED, append_shaders)
+            .unwrap()
+            .unwrap(),
+        (CONTAINER_COUNT, CONTAINER_COUNT)
+    );
     let shaders_path = dir.0.join(SHADERS_FILE);
     let recipes_path = dir.0.join(FILE);
     let mut disk = None;
