@@ -132,10 +132,18 @@ pub extern "system" fn create(
     out: *mut This,
 ) -> HRESULT {
     if parameters.is_null() || iid.is_null() {
+        if !out.is_null() {
+            // SAFETY: a non-null output slot is writable by the caller.
+            unsafe { out.write(std::ptr::null()) };
+        }
         return E_INVALIDARG;
     }
     // SAFETY: checked non-null; the title passes its parameters and an id.
-    let (version, iid) = unsafe { (parameters.read(), &*iid) };
+    let (version, iid) = unsafe { (parameters.read(), iid.read()) };
+    if !out.is_null() {
+        // SAFETY: a non-null output slot is writable by the caller.
+        unsafe { out.write(std::ptr::null()) };
+    }
     tracing::info!(version = format_args!("{version:#x}"), "device: D3D12.X device made");
     if version != CHECKED_VERSION {
         tracing::warn!(
@@ -143,17 +151,17 @@ pub extern "system" fn create(
             "device: its layouts were checked against version {CHECKED_VERSION:#x} only"
         );
     }
-    if !is_device(iid) {
-        tracing::warn!(iid = %guid_text(iid), "device: asked for as an unknown interface; refused");
+    if !is_device(&iid) {
+        tracing::warn!(iid = %guid_text(&iid), "device: asked for as an unknown interface; refused");
         return E_NOINTERFACE;
     }
     if out.is_null() {
         return S_FALSE;
     }
-    if *iid == LEVEL_IIDS[8] {
+    if iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    object::answer(object::DEVICE, iid, Some(device()), out)
+    object::answer(object::DEVICE, &iid, Some(device()), out)
 }
 
 /// Set when the title creates the device as `ID3D12Device11`. Its lists and
@@ -418,3 +426,52 @@ static FUNCTIONS: Table<160> = {
     f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)
 };
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_clears_out_when_parameters_are_null() {
+        let mut out: This = 1usize as This;
+
+        let result = create(std::ptr::null(), std::ptr::null(), &IID, &mut out);
+
+        assert_eq!(result, E_INVALIDARG);
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn create_clears_out_when_iid_is_null() {
+        let parameters = CHECKED_VERSION;
+        let mut out: This = 1usize as This;
+
+        let result = create(std::ptr::null(), &parameters, std::ptr::null(), &mut out);
+
+        assert_eq!(result, E_INVALIDARG);
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn create_clears_out_when_iid_is_unknown() {
+        let parameters = CHECKED_VERSION;
+        let unknown = guid(0xdead_beef, 0, 0, [0; 8]);
+        let mut out: This = 1usize as This;
+
+        let result = create(std::ptr::null(), &parameters, &unknown, &mut out);
+
+        assert_eq!(result, E_NOINTERFACE);
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn create_null_out_is_a_probe() {
+        let parameters = CHECKED_VERSION;
+
+        assert_eq!(
+            create(std::ptr::null(), &parameters, &IID, std::ptr::null_mut()),
+            S_FALSE
+        );
+    }
+}
