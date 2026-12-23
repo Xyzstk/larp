@@ -15,7 +15,7 @@ use larp_shader::{
 };
 use larp_shader::{io, resource};
 
-use crate::shader::{MAX_FILE, Source, sources};
+use crate::shader::{MAX_FILE, Source, sources, visit_containers};
 use larp_hle::modules::d3d12x::shader_replace;
 
 /// Visit local shader inputs without loading a graphics host or touching a cache.
@@ -81,15 +81,16 @@ pub(crate) fn prepare_shaders(
     Ok(())
 }
 
+mod input;
+
 struct Discovery {
     unique: usize,
     incomplete: usize,
 }
 
 fn scan_preparable_shaders(paths: &[PathBuf], mut prepare: impl FnMut(&[u8])) -> Result<Discovery> {
-    use std::io::Read as _;
-
-    // Keep at most one file, one unpacked record and the hash set in memory.
+    // Keep at most one candidate file, one unpacked record and the hash set in memory.
+    let mut probe = input::Probe::default();
     let mut seen = HashSet::new();
     let mut files = 0usize;
     let mut duplicates = 0usize;
@@ -114,22 +115,23 @@ fn scan_preparable_shaders(paths: &[PathBuf], mut prepare: impl FnMut(&[u8])) ->
                 ignored = ignored.saturating_add(1);
                 continue;
             }
-            if !entry.metadata().is_ok_and(|metadata| metadata.len() <= MAX_FILE) {
+            let examined = entry.metadata().ok().and_then(|metadata| {
+                if metadata.len() > MAX_FILE {
+                    return None;
+                }
+                let file = std::fs::File::open(entry.path()).ok()?;
+                probe.read(file, metadata.len(), MAX_FILE).ok()
+            });
+            let Some(input) = examined else {
                 incomplete = incomplete.saturating_add(1);
                 continue;
-            }
-            let mut data = Vec::new();
-            if std::fs::File::open(entry.path())
-                .and_then(|file| file.take(MAX_FILE + 1).read_to_end(&mut data))
-                .is_err()
-                || data.len() as u64 > MAX_FILE
-            {
-                incomplete = incomplete.saturating_add(1);
-                continue;
-            }
+            };
             files = files.saturating_add(1);
-            read_bytes = read_bytes.saturating_add(data.len() as u64);
-            duplicates = duplicates.saturating_add(discover_unique(&data, &mut seen, &mut prepare));
+            read_bytes = read_bytes.saturating_add(input.bytes_read);
+            if let Some(data) = input.candidate {
+                duplicates =
+                    duplicates.saturating_add(discover_unique(&data, &mut seen, &mut prepare));
+            }
             if last_report.elapsed().as_secs() >= 2 {
                 println!("containers   scanning: {files} files, {} unique", seen.len());
                 last_report = std::time::Instant::now();
@@ -149,16 +151,13 @@ fn discover_unique(
     mut prepare: impl FnMut(&[u8]),
 ) -> usize {
     let mut duplicates = 0usize;
-    for bytes in sources(data).iter().filter_map(Source::bytes) {
-        let Ok(container) = Container::parse(&bytes) else { continue };
-        // Raw entries are already trimmed by sources(); archive records can
-        // include padding after the parsed container.
-        if seen.insert(blake3::hash(container.raw)) {
-            prepare(container.raw);
+    visit_containers(data, |raw| {
+        if seen.insert(blake3::hash(raw)) {
+            prepare(raw);
         } else {
             duplicates = duplicates.saturating_add(1);
         }
-    }
+    });
     duplicates
 }
 
@@ -203,6 +202,73 @@ mod discovery_tests {
         assert_eq!(prepared, [ps.dxil, vs.dxil]);
         assert_eq!(seen.len(), 2);
     }
+
+    #[test]
+    fn streamed_discovery_matches_source_list_across_dense_and_malformed_inputs() {
+        let make = |n: u32| {
+            let mut raw = vec![0u8; 48];
+            raw[..4].copy_from_slice(b"DXBC");
+            raw[4..8].copy_from_slice(&n.to_le_bytes());
+            raw[24..28].copy_from_slice(&48u32.to_le_bytes());
+            raw[28] = 1;
+            raw[32] = 36;
+            raw[36..40].copy_from_slice(b"TEST");
+            raw[40] = 4;
+            raw
+        };
+        let mut data = b"DXBC invalid".to_vec();
+        for n in 0..1024 {
+            data.extend(make(n % 31));
+            if n % 17 == 0 {
+                data.extend_from_slice(b"DXBC truncated");
+            }
+        }
+        let mut expected = Vec::new();
+        for bytes in sources(&data).iter().filter_map(Source::bytes) {
+            if let Ok(c) = Container::parse(&bytes) {
+                expected.push(c.raw.to_vec());
+            }
+        }
+        let mut actual = Vec::new();
+        visit_containers(&data, |raw| actual.push(raw.to_vec()));
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 1024);
+        let mut unique = Vec::new();
+        let duplicates = discover_unique(&data, &mut HashSet::new(), |raw| unique.push(raw.to_vec()));
+        assert_eq!(duplicates, 1024 - 31);
+        assert_eq!(unique, (0..31).map(make).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn bounded_probe_preserves_packed_before_raw_order_and_duplicate_fallback() {
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(b"DXBC");
+        raw[24] = 32;
+        // A stored shader may precede the file's SGD5 marker; offsets and padding
+        // alone cannot establish that the earlier bytes were irrelevant.
+        let packed = b"\x00\x32\x17\0\0\0\xe7\xdc\x0d\0\x17\0\0\0\x20\0\0\0\x73\x89\x70\x72\x66\xc0\x02\x14\xa0\x34\x00";
+        let mut file = vec![b'X'; 2 << 20];
+        file[64..64 + packed.len()].copy_from_slice(packed);
+        file[1 << 20..(1 << 20) + raw.len()].copy_from_slice(&raw);
+        let mut probe = input::Probe::default();
+        for packed_file in [false, true] {
+            if packed_file {
+                file[(1 << 20) + 99..(1 << 20) + 103].copy_from_slice(b"SGD5");
+            }
+            let size = file.len() as u64;
+            let filtered = probe.read(std::io::Cursor::new(&file), size, size).unwrap();
+            let scanned = |bytes: &[u8]| {
+                let mut unique = Vec::new();
+                let duplicates =
+                    discover_unique(bytes, &mut HashSet::new(), |s| unique.push(s.to_vec()));
+                (unique, duplicates)
+            };
+            let baseline = scanned(&file);
+            assert_eq!(baseline, (vec![raw.to_vec()], usize::from(packed_file)));
+            assert_eq!(scanned(&filtered.candidate.expect("raw shader")), baseline);
+        }
+    }
+
     #[test]
     fn discovery_counts_duplicates_across_raw_and_packed_inputs() {
         let mut shader = [0u8; 32];

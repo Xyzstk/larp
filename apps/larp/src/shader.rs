@@ -44,15 +44,36 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
     }
     // Exactly the bytes the parser checked: what follows a container is not
     // part of it (nor of its hash).
-    let raw = memchr::memmem::find_iter(data, b"DXBC").filter_map(|offset| {
-        let size = Container::parse(&data[offset..]).ok()?.size;
-        Some(Source::Raw {
-            offset,
-            data: &data[offset..offset + size],
-        })
-    });
-    out.extend(raw);
+    out.extend(raw_containers(data).map(|(offset, data)| Source::Raw { offset, data }));
     out
+}
+
+fn raw_containers(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    memchr::memmem::find_iter(data, b"DXBC").filter_map(|offset| {
+        let container = Container::parse(&data[offset..]).ok()?;
+        Some((offset, container.raw))
+    })
+}
+
+/// Offline discovery does not need labels or random access to a batch of jobs.
+/// Emit the same packed-before-raw order as sources(), without collecting source
+/// descriptors or parsing a validated raw container's part table a second time.
+pub(crate) fn visit_containers(data: &[u8], mut visit: impl FnMut(&[u8])) {
+    if sgd5::is_sgd5(data) {
+        for record in sgd5::records(data) {
+            let Some(bytes) = record.unpack() else {
+                continue;
+            };
+            let Ok(container) = Container::parse(&bytes) else {
+                continue;
+            };
+            // Packed records may contain bytes after the validated container.
+            visit(container.raw);
+        }
+    }
+    for (_, raw) in raw_containers(data) {
+        visit(raw);
+    }
 }
 
 #[derive(Default)]
