@@ -144,7 +144,17 @@ impl Module {
                 }
             }
             if !remove.is_empty() {
-                self.blocks[b].body.retain(|id| !remove.contains(id));
+                // Collected in body order above; consume it in one linear pass.
+                let mut next_remove = 0;
+                self.blocks[b].body.retain(|id| {
+                    if remove.get(next_remove) == Some(id) {
+                        next_remove += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                debug_assert_eq!(next_remove, remove.len());
             }
         }
         changed
@@ -646,6 +656,45 @@ mod tests {
                 .iter()
                 .all(|&id| V::Inst(id) != redundant)
         );
+    }
+
+    #[test]
+    fn mesh_prunes_many_redundant_barriers_in_body_order() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        for _ in 0..128 {
+            barrier(&mut s, 2);
+        }
+        s.m.terminate(b, Term::Ret);
+
+        assert!(s.m.pass_barrier());
+        assert!(s.m.blocks[b].body.is_empty());
+    }
+
+    /// Run with `cargo test -p larp-shader --lib bench_redundant_mesh_barrier_pruning -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "focused shader-optimizer scaling benchmark"]
+    fn bench_redundant_mesh_barrier_pruning() {
+        use std::time::Instant;
+
+        for count in [128usize, 512, 2048, 4096] {
+            let start = Instant::now();
+            let rounds = 8;
+            for _ in 0..rounds {
+                let mut s = Shader::new(false);
+                let b = s.entry;
+                for _ in 0..count {
+                    barrier(&mut s, 2);
+                }
+                s.m.terminate(b, Term::Ret);
+                assert!(s.m.pass_barrier());
+                assert!(s.m.blocks[b].body.is_empty());
+            }
+            eprintln!(
+                "{count} redundant barriers: {:?}/run",
+                start.elapsed() / rounds
+            );
+        }
     }
 
     #[test]
