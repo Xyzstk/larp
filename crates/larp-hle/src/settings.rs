@@ -421,6 +421,7 @@ fn env_with(
         Target::NvapiCvv
         | Target::HdrOutput
         | Target::Vignette
+        | Target::ScreenGradient
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
@@ -502,6 +503,7 @@ fn env_values(s: &Setting) -> String {
         Target::NvapiCvv
         | Target::HdrOutput
         | Target::Vignette
+        | Target::ScreenGradient
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
@@ -561,6 +563,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPersonOnFoot => crate::firstperson::set_on_foot(first_person_allowed(value)),
         Target::FirstPersonVehicle => crate::firstperson::set_vehicle(first_person_allowed(value)),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+        Target::ScreenGradient => crate::screenfx::set(crate::screenfx::Effect::ScreenGradient, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
@@ -630,6 +633,7 @@ fn ours_status(target: Target) -> String {
         Target::Language
         | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
         | Target::Vignette
+        | Target::ScreenGradient
         | Target::FilmGrain
         | Target::LensFlares
         | Target::HdrOutput
@@ -1009,6 +1013,20 @@ fn legacy_first_person_value(file: &file::File) -> Option<String> {
         .map(|e| e.value.to_owned())
 }
 
+pub(super) fn legacy_screen_gradient_pick(file: &file::File, opts: &[Opt]) -> Option<Pick> {
+    if file
+        .entries()
+        .filter(|e| e.key == "screen_gradient")
+        .last()
+        .is_some_and(|e| !e.value.eq_ignore_ascii_case("default"))
+    {
+        return None;
+    }
+    opts.iter()
+        .find(|o| o.def.key == "vignette")
+        .map(|o| o.wanted)
+}
+
 fn parse_legacy_first_person(value: &str) -> Option<bool> {
     SETTINGS
         .iter()
@@ -1149,6 +1167,11 @@ pub fn load(path: PathBuf) {
                 e.key,
                 file::values(o.def)
             ),
+        }
+    }
+    if let Some(pick) = legacy_screen_gradient_pick(&file, &opts) {
+        if let Some(o) = opts.iter_mut().find(|o| o.def.key == "screen_gradient") {
+            o.wanted = pick;
         }
     }
     for o in &mut opts {
@@ -1522,6 +1545,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
+            | Target::ScreenGradient
             | Target::FilmGrain
             | Target::LensFlares
             | Target::HdrOutput
@@ -1577,6 +1601,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
+            | Target::ScreenGradient
             | Target::FilmGrain
             | Target::LensFlares
             | Target::HdrOutput
@@ -2608,7 +2633,7 @@ mod tests {
 
     #[test]
     fn the_effect_rows_and_motion_blur_have_no_variable() {
-        for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
+        for key in ["vignette", "screen_gradient", "film_grain", "lens_flares", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(def.env, None, "{key}");
             assert!(env(def, &mut Vec::new()).is_none(), "{key}");
@@ -2753,7 +2778,7 @@ mod tests {
     fn the_effect_and_hdr_rows_are_at_default_in_a_new_settings_file() {
         // Nothing is asked of the title or the layer until a player says so.
         let file = file::File::parse(&file::default_text());
-        for key in ["vignette", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
+        for key in ["vignette", "screen_gradient", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
             assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);
@@ -3129,5 +3154,50 @@ mod first_person_legacy_tests {
         assert!(!reset_hold_due(shifted, t0 + RESET_DEBOUNCE));
         assert!(reset_hold_due(shifted, t1 + RESET_DEBOUNCE));
         assert!(reset_hold_due(None, t1));
+    }
+}
+
+#[cfg(test)]
+mod screen_gradient_legacy_tests {
+    use super::*;
+
+    fn empty_opts() -> Vec<Opt> {
+        SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn legacy_screen_gradient_follows_vignette_until_explicitly_set() {
+        let file = file::File::parse("vignette = off\n");
+        let mut opts = empty_opts();
+        let vignette = opts.iter().position(|o| o.def.key == "vignette").unwrap();
+        let gradient = opts.iter().position(|o| o.def.key == "screen_gradient").unwrap();
+        opts[vignette].wanted = parse(opts[vignette].def, "off").unwrap();
+
+        assert_eq!(
+            legacy_screen_gradient_pick(&file, &opts),
+            Some(opts[vignette].wanted)
+        );
+
+        opts[vignette].wanted = parse(opts[vignette].def, "on").unwrap();
+        assert_eq!(
+            legacy_screen_gradient_pick(&file, &opts),
+            Some(opts[vignette].wanted)
+        );
+
+        let mut explicit = file.clone();
+        explicit.set("screen_gradient", "off", larp_game::settings::Page::Picture);
+        opts[gradient].wanted = parse(opts[gradient].def, "off").unwrap();
+        assert_eq!(legacy_screen_gradient_pick(&explicit, &opts), None);
+        assert_eq!(opts[gradient].wanted, parse(opts[gradient].def, "off").unwrap());
     }
 }

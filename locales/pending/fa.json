@@ -422,6 +422,8 @@
     "setting.rt_lod_light_shadows.label": "نورهای دور با رهگیری پرتو",
     "setting.scaling_mode.about": "اندازهٔ رندر خود بازی به‌صورت نسبتی از اندازهٔ خروجی؛ سپس تصویر تا اندازهٔ خروجی بزرگ می‌شود. مقدار کمتر سریع‌تر و نرم‌تر است. هنگام استفاده از DLSS یا FSR، حالت ابزار افزایش وضوح اندازه را تعیین می‌کند.",
     "setting.scaling_mode.label": "مقیاس رندر بازی",
+    "setting.screen_gradient.about": "طیف‌های رنگی بالا، پایین و کناره‌های تصویر. با خاموش‌کردن این گزینه، حذف می‌شوند. فقط برای بیلد 1.0.2.1 بازی.",
+    "setting.screen_gradient.label": "طیف رنگی صفحه",
     "setting.shadow_alpha_shadow_quality.about": "کیفیت سایهٔ سطوح شفاف.",
     "setting.shadow_alpha_shadow_quality.label": "کیفیت سایهٔ سطوح شفاف",
     "setting.shadow_alpha_tinted_shadows.about": "سایه‌های رنگی سطوح شفاف.",

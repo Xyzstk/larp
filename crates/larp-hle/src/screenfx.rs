@@ -1,5 +1,6 @@
 //! The title's screen effects that can be turned off, build 1.0.2.1 only:
-//! the settings' `vignette`, `film_grain` and `lens_flares` rows.
+//! the settings' `vignette`, `screen_gradient`, `film_grain` and `lens_flares`
+//! rows.
 //!
 //! Once a frame the title builds its post-processing settings from the
 //! frame's time-of-day values (one `f32` a variable) and the vignettes asked
@@ -12,8 +13,9 @@
 //!
 //! Made to do nothing:
 //! - the vignette: `postfx_vignette_intensity` 0 and the requested vignettes
-//!   dropped; and the screen gradient (`postfx_grad_*`, the darkened top,
-//!   bottom and sides) white, which is its default;
+//!   dropped;
+//! - the screen gradient: `postfx_grad_*` (the darkened top, bottom and sides)
+//!   white, which is its default;
 //! - the film grain: `postfx_noise` 0, which is its default (what the title
 //!   itself has where no time of day gives it one);
 //! - the lens flares: `postfx_lens_flares_intensity` 0.
@@ -47,6 +49,10 @@ type Neutral = (usize, usize, f32);
 const VIGNETTE: &[Neutral] = &[
     // postfx_vignette_intensity
     (0x2e5, 1, 0.0),
+];
+
+/// `postfx_grad_*`: top-to-bottom and side-to-side edge colour/factor ramps.
+const SCREEN_GRADIENT: &[Neutral] = &[
     // The screen gradient from top to bottom: its colours, their factors.
     (0x2af, 9, 1.0),
     (0x2bb, 6, 1.0),
@@ -64,17 +70,24 @@ const LENS_FLARES: &[Neutral] = &[(0x33c, 1, 0.0)];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     Vignette,
+    ScreenGradient,
     FilmGrain,
     LensFlares,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 3] = [Effect::Vignette, Effect::FilmGrain, Effect::LensFlares];
+    pub const ALL: [Effect; 4] = [
+        Effect::Vignette,
+        Effect::ScreenGradient,
+        Effect::FilmGrain,
+        Effect::LensFlares,
+    ];
 
     /// The variables that leave it out, and their values.
     const fn neutral(self) -> &'static [Neutral] {
         match self {
             Effect::Vignette => VIGNETTE,
+            Effect::ScreenGradient => SCREEN_GRADIENT,
             Effect::FilmGrain => FILM_GRAIN,
             Effect::LensFlares => LENS_FLARES,
         }
@@ -82,7 +95,12 @@ impl Effect {
 }
 
 /// Whether each effect is left out, by its place in [`Effect::ALL`].
-static OFF: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+static OFF: [AtomicBool; 4] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static RETURN_STUB: AtomicUsize = AtomicUsize::new(0);
 
@@ -117,7 +135,7 @@ pub fn is_off(effect: Effect) -> bool {
 
 /// The effects of `off` (by their place in [`Effect::ALL`]) that are left
 /// out.
-fn left_out(off: [bool; 3]) -> impl Iterator<Item = Effect> {
+fn left_out(off: [bool; 4]) -> impl Iterator<Item = Effect> {
     Effect::ALL.into_iter().filter(move |&e| off[e as usize])
 }
 
@@ -186,7 +204,7 @@ unsafe extern "C" fn building(regs: *mut Regs) {
     let base = BASE.load(Ordering::Acquire);
     let values = (base + VALUES) as *mut f32;
     let stub = RETURN_STUB.load(Ordering::Acquire);
-    if off == [false; 3] || stub == 0 {
+    if off == [false; 4] || stub == 0 {
         return;
     }
     UNDER_WAY.with_borrow_mut(|under_way| {
@@ -231,13 +249,13 @@ unsafe extern "C" fn built(_rax: u64, back_to: *mut u64) {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!("screen effects: not for this build, the vignette, film grain and lens flares options do nothing");
+        tracing::warn!("screen effects: not for this build, the vignette, screen gradient, film grain and lens flares options do nothing");
         return;
     }
     let stub = match callhook::after_stub(built) {
         Ok(stub) => stub,
         Err(e) => {
-            tracing::warn!(error = %e, "screen effects: no return stub, the vignette, film grain and lens flares options do nothing");
+            tracing::warn!(error = %e, "screen effects: no return stub, the vignette, screen gradient, film grain and lens flares options do nothing");
             return;
         }
     };
@@ -245,8 +263,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     RETURN_STUB.store(stub, Ordering::Release);
     // SAFETY: the caller's promise; the bytes are checked to be that call first.
     match unsafe { callhook::redirect_call(base + BUILD_CALL_SITE, base + BUILDER, building) } {
-        Ok(()) => tracing::info!("screen effects: hook installed (F10: vignette, film grain, lens flares)"),
-        Err(e) => tracing::warn!(error = %e, "screen effects: not hooked, the vignette, film grain and lens flares options do nothing"),
+        Ok(()) => tracing::info!("screen effects: hook installed (F10: vignette, screen gradient, film grain, lens flares)"),
+        Err(e) => tracing::warn!(error = %e, "screen effects: not hooked, the vignette, screen gradient, film grain and lens flares options do nothing"),
     }
 }
 
@@ -265,7 +283,23 @@ mod tests {
         let mut saved = Vec::new();
         // SAFETY: an array holding every index named.
         unsafe { neutralise(now.as_mut_ptr(), VIGNETTE, &mut saved) };
-        assert_eq!(before.iter().zip(&now).filter(|(a, b)| a != b).count(), 31);
+        assert_eq!(before.iter().zip(&now).filter(|(a, b)| a != b).count(), 1);
+        assert_eq!(now[0x2e5], 0.0);
+        // SAFETY: as above.
+        unsafe { put_back(now.as_mut_ptr(), &mut saved) };
+        assert_eq!(now, before);
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn only_the_screen_gradient_values_change_and_all_come_back() {
+        let before = values();
+        let mut now = before.clone();
+        let mut saved = Vec::new();
+        // SAFETY: an array holding every index named.
+        unsafe { neutralise(now.as_mut_ptr(), SCREEN_GRADIENT, &mut saved) };
+        assert_eq!(before.iter().zip(&now).filter(|(a, b)| a != b).count(), 30);
+        assert_eq!(now[0x2e5], before[0x2e5], "vignette intensity stays untouched");
         // SAFETY: as above.
         unsafe { put_back(now.as_mut_ptr(), &mut saved) };
         assert_eq!(now, before);
@@ -306,18 +340,20 @@ mod tests {
         let before = values();
         let mut now = before.clone();
         let mut saved = Vec::new();
-        let off = [true, false, true];
+        let off = [true, false, false, true];
         assert_eq!(left_out(off).collect::<Vec<_>>(), [Effect::Vignette, Effect::LensFlares]);
         for effect in left_out(off) {
             // SAFETY: an array holding every index named.
             unsafe { neutralise(now.as_mut_ptr(), effect.neutral(), &mut saved) };
         }
+        assert_eq!(now[0x2e5], 0.0);
+        assert_eq!(now[0x2af], before[0x2af], "the screen gradient stays");
         assert_eq!(now[0x33c], 0.0);
         assert_eq!(now[0x28f], before[0x28f], "the grain stays");
         // SAFETY: as above.
         unsafe { put_back(now.as_mut_ptr(), &mut saved) };
         assert_eq!(now, before);
-        assert_eq!(left_out([false; 3]).count(), 0, "nothing is left out by default");
+        assert_eq!(left_out([false; 4]).count(), 0, "nothing is left out by default");
     }
 
     #[test]

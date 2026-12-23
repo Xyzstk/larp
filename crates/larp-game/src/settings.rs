@@ -81,6 +81,9 @@ pub enum Target {
     /// The title's vignette (`larp_hle::screenfx`): 0 left out, 1 as the
     /// title draws it.
     Vignette,
+    /// The title's screen gradient (`larp_hle::screenfx`, `postfx_grad_*`):
+    /// 0 left out, 1 as the title draws it.
+    ScreenGradient,
     /// The title's film grain (`larp_hle::screenfx`): 0 left out, 1 as the
     /// title draws it.
     FilmGrain,
@@ -131,7 +134,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPersonOnFoot | Target::FirstPersonVehicle => Some("on"),
-            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
         }
@@ -163,6 +166,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
+            | Target::ScreenGradient
             | Target::FilmGrain
             | Target::LensFlares
             | Target::Fov(_)
@@ -724,8 +728,18 @@ pub const SETTINGS: &[Setting] = &[
         key: "vignette",
         page: Page::Picture,
         label: "Vignette",
-        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.",
+        about: "The darkened corners of the picture, also when aiming or moving fast. Off removes them. The edge gradient is controlled separately by Screen gradient (screen_gradient). Game build 1.0.2.1 only.",
         target: Target::Vignette,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "screen_gradient",
+        page: Page::Picture,
+        label: "Screen gradient",
+        about: "The tinted top, bottom and side gradients the title lays over the picture. Off removes them. Game build 1.0.2.1 only.",
+        target: Target::ScreenGradient,
         choices: SWITCH,
         when: When::Now,
         env: None,
@@ -956,7 +970,12 @@ mod picture_effect_tests {
     #[test]
     fn the_screen_effects_are_switches_of_the_menu_and_the_file_with_no_variable() {
         for (key, target) in
-            [("vignette", Target::Vignette), ("film_grain", Target::FilmGrain), ("lens_flares", Target::LensFlares)]
+            [
+                ("vignette", Target::Vignette),
+                ("screen_gradient", Target::ScreenGradient),
+                ("film_grain", Target::FilmGrain),
+                ("lens_flares", Target::LensFlares),
+            ]
         {
             let s = option(key);
             assert_eq!(s.target, target);
