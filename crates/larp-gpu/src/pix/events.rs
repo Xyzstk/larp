@@ -6,6 +6,9 @@ pub(crate) const MAX_QUEUE_EVENT_DEPTH: usize = 1024;
 /// rejected-`BeginEvent` overflow table.
 pub(crate) const MAX_QUEUE_OVERFLOW_OWNERS: usize = MAX_QUEUE_EVENT_DEPTH;
 
+const MAX_REUSABLE_QUEUE_EVENT_NAMES: usize = 32;
+const MAX_REUSABLE_QUEUE_EVENT_NAME_CAPACITY: usize = 256;
+
 /// Outcome of [`QueueEventStack::begin`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BeginOutcome {
@@ -43,6 +46,20 @@ pub(crate) struct QueueEventStack {
     /// overflowed scope for that owner). Consumed before [`Self::entries`] on
     /// `EndEvent` and cleared on [`Self::drop_owner`].
     overflow: Vec<(u64, u32)>,
+    /// Small bounded pool for reusing marker-name buffers after scopes close.
+    free_names: Vec<String>,
+    /// Reusable scratch space for temporarily closing/reopening interleaved scopes.
+    /// Its maximum length is bounded by [`MAX_QUEUE_EVENT_DEPTH`].
+    reopened: Vec<(u64, String)>,
+}
+
+fn recycle_event_name(free_names: &mut Vec<String>, mut name: String) {
+    if name.capacity() <= MAX_REUSABLE_QUEUE_EVENT_NAME_CAPACITY
+        && free_names.len() < MAX_REUSABLE_QUEUE_EVENT_NAMES
+    {
+        name.clear();
+        free_names.push(name);
+    }
 }
 
 impl QueueEventStack {
@@ -68,7 +85,10 @@ impl QueueEventStack {
             return BeginOutcome::Dropped;
         }
         emit_begin(name);
-        self.entries.push((owner, name.to_owned()));
+        let mut owned_name = self.free_names.pop().unwrap_or_default();
+        owned_name.clear();
+        owned_name.push_str(name);
+        self.entries.push((owner, owned_name));
         BeginOutcome::Pushed
     }
 
@@ -95,16 +115,21 @@ impl QueueEventStack {
         };
         if pos + 1 == self.entries.len() {
             emit_end();
-            self.entries.pop();
+            if let Some((_, name)) = self.entries.pop() {
+                recycle_event_name(&mut self.free_names, name);
+            }
             return true;
         }
         let tail_len = self.entries.len() - pos - 1;
         for _ in 0..=tail_len {
             emit_end();
         }
-        let reopened: Vec<(u64, String)> = self.entries.drain(pos + 1..).collect();
-        self.entries.pop();
-        for (id, name) in reopened {
+        self.reopened.clear();
+        self.reopened.extend(self.entries.drain(pos + 1..));
+        if let Some((_, name)) = self.entries.pop() {
+            recycle_event_name(&mut self.free_names, name);
+        }
+        for (id, name) in self.reopened.drain(..) {
             emit_begin(&name);
             self.entries.push((id, name));
         }
@@ -131,14 +156,18 @@ impl QueueEventStack {
             emit_end();
         }
         if self.entries[first..].iter().all(|(id, _)| *id == owner) {
-            self.entries.truncate(first);
+            for (_, name) in self.entries.drain(first..) {
+                recycle_event_name(&mut self.free_names, name);
+            }
             return unwind_len;
         }
         let mut closed = 0usize;
-        let drained: Vec<(u64, String)> = self.entries.drain(first..).collect();
-        for (id, name) in drained {
+        self.reopened.clear();
+        self.reopened.extend(self.entries.drain(first..));
+        for (id, name) in self.reopened.drain(..) {
             if id == owner {
                 closed += 1;
+                recycle_event_name(&mut self.free_names, name);
             } else {
                 emit_begin(&name);
                 self.entries.push((id, name));
@@ -374,4 +403,183 @@ mod tests {
         assert_eq!(stack.depth(), 0);
         assert_eq!(host_begins.get(), host_ends.get());
     }
+
+    #[test]
+    fn host_queue_stack_reuses_marker_name_storage_after_lifo_end() {
+        let mut stack = QueueEventStack::default();
+        let begin = |_: &str| {};
+        let end = || {};
+
+        assert_eq!(stack.begin(1, "Frame", begin), BeginOutcome::Pushed);
+        let name_ptr = stack.entries[0].1.as_ptr();
+        let name_capacity = stack.entries[0].1.capacity();
+        assert!(stack.end(1, begin, end));
+        assert_eq!(stack.free_names.len(), 1);
+        assert_eq!(stack.free_names[0].capacity(), name_capacity);
+
+        assert_eq!(stack.begin(2, "Frame", begin), BeginOutcome::Pushed);
+        assert_eq!(stack.entries[0].1.as_ptr(), name_ptr);
+        assert!(stack.end(2, begin, end));
+    }
+
+    #[test]
+    fn host_queue_stack_reuses_reopen_scratch_after_out_of_order_end() {
+        let mut stack = QueueEventStack::default();
+        let begin = |_: &str| {};
+        let end = || {};
+
+        assert_eq!(stack.begin(1, "outer", begin), BeginOutcome::Pushed);
+        assert_eq!(stack.begin(2, "inner", begin), BeginOutcome::Pushed);
+        assert!(stack.end(1, begin, end));
+        let capacity = stack.reopened.capacity();
+        assert!(capacity >= 1);
+        assert_eq!(stack.top(), Some((2, "inner")));
+
+        assert!(stack.end(2, begin, end));
+        assert_eq!(stack.begin(1, "outer", begin), BeginOutcome::Pushed);
+        assert_eq!(stack.begin(2, "inner", begin), BeginOutcome::Pushed);
+        assert!(stack.end(1, begin, end));
+        assert_eq!(stack.reopened.capacity(), capacity);
+        assert_eq!(stack.top(), Some((2, "inner")));
+    }
+
+    #[test]
+    fn host_queue_stack_bounds_recycled_marker_names() {
+        let begin = |_: &str| {};
+        let end = || {};
+        let mut stack = QueueEventStack::default();
+        let owners = 0..(MAX_REUSABLE_QUEUE_EVENT_NAMES as u64 + 1);
+
+        for owner in owners.clone() {
+            assert_eq!(stack.begin(owner, "x", begin), BeginOutcome::Pushed);
+        }
+        for owner in owners.rev() {
+            assert!(stack.end(owner, begin, end));
+        }
+        assert_eq!(stack.free_names.len(), MAX_REUSABLE_QUEUE_EVENT_NAMES);
+
+        let mut oversized = QueueEventStack::default();
+        let long_name = "x".repeat(MAX_REUSABLE_QUEUE_EVENT_NAME_CAPACITY + 1);
+        assert_eq!(oversized.begin(1, &long_name, begin), BeginOutcome::Pushed);
+        assert!(oversized.end(1, begin, end));
+        assert!(oversized.free_names.is_empty());
+    }
+}
+
+/// Compare the previous per-marker String/temporary-Vec allocations with the
+/// bounded name pool and reusable out-of-order scratch buffer.
+///
+/// Run with:
+/// `cargo test --release --locked -p larp-gpu --lib queue_event_stack_reuse_throughput -- --ignored --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore = "benchmark"]
+fn queue_event_stack_reuse_throughput() {
+    const ROUNDS: usize = 50_000;
+    let emit_begin = |_: &str| {};
+    let emit_end = || {};
+
+    fn baseline_begin(
+        entries: &mut Vec<(u64, String)>,
+        owner: u64,
+        name: &str,
+        mut emit_begin: impl FnMut(&str),
+    ) {
+        emit_begin(name);
+        entries.push((owner, name.to_owned()));
+    }
+
+    fn baseline_end(
+        entries: &mut Vec<(u64, String)>,
+        owner: u64,
+        mut emit_begin: impl FnMut(&str),
+        mut emit_end: impl FnMut(),
+    ) {
+        let Some(pos) = entries.iter().rposition(|(id, _)| *id == owner) else {
+            return;
+        };
+        if pos + 1 == entries.len() {
+            emit_end();
+            entries.pop();
+            return;
+        }
+
+        let tail_len = entries.len() - pos - 1;
+        for _ in 0..=tail_len {
+            emit_end();
+        }
+        let reopened: Vec<(u64, String)> = entries.drain(pos + 1..).collect();
+        entries.pop();
+        for (id, name) in reopened {
+            emit_begin(&name);
+            entries.push((id, name));
+        }
+    }
+
+    let mut baseline_lifo = Vec::with_capacity(1);
+    let mut pooled_lifo = QueueEventStack::default();
+    pooled_lifo.begin(1, "Draw", emit_begin);
+    pooled_lifo.end(1, emit_begin, emit_end);
+
+    let mut baseline_lifo_best = f64::MAX;
+    let mut pooled_lifo_best = f64::MAX;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            baseline_begin(&mut baseline_lifo, 1, "Draw", emit_begin);
+            std::hint::black_box(baseline_lifo.last().unwrap().1.as_str());
+            baseline_end(&mut baseline_lifo, 1, emit_begin, emit_end);
+            std::hint::black_box(baseline_lifo.len());
+        }
+        baseline_lifo_best =
+            baseline_lifo_best.min(started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64);
+
+        let started = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            std::hint::black_box(pooled_lifo.begin(1, "Draw", emit_begin));
+            std::hint::black_box(pooled_lifo.end(1, emit_begin, emit_end));
+            std::hint::black_box(pooled_lifo.depth());
+        }
+        pooled_lifo_best =
+            pooled_lifo_best.min(started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64);
+    }
+
+    let mut baseline_interleaved = Vec::with_capacity(2);
+    let mut pooled_interleaved = QueueEventStack::default();
+    pooled_interleaved.begin(1, "outer", emit_begin);
+    pooled_interleaved.begin(2, "inner", emit_begin);
+    pooled_interleaved.end(1, emit_begin, emit_end);
+    pooled_interleaved.end(2, emit_begin, emit_end);
+
+    let mut baseline_interleaved_best = f64::MAX;
+    let mut pooled_interleaved_best = f64::MAX;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            baseline_begin(&mut baseline_interleaved, 1, "outer", emit_begin);
+            baseline_begin(&mut baseline_interleaved, 2, "inner", emit_begin);
+            baseline_end(&mut baseline_interleaved, 1, emit_begin, emit_end);
+            baseline_end(&mut baseline_interleaved, 2, emit_begin, emit_end);
+            std::hint::black_box(baseline_interleaved.len());
+        }
+        baseline_interleaved_best =
+            baseline_interleaved_best.min(started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64);
+
+        let started = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            pooled_interleaved.begin(1, "outer", emit_begin);
+            pooled_interleaved.begin(2, "inner", emit_begin);
+            pooled_interleaved.end(1, emit_begin, emit_end);
+            pooled_interleaved.end(2, emit_begin, emit_end);
+            std::hint::black_box(pooled_interleaved.depth());
+        }
+        pooled_interleaved_best =
+            pooled_interleaved_best.min(started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64);
+    }
+
+    println!(
+        "PIX stack: LIFO baseline {baseline_lifo_best:.0} ns/pair, pooled          {pooled_lifo_best:.0} ns/pair ({:.2}x); interleaved baseline          {baseline_interleaved_best:.0} ns/cycle, reusable          {pooled_interleaved_best:.0} ns/cycle ({:.2}x)",
+        baseline_lifo_best / pooled_lifo_best,
+        baseline_interleaved_best / pooled_interleaved_best,
+    );
 }
