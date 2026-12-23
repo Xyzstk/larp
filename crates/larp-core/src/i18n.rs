@@ -268,7 +268,11 @@ pub fn char_width(c: char) -> usize {
 
 /// Total overlay column width of `text`.
 pub fn display_width(text: &str) -> usize {
-    text.chars().map(char_width).sum()
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().map(char_width).sum()
+    }
 }
 
 #[cfg(test)]
@@ -501,6 +505,8 @@ mod tests {
 
     #[test]
     fn display_width_counts_cjk_double_and_latin_single() {
+        let ascii = "FPS: 144 | 1% low: 98 | GPU: 95%";
+        assert_eq!(display_width(ascii), ascii.len());
         assert_eq!(display_width("Settings"), 8);
         assert_eq!(display_width("Français / Türkçe / Łódź"), 24);
         assert_eq!(display_width("设置 Settings"), 13);
@@ -548,6 +554,53 @@ mod tests {
                     locale.tag
                 );
             }
+        }
+    }
+
+    /// Manual baseline/comparison benchmark for the per-frame overlay width helper:
+    /// `cargo test --release -p larp-core --lib display_width_ascii_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn display_width_ascii_throughput() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ROUNDS: usize = 1_000_000;
+        fn scalar_width(text: &str) -> usize {
+            text.chars().map(char_width).sum()
+        }
+        let measure = |f: fn(&str) -> usize, text: &str| {
+            let mut samples = [0.0; 5];
+            for sample in &mut samples {
+                let f = black_box(f);
+                let started = Instant::now();
+                let mut total = 0usize;
+                for _ in 0..ROUNDS {
+                    total = total.wrapping_add(black_box(f(black_box(text))));
+                }
+                black_box(total);
+                *sample = started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64;
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            samples
+        };
+        let scalar = scalar_width as fn(&str) -> usize;
+        let display = display_width as fn(&str) -> usize;
+        for (name, text) in [
+            ("ascii", "FPS: 144 | 1% low: 98 | GPU: 95% | Settings"),
+            ("unicode-first", "设置 / Settings / Транспорт"),
+            (
+                "unicode-late",
+                "FPS: 144 | 1% low: 98 | GPU: 95% | Settings | Français",
+            ),
+        ] {
+            assert_eq!(display_width(text), scalar_width(text));
+            let scalar = measure(scalar, text);
+            let display = measure(display, text);
+            println!(
+                "{name}: scalar min/med/max {:.2}/{:.2}/{:.2} ns, display_width {:.2}/{:.2}/{:.2} ns",
+                scalar[0], scalar[2], scalar[4], display[0], display[2], display[4]
+            );
         }
     }
 }
