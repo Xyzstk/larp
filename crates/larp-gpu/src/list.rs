@@ -5174,6 +5174,11 @@ pub(crate) fn thin_on() -> bool {
     thin::on()
 }
 
+/// Feed the optional adaptive translation trial from the existing present meter.
+pub(crate) fn thin_frame(now: std::time::Instant) {
+    thin::frame(now);
+}
+
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
 pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {

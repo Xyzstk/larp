@@ -71,58 +71,73 @@ pub(super) fn native_compute(kind: u32) -> bool {
         && crate::host::late() && crate::host::host().is_some()
 }
 
-/// Whether list calls are only written down when `LARP_DEFER_LISTS` is
-/// enabled (with a host device).
+/// Whether the explicit worker or adaptive mode is active (a host is required).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if let Some(&on) = ON.get() {
-        return on;
-    }
-    if !asked() {
-        return *ON.get_or_init(|| false);
-    }
-    // Not decided before the host device exists, so an early caller (a
-    // global-table bind) does not turn it off for the run.
-    if crate::host::host().is_none() {
-        return false;
-    }
-    *ON.get_or_init(|| {
+    startup::active(&ON, requested_mode, || crate::host::host().is_some(), |mode| {
+        let _ = AUTO.set(mode == startup::Mode::Adaptive);
         start();
-        true
     })
 }
 
-fn asked_value(word: Option<&str>) -> bool {
-    matches!(word, Some("1" | "on" | "true" | "yes"))
+/// The same request controls both activation and native compute's caller fallback.
+fn requested_mode() -> Option<startup::Mode> {
+    static MODE: OnceLock<Option<startup::Mode>> = OnceLock::new();
+    *MODE.get_or_init(|| startup::Mode::from_word(
+        larp_core::switch::word("LARP_DEFER_LISTS", startup::Mode::WORDS),
+    ))
 }
 
-#[cfg(test)]
-mod asked_tests {
-    use super::asked_value;
+mod adapt;
+mod startup;
 
-    #[test]
-    fn unset_is_off_by_default() {
-        assert!(!asked_value(None));
+/// `LARP_DEFER_LISTS=auto` ([`adapt`]).
+static AUTO: OnceLock<bool> = OnceLock::new();
+/// Whether threads of ours translate what is handed over now (always with
+/// `LARP_DEFER_LISTS=1`; as [`adapt`] decides with `auto`).
+static DEFERRING: AtomicBool = AtomicBool::new(true);
+static ADAPT: Mutex<Option<adapt::Adapt>> = Mutex::new(None);
+
+fn deferring() -> bool {
+    DEFERRING.load(Relaxed)
+}
+
+/// A frame the title presented (`crate::host`'s meter): with
+/// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
+pub(crate) fn frame(now: std::time::Instant) {
+    if !AUTO.get().copied().unwrap_or(false) {
+        return;
     }
-
-    #[test]
-    fn explicit_on_is_opt_in() {
-        assert!(asked_value(Some("1")));
+    let mut adapt = held(&ADAPT);
+    let adapt = adapt.get_or_insert_with(|| {
+        tracing::info!("deferred lists (auto): trying threads of ours and the title's own in turn");
+        adapt::Adapt::new(now)
+    });
+    let previous = adapt.defer();
+    let verdict = adapt.frame(now, crate::draw::drawn());
+    // Recording workers read this on handoff. Do not write to the shared line
+    // on every present when the decision did not change.
+    if previous != adapt.defer() {
+        DEFERRING.store(adapt.defer(), Relaxed);
     }
-
-    #[test]
-    fn explicit_off_stays_off() {
-        assert!(!asked_value(Some("0")));
+    if let Some(v) = verdict {
+        tracing::info!(
+            ours = v.defer,
+            pairs = v.pairs,
+            ours_better_in = v.wins,
+            score_ours_over_titles = format_args!("{:.3}", v.ratio),
+            "deferred lists (auto): {} translate for the next {} s",
+            if v.defer { "threads of ours" } else { "the title's threads" },
+            v.duration().as_secs(),
+        );
     }
 }
 
-/// `LARP_DEFER_LISTS`: unset, empty and unknown words stay off.
-fn asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        let words = ["1", "on", "true", "yes", "0", "off", "false", "no"];
-        asked_value(larp_core::switch::word("LARP_DEFER_LISTS", &words))
-    })
+fn caller_translates(kind: u32) -> bool {
+    // Infrastructure-only native compute keeps main's caller path when no
+    // worker mode was requested, except while already holding table locks.
+    (kind == 2 && requested_mode().is_none() && !holding())
+        || (!deferring() && !rewriting())
 }
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -322,7 +337,9 @@ impl Front {
         };
         // (Else a thread, of ours or the title's, is on it and takes this
         // chunk too, in order.)
-        if schedule && wait && recording.kind == 2 && !asked() && !holding() {
+        // A submit with wait=false must publish its entire slice first. Never run
+        // an adaptive caller inline during a rewrite: it may need the same table.
+        if schedule && wait && caller_translates(recording.kind) {
             recording.run_guarded();
         } else if schedule {
             held(&READY).push_back(recording.clone());
