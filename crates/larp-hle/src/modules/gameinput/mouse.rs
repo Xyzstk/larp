@@ -8755,7 +8755,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_vehicle_camera_hold_follows_a_slow_mouse_after_a_pad() {
-        use super::super::{LastInput, Packets, camera_input, last_input};
+        use super::super::{LastInput, Packets, camera_input, last_input, note_input};
 
         const CHILD: &str = "LARP_TEST_CAMERA_INPUT_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -8795,6 +8795,8 @@ mod tests {
             let mut pad = || {
                 packet += 1;
                 packets.read(0, packet, u32::from(A), &pressed);
+                // The real poll publishes the selected pad after takeover.
+                note_input(LastInput::Pad);
             };
             pad();
             assert_eq!(camera_input(), Some(LastInput::Pad));

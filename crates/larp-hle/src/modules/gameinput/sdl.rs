@@ -318,9 +318,12 @@ unsafe fn text(s: *const c_char) -> String {
 /// SDL_GamepadType from SDL 3.4 headers. Do not infer a family
 /// from a device name, or classify unrelated/unknown types as Nintendo.
 fn input_kind(gamepad_type: c_int) -> LastInput {
+    const PS4: c_int = 5;
+    const PS5: c_int = 6;
     const NINTENDO_SWITCH_PRO: c_int = 7;
     const NINTENDO_SWITCH_JOYCON_PAIR: c_int = 10;
     match gamepad_type {
+        PS4 | PS5 => LastInput::PlayStationPad,
         NINTENDO_SWITCH_PRO | NINTENDO_SWITCH_JOYCON_PAIR => LastInput::NintendoPad,
         _ => LastInput::Pad,
     }
@@ -376,6 +379,10 @@ impl Source for Sdl {
         self.steam[slot] = pad.steam;
         self.packets.read_as(slot, pad.changes, pad.down, &pad.state, pad.input);
         Some(pad.state)
+    }
+
+    fn input_kind(&self, slot: usize) -> Option<LastInput> {
+        self.packets.input_kind(slot)
     }
 
     fn steam_pads(&self) -> [Option<Sony>; PADS] {
@@ -1148,11 +1155,14 @@ mod tests {
 
     #[test]
     fn nintendo_prompts_accept_switch_pro_and_paired_joycons_only() {
+        for kind in [5, 6] {
+            assert_eq!(input_kind(kind), LastInput::PlayStationPad, "SDL type {kind}");
+        }
         for kind in [7, 10] {
             assert_eq!(input_kind(kind), LastInput::NintendoPad);
         }
         // Individual Joy-Cons (8/9) and GameCube (11) have different layouts.
-        for kind in [-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 255, c_int::MAX] {
+        for kind in [-1, 0, 1, 2, 3, 4, 8, 9, 11, 12, 255, c_int::MAX] {
             assert_eq!(input_kind(kind), LastInput::Pad, "SDL type {kind}");
         }
     }

@@ -1021,9 +1021,9 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
 }
 
 /// What `LARP_PROMPTS=auto` shows for the last device used. SDL Switch
-/// Pro and paired Joy-Con input selects Nintendo labels. Generic pads
-/// retain the existing PlayStation startup fallback; until any input,
-/// `at_start` is used.
+/// Pro and paired Joy-Con input selects Nintendo labels; PlayStation pads
+/// (native HID or SDL PS4/PS5) select PlayStation symbols; Xbox and other
+/// generic pads select Xbox labels. Until any input, `at_start` is used.
 fn follow_last_input(
     last: Option<larp_hle::modules::gameinput::LastInput>,
     at_start: Option<larp_game::prompts::Style>,
@@ -1035,7 +1035,7 @@ fn follow_last_input(
         Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
         Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
         Some(LastInput::NintendoPad) => Some(Style::Nintendo),
-        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+        Some(LastInput::Pad) => None,
     }
 }
 
@@ -1129,12 +1129,8 @@ mod prompt_style_tests {
         }
         for previous in [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::Nintendo)] {
             assert_eq!(follow_last_input(Some(LastInput::NintendoPad), previous), Some(Style::Nintendo));
-            assert_eq!(
-                follow_last_input(Some(LastInput::Pad), previous),
-                (previous == Some(Style::PlayStation)).then_some(Style::PlayStation),
-            );
+            assert_eq!(follow_last_input(Some(LastInput::Pad), previous), None);
         }
-        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::Nintendo)), None);
     }
 
     #[test]

@@ -393,7 +393,7 @@ pub enum LastInput {
     KeyboardMouse,
     /// A host pad read through XInput or an unclassified SDL pad.
     Pad,
-    /// A DualSense or DualShock 4 read over native HID.
+    /// A DualSense or DualShock 4 read over native HID or SDL.
     PlayStationPad,
     /// A Switch Pro or paired Joy-Con identified by SDL.
     NintendoPad,
@@ -559,6 +559,8 @@ struct Packets {
     /// Per slot, what was down when last read: XInput's button bits, and
     /// above them the two triggers past half way.
     down: [u32; PADS],
+    /// The controller family belonging to each slot's latest state snapshot.
+    input: [Option<LastInput>; PADS],
 }
 
 impl Packets {
@@ -575,6 +577,7 @@ impl Packets {
             self.packet[slot] = Some(packet);
             stats::host_packet(slot, steps);
         }
+        self.input[slot] = Some(input);
         // A line per press and release, with the log's own time: beside
         // the kernel's time for the same event (`evtest` on the pad) it
         // gives the delay below this read.
@@ -590,18 +593,20 @@ impl Packets {
             self.down[slot] = down;
         }
         observe_host_pad(slot, pad);
-        if pad.pressed() {
-            note_input(input);
-            mouse::note_pad_activity();
-        }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
         }
     }
 
-    /// `slot` was found empty: the next pad there starts a count of its own.
+    /// Controller family for the latest sample in a host slot.
+    fn input_kind(&self, slot: usize) -> Option<LastInput> {
+        self.input[slot]
+    }
+
+    /// The slot was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
+        self.input[slot] = None;
         if self.packet[slot].take().is_some() { ACTIVITY.gone(slot); }
     }
 }
@@ -622,6 +627,8 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// Controller family for the last reading of a host slot, when known.
+    fn input_kind(&self, _slot: usize) -> Option<LastInput> { None }
     /// Steam Input families in the slots just read. XInput has no such metadata.
     fn steam_pads(&self) -> [Option<playstation::Sony>; PADS] {
         [None; PADS]
@@ -1445,11 +1452,12 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (pads, pad_inputs, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let pad_inputs = std::array::from_fn(|slot| source.input_kind(slot));
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -1461,7 +1469,7 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (pads, pad_inputs, keys)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
@@ -1469,7 +1477,17 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let events = {
+            let mut state = self.state();
+            let (events, switched_from) =
+                state.poll_with_inputs(&self.devices, pads, pad_inputs, keys, blocked);
+            // Write the stop-rumble while still holding `state` so a concurrent
+            // `set_rumble` cannot race and overwrite `(0, 0)` on `old_slot`.
+            if let Some(old_slot) = switched_from {
+                self.rumble[old_slot].store(RUMBLE_SET, Ordering::Relaxed);
+            }
+            events
+        };
         stats::polled();
         self.deliver(events);
     }
@@ -1510,13 +1528,25 @@ impl Hub {
 }
 
 impl State {
+    #[cfg(test)]
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
+        pads: [Option<PadState>; PADS],
+        keys: Vec<KeyState>,
+        blocked: bool,
+    ) -> (Vec<Event>, Option<usize>) {
+        self.poll_with_inputs(devices, pads, [Some(LastInput::Pad); PADS], keys, blocked)
+    }
+
+    fn poll_with_inputs(
+        &mut self,
+        devices: &[Device; DEVICES],
         mut pads: [Option<PadState>; PADS],
+        pad_inputs: [Option<LastInput>; PADS],
         mut keys: Vec<KeyState>,
         blocked: bool,
-    ) -> Vec<Event> {
+    ) -> (Vec<Event>, Option<usize>) {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         #[cfg(windows)]
@@ -1524,13 +1554,24 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
-        } else if !keys.is_empty() {
-            mouse::note_kbm_activity();
-        }
-        if !keys.is_empty() {
-            note_input(LastInput::KeyboardMouse);
         }
         let any_pad = pads.iter().any(Option::is_some);
+        // Publish the selected pad before drop-pause and maps_keys consult last_input.
+        // Keyboard is applied afterward so it wins if both sources report input.
+        let takeover = self.takeover.poll_with_inputs(
+            &mut pads,
+            self.slots[FALLBACK].connected,
+            blocked,
+            pad_inputs,
+        );
+        if let Some(input) = takeover.active_input {
+            note_input(input);
+            mouse::note_pad_activity();
+        }
+        if !keys.is_empty() {
+            mouse::note_kbm_activity();
+            note_input(LastInput::KeyboardMouse);
+        }
         // While the pad in use is gone, no stand-in: the title shows its own
         // "controller disconnected" screen.
         let held_back = self.drop_pause.poll(drop_pause::Seen {
@@ -1580,11 +1621,10 @@ impl State {
         let capture = mapped && mouse::mouse_captured();
         let puzzle_active = capture && direct && (actions::puzzle_mode() != mouse::PuzzleMode::None || actions::pool_placing() || actions::fishing_active());
         let gym_active = capture && direct && actions::gym_active(now);
-        // A pad that connected beside the stand-in is on its device, so the
-        // device the title took as its gamepad stays.
-        let own = std::array::from_fn(|slot| self.slots[slot].connected);
-        let taken_over = self.takeover.poll(&mut pads, own, self.slots[FALLBACK].connected);
-        let fallback = taken_over.or_else(|| (!any_pad && !held_back).then(PadState::default));
+        // Route all connected host pads through one stable logical device so
+        // the single-player title responds to whichever pad the player uses
+        // without disconnecting when another pad comes or goes.
+        let fallback = takeover.fallback.or_else(|| (!any_pad && !held_back).then(PadState::default));
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1604,7 +1644,7 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(if direct { Vec::new() } else { keys })), now, &mut events);
-        events
+        (events, takeover.switched_from)
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -1691,7 +1731,7 @@ mod connection_tests {
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
     ) -> Vec<(usize, bool)> {
-        let events = state.poll(devices, pads, Vec::new(), false);
+        let (events, _) = state.poll(devices, pads, Vec::new(), false);
         events
             .iter()
             .map(|e| (e.device, e.current & STATUS_CONNECTED != 0))
@@ -1709,8 +1749,9 @@ mod connection_tests {
         // stays, and no "controller disconnected" screen comes up.
         assert_eq!(told(&mut s, &devices, [None, pad, None, None]), []);
         assert_eq!(told(&mut s, &devices, [None, pad, None, None]), []);
-        // A second pad is a device of its own.
-        assert_eq!(told(&mut s, &devices, [None, pad, pad, None]), [(2, true)]);
+        // A second pad shares the same logical device so the single-player
+        // title responds to whichever pad the player presses.
+        assert_eq!(told(&mut s, &devices, [None, pad, pad, None]), []);
         // A pad there from the start is a device of its own, and the stand-in
         // never connects.
         let mut s = state();
@@ -1861,14 +1902,16 @@ impl Source for PlayStationSource {
             slot,
             playstation::mode(),
             playstation::pads_into,
-            |slot, ps_pad| {
-                observe_host_pad(slot, ps_pad);
-                if ps_pad.pressed() {
-                    note_input(LastInput::PlayStationPad);
-                    mouse::note_pad_activity();
-                }
-            },
+            |slot, ps_pad| observe_host_pad(slot, ps_pad),
         )
+    }
+
+    fn input_kind(&self, slot: usize) -> Option<LastInput> {
+        if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != u64::MAX {
+            Some(LastInput::PlayStationPad)
+        } else {
+            self.inner.input_kind(slot)
+        }
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
@@ -2318,24 +2361,24 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-/// The host slot that rumble set on device `index` goes to: a pad's own, and
-/// for the stand-in's device the slot of the pad on it (`taken_over`), if
-/// any. The keyboard has none.
-fn rumble_slot(index: usize, taken_over: impl FnOnce() -> Option<usize>) -> Option<usize> {
-    match index {
-        FALLBACK => taken_over(),
-        slot if slot < PADS => Some(slot),
-        _ => None,
+/// The host slot that rumble set on device `index` goes to: the active host
+/// slot backing the logical gamepad device (`mapped`), if any. The keyboard
+/// has none.
+fn rumble_slot(index: usize, mapped: impl FnOnce(usize) -> Option<usize>) -> Option<usize> {
+    if index <= FALLBACK {
+        mapped(index)
+    } else {
+        None
     }
 }
 
 #[cfg(test)]
 #[test]
 fn rumble_on_the_stand_in_device_reaches_the_pad_on_it() {
-    assert_eq!(rumble_slot(FALLBACK, || Some(2)), Some(2));
-    assert_eq!(rumble_slot(FALLBACK, || None), None);
-    assert_eq!(rumble_slot(1, || Some(2)), Some(1));
-    assert_eq!(rumble_slot(KEYBOARD, || Some(2)), None);
+    assert_eq!(rumble_slot(FALLBACK, |i| (i == FALLBACK).then_some(2)), Some(2));
+    assert_eq!(rumble_slot(FALLBACK, |_| None), None);
+    assert_eq!(rumble_slot(0, |i| (i == 0).then_some(1)), Some(1));
+    assert_eq!(rumble_slot(KEYBOARD, |_| Some(2)), None);
 }
 
 // shortcut: trigger motors are dropped. XInput has none; SDL drives them
@@ -2344,9 +2387,6 @@ fn rumble_on_the_stand_in_device_reaches_the_pad_on_it() {
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    let Some(slot) = rumble_slot(device.index, || device.hub().state().takeover.slot()) else {
-        return;
-    };
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
@@ -2358,12 +2398,19 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
-    // the rumble thread, which sets the newest on the host. The title calls
-    // this from its input update; the host's call can block, and under the
-    // source's lock it held up the readings as well.
+    // the rumble thread, which sets the newest on the host. Hold `state`
+    // across the atomic store so an active-pad switch in `Hub::poll` cannot
+    // race its `(0, 0)` stop against a stale slot lookup.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[slot].store(wanted, Ordering::Relaxed);
+    let hub = device.hub();
+    {
+        let state = hub.state();
+        let Some(slot) = rumble_slot(device.index, |i| state.takeover.rumble_slot(i)) else {
+            return;
+        };
+        hub.rumble[slot].store(wanted, Ordering::Relaxed);
+    }
     stats::rumble(asked.elapsed());
 }
 
@@ -2637,6 +2684,10 @@ mod host {
             let pad = convert(&state.Gamepad);
             self.packets.read(slot, state.dwPacketNumber, down, &pad);
             Some(pad)
+        }
+
+        fn input_kind(&self, slot: usize) -> Option<LastInput> {
+            self.packets.input_kind(slot)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
