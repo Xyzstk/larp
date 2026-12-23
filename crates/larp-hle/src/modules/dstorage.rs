@@ -1722,8 +1722,7 @@ fn unpacked_source(
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = ScratchBuf::take(ScratchSlot::Packed, request.intermediate_size as usize)
             .map_err(|_| fail(request, file, E_OUTOFMEMORY, "allocating packed scratch"))?;
-        let n =
-            inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, file, hr, "zlib"))?;
+        let n = inflate_source(request, file, &source, packed.as_mut_slice())?;
         packed.truncate(n);
         drop(source);
         return Ok(SourceBytes::Scratch(packed));
@@ -1745,8 +1744,111 @@ fn unpack(
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, file, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, file, hr, "zlib")),
+        None => inflate_source(request, file, source, out),
     }
+}
+
+/// [`inflate`] of what [`read_source`] read for `request`, with a second try.
+///
+/// The title stops at a failed request, so a stream that does not inflate is
+/// read once more past Windows' file cache, where a second read through it
+/// could be given the same bad page, and inflated again. The second try goes
+/// into memory of ours: `out` may be the title's, and the stream was good if
+/// another thread wrote there meanwhile.
+///
+/// The second try has to fill `out`, as the title's chunks do. Behind a shorter
+/// one would lie what the failed try wrote, in a request that counts as good.
+fn inflate_source(
+    request: &Request,
+    file: Option<&store::FileId>,
+    source: &[u8],
+    out: &mut [u8],
+) -> Result<usize, HRESULT> {
+    let hr = match inflate(source, out) {
+        Ok(n) => return Ok(n),
+        Err(hr) => hr,
+    };
+    let again = read_uncached(request, source.len());
+    let mut beside = Vec::new();
+    if beside.try_reserve_exact(out.len()).is_err() {
+        return Err(fail(request, file, hr, "zlib"));
+    }
+    beside.resize(out.len(), 0);
+    match keep_first_inflate_error(
+        hr,
+        inflate(again.as_deref().unwrap_or(source), &mut beside),
+    ) {
+        Ok(n) if n == out.len() => {
+            out.copy_from_slice(&beside);
+            tracing::warn!(
+                offset = request.offset,
+                source_size = request.source_size,
+                file = ?file.map(|f| file_name(f.path())),
+                bytes_changed = again.as_deref().is_some_and(|again| again != source),
+                "dstorage: a compressed read that failed was good at the second try; if this repeats, check the \
+                 PC's memory and drive"
+            );
+            Ok(n)
+        }
+        Ok(_) => Err(fail(request, file, hr, "zlib")),
+        Err(hr) => Err(fail(request, file, hr, "zlib")),
+    }
+}
+
+/// Keeps the original zlib failure if the retry fails too.
+fn keep_first_inflate_error(
+    first: HRESULT,
+    retry: Result<usize, HRESULT>,
+) -> Result<usize, HRESULT> {
+    retry.map_err(|_| first)
+}
+
+/// The `size` source bytes of a request, read from its file past Windows' file
+/// cache; `None` for a memory source and on any failure.
+#[cold]
+fn read_uncached(request: &Request, size: usize) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile};
+    const GENERIC_READ: u32 = 0x8000_0000;
+    /// Such a read starts, ends and lands on whole sectors, of 4 KiB at most.
+    const SECTOR: usize = 4096;
+    #[derive(Clone, Copy)]
+    #[repr(align(4096))]
+    struct Sector(#[allow(dead_code)] [u8; SECTOR]);
+
+    if request.options & MEMORY_SOURCE != 0 || size == 0 {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    // SAFETY: a live handle of ours, opened again with the same access.
+    let handle =
+        unsafe { ReOpenFile(state.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING) };
+    if handle.is_null() || handle as isize == -1 {
+        return None;
+    }
+    // SAFETY: a handle just opened that nothing else owns.
+    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let skip = (request.offset % SECTOR as u64) as usize;
+    let start = request.offset - skip as u64;
+    let wanted = skip.checked_add(size)?;
+    let mut sectors: Vec<Sector> = Vec::new();
+    sectors.try_reserve_exact(wanted.div_ceil(SECTOR)).ok()?;
+    sectors.resize(wanted.div_ceil(SECTOR), Sector([0; SECTOR]));
+    // SAFETY: initialized arrays of bytes, one after another, with no padding.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(sectors.as_mut_ptr().cast::<u8>(), sectors.len() * SECTOR) };
+    let mut done = 0;
+    while done < wanted {
+        let n = file.seek_read(&mut bytes[done..], start + done as u64).ok()?;
+        done += n;
+        // The file's last sector comes short; nothing can be read after it.
+        if n == 0 || (n % SECTOR != 0 && done < wanted) {
+            return None;
+        }
+    }
+    let mut read = Vec::new();
+    read.try_reserve_exact(size).ok()?;
+    read.extend_from_slice(&bytes[skip..wanted]);
+    Some(read)
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -4036,6 +4138,58 @@ mod failure_tests {
         // A destination one byte short is refused, as before.
         let mut short = vec![0u8; hello.len() - 1];
         assert_eq!(inflate_into(HELLO, &mut short), Err(INVALID_DATA));
+    }
+
+    #[test]
+    fn a_failed_retry_keeps_the_first_zlib_error() {
+        assert_eq!(
+            keep_first_inflate_error(E_OUTOFMEMORY, Err(INVALID_DATA)),
+            Err(E_OUTOFMEMORY)
+        );
+        assert_eq!(keep_first_inflate_error(E_OUTOFMEMORY, Ok(12)), Ok(12));
+    }
+
+    /// A source spoiled on its way in is read from the file again and inflates.
+    /// The stream crosses a sector's end, and ends the file.
+    #[test]
+    fn a_spoiled_read_is_read_again_from_the_file() {
+        const OFFSET: usize = 4096 * 3 - 7;
+        let mut content = vec![0xEE; OFFSET];
+        content.extend_from_slice(HELLO);
+        let (file, at) = file_at(&content, "world.rpf");
+        let hello = b"hello world ".repeat(20);
+        let mut out = vec![0u8; hello.len()];
+        let r = read_request(
+            file.cast_const(),
+            ZLIB,
+            OFFSET as u64,
+            HELLO.len() as u32,
+            out.as_mut_ptr().cast(),
+            hello.len() as u32,
+        );
+        assert_eq!(read_uncached(&r, HELLO.len()).as_deref(), Some(HELLO));
+        assert_eq!(read_uncached(&r, HELLO.len() + 1), None, "past the file's end");
+        let mut spoiled = HELLO.to_vec();
+        spoiled[9] ^= 0x10;
+        let mut into = vec![0u8; hello.len()];
+        let lines = Lines::default();
+        let result = tracing::subscriber::with_default(lines.clone(), || {
+            inflate_source(&r, file_id(&r), &spoiled, &mut into)
+        });
+        assert_eq!(result, Ok(hello.len()));
+        assert_eq!(into, hello);
+        assert_eq!(lines.events().len(), 1);
+        assert_eq!(lines.field(0, "bytes_changed").as_deref(), Some("true"));
+        // Good again but short of the buffer: the failed try may have written past its end.
+        let mut longer = vec![0xAA; hello.len() + 16];
+        assert_eq!(inflate_source(&r, file_id(&r), HELLO, &mut longer), Ok(hello.len()), "short at the first try");
+        assert_eq!(longer[hello.len()..], [0xAA; 16]);
+        assert_eq!(inflate_source(&r, file_id(&r), &spoiled, &mut longer), Err(INVALID_DATA));
+        // Memory has no file to read again: it fails as before.
+        let memory = Request { options: ZLIB | MEMORY_SOURCE, source: spoiled.as_ptr().cast(), ..r };
+        assert_eq!(inflate_source(&memory, None, &spoiled, &mut into), Err(INVALID_DATA));
+        release::<File>(file.cast());
+        let _ = std::fs::remove_file(at);
     }
 
     #[test]
