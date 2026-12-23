@@ -190,6 +190,24 @@ pub(crate) fn note(why: u8, slot: u8, offset: u32, view: &View) {
     });
 }
 
+/// Adds a completed stage's null buffer views to the shared diagnostics totals.
+fn accumulate_buffer_stage(t: &mut Totals, program: String, buffers: &[u8]) {
+    if buffers.is_empty() {
+        return;
+    }
+    let counts = t.programs.entry(program).or_default();
+    let mut any = [false; REASONS];
+    for &why in buffers {
+        let why = usize::from(why).min(REASONS - 1);
+        counts[why] += 1;
+        t.entries[why] += 1;
+        any[why] = true;
+    }
+    for (why, hit) in any.into_iter().enumerate() {
+        t.binds[why] += u64::from(hit);
+    }
+}
+
 #[derive(Default)]
 struct Totals {
     /// Entries, and stage binds with at least one, by why.
@@ -272,22 +290,14 @@ pub(crate) fn end(stage: &str, hash: &str) {
         let mut t = MISMATCH_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
         *t.get_or_insert_with(HashMap::new).entry(format!("{stage} {hash}")).or_default() += mismatched;
     }
-    let buffers = BUFFER_STAGE.with_borrow_mut(std::mem::take);
-    if !buffers.is_empty() {
-        let mut t = BUFFER_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-        let t = t.get_or_insert_with(Totals::default);
-        let counts = t.programs.entry(format!("{stage} {hash}")).or_default();
-        let mut any = [false; REASONS];
-        for &why in &buffers {
-            let why = usize::from(why).min(REASONS - 1);
-            counts[why] += 1;
-            t.entries[why] += 1;
-            any[why] = true;
+    BUFFER_STAGE.with_borrow_mut(|buffers| {
+        if !buffers.is_empty() {
+            let mut t = BUFFER_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            let t = t.get_or_insert_with(Totals::default);
+            accumulate_buffer_stage(t, format!("{stage} {hash}"), buffers);
+            buffers.clear();
         }
-        for (why, hit) in any.into_iter().enumerate() {
-            t.binds[why] += u64::from(hit);
-        }
-    }
+    });
     let seen = STAGE.with_borrow_mut(std::mem::take);
     if seen.is_empty() {
         return;
@@ -438,4 +448,139 @@ pub(crate) fn line(frames: f64) {
         roots.len(),
         top.join("; "),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_stage_counts_preserve_per_reason_entries_and_binds() {
+        let stage = [BUF_FIRST, BUF_FIRST, BUF_FIRST + 1, u8::MAX];
+        let first = usize::from(BUF_FIRST);
+        let second = first + 1;
+        let last = REASONS - 1;
+
+        let mut totals = Totals::default();
+        accumulate_buffer_stage(&mut totals, "compute abc".to_owned(), &stage);
+        accumulate_buffer_stage(&mut totals, "compute abc".to_owned(), &stage);
+        assert_eq!(
+            (
+                totals.entries[first],
+                totals.entries[second],
+                totals.entries[last]
+            ),
+            (4, 2, 2)
+        );
+        assert_eq!(
+            (
+                totals.binds[first],
+                totals.binds[second],
+                totals.binds[last]
+            ),
+            (2, 2, 2)
+        );
+        assert_eq!(totals.programs["compute abc"][first], 4);
+    }
+
+    #[test]
+    fn end_reuses_buffer_stage_capacity() {
+        let capacity = BUFFER_STAGE.with_borrow_mut(|buffers| {
+            buffers.clear();
+            buffers.reserve(16);
+            buffers.extend([BUF_FIRST, BUF_FIRST + 1]);
+            buffers.capacity()
+        });
+
+        end("compute", "capacity-test");
+
+        let program_counts = {
+            let mut totals = BUFFER_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            totals
+                .as_mut()
+                .and_then(|totals| totals.programs.remove("compute capacity-test"))
+                .expect("end must record the buffer-stage program")
+        };
+        assert_eq!(program_counts[usize::from(BUF_FIRST)], 1);
+        assert_eq!(program_counts[usize::from(BUF_FIRST + 1)], 1);
+
+        BUFFER_STAGE.with_borrow(|buffers| {
+            assert!(buffers.is_empty());
+            assert_eq!(buffers.capacity(), capacity);
+        });
+    }
+
+    #[test]
+    fn empty_buffer_stage_does_not_create_program_totals() {
+        let mut totals = Totals::default();
+        accumulate_buffer_stage(&mut totals, String::new(), &[]);
+        assert!(totals.programs.is_empty());
+        assert!(totals.entries.iter().all(|&count| count == 0));
+        assert!(totals.binds.iter().all(|&count| count == 0));
+    }
+
+    /// Isolates scratch Vec reuse; it does not model driver or global-lock costs.
+    /// cargo test --release -p larp-gpu --features diagnostics --lib buffer_stage_accounting_throughput -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn buffer_stage_accounting_throughput() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const STAGES: usize = 10_000;
+        for entries in [0usize, 1, 8, 64, 256] {
+            let start = Instant::now();
+            let mut old = Vec::new();
+            let mut old_total = 0u64;
+            for stage in 0..STAGES {
+                old.clear();
+                for i in 0..entries {
+                    old.push((BUF_FIRST as usize + (i + stage) % 4) as u8);
+                }
+                let detached = std::mem::take(&mut old);
+                if !detached.is_empty() {
+                    let mut counts = [0u64; REASONS];
+                    let mut any = [false; REASONS];
+                    for &why in &detached {
+                        let why = usize::from(why).min(REASONS - 1);
+                        counts[why] += 1;
+                        any[why] = true;
+                    }
+                    let binds = any.map(u64::from);
+                    old_total += detached.len() as u64;
+                    black_box((counts, binds, detached));
+                }
+            }
+            let old_elapsed = start.elapsed();
+
+            let start = Instant::now();
+            let mut new = Vec::new();
+            let mut new_total = 0u64;
+            for stage in 0..STAGES {
+                new.clear();
+                for i in 0..entries {
+                    new.push((BUF_FIRST as usize + (i + stage) % 4) as u8);
+                }
+                if !new.is_empty() {
+                    let mut counts = [0u64; REASONS];
+                    let mut any = [false; REASONS];
+                    for &why in &new {
+                        let why = usize::from(why).min(REASONS - 1);
+                        counts[why] += 1;
+                        any[why] = true;
+                    }
+                    let binds = any.map(u64::from);
+                    new_total += new.len() as u64;
+                    black_box((counts, binds, &new));
+                    new.clear();
+                }
+            }
+            let new_elapsed = start.elapsed();
+
+            assert_eq!(old_total, new_total);
+            println!(
+                "{entries} entries/stage: Vec+take {old_elapsed:?}; Vec reuse {new_elapsed:?}"
+            );
+        }
+    }
 }
