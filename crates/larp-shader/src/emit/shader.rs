@@ -1033,6 +1033,7 @@ impl Shader {
         } else {
             self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
+        self.fix_road_normals();
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
         let pixel = self.program_kind().1 == 0;

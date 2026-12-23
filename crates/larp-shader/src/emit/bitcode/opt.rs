@@ -65,6 +65,7 @@ use std::hash::{Hash, Hasher};
 #[path = "d2.rs"]
 mod d2;
 mod guarded_facts;
+mod road;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, PACKED_HALF_STEPS,
