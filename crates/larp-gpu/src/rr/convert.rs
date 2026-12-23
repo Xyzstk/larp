@@ -19,9 +19,9 @@
 //! The guides rest in the common layout, which holds the upscaler's read,
 //! and are taken to the unordered access layout and back around the pass.
 //!
-//! The guides are made only while the card has room for them and something
-//! besides ([`admit`]), and go even on skipped frames when it runs out
-//! ([`check_pressure`]). They are made with no lock
+//! The first guides of a run are made only while the card has room for them
+//! and something besides ([`admit`]). Once there, they go on a full card only
+//! while no frame uses them ([`check_pressure`]). They are made with no lock
 //! held, so what lets them go meanwhile also refuses the ones being made
 //! ([`GuidesState`]).
 
@@ -588,15 +588,20 @@ fn guide_desc([width, height]: [u32; 2]) -> D3D12_RESOURCE_DESC {
     }
 }
 
-/// With less than this free on the card besides the guides, none are made:
-/// what the title streams in the next seconds goes first.
+/// With less than this free on the card besides the guides, the run's first
+/// ones are not made: what the title streams in the next seconds goes first.
+/// Asked of the first ones alone ([`GuidesState::had`]).
 const ROOM_TO_MAKE: u64 = 512 << 20;
-/// With less than this free the guides there are go.
+/// With less than this free the guides go that no frame uses
+/// ([`check_pressure`]).
 const ROOM_TO_KEEP: u64 = 256 << 20;
+/// Frames in a row without ray reconstruction after which the guides count
+/// as not used: a menu or a load, not a lone frame that went without.
+const UNUSED_AFTER: u32 = 120;
 /// Frames until guides that could not be made are tried again.
 const RETRY_AFTER: u64 = 120;
 
-fn under_pressure(headroom: Option<u64>) -> bool {
+pub(super) fn under_pressure(headroom: Option<u64>) -> bool {
     headroom.is_some_and(|room| room < ROOM_TO_KEEP)
 }
 
@@ -628,6 +633,13 @@ enum GuideSlot<T> {
 /// What a method gives back holds textures, whose last release is a host
 /// call: the caller drops it once it has left the state's lock.
 struct GuidesState<T> {
+    /// Guides were made in this run. The card's room is asked for the first
+    /// ones only: the layer fills the card up to its target
+    /// (`crate::cardmem`), so on a card the title's world fills the room for
+    /// others never comes back, and ray reconstruction would stay off for the
+    /// rest of the run. Nor would it be a gain: without guides super
+    /// resolution's feature is made beside ray reconstruction's.
+    had: bool,
     generation: u64,
     slot: GuideSlot<T>,
 }
@@ -644,6 +656,7 @@ enum Begun<T> {
 impl<T: Clone> GuidesState<T> {
     const fn new() -> Self {
         GuidesState {
+            had: false,
             generation: 0,
             slot: GuideSlot::Empty,
         }
@@ -662,7 +675,8 @@ impl<T: Clone> GuidesState<T> {
     /// Whether a pass of `frame` at `render` pixels has guides here or may
     /// make them, where they take `bytes` and `headroom` bytes of the card
     /// are free (`None`: not known, which is no sign of a full card). Guides
-    /// the card has no room for any more are let go, made or being made.
+    /// of another size are let go, and so are the run's first ones when the
+    /// card runs out of room while they are made.
     ///
     /// Refused for want of room ([`Fallback::Budget`]), it is asked anew at
     /// the next frame. A making that failed is tried again after
@@ -675,18 +689,15 @@ impl<T: Clone> GuidesState<T> {
         headroom: Option<u64>,
         frame: u64,
     ) -> (Result<(), Fallback>, GuideSlot<T>) {
-        let room = headroom.is_none_or(|room| room >= bytes.saturating_add(ROOM_TO_MAKE));
+        let room = self.had
+            || headroom.is_none_or(|room| room >= bytes.saturating_add(ROOM_TO_MAKE));
         match &mut self.slot {
-            GuideSlot::Ready { size, .. } if *size == render => {
-                if under_pressure(headroom) {
-                    (Err(Fallback::Budget), self.release())
-                } else {
-                    (Ok(()), GuideSlot::Empty)
-                }
-            }
+            GuideSlot::Ready { size, .. } if *size == render => (Ok(()), GuideSlot::Empty),
             // What they take may not be off the card's free bytes yet.
             GuideSlot::Allocating { bytes, .. } => {
-                if headroom.is_some_and(|room| room < bytes.saturating_add(ROOM_TO_KEEP)) {
+                if !self.had
+                    && headroom.is_some_and(|room| room < bytes.saturating_add(ROOM_TO_KEEP))
+                {
                     (Err(Fallback::Budget), self.release())
                 } else {
                     (Err(Fallback::Conversion), GuideSlot::Empty)
@@ -756,6 +767,7 @@ impl<T: Clone> GuidesState<T> {
         }
         match made {
             Some(textures) => {
+                self.had = true;
                 self.slot = GuideSlot::Ready {
                     size: render,
                     textures: textures.clone(),
@@ -1033,14 +1045,15 @@ fn guides(
     guides
 }
 
-/// Releases the cache even when this frame cannot use guides. Below the
-/// keep threshold no new set can fit either, so skip device queries.
-pub(super) fn check_pressure(headroom: Option<u64>) -> Result<(), Fallback> {
-    if under_pressure(headroom) {
+/// Lets the guides go on a full card while no frame uses them, `without`
+/// frames in a row having gone without ray reconstruction before this one:
+/// asked at every frame, also one that cannot use guides. The guides in use
+/// stay: a full card is the usual state of one the title's world fills
+/// ([`GuidesState::had`]).
+pub(super) fn check_pressure(headroom: Option<u64>, without: u32) {
+    if without >= UNUSED_AFTER && under_pressure(headroom) {
         release_targets();
-        return Err(Fallback::Budget);
     }
-    Ok(())
 }
 
 /// Shared admission decision for the three mandatory guides, returning the
@@ -1075,8 +1088,8 @@ fn admit_guides_with<T: Clone>(
 /// Whether a pass of `frame` at `render` pixels can have its guides, with
 /// `headroom` bytes of the card free if that is known: the pass itself is
 /// made, and its guides are there or may be made
-/// ([`GuidesState::admitted`]). Guides the card has no room for any more are
-/// let go here. Records nothing.
+/// ([`GuidesState::admitted`]). Guides of another size are let go here.
+/// Records nothing.
 /// Returns the remaining headroom for an optional hit guide.
 pub(super) fn admit(render: [u32; 2], headroom: Option<u64>, frame: u64) -> Result<Option<u64>, Fallback> {
     let texels = guide_bytes(render).ok_or(Fallback::Conversion)?;
@@ -2162,6 +2175,7 @@ mod tests {
 
     fn holding(slot: GuideSlot<&'static str>) -> State {
         GuidesState {
+            had: false,
             generation: 7,
             slot,
         }
@@ -2206,14 +2220,22 @@ mod tests {
             size: SIZE,
             textures: guides,
         };
-        for (room, keep) in [
-            (None, true),
-            (Some(256 * MIB), true),
-            (Some(256 * MIB - 1), false),
+        for (room, without, keep) in [
+            (None, UNUSED_AFTER, true),
+            (Some(256 * MIB), UNUSED_AFTER, true),
+            // A lone frame without a G-buffer: the next one uses them.
+            (Some(0), 0, true),
+            (Some(0), UNUSED_AFTER - 1, true),
+            (Some(256 * MIB - 1), UNUSED_AFTER, false),
         ] {
+            crate::rr::FALLBACK_STREAK.store(without, Relaxed);
             let result = crate::rr::preflight(&list, Some(kind), SIZE, 8, room);
             assert_eq!(result.err(), Some(why), "headroom {room:?}");
-            assert_eq!(kept().ready(SIZE), keep, "{why:?}, headroom {room:?}");
+            assert_eq!(
+                kept().ready(SIZE),
+                keep,
+                "{why:?}, headroom {room:?}, {without} frames without"
+            );
         }
         assert_eq!(live.strong_count(), 1, "held by the prior list");
         drop(prior);
@@ -2266,23 +2288,50 @@ mod tests {
     }
 
     #[test]
-    fn guides_go_when_the_card_runs_out() {
-        let ask = |headroom| {
+    fn guides_in_use_stay_on_a_full_card() {
+        for headroom in [None, Some(400 * MIB), Some(256 * MIB), Some(256 * MIB - 1), Some(0)] {
             let mut state = ready(SIZE);
             let (verdict, old) = state.admitted(SIZE, TAKE, headroom, 1);
-            (verdict, !empty(&state.slot), !empty(&old), state.generation)
-        };
-        // An output-only resize still uses this render size. A fresh
-        // allocation would fail between the keep and make thresholds.
-        assert_eq!(ask(Some(400 * MIB)), (Ok(()), true, false, 7));
-        assert_eq!(ask(Some(256 * MIB)), (Ok(()), true, false, 7));
-        assert_eq!(ask(None), (Ok(()), true, false, 7), "not known");
+            assert_eq!(
+                (verdict, state.ready(SIZE), empty(&old), state.generation),
+                (Ok(()), true, true, 7),
+                "{headroom:?}"
+            );
+        }
+    }
+
+    /// A card the title's world fills: the room falls under what is kept
+    /// free and stays there. Ray reconstruction ran before, so it goes on:
+    /// behind a load that let the guides go, at another size, and while they
+    /// are made.
+    #[test]
+    fn guides_come_back_on_a_card_that_stays_full() {
+        let mut state = State::new();
         assert_eq!(
-            ask(Some(256 * MIB - 1)),
-            (Err(Fallback::Budget), false, true, 8),
-            "given to the caller to drop"
+            state.admitted(SIZE, TAKE, Some(100 * MIB), 1).0,
+            Err(Fallback::Budget),
+            "the first ones of the run wait for room"
         );
-        // Another size's go whether the new ones may be made or not.
+        let generation = told_to_make(&mut state);
+        assert_eq!(state.finish(true, generation, SIZE, 2, Some("first")).0, Ok("first"));
+        for headroom in [Some(0), Some(100 * MIB), Some(255 * MIB)] {
+            state.release();
+            for size in [SIZE, [1920, 1080]] {
+                assert_eq!(state.admitted(size, TAKE, headroom, 3).0, Ok(()), "{headroom:?}");
+                let Ok(Begun::Make { generation, .. }) = state.begin(true, size, TAKE) else {
+                    panic!("not made at {size:?}, {headroom:?}");
+                };
+                // Another dispatch meanwhile waits a frame, and lets none go.
+                let (verdict, _) = state.admitted(size, TAKE, headroom, 3);
+                assert_eq!(verdict, Err(Fallback::Conversion), "{headroom:?}");
+                assert_eq!(state.finish(true, generation, size, 3, Some("again")).0, Ok("again"));
+                assert_eq!(state.admitted(size, TAKE, headroom, 4).0, Ok(()), "{headroom:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn guides_of_another_size_go_whether_the_new_ones_may_be_made_or_not() {
         for (headroom, verdict) in [
             (Some(TAKE + 512 * MIB), Ok(())),
             (Some(256 * MIB), Err(Fallback::Budget)),

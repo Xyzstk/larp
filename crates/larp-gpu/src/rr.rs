@@ -40,7 +40,8 @@
 //! and super resolution answers it, for one of the reasons of [`Fallback`]:
 //! each is counted on the session watch's line a minute ([`minute_line`])
 //! and the report line (`report_into`) and, but for the loading screens' and
-//! menus' lack of a G-buffer, said once.
+//! menus' lack of a G-buffer, said once. The settings menu tells what runs
+//! and why ([`status`]), and the log each start and stop ([`say_running`]).
 
 mod convert;
 pub(crate) mod gbuffer;
@@ -106,6 +107,23 @@ static FALLBACK_STREAK: AtomicU32 = AtomicU32::new(0);
 /// More than a camera cut or a late G-buffer costs, so the status does not
 /// flicker between two texts.
 const WAITING_AFTER: u32 = 8;
+/// The last 64 frames, the latest in the lowest bit: set for one that went
+/// without ray reconstruction. Clear before the first.
+static LATELY: AtomicU64 = AtomicU64::new(0);
+/// Of those, as many without it as [`status`] speaks of: the picture then
+/// changes between the two upscalers. A camera cut costs fewer.
+const PARTLY_FROM: u32 = 4;
+/// Why the last frame without it went without, as [`Fallback::index`] + 1; 0
+/// for none yet.
+static LAST_WHY: AtomicU32 = AtomicU32::new(0);
+
+/// What the log said last: ray reconstruction runs ([`say_running`]), and
+/// when, by `crate::host::now_ms`.
+static SAID_RUNNING: AtomicBool = AtomicBool::new(false);
+static SAID_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// The least between two lines of [`say_running`]: a scene that changes
+/// between the two upscalers all the time does not fill the log.
+const SAY_EVERY_MS: u64 = 10_000;
 
 /// Per-RR-feature history invalidation token shared between a DLSS RR
 /// feature and every [`Prelude`] recorded for it. When a prelude cannot read
@@ -162,7 +180,7 @@ fn nvidia_host() -> bool {
 fn refresh() {
     // Prime the cached adapter flag outside the lock so no host call runs under it.
     let _ = nvidia_host();
-    let _held = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    let held = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
     // The lock orders these reads after the stores of any refresh before it.
     let on = ready_from(
         asked(),
@@ -175,6 +193,45 @@ fn refresh() {
     if !on {
         ACTIVE_RUNNING.store(false, Relaxed);
     }
+    drop(held);
+    if !on && SAID_RUNNING.swap(false, Relaxed) {
+        // No frame says it any more ([`say_running`]).
+        tracing::info!("ray reconstruction: stops: {}", status_text(standing()).1);
+    }
+}
+
+/// Forgets what the frames so far told of themselves, for [`status`].
+fn tell_anew() {
+    ACTIVE_RUNNING.store(false, Relaxed);
+    FALLBACK_STREAK.store(0, Relaxed);
+    LATELY.store(0, Relaxed);
+    LAST_WHY.store(0, Relaxed);
+}
+
+/// A frame was upscaled with ray reconstruction (`running`) or is one of
+/// [`WAITING_AFTER`] or more in a row without it, `why`: said in the log
+/// where the last line said otherwise, [`SAY_EVERY_MS`] after that line at
+/// the earliest. Told at every such frame, so a change held back is said as
+/// soon as it may be, if it still holds.
+fn say_running(running: bool, why: &str, now_ms: u64) -> bool {
+    if SAID_RUNNING.load(Relaxed) == running {
+        return false;
+    }
+    let last = SAID_AT_MS.load(Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < SAY_EVERY_MS {
+        return false;
+    }
+    if SAID_RUNNING.swap(running, Relaxed) == running {
+        // Another thread's frame said it.
+        return false;
+    }
+    SAID_AT_MS.store(now_ms.max(1), Relaxed);
+    if running {
+        tracing::info!("ray reconstruction: starts: it upscales the frames from here on");
+    } else {
+        tracing::info!("ray reconstruction: stops: super resolution upscales the frames from here on: {why}");
+    }
+    true
 }
 
 /// Forgets the failures: ray reconstruction may be tried again from here on,
@@ -230,8 +287,10 @@ pub(crate) fn on_swap_chain_recreated() {
 pub(crate) fn on_last_context_destroyed() {
     forget();
     start_again();
-    ACTIVE_RUNNING.store(false, Relaxed);
-    FALLBACK_STREAK.store(0, Relaxed);
+    tell_anew();
+    // The next context starts a new diagnostic lifetime as well.
+    SAID_RUNNING.store(false, Relaxed);
+    SAID_AT_MS.store(0, Relaxed);
 }
 
 /// Asks for ray reconstruction (`Some(true)`), against it (`Some(false)`),
@@ -249,8 +308,7 @@ pub fn ask(on: Option<bool>) {
     if (was == ON) != (now == ON) {
         start_again();
         // No frame of what is asked now was upscaled yet.
-        ACTIVE_RUNNING.store(false, Relaxed);
-        FALLBACK_STREAK.store(0, Relaxed);
+        tell_anew();
     }
     refresh();
     if now != ON {
@@ -293,11 +351,32 @@ struct Standing {
     available: bool,
     stopped: bool,
     running: bool,
+    /// Of the last 64 frames, those without it.
+    without: u32,
+    /// Why the last of them went without; none without one yet.
+    why: Option<Fallback>,
+}
+
+fn standing() -> Standing {
+    Standing {
+        asked: asked(),
+        nvidia: nvidia_host(),
+        dlss: crate::dlss::upscaler() == crate::dlss::DLSS,
+        available: AVAILABLE.load(Relaxed),
+        stopped: STOPPED_AFTER_FAILURES.load(Relaxed),
+        running: running(),
+        without: LATELY.load(Relaxed).count_ones(),
+        why: LAST_WHY
+            .load(Relaxed)
+            .checked_sub(1)
+            .and_then(|i| Fallback::ALL.get(i as usize).copied()),
+    }
 }
 
 /// The settings menu's text key and its English text, for a locale that
 /// does not have it: the first of its needs that is missing, else whether
-/// frames get it.
+/// frames get it. (`{0}`: why not, [`Fallback::told`]; `{1}`: how many of
+/// the last 64 frames.)
 fn status_text(s: Standing) -> (&'static str, &'static str) {
     if !s.asked {
         ("status.rr_off", "Ray Reconstruction off.")
@@ -321,8 +400,18 @@ fn status_text(s: Standing) -> (&'static str, &'static str) {
             "status.rr_stopped",
             "Ray Reconstruction stopped after repeated failures; turn it off and on to try again.",
         )
+    } else if s.running && s.without >= PARTLY_FROM && s.why.is_some() {
+        (
+            "status.rr_partly",
+            "Ray Reconstruction on, but {1} of the last 64 frames went without it: {0}.",
+        )
     } else if s.running {
         ("status.rr_on", "Ray Reconstruction on.")
+    } else if s.why.is_some() {
+        (
+            "status.rr_fell_back",
+            "Ray Reconstruction is on, but DLSS Super Resolution runs in its place: {0}.",
+        )
     } else {
         (
             "status.rr_waiting",
@@ -334,15 +423,12 @@ fn status_text(s: Standing) -> (&'static str, &'static str) {
 /// For the settings menu: whether frames are upscaled with ray
 /// reconstruction now, or what it lacks or waits for.
 pub fn status() -> String {
-    let (key, english) = status_text(Standing {
-        asked: asked(),
-        nvidia: nvidia_host(),
-        dlss: crate::dlss::upscaler() == crate::dlss::DLSS,
-        available: AVAILABLE.load(Relaxed),
-        stopped: STOPPED_AFTER_FAILURES.load(Relaxed),
-        running: running(),
-    });
-    larp_core::i18n::lookup(key).unwrap_or(english).to_owned()
+    let s = standing();
+    let (key, english) = status_text(s);
+    match s.why.map(|why| larp_core::i18n::text(why.told())) {
+        Some(why) if english.contains("{0}") => larp_core::i18n::format(key, &[&why, &s.without]),
+        _ => larp_core::i18n::lookup(key).unwrap_or(english).to_owned(),
+    }
 }
 
 /// The render targets of the title's G-buffer pass, by their view formats
@@ -468,6 +554,24 @@ impl Fallback {
         }
     }
 
+    /// The text key of its words for the player ([`status`]); the log has
+    /// the exact ones ([`Self::label`]).
+    fn told(self) -> &'static str {
+        match self {
+            Fallback::NoGbuffer => "status.rr_why_no_scene",
+            Fallback::Stale
+            | Fallback::Size
+            | Fallback::Reused
+            | Fallback::Aliased
+            | Fallback::Layout
+            | Fallback::Queue
+            | Fallback::RingFull => "status.rr_why_unreadable",
+            Fallback::Budget => "status.rr_why_memory",
+            Fallback::Refused => "status.rr_why_refused",
+            Fallback::Conversion | Fallback::Evaluate | Fallback::Stopped => "status.rr_why_failed",
+        }
+    }
+
     /// Its place in [`Fallback::ALL`] and the counters.
     fn index(self) -> usize {
         self as usize
@@ -504,8 +608,11 @@ static WARNED: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn fell_back(why: Fallback) {
     let idx = why.index();
     FELL_BACK[idx].fetch_add(1, Relaxed);
+    frame_told(true);
+    LAST_WHY.store(idx as u32 + 1, Relaxed);
     if FALLBACK_STREAK.fetch_add(1, Relaxed).saturating_add(1) >= WAITING_AFTER {
         ACTIVE_RUNNING.store(false, Relaxed);
+        say_running(false, why.label(), crate::host::now_ms());
     }
     if why != Fallback::NoGbuffer && WARNED.fetch_or(1 << idx, Relaxed) & (1 << idx) == 0 {
         tracing::warn!(
@@ -515,12 +622,23 @@ pub(crate) fn fell_back(why: Fallback) {
     }
 }
 
+/// A frame's place in [`LATELY`].
+fn frame_told(without: bool) {
+    let _ = LATELY.fetch_update(Relaxed, Relaxed, |bits| Some(bits << 1 | u64::from(without)));
+}
+
 /// A frame was upscaled with ray reconstruction.
 pub(crate) fn note_used() {
     USED.fetch_add(1, Relaxed);
+    frame_told(false);
     EVAL_FAIL_STREAK.store(0, Relaxed);
     FALLBACK_STREAK.store(0, Relaxed);
     ACTIVE_RUNNING.store(true, Relaxed);
+    // Not for the frame of a dispatch that began before it was turned off:
+    // no later one would take the line back.
+    if active() {
+        say_running(true, "", crate::host::now_ms());
+    }
 }
 
 /// A conversion left to its list's submission ([`Place::Prelude`]) could not
@@ -1209,10 +1327,10 @@ pub(crate) fn preflight(
     if !active() {
         return Err(Fallback::Stopped);
     }
-    // Menus and loading screens may never reach admission. Let the guides
-    // go now, but keep the frame's own fallback reason if it has one.
-    let budget = convert::check_pressure(headroom);
-    if budget.is_err() {
+    // Menus and loading screens may never reach admission.
+    convert::check_pressure(headroom, FALLBACK_STREAK.load(Relaxed));
+    // The water's guides are optional: they go first, also while the others stay.
+    if convert::under_pressure(headroom) {
         water::release();
     }
     if !on_graphics_queue(kind) {
@@ -1230,7 +1348,6 @@ pub(crate) fn preflight(
     }
     let (held, reads) = readable(&bound.targets, render)?;
     place_in(list, &held, drawn_here)?;
-    budget?;
     let hit_room = convert::admit(render, headroom, frame)?;
     Ok(Sources {
         hit_room,
@@ -1472,8 +1589,9 @@ impl Alone {
         ask(None);
         start_again();
         // A test before may have told frames while it was not asked for.
-        ACTIVE_RUNNING.store(false, Relaxed);
-        FALLBACK_STREAK.store(0, Relaxed);
+        tell_anew();
+        SAID_RUNNING.store(false, Relaxed);
+        SAID_AT_MS.store(0, Relaxed);
         Alone { _held: held }
     }
 
@@ -1535,6 +1653,8 @@ mod tests {
             available: true,
             stopped: false,
             running: true,
+            without: 0,
+            why: None,
         };
         let key = |s| status_text(s).0;
         assert_eq!(key(on), "status.rr_on");
@@ -1585,6 +1705,93 @@ mod tests {
             }),
             "status.rr_no_dlss"
         );
+    }
+
+    /// The player's report: it went off while the game ran, and the menu did
+    /// not say so.
+    #[test]
+    fn the_status_tells_that_it_fell_back_and_why() {
+        let alone = Alone::new();
+        alone.active();
+        let key = || {
+            // No test has a card or NGX.
+            status_text(Standing { nvidia: true, dlss: true, available: true, ..standing() }).0
+        };
+        let why = || standing().why.map(Fallback::told);
+        assert_eq!((key(), why()), ("status.rr_waiting", None), "no frame yet");
+        note_used();
+        // A camera cut's few frames are not spoken of.
+        (1..PARTLY_FROM).for_each(|_| fell_back(Fallback::Stale));
+        note_used();
+        assert_eq!(key(), "status.rr_on");
+        // One more, though never enough in a row to count as stopped.
+        fell_back(Fallback::Layout);
+        note_used();
+        assert!(running());
+        assert_eq!((key(), why()), ("status.rr_partly", Some("status.rr_why_unreadable")));
+        assert_eq!(standing().without, PARTLY_FROM);
+        // They pass out of the last 64.
+        (0..64).for_each(|_| note_used());
+        assert_eq!(key(), "status.rr_on");
+        (0..WAITING_AFTER).for_each(|_| fell_back(Fallback::Budget));
+        assert_eq!((key(), why()), ("status.rr_fell_back", Some("status.rr_why_memory")));
+        note_used();
+        assert!(running(), "it is back with the first frame");
+        // Turned off and on: what the frames before told is gone.
+        ask(Some(false));
+        ask(Some(true));
+        alone.active();
+        assert_eq!((key(), why()), ("status.rr_waiting", None));
+    }
+
+    #[test]
+    fn every_reason_and_status_has_a_text_with_a_place_for_what_it_is_given() {
+        for why in Fallback::ALL {
+            assert_ne!(larp_core::i18n::text(why.told()), why.told(), "{why:?}");
+        }
+        for (key, places) in [("status.rr_partly", &["{0}", "{1}"][..]), ("status.rr_fell_back", &["{0}"][..])] {
+            let text = larp_core::i18n::text(key);
+            assert!(places.iter().all(|p| text.contains(p)), "{key}: {text}");
+        }
+    }
+
+    #[test]
+    fn each_start_and_stop_is_said_once_and_not_more_often_than_every_ten_seconds() {
+        let _alone = Alone::new();
+        let say = |running, at| say_running(running, "why", at);
+        assert!(!say(false, 5), "it never ran");
+        assert!(say(true, 1_000), "the first start, at once");
+        assert!(!say(true, 60_000), "said already");
+        assert!(say(false, 60_000));
+        assert!(!say(true, 69_999), "held back");
+        assert!(!say(false, 69_999), "and gone before it might be said");
+        assert!(say(true, 70_000), "said once it may be");
+    }
+
+    #[test]
+    fn the_log_follows_the_frames_and_the_switch() {
+        let alone = Alone::new();
+        let said = || SAID_RUNNING.load(Relaxed);
+        alone.active();
+        fell_back(Fallback::NoGbuffer);
+        assert!(!said());
+        note_used();
+        assert!(said());
+        // Of long ago, so that nothing is held back.
+        SAID_AT_MS.store(0, Relaxed);
+        (1..WAITING_AFTER).for_each(|_| fell_back(Fallback::Budget));
+        assert!(said(), "a few frames without it");
+        fell_back(Fallback::Budget);
+        assert!(!said());
+        SAID_AT_MS.store(0, Relaxed);
+        note_used();
+        assert!(said());
+        // Turned off: at once, and a frame still on its way does not take it back.
+        ask(Some(false));
+        assert!(!said());
+        SAID_AT_MS.store(0, Relaxed);
+        note_used();
+        assert!(!said());
     }
 
     #[test]
@@ -1717,6 +1924,8 @@ mod tests {
         note_used();
         fell_back(Fallback::Stale);
         EVAL_FAIL_STREAK.store(3, Relaxed);
+        SAID_RUNNING.store(true, Relaxed);
+        SAID_AT_MS.store(12_345, Relaxed);
         let generation = convert::generation();
         on_last_context_destroyed();
         assert!(matches!(
@@ -1725,6 +1934,16 @@ mod tests {
         ));
         assert_ne!(convert::generation(), generation);
         assert!(!ACTIVE_RUNNING.load(Relaxed));
+        assert!(!SAID_RUNNING.load(Relaxed), "the next context must report a fresh start");
+        assert_eq!(
+            SAID_AT_MS.load(Relaxed),
+            0,
+            "the previous context must not throttle it"
+        );
+        assert!(
+            say_running(true, "", 12_346),
+            "the next context can report its first RR frame immediately"
+        );
         let streaks = || {
             (
                 FALLBACK_STREAK.load(Relaxed),

@@ -1503,6 +1503,10 @@ struct Context {
     rr_held: AtomicBool,
     /// Dispatches in a row upscaled with ray reconstruction.
     rr_streak: AtomicU32,
+    /// NGX's refusals of ray reconstruction in a row, and the dispatches
+    /// since the last one ([`refusal_over`]).
+    rr_refusals: AtomicU32,
+    rr_refused_for: AtomicU32,
     /// Super resolution's feature was let go for ray reconstruction
     /// ([`should_release_sr`]): its next making counts in `sr_remade`.
     sr_released_for_rr: AtomicBool,
@@ -1527,6 +1531,8 @@ impl Context {
             rr: Mutex::new(Slot::Empty),
             rr_held: AtomicBool::new(false),
             rr_streak: AtomicU32::new(0),
+            rr_refusals: AtomicU32::new(0),
+            rr_refused_for: AtomicU32::new(0),
             sr_released_for_rr: AtomicBool::new(false),
             sr_remade: AtomicU32::new(0),
             sizes: Default::default(),
@@ -2385,7 +2391,7 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, m
         Upscaled { reset: None, recorded }
     };
     let asked = pass.asked(FeatureKind::RayReconstruction);
-    if refused(&ctx.rr, asked) {
+    if refused(&ctx.rr, asked) && !refusal_over(ctx) {
         return without(crate::rr::Fallback::Refused, false);
     }
     let sources = match crate::rr::preflight(list, rr.list_kind, inputs.render, rr.frame, rr.headroom) {
@@ -2394,6 +2400,7 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, m
     };
     hold_ray_reconstruction(ctx, &RR_HOLDERS);
     let (feature, made_here) = ensure_feature(ngx, ctx, &ctx.rr, list, state, asked);
+    note_answer(ctx, feature.is_some(), made_here);
     let Some(feature) = feature else {
         crate::rr::release_targets();
         return without(crate::rr::Fallback::Refused, made_here);
@@ -2709,6 +2716,40 @@ fn refused<F>(slot: &Mutex<Slot<F>>, asked: Shape) -> bool {
     matches!(slot.lock().unwrap_or_else(|e| e.into_inner()).find(asked), Found::Refused)
 }
 
+/// Dispatches until NGX is asked again for the ray reconstruction it refused:
+/// this many, twice as many at each refusal in a row, at most
+/// [`RR_RETRY_DOUBLINGS`] times. A refusal may pass (the card had no memory
+/// for the feature), and one that does not costs next to nothing so seldom.
+const RR_RETRY_AFTER: u32 = 600;
+const RR_RETRY_DOUBLINGS: u32 = 6;
+
+/// A dispatch finds that NGX refused ray reconstruction on `ctx`: whether NGX
+/// is asked again, the refusal forgotten ([`RR_RETRY_AFTER`]).
+fn refusal_over(ctx: &Context) -> bool {
+    let wait = RR_RETRY_AFTER << ctx.rr_refusals.load(Relaxed).saturating_sub(1).min(RR_RETRY_DOUBLINGS);
+    if ctx.rr_refused_for.fetch_add(1, Relaxed).saturating_add(1) < wait {
+        return false;
+    }
+    ctx.rr_refused_for.store(0, Relaxed);
+    drop(emptied(&ctx.rr));
+    true
+}
+
+/// Ray reconstruction's feature on `ctx` was there or made (`got`), or NGX was
+/// asked for it now (`asked_here`) and refused. Each refusal has its whole wait
+/// before it ([`refusal_over`]): one that another request took the place of
+/// leaves nothing of its own.
+fn note_answer(ctx: &Context, got: bool, asked_here: bool) {
+    if got {
+        ctx.rr_refusals.store(0, Relaxed);
+    } else if asked_here {
+        ctx.rr_refusals.fetch_add(1, Relaxed);
+    }
+    if got || asked_here {
+        ctx.rr_refused_for.store(0, Relaxed);
+    }
+}
+
 /// What `slot` had, taken out of it, for the caller to drop with no lock
 /// held: a feature's release takes NGX's ([`Feature`]'s `Drop`).
 fn emptied<F>(slot: &Mutex<Slot<F>>) -> Slot<F> {
@@ -2733,6 +2774,8 @@ fn leave_ray_reconstruction(ctx: &Context, holders: &AtomicUsize) -> Option<bool
     }
     drop(emptied(&ctx.rr));
     ctx.rr_streak.store(0, Relaxed);
+    ctx.rr_refusals.store(0, Relaxed);
+    ctx.rr_refused_for.store(0, Relaxed);
     Some(holders.fetch_sub(1, Relaxed) == 1)
 }
 
@@ -3697,6 +3740,72 @@ mod tests {
         assert_eq!(alone.fell_back(refused), before + 1, "told before the guides are looked for");
         assert_eq!(super::super_resolve(&pass, &mut state, &NO_MASK).reset, Some(true));
         assert_eq!(fake::created(), [RR, SR]);
+    }
+
+    #[test]
+    fn a_refused_ray_reconstruction_is_asked_again_after_a_while_ever_less_often() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let pass = pass(&ngx, &ctx, &list, 1);
+        let asked = pass.asked(FeatureKind::RayReconstruction);
+        let is_refused = || super::refused(&ctx.rr, asked);
+        let mut wait = super::RR_RETRY_AFTER;
+        for refusals in 1..=super::RR_RETRY_DOUBLINGS + 3 {
+            // As the dispatch that NGX refuses leaves it.
+            fake::refuse(true);
+            let (feature, made_here) = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked);
+            assert!(feature.is_none());
+            super::note_answer(&ctx, false, made_here);
+            assert_eq!(ctx.rr_refusals.load(Relaxed), refusals);
+            fake::refuse(false);
+            // (No G-buffer here, so none of these comes to ask NGX.)
+            for _ in 1..wait {
+                super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0)), &NO_MASK);
+            }
+            assert!(is_refused(), "refusal {refusals}: asked again too soon");
+            super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0)), &NO_MASK);
+            assert!(!is_refused(), "refusal {refusals}: never asked again");
+            assert!(matches!(*ctx.rr.lock().unwrap(), Slot::Empty));
+            if refusals <= super::RR_RETRY_DOUBLINGS {
+                wait *= 2;
+            }
+        }
+        // This time NGX makes it.
+        assert!(ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked).0.is_some());
+    }
+
+    #[test]
+    fn a_refusal_after_a_request_that_changed_has_the_whole_first_wait() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let first = pass(&ngx, &ctx, &list, 1).asked(FeatureKind::RayReconstruction);
+        let shape = |less: u32| super::Shape { render: [first.render[0] - less, first.render[1]], ..first };
+        // As the dispatch that asks NGX does.
+        let mut ask = |refuse: bool, asked: super::Shape| {
+            fake::refuse(refuse);
+            let (feature, made_here) = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked);
+            assert!(made_here);
+            assert_eq!(feature.is_none(), refuse);
+            super::note_answer(&ctx, feature.is_some(), made_here);
+        };
+        let wait = |dispatches: u32| (0..dispatches).filter(|_| super::refusal_over(&ctx)).count();
+        // Refused, and nearly asked again when the request changes and is met.
+        ask(true, shape(0));
+        assert_eq!(wait(super::RR_RETRY_AFTER - 1), 0);
+        ask(false, shape(8));
+        ask(true, shape(16));
+        assert_eq!(wait(super::RR_RETRY_AFTER - 1), 0, "asked again too soon");
+        // The same where the changed request is refused as well: twice the wait.
+        ask(true, shape(24));
+        assert_eq!(wait(super::RR_RETRY_AFTER * 2 - 1), 0, "asked again too soon");
+        assert_eq!(wait(1), 1);
+        fake::refuse(false);
     }
 
     #[test]

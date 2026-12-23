@@ -2258,6 +2258,8 @@ pub(super) mod tests {
             "status.rr_stopped",
             "status.rr_on",
             "status.rr_waiting",
+            "status.rr_partly",
+            "status.rr_fell_back",
         ] {
             assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
         }
