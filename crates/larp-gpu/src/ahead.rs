@@ -1512,7 +1512,9 @@ mod tests {
 
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _ticket = ticket;
-            panic!("simulated panic while holding the maker ticket");
+            // Not `panic!`: its hook prints a backtrace before the ticket is dropped, and on a
+            // busy machine reading the symbols for it outlasted the sibling's wait.
+            std::panic::resume_unwind(Box::new("simulated panic while holding the maker ticket"));
         }));
         assert!(panic.is_err());
         assert!(
