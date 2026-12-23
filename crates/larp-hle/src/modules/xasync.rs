@@ -1267,8 +1267,11 @@ pub fn XTaskQueueCreate(work: u32, completion: u32, out: *mut *const Queue) -> H
     S_OK
 }
 
-/// A port handle points at the port, which its queue keeps alive.
+/// A port handle points at the port, which its queue keeps alive. `handle` must be non-null.
 pub fn XTaskQueueGetPort(handle: *const Queue, port: u32, out: *mut *const c_void) -> HRESULT {
+    if handle.is_null() {
+        return E_INVALIDARG;
+    }
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
@@ -2463,6 +2466,20 @@ mod tests {
         assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
         assert!(!q.is_null());
         q
+    }
+
+    #[test]
+    fn get_port_rejects_null_queue_without_writing_output() {
+        let sentinel = 0x1234usize as *const c_void;
+        let mut out = sentinel;
+        assert_eq!(XTaskQueueGetPort(std::ptr::null(), WORK, &mut out), E_INVALIDARG);
+        assert_eq!(out, sentinel);
+
+        let queue = manual_queue();
+        let mut port = std::ptr::null();
+        assert_eq!(XTaskQueueGetPort(queue, WORK, &mut port), S_OK);
+        assert!(!port.is_null());
+        XTaskQueueCloseHandle(queue);
     }
 
     /// Waits for a callback to publish a flag, with a bound so a broken test fails.

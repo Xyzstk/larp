@@ -123,6 +123,7 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 /// Host paths from this length on take the `\\?\` form, which lifts the
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
 const LONG: usize = 248;
+const PATH_CAP: usize = 32_768;
 
 /// `root` and the title's `tail` as a `\\?\` path. That form turns off the
 /// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
@@ -236,9 +237,12 @@ fn wide(path: *const u16) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
-    // SAFETY: the title passes a NUL-terminated path.
+    // SAFETY: the title passes a NUL-terminated path; at most PATH_CAP units are read.
     let path_slice = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_CAP {
+            return Wide(path, None);
+        }
         std::slice::from_raw_parts(path, len)
     };
     let host = translate(path_slice);
@@ -261,8 +265,14 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
-    // SAFETY: the title passes a NUL-terminated path.
-    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    // SAFETY: the title passes a NUL-terminated path; at most PATH_CAP bytes are read.
+    let bytes = unsafe {
+        let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_CAP {
+            return None;
+        }
+        std::slice::from_raw_parts(path.cast::<u8>(), len)
+    };
     // The drive part is ASCII in every code page; skip Win32 conversion and
     // allocation unless the drive letter is actually mounted.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
@@ -885,6 +895,17 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn overlong_paths_are_passed_through_without_unbounded_scans() {
+        let mut wide_path = vec![u16::from(b'x'); PATH_CAP];
+        wide_path.push(0);
+        assert_eq!(wide(wide_path.as_ptr()).ptr(), wide_path.as_ptr());
+
+        let mut ansi_path = vec![b'x'; PATH_CAP];
+        ansi_path.push(0);
+        assert_eq!(narrow(ansi_path.as_ptr().cast()), None);
     }
 
     #[test]
