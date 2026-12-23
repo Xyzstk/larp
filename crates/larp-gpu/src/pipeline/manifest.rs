@@ -442,6 +442,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // scheduler/float hints (`placement`, `kernel`): never reach GPU pipeline
     // creation or shader translation.
     "LARP_TITLE_MEMORY",
+    // How the process ends.
+    "LARP_CLEAN_EXIT",
     "LARP_SKIP_INTRO",
     "LARP_GAME_LANGUAGE",
     "LARP_SKIP_BINK",
@@ -1982,6 +1984,7 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FULL"));
         assert!(RUNTIME_ONLY.contains(&"LARP_RECORD_POOL"));
         assert!(!affects_blobs(OsStr::new("larp_record_pool")));
+        assert!(!affects_blobs(OsStr::new("LARP_CLEAN_EXIT")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
         assert!(!affects_blobs(OsStr::new("LARP_DEFER_LISTS")));
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);

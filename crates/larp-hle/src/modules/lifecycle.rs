@@ -622,8 +622,97 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    let switch = larp_core::switch::word("LARP_CLEAN_EXIT", &["0", "1"]).map(|w| w == "1");
+    if clean_exit(switch) && exit_watchdog() {
+        tracing::info!("title: leaving through ExitProcess, so that the driver keeps its shader cache (LARP_CLEAN_EXIT)");
+        hide_windows();
+        // SAFETY: ends this process, as the player asked for it to end.
+        unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) };
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// Whether [`end`] leaves through `ExitProcess` instead of
+/// `TerminateProcess`: only where `LARP_CLEAN_EXIT` asks for it. NVIDIA's
+/// Linux driver writes the index of its shader cache in the exit handlers of
+/// the Linux process, which Wine skips for `TerminateProcess`: the cache's
+/// data then grows with every session while nothing in it is found again, and
+/// each start compiles everything anew. Off unless asked: `ExitProcess` ends
+/// the other threads before the DLLs' clean-up, so nothing in this process
+/// can end it if that clean-up waits for a lock one of them held.
+fn clean_exit(asked: Option<bool>) -> bool {
+    asked == Some(true)
+}
+
+/// How long [`end`] gives `ExitProcess` before the process is ended anyway.
+const CLEAN_EXIT_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Ends the process after [`CLEAN_EXIT_DEADLINE`], should `ExitProcess` hang
+/// before it has ended the other threads. This thread is one of them: it is
+/// no help against a hang in the DLLs' clean-up, which comes after. False if
+/// it cannot be made.
+fn exit_watchdog() -> bool {
+    std::thread::Builder::new()
+        .name("larp: exit watchdog".into())
+        .spawn(|| {
+            std::thread::sleep(CLEAN_EXIT_DEADLINE);
+            // SAFETY: ends this process, which is exiting anyway.
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        })
+        .is_ok()
+}
+
+/// Hides this process's windows, so that a slow exit does not leave a frozen
+/// picture on the screen. Windows of other threads hide when their thread
+/// gets to it: waits for them for a quarter of a second at most.
+fn hide_windows() {
+    unsafe extern "system" fn collect(hwnd: HWND, found: LPARAM) -> i32 {
+        let mut process = 0;
+        // SAFETY: a window `EnumWindows` names, and a local.
+        unsafe { wm::GetWindowThreadProcessId(hwnd, &mut process) };
+        // SAFETY: plain queries.
+        if process == std::process::id() && unsafe { wm::IsWindowVisible(hwnd) } != 0 {
+            // SAFETY: the `Vec` below, borrowed for the call of `EnumWindows` alone.
+            unsafe { (*(found as *mut Vec<HWND>)).push(hwnd) };
+        }
+        1
+    }
+    let mut windows: Vec<HWND> = Vec::new();
+    // SAFETY: `collect` pushes into `windows`, which outlives the call.
+    unsafe { wm::EnumWindows(Some(collect), &raw mut windows as LPARAM) };
+    for &hwnd in &windows {
+        // SAFETY: plain call on a window handle.
+        unsafe { wm::ShowWindowAsync(hwnd, wm::SW_HIDE) };
+    }
+    let asked = std::time::Instant::now();
+    // SAFETY: plain query.
+    while windows.iter().any(|&hwnd| unsafe { wm::IsWindowVisible(hwnd) } != 0)
+        && asked.elapsed() < Duration::from_millis(250)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod clean_exit_tests {
+    use super::clean_exit;
+
+    #[test]
+    fn only_the_switch_leaves_through_exit_process() {
+        assert!(!clean_exit(None) && !clean_exit(Some(false)));
+        assert!(clean_exit(Some(true)));
+    }
+
+    /// `end` cannot run in a test: its source asks before it terminates.
+    #[test]
+    fn end_asks_before_it_terminates() {
+        let source = include_str!("lifecycle.rs");
+        let end = source.split_once("\nfn end() {").unwrap().1.split_once("\n}").unwrap().0;
+        let asked = end.find("clean_exit(switch)").expect("asks");
+        assert!(asked < end.find("TerminateProcess(").unwrap());
+        assert!(end.find("save_pipeline_cache()").unwrap() < asked, "our own caches first");
+    }
 }
 
 pub(crate) fn module() -> HleModule {
