@@ -2176,6 +2176,56 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     record(&list.list7, &[EXPOSURE_WAIT], &[]);
 }
 
+/// The dispatches a host list runs with no [`FULL`] barrier of [`compute_run`] between them
+/// (`LARP_COMPUTE_RUN`; 0, the default: no limit). Read on NVIDIA's Linux driver only.
+fn compute_run_limit(asked: Option<&str>, nvidia_wine: bool) -> u32 {
+    if !nvidia_wine {
+        return 0;
+    }
+    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Counts `dispatches` recorded as one call in `run`; whether they would take it past `limit`,
+/// so that a barrier is due ahead of them.
+fn run_is_full(run: &std::sync::atomic::AtomicU32, limit: u32, dispatches: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (One thread records a list at a time.)
+    let before = run.load(Relaxed);
+    let full = before != 0 && before.saturating_add(dispatches) > limit;
+    run.store(if full { dispatches } else { before.saturating_add(dispatches) }, Relaxed);
+    full
+}
+
+/// Right ahead of `dispatches` title dispatches recorded as one call on `list`, direct or
+/// indirect: with `LARP_COMPUTE_RUN=n`, a [`FULL`] barrier after every n dispatches. (An
+/// indirect call counts as the most it may run; nothing can go between those.)
+///
+/// RTX 40 and 50 cards under Proton stopped in long runs of dispatches (Xid 13,
+/// `SKEDCHECK36_DEPENDENCE_COUNTER_UNDERFLOW`), whichever
+/// program was at the place; with 64 the same scenes passed. It only orders more than the
+/// title asks for. By OpusOfRivia (vodka #3517).
+pub(crate) fn compute_run(list: &HostList, dispatches: u32) {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        let asked = std::env::var("LARP_COMPUTE_RUN").ok();
+        let limit = compute_run_limit(asked.as_deref(), crate::host::host_vendor() == 0x10DE && crate::host::on_wine());
+        if limit != 0 {
+            tracing::info!("compute runs: a full barrier after every {limit} dispatches of a list (LARP_COMPUTE_RUN)");
+        }
+        limit
+    });
+    if limit == 0 || !run_is_full(&list.compute_run, limit, dispatches) {
+        return;
+    }
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, LARP_COMPUTE_RUN): global {}", FULL.text()));
+        other_barrier(list);
+    }
+    record(&list.list7, &[FULL], &[]);
+}
+
 /// D3D12 requires the whole buffer even for a subrange of title memory.
 fn buffer_barrier(resource: &ID3D12Resource, g: Global) -> windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -5898,6 +5948,42 @@ mod tests {
         assert_ne!(before.access[1] & ACCESS_RTAS_WRITE, 0);
         assert_ne!(after.sync[0] & SYNC_COPY_RTAS, 0);
         assert_ne!(after.access[0] & ACCESS_RTAS_WRITE, 0);
+    }
+
+    #[test]
+    fn compute_runs_are_cut_only_where_asked_and_on_nvidia_under_wine() {
+        assert_eq!(compute_run_limit(None, true), 0, "off unless asked");
+        assert_eq!(compute_run_limit(Some(" 64 "), true), 64);
+        assert_eq!(compute_run_limit(Some("many"), true), 0);
+        assert_eq!(compute_run_limit(Some("64"), false), 0);
+        let run = std::sync::atomic::AtomicU32::new(0);
+        let due: Vec<bool> = (0..7).map(|_| run_is_full(&run, 3, 1)).collect();
+        assert_eq!(due, [false, false, false, true, false, false, true]);
+        // Calls of several dispatches: ahead of the one that would pass the limit, and never
+        // ahead of a list's first.
+        let run = std::sync::atomic::AtomicU32::new(0);
+        let due: Vec<bool> = [2, 1, 1, 5, 1].map(|n| run_is_full(&run, 3, n)).to_vec();
+        assert_eq!(due, [false, false, true, true, true]);
+        assert!(!run_is_full(&std::sync::atomic::AtomicU32::new(0), 3, 5));
+    }
+
+    /// Every title dispatch is counted right ahead of its recording, and a list opened again
+    /// starts at 0. (Read in the source: recording one takes a device.)
+    #[test]
+    fn title_dispatches_are_counted_ahead_of_their_recording() {
+        let draw = include_str!("draw.rs").replace('\r', "");
+        let direct = draw.split_once("pub(crate) fn dispatch(&mut self").unwrap().1;
+        let direct = &direct[..direct.find("order_compute_output(list, p);").unwrap()];
+        assert!(direct.find("barriers::compute_run(list, 1)").unwrap() < direct.find(".Dispatch(").unwrap());
+        let ahead = &draw[..draw.find("crate::indirect::execute_split(list, signature, (&bounded, at)").unwrap()];
+        let close = &ahead[ahead.len() - 600..];
+        assert!(close.contains("if kind == DISPATCH && parts.is_none() {\n            crate::barriers::compute_run(list, max);"));
+        // One in parts: each part is a call of its own and is counted in the loop.
+        let indirect = include_str!("indirect.rs").replace('\r', "");
+        let parts = indirect.split_once("for part in split_records(at, plan) {").unwrap().1;
+        let parts = &parts[..parts.find("\n        }\n").unwrap()];
+        assert!(parts.find("barriers::compute_run(list, 1)").unwrap() < parts.find("ExecuteIndirect(").unwrap());
+        assert!(include_str!("host.rs").contains("self.compute_run.store(0, Ordering::Relaxed);"));
     }
 
     /// The wait is ahead of the one program, on an Intel adapter, unless asked otherwise.

@@ -7029,6 +7029,7 @@ impl State {
         for stage in &p.stages {
             crate::barriers::exposure_wait(list, &stage.shader.hash);
         }
+        crate::barriers::compute_run(list, 1);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
@@ -10016,6 +10017,10 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        // (`execute_split` counts its parts itself.)
+        if kind == DISPATCH && parts.is_none() {
+            crate::barriers::compute_run(list, max);
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {

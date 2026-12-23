@@ -7896,6 +7896,9 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// Title dispatches since the list was opened or since the last barrier of
+    /// [`crate::barriers::compute_run`].
+    pub(crate) compute_run: std::sync::atomic::AtomicU32,
     readable_epoch: std::sync::atomic::AtomicU64,
     /// The last command was a full global barrier. Only the recording thread
     /// changes this, and borrowing the list for other work invalidates it.
@@ -17730,6 +17733,7 @@ impl Host {
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 compute_fallback: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                compute_run: std::sync::atomic::AtomicU32::new(0),
                 readable_epoch: Default::default(),
                 after_full_barrier: std::sync::atomic::AtomicBool::new(false),
                 has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
@@ -22952,6 +22956,7 @@ impl HostList {
         self.has_away.store(false, Ordering::Relaxed);
         self.compute_fallback.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.compute_run.store(0, Ordering::Relaxed);
         self.after_full_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.pass_state.store(false, Ordering::Relaxed);
@@ -37462,6 +37467,7 @@ pub(crate) mod pix_test_support {
             has_away: std::sync::atomic::AtomicBool::new(false),
             compute_fallback: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            compute_run: std::sync::atomic::AtomicU32::new(0),
             readable_epoch: Default::default(),
             after_full_barrier: std::sync::atomic::AtomicBool::new(false),
             has_incoming_reads: std::sync::atomic::AtomicBool::new(false),

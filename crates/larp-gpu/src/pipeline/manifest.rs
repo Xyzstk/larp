@@ -373,6 +373,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // reaches no pipeline's description, and its off and on runs must start
     // from the same warm manifest to be compared at all.
     "LARP_WATER_DISTURBER_ORDER",
+    // Barriers between dispatches.
+    "LARP_COMPUTE_RUN",
     // The view-age switch (`texevents`): whether a streamed texture's view
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
@@ -1982,6 +1984,7 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_DUMP_TARGETS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FRAMES"));
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FULL"));
+        assert!(!affects_blobs(OsStr::new("LARP_COMPUTE_RUN")));
         assert!(RUNTIME_ONLY.contains(&"LARP_RECORD_POOL"));
         assert!(!affects_blobs(OsStr::new("larp_record_pool")));
         assert!(!affects_blobs(OsStr::new("LARP_CLEAN_EXIT")));

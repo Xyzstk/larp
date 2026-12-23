@@ -755,6 +755,7 @@ pub(crate) unsafe fn execute_split(
     // count, when present, is the first word of the same dispatch record.
     unsafe {
         for part in split_records(at, plan) {
+            crate::barriers::compute_run(list, 1);
             list.list.SetComputeRoot32BitConstant(param, part.base, dword);
             let count = part.count_at.map(|_| buffer);
             list.list.ExecuteIndirect(signature, 1, buffer, part.at, count, part.count_at.unwrap_or(0));
