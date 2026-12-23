@@ -149,8 +149,7 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, name: &str) -> Response {
     let resp = ui
         .add(egui::Button::new(RichText::new(glyph).size(16.0)).min_size(Vec2::splat(34.0)))
         .on_hover_text(name);
-    let label = name.to_owned();
-    resp.widget_info(move || WidgetInfo::labeled(WidgetType::Button, true, &label));
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
     resp
 }
 
@@ -221,9 +220,9 @@ pub fn nav_tab(
     let galley = ui.painter().layout_no_wrap(text, font, p.text);
     let size = Vec2::new(galley.size().x + 24.0, 32.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let (enabled, label) = (ui.is_enabled(), name.to_owned());
+    let enabled = ui.is_enabled();
     resp.widget_info(move || {
-        WidgetInfo::selected(WidgetType::SelectableLabel, enabled, selected, &label)
+        WidgetInfo::selected(WidgetType::SelectableLabel, enabled, selected, name)
     });
     let radius = CornerRadius::same(8);
     if selected {
@@ -261,8 +260,8 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, name: &str, caption: &str
         *on = !*on;
         resp.mark_changed();
     }
-    let (enabled, state, label) = (ui.is_enabled(), *on, name.to_owned());
-    resp.widget_info(move || WidgetInfo::selected(WidgetType::Checkbox, enabled, state, &label));
+    let (enabled, state) = (ui.is_enabled(), *on);
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, state, name));
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
     let track_rect = Rect::from_min_size(
         egui::pos2(rect.left(), rect.center().y - track.y / 2.0),
