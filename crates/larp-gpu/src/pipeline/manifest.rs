@@ -298,6 +298,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // same description at any ceiling, so no pipeline's description or
     // translation follows from either.
     "LARP_KEPT_MIPS_MB",
+    // Where host textures lie in the card's memory: no description follows.
+    "LARP_TEXHEAP_MB",
+    "LARP_TEXHEAP_FIT",
     "LARP_COMMIT_PRESSURE",
     "LARP_FSR_VERSION",
     // Whether DLSS super resolution is given the title's reactive mask

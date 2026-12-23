@@ -74,6 +74,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64, min_age_ms: u64);
     fn larp_d3d12ma_set_keep_empty(heaps: *mut c_void, keep: i32);
+    fn larp_d3d12ma_set_fit(heaps: *mut c_void, fit: i32);
     fn larp_d3d12ma_piece(
         heaps: *mut c_void,
         size: u64,
@@ -116,6 +117,21 @@ const SMALL_CARD: u64 = 10 << 30;
 /// unknown, the default).
 pub(crate) fn block_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
+}
+
+/// `LARP_TEXHEAP_MB=<MiB>`: the heap size in place of [`block_for`]'s, a power
+/// of two from 8 to 256. A smaller heap strands less free space beside its last
+/// texture and is sooner empty, and more heaps are made. A texture larger than
+/// a heap has one of its own.
+fn asked_block(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    ((8..=256).contains(&mb) && mb.is_power_of_two()).then_some(mb << 20)
+}
+
+/// `LARP_TEXHEAP_FIT=1`: a texture goes into the smallest free space of the
+/// heaps that takes it.
+fn asked_fit(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// The heap size chosen at the allocator's making ([`block_for`]).
@@ -445,7 +461,8 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             let dedicated = adapter
                 .GetDesc()
                 .map_or(0, |d| d.DedicatedVideoMemory as u64);
-            let block = block_for(dedicated);
+            let block = asked_block(std::env::var("LARP_TEXHEAP_MB").ok().as_deref())
+                .unwrap_or_else(|| block_for(dedicated));
             CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
             let mut allocator = std::ptr::null_mut();
             larp_d3d12ma_create(
@@ -458,6 +475,11 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             // Empty heaps are kept, and given back by the layer's ceiling, on Intel
             // adapters only; other hosts' pools give them back as the allocator does upstream.
             larp_d3d12ma_set_keep_empty(allocator, i32::from(crate::host::is_intel_vendor()));
+            let fit = asked_fit(std::env::var("LARP_TEXHEAP_FIT").ok().as_deref());
+            larp_d3d12ma_set_fit(allocator, i32::from(fit));
+            if fit {
+                tracing::info!("placed textures: each goes into the smallest free space (LARP_TEXHEAP_FIT)");
+            }
             Ok(Allocator(allocator))
         })()
     };
@@ -1047,6 +1069,50 @@ mod spare_tests {
     fn trim_test_allocator(allocator: *mut c_void, most: u64) {
         // SAFETY: the allocator is live.
         unsafe { larp_d3d12ma_keep_empty(allocator, most, 0) };
+    }
+
+    /// With `larp_d3d12ma_set_fit` a piece takes the space of its own size and
+    /// leaves the larger one whole; without, it is cut from the larger one.
+    #[test]
+    fn a_fitting_piece_leaves_the_larger_space_whole() {
+        const MB: u64 = 1 << 20;
+        // Native Windows always has a device (WARP where there is no card);
+        // the Wine runner has none.
+        if crate::host::on_wine() {
+            eprintln!("skipped under Wine: no Direct3D 12 device to place on");
+            return;
+        }
+        let (_device, allocator) = device_and_allocator();
+        let piece = |size: u64| {
+            let (mut piece, mut heap) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let (mut offset, mut how) = (0u64, 0u32);
+            // SAFETY: the allocator is live; the out pointers are ours.
+            unsafe {
+                larp_d3d12ma_piece(allocator, size, 64 << 10, 0, 0, 1, &mut piece, &mut heap, &mut offset, &mut how)
+            }
+            .ok()
+            .unwrap();
+            (piece, offset)
+        };
+        // SAFETY: each piece is let go once.
+        let let_go = |p: *mut c_void| unsafe { larp_d3d12ma_let_go(p) };
+        // A whole heap: 1 MB, a wall, 4 MB, a wall that fills it.
+        let small = piece(MB);
+        let wall = piece(MB);
+        let large = piece(4 * MB);
+        let rest = piece(TEST_BLOCK - 6 * MB);
+        assert_eq!([small.1, wall.1, large.1, rest.1], [0, MB, 2 * MB, 6 * MB]);
+        let_go(small.0);
+        let_go(large.0);
+        for (fit, at) in [(0, 2 * MB), (1, 0)] {
+            // SAFETY: the allocator is live and no other thread uses it.
+            unsafe { larp_d3d12ma_set_fit(allocator, fit) };
+            let again = piece(MB);
+            assert_eq!(again.1, at, "fit {fit}");
+            let_go(again.0);
+        }
+        let_go(wall.0);
+        let_go(rest.0);
     }
 
     /// A device on the default adapter and the allocator over it, with
@@ -1817,6 +1883,12 @@ mod tests {
         assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
         assert_eq!(block_for(12 << 30), BLOCK);
         assert_eq!(block_for(0), BLOCK);
+        assert_eq!(asked_block(Some(" 8 ")), Some(8 << 20));
+        assert_eq!(asked_block(Some("256")), Some(256 << 20));
+        for refused in [None, Some(""), Some("4"), Some("24"), Some("512"), Some("on")] {
+            assert_eq!(asked_block(refused), None, "{refused:?}");
+        }
+        assert!(asked_fit(Some("On")) && !asked_fit(Some("0")) && !asked_fit(None));
         assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
     }
 
