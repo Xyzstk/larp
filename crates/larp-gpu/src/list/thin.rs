@@ -3797,6 +3797,43 @@ mod upload_tests {
         assert!(kept[0].as_ptr_range().contains(&place.cast_const()), "the block handed out is the one kept");
     }
 
+    /// An abandoned recording keeps every unhanded upload even when a
+    /// variable-length record separates the upload records.
+    #[test]
+    fn leaving_a_front_keeps_uploads_across_variable_length_records() {
+        let mut list = closed_list();
+        list.thin.begin(0, std::ptr::null());
+        let this: This = (&*list as *const List).cast();
+        let mut places = Vec::new();
+
+        for (index, (size, alignment)) in [(100, 256), (64, 16)].into_iter().enumerate() {
+            let place = super::allocate_upload(this, size, alignment);
+            assert!(!place.is_null());
+            assert_eq!(place as usize % alignment as usize, 0);
+            // SAFETY: allocate_upload handed out `size` writable bytes.
+            unsafe { std::ptr::write_bytes(place, 0xab, size as usize) };
+            places.push(place.cast_const());
+            if index == 0 {
+                // The stream walker must skip this variable-length record
+                // rather than interpreting its payload as an UPLOAD header.
+                list.thin.put_with(super::BARRIER, &[1], &[&[0x5a; 16]]);
+            }
+        }
+
+        let recording = list.thin.recording.as_ref().unwrap().clone();
+        list.thin.leave();
+
+        assert!(list.thin.words.is_empty());
+        assert_eq!(list.thin.unrecorded.len(), 2);
+        for (block, place) in list.thin.unrecorded.iter().zip(places) {
+            assert!(block.as_ptr_range().contains(&place));
+        }
+        assert!(recording.abandoned.load(std::sync::atomic::Ordering::Acquire));
+
+        list.thin.begin(0, std::ptr::null());
+        assert!(list.thin.unrecorded.is_empty());
+    }
+
     #[test]
     fn a_list_of_ours_that_takes_an_upload_block_frees_it_at_reset() {
         let mut back = super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), None);
