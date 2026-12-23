@@ -7265,7 +7265,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let desc = adapter.as_ref().and_then(|a| crate::adapter_ids::desc(a).ok());
         let is_amd = desc.as_ref().is_some_and(desc_amd);
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
@@ -7417,10 +7417,7 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
-        let vendor = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .map(|d| d.VendorId);
+        let vendor = desc.map(|d| d.VendorId);
         let wine = on_wine();
         let driver_id = if wine && vendor == Some(0x10de) {
             match crate::vkqueue::driver_id(&device) {
@@ -7614,7 +7611,7 @@ fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: 
 fn say_card(adapter: Option<&IDXGIAdapter3>) {
     // SAFETY: plain queries of a live adapter that fill our structures.
     let line = adapter.and_then(|adapter| unsafe {
-        let desc = adapter.GetDesc1().ok()?;
+        let desc = crate::adapter_ids::desc(adapter).ok()?;
         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..end]);
         let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
@@ -7668,7 +7665,7 @@ pub(crate) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device>
             factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
         } {
             idx += 1;
-            let desc = unsafe { adapter.GetDesc1() }.ok();
+            let desc = crate::adapter_ids::desc(&adapter).ok();
             if let Some(ref d) = desc
                 && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
             {
@@ -34069,7 +34066,7 @@ impl Host {
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .and_then(|a| crate::adapter_ids::desc(a).ok())
             .is_some_and(|d| desc_amd(&d))
     }
 
@@ -34108,8 +34105,7 @@ impl Host {
             let Some(adapter) = self.adapter.as_ref() else {
                 return false;
             };
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            let Ok(desc) = crate::adapter_ids::desc(adapter) else {
                 return false;
             };
             if desc.VendorId != 0x10de {
@@ -34141,8 +34137,7 @@ impl Host {
                 return None;
             }
             let adapter = self.adapter.as_ref()?;
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            let desc = crate::adapter_ids::desc(adapter).ok()?;
             if desc.VendorId != 0x10de {
                 return None;
             }
@@ -37794,7 +37789,7 @@ fn amd_adapter(vendor: u32, description: &str) -> bool {
 
 /// Whether the adapter `desc` describes is AMD's ([`amd_adapter`]): the
 /// answer [`Host::is_amd`] gives and the shader translator is told.
-fn desc_amd(desc: &DXGI_ADAPTER_DESC1) -> bool {
+pub(crate) fn desc_amd(desc: &DXGI_ADAPTER_DESC1) -> bool {
     let end = desc
         .Description
         .iter()

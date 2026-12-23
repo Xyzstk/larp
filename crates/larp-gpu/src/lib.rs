@@ -56,6 +56,7 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+mod adapter_ids;
 mod admission;
 pub mod cardmem;
 mod commit_pressure;
