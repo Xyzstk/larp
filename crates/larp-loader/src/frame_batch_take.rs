@@ -106,18 +106,32 @@ impl EmptyTake {
 
 /// Waits while `free` says no context is free, 1 ms at a time, for at most
 /// `most`. Returns how long it waited and whether one came back.
-fn wait_for_free(free: impl Fn() -> bool, most: Duration) -> (Duration, bool) {
+fn wait_for_free(mut free: impl FnMut() -> bool, most: Duration) -> (Duration, bool) {
     let start = Instant::now();
+    wait_for_free_with(&mut free, most, || start.elapsed(), std::thread::sleep)
+}
+
+// Inject the clock and pause so tests can cover wait accounting without sleeping.
+fn wait_for_free_with(
+    mut free: impl FnMut() -> bool,
+    most: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> (Duration, bool) {
     loop {
         if free() {
-            return (start.elapsed(), true);
+            return (elapsed(), true);
         }
-        let waited = start.elapsed();
+        let waited = elapsed();
         if waited >= most {
             return (waited, false);
         }
-        std::thread::sleep(Duration::from_millis(1));
+        pause(Duration::from_millis(1));
     }
+}
+
+fn record_recovered_wait(longest_us: &AtomicU64, waited: Duration) {
+    longest_us.fetch_max(waited.as_micros() as u64, Ordering::Relaxed);
 }
 
 /// The take the handler acts for: set before the handler is registered (so
@@ -234,6 +248,15 @@ impl Drop for LastErrorOnExit {
 /// # Safety
 /// `info` is an exception being dispatched, as a handler is given it.
 unsafe fn on_break_within(info: *mut EXCEPTION_POINTERS, most: Duration) -> i32 {
+    // SAFETY: forwards the system's exception pointers and the same bounded wait.
+    unsafe { on_break_within_using(info, most, |free, most| wait_for_free(free, most)) }
+}
+
+unsafe fn on_break_within_using(
+    info: *mut EXCEPTION_POINTERS,
+    most: Duration,
+    wait: impl FnOnce(&mut dyn FnMut() -> bool, Duration) -> (Duration, bool),
+) -> i32 {
     // SAFETY: the system passes the exception being dispatched. The record
     // comes first: an exception that is not a breakpoint never reads the
     // context, the take or the pool.
@@ -262,12 +285,13 @@ unsafe fn on_break_within(info: *mut EXCEPTION_POINTERS, most: Duration) -> i32 
     // thread and never blocks this exception callback.
     // SAFETY: plain reads and writes of the calling thread's own value.
     let _last_error = unsafe { LastErrorOnExit(GetLastError()) };
-    let (waited, came_back) = wait_for_free(|| unsafe { take.free() }, most);
+    let mut free = || unsafe { take.free() };
+    let (waited, came_back) = wait(&mut free, most);
     if !came_back {
         TIMED_OUT.fetch_add(1, Ordering::Relaxed);
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    LONGEST_US.fetch_max(waited.as_micros() as u64, Ordering::Relaxed);
+    record_recovered_wait(&LONGEST_US, waited);
     CAUGHT.fetch_add(1, Ordering::Release);
     context.Rip = take.retest as u64;
     EXCEPTION_CONTINUE_EXECUTION
@@ -442,27 +466,42 @@ mod tests {
     #[test]
     fn a_take_waits_until_a_context_comes_back() {
         let looks = std::cell::Cell::new(0);
-        let (waited, came_back) = wait_for_free(
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let (waited, came_back) = wait_for_free_with(
             || {
                 looks.set(looks.get() + 1);
                 looks.get() >= 4
             },
             WAIT_MOST,
+            || elapsed.get(),
+            |pause| elapsed.set(elapsed.get() + pause),
         );
         assert!(came_back);
         assert_eq!(looks.get(), 4, "back at the fourth look");
-        assert!(
-            waited >= Duration::from_millis(3),
-            "a millisecond between looks: {waited:?}"
-        );
+        assert_eq!(waited, Duration::from_millis(3));
     }
 
     #[test]
     fn a_take_no_context_comes_back_for_breaks_after_the_most() {
         let most = Duration::from_millis(20);
-        let (waited, came_back) = wait_for_free(|| false, most);
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let (waited, came_back) = wait_for_free_with(
+            || false,
+            most,
+            || elapsed.get(),
+            |pause| elapsed.set(elapsed.get() + pause),
+        );
         assert!(!came_back);
-        assert!(waited >= most, "{waited:?}");
+        assert_eq!(waited, most);
+    }
+
+    #[test]
+    fn recovered_wait_duration_updates_the_high_water_mark() {
+        let longest_us = AtomicU64::new(0);
+        record_recovered_wait(&longest_us, Duration::from_micros(42_000));
+        assert_eq!(longest_us.load(Ordering::Relaxed), 42_000);
+        record_recovered_wait(&longest_us, Duration::from_micros(17_000));
+        assert_eq!(longest_us.load(Ordering::Relaxed), 42_000);
     }
 
     #[test]
@@ -583,6 +622,19 @@ mod tests {
         rsi: u64,
         most: Duration,
     ) -> (i32, u64, u32) {
+        break_within_using(code, at, rax, rsi, most, |free, most| {
+            wait_for_free(free, most)
+        })
+    }
+
+    fn break_within_using(
+        code: NTSTATUS,
+        at: usize,
+        rax: u64,
+        rsi: u64,
+        most: Duration,
+        wait: impl FnOnce(&mut dyn FnMut() -> bool, Duration) -> (Duration, bool),
+    ) -> (i32, u64, u32) {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
         // SAFETY: plain data; zero is a valid value for every field used.
         let (mut record, mut context): (EXCEPTION_RECORD, CONTEXT) =
@@ -600,7 +652,7 @@ mod tests {
         unsafe { SetLastError(SEEDED_LAST_ERROR) };
         let subscriber = tracing::subscriber::set_default(ClobberingSubscriber);
         // SAFETY: the record and context live across the call.
-        let returned = unsafe { on_break_within(&mut info, most) };
+        let returned = unsafe { on_break_within_using(&mut info, most, wait) };
         // Read before the subscriber is put back: this is the value the title
         // sees the moment the handler returns, not what a later log line did.
         // SAFETY: plain read of this thread's own value.
@@ -704,14 +756,32 @@ mod tests {
         // handler waits: not resumed before that, and resumed after.
         pool[4].store(empty, Ordering::Release);
         let given_back = std::sync::atomic::AtomicBool::new(false);
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(30));
-                given_back.store(true, Ordering::Release);
+            let given_back_ref = &given_back;
+            scope.spawn(move || {
+                waiting_rx
+                    .recv_timeout(WAIT_MOST + Duration::from_secs(1))
+                    .expect("the handler observes the empty pool");
+                given_back_ref.store(true, Ordering::Release);
                 pool[4].store(0x513C_0000_0000 | 0x1, Ordering::Release);
             });
+            let wait = |free: &mut dyn FnMut() -> bool, most| {
+                let mut signalled = false;
+                wait_for_free(
+                    || {
+                        let available = free();
+                        if !available && !signalled {
+                            waiting_tx.send(()).unwrap();
+                            signalled = true;
+                        }
+                        available
+                    },
+                    most,
+                )
+            };
             assert_eq!(
-                break_with(bp, AT, empty, EMPTY_RSI),
+                break_within_using(bp, AT, empty, EMPTY_RSI, WAIT_MOST, wait),
                 (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64, SEEDED_LAST_ERROR)
             );
             assert!(
@@ -720,7 +790,6 @@ mod tests {
             );
         });
         let longest = LONGEST_US.load(Ordering::Relaxed);
-        assert!(longest >= 30_000, "the longest recovered wait is kept: {longest} µs");
 
         // No context comes back in time: the breakpoint goes on to the
         // title's own end, rip unchanged. The timeout is counted for the
