@@ -20,25 +20,35 @@ pub struct Extracted {
 }
 
 fn rel_string(p: &Path) -> String {
-    p.components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+    let mut out = String::with_capacity(p.as_os_str().len());
+    for component in p.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(name.to_string_lossy().as_ref());
+    }
+    out
 }
 
 /// Windows refuses or reinterprets these; a zip must not smuggle them in.
 fn bad_component(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let stem = name.split('.').next().unwrap_or("");
+    let bytes = stem.as_bytes();
+    let reserved = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        || (bytes.len() == 4
+            && bytes[3].is_ascii_digit()
+            && stem.get(..3).is_some_and(|prefix| {
+                prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
+            }));
     name.contains(':')
         || name.ends_with([' ', '.'])
         || name.chars().any(|c| c.is_control())
-        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit())
+        || reserved
 }
 
 /// The relative path an entry may be written to, or an error naming the entry.
@@ -75,7 +85,7 @@ pub fn extract(
         return Err("The archive has too many entries and was not unpacked.".into());
     }
     // Pass 1: validate every name, find the package root, add up the size.
-    let mut entries: Vec<(usize, PathBuf)> = Vec::new();
+    let mut entries: Vec<(usize, PathBuf)> = Vec::with_capacity(zip.len());
     let mut total = 0u64;
     let mut out = Extracted::default();
     for i in 0..zip.len() {
@@ -109,6 +119,7 @@ pub fn extract(
             })
             .ok_or("This archive is not a LARP package for this system.")?,
     };
+    out.files.reserve(entries.len());
     // Pass 2: write.
     let mut done = 0u64;
     let mut buf = vec![0u8; 1 << 16];
@@ -361,6 +372,9 @@ pub(crate) mod tests {
             "Larp/NUL",
             "Larp/con.txt",
             "Larp/COM1",
+            "Larp/PRN",
+            "Larp/AUX",
+            "Larp/LPT9",
             "Larp/trailing./a",
         ] {
             let zip = dir.join("evil.zip");
@@ -408,5 +422,51 @@ pub(crate) mod tests {
             super::super::download::CANCELLED
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    #[ignore = "manual CPU microbenchmark for archive path normalization"]
+    fn path_normalization_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let paths: Vec<PathBuf> = (0..20_000)
+            .map(|i| PathBuf::from(format!("Larp/assets/zone_{}/model_{i:05}.bin", i % 128)))
+            .collect();
+        let start = Instant::now();
+        let mut path_checksum = 0usize;
+        for _ in 0..10 {
+            for path in &paths {
+                path_checksum = path_checksum.wrapping_add(black_box(rel_string(path)).len());
+            }
+        }
+        let path_elapsed = start.elapsed();
+
+        let names = [
+            "CON",
+            "con.txt",
+            "PRN",
+            "aux.bin",
+            "NUL",
+            "COM1",
+            "lpt9",
+            "normal.bin",
+            "asset-01.bin",
+        ];
+        let start = Instant::now();
+        let mut bad_count = 0usize;
+        for _ in 0..200_000 {
+            for name in names {
+                bad_count += black_box(bad_component(name)) as usize;
+            }
+        }
+        let component_elapsed = start.elapsed();
+
+        assert_eq!(bad_count, 1_400_000);
+        eprintln!(
+            "rel_string: {} paths x 10 in {:?}; bad_component: 1.8M checks in {:?}; checksum={path_checksum}",
+            paths.len(),
+            path_elapsed,
+            component_elapsed
+        );
     }
 }
