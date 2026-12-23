@@ -1,0 +1,26 @@
+name: CI of closed PRs
+
+# A PR that is merged or closed leaves its CI run waiting for a runner, and
+# nobody needs the result. This run joins the concurrency group of that PR's
+# CI run (`ci.yml`), which cancels it. Nothing else is cancelled: pushes, the
+# merge queue and other PRs are in groups of their own.
+on:
+  pull_request:
+    types: [closed]
+
+concurrency:
+  # As `ci.yml` names it for a pull request. Written out, because `github.ref`
+  # is the base branch once a PR is merged.
+  group: ci-CI-refs/pull/${{ github.event.pull_request.number }}/merge
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  drop:
+    name: Drop the waiting CI run
+    if: github.repository == 'larpcitybackup/larp'
+    runs-on: [self-hosted, larp-ops]
+    timeout-minutes: 2
+    steps:
+      - run: echo "The CI run of this closed PR is no longer needed."
