@@ -13117,6 +13117,11 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// Diagnostics: whether a clamp/check on this recording skipped touching
+    /// `budget()` before validation/slot failure (`LARP_SCOPED_RT_BARRIERS=1`),
+    /// counted once at close only if no later clamp used the budget.
+    #[cfg(feature = "diagnostics")]
+    budget_clamp_skipped: bool,
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
@@ -13181,6 +13186,8 @@ impl Deferred {
             readbacks,
             readback_backs,
             budget_zeroed,
+            #[cfg(feature = "diagnostics")]
+            budget_clamp_skipped,
             indirect_used,
             open_uses,
             at_close,
@@ -13215,6 +13222,10 @@ impl Deferred {
         readbacks.reuse();
         readback_backs.reuse();
         *budget_zeroed = false;
+        #[cfg(feature = "diagnostics")]
+        {
+            *budget_clamp_skipped = false;
+        }
         *indirect_used = 0;
         open_uses.reuse();
         at_close.reuse();
@@ -24002,10 +24013,25 @@ impl HostList {
                 // list's draws then read.
                 if !fills.is_empty() {
                     FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        ..Default::default()
-                    }]);
+                    if crate::barriers::scoped_rt_barriers()
+                        && fills.iter().all(|(_, _, shadow, _, _)| prelude_fill_uav_eligible(shadow))
+                    {
+                        barriers.clear();
+                        for (i, (_, _, shadow, _, _)) in fills.iter().enumerate() {
+                            let raw = shadow.buffer.as_raw();
+                            if !fills[..i].iter().any(|(_, _, prev, _, _)| prev.buffer.as_raw() == raw) {
+                                barriers.push(uav_barrier_for(&shadow.buffer));
+                            }
+                        }
+                        list.ResourceBarrier(barriers);
+                        #[cfg(feature = "diagnostics")]
+                        crate::barriers::stats::note_prelude_global_uav_narrowed();
+                    } else {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            ..Default::default()
+                        }]);
+                    }
                     for (i, (chunk, ..)) in fills.iter().enumerate() {
                         let raw = chunk.as_raw() as usize;
                         if !chunks.iter().any(|(ptr, _)| *ptr == raw) {
@@ -24895,6 +24921,21 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
+        if crate::barriers::scoped_rt_barriers()
+            && crate::barriers::budget_buffer_barrier_eligible(card, true)
+        {
+            // Under Enhanced Barriers, buffers have no layout and start in COMMON
+            // at recording start; `WriteBufferImmediate` needs no pre-transition,
+            // and one scoped `D3D12_BUFFER_BARRIER` orders COPY_DEST -> UAV.
+            // SAFETY: an open list7; `card` is the list's own DEFAULT UAV buffer.
+            unsafe {
+                self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            }
+            crate::barriers::record_budget_buffer_barrier(self, card, true);
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::note_budget_ops_saved();
+            return;
+        }
         // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList2); the
         // buffer is the list's own and in the common state at the start of
         // every recording.
@@ -24913,11 +24954,32 @@ impl HostList {
         }
     }
 
+    /// Diagnostics: record that a clamp/check on this recording failed
+    /// validation or slot acquisition before touching `budget()`. Counted once
+    /// in [`Self::card_budget_out`] only if the recording finishes without any
+    /// clamp using the budget.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_budget_clamp_skipped(&self) {
+        self.deferred().budget_clamp_skipped = true;
+    }
+
     /// Before the list closes, if this recording charged the card's copy
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
+        #[cfg(not(feature = "diagnostics"))]
+        if crate::barriers::scoped_rt_barriers() && self.card_budget.get().is_none() {
+            return;
+        }
+        let zeroed = {
+            let deferred = self.deferred();
+            #[cfg(feature = "diagnostics")]
+            if !deferred.budget_zeroed && deferred.budget_clamp_skipped {
+                crate::barriers::stats::note_budget_ops_saved();
+            }
+            deferred.budget_zeroed
+        };
+        if !zeroed {
             return;
         }
         let (Some(Some(card)), Some(Some((mapped, _)))) =
@@ -24925,6 +24987,20 @@ impl HostList {
         else {
             return;
         };
+        if crate::barriers::scoped_rt_barriers()
+            && crate::barriers::budget_buffer_barrier_eligible(card, false)
+        {
+            crate::barriers::record_budget_buffer_barrier(self, card, false);
+            // SAFETY: an open list; both buffers are the list's own. Under
+            // Enhanced Barriers, buffers have no layout and decay at submission
+            // end, so no post-copy transition is needed before `Close()`.
+            unsafe {
+                self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::note_budget_ops_saved();
+            return;
+        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -35281,6 +35357,29 @@ mod in_flight_tests {
     }
 }
 
+/// Whether a prelude fill shadow can use a targeted `uav_barrier_for` instead
+/// of a global `pResource=null` UAV barrier: must be device-local UAV-capable
+/// and not backed by an aliased pool, grid, pieces buffer, or window.
+fn prelude_uav_eligible_flags(
+    uploaded: bool,
+    aliased_pool: bool,
+    has_grids: bool,
+    pieces_buffer: bool,
+    window: bool,
+) -> bool {
+    !uploaded && !aliased_pool && !has_grids && !pieces_buffer && !window
+}
+
+fn prelude_fill_uav_eligible(shadow: &crate::shadow::Shadow) -> bool {
+    prelude_uav_eligible_flags(
+        shadow.uploaded(),
+        shadow.aliased_pool(),
+        shadow.has_grids(),
+        shadow.pieces_buffer(),
+        shadow.window(),
+    )
+}
+
 /// Orders UAV accesses to one resource. The caller keeps it live through submission.
 pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
@@ -37387,8 +37486,11 @@ pub(crate) mod pix_test_support {
         BeginEvent(String),
         EndEvent,
         Global(crate::barriers::Global),
+        BufferBarrier(usize, crate::barriers::Global),
         UavBarrier(usize),
         Transition(usize, i32, i32),
+        CopyBufferRegion(usize, usize, u64),
+        WriteBufferImmediate(u32),
         Close,
     }
 
@@ -37399,6 +37501,10 @@ pub(crate) mod pix_test_support {
         offset_of!(ID3D12GraphicsCommandList_Vtbl, Close) / size_of::<*const ()>();
     const SLOT_RESOURCE_BARRIER: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, ResourceBarrier) / size_of::<*const ()>();
+    const SLOT_COPY_BUFFER_REGION: usize =
+        offset_of!(ID3D12GraphicsCommandList_Vtbl, CopyBufferRegion) / size_of::<*const ()>();
+    const SLOT_WRITE_BUFFER_IMMEDIATE: usize =
+        offset_of!(ID3D12GraphicsCommandList2_Vtbl, WriteBufferImmediate) / size_of::<*const ()>();
     const SLOT_OM_SET_RENDER_TARGETS: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSetRenderTargets) / size_of::<*const ()>();
     const SLOT_SET_MARKER: usize =
@@ -37571,6 +37677,23 @@ pub(crate) mod pix_test_support {
                     )
                 };
                 obj.ops.lock().unwrap_or_else(|e| e.into_inner()).extend(globals.iter().copied().map(MockListPixOp::Global));
+            } else if group.Type == D3D12_BARRIER_TYPE_BUFFER {
+                // SAFETY: barriers::record_with_buffers points this arm at a slice of D3D12_BUFFER_BARRIER.
+                let buffers = unsafe {
+                    std::slice::from_raw_parts(
+                        group.Anonymous.pBufferBarriers,
+                        group.NumBarriers as usize,
+                    )
+                };
+                let mut ops = obj.ops.lock().unwrap_or_else(|e| e.into_inner());
+                for b in buffers {
+                    let ptr = b.pResource.as_ref().map_or(0, |r| r.as_raw() as usize);
+                    let g = crate::barriers::Global {
+                        sync: [b.SyncBefore.0 as u32, b.SyncAfter.0 as u32],
+                        access: [b.AccessBefore.0 as u32, b.AccessAfter.0 as u32],
+                    };
+                    ops.push(MockListPixOp::BufferBarrier(ptr, g));
+                }
             } else {
                 obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Barrier(group.NumBarriers));
             }
@@ -37615,6 +37738,40 @@ pub(crate) mod pix_test_support {
         }
     }
 
+    /// # Safety
+    /// The caller passes a live mock list and valid destination/source resource pointers.
+    unsafe extern "system" fn mock_copy_buffer_region(
+        this: *mut c_void,
+        dst: *mut c_void,
+        _dst_offset: u64,
+        src: *mut c_void,
+        _src_offset: u64,
+        num_bytes: u64,
+    ) {
+        // SAFETY: mock_host_list installs this vtable on MockD3D12List only.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::CopyBufferRegion(dst as usize, src as usize, num_bytes));
+    }
+
+    /// # Safety
+    /// The caller passes a live mock list and `count` initialized parameters.
+    unsafe extern "system" fn mock_write_buffer_immediate(
+        this: *mut c_void,
+        count: u32,
+        _params: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
+        _modes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE,
+    ) {
+        // SAFETY: mock_host_list installs this vtable on MockD3D12List only.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::WriteBufferImmediate(count));
+    }
+
     const fn build_mock_vtbl() -> [*const (); VTBL_SLOTS] {
         let mut t = [mock_unexpected as *const (); VTBL_SLOTS];
         t[offset_of!(ID3D12CommandList_Vtbl, GetType) / size_of::<*const ()>()] = mock_get_type as *const ();
@@ -37622,6 +37779,8 @@ pub(crate) mod pix_test_support {
         t[SLOT_RELEASE] = mock_release as *const ();
         t[SLOT_CLOSE] = mock_close as *const ();
         t[SLOT_RESOURCE_BARRIER] = mock_resource_barrier as *const ();
+        t[SLOT_COPY_BUFFER_REGION] = mock_copy_buffer_region as *const ();
+        t[SLOT_WRITE_BUFFER_IMMEDIATE] = mock_write_buffer_immediate as *const ();
         t[offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>()] = mock_barrier as *const ();
         t[SLOT_OM_SET_RENDER_TARGETS] = mock_om_set_render_targets as *const ();
         t[SLOT_SET_MARKER] = mock_set_marker as *const ();
@@ -37687,6 +37846,16 @@ pub(crate) mod pix_test_support {
         prev - 1
     }
 
+    /// # Safety
+    /// Caller passes a live `MockD3D12Resource` pointer as `this`.
+    unsafe extern "system" fn mock_res_get_heap_properties(
+        _this: *mut c_void,
+        _heap_properties: *mut D3D12_HEAP_PROPERTIES,
+        _heap_flags: *mut D3D12_HEAP_FLAGS,
+    ) -> windows::core::HRESULT {
+        windows::Win32::Foundation::E_NOTIMPL
+    }
+
     unsafe extern "system" fn mock_res_unexpected() -> usize {
         UNEXPECTED_MOCK_CALLS.fetch_add(1, Ordering::Relaxed);
         0
@@ -37697,6 +37866,68 @@ pub(crate) mod pix_test_support {
         t[0] = mock_res_query_interface as *const ();
         t[SLOT_ADD_REF] = mock_res_add_ref as *const ();
         t[SLOT_RELEASE] = mock_res_release as *const ();
+        t[offset_of!(ID3D12Resource_Vtbl, GetHeapProperties) / size_of::<*const ()>()] =
+            mock_res_get_heap_properties as *const ();
+        t
+    }
+
+    /// # Safety
+    /// Caller passes a live `MockD3D12Resource` pointer as `this`.
+    unsafe extern "system" fn mock_uav_res_get_heap_properties(
+        _this: *mut c_void,
+        heap_properties: *mut D3D12_HEAP_PROPERTIES,
+        heap_flags: *mut D3D12_HEAP_FLAGS,
+    ) -> windows::core::HRESULT {
+        if !heap_properties.is_null() {
+            // SAFETY: caller passed a valid out pointer for D3D12_HEAP_PROPERTIES.
+            unsafe {
+                *heap_properties = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
+            }
+        }
+        if !heap_flags.is_null() {
+            // SAFETY: caller passed a valid out pointer for D3D12_HEAP_FLAGS.
+            unsafe { *heap_flags = D3D12_HEAP_FLAG_NONE };
+        }
+        windows::Win32::Foundation::S_OK
+    }
+
+    /// # Safety
+    /// Caller passes a live `MockD3D12Resource` pointer as `this` and valid `out`.
+    unsafe extern "system" fn mock_uav_res_get_desc(
+        _this: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) {
+        if !out.is_null() {
+            // SAFETY: caller passed a valid out pointer for D3D12_RESOURCE_DESC.
+            unsafe {
+                *out = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
+    unsafe extern "system" fn mock_uav_res_get_gpu_va(_this: *mut c_void) -> u64 {
+        0x1000_0000
+    }
+
+    const fn build_mock_uav_res_vtbl() -> [*const (); RES_VTBL_SLOTS] {
+        let mut t = build_mock_res_vtbl();
+        t[offset_of!(ID3D12Resource_Vtbl, GetHeapProperties) / size_of::<*const ()>()] =
+            mock_uav_res_get_heap_properties as *const ();
+        t[offset_of!(ID3D12Resource_Vtbl, GetDesc) / size_of::<*const ()>()] =
+            mock_uav_res_get_desc as *const ();
+        t[offset_of!(ID3D12Resource_Vtbl, GetGPUVirtualAddress) / size_of::<*const ()>()] =
+            mock_uav_res_get_gpu_va as *const ();
         t
     }
 
@@ -37706,12 +37937,24 @@ pub(crate) mod pix_test_support {
     unsafe impl Sync for SyncResVtbl {}
 
     static MOCK_RES_VTBL: SyncResVtbl = SyncResVtbl(build_mock_res_vtbl());
+    static MOCK_UAV_RES_VTBL: SyncResVtbl = SyncResVtbl(build_mock_uav_res_vtbl());
 
     /// Builds a standalone [`ID3D12Resource`] backed by an in-memory COM vtable
     /// for unit tests comparing resource identities or recording targeted barriers.
     pub(crate) fn mock_resource() -> ID3D12Resource {
         let raw = Box::into_raw(Box::new(MockD3D12Resource {
             vtbl: &raw const MOCK_RES_VTBL.0,
+            refs: AtomicU32::new(1),
+        }));
+        // SAFETY: `raw` points to a live `MockD3D12Resource` with refcount 1 and an `ID3D12Resource`-compatible vtable.
+        unsafe { ID3D12Resource::from_raw(raw.cast()) }
+    }
+
+    /// Builds a standalone [`ID3D12Resource`] reporting a `DEFAULT`-heap UAV buffer
+    /// so unit tests can exercise scoped enhanced buffer barriers (`budget_buffer_barrier`).
+    pub(crate) fn mock_uav_buffer_resource() -> ID3D12Resource {
+        let raw = Box::into_raw(Box::new(MockD3D12Resource {
+            vtbl: &raw const MOCK_UAV_RES_VTBL.0,
             refs: AtomicU32::new(1),
         }));
         // SAFETY: `raw` points to a live `MockD3D12Resource` with refcount 1 and an `ID3D12Resource`-compatible vtable.
@@ -39763,6 +40006,158 @@ mod wave_override_tests {
         let (wave, warns) = warned(|| wave_override(Some("32"), None, None, false, 32, 64));
         assert_eq!(wave, 32);
         assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn prelude_uav_eligibility_requires_non_aliased_device_uav_shadow() {
+        assert!(super::prelude_uav_eligible_flags(false, false, false, false, false));
+        assert!(!super::prelude_uav_eligible_flags(true, false, false, false, false));
+        assert!(!super::prelude_uav_eligible_flags(false, true, false, false, false));
+        assert!(!super::prelude_uav_eligible_flags(false, false, true, false, false));
+        assert!(!super::prelude_uav_eligible_flags(false, false, false, true, false));
+        assert!(!super::prelude_uav_eligible_flags(false, false, false, false, true));
+    }
+
+    #[test]
+    fn card_budget_out_skips_when_no_clamp_ran_and_preserves_when_clamp_ran() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        };
+        use windows::core::Interface;
+        use crate::host::pix_test_support::{
+            MockListPixOp, mock_host_list, mock_resource, mock_uav_buffer_resource,
+        };
+
+        // 1. Fresh list with no clamp: card_budget_out emits zero ops.
+        let (list, log) = mock_host_list();
+        list.card_budget_out();
+        assert!(log.ops.lock().unwrap().is_empty());
+
+        // 2. Reused list with initialized card_budget + budget, but no clamp on this recording:
+        //    card_budget_out still emits zero ops.
+        let card = mock_uav_buffer_resource();
+        let card_raw = card.as_raw() as usize;
+        let mapped = mock_resource();
+        let mapped_raw = mapped.as_raw() as usize;
+        let _ = list.card_budget.set(Some(card.clone()));
+        let _ = list.budget.set(Some((mapped, 0)));
+        list.card_budget_out();
+        assert!(log.ops.lock().unwrap().is_empty());
+
+        // 3. List where a clamp ran on an eligible DEFAULT UAV card_budget:
+        //    zero_card_budget + card_budget_out emit scoped enhanced buffer barriers when
+        //    LARP_SCOPED_RT_BARRIERS=1 and legacy transitions when LARP_SCOPED_RT_BARRIERS=0.
+        list.deferred().budget_zeroed = true;
+        list.zero_card_budget(&card);
+        list.card_budget_out();
+        log.assert_no_failures();
+        if crate::barriers::scoped_rt_barriers() {
+            assert_eq!(
+                log.ops.lock().unwrap().as_slice(),
+                &[
+                    MockListPixOp::WriteBufferImmediate(10),
+                    MockListPixOp::BufferBarrier(
+                        card_raw,
+                        crate::barriers::Global {
+                            sync: [crate::barriers::SYNC_COPY, 0x80],
+                            access: [
+                                crate::barriers::ACCESS_COPY_DEST,
+                                crate::barriers::ACCESS_UNORDERED_ACCESS,
+                            ],
+                        },
+                    ),
+                    MockListPixOp::BufferBarrier(
+                        card_raw,
+                        crate::barriers::Global {
+                            sync: [0x80, crate::barriers::SYNC_COPY],
+                            access: [
+                                crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                crate::barriers::ACCESS_COPY_SOURCE,
+                            ],
+                        },
+                    ),
+                    MockListPixOp::CopyBufferRegion(mapped_raw, card_raw, 40),
+                ]
+            );
+        } else {
+            assert_eq!(
+                log.ops.lock().unwrap().as_slice(),
+                &[
+                    MockListPixOp::Transition(
+                        card_raw,
+                        D3D12_RESOURCE_STATE_COMMON.0,
+                        D3D12_RESOURCE_STATE_COPY_DEST.0,
+                    ),
+                    MockListPixOp::WriteBufferImmediate(10),
+                    MockListPixOp::Transition(
+                        card_raw,
+                        D3D12_RESOURCE_STATE_COPY_DEST.0,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0,
+                    ),
+                    MockListPixOp::Transition(
+                        card_raw,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE.0,
+                    ),
+                    MockListPixOp::CopyBufferRegion(mapped_raw, card_raw, 40),
+                    MockListPixOp::Transition(
+                        card_raw,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE.0,
+                        D3D12_RESOURCE_STATE_COMMON.0,
+                    ),
+                ]
+            );
+        }
+
+        // 4. Conservative fallback on an ineligible resource (GetHeapProperties returns E_NOTIMPL):
+        //    always uses legacy transitions even when LARP_SCOPED_RT_BARRIERS=1.
+        let (fb_list, fb_log) = mock_host_list();
+        let fb_card = mock_resource();
+        let fb_card_raw = fb_card.as_raw() as usize;
+        let fb_mapped = mock_resource();
+        let fb_mapped_raw = fb_mapped.as_raw() as usize;
+        let _ = fb_list.card_budget.set(Some(fb_card));
+        let _ = fb_list.budget.set(Some((fb_mapped, 0)));
+        fb_list.deferred().budget_zeroed = true;
+        fb_list.card_budget_out();
+        fb_log.assert_no_failures();
+        assert_eq!(
+            fb_log.ops.lock().unwrap().as_slice(),
+            &[
+                MockListPixOp::Transition(
+                    fb_card_raw,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE.0,
+                ),
+                MockListPixOp::CopyBufferRegion(fb_mapped_raw, fb_card_raw, 40),
+                MockListPixOp::Transition(
+                    fb_card_raw,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE.0,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                ),
+            ]
+        );
+
+        // 5. After deferred reset (simulating list reuse on next frame with no clamp),
+        //    card_budget_out again skips completely, and a skipped clamp is counted at most once
+        //    only if no later clamp used the budget.
+        log.ops.lock().unwrap().clear();
+        list.deferred().clear();
+        #[cfg(feature = "diagnostics")]
+        let saved_before = crate::barriers::stats::count(crate::barriers::stats::BUDGET_OPS_SAVED);
+        #[cfg(feature = "diagnostics")]
+        {
+            list.note_budget_clamp_skipped();
+            list.note_budget_clamp_skipped();
+        }
+        list.card_budget_out();
+        assert!(log.ops.lock().unwrap().is_empty());
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(
+            crate::barriers::stats::count(crate::barriers::stats::BUDGET_OPS_SAVED),
+            saved_before + 1,
+        );
     }
 
     #[test]

@@ -2272,6 +2272,50 @@ fn narrow_buffers() -> bool {
     narrow_buffers_for(*OVERRIDE, Vendor::of(crate::host::host_vendor()) == Vendor::Nvidia)
 }
 
+/// Opt-in (`LARP_SCOPED_RT_BARRIERS=1`, default off): narrow global
+/// `pResource=null` RT/prelude UAV barriers to exact touched resources where
+/// known and narrow/skip indirect card-budget zero/readback barriers.
+/// Promote to default or remove once Windows NVIDIA, Windows AMD, and
+/// Wine/Proton A/B runs confirm no regression.
+#[inline]
+pub(crate) fn scoped_rt_barriers() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| larp_core::switch::on("LARP_SCOPED_RT_BARRIERS"))
+}
+
+fn budget_buffer_scope(after_zero: bool) -> Global {
+    if after_zero {
+        Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+        }
+    } else {
+        Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        }
+    }
+}
+
+/// Whether `resource` can use a scoped enhanced buffer barrier for the
+/// indirect card-budget zero/readback transitions (`zero_card_budget` /
+/// `card_budget_out`).
+pub(crate) fn budget_buffer_barrier_eligible(resource: &ID3D12Resource, after_zero: bool) -> bool {
+    host_buffer_allows(resource, budget_buffer_scope(after_zero))
+}
+
+/// Record one scoped enhanced buffer barrier on the list's card-budget buffer:
+/// `after_zero = true` orders `WriteBufferImmediate` (`COPY_DEST`) before
+/// compute UAV atomics; `after_zero = false` orders compute UAV atomics before
+/// `CopyBufferRegion` (`COPY_SOURCE`).
+pub(crate) fn record_budget_buffer_barrier(list: &HostList, resource: &ID3D12Resource, after_zero: bool) {
+    let g = budget_buffer_scope(after_zero);
+    let barrier = buffer_barrier(resource, g);
+    record_with_buffers(&list.list7, &[], &[barrier], &[]);
+    #[cfg(feature = "diagnostics")]
+    other_barrier(list);
+}
+
 // Remove together with the buffer switch after cross-platform parity checks.
 fn narrow_ownedslab() -> bool {
     static ENABLED: std::sync::LazyLock<bool> =
@@ -4067,12 +4111,27 @@ pub(crate) mod stats {
     pub(crate) const SITE_RT_AFTER: usize = 38;
     const READS_ELIDED: usize = 39;
     const SPLIT_BEGINS_KEPT: usize = 40;
-    const BUFFER_NARROWED: usize = 41;
+    pub(crate) const RT_GLOBAL_UAV_NARROWED: usize = 41;
+    pub(crate) const PRELUDE_GLOBAL_UAV_NARROWED: usize = 42;
+    pub(crate) const BUDGET_OPS_SAVED: usize = 43;
+    const BUFFER_NARROWED: usize = 44;
     const FALLBACK: usize = BUFFER_NARROWED + 1;
     const COPY_GLOBAL: usize = FALLBACK + super::Fallback::Disabled as usize + 1;
     const COPY_NARROWED: usize = COPY_GLOBAL + 1;
     const COPY_SITES: usize = COPY_NARROWED + 1;
     const COUNTERS: usize = COPY_SITES + 8;
+
+    pub(crate) fn note_rt_global_uav_narrowed() {
+        add(RT_GLOBAL_UAV_NARROWED, 1);
+    }
+
+    pub(crate) fn note_prelude_global_uav_narrowed() {
+        add(PRELUDE_GLOBAL_UAV_NARROWED, 1);
+    }
+
+    pub(crate) fn note_budget_ops_saved() {
+        add(BUDGET_OPS_SAVED, 1);
+    }
 
     pub(super) fn copy_wait(narrowed: bool, site: super::CopySite) {
         let slot = COPY_SITES + 2 * site as usize + usize::from(narrowed);
@@ -4372,6 +4431,18 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+        if c[RT_GLOBAL_UAV_NARROWED] > 0.0
+            || c[PRELUDE_GLOBAL_UAV_NARROWED] > 0.0
+            || c[BUDGET_OPS_SAVED] > 0.0
+        {
+            tracing::debug!(
+                "  scoped RT/prelude/budget barriers per frame: {:.1} rt_global_uav_narrowed, \
+                 {:.1} prelude_global_uav_narrowed, {:.1} budget_ops_saved",
+                c[RT_GLOBAL_UAV_NARROWED],
+                c[PRELUDE_GLOBAL_UAV_NARROWED],
+                c[BUDGET_OPS_SAVED],
+            );
+        }
     }
 }
 
@@ -4389,6 +4460,30 @@ mod tests {
         for is_nvidia in [false, true] {
             assert!(narrow_buffers_for(Some(true), is_nvidia));
             assert!(!narrow_buffers_for(Some(false), is_nvidia));
+        }
+    }
+
+    #[test]
+    fn budget_buffer_scope_matches_enhanced_copy_and_compute_uav_rules() {
+        let after_zero = budget_buffer_scope(true);
+        assert_eq!(after_zero.sync, [SYNC_COPY, SYNC_COMPUTE_SHADING]);
+        assert_eq!(after_zero.access, [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]);
+
+        let before_readback = budget_buffer_scope(false);
+        assert_eq!(before_readback.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
+        assert_eq!(before_readback.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE]);
+
+        #[cfg(feature = "diagnostics")]
+        {
+            let rt_before = stats::count(stats::RT_GLOBAL_UAV_NARROWED);
+            let prelude_before = stats::count(stats::PRELUDE_GLOBAL_UAV_NARROWED);
+            let budget_before = stats::count(stats::BUDGET_OPS_SAVED);
+            stats::note_rt_global_uav_narrowed();
+            stats::note_prelude_global_uav_narrowed();
+            stats::note_budget_ops_saved();
+            assert_eq!(stats::count(stats::RT_GLOBAL_UAV_NARROWED), rt_before + 1);
+            assert_eq!(stats::count(stats::PRELUDE_GLOBAL_UAV_NARROWED), prelude_before + 1);
+            assert_eq!(stats::count(stats::BUDGET_OPS_SAVED), budget_before + 1);
         }
     }
 

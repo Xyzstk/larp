@@ -268,6 +268,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_SHARE",
     // Copy-list submission strategy only; it changes no pipeline description or translation.
     "LARP_COPY_ENHANCED_BARRIER",
+    // Opt-in scoped RT/prelude/budget barriers (`barriers`, `rt`, `host`, `indirect`):
+    // runtime synchronization only, never alters shader translation or PSO descriptions.
+    "LARP_SCOPED_RT_BARRIERS",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
@@ -2005,6 +2008,7 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_SHED_UPLOADED_COPIES")));
         assert!(!affects_blobs(OsStr::new("LARP_CLEAN_EXIT")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_SCOPED_RT_BARRIERS"));
         assert!(!affects_blobs(OsStr::new("LARP_DEFER_LISTS")));
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
