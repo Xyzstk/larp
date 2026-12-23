@@ -945,15 +945,23 @@ impl Shader {
     /// each pass the lanes one wave of the group had. A group then holds one
     /// wave, not four: on an RTX 4080 at the marina, -0.8 ms a frame on main
     /// (-0.3 ms with other open performance changes applied).
+    ///
+    /// Taken on Intel; on any host with waves of 32 where `LARP_MESH_FOLD` asks for it, which
+    /// also takes counts the program computes and thread 0's broadcast of them through
+    /// group-shared memory ([`super::bitcode::Module::fold_mesh_wave32_with`]).
     pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
-        // On an Intel host only; every other host keeps the mesh program's own group.
-        if !super::host_uses_wave32() || !super::host_is_intel() {
+        // On an Intel host, or where `LARP_MESH_FOLD` asks for it (any host with waves of 32);
+        // every other host keeps the mesh program's own group.
+        if !super::host_uses_wave32() || !(super::host_is_intel() || mesh_fold_asked()) {
             return false;
         }
         let Some(mesh) = self.mesh else {
             return false;
         };
-        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+        // (Under `LARP_MESH_FOLD`, group-shared memory that only code run once before the
+        // passes writes, such as thread 0's counts broadcast, is checked by the fold itself.)
+        let shared_ok = mesh_fold_asked();
+        if mesh.topology != 2 || (!shared_ok && (self.lds_dwords != 0 || self.lds.is_some())) {
             return false;
         }
         if self.wave_size.is_some_and(|w| w != 32) {
@@ -966,7 +974,8 @@ impl Shader {
             return false;
         }
         let passes = threads / 32;
-        if self.m.fold_mesh_wave32(passes, self.t.i32) {
+        // (`LARP_MESH_FOLD` also takes counts the program computes.)
+        if self.m.fold_mesh_wave32_with(passes, self.t.i32, mesh_fold_asked()) {
             self.threads = Some([32, 1, 1]);
             #[cfg(test)]
             MESH_FOLDS.set(MESH_FOLDS.get() + 1);
@@ -1752,7 +1761,7 @@ thread_local! {
 #[cfg(test)]
 mod mesh_fold_tests {
     use super::*;
-    use super::super::bitcode::Term;
+    use super::super::bitcode::{Bin, Term, pred};
 
     #[test]
     fn a_mesh_whose_lanes_never_meet_folds_to_one_wave_of_32() {
@@ -1923,6 +1932,26 @@ mod mesh_fold_tests {
         assert_eq!(refused.threads, Some([128, 1, 1]));
         let mut folds = early_return(false);
         assert!(folds.try_fold_mesh_wave32(), "an early return alone still folds");
+        // Under LARP_MESH_FOLD: an early return beside a lane read of a value every pass
+        // shares (the group's) folds; one of a value of the thread still does not.
+        {
+            let _switch = Hosts::set(true, true, Some(true));
+            let mut thread_read = early_return(true);
+            assert!(
+                !thread_read.try_fold_mesh_wave32(),
+                "a lane read of the thread's value: no fold"
+            );
+            let mut group_read = early_return(false);
+            {
+                let entry = group_read.entry;
+                let i32t = group_read.t.i32;
+                let x = group_read.m.i32(0);
+                let group = group_read.op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[x]);
+                let read = "waveReadLaneFirst.i32";
+                let _ = group_read.op(entry, read, Attr::NoUnwind, i32t, 118, &[group]);
+            }
+            assert!(group_read.try_fold_mesh_wave32(), "a lane read of the group's value folds");
+        }
 
         // 3. Never folded: LDS, barrier, quad ops, UAV stores,
         //    stateful RayQuery intrinsics, and WaveSize(64) declarations must all be rejected.
@@ -1948,5 +1977,718 @@ mod mesh_fold_tests {
             assert!(!bad.try_fold_mesh_wave32(), "{label} mesh must NEVER fold to LS=32");
             assert_eq!(bad.threads, Some([128, 1, 1]), "{label} must preserve threads=[128,1,1]");
         }
+        // Nor under `LARP_MESH_FOLD` (on NVIDIA): a barrier after the counts (in every pass),
+        // quad ops, UAV stores.
+        let _switch = Hosts::set(true, false, Some(true));
+        for (label, mut bad) in [
+            ("barrier", make_mesh(1, false, true, false, false)),
+            ("quad", make_mesh(1, false, false, true, false)),
+            ("uav_store", make_mesh(1, false, false, false, true)),
+        ] {
+            assert!(!bad.try_fold_mesh_wave32(), "{label}, LARP_MESH_FOLD: no fold");
+            assert_eq!(bad.threads, Some([128, 1, 1]), "{label}");
+        }
     }
+
+    /// The host and the switch the fold sees on this thread, put back when dropped, a failed
+    /// assertion included.
+    struct Hosts(Option<bool>, Option<bool>, Option<bool>);
+
+    impl Hosts {
+        fn set(wave32: bool, intel: bool, switch: Option<bool>) -> Self {
+            use super::super::lower::{TEST_HOST_INTEL, TEST_HOST_WAVE32};
+            Hosts(
+                TEST_HOST_WAVE32.replace(Some(wave32)),
+                TEST_HOST_INTEL.replace(Some(intel)),
+                TEST_MESH_FOLD.replace(switch),
+            )
+        }
+    }
+
+    impl Drop for Hosts {
+        fn drop(&mut self) {
+            use super::super::lower::{TEST_HOST_INTEL, TEST_HOST_WAVE32};
+            TEST_HOST_WAVE32.set(self.0);
+            TEST_HOST_INTEL.set(self.1);
+            TEST_MESH_FOLD.set(self.2);
+        }
+    }
+
+    /// Mesh programs the fold takes with `LARP_MESH_FOLD` unset (on an Intel host), each
+    /// with a part of the transform: values of the group hoisted before the passes (all), a
+    /// branch on the thread joined by a phi (1), an early return (2), a lane read of a value
+    /// of the group (3), groups of 64 and 96 threads (4, 5), and `threadIdInGroup.x` as the
+    /// thread (6).
+    fn pinned_fixture(kind: u32) -> Shader {
+        let threads = match kind {
+            4 => 64,
+            5 => 96,
+            _ => 128,
+        };
+        let mut s = Shader::new(false);
+        s.threads = Some([threads, 1, 1]);
+        s.mesh = Some(Mesh {
+            max_vertices: threads,
+            max_primitives: threads,
+            topology: 2,
+        });
+        for row in 0..2u32 {
+            s.outputs.push(SigElement {
+                name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
+                index: if row == 0 { 0 } else { row - 1 },
+                kind: if row == 0 { 3 } else { 0 },
+                comp: 9,
+                interp: 0,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            });
+        }
+        let b = s.entry;
+        let (void, i32t) = (s.t.void, s.t.i32);
+        let n = s.m.i32(threads);
+        s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[n, n]);
+        let zero = s.m.i32(0);
+        let tid = if kind == 6 {
+            s.op(b, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[zero])
+        } else {
+            s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+        };
+        let group = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+        let three = s.m.i32(3);
+        let scaled = s.m.bin(b, Bin::Mul, group, three);
+        let nothing = s.m.bin(b, Bin::And, scaled, zero);
+        let row = s.m.bin(b, Bin::Add, tid, nothing);
+        let write = |s: &mut Shader, blk: usize, row: V| {
+            let f0 = s.m.f32(0);
+            for col in 0..4u8 {
+                let col = s.m.i8(col);
+                let args = [zero, zero, col, f0, row];
+                s.op(blk, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+            }
+            s.op(blk, "emitIndices", Attr::NoUnwind, void, 169, &[row, zero, zero, zero]);
+        };
+        match kind {
+            1 => {
+                let (a, c, j) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+                let k64 = s.m.i32(64);
+                let low = s.m.cmp(b, pred::IULT, tid, k64);
+                s.m.terminate(b, Term::CondBr(low, a, c));
+                let x = s.m.bin(a, Bin::Or, row, zero);
+                s.m.terminate(a, Term::Br(j));
+                let y = s.m.bin(c, Bin::Xor, row, zero);
+                s.m.terminate(c, Term::Br(j));
+                let p = s.m.phi(j, i32t);
+                s.m.set_phi(p, vec![(x, a), (y, c)]);
+                write(&mut s, j, p);
+                s.m.terminate(j, Term::Ret);
+            }
+            2 => {
+                let (early, rest) = (s.m.new_block(), s.m.new_block());
+                let k64 = s.m.i32(64);
+                let low = s.m.cmp(b, pred::IULT, tid, k64);
+                s.m.terminate(b, Term::CondBr(low, early, rest));
+                write(&mut s, early, row);
+                s.m.terminate(early, Term::Ret);
+                write(&mut s, rest, row);
+                s.m.terminate(rest, Term::Ret);
+            }
+            3 => {
+                let first = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[group]);
+                let none = s.m.bin(b, Bin::And, first, zero);
+                let row = s.m.bin(b, Bin::Add, row, none);
+                write(&mut s, b, row);
+                s.m.terminate(b, Term::Ret);
+            }
+            _ => {
+                write(&mut s, b, row);
+                s.m.terminate(b, Term::Ret);
+            }
+        }
+        s
+    }
+
+    /// `blake3` of [`pinned_fixture`]'s module (`Module::write`), `(as built, as folded)`, from
+    /// main at cc8ecda8e (the same programs, folded on an Intel host by main's fold).
+    const MAIN_BYTES: [(&str, &str); 7] = [
+        (
+            "f40b9139b4a382b8118d46bccb2213606f8a9569f7fbb12b19fcc9d7a38a3d7d",
+            "f35cca01fb6d4b7b3528200d3b509add02af8a09633fd1f4d3b88133ccfa16e1",
+        ),
+        (
+            "f45e3d8477765f94a30087927459245aaf6df0324f91f4cf3b66273f99e4259d",
+            "20aff1c5fa83d7a8d9402f85ee76f083c90e9c12d12956ce02b33dcf336491af",
+        ),
+        (
+            "adfa5105a77cfacdc5228b746c53e83e9b1f9e21eb7bf50148a583c088147b59",
+            "09aa203df1bcaa29d26616b89c34ba8d8bcb5d20261c7a136342411f2b93627c",
+        ),
+        (
+            "cc528544650f23ef61d6d90b1c2ba7570b5586420be6b906342f3bf0553a2055",
+            "1aaad73cf43ad6f92ef80612f589ba43a8133f8e8368b623ae7b8c3cfaddbde4",
+        ),
+        (
+            "2838e983f6d850842964f49928bfa409455e4682adc39c3428e6c0dc7b0f9c3f",
+            "2653a3b0377e449a790db5a35b777b280f1f86254b4fb4ebb45502e9e45b338a",
+        ),
+        (
+            "458e63aa01763c60cffcd1659eddf7b3e017b7d2709994927b73786ae3530057",
+            "ceef3db5211872903bc6e15071079bea6c8d87201e0acfafc289d2e8a44c05f1",
+        ),
+        (
+            "b194786ffb9570961a844a13a1db2ec8837a9a8b96a074e4903a6e208dd906f5",
+            "23b6f4caa5cfa73b4dec2bd154e88a55e7730587fa0c28061804126e0c3b2af3",
+        ),
+    ];
+
+    fn digest(s: &Shader) -> String {
+        blake3::hash(&s.m.write()).to_hex().to_string()
+    }
+
+    /// With `LARP_MESH_FOLD` unset the fold writes what main writes, byte for byte: on an Intel
+    /// host it folds each program exactly as main does, elsewhere it leaves it as it is. (If a
+    /// change elsewhere moves these bytes on main too, take the new digests from main's output.)
+    #[test]
+    fn with_the_switch_unset_the_fold_writes_what_main_writes() {
+        for (kind, (built, folded)) in (0u32..).zip(MAIN_BYTES) {
+            {
+                let _intel = Hosts::set(true, true, Some(false));
+                let mut s = pinned_fixture(kind);
+                assert_eq!(digest(&s), built, "kind {kind}: not the program main folded");
+                assert!(s.try_fold_mesh_wave32(), "kind {kind}: Intel folds it");
+                assert_eq!(digest(&s), folded, "kind {kind}: not main's fold, byte for byte");
+                let mut direct = pinned_fixture(kind);
+                let passes = direct.threads.map_or(0, |t| t[0] / 32);
+                let i32t = direct.t.i32;
+                assert!(direct.m.fold_mesh_wave32(passes, i32t), "kind {kind}");
+                assert_eq!(digest(&direct), folded, "kind {kind}: Module::fold_mesh_wave32 alike");
+            }
+            let _nvidia = Hosts::set(true, false, Some(false));
+            let mut s = pinned_fixture(kind);
+            assert!(!s.try_fold_mesh_wave32(), "kind {kind}: not Intel, the switch unset: no fold");
+            assert_eq!(digest(&s), built, "kind {kind}: left as it is");
+        }
+    }
+
+    /// `LARP_MESH_FOLD` folds the same programs on a host other than Intel's (NVIDIA), and to
+    /// the same bytes: constant counts in the entry block take no other path under the switch.
+    /// Waves of 64 (AMD) are left as they are.
+    #[test]
+    fn the_switch_folds_constant_counts_on_nvidia_as_main_does_on_intel() {
+        for (kind, (built, folded)) in (0u32..).zip(MAIN_BYTES) {
+            for intel in [false, true] {
+                let _hosts = Hosts::set(true, intel, Some(true));
+                let mut s = pinned_fixture(kind);
+                assert!(s.try_fold_mesh_wave32(), "kind {kind}, Intel {intel}: folds");
+                assert_eq!(s.threads, Some([32, 1, 1]));
+                assert_eq!(digest(&s), folded, "kind {kind}, Intel {intel}: main's fold");
+            }
+            let _amd = Hosts::set(false, false, Some(true));
+            let mut s = pinned_fixture(kind);
+            assert!(!s.try_fold_mesh_wave32(), "kind {kind}: waves of 64, no fold");
+            assert_eq!(digest(&s), built);
+        }
+    }
+
+    /// A mesh program of `threads` lanes with two output rows and no code yet.
+    fn mesh_program(threads: u32) -> Shader {
+        let mut s = Shader::new(false);
+        s.threads = Some([threads, 1, 1]);
+        s.mesh = Some(Mesh {
+            max_vertices: threads,
+            max_primitives: threads,
+            topology: 2,
+        });
+        for row in 0..2u32 {
+            s.outputs.push(SigElement {
+                name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
+                index: if row == 0 { 0 } else { row - 1 },
+                kind: if row == 0 { 3 } else { 0 },
+                comp: 9,
+                interp: 0,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            });
+        }
+        s
+    }
+
+    /// The thread's index in the group (`flattenedThreadIdInGroup`), in `block`.
+    fn thread_id(s: &mut Shader, block: usize) -> V {
+        let i32t = s.t.i32;
+        s.op(block, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+    }
+
+    /// The group's index (`groupId.x`), in `block`.
+    fn group_id(s: &mut Shader, block: usize) -> V {
+        let (i32t, x) = (s.t.i32, s.m.i32(0));
+        s.op(block, "groupId.i32", Attr::ReadNone, i32t, 94, &[x])
+    }
+
+    /// `setMeshOutputCounts(vertices, primitives)` in `block`.
+    fn set_counts(s: &mut Shader, block: usize, vertices: V, primitives: V) {
+        let void = s.t.void;
+        s.op(block, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[vertices, primitives]);
+    }
+
+    /// A group barrier (group-shared memory too) in `block`.
+    fn barrier(s: &mut Shader, block: usize) {
+        let (void, mode) = (s.t.void, s.m.i32(9));
+        s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// A branch from `block` on the thread (`tid < 64`) or on the group (`group < 4`), whose
+    /// sides meet in a new block with the phi `x` (`0` on the first side, `64` on the other):
+    /// gives the block and `x`.
+    fn branch_to_phi(s: &mut Shader, block: usize, tid: V, on_thread: bool) -> (usize, V) {
+        let group = group_id(s, block);
+        let (low, join) = (s.m.new_block(), s.m.new_block());
+        let (k4, k64) = (s.m.i32(4), s.m.i32(64));
+        let c = if on_thread {
+            s.m.cmp(block, pred::IULT, tid, k64)
+        } else {
+            s.m.cmp(block, pred::IULT, group, k4)
+        };
+        s.m.terminate(block, Term::CondBr(c, low, join));
+        s.m.terminate(low, Term::Br(join));
+        let i32t = s.t.i32;
+        let x = s.m.phi(join, i32t);
+        let zero = s.m.i32(0);
+        s.m.set_phi(x, vec![(zero, low), (k64, block)]);
+        (join, x)
+    }
+
+    /// `(tid & 63) | x`, in `block`.
+    fn low_row_or(s: &mut Shader, block: usize, tid: V, x: V) -> V {
+        let k63 = s.m.i32(63);
+        let low = s.m.bin(block, Bin::And, tid, k63);
+        s.m.bin(block, Bin::Or, low, x)
+    }
+
+    /// Writes row `row` in `block`: its vertex (the position) and its primitive.
+    fn write_row(s: &mut Shader, block: usize, row: V) {
+        let void = s.t.void;
+        let (zero, f0) = (s.m.i32(0), s.m.f32(0));
+        for col in 0..4u8 {
+            let col = s.m.i8(col);
+            let args = [zero, zero, col, f0, row];
+            s.op(block, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+        }
+        s.op(block, "emitIndices", Attr::NoUnwind, void, 169, &[row, zero, zero, zero]);
+    }
+
+    /// Ends `block`: row `tid` is written where it is below `n`, then the program returns.
+    fn write_rows_below(s: &mut Shader, block: usize, tid: V, n: V) {
+        let (write, done) = (s.m.new_block(), s.m.new_block());
+        let below = s.m.cmp(block, pred::IULT, tid, n);
+        s.m.terminate(block, Term::CondBr(below, write, done));
+        write_row(s, write, tid);
+        s.m.terminate(write, Term::Br(done));
+        s.m.terminate(done, Term::Ret);
+    }
+
+    /// Every `(opcode, row)` the first `lanes` lanes of group `group` write, sorted: a folded
+    /// program's wave of 32 over all its passes, or each thread of a program as it was. The
+    /// lanes run in order over one group-shared memory, so thread 0's broadcast reaches the rest.
+    fn rows_of(s: &Shader, lanes: i64, group: i64) -> Vec<(i64, i64)> {
+        let mut lds = std::collections::HashMap::new();
+        let mut all: Vec<(i64, i64)> = (0..lanes).flat_map(|l| s.m.mesh_rows_in(l, group, &mut lds)).collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// Groups 0 and 63, for which the computed-count programs give 65 and 128 outputs.
+    const GROUPS: [i64; 2] = [0, 63];
+
+    /// Folds `s` and checks the fold: one wave of 32, the output counts set once and before
+    /// every output (as DXIL asks), and the rows the program wrote before, each as often, in
+    /// each of [`GROUPS`].
+    fn folds_alike(mut s: Shader, what: &str) {
+        let threads = s.threads.map_or(0, |t| t[0]);
+        let before = GROUPS.map(|g| rows_of(&s, i64::from(threads), g));
+        assert!(s.try_fold_mesh_wave32(), "{what}: folds");
+        assert_eq!(s.threads, Some([32, 1, 1]), "{what}");
+        assert!(s.m.mesh_counts_set_once_before_outputs(), "{what}: counts once, before outputs");
+        for (g, before) in GROUPS.iter().zip(before) {
+            assert_eq!(rows_of(&s, 32, *g), before, "{what}: the rows the program wrote in group {g}");
+        }
+    }
+
+    /// The rows a program that writes the rows below `n` writes: each of `0..n` once as a
+    /// primitive (169) and four times as a vertex column (171).
+    fn rows_below(n: i64) -> Vec<(i64, i64)> {
+        let mut rows: Vec<(i64, i64)> =
+            (0..n).flat_map(|r| [(169, r), (171, r), (171, r), (171, r), (171, r)]).collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// The computed counts reach the comparison that guards every row, before and after the
+    /// fold: group 0 writes rows 0..65 and group 63 rows 0..128, for the counts computed in the
+    /// entry block and for thread 0's broadcast of them through group-shared memory. (Counts
+    /// read as 0 would write no row; a fold that set 128 would write every row in group 0.)
+    #[test]
+    fn computed_counts_guard_the_rows_before_and_after_the_fold() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let forms: [(&str, fn() -> Shader); 2] =
+            [("in the entry block", computed_counts), ("thread 0's broadcast", || group_shared(Store::Thread0))];
+        for (what, make) in forms {
+            let mut s = make();
+            for (g, n) in GROUPS.iter().zip([65, 128]) {
+                assert_eq!(rows_of(&s, 128, *g), rows_below(n), "{what}: group {g} before the fold");
+            }
+            assert!(s.try_fold_mesh_wave32(), "{what}: folds");
+            for (g, n) in GROUPS.iter().zip([65, 128]) {
+                assert_eq!(rows_of(&s, 32, *g), rows_below(n), "{what}: group {g} after the fold");
+            }
+        }
+    }
+
+    /// Counts from the group (`(group & 63) + 65`, through `waveReadLaneFirst`), computed in the
+    /// entry block; the rows below them are written.
+    fn computed_counts() -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let tid = thread_id(&mut s, b);
+        let group = group_id(&mut s, b);
+        let (k63, k65) = (s.m.i32(63), s.m.i32(65));
+        let low = s.m.bin(b, Bin::And, group, k63);
+        let n = s.m.bin(b, Bin::Add, low, k65);
+        let i32t = s.t.i32;
+        // (declared as the emitter declares its wave operations)
+        s.flags |= flags::WAVE_OPS;
+        let n = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[n]);
+        set_counts(&mut s, b, n, n);
+        write_rows_below(&mut s, b, tid, n);
+        s
+    }
+
+    /// Counts set after a branch on the group, from the phi (64 or 128) where its sides meet.
+    fn counts_after_a_group_branch() -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let tid = thread_id(&mut s, b);
+        let group = group_id(&mut s, b);
+        let (other, join) = (s.m.new_block(), s.m.new_block());
+        let four = s.m.i32(4);
+        let few = s.m.cmp(b, pred::IULT, group, four);
+        s.m.terminate(b, Term::CondBr(few, other, join));
+        s.m.terminate(other, Term::Br(join));
+        let i32t = s.t.i32;
+        let n = s.m.phi(join, i32t);
+        let (k64, k128) = (s.m.i32(64), s.m.i32(128));
+        s.m.set_phi(n, vec![(k64, b), (k128, other)]);
+        set_counts(&mut s, join, n, n);
+        write_rows_below(&mut s, join, tid, n);
+        s
+    }
+
+    /// `setMeshOutputCounts(tid + 1, tid + 1)`: counts no two threads agree on.
+    fn thread_counts() -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let tid = thread_id(&mut s, b);
+        let one = s.m.i32(1);
+        let n = s.m.bin(b, Bin::Add, tid, one);
+        set_counts(&mut s, b, n, n);
+        write_row(&mut s, b, tid);
+        s.m.terminate(b, Term::Ret);
+        s
+    }
+
+    /// A branch on the group joined by a phi of the thread's values, then constant counts in
+    /// the join: the once-run form would have to take the phi again in each pass.
+    fn thread_phi_before_counts() -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let tid = thread_id(&mut s, b);
+        let group = group_id(&mut s, b);
+        let (other, join) = (s.m.new_block(), s.m.new_block());
+        let four = s.m.i32(4);
+        let few = s.m.cmp(b, pred::IULT, group, four);
+        s.m.terminate(b, Term::CondBr(few, other, join));
+        let zero = s.m.i32(0);
+        let same = s.m.bin(other, Bin::Or, tid, zero);
+        s.m.terminate(other, Term::Br(join));
+        let i32t = s.t.i32;
+        let row = s.m.phi(join, i32t);
+        s.m.set_phi(row, vec![(tid, b), (same, other)]);
+        let k128 = s.m.i32(128);
+        set_counts(&mut s, join, k128, k128);
+        write_row(&mut s, join, row);
+        s.m.terminate(join, Term::Ret);
+        s
+    }
+
+    /// The phi of a branch, a barrier and constant counts where the branch's sides meet, then
+    /// row `(tid & 63) | x`: the once-run form. On the thread, `x` is `0` in the first pass and
+    /// `64` in the last two, so it cannot run once.
+    fn phi_then_barrier(on_thread: bool) -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let tid = thread_id(&mut s, b);
+        let (join, x) = branch_to_phi(&mut s, b, tid, on_thread);
+        barrier(&mut s, join);
+        let k128 = s.m.i32(128);
+        set_counts(&mut s, join, k128, k128);
+        let row = low_row_or(&mut s, join, tid, x);
+        write_row(&mut s, join, row);
+        s.m.terminate(join, Term::Ret);
+        s
+    }
+
+    /// Constant counts, a branch whose sides meet in the phi `x`, a lane read of `x`, then the
+    /// threads from 100 on return early, the others write row `(tid & 63) | read`. On the
+    /// thread, `x` differs between the passes: a lane that returns early can start its next
+    /// pass while the others are still at the read, which may then take that lane's `x`.
+    fn lane_read_of_a_phi_then_an_early_return(on_thread: bool) -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let k128 = s.m.i32(128);
+        set_counts(&mut s, b, k128, k128);
+        let tid = thread_id(&mut s, b);
+        let (join, x) = branch_to_phi(&mut s, b, tid, on_thread);
+        let i32t = s.t.i32;
+        s.flags |= flags::WAVE_OPS;
+        let read = s.op(join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        let (out, rest) = (s.m.new_block(), s.m.new_block());
+        let k100 = s.m.i32(100);
+        let past = s.m.cmp(join, pred::IUGE, tid, k100);
+        s.m.terminate(join, Term::CondBr(past, out, rest));
+        s.m.terminate(out, Term::Ret);
+        let row = low_row_or(&mut s, rest, tid, read);
+        write_row(&mut s, rest, row);
+        s.m.terminate(rest, Term::Ret);
+        s
+    }
+
+    /// Under `LARP_MESH_FOLD`, a phi that a branch on the thread decides depends on the thread,
+    /// although each of its values is a constant: the once-run form does not take it (its
+    /// value in the first pass would serve all four), nor a lane read of it where some lanes
+    /// return early. The same programs branching on the group fold.
+    #[test]
+    fn the_switch_takes_a_phi_a_branch_on_the_thread_decides_as_the_threads() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let forms: [(&str, fn(bool) -> Shader); 2] = [
+            ("a phi, a barrier and the counts", phi_then_barrier),
+            ("a lane read of a phi, an early return", lane_read_of_a_phi_then_an_early_return),
+        ];
+        for (what, make) in forms {
+            let mut s = make(true);
+            assert!(!s.try_fold_mesh_wave32(), "{what}, on the thread: no fold");
+            assert_eq!(s.threads, Some([128, 1, 1]), "{what}");
+            folds_alike(make(false), &format!("{what}, on the group"));
+        }
+    }
+
+    /// How [`group_shared`] writes group-shared memory before the counts.
+    #[derive(Clone, Copy)]
+    enum Store {
+        /// `(group & 63) + 65` to slot 0, in a block entered where the thread is 0, then a
+        /// barrier: thread 0's broadcast of the counts.
+        Thread0,
+        /// The same where the thread is 127, a thread the first pass does not hold.
+        Thread127,
+        /// Each thread its index to its own slot.
+        SlotPerThread,
+        /// Thread 0's broadcast, with a barrier in thread 0's block too.
+        BarrierOfThread0,
+        /// Thread 0's broadcast, and each thread's own slot read before the counts, for its row.
+        LoadOfTheThread,
+        /// The counts set first, in the entry block, then thread 0's broadcast.
+        AfterTheCounts,
+    }
+
+    /// A program of 128 threads with 128 dwords of group-shared memory: written as `form`
+    /// says, then a barrier, counts read back from slot 0 and row `tid` written.
+    fn group_shared(form: Store) -> Shader {
+        let mut s = mesh_program(128);
+        s.lds_dwords = 128;
+        let lds = s.lds();
+        let b = s.entry;
+        if let Store::AfterTheCounts = form {
+            let k128 = s.m.i32(128);
+            set_counts(&mut s, b, k128, k128);
+        }
+        let tid = thread_id(&mut s, b);
+        let group = group_id(&mut s, b);
+        let zero = s.m.i32(0);
+        let join = s.m.new_block();
+        if let Store::SlotPerThread = form {
+            let slot = s.m.element(b, lds, tid);
+            s.m.store(b, slot, tid);
+            s.m.terminate(b, Term::Br(join));
+        } else {
+            let writer = s.m.i32(if let Store::Thread127 = form { 127 } else { 0 });
+            let write = s.m.new_block();
+            let is_writer = s.m.cmp(b, pred::EQ, tid, writer);
+            s.m.terminate(b, Term::CondBr(is_writer, write, join));
+            let (k63, k65) = (s.m.i32(63), s.m.i32(65));
+            let low = s.m.bin(write, Bin::And, group, k63);
+            let n = s.m.bin(write, Bin::Add, low, k65);
+            let slot = s.m.element(write, lds, zero);
+            s.m.store(write, slot, n);
+            if let Store::BarrierOfThread0 = form {
+                barrier(&mut s, write);
+            }
+            s.m.terminate(write, Term::Br(join));
+        }
+        barrier(&mut s, join);
+        let slot0 = s.m.element(join, lds, zero);
+        let n = s.m.load(join, slot0);
+        let own = if let Store::LoadOfTheThread = form {
+            let slot = s.m.element(join, lds, tid);
+            Some(s.m.load(join, slot))
+        } else {
+            None
+        };
+        if !matches!(form, Store::AfterTheCounts) {
+            set_counts(&mut s, join, n, n);
+        }
+        let row = match own {
+            Some(x) => {
+                let none = s.m.bin(join, Bin::And, x, zero);
+                s.m.bin(join, Bin::Add, tid, none)
+            }
+            None => tid,
+        };
+        write_rows_below(&mut s, join, row, n);
+        s
+    }
+
+    /// Under `LARP_MESH_FOLD`, thread 0's broadcast of the counts through group-shared memory
+    /// folds: its store, the barrier and the counts run once, before the passes. Without the
+    /// switch a program with group-shared memory does not fold.
+    #[test]
+    fn the_switch_folds_thread_0s_broadcast_of_the_counts() {
+        {
+            let _intel = Hosts::set(true, true, Some(false));
+            let mut s = group_shared(Store::Thread0);
+            assert!(!s.try_fold_mesh_wave32(), "no fold without the switch");
+        }
+        let _nvidia = Hosts::set(true, false, Some(true));
+        folds_alike(group_shared(Store::Thread0), "thread 0's broadcast");
+    }
+
+    /// Under `LARP_MESH_FOLD`, group-shared memory that the first pass, run once, would not
+    /// leave as the whole group did does not fold: a store of a thread the first pass does not
+    /// hold, a store of every thread, a barrier only some threads reach, a load of the
+    /// thread's own slot the passes would make again after the stores, and thread 0's store
+    /// after the counts (which every pass would make).
+    #[test]
+    fn the_switch_refuses_group_shared_memory_the_first_pass_would_not_write_alike() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let folded: Vec<&str> = [
+            ("thread 127's store", Store::Thread127),
+            ("a slot per thread", Store::SlotPerThread),
+            ("a barrier only thread 0 reaches", Store::BarrierOfThread0),
+            ("a load of the thread's own slot before the counts", Store::LoadOfTheThread),
+            ("thread 0's store after counts set in the entry block", Store::AfterTheCounts),
+        ]
+        .into_iter()
+        .filter(|&(_, form)| group_shared(form).try_fold_mesh_wave32())
+        .map(|(what, _)| what)
+        .collect();
+        assert!(folded.is_empty(), "folded: {folded:?}");
+    }
+
+    /// Under `LARP_MESH_FOLD`, output counts computed from values of the group fold, in the
+    /// entry block and after a branch on the group: set once, before every output, and the
+    /// program writes the rows it wrote before. Without the switch neither folds.
+    #[test]
+    fn the_switch_folds_counts_computed_from_the_group() {
+        let forms: [(&str, fn() -> Shader); 2] = [
+            ("counts in the entry block", computed_counts),
+            ("counts after a branch on the group", counts_after_a_group_branch),
+        ];
+        for (what, make) in forms {
+            {
+                let _intel = Hosts::set(true, true, Some(false));
+                let mut s = make();
+                assert!(!s.try_fold_mesh_wave32(), "{what}: no fold without the switch");
+            }
+            let _nvidia = Hosts::set(true, false, Some(true));
+            folds_alike(make(), what);
+        }
+    }
+
+    /// Under `LARP_MESH_FOLD`, counts that depend on the thread do not fold, nor does a
+    /// program whose counts could only stay in the passes (a phi of the thread's values before
+    /// them). Both folded before, with `setMeshOutputCounts` set in the first pass alone,
+    /// before none of the other passes' writes.
+    #[test]
+    fn the_switch_refuses_counts_of_the_thread_and_counts_left_in_the_passes() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let forms: [(&str, fn() -> Shader); 2] = [
+            ("counts of tid + 1", thread_counts),
+            ("a phi of the thread's values before the counts", thread_phi_before_counts),
+        ];
+        for (what, make) in forms {
+            let mut s = make();
+            assert!(!s.try_fold_mesh_wave32(), "{what}: no fold");
+            assert_eq!(s.threads, Some([128, 1, 1]), "{what}");
+        }
+    }
+
+    /// Runs `s` through `finish` as `emit` does (the fold runs there, after the clean-up
+    /// passes), checks that it folded, and gives DXC's verdict on the container: `None` where
+    /// no `dxil.dll` loads (`LARP_DXIL` names one; else the newest Windows SDK's is taken).
+    fn finish_folded(s: Shader, what: &str) -> Option<Result<(), String>> {
+        use super::super::validator::Validator;
+        let before = MESH_FOLDS.get();
+        let mut dxil = s.finish();
+        assert!(MESH_FOLDS.get() > before, "{what}: folds in finish");
+        let mut v = Validator::load(Validator::default_path().as_deref()).ok()?;
+        Some(v.validate(&mut dxil))
+    }
+
+    /// NEEDS `dxil.dll` (DXC's validator) to check anything beyond the fold: the forms
+    /// `LARP_MESH_FOLD` adds pass DXIL validation, whose rules include a single
+    /// `setMeshOutputCounts` that dominates every output. Without a validator the test only
+    /// checks that each form folds in `finish`, and says on stderr that nothing was validated.
+    #[test]
+    fn the_switch_forms_pass_dxil_validation_needs_dxil_dll() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let forms: [(&str, fn() -> Shader); 6] = [
+            ("constant counts", || pinned_fixture(1)),
+            ("counts in the entry block", computed_counts),
+            ("counts after a branch on the group", counts_after_a_group_branch),
+            ("a group phi, a barrier and the counts", || phi_then_barrier(false)),
+            ("a lane read, an early return", || lane_read_of_a_phi_then_an_early_return(false)),
+            ("thread 0's broadcast of the counts", || group_shared(Store::Thread0)),
+        ];
+        let mut validated = 0;
+        for (what, make) in forms {
+            match finish_folded(make(), what) {
+                Some(Ok(())) => validated += 1,
+                Some(Err(e)) => panic!("{what}: DXIL validation failed: {e}"),
+                None => {}
+            }
+        }
+        if validated == 0 {
+            eprintln!("no dxil.dll: the forms folded, none was validated (set LARP_DXIL)");
+        }
+    }
+}
+
+/// Whether `LARP_MESH_FOLD` (`1`/`on`) asks for [`Shader::try_fold_mesh_wave32`] on a host
+/// other than Intel's with waves of 32 (NVIDIA). Part of the translation: the shader cache
+/// keys on it ([`crate::SWITCHES`]).
+fn mesh_fold_asked() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_MESH_FOLD.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::word("LARP_MESH_FOLD", &["1", "on"]).is_some())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MESH_FOLD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
