@@ -751,6 +751,49 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
     Ok((shaders, whole))
 }
 
+// A worker holds one reusable result vector. The bound is independent of
+// the number of records in the mapped catalog (including duplicates/empty).
+const HASH_CHUNK_RECORDS: usize = 128;
+const HASH_CHUNK_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+struct ShaderChunk<'a> {
+    framed: &'a [u8],
+    records: usize,
+}
+
+/// Take one bounded complete-record range. No per-record slice list is kept.
+/// The first incomplete header/body is not included in the returned range.
+fn next_shader_chunk<'a>(remaining: &mut &'a [u8]) -> Option<ShaderChunk<'a>> {
+    let source = *remaining;
+    let mut at = Reader(source);
+    let mut whole = 0;
+    let mut records = 0;
+    while records < HASH_CHUNK_RECORDS && whole < HASH_CHUNK_BYTES {
+        let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) else { break };
+        whole += 4 + container.len();
+        records += 1;
+    }
+    if records == 0 {
+        *remaining = &[];
+        return None;
+    }
+    let (framed, rest) = source.split_at(whole);
+    *remaining = rest;
+    Some(ShaderChunk { framed, records })
+}
+
+type ShaderHashes<'a> = Vec<(blake3::Hash, &'a [u8])>;
+
+fn hash_shader_chunk<'a>(chunk: ShaderChunk<'a>, hashed: &mut ShaderHashes<'a>) {
+    hashed.clear();
+    let mut at = Reader(chunk.framed);
+    while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+        hashed.push((blake3::hash(container), container));
+    }
+    debug_assert_eq!(hashed.len(), chunk.records);
+}
+
 /// Visit only complete records, hashing each container once from its actual bytes.
 fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
@@ -815,11 +858,82 @@ impl<'a> ListedShaders<'a> {
     /// The index, and the file's length up to its last whole record: the
     /// same keys and boundary as `shader_index` reads.
     pub(crate) fn new(bytes: &'a [u8]) -> (Self, u64) {
+        let max_threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8);
+        Self::new_with_threads(bytes, max_threads)
+    }
+
+    fn new_with_threads(bytes: &'a [u8], max_threads: usize) -> (Self, u64) {
+        let sequential = || {
+            let mut entries = HashMap::new();
+            let whole = visit_shaders(bytes, |full, container| {
+                entries.insert(short_hash(full), (full, container, None));
+            });
+            (Self(entries), whole)
+        };
+        // Small catalogs and single-thread hosts retain the streaming path.
+        if bytes.len() < 256 * 1024 || max_threads <= 1 || !bytes.starts_with(SHADERS_TAG) {
+            return sequential();
+        }
+
+        let mut remaining = &bytes[SHADERS_TAG.len()..];
+        // Inspect only the bounded initial window, not the whole catalog.
+        // One chunk or tiny-record-heavy input avoids worker startup and
+        // channel traffic (particularly catalogs of zero-length duplicates).
+        let initial: Vec<_> = (0..max_threads.min(8))
+            .map_while(|_| next_shader_chunk(&mut remaining))
+            .collect();
+        let initial_bytes = initial.iter().map(|chunk| chunk.framed.len()).sum::<usize>();
+        let initial_records = initial.iter().map(|chunk| chunk.records).sum::<usize>();
+        if initial.len() <= 1 || initial_bytes / initial_records < 64 {
+            return sequential();
+        }
+
+        let mut whole = SHADERS_TAG.len() + initial_bytes;
         let mut entries = HashMap::new();
-        let whole = visit_shaders(bytes, |full, container| {
-            entries.insert(short_hash(full), (full, container, None));
+        // One outstanding chunk and one reusable result Vec per worker.
+        // Receive in submission order (round-robin); only then send the
+        // next range on that worker. Last occurrence of each key wins just
+        // as in streaming order, even if a later worker finishes earlier.
+        // Avoid holding an O(raw record count) slice list, hash vectors or
+        // per-chunk slots until the catalog has finished.
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(initial.len());
+            for chunk in initial {
+                let (send, jobs) = std::sync::mpsc::sync_channel::<(ShaderChunk<'a>, ShaderHashes<'a>)>(1);
+                let (done, receive) = std::sync::mpsc::sync_channel::<ShaderHashes<'a>>(1);
+                scope.spawn(move || {
+                    while let Ok((chunk, mut hashed)) = jobs.recv() {
+                        hash_shader_chunk(chunk, &mut hashed);
+                        if done.send(hashed).is_err() { break; }
+                    }
+                });
+                send.send((chunk, Vec::with_capacity(HASH_CHUNK_RECORDS)))
+                    .expect("shader worker receives its first chunk");
+                workers.push((Some(send), receive));
+            }
+            loop {
+                let mut active = false;
+                for (send, receive) in &mut workers {
+                    let Some(worker) = send.as_ref() else { continue };
+                    active = true;
+                    let mut hashed = receive.recv().expect("shader worker hashes its chunk");
+                    for (full, container) in hashed.drain(..) {
+                        entries.insert(short_hash(full), (full, container, None));
+                    }
+                    if let Some(chunk) = next_shader_chunk(&mut remaining) {
+                        whole += chunk.framed.len();
+                        worker.send((chunk, hashed)).expect("shader worker receives next chunk");
+                    } else {
+                        // Closing the job sender releases an idle worker.
+                        *send = None;
+                    }
+                }
+                if !active { break; }
+            }
         });
-        (Self(entries), whole)
+        (Self(entries), whole as u64)
     }
 
     /// The hashes of the stored containers, as `shader_index` has them.
@@ -2502,5 +2616,216 @@ mod seed_tests {
         drop(held);
         assert!(empty.lock().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_listed_shaders_matches_single_threaded_indexing() {
+        let mut file = SHADERS_TAG.to_vec();
+        let mut expected = Vec::new();
+        for i in 0..300u64 {
+            let mut container = vec![(i & 0xff) as u8; 1024];
+            container[..8].copy_from_slice(&i.to_le_bytes());
+            file.extend_from_slice(&(container.len() as u32).to_le_bytes());
+            file.extend_from_slice(&container);
+            expected.push((short_hash(blake3::hash(&container)), container));
+        }
+        // A duplicate is deduplicated; a torn tail must not move the boundary.
+        file.extend_from_slice(&(expected[0].1.len() as u32).to_le_bytes());
+        file.extend_from_slice(&expected[0].1);
+        let whole = file.len() as u64;
+        file.extend_from_slice(&128u32.to_le_bytes());
+        file.extend_from_slice(&[1, 2, 3]);
+
+        let (seq, seq_whole) = ListedShaders::new_with_threads(&file, 1);
+        let (par, par_whole) = ListedShaders::new_with_threads(&file, 4);
+        assert_eq!(seq_whole, whole);
+        assert_eq!(par_whole, whole);
+        assert_eq!(seq.hashes(), par.hashes());
+        assert_eq!(seq.0.len(), 300);
+        assert_eq!(par.0.len(), 300);
+        for (short, container) in expected {
+            let (seq_hash, seq_bytes, _) = seq.0.get(&short).unwrap();
+            let (par_hash, par_bytes, _) = par.0.get(&short).unwrap();
+            assert_eq!(seq_hash, par_hash);
+            assert_eq!(*seq_bytes, container.as_slice());
+            assert_eq!(*par_bytes, container.as_slice());
+        }
+    }
+
+    #[test]
+    fn shader_hash_window_is_bounded_and_reuses_results() {
+        let mut file = Vec::new();
+        // Several complete chunks and one incomplete body. Include empty
+        // records, then oversized records to check both chunk limits.
+        for i in 0..(HASH_CHUNK_RECORDS * 3 + 1) {
+            let len = if i == HASH_CHUNK_RECORDS * 2 { HASH_CHUNK_BYTES + 32 } else { i % 4 };
+            file.extend_from_slice(&(len as u32).to_le_bytes());
+            file.resize(file.len()+len, i as u8);
+        }
+        let whole = file.len();
+        file.extend_from_slice(&128u32.to_le_bytes());
+        file.extend_from_slice(&[1,2,3]);
+        let mut remaining = file.as_slice();
+        let mut hash = Vec::with_capacity(HASH_CHUNK_RECORDS);
+        let capacity = hash.capacity();
+        let pointer = hash.as_ptr();
+        let mut consumed = 0;
+        let mut records = 0;
+        while let Some(chunk) = next_shader_chunk(&mut remaining) {
+            assert!(chunk.records <= HASH_CHUNK_RECORDS);
+            // The final record can cross the byte threshold, never more
+            // than one; records are not split regardless of their size.
+            let mut at=Reader(chunk.framed);
+            let mut before_last=0;
+            for i in 0..chunk.records {
+                let container=at.u32().and_then(|len| at.bytes(len as usize)).unwrap();
+                if i+1 != chunk.records { before_last += 4+container.len(); }
+            }
+            assert!(before_last < HASH_CHUNK_BYTES);
+            assert!(at.0.is_empty());
+            hash_shader_chunk(chunk,&mut hash);
+            assert_eq!(hash.len(),chunk.records);
+            assert_eq!(hash.capacity(),capacity);
+            assert_eq!(hash.as_ptr(),pointer);
+            consumed+=chunk.framed.len();
+            records+=chunk.records;
+        }
+        assert_eq!(consumed,whole);
+        assert_eq!(records,HASH_CHUNK_RECORDS*3+1);
+    }
+
+    #[test]
+    fn bounded_windows_preserve_last_record_across_many_rounds() {
+        let mut file=SHADERS_TAG.to_vec();
+        let mut last=[0usize;3];
+        for i in 0..(HASH_CHUNK_RECORDS*8*3+17) {
+            let key=i%3;
+            let len=1024+key*11;
+            file.extend_from_slice(&(len as u32).to_le_bytes());
+            last[key]=file.len();
+            file.resize(file.len()+len,(key+1) as u8);
+        }
+        let whole=file.len() as u64;
+        file.extend_from_slice(&[0x01,0x02]); // torn length
+        let (seq,seq_end)=ListedShaders::new_with_threads(&file,1);
+        for threads in [2,3,8] {
+            let (par,par_end)=ListedShaders::new_with_threads(&file,threads);
+            assert_eq!((seq_end,par_end),(whole,whole));
+            assert_eq!(seq.hashes(),par.hashes());
+            for key in 0..3 {
+                let len=1024+key*11;
+                let final_bytes=&file[last[key]..last[key]+len];
+                let full=blake3::hash(final_bytes);
+                assert_eq!(par.0[&short_hash(full)].1.as_ptr(),final_bytes.as_ptr());
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_listed_shaders_capacity_tracks_distinct_keys() {
+        // Both catalogs cross the size threshold. The empty one takes the
+        // cheap streaming path; neither reserves by raw record count.
+        for (records, distinct, size) in [(20_000usize, 100usize, 1024usize), (65_536, 1, 0)] {
+            let containers: Vec<_> = (0..distinct).map(|key| {
+                let mut bytes = vec![0u8; size];
+                if size != 0 {
+                    bytes[..8].copy_from_slice(&(key as u64).to_le_bytes());
+                }
+                bytes
+            }).collect();
+            let mut last = vec![0usize; distinct];
+            let mut file = SHADERS_TAG.to_vec();
+            for record in 0..records {
+                let key = record % distinct;
+                file.extend_from_slice(&(size as u32).to_le_bytes());
+                last[key] = file.len();
+                file.extend_from_slice(&containers[key]);
+            }
+            assert!(file.len() >= 256 * 1024);
+            let whole = file.len() as u64;
+            // Do not advance the complete-record boundary for this tail.
+            file.extend_from_slice(&128u32.to_le_bytes());
+            file.extend_from_slice(&[1, 2, 3]);
+
+            let (seq, seq_whole) = ListedShaders::new_with_threads(&file, 1);
+            let (par, par_whole) = ListedShaders::new_with_threads(&file, 8);
+            assert_eq!(seq_whole, whole);
+            assert_eq!(par_whole, whole);
+            assert_eq!((seq.0.len(), par.0.len()), (distinct, distinct));
+            assert_eq!(seq.hashes(), par.hashes());
+            // Capacity is implementation dependent: allow headroom relative
+            // to the streaming map, but not a reserve based on raw records.
+            let bound = seq.0.capacity().saturating_mul(2).max(16);
+            assert!(par.0.capacity() <= bound,
+                "{} records, {} keys: streaming capacity {}, parallel {}, bound {}",
+                records, distinct, seq.0.capacity(), par.0.capacity(), bound);
+            for (key, container) in containers.iter().enumerate() {
+                let hash = blake3::hash(container);
+                let (seq_hash, seq_bytes, _) = seq.0.get(&short_hash(hash)).unwrap();
+                let (par_hash, par_bytes, _) = par.0.get(&short_hash(hash)).unwrap();
+                assert_eq!((*seq_hash, *par_hash), (hash, hash));
+                assert_eq!((*seq_bytes, *par_bytes), (container.as_slice(), container.as_slice()));
+                if size != 0 {
+                    // Distinct storage for repeated bytes: verify ordered
+                    // assembly still keeps the last record for this key.
+                    let expected = file[last[key]..last[key] + size].as_ptr();
+                    assert_eq!(seq_bytes.as_ptr(), expected);
+                    assert_eq!(par_bytes.as_ptr(), expected);
+                }
+            }
+        }
+    }
+
+    #[ignore = "benchmark"]
+    #[test]
+    fn listed_shaders_hashing_benchmark() {
+        use std::time::{Duration, Instant};
+
+        const SHADERS: usize = 20_000;
+        const CONTAINER_BYTES: usize = 1024;
+        const REPEATS: usize = 5;
+
+        let mut file = SHADERS_TAG.to_vec();
+        for i in 0..SHADERS {
+            let mut container = vec![(i & 0xff) as u8; CONTAINER_BYTES];
+            container[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            file.extend_from_slice(&(container.len() as u32).to_le_bytes());
+            file.extend_from_slice(&container);
+        }
+
+        let mut sequential = Vec::<Duration>::with_capacity(REPEATS);
+        let mut parallel = Vec::<Duration>::with_capacity(REPEATS);
+        for repeat in 0..REPEATS {
+            if repeat % 2 == 0 {
+                let start = Instant::now();
+                let (index, whole) = ListedShaders::new_with_threads(&file, 1);
+                sequential.push(start.elapsed());
+                std::hint::black_box((index.hashes().len(), whole));
+
+                let start = Instant::now();
+                let (index, whole) = ListedShaders::new_with_threads(&file, 8);
+                parallel.push(start.elapsed());
+                std::hint::black_box((index.hashes().len(), whole));
+            } else {
+                let start = Instant::now();
+                let (index, whole) = ListedShaders::new_with_threads(&file, 8);
+                parallel.push(start.elapsed());
+                std::hint::black_box((index.hashes().len(), whole));
+
+                let start = Instant::now();
+                let (index, whole) = ListedShaders::new_with_threads(&file, 1);
+                sequential.push(start.elapsed());
+                std::hint::black_box((index.hashes().len(), whole));
+            }
+        }
+        sequential.sort_unstable();
+        parallel.sort_unstable();
+        let seq_ms = sequential[REPEATS / 2].as_secs_f64() * 1000.0;
+        let par_ms = parallel[REPEATS / 2].as_secs_f64() * 1000.0;
+        println!(
+            "BENCH_PIPELINE_SHADER_INDEX shaders={SHADERS} bytes={} seq_median_ms={seq_ms:.2} par_median_ms={par_ms:.2} speedup={:.2}x",
+            file.len(),
+            seq_ms / par_ms.max(0.001),
+        );
     }
 }
