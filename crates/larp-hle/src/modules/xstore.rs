@@ -213,7 +213,7 @@ unsafe impl xasync::FlatBytes for GameLicense {}
 /// store's first SKU), not a trial, without expiry.
 fn game_license() -> GameLicense {
     let mut sku = [0u8; 18];
-    let id = format!("{}/0010", runtime::title().store_id);
+    let id = format!("{}/0010", runtime::store_id());
     let len = id.len().min(sku.len() - 1);
     sku[..len].copy_from_slice(&id.as_bytes()[..len]);
     GameLicense {
@@ -344,9 +344,8 @@ extern "system" fn package_identifier(
     size: usize,
     buffer: *mut u8,
 ) -> HRESULT {
-    let title = runtime::title();
     match text(store_id) {
-        Some(id) if !title.store_id.is_empty() && id == title.store_id => {
+        Some(id) if runtime::store_id_matches(&id) => {
             put_string(&xpackage::identifier(), size, buffer, std::ptr::null_mut())
         }
         _ => xpackage::NO_PACKAGE,

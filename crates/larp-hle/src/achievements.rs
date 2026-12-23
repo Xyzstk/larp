@@ -467,13 +467,13 @@ pub(crate) fn noted_update(body: &[u8]) {
     if update.is_empty() {
         return;
     }
-    let title = crate::runtime::title();
+    let path = crate::runtime::achievements_file();
     // An empty storage path would put the file in the current directory.
-    if title.storage.as_os_str().is_empty() {
+    if path.is_none() {
         tracing::debug!("achievements: no data folder, progress not recorded");
         return;
     }
-    let path = title.achievements_file();
+    let path = path.expect("storage path checked above");
     let mut problem = None;
     let (raised, frozen) = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());

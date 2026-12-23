@@ -59,7 +59,7 @@ pub const INTERFACES: &[Interface] = &[
 type This = *const Object;
 
 extern "system" fn title_id(_: This, out: *mut u32) -> HRESULT {
-    put(out, runtime::title().id)
+    put(out, runtime::title_id())
 }
 
 /// As documented: the title ends (suspended first, as on any end) and the

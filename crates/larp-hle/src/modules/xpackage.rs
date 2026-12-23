@@ -39,7 +39,7 @@ pub const NO_PACKAGE: HRESULT = 0x8924_5208_u32 as i32;
 /// Our installation's identifier: the title id in hex (titles keep it in 33
 /// bytes and hand it back to us).
 pub fn identifier() -> String {
-    format!("{:08X}", runtime::title().id)
+    format!("{:08X}", runtime::title_id())
 }
 
 fn is_ours(id: *const c_char) -> bool {

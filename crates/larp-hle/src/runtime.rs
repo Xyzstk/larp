@@ -154,8 +154,36 @@ impl Title {
 mod title_id_tests {
     use super::*;
 
-    /// A `TitleId` spelled with a `0x` prefix (or with spaces inside it) is
-    /// still the id it names, not 0.
+    /// Scalar title metadata queries preserve defaults and avoid cloning the title.
+    /// Store-id matching rejects an empty or unset product id.
+    #[test]
+    fn scalar_title_metadata_queries_preserve_defaults_and_store_id_matching() {
+        let title = Title {
+            id: 0x1234,
+            store_id: "product-id".to_owned(),
+            ..Title::default()
+        };
+        assert_eq!(title_id_of(Some(&title)), 0x1234);
+        assert_eq!(title_id_of(None), 0);
+        assert_eq!(store_id_of(Some(&title)), "product-id");
+        assert_eq!(store_id_of(None), "");
+        assert!(store_id_matches_title(Some(&title), "product-id"));
+        assert!(!store_id_matches_title(Some(&title), ""));
+        assert!(!store_id_matches_title(None, "product-id"));
+
+        let title_with_storage = Title {
+            storage: std::path::PathBuf::from("storage/title"),
+            ..Title::default()
+        };
+        assert_eq!(
+            achievements_file_of(Some(&title_with_storage)),
+            Some(title_with_storage.achievements_file())
+        );
+        assert_eq!(achievements_file_of(None), None);
+        assert_eq!(achievements_file_of(Some(&Title::default())), None);
+    }
+
+    /// A TitleId with a 0x prefix or internal spaces still parses to the named id.
     #[test]
     fn a_prefixed_or_spaced_title_id_is_the_id_it_names() {
         let prefixed = Title::from_manifest("<Game><TitleId>0x00001234</TitleId></Game>");
@@ -230,6 +258,47 @@ static TITLE: Mutex<Option<Title>> = Mutex::new(None);
 
 pub fn set_title(title: Title) {
     *TITLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(title);
+}
+
+fn title_id_of(title: Option<&Title>) -> u32 {
+    title.map_or(0, |title| title.id)
+}
+
+fn store_id_of(title: Option<&Title>) -> &str {
+    title.map_or("", |title| title.store_id.as_str())
+}
+
+fn store_id_matches_title(title: Option<&Title>, id: &str) -> bool {
+    !id.is_empty() && store_id_of(title) == id
+}
+
+/// The title id without cloning the title's store id or storage path.
+pub fn title_id() -> u32 {
+    let title = TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    title_id_of(title.as_ref())
+}
+
+/// The store product id without cloning the title's storage path.
+pub fn store_id() -> String {
+    let title = TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    store_id_of(title.as_ref()).to_owned()
+}
+
+/// Whether the supplied id is the running title's non-empty store product id.
+pub fn store_id_matches(id: &str) -> bool {
+    let title = TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    store_id_matches_title(title.as_ref(), id)
+}
+
+fn achievements_file_of(title: Option<&Title>) -> Option<PathBuf> {
+    let title = title.filter(|title| !title.storage.as_os_str().is_empty())?;
+    Some(title.achievements_file())
+}
+
+/// The achievement progress file, without cloning unrelated title metadata.
+pub fn achievements_file() -> Option<PathBuf> {
+    let title = TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    achievements_file_of(title.as_ref())
 }
 
 /// The running title; the default (id 0, no storage) until set.
