@@ -143,12 +143,11 @@ pub struct Connection {
 }
 
 struct State {
-    streams: Vec<Option<Box<Stream>>>,
+    streams: Vec<Option<Stream>>,
     /// At most one connection's worth of streams per channel count.
-    /// Boxes keep decoder storage stable and avoid reserving inline (~10 KiB)
-    /// decoders for every unused slot in all three vectors. Buckets never grow
-    /// on deactivate and avoid a linear search on activate.
-    spare: [Vec<Box<Stream>>; 2],
+    /// Each stream owns one allocation of its actual processing kind. Buckets
+    /// never grow on deactivate and avoid a linear search on activate.
+    spare: [Vec<Stream>; 2],
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -230,7 +229,12 @@ pub extern "system" fn XApuConnect(
             results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             commands: 0,
             dequeued: 0,
-            pcm_scratch: vec![0.0; MAX_FRAMES * 2],
+            // PCM-only connections never call decode_into_scratch.
+            pcm_scratch: if input.process == CONVERT_PCM {
+                Vec::new()
+            } else {
+                vec![0.0; MAX_FRAMES * 2]
+            },
         }),
     });
     // SAFETY: checked non-null.
@@ -309,7 +313,7 @@ pub extern "system" fn XApuEnqueueCommand(
             } else {
                 match Stream::new(connection.process, channels, start_pitch) {
                     Some(s) => {
-                        *slot = Some(Box::new(s));
+                        *slot = Some(s);
                         S_OK
                     }
                     None => {
@@ -338,8 +342,8 @@ pub extern "system" fn XApuEnqueueCommand(
         PROCESS => {
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
-            match slot.as_deref_mut() {
-                Some(Stream { decoder: Some(d), converter: None, .. }) => {
+            match slot.as_mut() {
+                Some(Stream::Decode(d)) => {
                     process(d, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
                 }
                 Some(s) => s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result),
@@ -406,11 +410,18 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
     );
 }
 
-/// An active stream: its Opus decoder (decoding kinds) and its converter
-/// (converting kinds).
-struct Stream {
-    decoder: Option<OpusDecoder>,
-    converter: Option<Converter>,
+/// A connection has one processing kind. Allocate only the state that kind
+/// needs, in one box, and move that box unchanged between active and spare
+/// slots. In particular a PCM-only stream never reserves Opus decoder space.
+enum Stream {
+    Decode(Box<OpusDecoder>),
+    Convert(Box<Converter>),
+    DecodeConvert(Box<DecodeConverter>),
+}
+
+struct DecodeConverter {
+    decoder: OpusDecoder,
+    converter: Converter,
 }
 
 impl Stream {
@@ -419,25 +430,37 @@ impl Stream {
             return None;
         }
         let channels = channels as usize;
-        let decoder = match process {
-            CONVERT_PCM => None,
-            _ => Some(OpusDecoder::new(48_000, channels).ok()?),
-        };
-        let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter })
+        match process {
+            DECODE_OPUS => Some(Self::Decode(Box::new(OpusDecoder::new(48_000, channels).ok()?))),
+            DECODE_CONVERT_OPUS => Some(Self::DecodeConvert(Box::new(DecodeConverter {
+                decoder: OpusDecoder::new(48_000, channels).ok()?,
+                converter: Converter::new(channels, start_pitch),
+            }))),
+            CONVERT_PCM => Some(Self::Convert(Box::new(Converter::new(channels, start_pitch)))),
+            _ => None,
+        }
     }
 
     fn channels(&self) -> usize {
-        match (&self.decoder, &self.converter) {
-            (Some(decoder), _) => decoder.channels(),
-            (_, Some(converter)) => converter.channels,
-            _ => unreachable!("a stream has a decoder or converter"),
+        match self {
+            Self::Decode(decoder) => decoder.channels(),
+            Self::Convert(converter) => converter.channels,
+            Self::DecodeConvert(stream) => stream.decoder.channels(),
+        }
+    }
+
+    /// The two independent parts, borrowed together without moving storage.
+    fn parts_mut(&mut self) -> (Option<&mut OpusDecoder>, Option<&mut Converter>) {
+        match self {
+            Self::Decode(decoder) => (Some(decoder), None),
+            Self::Convert(converter) => (None, Some(converter)),
+            Self::DecodeConvert(stream) => (Some(&mut stream.decoder), Some(&mut stream.converter)),
         }
     }
 
     /// A new activation, with no decoded history or queued converted samples.
     fn restart(&mut self, start_pitch: f32) {
-        if let Some(converter) = &mut self.converter {
+        if let Some(converter) = self.parts_mut().1 {
             converter.start_pitch = Converter::initial_pitch(start_pitch);
         }
         self.reset(false);
@@ -446,13 +469,23 @@ impl Stream {
     /// Back to as activated: the decoder and the converter, or with
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
-        if let Some(d) = &mut self.decoder {
+        let (decoder, converter) = self.parts_mut();
+        if let Some(d) = decoder {
             let _ = d.reset_state();
         }
-        if let Some(c) = &mut self.converter
+        if let Some(c) = converter
             && !decoder_only
         {
             c.reset();
+        }
+    }
+
+    #[cfg(test)]
+    fn allocation_address(&self) -> *const () {
+        match self {
+            Self::Decode(d) => (&**d as *const OpusDecoder).cast(),
+            Self::Convert(c) => (&**c as *const Converter).cast(),
+            Self::DecodeConvert(s) => (&**s as *const DecodeConverter).cast(),
         }
     }
 
@@ -467,7 +500,8 @@ impl Stream {
         pcm: &mut Vec<f32>,
         result: &mut ApuResult,
     ) {
-        let Some(converter) = &mut self.converter else {
+        let (decoder, converter) = self.parts_mut();
+        let Some(converter) = converter else {
             result.error = INVALID_STREAM;
             return;
         };
@@ -482,7 +516,7 @@ impl Stream {
         if input_length > 0 {
             // SAFETY: non-null `input` in the title's connection memory with `input_length > 0`.
             let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-            match &mut self.decoder {
+            match decoder {
                 Some(decoder) => {
                     let Some(kept) = decode_into_scratch(
                         decoder,
@@ -1027,7 +1061,11 @@ mod tests {
     }
 
     fn connect(process: u32, chunk: u32, options: u32) -> (*mut Connection, *mut u8) {
-        let input = ConnectInput { process, streams: 2, commands_per_stream: 4, memory: 0x4_0000, frames_per_output: chunk, options };
+        connect_slots(process, chunk, options, 2)
+    }
+
+    fn connect_slots(process: u32, chunk: u32, options: u32, streams: u32) -> (*mut Connection, *mut u8) {
+        let input = ConnectInput { process, streams, commands_per_stream: 4, memory: 0x4_0000, frames_per_output: chunk, options };
         let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
         let mut handle = std::ptr::null_mut();
         assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
@@ -1112,6 +1150,11 @@ mod tests {
             assert_eq!((given, bytes), (143, 4 * if deinterleaved { 256 + 143 } else { 2 * 143 }));
             assert_eq!(frame(0), (56.0, -56.0));
             assert_eq!(frame(142), (198.0, -198.0));
+            {
+                // SAFETY: this test owns a live connection until disconnect.
+                let state = lock(unsafe { &*handle });
+                assert_eq!(state.pcm_scratch.capacity(), 0, "PCM processing never allocates decode scratch");
+            }
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
     }
@@ -1651,11 +1694,11 @@ mod tests {
         let connection = unsafe { &*handle };
         let (stream_at, input_at, output_at, input_room, output_room) = {
             let mut state = lock(connection);
-            assert_eq!(state.pcm_scratch.len(), MAX_FRAMES * 2);
+            assert!(state.pcm_scratch.is_empty() && state.pcm_scratch.capacity() == 0);
             assert!(state.results.capacity() >= 8);
-            let stream = state.streams[0].as_deref_mut().unwrap();
-            let stream_at = stream as *mut Stream;
-            let c = stream.converter.as_mut().unwrap();
+            let stream = state.streams[0].as_mut().unwrap();
+            let stream_at = stream.allocation_address();
+            let Stream::Convert(c) = stream else { panic!("PCM connection must have a PCM stream") };
             c.input.extend([0.25; 32]);
             c.input_head = 8;
             c.output.extend([0.5; 32]);
@@ -1670,9 +1713,9 @@ mod tests {
         assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
         {
             let state = lock(connection);
-            let stream = state.streams[0].as_deref().unwrap();
-            assert_eq!(stream as *const Stream, stream_at.cast_const());
-            let c = stream.converter.as_ref().unwrap();
+            let stream = state.streams[0].as_ref().unwrap();
+            assert_eq!(stream.allocation_address(), stream_at);
+            let Stream::Convert(c) = stream else { panic!("PCM connection must have a PCM stream") };
             assert!(c.input.is_empty() && c.output.is_empty());
             assert_eq!(c.input_head, 0, "the #1585 compaction cursor resets too");
             assert_eq!((c.start_pitch, c.pitch, c.pos), (0.75, 0.75, 0.0));
@@ -1696,10 +1739,10 @@ mod tests {
                         let start = activate(index, channels, 1.0);
                         assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
                         let state = lock(connection);
-                        let stream = state.streams[index as usize].as_deref().unwrap();
+                        let stream = state.streams[index as usize].as_ref().unwrap();
                         assert_eq!(stream.channels(), channels as usize);
-                        if cycle == 0 { first[channels as usize - 1][index as usize] = stream as *const Stream; }
-                        else { assert!(first[channels as usize - 1].contains(&(stream as *const Stream))); }
+                        if cycle == 0 { first[channels as usize - 1][index as usize] = stream.allocation_address(); }
+                        else { assert!(first[channels as usize - 1].contains(&stream.allocation_address())); }
                     }
                     for index in 0..2 {
                         let stop = id(DEACTIVATE, index);
@@ -1720,22 +1763,501 @@ mod tests {
 
     #[test]
     fn a_restarted_opus_decoder_matches_a_fresh_stream() {
-        let tone: Vec<f32> = (0..960 * 2)
-            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
-            .collect();
-        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
-        let mut packet = [0u8; 1500];
-        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
-        let mut used = Stream::new(DECODE_CONVERT_OPUS, 2, 0.5).unwrap();
-        let mut actual = vec![0.0; MAX_FRAMES * 2];
-        used.decoder.as_mut().unwrap().decode(&packet[..n], MAX_FRAMES, &mut actual).unwrap();
-        used.restart(2.0);
-        let mut fresh = Stream::new(DECODE_CONVERT_OPUS, 2, 2.0).unwrap();
-        let mut expected = vec![0.0; MAX_FRAMES * 2];
-        let a = used.decoder.as_mut().unwrap().decode(&packet[..n], MAX_FRAMES, &mut actual).unwrap();
-        let b = fresh.decoder.as_mut().unwrap().decode(&packet[..n], MAX_FRAMES, &mut expected).unwrap();
-        assert_eq!(a, b);
-        assert_eq!(&actual[..a * 2], &expected[..b * 2]);
+        for channels in 1..=2 {
+            let tone: Vec<f32> = (0..960 * channels)
+                .map(|i| ((i / channels) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+                .collect();
+            let mut encoder = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+            let mut packet = [0u8; 1500];
+            let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+            for process in [DECODE_OPUS, DECODE_CONVERT_OPUS] {
+                let mut used = Stream::new(process, channels as u32, 0.5).unwrap();
+                let mut actual = vec![0.0; MAX_FRAMES * channels];
+                used.parts_mut().0.unwrap().decode(&packet[..n], MAX_FRAMES, &mut actual).unwrap();
+                let address = used.allocation_address();
+                used.restart(2.0);
+                assert_eq!(used.allocation_address(), address);
+                let mut fresh = Stream::new(process, channels as u32, 2.0).unwrap();
+                let mut expected = vec![0.0; MAX_FRAMES * channels];
+                let a = used.parts_mut().0.unwrap().decode(&packet[..n], MAX_FRAMES, &mut actual).unwrap();
+                let b = fresh.parts_mut().0.unwrap().decode(&packet[..n], MAX_FRAMES, &mut expected).unwrap();
+                assert_eq!(a, b);
+                assert!(actual[..a * channels].iter().map(|v| v.to_bits())
+                    .eq(expected[..b * channels].iter().map(|v| v.to_bits())));
+            }
+        }
+    }
+
+    /// Actual allocation payloads, excluding allocator rounding and the
+    /// unchanged buffers owned by the active decoder/converter.
+    #[test]
+    fn stream_payload_matches_connection_kind() {
+        use std::mem::{size_of, size_of_val};
+
+        // Same fields as the earlier common payload, for the layout comparison.
+        #[allow(dead_code)]
+        struct CommonPayload {
+            decoder: Option<OpusDecoder>,
+            converter: Option<Converter>,
+        }
+
+        for process in [DECODE_OPUS, DECODE_CONVERT_OPUS, CONVERT_PCM] {
+            let (handle, _) = connect(process, if process == DECODE_OPUS { 0 } else { 256 }, 0);
+            // SAFETY: this test owns a live connection until disconnect.
+            let connection = unsafe { &*handle };
+            let (scratch_at, scratch_room) = {
+                let state = lock(connection);
+                let expected = if process == CONVERT_PCM { 0 } else { MAX_FRAMES * 2 };
+                assert_eq!(state.pcm_scratch.len(), expected);
+                if expected == 0 {
+                    assert_eq!(state.pcm_scratch.capacity(), 0);
+                } else {
+                    assert!(state.pcm_scratch.capacity() >= expected);
+                }
+                (state.pcm_scratch.as_ptr(), state.pcm_scratch.capacity())
+            };
+            for channels in 1..=2 {
+                let start = activate(0, channels, 1.0);
+                assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+                {
+                    let state = lock(connection);
+                    let stream = state.streams[0].as_ref().unwrap();
+                    let payload = match (process, stream) {
+                        (DECODE_OPUS, Stream::Decode(d)) => size_of_val(&**d),
+                        (DECODE_CONVERT_OPUS, Stream::DecodeConvert(d)) => size_of_val(&**d),
+                        (CONVERT_PCM, Stream::Convert(c)) => size_of_val(&**c),
+                        _ => panic!("stream variant must match connection kind"),
+                    };
+                    if process == CONVERT_PCM {
+                        assert!(payload < size_of::<CommonPayload>());
+                    }
+                    assert_eq!((state.pcm_scratch.as_ptr(), state.pcm_scratch.capacity()), (scratch_at, scratch_room));
+                    // Include metadata growth: one active slot array plus two
+                    // spare buckets, each with a connection's slot capacity.
+                    let old_metadata = state.streams.capacity() * size_of::<Option<Box<CommonPayload>>>()
+                        + state.spare.iter().map(|b| b.capacity()).sum::<usize>() * size_of::<Box<CommonPayload>>();
+                    let new_metadata = state.streams.capacity() * size_of::<Option<Stream>>()
+                        + state.spare.iter().map(|b| b.capacity()).sum::<usize>() * size_of::<Stream>();
+                    println!("process={process} channels={channels}: payload old={} new={payload} B; slot metadata old={old_metadata} new={new_metadata} B; scratch old={} new={} B",
+                        size_of::<CommonPayload>(), MAX_FRAMES * 2 * size_of::<f32>(), scratch_room * size_of::<f32>());
+                    if process == CONVERT_PCM {
+                        assert!(new_metadata + payload < old_metadata + size_of::<CommonPayload>() + MAX_FRAMES * 2 * size_of::<f32>());
+                    }
+                }
+                let stop = id(DEACTIVATE, 0);
+                assert_eq!({ run(handle, &stop).error }, S_OK);
+            }
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    /// The decoder-only reset must retain queued PCM and pitch/phase; a
+    /// full reset and a reactivation must clear them for both converting kinds.
+    #[test]
+    fn mode_reset_only_resets_requested_state() {
+        for process in [DECODE_CONVERT_OPUS, CONVERT_PCM] {
+            let mut stream = Stream::new(process, 2, 0.5).unwrap();
+            let at = stream.allocation_address();
+            {
+                let (_, converter) = stream.parts_mut();
+                let c = converter.unwrap();
+                c.input.extend([0.25, -0.25, 0.5, -0.5]);
+                c.output.extend([0.125, -0.125]);
+                c.input_head = 2;
+                c.pos = 0.25;
+                c.pitch = 2.0;
+            }
+            stream.reset(true);
+            {
+                let (_, converter) = stream.parts_mut();
+                let c = converter.unwrap();
+                assert_eq!(c.input, [0.25, -0.25, 0.5, -0.5]);
+                assert!(c.output.iter().copied().eq([0.125, -0.125]));
+                assert_eq!((c.input_head, c.pos, c.pitch), (2, 0.25, 2.0));
+            }
+            stream.reset(false);
+            {
+                let (_, converter) = stream.parts_mut();
+                let c = converter.unwrap();
+                assert!(c.input.is_empty() && c.output.is_empty());
+                assert_eq!((c.input_head, c.pos, c.pitch), (0, 0.0, 0.5));
+            }
+            stream.restart(0.75);
+            assert_eq!(stream.allocation_address(), at);
+            let (_, converter) = stream.parts_mut();
+            let c = converter.unwrap();
+            assert_eq!((c.start_pitch, c.pitch), (0.75, 0.75));
+        }
+    }
+
+    /// Drive reset through the public command queue, not merely Stream::reset.
+    /// Decoder-only resets must neither discard converted-but-unread PCM nor
+    /// alter the converter's pitch/position; both Opus modes must reset history.
+    #[test]
+    fn reset_command_preserves_mode_lifecycle() {
+        #[derive(Debug, PartialEq)]
+        struct ConverterState {
+            start_pitch: u32,
+            pitch: u32,
+            phase: u64,
+            head: usize,
+            input: Vec<u32>,
+            output: Vec<u32>,
+        }
+
+        fn converter_state(c: &Converter) -> ConverterState {
+            ConverterState {
+                start_pitch: c.start_pitch.to_bits(),
+                pitch: c.pitch.to_bits(),
+                phase: c.pos.to_bits(),
+                head: c.input_head,
+                input: c.input.iter().map(|v| v.to_bits()).collect(),
+                output: c.output.iter().map(|v| v.to_bits()).collect(),
+            }
+        }
+
+        fn assert_fresh_decoder(decoder: &mut OpusDecoder, input: &[u8], channels: usize) {
+            let mut reference = OpusDecoder::new(48_000, channels).unwrap();
+            let mut actual = vec![0.0; MAX_FRAMES * channels];
+            let mut expected = vec![0.0; MAX_FRAMES * channels];
+            let got = decoder.decode(input, MAX_FRAMES, &mut actual).unwrap();
+            let want = reference.decode(input, MAX_FRAMES, &mut expected).unwrap();
+            assert_eq!(got, want);
+            let len = got * channels;
+            assert!(actual[..len].iter().map(|v| v.to_bits())
+                .eq(expected[..len].iter().map(|v| v.to_bits())));
+            // Positive control: this packet's consecutive decode is sensitive
+            // to history, so a no-op reset cannot pass trivially.
+            let repeated = reference.decode(input, MAX_FRAMES, &mut actual).unwrap();
+            assert_eq!(repeated, got);
+            assert!(actual[..len].iter().zip(&expected[..len])
+                .any(|(a, b)| a.to_bits() != b.to_bits()), "fixture must exercise decoder history");
+        }
+
+        for process in [DECODE_OPUS, DECODE_CONVERT_OPUS, CONVERT_PCM] {
+            for channels in 1..=2 {
+                let (handle, base) = connect(process, if process == DECODE_OPUS { 0 } else { 256 }, 0);
+                // SAFETY: this test owns a live connection until disconnect.
+                let connection = unsafe { &*handle };
+                let tone: Vec<f32> = (0..480 * channels as usize)
+                    .map(|i| ((i / channels as usize) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+                    .collect();
+                let mut packet = [0u8; 1500];
+                let pcm: Vec<u8> = tone.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let input = if process == CONVERT_PCM {
+                    pcm.as_slice()
+                } else {
+                    let mut encoder = OpusEncoder::new(48_000, channels as usize, Application::Audio).unwrap();
+                    let n = encoder.encode(&tone, 480, &mut packet).unwrap();
+                    &packet[..n]
+                };
+                // SAFETY: connect reserves 256 KiB and input is at most 480 stereo f32 samples.
+                unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), base, input.len()) };
+                let command = Process {
+                    id: id(PROCESS, 0),
+                    pitch_ramp: 0.125,
+                    target_pitch: 0.75,
+                    first_frame: 0,
+                    frame_count: 480,
+                    input_length: input.len() as u32,
+                    input: base,
+                    output_length: 480 * channels * 4,
+                    output: base.wrapping_add(0x1_0000),
+                };
+                let mut reset = id(RESET, 0);
+                reset.options = RESET_DECODER;
+                let start = activate(0, channels, 0.5);
+                let stop = id(DEACTIVATE, 0);
+                let submit = || run(handle, (&raw const command).cast());
+                let activate_stream = || run(handle, (&raw const start).cast());
+
+                assert_eq!({ run(handle, &reset).error }, S_OK, "inactive reset is a no-op");
+                assert_eq!({ submit().error }, INVALID_STREAM);
+                assert_eq!({ activate_stream().error }, S_OK);
+                assert_eq!({ activate_stream().error }, ALREADY_ACTIVE);
+                let got = submit();
+                assert_eq!({ got.error }, S_OK);
+                assert_eq!({ got.frames }, if process == DECODE_OPUS { 480 } else { 256 });
+
+                let (address, before, scratch) = {
+                    let mut state = lock(connection);
+                    let scratch = (state.pcm_scratch.as_ptr(), state.pcm_scratch.capacity());
+                    let stream = state.streams[0].as_mut().unwrap();
+                    let address = stream.allocation_address();
+                    let converted = stream.parts_mut().1.map(|c| converter_state(c));
+                    if let Some(c) = &converted {
+                        assert!(!c.output.is_empty(), "positive control: unread converted PCM");
+                        assert_ne!(c.pitch, c.start_pitch, "positive control: pitch has advanced");
+                    } else {
+                        assert_eq!(process, DECODE_OPUS);
+                    }
+                    (address, converted, scratch)
+                };
+                assert_eq!({ run(handle, &reset).error }, S_OK);
+                {
+                    let mut state = lock(connection);
+                    assert_eq!((state.pcm_scratch.as_ptr(), state.pcm_scratch.capacity()), scratch);
+                    let stream = state.streams[0].as_mut().unwrap();
+                    assert_eq!(stream.allocation_address(), address);
+                    let (decoder, converter) = stream.parts_mut();
+                    assert_eq!(converter.map(|c| converter_state(c)), before);
+                    if let Some(decoder) = decoder {
+                        // FFI reset must actually restore fresh history. Reusing the
+                        // same packet after the reset must match an independent decoder.
+                        assert_fresh_decoder(decoder, input, channels as usize);
+                    } else {
+                        assert_eq!(process, CONVERT_PCM);
+                        assert_eq!(scratch.1, 0);
+                    }
+                }
+                reset.options = 0;
+                assert_eq!({ run(handle, &reset).error }, S_OK);
+                {
+                    let mut state = lock(connection);
+                    let stream = state.streams[0].as_mut().unwrap();
+                    assert_eq!(stream.allocation_address(), address);
+                    let (decoder, converter) = stream.parts_mut();
+                    if let Some(c) = converter {
+                        assert!(c.input.is_empty() && c.output.is_empty());
+                        assert_eq!((c.input_head, c.pos, c.pitch), (0, 0.0, c.start_pitch));
+                    }
+                    if let Some(decoder) = decoder {
+                        assert_fresh_decoder(decoder, input, channels as usize);
+                    }
+                }
+                assert_eq!({ run(handle, &stop).error }, S_OK);
+                assert_eq!({ run(handle, &reset).error }, S_OK, "reset after deactivate must not reactivate");
+                assert_eq!({ submit().error }, INVALID_STREAM);
+                assert_eq!({ activate_stream().error }, S_OK);
+                assert_eq!(lock(connection).streams[0].as_ref().unwrap().allocation_address(), address);
+                assert_eq!({ submit().error }, S_OK);
+                assert_eq!(XApuDisconnect(handle), S_OK);
+            }
+        }
+    }
+
+    /// Transplant this test unchanged to the base for A/B measurement.
+    /// No time threshold: report distributions for cold connections and
+    /// warm per-channel reuse using the same real encoded/PCM inputs.
+    #[test]
+    #[ignore = "benchmark"]
+    fn apu_mode_activation_and_processing_probe() {
+        use std::time::Instant;
+
+        fn summary(samples: &mut [u128]) -> [u128; 4] {
+            samples.sort_unstable();
+            let at = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
+            [at(50), at(95), at(99), at(100)]
+        }
+
+        for process in [DECODE_OPUS, DECODE_CONVERT_OPUS, CONVERT_PCM] {
+            for channels in 1..=2 {
+                let tone: Vec<f32> = (0..960 * channels as usize)
+                    .map(|i| ((i / channels as usize) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+                    .collect();
+                let mut packet = [0u8; 1500];
+                let pcm: Vec<u8> = tone.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let bytes = if process == CONVERT_PCM {
+                    pcm.as_slice()
+                } else {
+                    let mut encoder = OpusEncoder::new(48_000, channels as usize, Application::Audio).unwrap();
+                    let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+                    &packet[..n]
+                };
+                let chunk = if process == DECODE_OPUS { 0 } else { 960 };
+                for cold in [true, false] {
+                    let rounds = if cold { 64 } else { 1000 };
+                    let mut connect_ns = Vec::with_capacity(rounds);
+                    let mut activation_ns = Vec::with_capacity(rounds);
+                    let mut processing_ns = Vec::with_capacity(rounds);
+                    let mut retire_ns = Vec::with_capacity(rounds);
+                    let mut handle = std::ptr::null_mut();
+                    let mut base = std::ptr::null_mut();
+                    for i in 0..rounds {
+                        if cold || i == 0 {
+                            let started = Instant::now();
+                            (handle, base) = connect(process, chunk, DEINTERLEAVED_OUTPUT);
+                            let elapsed = started.elapsed().as_nanos();
+                            if cold {
+                                connect_ns.push(elapsed);
+                            }
+                            // SAFETY: connect allocates a 256 KiB title buffer;
+                            // bytes holds at most 960 stereo f32 samples.
+                            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, bytes.len()) };
+                        }
+                        let start = activate(0, channels, 1.0);
+                        let mut command = Process {
+                            id: id(PROCESS, 0),
+                            pitch_ramp: 0.0,
+                            target_pitch: 1.0,
+                            first_frame: 0,
+                            frame_count: 960,
+                            input_length: bytes.len() as u32,
+                            input: base,
+                            output_length: 960 * channels * 4,
+                            output: base.wrapping_add(0x1_0000),
+                        };
+                        command.id.options = FLUSH;
+                        let stop = id(DEACTIVATE, 0);
+
+                        let begun = Instant::now();
+                        let result = run(handle, (&raw const start).cast());
+                        let activated = begun.elapsed().as_nanos();
+                        assert_eq!({ result.error }, S_OK);
+                        let begun = Instant::now();
+                        let result = run(handle, (&raw const command).cast());
+                        let processed = begun.elapsed().as_nanos();
+                        let (error, frames) = (result.error, result.frames);
+                        assert_eq!(error, S_OK);
+                        assert_eq!(frames, if process == DECODE_OPUS { 960 } else { 959 });
+                        let begun = Instant::now();
+                        let result = run(handle, &stop);
+                        let retired = begun.elapsed().as_nanos();
+                        assert_eq!({ result.error }, S_OK);
+                        if cold || i > 0 {
+                            activation_ns.push(activated);
+                            processing_ns.push(processed);
+                            retire_ns.push(retired);
+                        }
+                        if cold {
+                            assert_eq!(XApuDisconnect(handle), S_OK);
+                        }
+                    }
+                    if !cold {
+                        assert_eq!(XApuDisconnect(handle), S_OK);
+                    }
+                    println!("process={process} channels={channels} cold={cold} n={} activate/process/retire ns [p50,p95,p99,max] {:?} {:?} {:?}",
+                        activation_ns.len(), summary(&mut activation_ns), summary(&mut processing_ns), summary(&mut retire_ns));
+                    if cold {
+                        println!("connect ns [p50,p95,p99,max] {:?}", summary(&mut connect_ns));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Warm multi-stream batches with both retained channel buckets populated
+    /// through real commands. Transplant this benchmark and connect_slots to
+    /// the base; compare distributions, not a timing assertion.
+    #[test]
+    #[ignore = "benchmark"]
+    fn apu_mode_retained_multistream_probe() {
+        use std::time::Instant;
+
+        fn prepare_inputs(process: u32) -> [Vec<u8>; 2] {
+            std::array::from_fn(|i| {
+                let channels = i + 1;
+                let tone: Vec<f32> = (0..480 * channels)
+                    .map(|j| ((j / channels) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+                    .collect();
+                if process == CONVERT_PCM {
+                    tone.iter().flat_map(|v| v.to_le_bytes()).collect()
+                } else {
+                    let mut encoder = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+                    let mut packet = vec![0u8; 1500];
+                    let n = encoder.encode(&tone, 480, &mut packet).unwrap();
+                    packet.truncate(n);
+                    packet
+                }
+            })
+        }
+
+        fn process_stream(
+            handle: *mut Connection,
+            base: *mut u8,
+            lengths: [usize; 2],
+            process: u32,
+            slot: u32,
+            channels: u32,
+        ) {
+            let at = channels as usize - 1;
+            let mut command = Process {
+                id: id(PROCESS, slot),
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 0,
+                frame_count: 480,
+                input_length: lengths[at] as u32,
+                input: base.wrapping_add(at * 0x8000),
+                output_length: 480 * channels * 4,
+                output: base.wrapping_add(0x1_0000),
+            };
+            command.id.options = FLUSH;
+            let result = run(handle, (&raw const command).cast());
+            let (error, frames) = (result.error, result.frames);
+            assert_eq!(error, S_OK);
+            assert_eq!(frames, if process == DECODE_OPUS { 480 } else { 479 });
+        }
+
+        for process in [DECODE_OPUS, DECODE_CONVERT_OPUS, CONVERT_PCM] {
+            let inputs = prepare_inputs(process);
+            let lengths = inputs.each_ref().map(Vec::len);
+            for slots in [32, 128, 500] {
+                let (handle, base) = connect_slots(process, if process == DECODE_OPUS { 0 } else { 480 }, 0, slots);
+                // SAFETY: connect reserves 256 KiB; the two inputs (<=3840 B each)
+                // occupy distinct offsets 0 and 0x8000, outside the output at 0x10000.
+                for (i, input) in inputs.iter().enumerate() {
+                    unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), base.wrapping_add(i * 0x8000), input.len()) };
+                }
+
+                // Fill both channel buckets to their maximum retained count,
+                // using real PCM/Opus process commands before deactivation.
+                for channels in 1..=2 {
+                    for slot in 0..slots {
+                        let start = activate(slot, channels, 1.0);
+                        assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+                    }
+                    for slot in 0..slots {
+                        process_stream(handle, base, lengths, process, slot, channels);
+                    }
+                    for slot in 0..slots {
+                        assert_eq!({ run(handle, &id(DEACTIVATE, slot)).error }, S_OK);
+                    }
+                }
+                // SAFETY: test owns this live connection until disconnect.
+                let connection = unsafe { &*handle };
+                {
+                    let state = lock(connection);
+                    assert_eq!(state.spare.each_ref().map(Vec::len), [slots as usize; 2]);
+                    println!("process={process} slots={slots} retained={:?} scratch={} f32, stream/spare capacity={}/{:?}",
+                        state.spare.each_ref().map(Vec::len), state.pcm_scratch.capacity(),
+                        state.streams.capacity(), state.spare.each_ref().map(Vec::capacity));
+                }
+
+                for active in [1, slots / 8, slots] {
+                    let mut samples = Vec::new();
+                    for pass in 0..9 {
+                        let channels_for = |slot: u32| 1 + (slot + pass) % 2;
+                        let before = Instant::now();
+                        for slot in 0..active {
+                            let start = activate(slot, channels_for(slot), 1.0);
+                            assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+                        }
+                        let activation = before.elapsed().as_nanos();
+                        let before = Instant::now();
+                        for slot in 0..active {
+                            process_stream(handle, base, lengths, process, slot, channels_for(slot));
+                        }
+                        let processing = before.elapsed().as_nanos();
+                        let before = Instant::now();
+                        for slot in 0..active {
+                            assert_eq!({ run(handle, &id(DEACTIVATE, slot)).error }, S_OK);
+                        }
+                        let retirement = before.elapsed().as_nanos();
+                        if pass != 0 {
+                            samples.push([activation, processing, retirement]);
+                        }
+                        let state = lock(connection);
+                        assert!(state.streams.iter().all(Option::is_none));
+                        assert_eq!(state.spare.each_ref().map(Vec::len), [slots as usize; 2]);
+                    }
+                    // Report every sample (batch nanoseconds). Paired base/head
+                    // fresh-process runs can compare median and spread directly.
+                    println!("process={process} slots={slots} active={active} batches ns [activate, process, retire]={samples:?}");
+                }
+                assert_eq!(XApuDisconnect(handle), S_OK);
+            }
+        }
     }
 
     #[test]

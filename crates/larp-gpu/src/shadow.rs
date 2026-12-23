@@ -1998,6 +1998,25 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
+// Within a job, scan parts are visited in the order they were generated.
+// The published slot is that job's original position, not when it finishes.
+type FoundPieces = Vec<(usize, Vec<(usize, usize)>)>;
+
+fn merge_scan_groups(count: usize, found: Vec<Option<FoundPieces>>) -> Vec<Vec<(usize, usize)>> {
+    let mut out = vec![Vec::new(); count];
+    for group in found {
+        // wide returned: every submitted job has published its group.
+        for (which, pieces) in group.expect("completed comparison job published its group") {
+            if out[which].is_empty() {
+                out[which] = pieces;
+            } else {
+                out[which].extend(pieces);
+            }
+        }
+    }
+    out
+}
+
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
     let compare = |(data, before, start, from, to): (usize, usize, usize, usize, usize)| {
         let mut pieces = Vec::new();
@@ -2031,12 +2050,11 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         return scans.into_iter().map(compare).collect();
     }
 
-    // What a job finds: (which scan, its place among that scan's jobs, the
-    // pieces).
-    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
-    // A job's part of a scan: the scan, then which and place.
-    type Part = (usize, usize, usize, usize, usize, usize, usize);
-    let found: Arc<Mutex<Found>> = Arc::default();
+    // A job's part of a scan: the scan, then which scan it belongs to.
+    type Part = (usize, usize, usize, usize, usize, usize);
+    // Slots in generation order. The (scan, place) order was already
+    // implicit in the ordered parts of each consecutive group.
+    let found: Arc<Mutex<Vec<Option<FoundPieces>>>> = Arc::default();
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
     let mut bytes = 0;
@@ -2045,19 +2063,22 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         if group.is_empty() {
             return;
         }
+        let slot = jobs.len();
         let found = found.clone();
         jobs.push(Box::new(move || {
-            let mut mine: Found = Vec::with_capacity(group.len());
-            for (data, before, start, from, to, which, place) in group {
+            let mut mine: FoundPieces = Vec::with_capacity(group.len());
+            for (data, before, start, from, to, which) in group {
                 let pieces = compare((data, before, start, from, to));
-                mine.push((which, place, pieces));
+                mine.push((which, pieces));
             }
-            found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+            let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
+            // Slots were created before wide starts any job.
+            found[slot] = Some(mine);
         }));
     };
     let count = scans.len();
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
-        let (mut at, mut place) = (from, 0);
+        let mut at = from;
         while at < to {
             // Cut where pieces end, so that every job sees whole pieces.
             let room = (WIDE_JOB - bytes).max(PIECE);
@@ -2068,9 +2089,8 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     next = (at + PIECE - (start + at) % PIECE).min(to);
                 }
             }
-            group.push((data, before, start, at, next, which, place));
+            group.push((data, before, start, at, next, which));
             bytes += next - at;
-            place += 1;
             at = next;
             if bytes >= WIDE_JOB {
                 flush(&mut group, &mut jobs);
@@ -2079,18 +2099,10 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }
     }
     flush(&mut group, &mut jobs);
+    found.lock().unwrap_or_else(|e| e.into_inner()).resize_with(jobs.len(), || None);
     wide(jobs);
-    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
-    found.sort_unstable_by_key(|f| (f.0, f.1));
-    let mut out = vec![Vec::new(); count];
-    for (which, _, pieces) in found {
-        if out[which].is_empty() {
-            out[which] = pieces;
-        } else {
-            out[which].extend(pieces);
-        }
-    }
-    out
+    let found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
+    merge_scan_groups(count, found)
 }
 
 /// Since the last frame-rate line, of the shader-written ranges looked for
@@ -7531,6 +7543,159 @@ mod tests {
         assert_eq!(find_pieces(scans), [vec![(edge - 1, 1), (edge, 1)], vec![]]);
     }
 
+    #[test]
+    fn ordered_scan_groups_keep_part_order_after_reverse_completion() {
+        // Original (scan, place) keys are unique: place increases once for
+        // every part of a scan. Offsets and scan contents can be identical.
+        // Include empty scans, empty parts, repeated scan IDs across jobs,
+        // and equal piece coordinates in separate scans.
+        let groups: [FoundPieces; 4] = [
+            vec![(1, vec![(12, 4)]), (1, vec![]), (1, vec![(20, 4)])],
+            vec![(1, vec![(40, 4)]), (2, vec![(12, 4)])],
+            vec![(2, vec![]), (2, vec![(20, 4)]), (4, vec![])],
+            vec![(4, vec![(7, 1)]), (4, vec![(8, 1)])],
+        ];
+        let expected = vec![
+            vec![],
+            vec![(12, 4), (20, 4), (40, 4)],
+            vec![(12, 4), (20, 4)],
+            vec![],
+            vec![(7, 1), (8, 1)],
+        ];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]] {
+            let mut found = vec![None; groups.len()];
+            for slot in order {
+                found[slot] = Some(groups[slot].clone());
+            }
+            assert_eq!(merge_scan_groups(5, found), expected);
+        }
+    }
+
+    #[test]
+    fn find_pieces_keeps_independent_equal_ranges_and_multiple_jobs_in_order() {
+        let old = vec![0u8; 2 * WIDE_JOB + PIECE];
+        let mut now = old.clone();
+        for at in [0, PIECE + 3, WIDE_JOB - 1, WIDE_JOB + 1, 2 * WIDE_JOB + 7] {
+            now[at] = 1;
+        }
+        let (a, b) = (now.as_ptr() as usize, old.as_ptr() as usize);
+        let full = vec![
+            (0, PIECE), (PIECE, PIECE),
+            (WIDE_JOB - PIECE, PIECE), (WIDE_JOB, PIECE),
+        ];
+        let scans = vec![
+            (0, 0, 0, 0, 0),
+            (a, b, 0, 0, WIDE_JOB + PIECE),
+            (a, b, 0, WIDE_JOB - 1, WIDE_JOB + 2),
+            (a, b, 0, 0, WIDE_JOB + PIECE),
+            (a, b, 0, 2 * PIECE, 3 * PIECE),
+            (a, b, 0, 2 * WIDE_JOB, 2 * WIDE_JOB + PIECE),
+        ];
+        assert_eq!(
+            find_pieces(scans),
+            [
+                vec![],
+                full.clone(),
+                vec![(WIDE_JOB - 1, 1), (WIDE_JOB, 2)],
+                full,
+                vec![],
+                vec![(2 * WIDE_JOB, PIECE)],
+            ],
+        );
+    }
+
+    /// cargo test --release -p larp-gpu --lib ordered_scan_groups_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "component publication/merge timing, no GPU or game"]
+    fn ordered_scan_groups_cost() {
+        use std::{hint::black_box, time::Instant};
+
+        // Create exactly the same ordered job groups in the old shape and
+        // new shape. Neither timer includes comparing synthetic GPU bytes.
+        // Both publish in the same deliberately reversed completion order;
+        // the uncontended Mutex models the existing one lock per job.
+        for (jobs, parts, dense) in [(2usize, 1usize, false), (8, 4, false), (32, 16, false), (64, 16, true), (128, 16, true)] {
+            let count = (jobs * parts).div_ceil(3usize);
+            let mut old_groups = Vec::new();
+            let mut new_groups = Vec::new();
+            for job in 0..jobs {
+                let mut old_group = Vec::new();
+                let mut new_group = Vec::new();
+                for part in 0..parts {
+                    let i = job * parts + part;
+                    let which = i / 3;
+                    let place = i % 3;
+                    let pieces: Vec<_> = if dense || i % 3 == 0 {
+                        (0..if dense { 8 } else { 1 }).map(|j| (place * 64 + j * 4, 4)).collect()
+                    } else { Vec::new() };
+                    old_group.push((which, place, pieces.clone()));
+                    new_group.push((which, pieces));
+                }
+                old_groups.push(old_group);
+                new_groups.push(new_group);
+            }
+
+            let old = |groups: Vec<Vec<(usize, usize, Vec<(usize, usize)>)>>| {
+                let found = Mutex::new(Vec::new());
+                for group in groups.into_iter().rev() {
+                    lock_ignoring_poison(&found).extend(group);
+                }
+                let mut found = std::mem::take(&mut *lock_ignoring_poison(&found));
+                found.sort_unstable_by_key(|f| (f.0, f.1));
+                let mut out = vec![Vec::new(); count];
+                for (which, _, pieces) in found {
+                    if out[which].is_empty() {
+                        out[which] = pieces;
+                    } else {
+                        out[which].extend(pieces);
+                    }
+                }
+                out
+            };
+            let new = |groups: Vec<FoundPieces>| {
+                let found = Mutex::new(vec![None; groups.len()]);
+                for (slot, group) in groups.into_iter().enumerate().rev() {
+                    lock_ignoring_poison(&found)[slot] = Some(group);
+                }
+                let found = std::mem::take(&mut *lock_ignoring_poison(&found));
+                merge_scan_groups(count, found)
+            };
+            fn lock_ignoring_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+                m.lock().unwrap_or_else(|e| e.into_inner())
+            }
+            assert_eq!(old(old_groups.clone()), new(new_groups.clone()));
+            let calls = (20_000usize / (jobs * parts)).clamp(16, 512);
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for i in 0..7 {
+                let run_old = || {
+                    let inputs = vec![old_groups.clone(); calls];
+                    let at = Instant::now();
+                    for input in inputs {
+                        black_box(old(black_box(input)));
+                    }
+                    at.elapsed().as_nanos() / calls as u128
+                };
+                let run_new = || {
+                    let inputs = vec![new_groups.clone(); calls];
+                    let at = Instant::now();
+                    for input in inputs {
+                        black_box(new(black_box(input)));
+                    }
+                    at.elapsed().as_nanos() / calls as u128
+                };
+                if i % 2 == 0 {
+                    a.push(run_old()); b.push(run_new());
+                } else {
+                    b.push(run_new()); a.push(run_old());
+                }
+            }
+            a.sort_unstable();
+            b.sort_unstable();
+            eprintln!("{jobs} jobs x {parts} parts dense={dense}: old {a:?}, new {b:?}, median ns {} -> {}", a[3], b[3]);
+        }
+    }
+
     /// cargo test --release -p larp-gpu --lib find_pieces_cost -- --ignored --nocapture
     #[test]
     #[ignore = "manual release benchmark"]
@@ -7541,7 +7706,7 @@ mod tests {
         let mut now = old.clone();
         now[3] = 1;
         let (a, b) = (now.as_ptr() as usize, old.as_ptr() as usize);
-        for (n, len) in [(1, 32), (32, 64), (1, PIECE), (16, PIECE), (1, WIDE_JOB + 1)] {
+        for (n, len) in [(1, 32), (32, 64), (1, PIECE), (16, PIECE), (1, WIDE_JOB + 1), (32, WIDE_JOB / 4), (16, WIDE_JOB + 1)] {
             let scans = (0..n).map(|i| (a, b, i, 0, len)).collect::<Vec<_>>();
             let reps = (20_000_000 / (n * len)).clamp(10, 10_000);
             let mut times = Vec::new();

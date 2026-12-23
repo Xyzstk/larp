@@ -35,6 +35,7 @@ use larp_gpu::mips::Destination;
 
 mod completion;
 mod destinations;
+mod file_io;
 mod stats;
 mod store;
 
@@ -301,18 +302,13 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
-    /// Handles the workers read through, reopened from `file` and given
-    /// back after each read. A synchronous handle runs one read at a time,
-    /// so workers sharing `file` would wait for each other's reads.
-    readers: Mutex<Vec<std::fs::File>>,
-    /// No more handles are opened: `file` is on a drive that seeks (or one
-    /// the host can't tell), or the host refused to reopen it. Reads that
-    /// find `readers` empty go through `file`, one at a time as before.
-    no_readers: AtomicBool,
+    /// Independent worker handles on a drive known not to seek.
+    /// No pool (and no pool lock) on seeking or unknown drives.
+    readers: Option<file_io::ReaderPool<std::fs::File>>,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
-    /// The file's length, asked of the host once ([`File::len`]).
+    /// The file's length, from its identity if known, else cached on reads.
     len: std::sync::OnceLock<u64>,
 }
 
@@ -320,49 +316,45 @@ impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+        let len = file_io::cached_length(id.as_ref().map(store::FileId::size));
         File {
             file,
-            readers: Mutex::new(Vec::new()),
-            no_readers: AtomicBool::new(seeks != Some(false)),
+            readers: file_io::ReaderPool::for_drive(seeks),
             id,
-            len: std::sync::OnceLock::new(),
+            len,
         }
     }
 
-    /// The file's length: asked of the host at the first read and kept. The
-    /// title's files are read-only archives, the same length while open;
+    /// The file's length: use its successful identity query if available,
+    /// otherwise ask at the first read and keep it. The title's files are
+    /// read-only archives, opened with FILE_SHARE_READ, the same length while open;
     /// under Wine each ask is a wineserver round trip that the workers'
     /// reads queue on (about 1.7 ms a read with ten workers).
     fn len(&self) -> std::io::Result<u64> {
-        if let Some(&len) = self.len.get() {
-            return Ok(len);
-        }
-        let len = self.file.metadata()?.len();
-        Ok(*self.len.get_or_init(|| len))
+        file_io::length(&self.len, || Ok(self.file.metadata()?.len()))
     }
 
     /// A handle of its own for one read: a returned one, else `file`
     /// reopened (`None` if the host refuses; read through `file` then).
     fn reader(&self) -> Option<std::fs::File> {
-        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            return Some(reader);
-        }
-        if self.no_readers.load(Ordering::Relaxed) {
-            return None;
-        }
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
-        const GENERIC_READ: u32 = 0x8000_0000;
-        // SAFETY: `file` is an open handle; the new one is ours alone.
-        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            if !self.no_readers.swap(true, Ordering::Relaxed) {
-                tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: reopening a file failed");
+        self.readers.as_ref()?.take(|| {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+            const GENERIC_READ: u32 = 0x8000_0000;
+            // SAFETY: `file` is an open handle; the new one is ours alone.
+            let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
             }
-            return None;
-        }
-        // SAFETY: a handle we just opened and nobody else owns.
-        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+            // SAFETY: a handle we just opened and nobody else owns.
+            Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+        }, |error| tracing::debug!(%error, "dstorage: reopening a file failed"))
+    }
+
+    fn return_reader(&self, reader: std::fs::File) {
+        // Only reader() can return an independent handle; the pool's
+        // presence is immutable for this open even after a reopen failure.
+        self.readers.as_ref().expect("a reopened reader has a pool").put(reader);
     }
 }
 
@@ -2003,7 +1995,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         std::time::Instant::now,
     );
     if let Some(reader) = reader {
-        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+        state.return_reader(reader);
     }
     read
 }
@@ -2147,6 +2139,29 @@ mod queue_tests {
         assert_eq!(staging_mb(None), None);
     }
 
+    #[test]
+    fn file_identity_seeds_the_length_before_the_first_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let path = std::env::temp_dir().join(format!("larp-dstorage-seeded-length-{}", std::process::id()));
+        std::fs::write(&path, [1u8; 17]).unwrap();
+        let file = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+        let id = store::FileId::of("archive", &file).unwrap();
+        let state = File::new(file, Some(true), Some(id));
+        assert_eq!(state.len.get(), Some(&17));
+        assert_eq!(state.len().unwrap(), 17);
+        assert!(state.readers.is_none());
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+        drop(state);
+        let file = std::fs::File::open(&path).unwrap();
+        let fallback = File::new(file, None, None);
+        assert_eq!(fallback.len.get(), None);
+        assert_eq!(fallback.len().unwrap(), 17);
+        assert_eq!(fallback.len.get(), Some(&17));
+        drop(fallback);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// Workers reading one file at once each read through a handle of
     /// their own, which is kept for the next read.
     #[test]
@@ -2154,13 +2169,7 @@ mod queue_tests {
         let path = std::env::temp_dir().join(format!("larp-dstorage-readers-{}", std::process::id()));
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
-        let state = File {
-            file: std::fs::File::open(&path).unwrap(),
-            readers: Mutex::new(Vec::new()),
-            no_readers: AtomicBool::new(false),
-            id: None,
-            len: std::sync::OnceLock::new(),
-        };
+        let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
         let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
         assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
@@ -2169,7 +2178,8 @@ mod queue_tests {
         use std::io::Seek;
         a.seek(std::io::SeekFrom::Start(9)).unwrap();
         assert_eq!(b.stream_position().unwrap(), 0);
-        state.readers.lock().unwrap().extend([a, b]);
+        state.return_reader(a);
+        state.return_reader(b);
 
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
         let request = Request {
@@ -2183,7 +2193,7 @@ mod queue_tests {
         let mut past = [0u8; 32];
         assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
         // SAFETY: created above and not shared.
-        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len(), 2);
+        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.as_ref().map_or(0, |p| p.idle_len()), 2);
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
@@ -2209,7 +2219,7 @@ mod queue_tests {
             assert_eq!(out[..], bytes[8..24]);
             // A reopened handle is kept for the next read; none is opened otherwise.
             // SAFETY: created above and not shared.
-            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
+            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.as_ref().map_or(0, |p| p.idle_len());
             assert_eq!(kept, usize::from(side_by_side), "{seeks:?}");
             release::<File>(file.cast());
         }
@@ -2222,7 +2232,7 @@ mod queue_tests {
         assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
         // SAFETY: just created and not shared.
         let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
-        assert_eq!(state.no_readers.load(Ordering::Relaxed), seek_penalty(&state.file) != Some(false));
+        assert_eq!(state.readers.is_some(), seek_penalty(&state.file) == Some(false));
         release::<File>(raw.cast());
         std::fs::remove_file(&path).unwrap();
     }
@@ -2235,15 +2245,9 @@ mod queue_tests {
         let path = std::env::temp_dir().join(format!("larp-dstorage-unshared-{}", std::process::id()));
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
-        let state = File {
-            file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
-            readers: Mutex::new(Vec::new()),
-            no_readers: AtomicBool::new(false),
-            id: None,
-            len: std::sync::OnceLock::new(),
-        };
+        let state = File::new(std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(), Some(false), None);
         assert!(state.reader().is_none());
-        assert!(state.no_readers.load(Ordering::Relaxed));
+        assert!(state.readers.as_ref().unwrap().reopen_disabled());
 
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
         let request = |offset| Request {
@@ -2258,7 +2262,7 @@ mod queue_tests {
             assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
         }
         // SAFETY: created above and not shared.
-        assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
+        assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.as_ref().unwrap().idle_len() == 0);
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }

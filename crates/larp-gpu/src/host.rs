@@ -14329,14 +14329,30 @@ fn landing_writes<'a, T: 'a>(
 /// back into title memory from them (the other copy's own flight puts the
 /// same bytes there). Until then they count as that other copy's writes
 /// in the air.
-type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::sync::Arc<crate::shadow::Shadow>);
+type Closed<T = crate::shadow::Shadow> = (std::sync::Arc<T>, Vec<(usize, usize)>, std::sync::Arc<T>);
 
 /// What flights' [`Closed`] ranges add to the line: (address, end) and
 /// (owner, address, end), the owner the copy the bytes came from.
-fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+fn closed_in_line<T>(closed: &[Closed<T>]) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
     closed
         .iter()
         .flat_map(|(_, ranges, from)| ranges.iter().map(move |&(a, b)| (std::sync::Arc::as_ptr(from) as usize, a, b)))
+}
+
+/// The writes of one flight in the line's two indexes. Closed ranges
+/// belong to the copy they came from; read-backs without a shadow use 0.
+fn flight_ranges<'a, T: 'a>(
+    back: &'a [Declared<T>],
+    backs: &'a [(usize, usize)],
+    closed: &'a [Closed<T>],
+) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+    back.iter()
+        .flat_map(|(shadow, ranges)| {
+            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+            ranges.iter().map(move |&(a, b)| (owner, a, b))
+        })
+        .chain(backs.iter().map(|&(a, b)| (0, a, b)))
+        .chain(closed_in_line(closed))
 }
 
 /// Adds ranges not already present, retaining a borrowed slice when no
@@ -16160,6 +16176,11 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     let before = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    finish_join_ranges(ranges, before);
+}
+
+/// Join newly appended ranges, trimming only on an empty starting index.
+fn finish_join_ranges(ranges: &mut Vec<(usize, usize)>, before: usize) {
     if before == 0 {
         trim_flight_ranges(ranges);
     }
@@ -16184,6 +16205,11 @@ fn join_copy_ranges(
 ) {
     let before = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
+    finish_join_copy_ranges(ranges, before);
+}
+
+/// Join newly appended copy ranges, retaining their owner distinctions.
+fn finish_join_copy_ranges(ranges: &mut Vec<(usize, usize, usize)>, before: usize) {
     if before == 0 {
         trim_flight_ranges(ranges);
     }
@@ -16200,9 +16226,28 @@ fn join_copy_ranges(
     });
 }
 
+/// Append a flight's nonempty ranges straight to both retained indexes
+/// during a rebuild. The caller clears them before the first flight and
+/// joins them once after the last, before publishing under the line lock.
+fn append_flight_ranges(
+    written: &mut Vec<(usize, usize)>,
+    by_copy: &mut Vec<(usize, usize, usize)>,
+    more: impl IntoIterator<Item = (usize, usize, usize)>,
+) {
+    for (owner, a, b) in more {
+        if a < b {
+            written.push((a, b));
+            by_copy.push((owner, a, b));
+        }
+    }
+}
+
 #[cfg(test)]
 mod flight_range_tests {
-    use super::{join_copy_ranges, join_ranges, write_spans};
+    use super::{
+        Closed, Declared, append_flight_ranges, finish_join_copy_ranges, finish_join_ranges, flight_ranges,
+        join_copy_ranges, join_ranges, write_spans,
+    };
 
     #[test]
     fn write_spans_borrows_one_and_never_joins_across_shadows_or_gaps() {
@@ -16272,6 +16317,208 @@ mod flight_range_tests {
         join_ranges(&mut all, []);
         join_copy_ranges(&mut copies, []);
         assert_eq!((all.capacity(), copies.capacity()), (0, 0));
+    }
+
+    struct FlightInput {
+        back: Vec<Declared<u8>>,
+        backs: Vec<(usize, usize)>,
+        closed: Vec<Closed<u8>>,
+    }
+
+    fn previous_rebuild(
+        written: &mut Vec<(usize, usize)>,
+        by_copy: &mut Vec<(usize, usize, usize)>,
+        flights: &[FlightInput],
+    ) {
+        written.clear();
+        by_copy.clear();
+        let mut ranges = Vec::new();
+        let mut copies = Vec::new();
+        for flight in flights {
+            for (shadow, r) in &flight.back {
+                let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                ranges.extend(r.iter().copied());
+                copies.extend(r.iter().map(|&(a, b)| (owner, a, b)));
+            }
+            ranges.extend(flight.backs.iter().copied());
+            copies.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
+            for (owner, a, b) in super::closed_in_line(&flight.closed) {
+                ranges.push((a, b));
+                copies.push((owner, a, b));
+            }
+        }
+        join_ranges(written, ranges);
+        join_copy_ranges(by_copy, copies);
+    }
+
+    fn direct_rebuild(
+        written: &mut Vec<(usize, usize)>,
+        by_copy: &mut Vec<(usize, usize, usize)>,
+        flights: &[FlightInput],
+    ) {
+        written.clear();
+        by_copy.clear();
+        for flight in flights {
+            append_flight_ranges(written, by_copy, flight_ranges(&flight.back, &flight.backs, &flight.closed));
+        }
+        finish_join_ranges(written, 0);
+        finish_join_copy_ranges(by_copy, 0);
+    }
+
+    #[test]
+    fn direct_rebuild_preserves_closed_source_and_readback_owner_zero() {
+        use std::sync::Arc;
+        let (a, b, destination) = (Arc::new(1u8), Arc::new(2u8), Arc::new(3u8));
+        let flights = [
+            FlightInput {
+                back: vec![(a.clone(), vec![(1, 4), (4, 6), (9, 9)]), (b.clone(), vec![(3, 5)])],
+                backs: vec![(0, 2), (8, 7)],
+                closed: vec![(destination.clone(), vec![(6, 9), (10, 12)], a.clone())],
+            },
+            FlightInput {
+                back: vec![(a.clone(), vec![(8, 11)]), (b.clone(), vec![(5, 7)])],
+                backs: vec![(12, 14)],
+                closed: vec![(destination.clone(), vec![(6, 8)], b.clone())],
+            },
+        ];
+        let a = Arc::as_ptr(&a) as usize;
+        let b = Arc::as_ptr(&b) as usize;
+        let dest = Arc::as_ptr(&destination) as usize;
+        let mut expected = vec![(0, 0, 2), (0, 12, 14), (a, 1, 12), (b, 3, 8)];
+        expected.sort_unstable();
+        let (mut all, mut copies) = (Vec::new(), Vec::new());
+        direct_rebuild(&mut all, &mut copies, &flights);
+        assert_eq!(all, [(0, 14)]);
+        assert_eq!(copies, expected);
+        assert!(!copies.iter().any(|&(owner, _, _)| owner == dest));
+        let (mut old_all, mut old_copies) = (Vec::new(), Vec::new());
+        previous_rebuild(&mut old_all, &mut old_copies, &flights);
+        assert_eq!((&all, &copies), (&old_all, &old_copies));
+        // Empty rebuild drops stale ranges and trims retained storage.
+        direct_rebuild(&mut all, &mut copies, &[]);
+        assert!(all.is_empty() && copies.is_empty());
+        assert_eq!(copies.capacity(), 0);
+    }
+
+    #[test]
+    fn direct_rebuild_matches_previous_flights_across_reuse_and_empty_spans() {
+        use std::sync::Arc;
+        let owners = [Arc::new(0u8), Arc::new(1u8), Arc::new(2u8)];
+        let mut state = 0x4821_8f9au32;
+        let mut random = |bound: usize| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as usize % bound
+        };
+        let (mut old_all, mut old_copy, mut new_all, mut new_copy) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for case in 0..1024 {
+            let mut flights = Vec::new();
+            for _ in 0..random(5) {
+                let mut flight = FlightInput { back: Vec::new(), backs: Vec::new(), closed: Vec::new() };
+                for _ in 0..random(24) {
+                    let owner = random(owners.len());
+                    let (a, b) = (random(32), random(32));
+                    match random(3) {
+                        0 => flight.backs.push((a, b)),
+                        1 => flight.back.push((owners[owner].clone(), vec![(a, b)])),
+                        _ => flight.closed.push((owners[(owner + 1) % owners.len()].clone(),
+                            vec![(a, b)], owners[owner].clone())),
+                    }
+                }
+                flights.push(flight);
+            }
+            previous_rebuild(&mut old_all, &mut old_copy, &flights);
+            direct_rebuild(&mut new_all, &mut new_copy, &flights);
+            assert_eq!((&new_all, &new_copy), (&old_all, &old_copy), "case {case}");
+            // Subsequent incremental extension must still use the same
+            // join contract and must not remove ranges of other owners.
+            let more = [(0, 3, 4), (0, 4, 6), (usize::MAX, 2, 8)];
+            for all in [&mut old_all, &mut new_all] {
+                join_ranges(all, more.map(|(_, a, b)| (a, b)));
+            }
+            for copies in [&mut old_copy, &mut new_copy] {
+                join_copy_ranges(copies, more);
+            }
+            assert_eq!((&new_all, &new_copy), (&old_all, &old_copy), "incremental case {case}");
+        }
+    }
+
+    /// cargo test --locked --release -p larp-gpu --lib direct_flight_rebuild_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "component range-index rebuild benchmark, no GPU or game"]
+    fn direct_flight_rebuild_cost() {
+        use std::{hint::black_box, sync::Arc, time::Instant};
+
+        fn sample(
+            inputs: &[Vec<FlightInput>],
+            repetitions: usize,
+            rebuild: impl Fn(&mut Vec<(usize, usize)>, &mut Vec<(usize, usize, usize)>, &[FlightInput]),
+        ) -> (f64, (usize, usize)) {
+            let (mut all, mut copies) = (Vec::new(), Vec::new());
+            rebuild(&mut all, &mut copies, &inputs[0]);
+            let start = Instant::now();
+            for i in 0..repetitions {
+                rebuild(&mut all, &mut copies, black_box(&inputs[i % inputs.len()]));
+                black_box((&all, &copies));
+            }
+            let ns = start.elapsed().as_nanos() as f64 / repetitions as f64;
+            (
+                ns,
+                (all.capacity() * std::mem::size_of::<(usize, usize)>(),
+                 copies.capacity() * std::mem::size_of::<(usize, usize, usize)>()),
+            )
+        }
+
+        let owners = [Arc::new(0u8), Arc::new(1u8), Arc::new(2u8), Arc::new(3u8)];
+        for (n_flights, n_ranges, stride) in [(0usize, 0usize, 1usize), (1, 1, 1), (2, 8, 3),
+            (4, 64, 1), (4, 64, 3), (16, 256, 1), (16, 256, 3)] {
+            let inputs: Vec<Vec<FlightInput>> = (0..4).map(|phase| {
+                (0..n_flights).map(|f| {
+                    let mut back = vec![vec![]; owners.len()];
+                    let mut backs = Vec::new();
+                    let mut closed = vec![vec![]; owners.len()];
+                    for j in (0..n_ranges).rev() {
+                        let owner = (f + j + phase) % owners.len();
+                        let a = (j * stride + f % 4 * 2 + phase) * 64;
+                        let range = (a, a + if j % 11 == 0 { 0 } else { 96 });
+                        match j % 3 {
+                            0 => backs.push(range),
+                            1 => back[owner].push(range),
+                            _ => closed[owner].push(range),
+                        }
+                    }
+                    FlightInput {
+                        back: back.into_iter().enumerate().filter(|(_, r)| !r.is_empty())
+                            .map(|(i, r)| (owners[i].clone(), r)).collect(),
+                        backs,
+                        closed: closed.into_iter().enumerate().filter(|(_, r)| !r.is_empty())
+                            .map(|(i, r)| (owners[(i + 1) % owners.len()].clone(), r, owners[i].clone())).collect(),
+                    }
+                }).collect()
+            }).collect();
+            for input in &inputs {
+                let (mut a, mut b, mut c, mut d) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                previous_rebuild(&mut a, &mut b, input);
+                direct_rebuild(&mut c, &mut d, input);
+                assert_eq!((&a, &b), (&c, &d));
+            }
+            let repetitions = (512 * 1024 / (n_flights * n_ranges).max(16)).clamp(128, 8192);
+            let mut old = [0.0; 7];
+            let mut new = [0.0; 7];
+            let mut capacities = ((0, 0), (0, 0));
+            for i in 0..7 {
+                let a = || sample(&inputs, repetitions, previous_rebuild);
+                let b = || sample(&inputs, repetitions, direct_rebuild);
+                let (x, y) = if i % 2 == 0 { (a(), b()) } else { let y = b(); (a(), y) };
+                old[i] = x.0;
+                new[i] = y.0;
+                capacities = (x.1, y.1);
+            }
+            old.sort_by(f64::total_cmp);
+            new.sort_by(f64::total_cmp);
+            eprintln!("{n_flights}x{n_ranges} stride {stride}: old {:.1} [{:.1}..{:.1}] new {:.1} [{:.1}..{:.1}] ns/rebuild; retained bytes (all,owner) {:?} -> {:?}",
+                old[3], old[0], old[6], new[3], new[0], new[6], capacities.0, capacities.1);
+        }
     }
 
     /// cargo test -p larp-gpu --lib flight_range_cost -- --ignored --nocapture
@@ -20204,27 +20451,15 @@ impl Host {
             written.clear();
             by_copy.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    for (shadow, r) in &flight.back {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
-                    }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
-                    for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
-                    }
+                    append_flight_ranges(written, by_copy, flight_ranges(&flight.back, &flight.backs, &flight.closed));
                 }
             }
             in_flight_changed(*lists);
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            finish_join_ranges(written, 0);
+            finish_join_copy_ranges(by_copy, 0);
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes

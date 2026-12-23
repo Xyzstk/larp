@@ -1363,6 +1363,99 @@ fn page_share_bits<'a>(members: usize, groups: impl Iterator<Item = &'a [usize]>
     }
     shares
 }
+/// A member already placed in this heap; its range is half-open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackedRange {
+    from: u64,
+    to: u64,
+    member: usize,
+}
+
+/// Ranges ordered by start, retaining the members' page-sharing identities.
+#[derive(Default)]
+struct PackedHeap {
+    ranges: Vec<PackedRange>,
+}
+
+impl PackedHeap {
+    /// Places a member at the lowest aligned offset where every intersected
+    /// range shares a title page with it. An incompatible intersection
+    /// cannot be avoided at any greater offset below its end: the new range
+    /// would still start before that end and extend past its start. Visit
+    /// each incompatible range once, in start order, advancing to its
+    /// aligned end rather than retrying every candidate against all ranges.
+    /// The chosen offset remains zero or an aligned end of a packed range.
+    /// Refuse a zero alignment or arithmetic overflow without changing the heap.
+    fn place(&mut self, member: usize, size: u64, alignment: u64, share_row: &[u64]) -> Option<u64> {
+        if alignment == 0 {
+            return None;
+        }
+        let mut at = 0u64;
+        let mut end = size;
+        for range in &self.ranges {
+            if range.from >= end {
+                // All remaining starts are at or past the candidate's end.
+                break;
+            }
+            if range.to <= at
+                || share_row[range.member / SHARE_WORD_BITS] & (1u64 << (range.member % SHARE_WORD_BITS)) != 0
+            {
+                continue;
+            }
+            at = range.to.checked_next_multiple_of(alignment)?;
+            end = at.checked_add(size)?;
+        }
+        let packed = PackedRange { from: at, to: end, member };
+        if self.ranges.last().is_none_or(|range| range.from <= at) {
+            // In particular, fully shared members all start at zero.
+            self.ranges.push(packed);
+        } else {
+            let spot = self.ranges.partition_point(|range| range.from <= at);
+            self.ranges.insert(spot, packed);
+        }
+        Some(at)
+    }
+}
+
+/// The backing heap always has at least one page, rounded first to a
+/// page and then to its members' largest alignment. A size that cannot
+/// be represented is not a heap we can create.
+fn packed_heap_size(top: u64, page: u64, alignment: u64) -> Option<u64> {
+    if page == 0 || alignment == 0 {
+        return None;
+    }
+    top.max(page).checked_next_multiple_of(page)?.checked_next_multiple_of(alignment)
+}
+
+/// A member's nonempty span within the immutable, address-ordered page
+/// snapshot. Remember the first index, so a later sharing pass does not
+/// have to search for it again.
+#[derive(Clone, Copy)]
+struct PageSpan {
+    first: usize,
+    end: usize,
+}
+
+fn member_page_span(pages: &[(usize, [usize; 2])], from: usize, to: usize) -> Option<PageSpan> {
+    let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
+    pages.get(first).filter(|p| p.0 < to).map(|_| PageSpan { first, end: to })
+}
+
+/// Build the relation only for members with valid allocation information.
+/// Their final order is the same order used for the bitset and layout.
+fn page_groups(
+    pages: &[(usize, [usize; 2])],
+    spans: impl Iterator<Item = PageSpan>,
+    mut by_page: HashMap<[usize; 2], Vec<usize>>,
+) -> HashMap<[usize; 2], Vec<usize>> {
+    for (member, span) in spans.enumerate() {
+        for &(_, page) in pages[span.first..].iter().take_while(|p| p.0 < span.end) {
+            by_page.entry(page).or_default().push(member);
+        }
+    }
+    by_page
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(
@@ -1373,37 +1466,24 @@ fn lay_out(
 ) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
-    // (The pages come in address order.)
-    let under = |from: usize, to: usize| {
-        let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
-    };
     struct One {
         address: usize,
+        span: PageSpan,
         desc: D3D12_RESOURCE_DESC,
         size: u64,
         alignment: u64,
         heap: usize,
     }
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
-        let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
-            any = true;
-        }
-        if !any {
-            continue;
-        }
+        let Some(span) = member_page_span(&pages, address, m.end) else { continue };
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
         } else {
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
                 continue;
             }
             // What it takes made castable, where the host says: no less
@@ -1414,7 +1494,7 @@ fn lay_out(
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One { address, span, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     // The figure [`crate::cardmem::share_pool_of`] goes by, for every run:
@@ -1431,6 +1511,9 @@ fn lay_out(
         tracing::info!("{said}: not shared, neither card budget nor live commit headroom triggered sharing");
         return Err(Why::Room);
     };
+    // Separate allocations need no page relation. In the shared case use
+    // the same snapshot and only the members that passed allocation checks.
+    let by_page = page_groups(&pages, ones.iter().map(|one| one.span), HashMap::new());
     let words_per_row = ones.len().div_ceil(SHARE_WORD_BITS);
     let share_bits = page_share_bits(ones.len(), by_page.values().map(Vec::as_slice));
     // Largest first, each at the lowest offset (0, or the end of one
@@ -1439,31 +1522,12 @@ fn lay_out(
     let mut order: Vec<usize> = (0..ones.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+    let mut placed: Vec<PackedHeap> = (0..heaps_n).map(|_| PackedHeap::default()).collect();
     let mut offsets = vec![0u64; ones.len()];
     for &i in &order {
         let one = &ones[i];
-        let there = &mut placed[one.heap];
         let share_row = &share_bits[i * words_per_row..(i + 1) * words_per_row];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| {
-                there.iter().all(|&(from, to, j)| {
-                    to <= at
-                        || from >= at + one.size
-                        || (share_row[j / SHARE_WORD_BITS] & (1u64 << (j % SHARE_WORD_BITS))) != 0
-                })
-            })
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
+        offsets[i] = placed[one.heap].place(i, one.size, one.alignment, share_row).ok_or(Why::NoHeap)?;
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
@@ -1473,10 +1537,10 @@ fn lay_out(
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+        let top = there.ranges.iter().map(|p| p.to).max().unwrap_or(0);
+        let alignment = there.ranges.iter().map(|p| ones[p.member].alignment).max().unwrap_or(PAGE as u64);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+            SizeInBytes: packed_heap_size(top, PAGE as u64, alignment).ok_or(Why::NoHeap)?,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
             Flags: flags[n],
@@ -1669,6 +1733,230 @@ mod page_share_bits_tests {
 }
 
 #[cfg(test)]
+mod packing_tests {
+    use super::{PackedHeap, SHARE_WORD_BITS, packed_heap_size, page_share_bits};
+
+    #[derive(Clone, Copy)]
+    struct Member {
+        size: u64,
+        alignment: u64,
+        heap: usize,
+    }
+
+    fn order(members: &[Member]) -> Vec<usize> {
+        let mut order: Vec<_> = (0..members.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(members[i].size), i));
+        order
+    }
+
+    /// The previous algorithm, on fixtures with bounded positive alignment
+    /// and no arithmetic overflow: enumerate every aligned end and test
+    /// every range already placed in its heap, in insertion order.
+    fn previous_offsets(members: &[Member], order: &[usize], bits: &[u64]) -> Vec<u64> {
+        let words = members.len().div_ceil(SHARE_WORD_BITS);
+        let mut placed = [Vec::<(u64, u64, usize)>::new(), Vec::new(), Vec::new()];
+        let mut ends = [vec![0u64], vec![0], vec![0]];
+        let mut offsets = vec![0; members.len()];
+        for &i in order {
+            let one = members[i];
+            let there = &mut placed[one.heap];
+            let share_row = &bits[i * words..(i + 1) * words];
+            let at = ends[one.heap].iter().map(|&end| end.next_multiple_of(one.alignment))
+                .find(|&at| there.iter().all(|&(from, to, j)| {
+                    to <= at || from >= at + one.size
+                        || share_row[j / SHARE_WORD_BITS] & (1 << (j % SHARE_WORD_BITS)) != 0
+                })).expect("the largest end always fits a bounded fixture");
+            offsets[i] = at;
+            there.push((at, at + one.size, i));
+            let end = at + one.size;
+            let ends = &mut ends[one.heap];
+            if let Err(spot) = ends.binary_search(&end) {
+                ends.insert(spot, end);
+            }
+        }
+        offsets
+    }
+
+    fn scan_offsets(members: &[Member], order: &[usize], bits: &[u64]) -> Vec<u64> {
+        let words = members.len().div_ceil(SHARE_WORD_BITS);
+        let mut heaps: [PackedHeap; 3] = std::array::from_fn(|_| PackedHeap::default());
+        let mut offsets = vec![0; members.len()];
+        for &i in order {
+            let one = members[i];
+            offsets[i] = heaps[one.heap].place(i, one.size, one.alignment, &bits[i * words..(i + 1) * words])
+                .expect("bounded layout");
+        }
+        offsets
+    }
+
+    fn compare(members: &[Member], groups: &[Vec<usize>]) {
+        let order = order(members);
+        let bits = page_share_bits(members.len(), groups.iter().map(Vec::as_slice));
+        let actual = scan_offsets(members, &order, &bits);
+        assert_eq!(actual, previous_offsets(members, &order, &bits));
+        // Independent safety oracle: directly inspect page membership for
+        // every intersecting pair (not the same bitset as the packer).
+        for i in 0..members.len() {
+            let a = members[i];
+            assert_eq!(actual[i] % a.alignment, 0, "alignment of {i}");
+            for j in 0..i {
+                let b = members[j];
+                if a.heap != b.heap || a.size == 0 || b.size == 0
+                    || actual[i] + a.size <= actual[j] || actual[j] + b.size <= actual[i] {
+                    continue;
+                }
+                assert!(groups.iter().any(|g| g.contains(&i) && g.contains(&j)),
+                        "unrelated members {i} and {j} overlap");
+            }
+        }
+    }
+
+    #[test]
+    fn first_fit_scan_finds_aligned_gaps_and_keeps_sharing_pairwise() {
+        let mut heap = PackedHeap::default();
+        assert_eq!(heap.place(0, 10, 8, &[0]), Some(0));
+        assert_eq!(heap.place(1, 4, 16, &[0]), Some(16));
+        assert_eq!(heap.place(2, 4, 4, &[0]), Some(12), "gap before the second member");
+        assert_eq!(heap.place(3, 10, 8, &[1]), Some(0), "sharing member 0, not 1 or 2");
+        assert_eq!(heap.place(4, 8, 8, &[0]), Some(24));
+        assert_eq!(heap.place(5, 0, 8, &[0]), Some(0));
+        // Sharing 3 via 0 is not a proof of directly sharing 0 as well.
+        assert_eq!(heap.place(6, 8, 8, &[1 << 3]), Some(32));
+        assert!(heap.ranges.windows(2).all(|p| p[0].from <= p[1].from));
+    }
+
+    #[test]
+    fn first_fit_scan_refuses_unrepresentable_offsets_without_mutation() {
+        let mut heap = PackedHeap::default();
+        assert_eq!(heap.place(0, u64::MAX - 1, 1, &[0]), Some(0));
+        let before = heap.ranges.clone();
+        assert_eq!(heap.place(1, 4, 4, &[0]), None, "aligned end overflow");
+        assert_eq!(heap.ranges, before);
+        assert_eq!(heap.place(1, 4, 1, &[0]), None, "candidate end overflow");
+        assert_eq!(heap.ranges, before);
+        assert_eq!(heap.place(1, 1, 0, &[0]), None);
+        assert_eq!(heap.ranges, before);
+        assert_eq!(heap.place(1, 4, 4, &[1]), Some(0), "valid compatible placement");
+    }
+
+    #[test]
+    fn first_fit_scan_handles_nested_compatible_and_incompatible_ranges() {
+        let mut heap = PackedHeap::default();
+        assert_eq!(heap.place(0, 32, 8, &[0]), Some(0));
+        assert_eq!(heap.place(1, 8, 4, &[1]), Some(0));
+        // Starts tie but ends are in descending order. Sharing the outer
+        // does not imply sharing the inner, which forces the start past 8.
+        assert_eq!(heap.place(2, 12, 4, &[1]), Some(8));
+        // Shares the outer and inner but not member 2; 20 rounds up to 24.
+        assert_eq!(heap.place(3, 14, 8, &[3]), Some(24));
+        // The largest incompatible end is 38, beyond the outer's end 32.
+        // Advancing at both conflicts gives the lowest 16-aligned gap, 48.
+        assert_eq!(heap.place(4, 4, 16, &[0]), Some(48));
+        assert_eq!(heap.ranges.iter().map(|p| p.to).collect::<Vec<_>>(), [32, 8, 20, 38, 52]);
+        assert_eq!(packed_heap_size(52, 16, 16), Some(64));
+    }
+
+    #[test]
+    fn packed_heap_rounding_refuses_overflow_at_either_stage() {
+        assert_eq!(packed_heap_size(0, 64, 256), Some(256));
+        assert_eq!(packed_heap_size(64, 64, 64), Some(64));
+        assert_eq!(packed_heap_size(65, 64, 128), Some(128));
+        assert_eq!(packed_heap_size(129, 64, 128), Some(256));
+        assert_eq!(packed_heap_size(u64::MAX - 127, 64, 128), Some(u64::MAX - 127));
+        assert_eq!(packed_heap_size(u64::MAX - 1, 64, 64), None, "page rounding overflows");
+        assert_eq!(packed_heap_size(u64::MAX - 63, 64, 128), None, "member alignment overflows");
+        assert_eq!(packed_heap_size(1, 0, 64), None);
+        assert_eq!(packed_heap_size(1, 64, 0), None);
+    }
+
+    #[test]
+    fn first_fit_scan_matches_endpoint_oracle_across_heaps_and_word_boundaries() {
+        let mut state = 0x725d_609a_41c8_ae91u64;
+        let random = |s: &mut u64| {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (*s >> 32) as usize
+        };
+        compare(&[], &[]);
+        for case in 0..96 {
+            let n = if case == 0 { 130 } else { random(&mut state) % 131 + 1 };
+            let members: Vec<_> = (0..n).map(|_| Member {
+                size: (random(&mut state) % 65) as u64,
+                alignment: 1 << (random(&mut state) % 6),
+                heap: random(&mut state) % 3,
+            }).collect();
+            let groups: Vec<Vec<usize>> = (0..n * 2).map(|_| {
+                let size = random(&mut state) % 8;
+                (0..size).map(|_| random(&mut state) % n).collect()
+            }).collect();
+            compare(&members, &groups);
+        }
+        // Dense and empty relations force the two opposite placement paths.
+        let members = vec![Member { size: 64, alignment: 64, heap: 0 }; 130];
+        compare(&members, &[]);
+        compare(&members, &[(0..130).collect()]);
+    }
+
+    /// Compare only placement, with identical already-prepared sharing
+    /// bits, largest-first order, same offsets and no D3D12 calls.
+    /// cargo test --locked --release -p larp-gpu --lib first_fit_scan_component_bench -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "component benchmark; run release on a quiet machine"]
+    fn first_fit_scan_component_bench() {
+        use std::{hint::black_box, time::Instant};
+        const PAIRS: usize = 7;
+        for n in [530usize, 644] {
+            for case in ["independent", "local-sharing", "all-sharing", "mixed-heaps-alignment"] {
+                let groups: Vec<Vec<usize>> = match case {
+                    "independent" => Vec::new(),
+                    "local-sharing" | "mixed-heaps-alignment" => (0..n).step_by(4).map(|start| (start..(start + 8).min(n)).collect()).collect(),
+                    _ => vec![(0..n).collect()],
+                };
+                let members = if case == "mixed-heaps-alignment" {
+                    (0..n).map(|i| {
+                        let alignment = [64 * 1024u64, 128 * 1024, 4 * 1024 * 1024][i % 3];
+                        Member { size: alignment * (1 + (i % 7) as u64), alignment, heap: (i / 3) % 3 }
+                    }).collect()
+                } else {
+                    vec![Member { size: 64 * 1024, alignment: 64 * 1024, heap: 0 }; n]
+                };
+                let order = order(&members);
+                let bits = page_share_bits(n, groups.iter().map(Vec::as_slice));
+                let expected = previous_offsets(&members, &order, &bits);
+                let old = || {
+                    let start = Instant::now();
+                    let offsets = previous_offsets(black_box(&members), black_box(&order), black_box(&bits));
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    assert_eq!(offsets, expected);
+                    ms
+                };
+                let new = || {
+                    let start = Instant::now();
+                    let offsets = scan_offsets(black_box(&members), black_box(&order), black_box(&bits));
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    assert_eq!(offsets, expected);
+                    ms
+                };
+                let mut old_ms = [0.0; PAIRS];
+                let mut new_ms = [0.0; PAIRS];
+                for i in 0..PAIRS {
+                    if i % 2 == 0 {
+                        (old_ms[i], new_ms[i]) = (old(), new());
+                    } else {
+                        new_ms[i] = new();
+                        old_ms[i] = old();
+                    }
+                }
+                old_ms.sort_by(f64::total_cmp);
+                new_ms.sort_by(f64::total_cmp);
+                println!("{n} {case}: layout ms old {:.3} [{:.3}..{:.3}] new {:.3} [{:.3}..{:.3}], exact offsets",
+                    old_ms[PAIRS / 2], old_ms[0], old_ms[PAIRS - 1],
+                    new_ms[PAIRS / 2], new_ms[0], new_ms[PAIRS - 1]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod page_share_bits_bench {
     use super::{SHARE_WORD_BITS, page_share_bits};
 
@@ -1717,6 +2005,149 @@ mod page_share_bits_bench {
                 groups.len(),
                 bool_elapsed.as_secs_f64() / bit_elapsed.as_secs_f64(),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod lazy_page_tests {
+    use super::{member_page_span, page_groups, page_share_bits, PAGE};
+    use std::{collections::{HashMap, hash_map::RandomState}, hint::black_box, time::Instant};
+
+    type Page = (usize, [usize; 2]);
+    type Groups = HashMap<[usize; 2], Vec<usize>>;
+    type Candidate = (usize, usize, bool);
+
+    // Prior eager behavior, with allocation information validity injected.
+    fn eager(pages: &[Page], candidates: &[Candidate], share: bool, hash: RandomState) -> (Vec<usize>, Groups) {
+        let mut accepted = Vec::new();
+        let mut groups = HashMap::with_hasher(hash);
+        for (i, &(from, to, valid)) in candidates.iter().enumerate() {
+            let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
+            let mut any = false;
+            for &(_, page) in pages[first..].iter().take_while(|p| p.0 < to) {
+                groups.entry(page).or_insert_with(Vec::new).push(accepted.len());
+                any = true;
+            }
+            if !any { continue; }
+            if !valid {
+                groups.values_mut().for_each(|v| v.retain(|&j| j != accepted.len()));
+                continue;
+            }
+            accepted.push(i);
+        }
+        if !share { groups = HashMap::with_hasher(groups.hasher().clone()); }
+        (accepted, groups)
+    }
+
+    fn lazy(pages: &[Page], candidates: &[Candidate], share: bool, hash: RandomState) -> (Vec<usize>, Groups) {
+        let ones: Vec<_> = candidates.iter().enumerate().filter_map(|(i, &(from, to, valid))| {
+            let span = member_page_span(pages, from, to)?;
+            valid.then_some((i, span))
+        }).collect();
+        let groups = if share {
+            page_groups(pages, ones.iter().map(|one| one.1), HashMap::with_hasher(hash))
+        } else {
+            HashMap::with_hasher(hash)
+        };
+        (ones.iter().map(|one| one.0).collect(), groups)
+    }
+
+    fn compare(pages: &[Page], members: &[Candidate]) {
+        let hash = RandomState::new();
+        for share in [false, true] {
+            let (old_members, mut old) = eager(pages, members, share, hash.clone());
+            let (members, new) = lazy(pages, members, share, hash.clone());
+            assert_eq!(old_members, members);
+            assert_eq!(
+                page_share_bits(members.len(), old.values().map(Vec::as_slice)),
+                page_share_bits(members.len(), new.values().map(Vec::as_slice)),
+            );
+            old.retain(|_, group| !group.is_empty());
+            assert_eq!(old, new);
+        }
+    }
+
+    #[test]
+    fn page_groups_keep_accepted_indices_across_holes_and_invalid_allocations() {
+        let pages = [(0,[1,5]),(PAGE,[2,6]),(3*PAGE,[1,5]),(4*PAGE,[7,3]),(5*PAGE,[1,5])];
+        let members = [
+            (3,PAGE,true),
+            (PAGE,4*PAGE,false),
+            (2*PAGE,3*PAGE,true), // absent mapping
+            (3*PAGE+1,6*PAGE,true), // same physical page twice
+            (4*PAGE,5*PAGE,false), // removes provisional index
+            (5*PAGE,6*PAGE,true), // reuses index, not rejected member's pages
+        ];
+        compare(&pages, &members);
+        let (ones, groups) = lazy(&pages, &members, true, RandomState::new());
+        assert_eq!(ones, [0,3,5]);
+        assert_eq!(groups.get(&[1,5]).unwrap(), &[0,1,1,2]);
+        assert_eq!(groups.get(&[7,3]).unwrap(), &[1]);
+        assert!(!groups.contains_key(&[2,6]));
+        compare(&[], &members);
+        compare(&pages, &[]);
+        compare(&pages, &[(0,PAGE,false)]);
+        assert!(lazy(&pages, &members, false, RandomState::new()).1.is_empty());
+    }
+
+    #[test]
+    fn page_groups_match_eager_seeded_fixture() {
+        let mut state = 12345678u32;
+        let mut rand = |n: usize| { state = state.wrapping_mul(1664525).wrapping_add(1013904223); state as usize % n };
+        for _ in 0..1000 {
+            let mut pages = Vec::new();
+            for i in 0..64 {
+                if rand(10) > 2 { pages.push((i*PAGE, [rand(10),rand(16)])); }
+            }
+            let mut members = Vec::new();
+            let mut a = 0;
+            for _ in 0..48 {
+                a += 1 + rand(PAGE*2);
+                members.push((a, a + rand(PAGE*5), rand(7) > 1));
+            }
+            compare(&pages, &members);
+        }
+    }
+
+    #[test]
+    #[ignore = "component benchmark; run optimized on a quiet machine"]
+    fn lazy_page_groups_component_bench() {
+        // Same immutable snapshot and hash seed. No device/allocator or
+        // physical memory measurement. Include short and heavily aliased
+        // shared groups, plus invalid allocations that formerly scanned all keys.
+        for (label, pages_n, pages_per, keys, reject_every, share) in [
+            ("room",5760,12,5760,0,false),
+            ("shared-unique",5760,12,5760,0,true),
+            ("shared-rejected",5760,12,5760,4,true),
+            ("shared-dense",5760,12,24,0,true),
+            ("shared-single-page",480,1,480,0,true),
+        ] {
+            let pages: Vec<_> = (0..pages_n).map(|i|(i*PAGE,[i%keys,0])).collect();
+            let members: Vec<_> = (0..pages_n/pages_per).map(|i|
+                (i*pages_per*PAGE,(i+1)*pages_per*PAGE,reject_every==0 || i%reject_every != reject_every-1)
+            ).collect();
+            compare(&pages,&members);
+            let hash = RandomState::new();
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for pair in 0..9 {
+                for lazy_path in [pair%2!=0,pair%2==0] {
+                    let start = Instant::now();
+                    let out = if lazy_path {
+                        lazy(black_box(&pages), black_box(&members), share, hash.clone())
+                    } else {
+                        eager(black_box(&pages), black_box(&members), share, hash.clone())
+                    };
+                    black_box(out); // include deallocation in measured work
+                    let ns = start.elapsed().as_nanos();
+                    if lazy_path { new.push(ns); } else { old.push(ns); }
+                }
+            }
+            old.sort_unstable(); new.sort_unstable();
+            println!("{label}: eager {:.3} [{:.3}..{:.3}] ms lazy {:.3} [{:.3}..{:.3}] ms",
+                     old[4] as f64/1e6,old[0] as f64/1e6,old[8] as f64/1e6,
+                     new[4] as f64/1e6,new[0] as f64/1e6,new[8] as f64/1e6);
         }
     }
 }

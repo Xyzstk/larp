@@ -2209,6 +2209,27 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Non-pooled retirements remain credited until both their submission and
+/// grace frames have passed. Adjacent drops with the same two expiry keys
+/// can share a record, without changing deferred texture ownership or
+/// per-drop accounting. Saturating byte addition gives the same result
+/// when subtracting credits from any u64 deficit.
+fn push_going(going: &mut VecDeque<(u64, u64, u64)>, started: u64, at: u64, bytes: u64) {
+    if let Some(last) = going.back_mut().filter(|last| last.0 == started && last.1 == at) {
+        last.2 = last.2.saturating_add(bytes);
+    } else {
+        going.push_back((started, at, bytes));
+    }
+}
+
+fn expire_going(going: &mut VecDeque<(u64, u64, u64)>, finished: u64, frame: u64) {
+    going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+}
+
+fn credit_going(going: &VecDeque<(u64, u64, u64)>, asked: u64) -> u64 {
+    going.iter().fold(asked, |left, g| left.saturating_sub(g.2))
+}
+
 mod maintenance;
 
 /// The operations the mip store needs from a hosted texture. Monomorphized
@@ -2256,10 +2277,15 @@ struct Stored<T = Arc<Hosted>> {
     hashes: Option<Arc<Hashes>>,
 }
 
+/// The first few variants of one source fit in its index entry without
+/// allocating under MIPS. Larger sets spill to the existing vector path.
+const CONTENT_LEVELS_INLINE: usize = 4;
+type ContentLevels = smallvec::SmallVec<[u32; CONTENT_LEVELS_INLINE]>;
+
 /// First mip levels present in [`Store`], indexed by source `(path, index)`.
 /// Lookups scan only the few mip variants retained for that source texture.
 #[derive(Default)]
-struct ContentIndex(HashMap<(u32, u32), Vec<u32>>);
+struct ContentIndex(HashMap<(u32, u32), ContentLevels>);
 
 impl ContentIndex {
     fn insert(&mut self, name: Name) {
@@ -2271,7 +2297,7 @@ impl ContentIndex {
 
     fn remove(&mut self, name: Name) {
         if let Some(levels) = self.0.get_mut(&(name.path, name.index)) {
-            levels.retain(|&f| f != name.first);
+            levels.retain(|f| *f != name.first);
             if levels.is_empty() {
                 self.0.remove(&(name.path, name.index));
             }
@@ -2283,7 +2309,7 @@ impl ContentIndex {
         self.0
             .get(&(name.path, name.index))
             .into_iter()
-            .flatten()
+            .flat_map(|levels| levels.iter())
             .copied()
             .filter(move |&f| f < name.first)
     }
@@ -2398,7 +2424,8 @@ impl<T: StoreTexture> Store<T> {
         let key = (name.path, name.index);
         let mut empty = false;
         if let Some(levels) = self.by_content.0.get_mut(&key) {
-            levels.retain(|&first| {
+            levels.retain(|level| {
+                let first = *level;
                 if first <= name.first {
                     return true;
                 }
@@ -2415,7 +2442,7 @@ impl<T: StoreTexture> Store<T> {
                     self.kept.remove(&removed.since);
                     self.kept_bytes = self.kept_bytes.saturating_sub(removed.bytes);
                     if !removed.hosted.leaving() {
-                        self.going.push_back((crate::host::started(), frame, removed.bytes));
+                        push_going(&mut self.going, crate::host::started(), frame, removed.bytes);
                     }
                     self.deferred.push(removed.hosted);
                     add(COARSER_RETIRED, 1);
@@ -2523,7 +2550,7 @@ impl<T: StoreTexture> Store<T> {
         if self.short_of_room(bytes) && self.has_usable_finer(name, &key) {
             if let Some(removed) = self.remove_entry(name) {
                 if !removed.hosted.leaving() {
-                    self.going.push_back((crate::host::started(), frame, bytes));
+                    push_going(&mut self.going, crate::host::started(), frame, bytes);
                 }
                 self.deferred.push(removed.hosted);
                 add(COARSER_RETIRED, 1);
@@ -2625,7 +2652,7 @@ impl<T: StoreTexture> Store<T> {
         // With a zero ceiling every release adds a drop and leaves kept empty.
         if !self.going.is_empty() {
             let finished = finished();
-            self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+            expire_going(&mut self.going, finished, frame);
         }
         let had_kept = !self.kept.is_empty();
         if had_kept {
@@ -2647,7 +2674,7 @@ impl<T: StoreTexture> Store<T> {
         // Snapshot before the block pass. Each new drop is credited once
         // here, even if its whole heap disappears before the next DXGI look.
         let [heaps, taken] = heap_bytes().unwrap_or_default();
-        let asked = self.going.iter().fold(asked, |left, g| left.saturating_sub(g.2));
+        let asked = credit_going(&self.going, asked);
         let dropped = self.compact(frame, f);
         let free = heaps.saturating_sub(taken).saturating_add(dropped);
         self.trim_for_pressure(Room { free, asked }, drop_oldest);
@@ -2701,7 +2728,7 @@ impl<T: StoreTexture> Store<T> {
         let s = self.remove_entry(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         if !s.hosted.leaving() {
-            self.going.push_back((crate::host::started(), frame, s.bytes));
+            push_going(&mut self.going, crate::host::started(), frame, s.bytes);
         }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -3005,7 +3032,7 @@ mod kept_cap_tests {
     fn drop_bytes(store: &mut Store, frame: u64, bytes: u64) -> Option<u64> {
         store.kept.pop_first()?;
         store.kept_bytes -= bytes;
-        store.going.push_back((frame, frame, bytes));
+        super::push_going(&mut store.going, frame, frame, bytes);
         Some(bytes)
     }
 
@@ -3192,9 +3219,11 @@ mod kept_cap_tests {
             worker_release(&mut store, frame, 1);
             assert_eq!((store.going.len(), store.kept_bytes), (1, 0), "heaps: {heaps:?}");
             worker_release(&mut store, frame, 2);
-            assert_eq!((store.going.len(), store.kept_bytes), (2, 0), "heaps: {heaps:?}");
+            assert_eq!((store.going.len(), store.kept_bytes), (1, 0), "heaps: {heaps:?}");
+            assert_eq!(store.going.back(), Some(&(frame, frame, 1024 * MIB)));
             worker_release(&mut store, frame, 3);
-            assert_eq!((store.going.len(), store.kept_bytes), (2, 512 * MIB), "heaps: {heaps:?}");
+            assert_eq!((store.going.len(), store.kept_bytes), (1, 512 * MIB), "heaps: {heaps:?}");
+            assert_eq!(store.going.back(), Some(&(frame, frame, 1024 * MIB)));
             assert_eq!(heap_queries, 1);
         }
     }
@@ -3903,13 +3932,17 @@ mod kept_pressure_tests {
         let going = |mips: &Mutex<Option<Mips>>| {
             with_store(mips, |s| s.going.iter().map(|g| (g.1, g.2)).collect::<Vec<_>>())
         };
-        assert_eq!(going(&mips), [(FRAME, 80 * MIB); 2]);
+        let gone = going(&mips);
+        assert!(gone.iter().all(|&(at, _)| at == FRAME));
+        assert_eq!(gone.iter().map(|g| g.1).sum::<u64>(), 160 * MIB);
 
         // Critical: nothing kept; the shown texture is not the kept side's.
         trim_kept_in(&mips, Critical, FRAME);
         assert_eq!(with_store(&mips, |s| (s.limit, s.kept_bytes, s.kept.len())), (0, 0, 0));
         assert_eq!(names(&mips), [SHOWN]);
-        assert_eq!(going(&mips).len(), 4);
+        let gone = going(&mips);
+        assert!(gone.iter().all(|&(at, _)| at == FRAME));
+        assert_eq!(gone.iter().map(|g| g.1).sum::<u64>(), 320 * MIB);
     }
 
     #[test]
@@ -6751,7 +6784,7 @@ mod store_content_tests {
                 .0
                 .iter()
                 .map(|(&source, levels)| {
-                    let mut levels = levels.clone();
+                    let mut levels = levels.to_vec();
                     levels.sort_unstable();
                     (source, levels)
                 })
@@ -6789,12 +6822,352 @@ mod store_content_tests {
 
         assert!(index.has_finer(coarse));
         assert!(!index.has_finer(fine));
-        assert_eq!(index.0.get(&(3, 7)).unwrap(), &[6, 2]);
+        assert_eq!(index.0.get(&(3, 7)).unwrap().as_slice(), &[6, 2]);
 
         index.remove(fine);
         assert!(!index.has_finer(coarse));
         index.remove(coarse);
         assert!(!index.0.contains_key(&(3, 7)));
+    }
+
+    #[test]
+    fn content_index_inline_boundary_and_spill_preserve_order_and_duplicates() {
+        let mut index = ContentIndex::default();
+        for first in [6, 2, 9, 0] {
+            index.insert(name(3, 7, first));
+        }
+        let source = (3, 7);
+        let levels = &index.0[&source];
+        assert!(!levels.spilled());
+        assert_eq!(levels.as_slice(), &[6, 2, 9, 0]);
+        index.insert(name(3, 7, 2));
+        assert!(!index.0[&source].spilled(), "duplicate must not spill");
+        index.insert(name(3, 8, 1));
+        index.insert(name(3, 7, 5));
+        assert!(index.0[&source].spilled());
+        assert_eq!(index.0[&source].as_slice(), &[6, 2, 9, 0, 5]);
+        assert_eq!(index.finer(name(3, 7, 6)).collect::<Vec<_>>(), [2, 0, 5]);
+        assert_eq!(index.finer(name(3, 8, 6)).collect::<Vec<_>>(), [1]);
+        index.remove(name(3, 7, 9));
+        index.remove(name(3, 7, 9));
+        index.remove(name(3, 7, 0));
+        index.insert(name(3, 7, 8));
+        assert_eq!(index.0[&source].as_slice(), &[6, 2, 5, 8]);
+        for first in [5, 6, 2, 8] {
+            index.remove(name(3, 7, first));
+        }
+        assert!(!index.0.contains_key(&source));
+        assert_eq!(index.0[&(3, 8)].as_slice(), &[1]);
+    }
+
+    #[test]
+    fn spilling_the_content_index_does_not_change_pressure_retirement() {
+        let mut store = roomy();
+        let texture = FakeTexture::made(64);
+        let live = FakeTexture::made(96);
+        let another_description = FakeTexture::made(80);
+        let other_source = FakeTexture::made(96);
+        for first in [8, 6, 9, 7, 5] {
+            keep(&mut store, name(3, 7, first), &texture, 10);
+        }
+        assert!(store.by_content.0[&(3, 7)].spilled());
+        enter(&mut store, name(3, 7, 10), &live, 10);
+        enter_with_key(&mut store, name(3, 7, 11), [1; 14], &another_description, 10);
+        release(&mut store, name(3, 7, 11), &another_description, 10);
+        keep(&mut store, name(3, 8, 12), &other_source, 10);
+        assert_eq!(store.kept_bytes, 5 * 64 + 80 + 96);
+        store.limit = 0;
+        enter(&mut store, name(3, 7, 2), &FakeTexture::made(128), 11);
+        assert_eq!(store.by_content.0[&(3, 7)].as_slice(), &[10, 11, 2]);
+        assert_eq!(store.by_content.0[&(3, 8)].as_slice(), &[12]);
+        assert_eq!(store.kept_bytes, 80 + 96);
+        assert_eq!(store.deferred.len(), 5);
+        assert!(store.going.iter().all(|g| g.1 == 11));
+        assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), 5 * 64);
+        assert_consistent(&store);
+    }
+
+    /// Compare the previous vector index against production operations and
+    /// requested retained capacity on one, four and eight variants per source.
+    /// cargo test --locked --release -p larp-gpu --lib content_index_inline_component_bench -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "component benchmark; run release on a quiet machine"]
+    fn content_index_inline_component_bench() {
+        use std::{collections::hash_map::RandomState, hint::black_box, time::Instant};
+        const SOURCES: usize = 4096;
+        const REPEATS: usize = 12;
+        const PAIRS: usize = 9;
+        const LEVEL_ORDER: [u32; 8] = [7, 3, 6, 0, 9, 2, 8, 1];
+        let hasher = RandomState::new();
+
+        fn old_cycle(
+            index: &mut HashMap<(u32, u32), Vec<u32>>,
+            names: &[Name],
+            probes: &[Name],
+        ) -> usize {
+            for n in names {
+                let levels = index.entry((n.path, n.index)).or_default();
+                if !levels.contains(&n.first) {
+                    levels.push(n.first);
+                }
+            }
+            let found = probes.iter().map(|n| index.get(&(n.path, n.index)).into_iter().flatten()
+                .filter(|&&first| first < n.first).count()).sum();
+            for n in names.iter().rev() {
+                let key = (n.path, n.index);
+                if let Some(levels) = index.get_mut(&key) {
+                    levels.retain(|&f| f != n.first);
+                    if levels.is_empty() {
+                        index.remove(&key);
+                    }
+                }
+            }
+            found
+        }
+        fn new_cycle(index: &mut ContentIndex, names: &[Name], probes: &[Name]) -> usize {
+            for &n in names {
+                index.insert(n);
+            }
+            let found = probes.iter().map(|&n| index.finer(n).count()).sum();
+            for &n in names.iter().rev() {
+                index.remove(n);
+            }
+            found
+        }
+
+        println!("index entry value bytes: Vec={} inline={}", std::mem::size_of::<Vec<u32>>(),
+                 std::mem::size_of::<ContentLevels>());
+        for variants in [1, 4, 8] {
+            let names: Vec<_> = (0..SOURCES as u32).flat_map(|source| {
+                LEVEL_ORDER[..variants].iter().copied()
+                    .chain([7]).map(move |first| name(3, source, first))
+            }).collect();
+            let probes: Vec<_> = (0..SOURCES as u32).map(|source| name(3, source, 8)).collect();
+            let old = || -> (f64, usize) {
+                let mut index = HashMap::with_capacity_and_hasher(SOURCES, hasher.clone());
+                let start = Instant::now();
+                let mut checksum = 0;
+                for _ in 0..REPEATS {
+                    checksum += black_box(old_cycle(&mut index, black_box(&names), black_box(&probes)));
+                }
+                let ns = start.elapsed().as_nanos() as f64 / (REPEATS * SOURCES) as f64;
+                assert!(index.is_empty());
+                (ns, checksum)
+            };
+            let new = || -> (f64, usize) {
+                let mut index = ContentIndex(HashMap::with_capacity_and_hasher(SOURCES, hasher.clone()));
+                let start = Instant::now();
+                let mut checksum = 0;
+                for _ in 0..REPEATS {
+                    checksum += black_box(new_cycle(&mut index, black_box(&names), black_box(&probes)));
+                }
+                let ns = start.elapsed().as_nanos() as f64 / (REPEATS * SOURCES) as f64;
+                assert!(index.0.is_empty());
+                (ns, checksum)
+            };
+            let mut retained_old = HashMap::<_, Vec<u32>>::new();
+            let mut retained_new = ContentIndex::default();
+            for &n in &names {
+                let levels = retained_old.entry((n.path, n.index)).or_default();
+                if !levels.contains(&n.first) {
+                    levels.push(n.first);
+                }
+                retained_new.insert(n);
+            }
+            let old_requests: usize = retained_old.values().map(|v| v.capacity() * std::mem::size_of::<u32>()).sum();
+            let new_requests: usize = retained_new.0.values().filter(|v| v.spilled())
+                .map(|v| v.capacity() * std::mem::size_of::<u32>()).sum();
+            println!("{variants} variants: {SOURCES} sources, old per-source heap buffers={}, new={}, retained heap capacity bytes {old_requests} -> {new_requests}",
+                retained_old.len(), retained_new.0.values().filter(|v| v.spilled()).count());
+            drop(retained_old);
+            drop(retained_new);
+            let expected = LEVEL_ORDER[..variants].iter().filter(|&&f| f < 8).count()
+                * SOURCES * REPEATS;
+            let mut old_ns = [0.0; PAIRS];
+            let mut new_ns = [0.0; PAIRS];
+            for i in 0..PAIRS {
+                let (a, b) = if i % 2 == 0 { (old(), new()) } else {
+                    let b = new();
+                    (old(), b)
+                };
+                assert_eq!((a.1, b.1), (expected, expected));
+                old_ns[i] = a.0;
+                new_ns[i] = b.0;
+            }
+            old_ns.sort_by(f64::total_cmp);
+            new_ns.sort_by(f64::total_cmp);
+            println!("{variants} variants: ns/source cycle old median {:.2} [{:.2}..{:.2}], new median {:.2} [{:.2}..{:.2}]",
+                old_ns[PAIRS / 2], old_ns[0], old_ns[PAIRS - 1],
+                new_ns[PAIRS / 2], new_ns[0], new_ns[PAIRS - 1]);
+        }
+    }
+
+    /// Retained source index with 95% successful reads, 5% individual
+    /// insert/remove operations. Every mutating source goes from one
+    /// variant through the fifth (heap spill) and back to one, without
+    /// deleting its index entry. Most sources have one to four stable levels.
+    /// cargo test --locked --release -p larp-gpu --lib content_index_retained_churn_bench -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "component A/B; run release on a quiet machine"]
+    fn content_index_retained_churn_bench() {
+        use std::{collections::hash_map::RandomState, hint::black_box, time::Instant};
+        const SOURCES: usize = 4096;
+        const MUTATING: usize = 256;
+        const CYCLES: usize = 4;
+        const READS_PER_UPDATE: usize = 19;
+        const PAIRS: usize = 7;
+
+        #[derive(Clone, Copy)]
+        enum Op {
+            Read(Name),
+            Insert(Name),
+            Remove(Name),
+        }
+
+        // Every source remains present. Update the independent expected
+        // number of levels as the deterministic workload is generated.
+        let initial_count = |source: usize| if source < MUTATING { 1 } else { 1 + source % 4 };
+        let initial: Vec<_> = (0..SOURCES).map(initial_count).collect();
+        let initial_levels: Vec<_> = (0..SOURCES).flat_map(|source| {
+            (0..initial_count(source) as u32).map(move |first| name(3, source as u32, first))
+        }).collect();
+
+        let mut counts = initial.clone();
+        let mut expected = 0usize;
+        let mut ops = Vec::new();
+        for update in 0..MUTATING * 8 * CYCLES {
+            let source = update % MUTATING;
+            let phase = (update / MUTATING) % 8;
+            if phase < 4 {
+                ops.push(Op::Insert(name(3, source as u32, (phase + 1) as u32)));
+                counts[source] += 1;
+            } else {
+                ops.push(Op::Remove(name(3, source as u32, (8 - phase) as u32)));
+                counts[source] -= 1;
+            }
+            for read in 0..READS_PER_UPDATE {
+                let source = (update * READS_PER_UPDATE * 113 + read * 113) % SOURCES;
+                // All existing levels are finer than 10.
+                ops.push(Op::Read(name(3, source as u32, 10)));
+                expected += counts[source];
+            }
+        }
+        assert_eq!(counts, initial);
+        assert_eq!(expected, 393_984, "independent fixture checksum");
+        assert_eq!(ops.len(), MUTATING * 8 * CYCLES * (READS_PER_UPDATE + 1));
+
+        fn old_op(index: &mut HashMap<(u32, u32), Vec<u32>>, op: Op) -> usize {
+            match op {
+                Op::Read(n) => index.get(&(n.path, n.index)).into_iter().flatten()
+                    .filter(|&&first| first < n.first).count(),
+                Op::Insert(n) => {
+                    let levels = index.entry((n.path, n.index)).or_default();
+                    if !levels.contains(&n.first) {
+                        levels.push(n.first);
+                    }
+                    0
+                }
+                Op::Remove(n) => {
+                    let key = (n.path, n.index);
+                    if let Some(levels) = index.get_mut(&key) {
+                        levels.retain(|&first| first != n.first);
+                        if levels.is_empty() {
+                            index.remove(&key);
+                        }
+                    }
+                    0
+                }
+            }
+        }
+        fn new_op(index: &mut ContentIndex, op: Op) -> usize {
+            match op {
+                Op::Read(n) => index.finer(n).count(),
+                Op::Insert(n) => { index.insert(n); 0 }
+                Op::Remove(n) => { index.remove(n); 0 }
+            }
+        }
+
+        #[derive(Debug)]
+        struct Storage {
+            source_capacity: usize,
+            /// Capacity times the key/value payload size, not actual
+            /// hash-table bucket allocation or process RSS.
+            bucket_payload_bytes: usize,
+            heap_buffers: usize,
+            heap_capacity_bytes: usize,
+        }
+        let old_storage = |index: &HashMap<(u32, u32), Vec<u32>>| Storage {
+            source_capacity: index.capacity(),
+            bucket_payload_bytes: index.capacity() * std::mem::size_of::<((u32, u32), Vec<u32>)>(),
+            heap_buffers: index.values().filter(|v| v.capacity() > 0).count(),
+            heap_capacity_bytes: index.values().map(|v| v.capacity() * std::mem::size_of::<u32>()).sum(),
+        };
+        let new_storage = |index: &ContentIndex| Storage {
+            source_capacity: index.0.capacity(),
+            bucket_payload_bytes: index.0.capacity() * std::mem::size_of::<((u32, u32), ContentLevels)>(),
+            heap_buffers: index.0.values().filter(|v| v.spilled()).count(),
+            heap_capacity_bytes: index.0.values().filter(|v| v.spilled())
+                .map(|v| v.capacity() * std::mem::size_of::<u32>()).sum(),
+        };
+        fn show(label: &str, before: Storage, after: Storage) {
+            println!("{label}: usable map slots {} -> {}; slot payload model {} -> {} B; allocated level buffers {} -> {}; retained level capacity {} -> {} B",
+                before.source_capacity, after.source_capacity,
+                before.bucket_payload_bytes, after.bucket_payload_bytes,
+                before.heap_buffers, after.heap_buffers,
+                before.heap_capacity_bytes, after.heap_capacity_bytes);
+        }
+        let hasher = RandomState::new();
+        let old = |report| -> f64 {
+            let mut index = HashMap::with_capacity_and_hasher(SOURCES, hasher.clone());
+            for &n in &initial_levels {
+                old_op(&mut index, Op::Insert(n));
+            }
+            let before = old_storage(&index);
+            let start = Instant::now();
+            let checksum: usize = black_box(&ops).iter().copied().map(|op| old_op(&mut index, op)).sum();
+            let ns = start.elapsed().as_nanos() as f64 / ops.len() as f64;
+            assert_eq!(checksum, expected);
+            assert_eq!(index.len(), SOURCES);
+            for (source, &count) in initial.iter().enumerate() {
+                let levels = &index[&(3, source as u32)];
+                assert!(levels.iter().copied().eq(0..count as u32));
+            }
+            if report { show("vector", before, old_storage(&index)); }
+            ns
+        };
+        let new = |report| -> f64 {
+            let mut index = ContentIndex(HashMap::with_capacity_and_hasher(SOURCES, hasher.clone()));
+            for &n in &initial_levels {
+                new_op(&mut index, Op::Insert(n));
+            }
+            let before = new_storage(&index);
+            let start = Instant::now();
+            let checksum: usize = black_box(&ops).iter().copied().map(|op| new_op(&mut index, op)).sum();
+            let ns = start.elapsed().as_nanos() as f64 / ops.len() as f64;
+            assert_eq!(checksum, expected);
+            assert_eq!(index.0.len(), SOURCES);
+            for (source, &count) in initial.iter().enumerate() {
+                let levels = &index.0[&(3, source as u32)];
+                assert!(levels.iter().copied().eq(0..count as u32));
+            }
+            if report { show("inline", before, new_storage(&index)); }
+            ns
+        };
+        let mut old_ns = [0.0; PAIRS];
+        let mut new_ns = [0.0; PAIRS];
+        for i in 0..PAIRS {
+            if i % 2 == 0 {
+                (old_ns[i], new_ns[i]) = (old(i == 0), new(i == 0));
+            } else {
+                new_ns[i] = new(false);
+                old_ns[i] = old(false);
+            }
+        }
+        old_ns.sort_by(f64::total_cmp);
+        new_ns.sort_by(f64::total_cmp);
+        println!("{SOURCES} retained sources, {} operations, checksum {expected}, ns/op old {:.2} [{:.2}..{:.2}] new {:.2} [{:.2}..{:.2}]",
+            ops.len(), old_ns[PAIRS / 2], old_ns[0], old_ns[PAIRS - 1],
+            new_ns[PAIRS / 2], new_ns[0], new_ns[PAIRS - 1]);
     }
 
     #[test]
@@ -6878,7 +7251,7 @@ mod store_content_tests {
         assert_eq!(store.kept_bytes, 0);
         assert_eq!(store.deferred.len(), 1);
         assert!(store.deferred[0].same(&old_texture));
-        assert_eq!(store.by_content.0.get(&(3, 7)).unwrap(), &[6]);
+        assert_eq!(store.by_content.0.get(&(3, 7)).unwrap().as_slice(), &[6]);
         assert!(store.by_name.get(&texture_name).unwrap().hosted.same(&new_texture));
     }
 
@@ -7025,7 +7398,7 @@ mod store_content_tests {
         assert_eq!(store.kept.len(), 1);
         release(&mut store, fine, &found, 12);
         assert_eq!(store.kept.len(), 2);
-        assert_eq!(store.by_content.0.get(&(3, 7)).map(Vec::len), Some(2));
+        assert_eq!(store.by_content.0.get(&(3, 7)).map(|levels| levels.len()), Some(2));
 
         // Short of room: kept again, and the coarser sibling makes way.
         let mut store = roomy();
@@ -7035,7 +7408,7 @@ mod store_content_tests {
         store.limit = 0;
         release(&mut store, fine, &found, 22);
         assert!(!store.by_name.contains_key(&coarse));
-        assert_eq!(store.by_content.0.get(&(3, 7)).unwrap(), &[2]);
+        assert_eq!(store.by_content.0.get(&(3, 7)).unwrap().as_slice(), &[2]);
     }
 
     /// A seeded mix of enters, releases, finds and drops (the oldest, as a
@@ -7142,7 +7515,7 @@ mod store_content_tests {
                 store.kept.remove(&removed.since);
                 store.kept_bytes = store.kept_bytes.saturating_sub(removed.bytes);
                 if !removed.hosted.leaving() {
-                    store.going.push_back((crate::host::started(), frame, removed.bytes));
+                    super::push_going(&mut store.going, crate::host::started(), frame, removed.bytes);
                 }
                 store.deferred.push(removed.hosted);
                 add(SUPERSEDED, 1);
@@ -7177,7 +7550,7 @@ mod store_content_tests {
             assert_eq!(store.kept_bytes, u64::from(UNRELATED));
             assert_eq!(store.by_name.len(), UNRELATED as usize);
             assert_eq!(store.deferred.len(), VARIANTS as usize);
-            assert_eq!(store.going.len(), VARIANTS as usize);
+            assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), u64::from(VARIANTS));
             assert!(!store.by_content.0.contains_key(&(1, 0)));
 
             let mut store = seed_store(UNRELATED, VARIANTS);
@@ -7187,7 +7560,7 @@ mod store_content_tests {
             assert_eq!(store.kept_bytes, u64::from(UNRELATED));
             assert_eq!(store.by_name.len(), UNRELATED as usize);
             assert_eq!(store.deferred.len(), VARIANTS as usize);
-            assert_eq!(store.going.len(), VARIANTS as usize);
+            assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), u64::from(VARIANTS));
             assert!(!store.by_content.0.contains_key(&(1, 0)));
         }
 
@@ -7199,4 +7572,127 @@ mod store_content_tests {
         );
     }
 
+}
+
+#[cfg(test)]
+mod going_credit_tests {
+    use super::{credit_going, expire_going, push_going, GOING_FRAMES};
+    use std::{collections::{BTreeMap, VecDeque}, hint::black_box, time::Instant};
+
+    type Credits = VecDeque<(u64, u64, u64)>;
+
+    fn total_by_expiry(q: &Credits) -> BTreeMap<(u64, u64), u64> {
+        let mut totals: BTreeMap<_, u64> = BTreeMap::new();
+        for &(submitted, at, bytes) in q {
+            let value = totals.entry((submitted, at)).or_default();
+            *value = value.saturating_add(bytes);
+        }
+        totals
+    }
+
+    fn assert_same(old: &Credits, new: &Credits) {
+        assert_eq!(old.is_empty(), new.is_empty());
+        assert_eq!(total_by_expiry(old), total_by_expiry(new));
+        for asked in [0, 1, 8192, 1 << 30, u64::MAX] {
+            assert_eq!(old.iter().fold(asked, |left, g| left.saturating_sub(g.2)), credit_going(new, asked));
+        }
+    }
+
+    #[test]
+    fn going_coalesces_only_equal_adjacent_expiry_keys_and_saturates_credit() {
+        let mut old = Credits::new();
+        let mut new = Credits::new();
+        for (started, frame, bytes) in [
+            (5,10,1),(5,10,8),(6,10,2),(5,11,4),(5,10,7),
+            (5,10,u64::MAX),(5,10,32),(7,12,0),
+        ] {
+            old.push_back((started,frame,bytes));
+            push_going(&mut new,started,frame,bytes);
+            assert_same(&old,&new);
+        }
+        assert_eq!(new.iter().copied().collect::<Vec<_>>(), [(5,10,9),(6,10,2),(5,11,4),(5,10,u64::MAX),(7,12,0)]);
+        // Equal frame with different submission IDs, and equal submission
+        // with different frame IDs, must expire independently.
+        for (finished,frame) in [(5,12),(5,13),(6,13),(6,14),(7,15)] {
+            old.retain(|&(started,at,_)| finished < started || frame < at + GOING_FRAMES);
+            expire_going(&mut new,finished,frame);
+            assert_same(&old,&new);
+        }
+        assert!(new.is_empty());
+    }
+
+    #[test]
+    fn going_credits_match_per_drop_oracle_with_out_of_order_keys() {
+        let mut state = 0x7d2a84ecb497a6f1u64;
+        let mut next = || { state ^= state<<13;state ^= state>>7;state ^= state<<17;state };
+        for _ in 0..256 {
+            let (mut old,mut new) = (Credits::new(),Credits::new());
+            for _ in 0..256 {
+                let started = next()%24;
+                let frame = next()%32; // non-monotone, including reused frame keys
+                let bytes = if next()%31==0 {u64::MAX} else {next()%8192};
+                for _ in 0..1+next()%8 {
+                    old.push_back((started,frame,bytes));
+                    push_going(&mut new,started,frame,bytes);
+                }
+                if next()%4==0 {
+                    let finished=next()%24;
+                    let current=next()%32;
+                    old.retain(|&(s,f,_)| finished<s || current<f+GOING_FRAMES);
+                    expire_going(&mut new,finished,current);
+                }
+                assert_same(&old,&new);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "component benchmark; run optimized on a quiet machine"]
+    fn going_credit_batch_component_bench() {
+        // Timing includes pushes, expiry and deficit scans, with exactly
+        // the same drop records. Dense and delayed retirement are synthetic;
+        // the profiler's all-drop count cannot prove this fallback prevalence.
+        fn run(batch: usize, delayed: bool, grouped: bool) -> (u64,usize,usize) {
+            let mut queue=Credits::new();
+            let (mut checksum,mut peak)=(0u64,0usize);
+            for frame in 1..=512u64 {
+                let finished=if delayed {0} else {frame.saturating_sub(1)};
+                for i in 0..batch {
+                    let started=frame;
+                    let bytes=4096 + (i as u64 % 8)*4096;
+                    if grouped {push_going(&mut queue,started,frame,bytes)}
+                    else {queue.push_back((started,frame,bytes))}
+                }
+                if grouped {expire_going(&mut queue,finished,frame)}
+                else {queue.retain(|&(s,f,_)|finished<s || frame<f+GOING_FRAMES)}
+                let asked=black_box(1u64<<40);
+                let left=if grouped {credit_going(&queue,asked)}
+                         else {queue.iter().fold(asked,|left,g|left.saturating_sub(g.2))};
+                checksum=checksum.wrapping_add(left);
+                peak=peak.max(queue.len());
+            }
+            black_box((checksum,peak,queue.capacity()))
+        }
+        for (label,batch,delayed) in [
+            ("sparse",1,false),("sparse-delayed",1,true),("burst",16,false),("burst-delayed",16,true),
+            ("dense",64,false),("dense-delayed",64,true),
+        ] {
+            let (mut old,mut new)=(Vec::new(),Vec::new());
+            let (mut counts_before,mut counts_after)=((0,0),(0,0));
+            for pair in 0..9 {
+                let mut witness = None;
+                for grouped in [pair%2!=0,pair%2==0] {
+                    let start=Instant::now();
+                    let (checksum,len,cap)=run(black_box(batch),black_box(delayed),grouped);
+                    let ns=start.elapsed().as_nanos();
+                    if let Some(expected)=witness {assert_eq!(checksum,expected)} else {witness=Some(checksum)}
+                    if grouped {new.push(ns);counts_after=(len,cap)} else {old.push(ns);counts_before=(len,cap)}
+                }
+            }
+            old.sort_unstable();new.sort_unstable();
+            println!("{label}: old {:.3} [{:.3}..{:.3}] ms grouped {:.3} [{:.3}..{:.3}] ms peak records/cap {:?}->{:?}",
+                     old[4] as f64/1e6,old[0] as f64/1e6,old[8] as f64/1e6,
+                     new[4] as f64/1e6,new[0] as f64/1e6,new[8] as f64/1e6,counts_before,counts_after);
+        }
+    }
 }
