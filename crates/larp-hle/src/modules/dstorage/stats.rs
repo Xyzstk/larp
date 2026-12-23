@@ -216,7 +216,41 @@ mod on {
 
     static QUEUE_US: Mutex<Samples> = Mutex::new(Samples::new(0x9e37_79b9_7f4a_7c15));
     static STATUS_US: Mutex<Samples> = Mutex::new(Samples::new(0xd1b5_4a32_d192_ed03));
-    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    struct Reporting {
+        since: Option<Instant>,
+        running: usize,
+    }
+
+    impl Reporting {
+        const fn new() -> Self {
+            Self {
+                since: None,
+                running: 0,
+            }
+        }
+
+        fn start(&mut self, now: Instant) {
+            self.since.get_or_insert(now);
+            self.running += 1;
+        }
+
+        fn finish(&mut self) {
+            debug_assert!(self.running > 0);
+            self.running = self.running.saturating_sub(1);
+        }
+
+        fn after_report(&mut self, requests: u64, now: Instant) {
+            // Phase totals are committed on completion. With no completions,
+            // keep the interval start while any request is still in flight.
+            if requests > 0 {
+                self.since = Some(now);
+            } else if self.running == 0 {
+                self.since = None;
+            }
+        }
+    }
+
+    static REPORTING: Mutex<Reporting> = Mutex::new(Reporting::new());
 
     thread_local! {
         /// The phase this worker is in and since when, and the nanoseconds
@@ -250,10 +284,10 @@ mod on {
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
         push(&QUEUE_US, queued.0.elapsed().as_micros());
-        SINCE
+        REPORTING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(Instant::now);
+            .start(Instant::now());
     }
 
     fn push(list: &Mutex<Samples>, us: u128) {
@@ -280,19 +314,22 @@ mod on {
         BY_SIZE[size].fetch_add(1, Relaxed);
         SOURCES[usize::from(options & MEMORY_SOURCE != 0)].fetch_add(1, Relaxed);
         let served = match served {
-            Served::Plain => 0,
-            Served::Decoded => 1,
-            Served::Stored => 2,
+            Served::Plain => Some(0),
+            Served::Decoded => Some(1),
+            Served::Stored => Some(2),
             Served::Failed => {
                 FAILED.fetch_add(1, Relaxed);
-                return;
+                None
             }
         };
-        SERVED_N[served].fetch_add(1, Relaxed);
-        SERVED_BYTES[served].fetch_add(bytes, Relaxed);
-        for (sum, ns) in PHASE_NS[served].iter().zip(spent) {
-            sum.fetch_add(ns, Relaxed);
+        if let Some(served) = served {
+            SERVED_N[served].fetch_add(1, Relaxed);
+            SERVED_BYTES[served].fetch_add(bytes, Relaxed);
+            for (sum, ns) in PHASE_NS[served].iter().zip(spent) {
+                sum.fetch_add(ns, Relaxed);
+            }
         }
+        REPORTING.lock().unwrap_or_else(|e| e.into_inner()).finish();
     }
 
     pub(crate) fn status_written(submitted: Stamp) {
@@ -340,18 +377,16 @@ mod on {
     }
 
     /// The lines, every five seconds while requests run. An interval
-    /// starts at the first request after an idle one, else at the last
-    /// report.
+    /// starts at the first request after an idle one and advances after
+    /// a report with completed requests; an in-flight request keeps it open.
     pub(crate) fn report() {
-        let mut interval = SINCE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(since) = interval.take() else {
+        let mut reporting = REPORTING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(since) = reporting.since else {
             return;
         };
         let requests: [u64; KINDS] = std::array::from_fn(|k| take(&REQUESTS[k]));
-        if requests.iter().sum::<u64>() > 0 {
-            *interval = Some(Instant::now());
-        }
-        drop(interval);
+        reporting.after_report(requests.iter().sum(), Instant::now());
+        drop(reporting);
         let seconds = since.elapsed().as_secs_f64();
         let bytes: [u64; KINDS] = std::array::from_fn(|k| take(&BYTES[k]));
         let name = |k: usize| match k {
@@ -426,5 +461,45 @@ mod on {
             take(&REFUSED)
         );
         store::report();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::Reporting;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn long_running_request_keeps_its_interval_until_completion_is_reported() {
+            let started = Instant::now();
+            let first_report = started + Duration::from_secs(5);
+            let completed_report = started + Duration::from_secs(10);
+            let mut reporting = Reporting::new();
+
+            reporting.start(started);
+            reporting.after_report(0, first_report);
+            assert_eq!(reporting.since, Some(started));
+            assert_eq!(reporting.running, 1);
+
+            reporting.finish();
+            reporting.after_report(1, completed_report);
+            assert_eq!(reporting.since, Some(completed_report));
+            assert_eq!(reporting.running, 0);
+        }
+
+        #[test]
+        fn idle_reporting_stops_after_an_empty_interval() {
+            let started = Instant::now();
+            let first_report = started + Duration::from_secs(5);
+            let second_report = started + Duration::from_secs(10);
+            let mut reporting = Reporting::new();
+
+            reporting.start(started);
+            reporting.finish();
+            reporting.after_report(1, first_report);
+            assert_eq!(reporting.since, Some(first_report));
+
+            reporting.after_report(0, second_report);
+            assert_eq!(reporting.since, None);
+        }
     }
 }
