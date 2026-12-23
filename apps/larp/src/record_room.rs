@@ -4,8 +4,8 @@
 //! decide which worker needs scratch space.
 
 use std::cell::UnsafeCell;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use larp_game::hooks::RecordPool;
 use larp_loader::PreparedImage;
@@ -194,29 +194,41 @@ extern "system" fn full() -> *mut u8 {
 // Only the loser writes to a private sink and publishes the title's reserved
 // index, never a scratch address.
 fn taken_stub(none: usize, publish: &[u8], overflow: usize) -> Vec<u8> {
-    let mut code = vec![0x9C, 0x48, 0x85, 0xFF, 0x75, 0]; // pushfq; test rdi,rdi; jnz popfq
-    code.extend([0x48, 0x83, 0xEC, 0x20, 0x48, 0xB8]); // 32B Win64 shadow space (pushfq aligned rsp)
-    code.extend(overflow.to_le_bytes());
-    code.extend([0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x20]); // call rax; add rsp,20h
-    code.extend([0x48, 0x89, 0xC7, 0x48, 0xB9]); // mov rdi,rax; mov rcx,none
-    code.extend(none.to_le_bytes());
-    code.extend([0x8B, 0x01]); // mov eax,[rcx]
-    code[5] = i8::try_from(code.len() - 6).expect("fixed null path fits rel8") as u8;
-    code.push(0x9D); // popfq (restore caller flags before flag-preserving publish)
+    // The title's return-site continuation uses RDI/EAX before its epilogue;
+    // RCX is dead here. MOV/JRCXZ preserve flags on success,
+    // avoiding a flags save and stack adjustment on every successful allocation.
+    let mut code = vec![0x48, 0x89, 0xF9, 0xE3, 0]; // mov rcx,rdi; jrcxz overflow
+    let publish_at = code.len();
     code.extend(publish); // mov [rsi],eax; mov rax,rdi
     code.push(0xC3); // ret
+
+    let overflow_at = code.len();
+    code.extend([0x9C, 0x48, 0x83, 0xEC, 0x20, 0x48, 0xB8]); // pushfq; shadow space; mov rax,overflow
+    code.extend(overflow.to_le_bytes());
+    code.extend([0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x20, 0x48, 0x89, 0xC7]); // call rax; add rsp,20h; mov rdi,rax
+    code.push(0xA1); // mov eax,[absolute none] (moffs64)
+    code.extend(none.to_le_bytes());
+    code.push(0x9D); // popfq
+
+    let back = code.len();
+    code.push(0xEB); // jmp short to the shared publish sequence
+    code.push(
+        i8::try_from(publish_at as isize - (back as isize + 2)).expect("publish is within rel8")
+            as u8,
+    );
+    code[4] = i8::try_from(overflow_at - 5).expect("fixed null path fits rel8") as u8;
     code
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{mpsc, Mutex};
     use std::time::Duration;
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
-        VirtualFree, VirtualProtect,
+        VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+        PAGE_EXECUTE_READ, PAGE_READWRITE,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -336,8 +348,8 @@ mod tests {
 
     // Model the allocator after its lock release. Save the nonvolatiles,
     // put the caller's index pointer, allocation and index in RSI/RDI/EAX,
-    // then install the production stub over the two original instructions.
-    fn with_allocator(test: impl FnOnce(Allocate)) {
+    // then install the supplied stub over the two original instructions.
+    fn with_stub(stub: &[u8], test: impl FnOnce(Allocate)) {
         let r = pool();
         let mut code = vec![
             0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0x48, 0x89, 0xD7, 0x44, 0x89,
@@ -348,11 +360,6 @@ mod tests {
         // Both RDI and RAX must name the same destination after the call.
         code.extend([0x48, 0x39, 0xF8, 0x74, 0x02, 0x31, 0xC0]); // cmp rax,rdi; je +2; xor eax,eax
         code.extend([0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3]);
-        let stub = taken_stub(
-            &raw const NONE as usize,
-            r.taken.entry,
-            full as *const () as usize,
-        );
         // SAFETY: this test owns the fresh page, calls only the Win64 code
         // above, and joins every worker before freeing it.
         unsafe {
@@ -373,10 +380,95 @@ mod tests {
                 FlushInstructionCache(GetCurrentProcess(), page, code.len()),
                 0
             );
-            larp_loader::call_stub(page as usize + site, r.taken.entry, &stub).unwrap();
+            larp_loader::call_stub(page as usize + site, r.taken.entry, stub).unwrap();
             test(std::mem::transmute::<*mut std::ffi::c_void, Allocate>(page));
             assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
         }
+    }
+
+    fn with_allocator(test: impl FnOnce(Allocate)) {
+        let r = pool();
+        let stub = taken_stub(
+            &raw const NONE as usize,
+            r.taken.entry,
+            full as *const () as usize,
+        );
+        with_stub(&stub, test);
+    }
+
+    // The pre-optimization implementation, retained only for the ignored A/B benchmark.
+    fn baseline_taken_stub(none: usize, publish: &[u8], overflow: usize) -> Vec<u8> {
+        let mut code = vec![0x9C, 0x48, 0x85, 0xFF, 0x75, 0]; // pushfq; test rdi,rdi; jnz popfq
+        code.extend([0x48, 0x83, 0xEC, 0x20, 0x48, 0xB8]);
+        code.extend(overflow.to_le_bytes());
+        code.extend([0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x20]);
+        code.extend([0x48, 0x89, 0xC7, 0x48, 0xB9]);
+        code.extend(none.to_le_bytes());
+        code.extend([0x8B, 0x01]);
+        code[5] = i8::try_from(code.len() - 6).expect("fixed null path fits rel8") as u8;
+        code.push(0x9D);
+        code.extend(publish);
+        code.push(0xC3);
+        code
+    }
+
+    fn measure_stub(stub: &[u8], iterations: usize) -> f64 {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut nanos = 0.0;
+        with_stub(stub, |run| {
+            let mut index = 0u32;
+            let mut record = [0u8; 48];
+            let record = record.as_mut_ptr();
+            let start = Instant::now();
+            for _ in 0..iterations {
+                let returned = unsafe { run(black_box(&mut index), black_box(record), 42) };
+                black_box(returned);
+            }
+            nanos = start.elapsed().as_nanos() as f64 / iterations as f64;
+            assert_eq!(index, 42);
+        });
+        nanos
+    }
+
+    #[test]
+    #[ignore = "manual A/B benchmark for the record-pool allocation success path"]
+    fn taken_stub_fast_path_benchmark() {
+        const ITERATIONS: usize = 5_000_000;
+        const SAMPLES: usize = 9;
+
+        let r = pool();
+        let none = &raw const NONE as usize;
+        let overflow = full as *const () as usize;
+        let baseline = baseline_taken_stub(none, r.taken.entry, overflow);
+        let optimized = taken_stub(none, r.taken.entry, overflow);
+        assert_eq!(baseline.len(), 48);
+        assert_eq!(optimized.len(), 47);
+
+        let _ = measure_stub(&baseline, 500_000);
+        let _ = measure_stub(&optimized, 500_000);
+
+        let mut baseline_samples = Vec::with_capacity(SAMPLES);
+        let mut optimized_samples = Vec::with_capacity(SAMPLES);
+        for sample in 0..SAMPLES {
+            if sample % 2 == 0 {
+                baseline_samples.push(measure_stub(&baseline, ITERATIONS));
+                optimized_samples.push(measure_stub(&optimized, ITERATIONS));
+            } else {
+                optimized_samples.push(measure_stub(&optimized, ITERATIONS));
+                baseline_samples.push(measure_stub(&baseline, ITERATIONS));
+            }
+        }
+        baseline_samples.sort_by(f64::total_cmp);
+        optimized_samples.sort_by(f64::total_cmp);
+        let baseline_ns = baseline_samples[SAMPLES / 2];
+        let optimized_ns = optimized_samples[SAMPLES / 2];
+        let latency_reduction = (1.0 - optimized_ns / baseline_ns) * 100.0;
+        let throughput_gain = (baseline_ns / optimized_ns - 1.0) * 100.0;
+        eprintln!(
+            "record-pool success path: {ITERATIONS} calls x {SAMPLES} samples; baseline={baseline_ns:.2} ns/call, optimized={optimized_ns:.2} ns/call, latency_reduction={latency_reduction:.1}%, throughput_gain={throughput_gain:.1}%"
+        );
     }
 
     #[test]
@@ -409,10 +501,10 @@ mod tests {
         ]);
 
         let overflow = code.len();
-        // mov rax, rsp; and eax, 0xF; mov [rcx+4], eax; ret
-        code.extend([0x48, 0x89, 0xE0, 0x83, 0xE0, 0x0F, 0x89, 0x41, 0x04, 0xC3]);
+        // mov rax, rsp; and eax, 0xF; mov [rsi+4], eax; ret
+        code.extend([0x48, 0x89, 0xE0, 0x83, 0xE0, 0x0F, 0x89, 0x46, 0x04, 0xC3]);
 
-        // SAFETY: the test owns the page through both calls. RCX still points
+        // SAFETY: the test owns the page through both calls. RSI still points
         // to the two-word array when the probe writes its second word. The
         // wrapper compares the returned RAX to RDI without dereferencing it.
         unsafe {
@@ -433,14 +525,21 @@ mod tests {
                 FlushInstructionCache(GetCurrentProcess(), page, code.len()),
                 0
             );
-            let stub = taken_stub(
-                &raw const NONE as usize,
-                r.taken.entry,
-                page.add(overflow).addr(),
-            );
-            assert_eq!(stub.len(), 48);
-            assert_eq!(&stub[6..10], &[0x48, 0x83, 0xEC, 0x20]);
-            assert_eq!(&stub[22..26], &[0x48, 0x83, 0xC4, 0x20]);
+            let none = &raw const NONE as usize;
+            let stub = taken_stub(none, r.taken.entry, page.add(overflow).addr());
+            assert_eq!(stub.len(), 47); // fits the detour's 48-byte slot
+            assert_eq!(&stub[0..4], &[0x48, 0x89, 0xF9, 0xE3]); // mov rcx,rdi; jrcxz overflow
+            assert_eq!(stub[4], 6);
+            assert_eq!(&stub[5..10], r.taken.entry); // fast path publishes without touching flags/stack
+            assert_eq!(stub[10], 0xC3);
+            assert_eq!(stub[11], 0x9C); // flags are saved only on overflow
+            assert_eq!(&stub[12..16], &[0x48, 0x83, 0xEC, 0x20]);
+            assert_eq!(&stub[28..32], &[0x48, 0x83, 0xC4, 0x20]);
+            assert_eq!(stub[35], 0xA1); // mov eax,[absolute none] (moffs64)
+            assert_eq!(&stub[36..44], &none.to_le_bytes());
+            assert_eq!(stub[44], 0x9D);
+            assert_eq!(stub[45], 0xEB); // jump back to shared publish
+            assert_eq!(stub[46], (-42i8) as u8);
             larp_loader::call_stub(page as usize + site, r.taken.entry, &stub).unwrap();
             let run: Probe = std::mem::transmute(page);
 
