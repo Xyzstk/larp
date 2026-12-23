@@ -54,6 +54,8 @@ impl Adapter {
         let n = self.name.to_ascii_lowercase();
         match self.vendor {
             Vendor::Nvidia => true,
+            // A Ryzen can reserve several GiB of system memory for graphics.
+            Vendor::Amd if self.name.starts_with(AMD_BUILT_IN) => false,
             Vendor::Amd => {
                 let integrated_name = n.ends_with("radeon(tm) graphics")
                     || n.ends_with("radeon graphics")
@@ -132,12 +134,29 @@ pub fn intel_card_series(device: u32) -> Option<char> {
     }
 }
 
+const AMD_BUILT_IN: &str = "AMD integrated graphics";
+
+/// Known Ryzen graphics functions (AMD display devices in pci.ids). Keep
+/// treating other AMD ids as cards: a small Radeon can have little VRAM too.
+fn amd_built_in(device: &str) -> bool {
+    matches!(
+        device.to_ascii_lowercase().as_str(),
+        "0x13c0" | "0x164e" | "0x1506" // Granite Ridge, Raphael, Mendocino
+        | "0x15dd" | "0x15d8" | "0x1636" | "0x1638" // Raven, Picasso, Renoir, Cezanne
+        | "0x164c" | "0x15e7" | "0x163f" | "0x1435" // Lucienne, Barcelo, Van Gogh, Sephiroth
+        | "0x164d" | "0x1681" | "0x15bf" | "0x15c8" | "0x164f" // Rembrandt, Phoenix
+        | "0x1900" | "0x1901" | "0x150e" | "0x1586" // Hawk Point, Strix
+        | "0x1114" | "0x1902" // Krackan
+    )
+}
+
 /// A name for a card on Linux, where sysfs gives ids and no name. `device` is the
 /// id as sysfs has it (`0x56a0`). Intel's drivers do not say how much memory a
 /// card has (AMD's does), so an Intel card is known by its id.
 pub fn sysfs_name(vendor: Vendor, device: &str, vram: u64) -> String {
     let device = device.trim();
     match (vendor, parse_vendor_id(device).and_then(intel_card_series)) {
+        (Vendor::Amd, _) if amd_built_in(device) => format!("{AMD_BUILT_IN} ({device})"),
         (Vendor::Intel, Some(series)) => format!("Intel Arc {series}-series ({device})"),
         (Vendor::Intel, None) if vram >= 3 << 30 => format!("Intel Arc A-series ({device})"),
         _ => format!("{} graphics ({device})", vendor.label()),
@@ -276,6 +295,33 @@ mod tests {
             sysfs_name(Vendor::Amd, "0x744c", 16 << 30),
             "AMD graphics (0x744c)"
         );
+    }
+
+    #[test]
+    fn a_ryzen_on_linux_does_not_outrank_a_card_with_unknown_memory() {
+        let card = |vendor, device, vram| Adapter {
+            name: sysfs_name(vendor, device, vram),
+            vendor,
+            vram,
+            driver: String::new(),
+        };
+        let nvidia = card(Vendor::Nvidia, "0x2783\n", 0);
+        for (device, memory) in [
+            ("0x13c0\n", 512 << 20),
+            ("0x15bf", 4 << 30),
+            ("0x15e7", 2 << 30),
+            ("0x164E", 0),
+        ] {
+            let built_in = card(Vendor::Amd, device, memory);
+            let info = GpuInfo::from_adapters(vec![built_in.clone(), nvidia.clone()]);
+            assert_eq!(info.primary(), Some(&nvidia), "{device}");
+            assert!(!built_in.is_discrete(), "{device}");
+            assert_eq!(GpuInfo::from_adapters(vec![built_in]).vendor(), Vendor::Amd);
+        }
+        // A small memory figure alone cannot tell a card from built-in graphics.
+        assert!(card(Vendor::Amd, "0x67df", 2 << 30).is_discrete());
+        assert!(card(Vendor::Amd, "0x744c", 0).is_discrete());
+        assert!(card(Vendor::Amd, "", 0).is_discrete());
     }
 
     #[test]
