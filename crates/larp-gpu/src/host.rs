@@ -13059,6 +13059,10 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
+    /// Bytes of small uncompressed texture footprints snapshotted eagerly at
+    /// record time on this list (bounded per list to avoid inflating recording
+    /// work).
+    eager_footprint_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
@@ -13157,6 +13161,7 @@ impl Deferred {
             copies,
             uploads,
             upload_bytes,
+            eager_footprint_bytes,
             kept,
             kept_ids,
             bound_pipelines,
@@ -13190,6 +13195,7 @@ impl Deferred {
         copies.reuse();
         uploads.reuse();
         *upload_bytes = 0;
+        *eager_footprint_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
         bound_pipelines.reuse();
@@ -24467,6 +24473,26 @@ impl HostList {
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
     }
 
+    /// Reserves `len` bytes against this list's eager-footprint budget when no
+    /// earlier deferred step on this list can write into `[src, src + len)`.
+    /// Releases the deferred mutex before returning so the caller copies
+    /// outside the lock.
+    pub(crate) fn try_reserve_eager_footprint(&self, src: usize, len: usize, cap: u64) -> bool {
+        let mut deferred = self.deferred();
+        let copies = &deferred.copies;
+        if steps_write_range(copies, src, len) {
+            return false;
+        }
+        reserve_eager_budget(&mut deferred.eager_footprint_bytes, len, cap)
+    }
+
+    /// Returns bytes reserved by [`Self::try_reserve_eager_footprint`] when the
+    /// record-time snapshot falls back to deferred submission fill.
+    pub(crate) fn refund_eager_footprint(&self, len: usize) {
+        let mut deferred = self.deferred();
+        deferred.eager_footprint_bytes = deferred.eager_footprint_bytes.saturating_sub(len as u64);
+    }
+
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
     /// title address `address` that the card reads in the heap view
     /// (`crate::constcheck`).
@@ -26477,6 +26503,27 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
         crate::safecopy::step_read(crate::safecopy::how::TITLE_DST);
     }
     read_through_kernel(src, dst, len)
+}
+
+/// Snapshot into the list's mapped upload only while the title owns the
+/// source. Do not hold the list lock here. A failed or partial kernel read
+/// leaves the normal submission fill responsible for the entire footprint.
+pub(crate) fn snapshot_hair_upload(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    let Some(_owned) = crate::regions::guard_not_taken(src as usize, len) else {
+        return false;
+    };
+    read_through_kernel(src, dst, len)
+}
+
+#[test]
+fn hair_upload_freezes_bytes_before_title_reuse_and_rejects_bad_sources() {
+    let mut source = [17u8; 256];
+    let mut upload = [0u8; 256];
+    assert!(snapshot_hair_upload(upload.as_mut_ptr(), source.as_ptr(), source.len()));
+    source.fill(42);
+    assert_ne!(upload, source);
+    assert_eq!(upload, [17; 256]);
+    assert!(!snapshot_hair_upload(upload.as_mut_ptr(), std::ptr::null(), upload.len()));
 }
 
 fn read_through_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
@@ -39717,6 +39764,129 @@ mod wave_override_tests {
         assert_eq!(wave, 32);
         assert!(warns.is_empty());
     }
+
+    #[test]
+    fn steps_write_range_detects_overlapping_copy_and_run_only() {
+        use super::{Step, StepFrom, steps_write_range};
+
+        let empty: Vec<Step> = Vec::new();
+        assert!(!steps_write_range(&empty, 0x1000, 256));
+
+        let fills = vec![Step::Fill(0x2000, 0x1000, 256, StepFrom::FillFootprint)];
+        assert!(!steps_write_range(&fills, 0x1000, 256));
+
+        // Adjacent (touching) Copy does not overlap [0x1000, 0x1100).
+        let touching = vec![
+            Step::Copy(0x0F00, 0x3000, 0x100, StepFrom::CopyRegion),
+            Step::Copy(0x1100, 0x3000, 0x100, StepFrom::CopyRegion),
+        ];
+        assert!(!steps_write_range(&touching, 0x1000, 0x100));
+
+        // Partially overlapping Copy blocks eager snapshot.
+        let overlap = vec![Step::Copy(0x1080, 0x3000, 0x100, StepFrom::CopyRegion)];
+        assert!(steps_write_range(&overlap, 0x1000, 0x100));
+
+        // Any opaque Run step conservatively blocks eager snapshot.
+        let run = vec![Step::Run(Box::new(|| {}))];
+        assert!(steps_write_range(&run, 0x1000, 0x100));
+
+        // Exercise the production Step::GpuWrite arm, not a parallel test-only range list.
+        let shadow = crate::shadow::Shadow::gpu_write_test(0x1000, 0x1000);
+        let gpu_write = vec![Step::GpuWrite(shadow, 0x1080, 0x20)];
+        assert!(steps_write_range(&gpu_write, 0x1000, 0x100));
+    }
+}
+
+fn reserve_eager_budget(used: &mut u64, len: usize, cap: u64) -> bool {
+    let Some(next) = used.checked_add(len as u64) else {
+        return false;
+    };
+    if next > cap {
+        return false;
+    }
+    *used = next;
+    true
+}
+
+fn ranges_overlap(write_start: usize, write_len: usize, src: usize, len: usize) -> bool {
+    let end = src.saturating_add(len);
+    write_len != 0 && write_start < end && src < write_start.saturating_add(write_len)
+}
+
+#[cfg(test)]
+struct EagerFootprintStepsInner {
+    copies: Vec<Step>,
+    eager_footprint_bytes: u64,
+}
+
+#[cfg(test)]
+pub(crate) struct EagerFootprintStepsForTest(std::cell::RefCell<EagerFootprintStepsInner>);
+
+#[cfg(test)]
+impl EagerFootprintStepsForTest {
+    pub(crate) fn new() -> Self {
+        Self(std::cell::RefCell::new(EagerFootprintStepsInner {
+            copies: Vec::new(),
+            eager_footprint_bytes: 0,
+        }))
+    }
+
+    pub(crate) fn push_copy(&self, dst: usize, src: usize, len: usize) {
+        self.0.borrow_mut().copies.push(Step::Copy(dst, src, len, StepFrom::CopyRegion));
+    }
+
+    pub(crate) fn push_gpu_write(
+        &self,
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+        addr: usize,
+        len: usize,
+    ) {
+        self.0.borrow_mut().copies.push(Step::GpuWrite(shadow, addr, len));
+    }
+
+    pub(crate) fn push_run(&self) {
+        self.0.borrow_mut().copies.push(Step::Run(Box::new(|| {})));
+    }
+
+    pub(crate) fn try_reserve(&self, src: usize, len: usize, cap: u64) -> bool {
+        let mut inner = self.0.borrow_mut();
+        if steps_write_range(&inner.copies, src, len) {
+            return false;
+        }
+        reserve_eager_budget(&mut inner.eager_footprint_bytes, len, cap)
+    }
+
+    pub(crate) fn refund(&self, len: usize) {
+        let mut inner = self.0.borrow_mut();
+        inner.eager_footprint_bytes = inner.eager_footprint_bytes.saturating_sub(len as u64);
+    }
+
+    pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+        self.0.borrow_mut().copies.push(Step::Fill(dst as usize, src as usize, len, StepFrom::FillFootprint));
+    }
+
+    pub(crate) fn fill_count(&self) -> usize {
+        self.0.borrow().copies.iter().filter(|s| matches!(s, Step::Fill(..))).count()
+    }
+
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.0.borrow().eager_footprint_bytes
+    }
+}
+
+/// Returns `true` if any recorded step in `steps` may write into
+/// `[src, src + len)` in title memory.
+fn steps_write_range(steps: &[Step], src: usize, len: usize) -> bool {
+    steps.iter().any(|step| match step {
+        Step::Run(_) => true,
+        Step::Copy(dst, _, n, _) => ranges_overlap(*dst, *n, src, len),
+        Step::GpuWrite(_, addr, n) => ranges_overlap(*addr, *n, src, len),
+        Step::Fill(..)
+        | Step::Refresh(..)
+        | Step::Host(_)
+        | Step::HostRead(..)
+        | Step::Exact(..) => false,
+    })
 }
 
 /// A wave override must be a power of two within the adapter's wave range, else

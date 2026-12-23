@@ -3760,6 +3760,18 @@ impl Shadow {
         }
     }
 
+    /// A lightweight shadow for exercising the production `Step::GpuWrite` classifier in tests.
+    #[cfg(test)]
+    pub(crate) fn gpu_write_test(start: u64, len: u64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::new(
+            crate::host::pix_test_support::mock_resource(),
+            std::ptr::null_mut(),
+            0,
+            start,
+            len,
+        ))
+    }
+
     /// The host copy object of a buffer of pieces (`crate::pieces`):
     /// `buffer` holds the pieces at addresses `[start, start + len)` (`start`
     /// on 64 KiB), and the copy is memory the GPU owns, as

@@ -835,6 +835,32 @@ fn texel_block(format: u32) -> Option<(u64, u64, u64)> {
 }
 
 impl PlacedFootprint {
+    #[cfg(test)]
+    pub(crate) fn for_test(format: u32, width: u32, height: u32, depth: u32, row_pitch: u32) -> Self {
+        Self {
+            offset: 0,
+            format,
+            width,
+            height,
+            depth,
+            row_pitch,
+        }
+    }
+
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    /// True when the footprint uses a single-texel uncompressed format (excludes
+    /// BC1-BC7 block-compressed and 2x1 packed formats).
+    pub(crate) fn is_uncompressed(&self) -> bool {
+        matches!(texel_block(self.format), Some((_, 1, 1)))
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block_w, block_h) = texel_block(self.format)?;
@@ -1826,6 +1852,102 @@ pub(crate) static COPIES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+// A resolve names two colour lookup tables. Remember only the most recent
+// pair, never a resource reference. Writers serialize with texture removal
+// under TEXTURES. Readers only need membership for one live destination.
+struct HairTables {
+    slots: [std::sync::atomic::AtomicUsize; 2],
+    releases: std::sync::atomic::AtomicU64,
+}
+
+impl HairTables {
+    const NEW: Self = Self {
+        slots: [const { std::sync::atomic::AtomicUsize::new(0) }; 2],
+        releases: std::sync::atomic::AtomicU64::new(0),
+    };
+
+    fn contains(&self, id: usize) -> bool {
+        id != 0 && self.slots.iter().any(|slot| slot.load(std::sync::atomic::Ordering::Acquire) == id)
+    }
+
+    fn epoch(&self) -> u64 {
+        self.releases.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn retire(&self, id: usize) {
+        if self.contains(id) {
+            self.set([0, 0]);
+        }
+        self.releases.store(self.epoch().wrapping_add(1), std::sync::atomic::Ordering::Release);
+    }
+
+    fn set(&self, pair: [usize; 2]) {
+        for (slot, id) in self.slots.iter().zip(pair) {
+            slot.store(id, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn observe(&self, before: u64, pair: Option<[usize; 2]>, live: &std::collections::BTreeSet<usize>) {
+        if before != self.epoch() {
+            return;
+        }
+        let Some(pair) = pair.filter(|&[a, b]| {
+            a != b && a != 0 && b != 0 && live.contains(&a) && live.contains(&b)
+        }) else {
+            return;
+        };
+        self.set(pair);
+    }
+}
+
+static HAIR_TABLES: HairTables = HairTables::NEW;
+
+pub(crate) fn note_hair_tables(read: impl FnOnce() -> Option<[usize; 2]>) {
+    // Resolve descriptors without holding TEXTURES. Reject even a release
+    // followed by reuse of the same address during that lookup.
+    let before = HAIR_TABLES.epoch();
+    let Some(pair) = read() else {
+        return;
+    };
+    HAIR_TABLES.observe(before, Some(pair), &textures());
+}
+
+pub(crate) fn hair_table(dst: This) -> bool {
+    HAIR_TABLES.contains(dst as usize)
+}
+
+#[test]
+fn hair_tables_require_two_live_views_and_reject_reuse_during_lookup() {
+    let tables = HairTables::NEW;
+    let live = [1, 2, 3].into_iter().collect();
+    let first = tables.epoch();
+    for pair in [None, Some([1, 0]), Some([1, 1]), Some([1, 4])] {
+        tables.observe(first, pair, &live);
+        assert!(!tables.contains(1));
+    }
+    tables.observe(first, Some([1, 2]), &live);
+    assert!(tables.contains(1) && tables.contains(2));
+    // Releasing an unrelated texture advances the epoch without clearing [1, 2],
+    // and a stale or empty observation must not wipe the live pair.
+    tables.retire(99);
+    assert!(tables.contains(1) && tables.contains(2));
+    tables.observe(first, Some([2, 3]), &live);
+    assert!(tables.contains(1) && tables.contains(2) && !tables.contains(3));
+    tables.observe(tables.epoch(), None, &live);
+    assert!(tables.contains(1) && tables.contains(2));
+    // A fresh observation updates the pair.
+    tables.observe(tables.epoch(), Some([2, 3]), &live);
+    assert!(!tables.contains(1) && tables.contains(2) && tables.contains(3));
+    // Releasing either member clears both slots; stale lookup cannot restore it.
+    let before_retire = tables.epoch();
+    tables.retire(2);
+    assert!(!tables.contains(2) && !tables.contains(3));
+    tables.observe(before_retire, Some([1, 2]), &live);
+    assert!(!tables.contains(1) && !tables.contains(2));
+    tables.observe(tables.epoch(), Some([1, 2]), &live);
+    assert!(tables.contains(1) && tables.contains(2));
+}
+
 /// Puts the title texture `this`, just handed out, into the tables others
 /// find it in ([`TEXTURES`], [`TARGETS_AT`]). Not before it is handed out:
 /// until then a box owns it, beside which no one may refer to it.
@@ -1858,7 +1980,11 @@ fn unlist(this: This) {
         return;
     }
     let object = this as usize;
-    textures().remove(&object);
+    {
+        let mut live = textures();
+        live.remove(&object);
+        HAIR_TABLES.retire(object);
+    }
     crate::texevents::object_released(this);
     if !fills(&r.desc) {
         let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());

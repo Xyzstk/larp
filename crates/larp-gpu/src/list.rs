@@ -2569,6 +2569,68 @@ fn copy_location_subresource(location: &CopyLocation) -> Option<u32> {
     (location.kind == 0).then_some(location.footprint.offset as u32)
 }
 
+/// Maximum byte size of a `PLACED_FOOTPRINT` texture upload eligible for
+/// record-time snapshotting (covers small 1D/2D color/hair LUTs without
+/// capturing large streaming textures).
+const EAGER_FOOTPRINT_MAX_BYTES: u64 = 64 << 10;
+
+/// Per-command-list byte ceiling for record-time footprint snapshots.
+const EAGER_FOOTPRINT_LIST_CAP: u64 = 512 << 10;
+
+fn is_depth_stencil_format(fmt: u32) -> bool {
+    matches!(fmt, 19..=22 | 39 | 40 | 44..=47 | 53 | 55)
+}
+
+/// Opt-in switch for record-time hair colour LUT snapshots (`LARP_HAIR_LUT_SNAPSHOT=1`).
+/// Off by default until a close-up before/after capture confirms the race and fix.
+fn hair_lut_snapshot_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HAIR_LUT_SNAPSHOT"))
+}
+
+/// Decides between a record-time snapshot into `staging` and a deferred
+/// submission fill for a placed-footprint texture upload. Returns `true` when
+/// the snapshot succeeded (no `Fill` step recorded).
+#[allow(clippy::too_many_arguments)]
+fn record_footprint_fill(
+    eligible: bool,
+    staging: *mut u8,
+    data: *const u8,
+    len: usize,
+    try_reserve: impl FnOnce() -> bool,
+    snapshot: impl FnOnce(*mut u8, *const u8, usize) -> bool,
+    refund: impl FnOnce(),
+    defer_fill: impl FnOnce(*mut u8, *const u8, usize),
+) -> bool {
+    let snapshotted = if eligible && try_reserve() {
+        if snapshot(staging, data, len) {
+            true
+        } else {
+            refund();
+            false
+        }
+    } else {
+        false
+    };
+    if !snapshotted {
+        defer_fill(staging, data, len);
+    }
+    snapshotted
+}
+
+fn should_eager_fill_footprint(
+    footprint: &crate::resource::PlacedFootprint,
+    dst_fmt: u32,
+    bytes: u64,
+) -> bool {
+    bytes > 0
+        && bytes <= EAGER_FOOTPRINT_MAX_BYTES
+        && footprint.depth() == 1
+        && footprint.is_uncompressed()
+        && !is_depth_stencil_format(dst_fmt)
+        && !is_depth_stencil_format(footprint.format())
+}
+
 /// Whether copying from `src_subresource` (`source_box`) to `dst_subresource`
 /// at `(x, y, z)` on the same texture must be skipped: full-subresource copies
 /// (`None`), degenerate/empty boxes (`min >= max`), or overlapping regions on
@@ -3262,9 +3324,32 @@ extern "system" fn copy_texture_region(
             let Some((buffer, staging)) = list.upload(host, bytes) else {
                 return;
             };
-            // The list owns this mapped D3D12 upload buffer. Wine can report
-            // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            let src_addr = data as usize;
+            let len = bytes as usize;
+            // Opt-in via `LARP_HAIR_LUT_SNAPSHOT=1` (off by default).
+            // Small uploads to the two known hair colour tables can be overwritten by the title before submission
+            // runs `defer_fill`. Snapshot them directly into the already-mapped
+            // upload buffer at record time when no pending write hazards exist.
+            // Note: with `LARP_DEFER_LISTS` on, this runs at list-translation time rather than the title's call site.
+            let eligible = hair_lut_snapshot_enabled()
+                && should_eager_fill_footprint(&src.footprint, dst_fmt, bytes)
+                && crate::resource::hair_table(dst.resource)
+                && !crate::pieces::holds(data as u64, bytes)
+                && !crate::host::flights_write(src_addr, src_addr.saturating_add(len));
+            record_footprint_fill(
+                eligible,
+                staging,
+                data,
+                len,
+                || list.try_reserve_eager_footprint(src_addr, len, EAGER_FOOTPRINT_LIST_CAP),
+                crate::host::snapshot_hair_upload,
+                || list.refund_eager_footprint(len),
+                |dst_ptr, src_ptr, n| {
+                    // The list owns this mapped D3D12 upload buffer. Wine can report
+                    // its address as MEM_FREE, so use the host-upload path.
+                    list.defer_fill(dst_ptr, src_ptr, n, crate::host::StepFrom::FillFootprint);
+                },
+            );
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();
@@ -6008,6 +6093,165 @@ mod spec_guard_tests {
             0,
             Some([u32::MAX - 8, 0, 0, u32::MAX, 1, 1]),
         ));
+    }
+
+    #[test]
+    fn should_eager_fill_footprint_accepts_small_uncompressed_2d_luts_only() {
+        use super::should_eager_fill_footprint;
+
+        let lut_1d = crate::resource::PlacedFootprint::for_test(10, 256, 1, 1, 2048); // RGBA16F
+        assert!(should_eager_fill_footprint(&lut_1d, 10, lut_1d.bytes().unwrap()));
+
+        let lut_2d = crate::resource::PlacedFootprint::for_test(28, 256, 16, 1, 1024); // RGBA8
+        assert!(should_eager_fill_footprint(&lut_2d, 28, lut_2d.bytes().unwrap()));
+
+        // Exact 64 KiB boundary passes; 64 KiB + 1 and 0 are rejected.
+        let exact_cap = crate::resource::PlacedFootprint::for_test(2, 64, 64, 1, 1024); // RGBA32F
+        assert_eq!(exact_cap.bytes(), Some(64 << 10));
+        assert!(should_eager_fill_footprint(&exact_cap, 2, 64 << 10));
+        assert!(!should_eager_fill_footprint(&exact_cap, 2, (64 << 10) + 1));
+        assert!(!should_eager_fill_footprint(&exact_cap, 2, 0));
+
+        // Block-compressed (BC1=71, BC7=98) and packed 2x1 (68) are excluded.
+        let bc1 = crate::resource::PlacedFootprint::for_test(71, 64, 64, 1, 256);
+        assert!(!should_eager_fill_footprint(&bc1, 71, bc1.bytes().unwrap()));
+        let bc7 = crate::resource::PlacedFootprint::for_test(98, 32, 32, 1, 256);
+        assert!(!should_eager_fill_footprint(&bc7, 98, bc7.bytes().unwrap()));
+        let packed = crate::resource::PlacedFootprint::for_test(68, 64, 1, 1, 256);
+        assert!(!should_eager_fill_footprint(&packed, 68, packed.bytes().unwrap()));
+
+        // Depth/stencil destination or source format is excluded, while plain
+        // R32/R16 colour formats remain eligible.
+        assert!(!should_eager_fill_footprint(&lut_2d, 40, 1024));
+        let d32 = crate::resource::PlacedFootprint::for_test(40, 64, 1, 1, 256);
+        assert!(!should_eager_fill_footprint(&d32, 28, 256));
+        let r32f = crate::resource::PlacedFootprint::for_test(41, 64, 1, 1, 256);
+        assert!(should_eager_fill_footprint(&r32f, 41, 256));
+        let r16f = crate::resource::PlacedFootprint::for_test(54, 64, 1, 1, 256);
+        assert!(should_eager_fill_footprint(&r16f, 54, 256));
+        let r16u = crate::resource::PlacedFootprint::for_test(56, 64, 1, 1, 256);
+        assert!(should_eager_fill_footprint(&r16u, 56, 256));
+
+        // 3D volumes (depth > 1) are excluded.
+        let vol = crate::resource::PlacedFootprint::for_test(28, 16, 16, 4, 256);
+        assert!(!should_eager_fill_footprint(&vol, 28, vol.bytes().unwrap()));
+    }
+
+    #[test]
+    fn hair_lut_snapshot_is_opt_in_by_default() {
+        use std::ffi::OsStr;
+        assert!(!larp_core::switch::value_on("LARP_HAIR_LUT_SNAPSHOT", None));
+        assert!(!larp_core::switch::value_on("LARP_HAIR_LUT_SNAPSHOT", Some(OsStr::new("0"))));
+        assert!(!larp_core::switch::value_on("LARP_HAIR_LUT_SNAPSHOT", Some(OsStr::new("off"))));
+        assert!(larp_core::switch::value_on("LARP_HAIR_LUT_SNAPSHOT", Some(OsStr::new("1"))));
+        assert!(larp_core::switch::value_on("LARP_HAIR_LUT_SNAPSHOT", Some(OsStr::new("on"))));
+    }
+
+    #[test]
+    fn record_footprint_fill_snapshots_eligible_hair_lut_and_defers_on_hazards() {
+        use super::record_footprint_fill;
+        use crate::host::EagerFootprintStepsForTest;
+
+        // 1. Eligible live hair-table upload freezes bytes before source reuse and records no Fill step.
+        let mut source = [0x3Au8; 256];
+        let mut staging = [0u8; 256];
+        let steps = EagerFootprintStepsForTest::new();
+        let src_addr = source.as_ptr() as usize;
+        let used_snapshot = record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            source.as_ptr(),
+            source.len(),
+            || steps.try_reserve(src_addr, source.len(), 512),
+            crate::host::snapshot_hair_upload,
+            || steps.refund(source.len()),
+            |d, s, n| steps.defer_fill(d, s, n),
+        );
+        assert!(used_snapshot, "eligible hair LUT upload must take record-time snapshot");
+        assert_eq!(steps.fill_count(), 0, "snapshotted upload must not enqueue Step::Fill");
+        assert_eq!(steps.reserved_bytes(), 256);
+        source.fill(0xC5);
+        assert_eq!(staging, [0x3A; 256], "staging must retain frozen bytes after title reuse");
+
+        // 2. Overlapping earlier Copy forces deferred fill.
+        let steps_copy = EagerFootprintStepsForTest::new();
+        steps_copy.push_copy(src_addr + 64, 0x1000, 64);
+        assert!(!record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            source.as_ptr(),
+            source.len(),
+            || steps_copy.try_reserve(src_addr, source.len(), 512),
+            crate::host::snapshot_hair_upload,
+            || steps_copy.refund(source.len()),
+            |d, s, n| steps_copy.defer_fill(d, s, n),
+        ));
+        assert_eq!(steps_copy.fill_count(), 1);
+        assert_eq!(steps_copy.reserved_bytes(), 0);
+
+        // 3. Overlapping earlier GpuWrite forces deferred fill.
+        let steps_gpu = EagerFootprintStepsForTest::new();
+        steps_gpu.push_gpu_write(
+            crate::shadow::Shadow::gpu_write_test(src_addr as u64, source.len() as u64),
+            src_addr + 128,
+            32,
+        );
+        assert!(!record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            source.as_ptr(),
+            source.len(),
+            || steps_gpu.try_reserve(src_addr, source.len(), 512),
+            crate::host::snapshot_hair_upload,
+            || steps_gpu.refund(source.len()),
+            |d, s, n| steps_gpu.defer_fill(d, s, n),
+        ));
+        assert_eq!(steps_gpu.fill_count(), 1);
+        assert_eq!(steps_gpu.reserved_bytes(), 0);
+
+        // 4. Earlier Run step forces deferred fill.
+        let steps_run = EagerFootprintStepsForTest::new();
+        steps_run.push_run();
+        assert!(!record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            source.as_ptr(),
+            source.len(),
+            || steps_run.try_reserve(src_addr, source.len(), 512),
+            crate::host::snapshot_hair_upload,
+            || steps_run.refund(source.len()),
+            |d, s, n| steps_run.defer_fill(d, s, n),
+        ));
+        assert_eq!(steps_run.fill_count(), 1);
+
+        // 5. Budget exhausted forces deferred fill.
+        assert!(!record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            source.as_ptr(),
+            source.len(),
+            || steps.try_reserve(src_addr, source.len(), 384),
+            crate::host::snapshot_hair_upload,
+            || steps.refund(source.len()),
+            |d, s, n| steps.defer_fill(d, s, n),
+        ));
+        assert_eq!(steps.fill_count(), 1);
+        assert_eq!(steps.reserved_bytes(), 256);
+
+        // 6. Failed snapshot read refunds reserved budget and enqueues deferred fill.
+        let steps_fail = EagerFootprintStepsForTest::new();
+        assert!(!record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            std::ptr::null(),
+            source.len(),
+            || steps_fail.try_reserve(0, source.len(), 512),
+            crate::host::snapshot_hair_upload,
+            || steps_fail.refund(source.len()),
+            |d, s, n| steps_fail.defer_fill(d, s, n),
+        ));
+        assert_eq!(steps_fail.fill_count(), 1);
+        assert_eq!(steps_fail.reserved_bytes(), 0);
     }
 
     #[test]

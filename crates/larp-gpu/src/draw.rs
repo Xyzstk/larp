@@ -5981,6 +5981,28 @@ impl State {
         ready
     }
 
+    // CS_ResolveToGBufferTiled variants read the two colour tables
+    // through SRVs 31 and 32 in the first compute table.
+    fn hair_tables(&self) -> Option<[usize; 2]> {
+        let &Root::Table(first) = self.compute.first()? else { return None };
+        let heap = self.heap_of(first)?;
+        let start = heap.index(first)?;
+        if heap.handle(start)? != first {
+            return None;
+        }
+        let view = |slot: u32| {
+            let at = heap.handle(start.checked_add(slot)?)?;
+            if at.checked_sub(first)? != u64::from(slot) * 32 {
+                return None;
+            }
+            match crate::descriptor::view(at)? {
+                crate::descriptor::View::Shader(id, _) => Some(id),
+                _ => None,
+            }
+        };
+        Some([view(31)?, view(32)?])
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -6274,6 +6296,12 @@ impl State {
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        if compute && p.stages.first().is_some_and(|stage| matches!(stage.shader.hash.as_str(),
+            "1c8165626a581de4" | "0ccc14877cbec21e" | "a83a0864ccef9b67" | "738350c1a01b713a"
+            | "d240837d597ce9d1" | "f7fecc64e2b98ed5" | "0c0380d9ec648626" | "54bcc8478432ba15"
+        )) {
+            crate::resource::note_hair_tables(|| self.hair_tables());
+        }
         // On an Intel card under Windows (`crate::mesh_rest`), never leave a mesh
         // pipeline bound when switching heaps or leaving mesh for a non-mesh
         // pipeline. (Nothing on another host: its lists never note a mesh bind.)
