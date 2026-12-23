@@ -218,6 +218,9 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
+      # Test builds keep file and line numbers for backtraces and leave out the data only a
+      # debugger reads: less to compile, link and store. The release build is not affected.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
         with:
@@ -282,6 +285,11 @@ jobs:
         run: |
           dir="C:/cargo-target/${RUNNER_NAME:?}"
           mkdir -p "$dir"
+          # Once per runner: the test build with full debug data goes, so that both do not lie side by side.
+          if [ ! -e "$dir/line-tables-only" ]; then
+            rm -rf "$dir/debug"
+            touch "$dir/line-tables-only"
+          fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
 
       - name: Cache Cargo dependencies
