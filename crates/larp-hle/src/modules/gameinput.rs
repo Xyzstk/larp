@@ -423,8 +423,25 @@ impl LastInput {
     }
 }
 
+/// The device that last moved the camera or pressed something, as a number.
+/// Unlike [`LAST_INPUT`], which button prompts follow, any mouse motion
+/// counts: the camera turns with the least of it.
+static CAMERA_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
+    CAMERA_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The mouse moved the camera, by however little: the prompts stay as they are.
+#[cfg(windows)]
+fn note_camera_motion() {
+    CAMERA_INPUT.store(LastInput::KeyboardMouse.code(), Ordering::Relaxed);
+}
+
+/// The kind of device that controls the camera; `None` until any is used.
+pub(crate) fn camera_input() -> Option<LastInput> {
+    LastInput::from_code(CAMERA_INPUT.load(Ordering::Relaxed))
 }
 
 /// The kind of device the player used last; `None` until any is used.

@@ -40,7 +40,7 @@ mod vodka_ini;
 #[cfg(windows)]
 pub(crate) use pad_cursor::{on_controller_gesture, on_settings_opened};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlsMode {
     Auto,
     Mnk,
@@ -3263,7 +3263,10 @@ fn accumulate_mouse_motion(dx: i32, dy: i32) {
         WHEEL_PAD_DX.fetch_add(dx, Ordering::Relaxed);
         WHEEL_PAD_DY.fetch_add(dy, Ordering::Relaxed);
     }
-    if dx != 0 || dy != 0 { crate::vehicle::note_mouse_motion(); }
+    if dx != 0 || dy != 0 {
+        super::note_camera_motion();
+        crate::vehicle::note_mouse_motion();
+    }
     if deliberate_motion(dx, dy) {
         note_kbm_activity();
         super::note_input(super::LastInput::KeyboardMouse);
@@ -8703,6 +8706,70 @@ mod tests {
         assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
         assert!(mouse_captured());
         assert!(pad_last_active());
+    }
+
+    /// A pad, then a mouse movement too small to change the prompts, then the pad again: the
+    /// vehicle camera's hold follows the device that moves it. In a process of its own for each
+    /// controls mode, which is read once and shares its state with every other input test.
+    #[cfg(windows)]
+    #[test]
+    fn the_vehicle_camera_hold_follows_a_slow_mouse_after_a_pad() {
+        use super::super::{LastInput, Packets, camera_input, last_input};
+
+        const CHILD: &str = "LARP_TEST_CAMERA_INPUT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let ini = std::env::temp_dir().join(format!("larp-camera-input-{}.ini", std::process::id()));
+            std::fs::write(&ini, "vehicle_auto_center = auto\n").unwrap();
+            for controls in ["auto", "mnk", "pad"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("modules::gameinput::mouse::tests::the_vehicle_camera_hold_follows_a_slow_mouse_after_a_pad")
+                    .arg("--exact")
+                    .arg("--nocapture")
+                    .env(CHILD, "1")
+                    .env("LARP_CONTROLS", controls)
+                    .env("LARP_CONTROLS_INI", &ini)
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && out.contains("1 passed"),
+                    "{controls}: {out}\n{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            std::fs::remove_file(ini).unwrap();
+            return;
+        }
+
+        let holds = crate::vehicle::should_bypass_auto_center;
+        let mouse_mode = controls_mode() != ControlsMode::Pad;
+        crate::vehicle::set_hooked_for_test();
+        // Read now, as reading it sets the mode.
+        let _ = store();
+        let pressed = PadState { buttons: A, ..PadState::default() };
+        let mut packets = Packets::default();
+        let mut packet = 0;
+        for mode in [AutoCenterMode::Auto, AutoCenterMode::Off] {
+            crate::vehicle::set_auto_center_mode(mode);
+            let mut pad = || {
+                packet += 1;
+                packets.read(0, packet, u32::from(A), &pressed);
+            };
+            pad();
+            assert_eq!(camera_input(), Some(LastInput::Pad));
+            assert!(!holds(), "{mode:?}: the pad has the camera");
+
+            accumulate_mouse_motion(0, 0);
+            assert!(!holds(), "{mode:?}: a packet without motion takes nothing");
+            accumulate_mouse_motion(1, 0);
+            assert_eq!(last_input(), Some(LastInput::Pad), "too small for the prompts");
+            assert_eq!(camera_input(), Some(LastInput::KeyboardMouse));
+            assert_eq!(holds(), mouse_mode, "{mode:?}: the mouse has the camera");
+
+            pad();
+            assert_eq!(camera_input(), Some(LastInput::Pad));
+            assert!(!holds(), "{mode:?}: the pad has it again");
+        }
     }
 
     #[cfg(windows)]

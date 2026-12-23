@@ -15,9 +15,11 @@
 //!   pad inputs (WASD / numpad pitch and roll, Q / E / numpad yaw, ...);
 //!   [`seat`]'s `AircraftPilot` turns them on.
 //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
-//!   or `LARP_VEHICLE_AUTO_CENTER=0`): the call to the follow camera's
-//!   auto-center update is hooked; while the player is in a vehicle the
-//!   camera is held where the player left it, its springs at rest.
+//!   or `LARP_VEHICLE_AUTO_CENTER=0`): for mouse and keyboard control, the
+//!   call to the follow camera's auto-center update is hooked; while the
+//!   player is in a vehicle the camera is held where the player left it, its
+//!   springs at rest. Gamepad control keeps the title's own follow/auto-center
+//!   setting.
 //!
 //! Ported (reduced) from Darner (`crates/darner-hle/src/mousehook.rs`,
 //! GPL-3.0, TrustNo1; the same upstream as `crate::mousehook`): the seat read from the
@@ -30,7 +32,8 @@ use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
 
-use crate::modules::gameinput::mouse::{self, AutoCenterMode};
+use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsMode};
+use crate::modules::gameinput::{self, LastInput};
 
 /// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
@@ -115,12 +118,34 @@ pub fn note_mouse_motion() {
     }
 }
 
+/// As if the hook were installed, for a test in a process of its own.
+#[cfg(all(windows, test))]
+pub(crate) fn set_hooked_for_test() {
+    AC_HOOKED.store(true, Ordering::Relaxed);
+}
+
 /// Whether the vehicle camera auto-center call hook is installed (`F8` cycling available).
 pub fn auto_center_hook_active() -> bool {
     AC_HOOKED.load(Ordering::Relaxed)
 }
 
-fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
+/// Whether the title's camera is driven by keyboard or mouse input rather
+/// than a gamepad. LARP's vehicle auto-center override belongs to the mouse
+/// and keyboard controls; a gamepad keeps the title's Follow Speed setting.
+fn keyboard_or_mouse_controls(controls: ControlsMode, last: Option<LastInput>) -> bool {
+    controls != ControlsMode::Pad && matches!(last, None | Some(LastInput::KeyboardMouse))
+}
+
+fn should_bypass_auto_center_at(
+    mode: AutoCenterMode,
+    last_move_us: u64,
+    now: u64,
+    controls: ControlsMode,
+    last: Option<LastInput>,
+) -> bool {
+    if !keyboard_or_mouse_controls(controls, last) {
+        return false;
+    }
     match mode {
         AutoCenterMode::Off => true,
         AutoCenterMode::On => false,
@@ -130,9 +155,15 @@ fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u6
     }
 }
 
-fn should_bypass_auto_center() -> bool {
+pub(crate) fn should_bypass_auto_center() -> bool {
     let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
-    should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
+    should_bypass_auto_center_at(
+        mode,
+        LAST_MOUSE_MOVE_US.load(Ordering::Relaxed),
+        now_us(),
+        mouse::controls_mode(),
+        gameinput::camera_input(),
+    )
 }
 
 /// Updates the live vehicle camera auto-center mode (used by `F10 -> Controls`).
@@ -826,26 +857,94 @@ mod tests {
 
     #[test]
     fn auto_center_mode_delays_for_1_5s_and_cycles() {
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
-        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
+        let kbm = (ControlsMode::Auto, Some(LastInput::KeyboardMouse));
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::On,
+            100,
+            200,
+            kbm.0,
+            kbm.1
+        ));
+        assert!(should_bypass_auto_center_at(
+            AutoCenterMode::Off,
+            0,
+            10_000_000,
+            kbm.0,
+            kbm.1
+        ));
         // Auto mode: no mouse motion yet -> allow centering.
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            0,
+            500_000,
+            kbm.0,
+            kbm.1
+        ));
         // Within 1.5 s of mouse motion -> hold camera free.
         assert!(should_bypass_auto_center_at(
             AutoCenterMode::Auto,
             1_000_000,
-            2_499_999
+            2_499_999,
+            kbm.0,
+            kbm.1,
         ));
         // At/after 1.5 s idle -> smoothly auto-center.
         assert!(!should_bypass_auto_center_at(
             AutoCenterMode::Auto,
             1_000_000,
-            2_500_000
+            2_500_000,
+            kbm.0,
+            kbm.1,
         ));
         AUTO_CENTER_MODE.store(AutoCenterMode::On as u8, Ordering::SeqCst);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
         assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+    }
+
+    #[test]
+    fn auto_center_bypass_applies_to_mouse_and_keyboard_only() {
+        for controls in [ControlsMode::Auto, ControlsMode::Mnk, ControlsMode::Direct] {
+            assert!(keyboard_or_mouse_controls(controls, None));
+            assert!(keyboard_or_mouse_controls(
+                controls,
+                Some(LastInput::KeyboardMouse)
+            ));
+        }
+        for last in [
+            Some(LastInput::Pad),
+            Some(LastInput::PlayStationPad),
+            Some(LastInput::NintendoPad),
+        ] {
+            for controls in [
+                ControlsMode::Auto,
+                ControlsMode::Mnk,
+                ControlsMode::Direct,
+                ControlsMode::Pad,
+            ] {
+                assert!(
+                    !keyboard_or_mouse_controls(controls, last),
+                    "{controls:?} {last:?}"
+                );
+            }
+        }
+        // The controller keeps the title's follow settings even when the
+        // keyboard/mouse option holds the camera.
+        for mode in [
+            AutoCenterMode::On,
+            AutoCenterMode::Auto,
+            AutoCenterMode::Off,
+        ] {
+            for controls in [ControlsMode::Auto, ControlsMode::Mnk, ControlsMode::Direct] {
+                for last in [
+                    Some(LastInput::Pad),
+                    Some(LastInput::PlayStationPad),
+                    Some(LastInput::NintendoPad),
+                ] {
+                    assert!(!should_bypass_auto_center_at(mode, 1, 2, controls, last));
+                }
+            }
+        }
     }
 
     #[test]
