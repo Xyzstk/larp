@@ -228,6 +228,7 @@ fn prune_manifests(dir: &Path, own: &Path, max_kept: usize) {
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_DSTORAGE_CACHE_ZLIB",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -328,6 +329,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // description, so live A/B keeps the warm manifest.
     "LARP_DSP_REVERB",
     "LARP_SUBRENDER_WORKERS",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_DSTORAGE_BARRIER_PRIO",
+    "LARP_DSTORAGE_RESOURCE_RETRY",
     "LARP_REA_SCHED",
     // Recording and submission queue selection leave the PSO unchanged.
     "LARP_ASYNC_COMPUTE",
@@ -1527,7 +1531,7 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_RELEASE_SHADER_CODE",
             "LARP_TITLE_COMPILE_LIMIT", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
-            "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",
+            "LARP_SUBRENDER_WORKERS", "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_BARRIER_PRIO", "LARP_DSTORAGE_RESOURCE_RETRY", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -1548,6 +1552,9 @@ mod tests {
             ("LARP_INDIRECT_PARTS", "6"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
+            ("LARP_DSTORAGE_WORKERS", "4"),
+            ("LARP_DSTORAGE_BARRIER_PRIO", "1"),
+            ("LARP_DSTORAGE_RESOURCE_RETRY", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "ab"),
             ("LARP_OPT_RECORD_PRIORITY", "0"),

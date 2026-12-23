@@ -1,6 +1,6 @@
-//! The decoded-result store: the bytes a BCPack request with a file source
-//! decoded to, kept across runs so that the same request again is a read
-//! of the store and a copy, with no inflate and no BCPack decode.
+//! The decoded-result store: the bytes a BCPack request or an opted-in
+//! zlib-only request with a file source decoded to, kept across runs so
+//! repeated requests can skip decoding.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -29,8 +29,8 @@
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes. One reservation per key covers the copy, the queue and
 //! the write. A result that does not fit is not stored (counted). The
-//! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default), or sooner when storing more would leave its drive
+//! store stops taking entries at its in-memory index limit or
+//! `LARP_DSTORAGE_CACHE_GB` of data (256 by default), or sooner when storing more would leave its drive
 //! with less than [`KEEP_FREE`] free ([`Room`]).
 
 use std::cell::RefCell;
@@ -44,12 +44,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
-/// `LARP_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
+/// `LARP_DSTORAGE_CACHE_CHECK`, diagnostics builds: a hit is decoded
 /// as well and the two compared.
 pub(crate) fn check() -> bool {
     static CHECK: OnceLock<bool> = OnceLock::new();
     cfg!(feature = "diagnostics")
-        && *CHECK.get_or_init(|| std::env::var_os("LARP_DSTORAGE_CACHE_CHECK").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
+        && *CHECK.get_or_init(|| larp_core::switch::asked("LARP_DSTORAGE_CACHE_CHECK") == Some(true))
 }
 
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
@@ -75,6 +75,12 @@ const DEFAULT_CAP_GB: u64 = 256;
 const KEEP_FREE: u64 = 10 << 30;
 /// Bytes stored between two looks at the drive's free space.
 const LOOK_EVERY: u64 = 256 << 20;
+/// Only when experimental zlib-only caching is enabled: cap the index at
+/// this many live keys and prevent allocating a larger hash table (a 48-byte
+/// key + 24-byte location and control bytes, roughly 73 MiB of map storage,
+/// not a process RSS bound). At the measured ~72 KiB average result, this
+/// represents ~63 GiB of data; the disabled path retains the ordinary index.
+const MAX_ENTRIES: usize = (1 << 20) / 8 * 7;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
@@ -150,6 +156,13 @@ struct Pending {
 struct Store {
     data: PathBuf,
     cap: u64,
+    /// None preserves ordinary BCPack index growth. Some is experimental.
+    max_entries: Option<usize>,
+    // Capacity() can fall on deletion without freeing the existing buckets.
+    // Once the target allocation has been observed, never reserve again.
+    // Read/written under the index lock (Relaxed is sufficient).
+    index_at_limit: AtomicBool,
+    zlib_only: bool,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
     pending: Arc<Mutex<Pending>>,
@@ -162,6 +175,9 @@ impl Store {
         Self {
             data: dir.join("data.bin"),
             cap,
+            max_entries: None,
+            index_at_limit: AtomicBool::new(false),
+            zlib_only: false,
             index: RwLock::new(IndexMap::default()),
             pending: Arc::default(),
             queue: Mutex::new(VecDeque::new()),
@@ -258,7 +274,9 @@ fn enqueue_entry_with_wake(store: &Store, writing: &AtomicBool, entry: Kept, wak
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
     let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
-    let store = Store::new(&dir, cap);
+    let mut store = Store::new(&dir, cap);
+    store.zlib_only = larp_core::switch::on("LARP_DSTORAGE_CACHE_ZLIB");
+    store.max_entries = store.zlib_only.then_some(MAX_ENTRIES);
     if STORE.set(store).is_err() {
         return;
     }
@@ -408,7 +426,8 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let data_len = data.metadata()?.len();
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
+    let mut map =
+        IndexMap::with_capacity_and_hasher(whole.min(store.max_entries.unwrap_or(usize::MAX)), Default::default());
     let (mut data_end, mut bad) = (HEADER, 0u64);
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
@@ -434,9 +453,21 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 continue;
             }
             let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
-            // A later record of a key (one stored again after a bad read) wins.
-            map.insert(key, loc);
+            // Keep the on-disk extent even when this launch does not serve
+            // previously written experimental zlib-only entries.
             data_end = data_end.max(loc.offset + loc.record_len());
+            if !store.zlib_only && key.zlib_only() {
+                continue;
+            }
+            // A later record of a key (one stored again after a bad read)
+            // wins. Past the entry limit (a store written by a build
+            // without one) the rest stay on disk, not in memory.
+            if let Some(previous) = map.get_mut(&key) {
+                // Replacing with insert can reserve another table when this one is full.
+                *previous = loc;
+            } else if store.max_entries.is_none_or(|max| map.len() < max) {
+                map.insert(key, loc);
+            }
         }
         remaining -= take;
         at += bytes as u64;
@@ -460,7 +491,10 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         unindexed_data_bytes = data_len - data_end,
         "dstorage store: read"
     );
-    *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
+    let mut live_index = store.index.write().unwrap_or_else(|e| e.into_inner());
+    store.index_at_limit.store(store.max_entries.is_some_and(|max| map.capacity() >= max), Relaxed);
+    *live_index = map;
+    drop(live_index);
     Ok(Files {
         data,
         index,
@@ -484,6 +518,44 @@ struct IndexBatch {
     pending: Vec<(Key, Loc)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexAdmission { Fits, Reserve(usize), Refuse }
+
+/// Count staged unpublished keys too. HashMap::capacity is the number of
+/// entries that fit without reallocating, not the number of allocated buckets:
+/// after a tombstone the old allocation can be full despite len < max.
+fn index_admission(index: &IndexMap, max: usize, at_limit: bool, staged: usize) -> IndexAdmission {
+    let Some(needed) = staged.checked_add(1) else { return IndexAdmission::Refuse };
+    if needed > max.saturating_sub(index.len()) {
+        IndexAdmission::Refuse
+    } else if needed <= index.capacity().saturating_sub(index.len()) {
+        IndexAdmission::Fits
+    } else if at_limit {
+        IndexAdmission::Refuse
+    } else {
+        IndexAdmission::Reserve(needed)
+    }
+}
+
+/// Reserve the entire staged group plus its next key before data is written.
+/// Only the writer inserts. Reader evictions cannot consume insertion room.
+/// Recheck under the write lock; a reserve is permitted only below the target
+/// allocation, and record its high-water immediately (even if later evicted).
+fn reserve_index_room(store: &Store, max: usize, staged: usize) -> std::io::Result<bool> {
+    let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+    match index_admission(&index, max, store.index_at_limit.load(Relaxed), staged) {
+        IndexAdmission::Fits => Ok(true),
+        IndexAdmission::Refuse => Ok(false),
+        IndexAdmission::Reserve(needed) => {
+            index.try_reserve(needed).map_err(std::io::Error::other)?;
+            if index.capacity() >= max {
+                store.index_at_limit.store(true, Relaxed);
+            }
+            Ok(true)
+        }
+    }
+}
+
 /// Writes data first. The writer publishes its index records as a group.
 fn stage_entry(
     store: &Store,
@@ -492,11 +564,22 @@ fn stage_entry(
     write_buf: &mut Vec<u8>,
     batch: &mut IndexBatch,
 ) -> std::io::Result<WriteOutcome> {
-    if batch.pending.iter().any(|(key, _)| *key == entry.key)
-        || store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key)
-    {
+    if batch.pending.iter().any(|(key, _)| *key == entry.key) {
         return Ok(WriteOutcome::Duplicate);
     }
+    let reserve = {
+        let index = store.index.read().unwrap_or_else(|e| e.into_inner());
+        if index.contains_key(&entry.key) {
+            return Ok(WriteOutcome::Duplicate);
+        }
+        match store.max_entries.map(|max| index_admission(
+            &index, max, store.index_at_limit.load(Relaxed), batch.pending.len()
+        )) {
+            Some(IndexAdmission::Refuse) => return Ok(WriteOutcome::OverCap),
+            Some(IndexAdmission::Reserve(_)) => store.max_entries,
+            _ => None,
+        }
+    };
     let bytes = &entry.bytes;
     let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
         return Ok(WriteOutcome::Oversized);
@@ -507,8 +590,13 @@ fn stage_entry(
         len,
         crc: zlib_rs::crc32::crc32(0, bytes),
     };
-    if files.data_end.saturating_add(loc.record_len()) > store.cap {
+    let Some(data_end) = files.data_end.checked_add(loc.record_len()).filter(|&end| end <= store.cap) else {
         return Ok(WriteOutcome::OverCap);
+    };
+    if let Some(max) = reserve {
+        if !reserve_index_room(store, max, batch.pending.len())? {
+            return Ok(WriteOutcome::OverCap);
+        }
     }
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
@@ -541,7 +629,7 @@ fn stage_entry(
     if write_buf.capacity() > SCRATCH_RETAIN_CAP {
         *write_buf = Vec::new();
     }
-    files.data_end += loc.record_len();
+    files.data_end = data_end;
     Ok(WriteOutcome::Stored)
 }
 
@@ -559,6 +647,11 @@ impl IndexBatch {
         let mut bytes = 0u64;
         let entries = {
             let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+            if store.max_entries.is_some() {
+                // Bounded mode reserved the entire batch before data writes.
+                // Only readers can remove, never insert, in the interval.
+                debug_assert!(self.pending.len() <= index.capacity().saturating_sub(index.len()));
+            }
             for (key, loc) in self.pending.drain(..) {
                 bytes += u64::from(loc.len);
                 index.insert(key, loc);
@@ -639,7 +732,8 @@ fn write(store: &Store, mut files: Files) {
                     if !FULL.swap(true, Relaxed) {
                         tracing::debug!(
                             cap_gb = store.cap >> 30,
-                            "dstorage store: full (LARP_DSTORAGE_CACHE_GB); nothing more is stored"
+                            max_entries = ?store.max_entries,
+                            "dstorage store: full (LARP_DSTORAGE_CACHE_GB or the index entry limit); nothing more is stored"
                         );
                     }
                     OVER_CAP.fetch_add(1, Relaxed);
@@ -711,6 +805,10 @@ impl Hash for Key {
 }
 
 impl Key {
+    fn zlib_only(self) -> bool {
+        self.0[KEY - 4..] == (ZLIB as u32).to_le_bytes()
+    }
+
     fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
@@ -727,21 +825,37 @@ impl Key {
     }
 }
 
+/// BCPack with or without zlib is unchanged. Zlib-only is opt-in; a plain
+/// copy never uses the decoded result store.
+fn decodes(options: u64, zlib_only: bool) -> bool {
+    options & BCPACK != 0 || (options & ZLIB != 0 && zlib_only)
+}
+
 /// A request the store could serve or keep.
 pub(crate) struct Wanted<'a> {
     key: Key,
     file: &'a FileId,
 }
 
-/// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// A BCPack request or opted-in zlib-only request from a known file.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    let state = STATE.load(Acquire);
+    let zlib_only = request.options & (BCPACK | ZLIB) == ZLIB
+        && STORE.get().is_some_and(|store| store.zlib_only);
+    wanted_in(state, request, file, zlib_only)
+}
+
+/// [`wanted`] with the store in `state` and the selected mode.
+fn wanted_in<'a>(
+    state: u8,
+    request: &Request,
+    file: Option<&'a FileId>,
+    zlib_only: bool,
+) -> Option<Wanted<'a>> {
+    if !decodes(request.options, zlib_only) {
         return None;
     }
-    match STATE.load(Acquire) {
+    match state {
         LOADING | READY => {}
         _ => return None,
     }
@@ -1017,7 +1131,7 @@ pub(crate) fn report() {
     };
     let mb = |b: u64| b as f64 / 1e6;
     tracing::debug!(
-        "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
+        "dstorage store ({state}): decoded requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          pending or already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
@@ -1122,9 +1236,9 @@ mod tests {
         }
     }
 
-    fn fake_key(file: &FileId, offset: u64, len: u32) -> Key {
-        let req = Request {
-            options: BCPACK,
+    fn fake_request(options: u64, offset: u64, len: u32) -> Request {
+        Request {
+            options,
             destination: std::ptr::null_mut(),
             _page_offset: 0,
             destination_size: len,
@@ -1134,8 +1248,11 @@ mod tests {
             intermediate_size: 0,
             tag: 0,
             name: std::ptr::null(),
-        };
-        Key::of(file, &req)
+        }
+    }
+
+    fn fake_key(file: &FileId, offset: u64, len: u32) -> Key {
+        Key::of(file, &fake_request(BCPACK, offset, len))
     }
 
     fn make_entry(file: &FileId, offset: u64, payload: Vec<u8>) -> Entry {
@@ -1145,6 +1262,41 @@ mod tests {
             path: file.path.clone(),
             bytes: payload,
         }
+    }
+
+    #[test]
+    fn zlib_alone_bcpack_and_both_are_stored_a_plain_copy_is_not() {
+        assert!(decodes(ZLIB, true));
+        assert!(!decodes(ZLIB, false));
+        assert!(decodes(BCPACK, false));
+        assert!(decodes(ZLIB | BCPACK, false));
+        assert!(decodes(BCPACK, true));
+        assert!(decodes(ZLIB | BCPACK, true));
+        assert!(!decodes(0, true));
+        assert!(!decodes(MEMORY_SOURCE, true));
+    }
+
+    /// The whole gate, not only `decodes`: a zlib-only request from a known
+    /// file is wanted while the store is open, under a key of its own.
+    #[test]
+    fn a_zlib_only_request_from_a_known_file_is_wanted() {
+        let file = fake_file(r"C:\game\a.rpf");
+        let zlib = fake_request(ZLIB, 4096, 8192);
+        assert!(wanted_in(READY, &zlib, Some(&file), false).is_none());
+        let bcpack = fake_request(BCPACK | ZLIB, 4096, 8192);
+        assert!(wanted_in(READY, &bcpack, Some(&file), false).is_some());
+        for state in [LOADING, READY] {
+            let w = wanted_in(state, &zlib, Some(&file), true).expect("zlib alone is wanted");
+            assert!(w.key == Key::of(&file, &zlib));
+            assert!(w.key != fake_key(&file, 4096, 8192), "BCPack keys apart");
+        }
+        assert!(wanted_in(READY, &fake_request(BCPACK | ZLIB, 0, 64), Some(&file), true).is_some());
+        assert!(wanted_in(READY, &fake_request(0, 0, 64), Some(&file), true).is_none());
+        let from_memory = fake_request(ZLIB | MEMORY_SOURCE, 0, 64);
+        assert!(wanted_in(READY, &from_memory, Some(&file), true).is_none());
+        assert!(wanted_in(READY, &zlib, None, true).is_none());
+        assert!(wanted_in(FAILED, &zlib, Some(&file), true).is_none());
+        assert!(wanted_in(OFF, &zlib, Some(&file), true).is_none());
     }
 
     #[test]
@@ -1268,6 +1420,228 @@ mod tests {
         assert_eq!(reloaded_files.data_end, expected_data_end);
         assert_eq!(w_small.get_from(&reloaded).expect("reloaded small").bytes(), small.as_slice());
         assert_eq!(w_large.get_from(&reloaded).expect("reloaded large").bytes(), large.as_slice());
+    }
+
+    /// The opt-in index holds at most `max_entries`, however much room
+    /// the data cap leaves: past it nothing more is stored, and a store with more
+    /// (written without the limit) loads only that many into memory.
+    #[test]
+    fn staged_entries_fill_the_cap_before_publication() {
+        let dir = TempDir::new("batch-entry-limit");
+        let file = fake_file("ordinary-cache.bin");
+        let entries: Vec<_> = (0..3)
+            .map(|i| make_entry(&file, 4096 * (i + 1), vec![i as u8; 64]))
+            .collect();
+        let mut store = Store::new(&dir.0, u64::MAX);
+        store.max_entries = Some(2);
+        let mut files = load(&store, &dir.0).unwrap();
+        let mut batch = IndexBatch::default();
+        let mut buf = Vec::new();
+        for entry in &entries[..2] {
+            assert!(matches!(stage_entry(&store, &mut files, entry, &mut buf, &mut batch), Ok(WriteOutcome::Stored)));
+        }
+        let ends = (files.data_end, files.index_end);
+        assert!(matches!(stage_entry(&store, &mut files, &entries[0], &mut buf, &mut batch), Ok(WriteOutcome::Duplicate)));
+        assert!(matches!(stage_entry(&store, &mut files, &entries[2], &mut buf, &mut batch), Ok(WriteOutcome::OverCap)));
+        assert_eq!((files.data_end, files.index_end), ends);
+        assert_eq!(files.data.metadata().unwrap().len(), ends.0);
+        assert_eq!(files.index.metadata().unwrap().len(), ends.1);
+        assert!(store.index.read().unwrap().is_empty());
+        batch.publish(&store, &mut files).unwrap();
+        assert_eq!(files.index_end, ends.1 + (2 * INDEX_RECORD) as u64);
+        assert!(matches!(stage_entry(&store, &mut files, &entries[0], &mut buf, &mut batch), Ok(WriteOutcome::Duplicate)));
+        drop(files);
+
+        let mut reopened = Store::new(&dir.0, u64::MAX);
+        reopened.max_entries = Some(2);
+        let mut files = load(&reopened, &dir.0).unwrap();
+        let index = reopened.index.read().unwrap();
+        assert_eq!(index.len(), 2);
+        assert!(entries[..2].iter().all(|e| index.contains_key(&e.key)));
+        assert!(!index.contains_key(&entries[2].key));
+        drop(index);
+
+        // A cursor whose next end cannot fit in u64 must fail before trying IO.
+        reopened.max_entries = Some(3);
+        let actual_size = files.data.metadata().unwrap().len();
+        files.data_end = u64::MAX - 1;
+        assert!(matches!(stage_entry(&reopened, &mut files, &entries[2], &mut buf, &mut batch), Ok(WriteOutcome::OverCap)));
+        assert_eq!(files.data_end, u64::MAX - 1);
+        assert_eq!(files.data.metadata().unwrap().len(), actual_size);
+        assert!(batch.pending.is_empty());
+    }
+
+    #[test]
+    fn a_tombstone_at_the_allocation_limit_refuses_before_writing() {
+        // Same KeyHasher/request shape as the reviewed 917,504-key
+        // reproducer, one lower-sized full load-factor table for fast CI.
+        const LIMIT: usize = 896;
+        let dir = TempDir::new("index-tombstone");
+        let mut store = Store::new(&dir.0, u64::MAX);
+        store.max_entries = Some(LIMIT);
+        let mut files = load(&store, &dir.0).unwrap();
+        let mut file = fake_file("ordinary-cache.bin");
+        file.path_hash = 1;
+        file.size = 1 << 34;
+        file.time = 23;
+        let key = |i: usize| {
+            let mut r = fake_request(ZLIB, i as u64 * 1024, 4096);
+            r.source_size = 1024;
+            r.intermediate_size = 4096;
+            Key::of(&file, &r)
+        };
+        // Exercise actual reserve/high-water path, then synthesize the full
+        // index without writing hundreds of individual records.
+        assert!(reserve_index_room(&store, LIMIT, LIMIT-1).unwrap());
+        assert!(store.index_at_limit.load(Relaxed));
+        {
+            let mut index = store.index.write().unwrap();
+            assert_eq!(index.capacity(), LIMIT);
+            for i in 0..LIMIT {
+                index.insert(key(i), Loc { offset: HEADER, path_len: 1, len: 1, crc: 0 });
+            }
+            assert_eq!(index.len(), LIMIT);
+            index.remove(&key(0)).expect("reviewed tombstone");
+            assert_eq!((index.len(),index.capacity()), (LIMIT-1,LIMIT-1));
+        }
+        let entry = Entry {key:key(LIMIT),path:file.path.clone(),bytes:vec![0;64]};
+        let ends=(files.data_end,files.index_end);
+        let mut batch=IndexBatch::default();
+        assert!(matches!(stage_entry(&store,&mut files,&entry,&mut Vec::new(),&mut batch), Ok(WriteOutcome::OverCap)));
+        assert_eq!((files.data_end,files.index_end),ends);
+        assert_eq!((files.data.metadata().unwrap().len(),files.index.metadata().unwrap().len()),ends);
+        assert!(batch.pending.is_empty());
+        let index=store.index.read().unwrap();
+        assert_eq!((index.len(),index.capacity()),(LIMIT-1,LIMIT-1));
+        assert!(!index.contains_key(&entry.key));
+    }
+
+    #[test]
+    fn disabled_zlib_records_do_not_fill_the_live_index_after_reopen() {
+        let dir = TempDir::new("batch-zlib-opt-out");
+        let file = fake_file("ordinary-cache.bin");
+        let mut zlib = make_entry(&file, 4096, vec![1; 64]);
+        zlib.key = Key::of(&file, &fake_request(ZLIB, 4096, 64));
+        let bcpack = make_entry(&file, 8192, vec![2; 64]);
+        let mut tail = make_entry(&file, 12288, vec![3; 64]);
+        tail.key = Key::of(&file, &fake_request(ZLIB, 12288, 64));
+        let second_bcpack = make_entry(&file, 16384, vec![4;64]);
+        // Simulate a historical experimental cache written without the cap.
+        let mut store = Store::new(&dir.0, 64 << 20);
+        store.zlib_only = true;
+        let mut files = load(&store, &dir.0).unwrap();
+        let mut buf = Vec::new();
+        let mut batch = IndexBatch::default();
+        for entry in [&zlib, &bcpack, &tail, &second_bcpack] {
+            assert!(matches!(stage_entry(&store, &mut files, entry, &mut buf, &mut batch), Ok(WriteOutcome::Stored)));
+        }
+        batch.publish(&store, &mut files).unwrap();
+        let ends = (files.data_end, files.index_end);
+        drop(files);
+
+        let disabled = Store::new(&dir.0, 64 << 20);
+        // The default path does not inherit even a tiny experimental cap.
+        let files = load(&disabled, &dir.0).unwrap();
+        assert_eq!((files.data_end, files.index_end), ends);
+        assert!(disabled.max_entries.is_none());
+        assert_eq!(disabled.index.read().unwrap().len(), 2);
+        assert!(disabled.index.read().unwrap().contains_key(&bcpack.key));
+        assert!(disabled.index.read().unwrap().contains_key(&second_bcpack.key));
+        assert!(!disabled.index.read().unwrap().contains_key(&zlib.key));
+        drop(files);
+
+        let mut enabled = Store::new(&dir.0, 64 << 20);
+        enabled.zlib_only = true;
+        enabled.max_entries = Some(2);
+        let files = load(&enabled, &dir.0).unwrap();
+        assert_eq!((files.data_end, files.index_end), ends);
+        assert_eq!(enabled.index.read().unwrap().len(), 2);
+        assert!(enabled.index.read().unwrap().contains_key(&zlib.key));
+        assert!(!enabled.index.read().unwrap().contains_key(&second_bcpack.key));
+    }
+
+    #[test]
+    fn index_entries_are_limited_apart_from_the_data_cap() {
+        // What `MAX_ENTRIES`' memory bound counts an entry as.
+        assert_eq!(std::mem::size_of::<(Key, Loc)>(), 72);
+
+        let dir = TempDir::new("entry-limit");
+        let file = fake_file("G:\\data\\small.rpf");
+        let entries: Vec<Entry> = (0..5u64)
+            .map(|i| make_entry(&file, 0x1000 * (i + 1), vec![i as u8; 64]))
+            .collect();
+        let mut write_buf = Vec::new();
+
+        // Written without a limit (as before it), then limited to 3.
+        let unlimited = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&unlimited, &dir.0).expect("load new store");
+        for e in &entries {
+            assert!(matches!(
+                append_entry(&unlimited, &mut files, e, &mut write_buf).expect("write"),
+                WriteOutcome::Stored
+            ));
+        }
+        // A bad read drops a key. A successful retry appends a newer record for it.
+        unlimited.index.write().unwrap().remove(&entries[0].key);
+        let repair_offset = files.data_end;
+        assert!(matches!(
+            append_entry(&unlimited, &mut files, &entries[0], &mut write_buf).expect("repair"),
+            WriteOutcome::Stored
+        ));
+        let data_end = files.data_end;
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        let mut limited = Store::new(&dir.0, 64 << 20);
+        limited.max_entries = Some(3);
+        let mut files = load(&limited, &dir.0).expect("reload limited");
+        {
+            let index = limited.index.read().unwrap();
+            assert_eq!(index.len(), 3, "only the limit is held in memory");
+            assert_eq!(index[&entries[0].key].offset, repair_offset, "the latest repair wins");
+            let initial = IndexMap::with_capacity_and_hasher(limited.max_entries.unwrap(), Default::default());
+            assert_eq!(index.capacity(), initial.capacity(), "a repair must not grow a full index");
+        }
+        assert_eq!(
+            files.data_end, data_end,
+            "records past the limit are kept on disk, not overwritten"
+        );
+        let held = Wanted {
+            key: entries[0].key,
+            file: &file,
+        };
+        assert_eq!(
+            held.get_from(&limited).expect("a held entry").bytes(),
+            &[0u8; 64][..]
+        );
+
+        let more = make_entry(&file, 0x9000, vec![9; 64]);
+        assert!(matches!(
+            append_entry(&limited, &mut files, &more, &mut write_buf).expect("over the limit"),
+            WriteOutcome::OverCap
+        ));
+        assert!(matches!(
+            append_entry(&limited, &mut files, &entries[1], &mut write_buf).expect("a held key"),
+            WriteOutcome::Duplicate
+        ));
+        assert_eq!(files.data_end, data_end, "nothing written past the limit");
+
+        // A fresh store with room under the data cap still stops at the limit.
+        let dir = TempDir::new("entry-limit-fresh");
+        let mut fresh = Store::new(&dir.0, 64 << 20);
+        fresh.max_entries = Some(2);
+        let mut files = load(&fresh, &dir.0).expect("load fresh");
+        let outcomes: Vec<bool> = entries
+            .iter()
+            .map(|e| {
+                matches!(
+                    append_entry(&fresh, &mut files, e, &mut write_buf).expect("write"),
+                    WriteOutcome::Stored
+                )
+            })
+            .collect();
+        assert_eq!(outcomes, [true, true, false, false, false]);
+        assert_eq!(fresh.index.read().unwrap().len(), 2);
     }
 
     #[test]
