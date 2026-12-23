@@ -24,7 +24,8 @@ Cosmetic documentation nits (typos, grammar, formatting, style or minor wording 
 A rule citation without a concrete reason is not enough. Do not speculate about code you did not inspect. Findings must concern this PR's changes; pre-existing problems belong in a separate, clearly labelled note.
 
 ## 3. Choose the right outcome
-- **`APPROVE`:** the change is useful, safe, and ready under the checks appropriate to its risk. Nits and follow-ups may remain.
+- **`APPROVE`:** the change is useful, safe, and fully reviewed for its risk; do not wait for pending CI to finish before approving. Nits and follow-ups may remain.
+- **CI is an independent merge gate:** every required CI check must pass before merge. Pending or failing CI blocks merge even when the PR is approved; request changes only when a failure reveals an actionable code defect or missing author work.
 - **`REQUEST-CHANGES`:** the change is useful or potentially useful, but contains fixable defects or author-actionable missing evidence. Give a short, ordered repair list. Keep the PR open.
 - **`COMMENT`:** no code change is currently required from the author, but a non-blocking concern or an external validation/maintainer decision remains. State exactly what remains unverified. Do not use this to disguise a blocking defect.
 - **`PARK` (label `parked`):** use only when progress is temporarily blocked by an external dependency, unavailable hardware, an upstream decision, or a superseding stack. Keep the PR open; record the reason, owner if known, and the condition for resuming. Do not close a useful PR just to park it.
