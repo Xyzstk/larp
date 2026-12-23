@@ -228,6 +228,8 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
+      # A green Windows run must execute the DXIL reference and disassembly assertions.
+      DXIL_CONFORMANCE_REQUIRED: "1"
       # Test builds keep file and line numbers for backtraces and leave out the data only a
       # debugger reads: less to compile, link and store. The release build is not affected.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
