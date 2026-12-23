@@ -1582,7 +1582,19 @@ pub(crate) mod drawstat {
     pub(crate) const TEXTURE_SRV: usize = OWNED_SRV + 2;
     /// Direct misses whose completed use could be retained.
     pub(crate) const DIRECT_STORED: usize = TEXTURE_SRV + 2;
-    const N: usize = DIRECT_STORED + 1;
+    /// Title writes entering the host-heap making path.
+    pub(crate) const WRITE_CALLS: usize = DIRECT_STORED + 1;
+    /// Writes whose record is unchanged and do not force a remake.
+    pub(crate) const WRITE_SAME: usize = WRITE_CALLS + 1;
+    /// Writes whose record changed or which force a remake.
+    pub(crate) const WRITE_CHANGED: usize = WRITE_SAME + 1;
+    /// Contended stripe and ahead-slot waits for title writes.
+    pub(crate) const WRITE_LOCK_WAITS: usize = WRITE_CHANGED + 1;
+    pub(crate) const WRITE_LOCK_WAIT_T: usize = WRITE_LOCK_WAITS + 1;
+    /// Acquired stripe holds for title writes.
+    pub(crate) const WRITE_LOCK_HOLDS: usize = WRITE_LOCK_WAIT_T + 1;
+    pub(crate) const WRITE_LOCK_HOLD_T: usize = WRITE_LOCK_HOLDS + 1;
+    const N: usize = WRITE_LOCK_HOLD_T + 1;
 
     /// The bucket for a call to `readable`: empty views return before any
     /// other classification; otherwise keep the classification found.
@@ -1618,6 +1630,71 @@ pub(crate) mod drawstat {
         FEWEST_FREE.fetch_min(u64::from(free), Relaxed);
     }
 
+    /// Struct fields drop in declaration order. Release the stripe before the observer can
+    /// flush thread counters into shared atomics, including on an early return from make_from.
+    pub(super) struct ObservedGuard<G, S> {
+        guard: G,
+        _after_unlock: S,
+    }
+
+    impl<G, S> ObservedGuard<G, S> {
+        pub(super) fn new(guard: G, after_unlock: S) -> Self {
+            Self { guard, _after_unlock: after_unlock }
+        }
+    }
+
+    impl<G: std::ops::Deref, S> std::ops::Deref for ObservedGuard<G, S> {
+        type Target = G::Target;
+
+        fn deref(&self) -> &Self::Target {
+            &self.guard
+        }
+    }
+
+    impl<G: std::ops::DerefMut, S> std::ops::DerefMut for ObservedGuard<G, S> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.guard
+        }
+    }
+
+    #[cfg(test)]
+    mod observed_guard_tests {
+        use super::ObservedGuard;
+        use std::{cell::Cell, sync::Mutex};
+
+        struct OnDrop<F: FnOnce()>(Option<F>);
+
+        impl<F: FnOnce()> Drop for OnDrop<F> {
+            fn drop(&mut self) {
+                (self.0.take().unwrap())();
+            }
+        }
+
+        #[test]
+        fn the_write_observer_runs_once_after_the_stripe_is_available_on_every_exit() {
+            let stripe = Mutex::new(0);
+            let observations = Cell::new(0);
+            let write = |early: bool| {
+                let guard = stripe.lock().unwrap();
+                let after = OnDrop(Some(|| {
+                    assert!(stripe.try_lock().is_ok(), "shared diagnostics work held the stripe");
+                    observations.set(observations.get() + 1);
+                }));
+                let mut held = ObservedGuard::new(guard, after);
+                *held += 1;
+                if early {
+                    return;
+                }
+                *held += 1;
+            };
+            write(true);
+            assert_eq!(observations.get(), 1);
+            write(false);
+            assert_eq!(observations.get(), 2);
+            assert_eq!(*stripe.lock().unwrap(), 3);
+        }
+    }
+
     /// A span of the thread's time: counted once and its ticks added when
     /// dropped.
     pub(crate) struct Span(usize, usize, u64);
@@ -1631,7 +1708,13 @@ pub(crate) mod drawstat {
             let t = ticks().wrapping_sub(self.2);
             add(self.0, 1);
             add(self.1, t);
-            if self.0 == TABLES && LOCAL.with(|l| l[TABLES].get()) >= 256 {
+            // Write-only threads also flush periodically so their counters reach the shared line.
+            let flush_at = match self.0 {
+                TABLES => 256,
+                WRITE_LOCK_HOLDS => 64,
+                _ => 0,
+            };
+            if flush_at != 0 && LOCAL.with(|l| l[self.0].get()) >= flush_at {
                 flush();
             }
         }
@@ -1683,6 +1766,16 @@ pub(crate) mod drawstat {
             "  readable per frame: direct hits {:.0}, misses {:.0}, sampler skips {:.0}, staged placed reads marked ready {:.0}, staged owned SRV hits {:.0}, misses {:.0}, staged texture SRV hits {:.0}, misses {:.0}, direct stored {:.0}",
             v[DIRECT_HITS], v[DIRECT_MISSES], v[SAMPLER_SKIPS], v[PLACED_READY],
             v[OWNED_SRV], v[OWNED_SRV + 1], v[TEXTURE_SRV], v[TEXTURE_SRV + 1], v[DIRECT_STORED],
+        );
+        tracing::debug!(
+            "  host descriptor writes per frame: {:.0} calls, {:.0} unchanged/no-force candidates, {:.0} changed/forced; stripe/slot waits {:.0} ({:.2} ms), holds {:.0} ({:.2} ms)",
+            v[WRITE_CALLS],
+            v[WRITE_SAME],
+            v[WRITE_CHANGED],
+            v[WRITE_LOCK_WAITS],
+            ms(WRITE_LOCK_WAIT_T),
+            v[WRITE_LOCK_HOLDS],
+            ms(WRITE_LOCK_HOLD_T),
         );
         tracing::debug!(
             "  texture reads on the bind path per frame: {:.0} with their host side found; {:.0} asks answered by a \
@@ -2064,36 +2157,54 @@ impl HostHeap {
     /// descriptor write ([`AheadSlot`]). Other slots sharing the same stripe
     /// never wait.
     fn lock_stripe(&self, index: u32) -> std::sync::MutexGuard<'_, Installed<Shadow>> {
-        self.lock_stripe_for(index, false)
+        self.lock_stripe_for(index, false, false)
     }
 
-    fn lock_stripe_for(&self, index: u32, for_draw: bool) -> std::sync::MutexGuard<'_, Installed<Shadow>> {
+    fn lock_stripe_for(
+        &self,
+        index: u32,
+        for_draw: bool,
+        for_write: bool,
+    ) -> std::sync::MutexGuard<'_, Installed<Shadow>> {
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         loop {
             #[cfg(not(feature = "diagnostics"))]
             let guard = {
-                let _ = for_draw;
+                let _ = (for_draw, for_write);
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
             };
-            // For a draw, the wait is timed only when another thread holds
-            // the lock.
+            // For a draw or title write, time only a contended lock.
             #[cfg(feature = "diagnostics")]
             let guard = {
-                let free = if for_draw {
-                    drawstat::add(drawstat::LOOKED, 1);
+                let free = if for_draw || for_write {
+                    if for_draw {
+                        drawstat::add(drawstat::LOOKED, 1);
+                    }
                     stripe.try_lock().ok()
                 } else {
                     None
                 };
                 free.unwrap_or_else(|| {
-                    let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+                    let _blocked = if for_draw {
+                        Some(drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T))
+                    } else if for_write {
+                        Some(drawstat::span(drawstat::WRITE_LOCK_WAITS, drawstat::WRITE_LOCK_WAIT_T))
+                    } else {
+                        None
+                    };
                     stripe.lock().unwrap_or_else(|e| e.into_inner())
                 })
             };
             if self.ahead_slot.is_reserved(index) {
                 drop(guard);
                 #[cfg(feature = "diagnostics")]
-                let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+                let _blocked = if for_draw {
+                    Some(drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T))
+                } else if for_write {
+                    Some(drawstat::span(drawstat::WRITE_LOCK_WAITS, drawstat::WRITE_LOCK_WAIT_T))
+                } else {
+                    None
+                };
                 self.ahead_slot.wait_not(index);
                 continue;
             }
@@ -2801,11 +2912,32 @@ impl HostHeap {
         if by == By::Ahead {
             return self.make_ahead(index, handle);
         }
-        let mut installed = self.lock_stripe_for(index, for_draw);
+        #[cfg(feature = "diagnostics")]
+        if by == By::Write {
+            drawstat::add(drawstat::WRITE_CALLS, 1);
+        }
+        let guard = self.lock_stripe_for(index, for_draw, by == By::Write);
+        #[cfg(not(feature = "diagnostics"))]
+        let mut installed = guard;
+        #[cfg(feature = "diagnostics")]
+        let mut installed = drawstat::ObservedGuard::new(guard, (by == By::Write).then(|| {
+            drawstat::span(drawstat::WRITE_LOCK_HOLDS, drawstat::WRITE_LOCK_HOLD_T)
+        }));
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        #[cfg(feature = "diagnostics")]
+        if by == By::Write {
+            drawstat::add(
+                if matches!(again, Again::No) && prev_made == key {
+                    drawstat::WRITE_SAME
+                } else {
+                    drawstat::WRITE_CHANGED
+                },
+                1,
+            );
+        }
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let placed_pass = matches!(again, Again::Placed(..));
         if let Again::Placed(heaps, _) = again {
