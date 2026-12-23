@@ -37,10 +37,13 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
             .filter_map(Result::ok)
         {
             let path = entry.path();
-            if !entry.file_type().is_file() || !looks_like_pe(path) {
+            if !entry.file_type().is_file() {
                 continue;
             }
-            let info = match std::fs::read(path)
+            let Some(data) = read_pe(path) else {
+                continue;
+            };
+            let info = match data
                 .map_err(anyhow::Error::from)
                 .and_then(|d| ImageInfo::parse(&d).map_err(anyhow::Error::from))
             {
@@ -113,12 +116,68 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     Ok(())
 }
 
-/// Cheap pre-filter: an `MZ` header, regardless of extension (console
-/// packages do not always use .exe/.dll).
-fn looks_like_pe(path: &Path) -> bool {
+/// Read an extension-agnostic PE from one handle. Open/read errors during
+/// the cheap MZ sniff keep the old skip behavior; errors after a valid MZ
+/// header are returned to the caller for reporting.
+fn read_pe(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
+    let mut file = std::fs::File::open(path).ok()?;
     let mut magic = [0u8; 2];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok()
-        && &magic == b"MZ"
+    if file.read_exact(&mut magic).is_err() || &magic != b"MZ" {
+        return None;
+    }
+    Some({
+        let capacity = file
+            .metadata()
+            .ok()
+            .and_then(|metadata| usize::try_from(metadata.len()).ok())
+            .unwrap_or(0);
+        let mut data = Vec::with_capacity(capacity);
+        data.extend_from_slice(&magic);
+        file.read_to_end(&mut data).map(|_| data)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_pe;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_file(bytes: &[u8]) -> PathBuf {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("larp-census-pe-{}-{id}.bin", std::process::id()));
+        fs::write(&path, bytes).expect("write test PE");
+        path
+    }
+
+    #[test]
+    fn read_pe_skips_non_mz_files() {
+        let path = temp_file(b"not a PE");
+        assert!(read_pe(&path).is_none());
+        fs::remove_file(path).expect("remove test file");
+    }
+
+    #[test]
+    fn read_pe_returns_the_entire_file_from_offset_zero() {
+        let bytes = b"MZPE payload";
+        let path = temp_file(bytes);
+        let actual = read_pe(&path)
+            .expect("MZ header")
+            .expect("read complete PE");
+        assert_eq!(actual, bytes);
+        fs::remove_file(path).expect("remove test file");
+    }
+
+    #[test]
+    fn read_pe_skips_files_shorter_than_the_magic() {
+        let path = temp_file(b"M");
+        assert!(read_pe(&path).is_none());
+        fs::remove_file(path).expect("remove test file");
+    }
 }
