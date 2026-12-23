@@ -453,6 +453,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SKIP_BINK",
     "LARP_SOUND_THREADS",
     "LARP_FRAME_SPIN_US",
+    "LARP_FRAME_WAITABLE_TIMER",
     "LARP_DENORMALS",
     "LARP_TITLE_PRIORITY_MAX",
     // Background upload heap/arena pre-creation and single-maker coalescing
@@ -1982,6 +1983,8 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_FRAME_WAITABLE_TIMER"));
+        assert!(!affects_blobs(OsStr::new("LARP_FRAME_WAITABLE_TIMER")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_DUMP_TARGETS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FRAMES"));
@@ -2061,14 +2064,19 @@ mod tests {
     }
 
     #[test]
-    fn frame_spin_switch_preserves_the_warm_manifest() {
+    fn frame_spin_and_waitable_timer_switches_preserve_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
-        for val in ["0", "1500"] {
-            let mut tuned = base.clone();
-            tuned.env.extend(blob_env([(OsString::from("LARP_FRAME_SPIN_US"), OsString::from(val))].into_iter()));
-            let entries = decode(&bytes, &tuned.identity()).expect("LARP_FRAME_SPIN_US invalidated the manifest");
-            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        for spin in ["0", "1500"] {
+            for timer in ["0", "1"] {
+                let mut tuned = base.clone();
+                tuned.env.extend(blob_env([
+                    (OsString::from("LARP_FRAME_SPIN_US"), OsString::from(spin)),
+                    (OsString::from("LARP_FRAME_WAITABLE_TIMER"), OsString::from(timer)),
+                ].into_iter()));
+                let entries = decode(&bytes, &tuned.identity()).expect("frame timing switch invalidated the manifest");
+                assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+            }
         }
     }
 

@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+#[cfg(windows)]
+mod waitable;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -78,6 +81,10 @@ impl Pacing {
         limit < self.interval
     }
 
+    fn reaches_blocking_tick(self, wait: Duration, limit: Duration) -> bool {
+        !wait.is_zero() && !self.is_poll(limit) && wait <= limit
+    }
+
     fn split_wait(self, wait: Duration, limit: Duration) -> Wait {
         // Only a blocking wait that reaches its tick has a frame deadline.
         if self.margin.is_zero() || wait.is_zero() || self.is_poll(limit) || wait > limit {
@@ -93,17 +100,26 @@ impl Wait {
         coarse.as_micros() as u64
     }
 
-    fn run(self) {
+    fn run(self, blocking_tick: bool) {
+        let sleep = |duration: Duration| {
+            #[cfg(windows)]
+            if blocking_tick && !duration.is_zero() && waitable::enabled() {
+                return waitable::sleep(duration);
+            }
+            #[cfg(not(windows))]
+            let _ = blocking_tick;
+            std::thread::sleep(duration);
+        };
         match self {
             // Preserve the plain sleep even for a poll or late tick:
             // on Windows sleep(Duration::ZERO) yields via Sleep(0).
-            Self::Sleep(duration) => std::thread::sleep(duration),
+            Self::Sleep(duration) => sleep(duration),
             Self::Spin { coarse, total } => {
                 let Some(deadline) = Instant::now().checked_add(total) else {
                     return;
                 };
                 if !coarse.is_zero() {
-                    std::thread::sleep(coarse);
+                    sleep(coarse);
                 }
                 while Instant::now() < deadline {
                     std::hint::spin_loop();
@@ -337,7 +353,7 @@ pub(crate) extern "system" fn wait(
     let plan = pacing.split_wait(wait, limit);
     let slept = plan.slept_us();
     crate::framewaits::slept(slept);
-    plan.run();
+    plan.run(pacing.reaches_blocking_tick(wait, limit));
     let hr = if wait > limit {
         TIMEOUT
     } else {
@@ -407,6 +423,17 @@ pub(crate) extern "system" fn statistics(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reusable_timer_only_for_a_positive_blocking_tick() {
+        let p = super::Pacing { interval: std::time::Duration::from_millis(16), margin: std::time::Duration::ZERO };
+        let ms = std::time::Duration::from_millis;
+        assert!(p.reaches_blocking_tick(ms(4), ms(16)));
+        assert!(p.reaches_blocking_tick(ms(16), ms(16)));
+        assert!(!p.reaches_blocking_tick(ms(4), ms(5))); // poll even if tick would fit
+        assert!(!p.reaches_blocking_tick(ms(17), ms(16))); // timeout
+        assert!(!p.reaches_blocking_tick(ms(0), ms(16))); // preserve Sleep(0)
+    }
+
     use super::*;
 
     #[test]
