@@ -22746,7 +22746,7 @@ impl HostList {
     pub(crate) fn note_stage_bindings(&self, stage: &crate::pipeline::host::Stage, t: &crate::pipeline::Translated) {
         let plan = &stage.plan;
         let indirect = plan.memory || plan.structures || stage.heap_structures || t.replaced;
-        let heap = indirect || t.host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES);
+        let heap = indirect || plan.uses_heap_buffers;
         let mut r = self.recording();
         r.heap_buffers |= heap;
         r.texture_tables |= indirect || plan.lists || !plan.tables.is_empty();
@@ -36079,6 +36079,14 @@ mod inline_small_copies_tests {
             || true,
         ));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn stage_buffers_known(stage: &crate::pipeline::host::Stage) -> bool {
+    // Another list already swept the heap, so this one has no individual buffer records.
+    let (list, _log) = pix_test_support::mock_host_list();
+    list.note_stage_bindings(stage, stage.translated());
+    Touch::of(&[&list], None, &PreludeNotes::default(), 0).buffers_known()
 }
 
 #[cfg(test)]

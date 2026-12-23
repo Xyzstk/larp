@@ -13,15 +13,18 @@ struct Load {
     pos: usize,
     func: u32,
     handle: V,
-    base: Option<V>,
+    base: [Option<V>; 2],
+    table_index: bool,
     offset: u32,
     width: u32,
     limit: u32,
+    // Fixed tables may cross shared-memory atomics. Dynamic views may not.
+    atomic_region: Option<usize>,
 }
 
 impl Load {
-    fn key(self) -> (u32, V, Option<V>, u32) {
-        (self.func, self.handle, self.base, self.offset)
+    fn key(self) -> (u32, V, bool, [Option<V>; 2], u32) {
+        (self.func, self.handle, self.table_index, self.base, self.offset)
     }
 }
 
@@ -157,7 +160,121 @@ impl Module {
         }
     }
 
-    fn srv_load(&self, id: u32, pos: usize, used: u32, ff: &FixedFuncs) -> Option<Load> {
+    // Split a dynamic view shift from the constant displacement. Only
+    // remove a clamp or overflow guard when it cannot change the sum.
+    fn srv_address(&self, mut v: V) -> ([Option<V>; 2], u32) {
+        if let V::Inst(i) = v
+            && let Op::Call(f, args) = &self.insts[i as usize].op
+            && let Some((x, cap)) = self.umin_args(*f, args)
+            && let Some((32, limit)) = self.int_k(cap)
+            && u64::from(self.known_u32_max(x, 12)) <= limit
+        {
+            v = x;
+        }
+        if let V::Inst(i) = v
+            && let Op::Select(V::Inst(c), x, sum @ V::Inst(j)) = self.insts[i as usize].op
+            && let Op::Cmp(pred::IULT, lhs, shift) = self.insts[c as usize].op
+            && lhs == sum
+            && let Op::Bin(Bin::Add, a, b) = self.insts[j as usize].op
+            && ((a == x && b == shift) || (a == shift && b == x))
+            && self.known_u32_max(x, 12).checked_add(self.known_u32_max(shift, 12)).is_some()
+        {
+            v = sum;
+        }
+        let (base, offset) = self.decompose_raw_offset(v);
+        if let Some(V::Inst(i)) = base
+            && let Op::Bin(Bin::Add, x, y) = self.insts[i as usize].op
+        {
+            let (a, dx) = self.decompose_raw_offset(x);
+            let (b, dy) = self.decompose_raw_offset(y);
+            let mut terms = [a, b];
+            terms.sort_unstable();
+            return (terms, offset.wrapping_add(dx).wrapping_add(dy));
+        }
+        ([None, base], offset)
+    }
+
+    // Match the two arms emitted by view_shift_bounded. The live shift
+    // table contains dword biases (or the aligned structure marker). Only
+    // a signed-negative list word encodes a byte position in the heap view.
+    fn listed_bias(&self, v: V, ff: &FixedFuncs) -> bool {
+        let inst = |v| match v {
+            V::Inst(i) => Some(&self.insts[i as usize].op),
+            _ => None,
+        };
+        let table = |v, slot| {
+            matches!(inst(v), Some(Op::Extract(V::Inst(i), 0))
+                if self.raw_table_slot(*i, ff) == Some(u64::from(slot))
+                    && matches!(&self.insts[*i as usize].op, Op::Call(_, a)
+                        if self.is_undef(a[3]) && self.known_align(a[2], 12) >= 4
+                            && self.raw_load_mask(a).is_some_and(|mask| mask & 1 != 0)))
+        };
+        if table(v, SLOT_SHIFTS) {
+            return true;
+        }
+        let Some(&Op::Select(cond, bytes, bias)) = inst(v) else { return false };
+        let Some(&Op::Cmp(pred::SLT, entry, zero)) = inst(cond) else { return false };
+        let Some(&Op::Bin(Bin::Or, units, place)) = inst(bytes) else { return false };
+        let Some(&Op::Bin(Bin::Shl, word, four)) = inst(units) else { return false };
+        let Some(&Op::Bin(Bin::And, high, mask)) = inst(place) else { return false };
+        let Some(&Op::Bin(Bin::LShr, source, count)) = inst(high) else { return false };
+        let bits = crate::emit::shader::BYTES_PLACE;
+        let shift = bits.trailing_zeros() - 2;
+        entry == word && entry == source && table(entry, SLOT_TABLES) && table(bias, SLOT_SHIFTS)
+            && self.int_k(zero) == Some((32, 0))
+            && self.int_k(four) == Some((32, 4))
+            && self.int_k(count) == Some((32, u64::from(shift)))
+            && self.int_k(mask) == Some((32, u64::from(bits >> shift)))
+    }
+
+    fn user_data_word(&self, x: V, ff: &FixedFuncs) -> bool {
+        let V::Inst(i) = x else { return false };
+        let Op::Extract(V::Inst(load), lane @ 0..=3) = self.insts[i as usize].op else { return false };
+        let Op::Call(f, a) = &self.insts[load as usize].op else { return false };
+        if self.funcs[*f as usize].name != "dx.op.cbufferLoadLegacy.i32" {
+            return false;
+        }
+        let Some((32, row)) = a.get(2).and_then(|&v| self.int_k(v)) else { return false };
+        if !self.table_offsets.iter().any(|&i| u64::from(i) == row * 4 + u64::from(lane)) {
+            return false;
+        }
+        let Some(&V::Inst(ann)) = a.get(1) else { return false };
+        let Op::Call(g, args) = &self.insts[ann as usize].op else { return false };
+        let Some(&V::Inst(binding)) = args.get(1) else { return false };
+        let Op::Call(h, made) = &self.insts[binding as usize].op else { return false };
+        Some(*g) == ff.annotate && Some(*h) == ff.binding
+            && self.binding_slot(made, crate::emit::shader::USER_DATA_SPACE, 2) == Some(0)
+    }
+
+    // ((x + 32*k) >> 5) << 2 = ((x >> 5) << 2) + 4*k only
+    // when the inner addition cannot wrap. Keep this key distinct from an unscaled byte base.
+    fn table_index(&self, off: V, id: u32, ff: &FixedFuncs) -> Option<(V, u32)> {
+        let V::Inst(i) = off else { return None };
+        let Op::Bin(Bin::Shl, V::Inst(j), two) = self.insts[i as usize].op else { return None };
+        let Op::Bin(Bin::LShr, addr, five) = self.insts[j as usize].op else { return None };
+        if self.int_k(two) != Some((32, 2)) || self.int_k(five) != Some((32, 5)) {
+            return None;
+        }
+        let (base, delta) = self.decompose_raw_offset(addr);
+        let x = base?;
+        if delta % 32 != 0 {
+            return None;
+        }
+        // For t252 the host writes scratch list offsets times eight to
+        // table dwords in b0. A normal scratch chunk is 4 MiB, so adding
+        // a nearby entry cannot wrap. Arbitrary constants have no such bound.
+        const MAX_LIST_DELTA: u32 = 4096;
+        if self.known_u32_max(x, 12).checked_add(delta).is_none()
+            && (delta > MAX_LIST_DELTA
+                || self.raw_table_slot(id, ff) != Some(u64::from(SLOT_TABLES))
+                || !self.user_data_word(x, ff))
+        {
+            return None;
+        }
+        Some((x, delta / 8))
+    }
+
+    fn srv_load(&self, id: u32, pos: usize, used: u32, ff: &FixedFuncs, region: usize, extended: bool) -> Option<Load> {
         let Op::Call(func, args) = &self.insts[id as usize].op else {
             return None;
         };
@@ -182,29 +299,69 @@ impl Module {
         let (32, align @ (4 | 8 | 16)) = self.int_k(args[5])? else {
             return None;
         };
-        if u64::from(self.known_align(args[2], 12)) < align {
-            return None;
-        }
         let handle = args[1];
         let heap = self.func_ids.get("dx.op.createHandleFromHeap").copied();
         let kind = self.coalesce_handle_kind(handle, ff, heap, true)?;
         // Use the effective address. Two separate clamps (or guarded
         // view shifts) can turn consecutive addresses into equal ones.
         let off = args[2];
-        let (base, offset) = self.decompose_raw_offset(off);
-        if self.known_u32_max(off, 12) > 0x7fff_ffc0 {
-            return None;
-        }
+        let (base, offset) = if extended {
+            self.srv_address(off)
+        } else {
+            // Keep the original single-base, signed-offset proof on
+            // hosts without the extended widening pass.
+            if kind == CoalesceHandle::DynamicView
+                || self.known_u32_max(off, 12) > 0x7fff_ffc0
+                || u64::from(self.known_align(off, 12)) < align
+            {
+                return None;
+            }
+            let (base, offset) = self.decompose_raw_offset(off);
+            ([None, base], offset)
+        };
+        // Equal modular bases prove adjacency only modulo 2^32. Bound the
+        // last lane from the first address or stay inside an aligned group.
+        let max = if u64::from(self.known_align(off, 12)) >= align {
+            self.known_u32_max(off, 12)
+        } else {
+            if align != 4 || offset % 4 != 0 {
+                return None;
+            }
+            let mut bound = offset;
+            for term in base.into_iter().flatten() {
+                let cap = if self.listed_bias(term, ff) {
+                    crate::emit::shader::CONSTANTS_REACH as u32
+                } else if self.known_align(term, 12) >= 4 {
+                    self.known_u32_max(term, 12)
+                } else {
+                    return None;
+                };
+                bound = bound.checked_add(cap)?;
+            }
+            bound
+        };
+        let room = 1 + (u32::MAX - max) / 4;
         let limit = match kind {
-            CoalesceHandle::HostTable => 4,
+            CoalesceHandle::HostTable | CoalesceHandle::DynamicView => {
+                let group = base.into_iter().flatten()
+                    .map(|v| self.known_align(v, 12)).fold(16, u32::min);
+                room.max((group - offset % group) / 4).min(4)
+            }
             CoalesceHandle::AlignedGranule16 => {
-                if base.is_some_and(|v| self.known_align(v, 12) < 16) {
+                if base.into_iter().flatten().any(|v| self.known_align(v, 12) < 16) {
                     return None;
                 }
                 4 - (offset % 16) / 4
             }
         };
+        let index = if extended && kind == CoalesceHandle::HostTable {
+            self.table_index(off, id, ff)
+        } else {
+            None
+        };
+        let (base, offset) = index.map_or((base, offset), |(x, k)| ([None, Some(x)], k));
         Some(Load {
+            table_index: index.is_some(),
             id,
             pos,
             func: *func,
@@ -213,11 +370,16 @@ impl Module {
             offset,
             width,
             limit,
+            atomic_region: (kind == CoalesceHandle::DynamicView).then_some(region),
         })
     }
 
     /// Widen contiguous x1/x2/x3 reads without speculating across edges.
     pub(super) fn deschoist_merge_srv_loads(&mut self) -> bool {
+        self.merge_srv_segments(crate::emit::host_nvidia())
+    }
+
+    fn merge_srv_segments(&mut self, extended: bool) -> bool {
         if self.blocks.is_empty()
             || !self
                 .funcs
@@ -267,6 +429,7 @@ impl Module {
             while start < self.blocks[b].body.len() {
                 segment.clear();
                 let body = &self.blocks[b].body;
+                let mut region = 0;
                 while start < body.len() {
                     let pos = start;
                     start += 1;
@@ -274,7 +437,10 @@ impl Module {
                     if self.cuts_segment(id, &effects) {
                         break;
                     }
-                    if let Some(load) = self.srv_load(id, pos, used[id as usize], &ff) {
+                    if matches!(self.insts[id as usize].op, Op::AtomicRmw(..) | Op::CmpXchg(..)) {
+                        region = start;
+                    }
+                    if let Some(load) = self.srv_load(id, pos, used[id as usize], &ff, region, extended) {
                         segment.push(load);
                     }
                 }
@@ -305,6 +471,7 @@ impl Module {
                     }
                     let mut anchor = first.pos;
                     let mut width = first.width;
+                    let mut merged = false;
                     for next in &segment[i + 1..] {
                         if width == first.limit {
                             break;
@@ -312,22 +479,37 @@ impl Module {
                         let Some(want) = first.offset.checked_add(4 * width) else {
                             break;
                         };
-                        let key = (first.func, first.handle, first.base, want);
+                        let key = (first.func, first.handle, first.table_index, first.base, want);
                         if next.key() > key {
                             break;
                         }
-                        if next.key() != key
-                            || next.pos < earliest
-                            || rewrite[next.id as usize].is_some()
-                            || width + next.width > first.limit
+                        // Overlapping reads also form a contiguous interval.
+                        // Require a common byte residue and a proven end lane.
+                        if next.key() != key && (!extended
+                            || next.offset >= want
+                            || (want - next.offset) % 4 != 0)
                         {
                             continue;
                         }
-                        rewrite[next.id as usize] = Some((first.id, width));
-                        width += next.width;
+                        let lane = (next.offset - first.offset) / 4;
+                        // Avoid keeping a widened list vector live across long stretches of ALU.
+                        const MAX_TABLE_SPAN: usize = 64;
+                        if first.table_index && first.pos.abs_diff(next.pos) > MAX_TABLE_SPAN {
+                            continue;
+                        }
+                        if next.atomic_region != first.atomic_region
+                            || next.pos < earliest
+                            || rewrite[next.id as usize].is_some()
+                            || lane + next.width > first.limit
+                        {
+                            continue;
+                        }
+                        rewrite[next.id as usize] = Some((first.id, lane));
+                        width = width.max(lane + next.width);
                         anchor = anchor.min(next.pos);
+                        merged = true;
                     }
-                    if width == first.width {
+                    if !merged {
                         continue;
                     }
                     // The old anchor is one of the removed calls. Swapping
@@ -737,6 +919,147 @@ mod tests {
             }
             assert_eq!(s.m.blocks.len(), 3);
             assert!(matches!(s.m.term(body), Some(Term::Br(b)) if b == exit));
+        }
+    }
+
+    #[test]
+    fn only_identified_user_data_lists_widen_four_entries() {
+        for (slot, user, extended, listed, start, widen) in [
+            (SLOT_TABLES, true, true, true, 4000, true),
+            (SLOT_TABLES, true, true, false, 0, false),
+            (SLOT_TABLES, true, false, true, 0, false),
+            (SLOT_TABLES, false, true, true, 0, false),
+            (SLOT_SHIFTS, true, true, true, 0, false),
+            (SLOT_TABLES, true, true, true, 4096, false),
+        ] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(slot);
+            if listed { s.m.table_offsets.push(1); }
+            let cb = if user { s.user_data_handle() } else { s.root_cbv_handle(1) };
+            let zero = s.m.i32(0);
+            let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cb, zero]);
+            let x = s.m.extract(b, row, 1);
+            let five = s.m.i32(5);
+            let two = s.m.i32(2);
+            let reads = [0, 32, 64, 96].map(|delta| {
+                let k = s.m.i32(start + delta);
+                let addr = s.m.bin(b, Bin::Add, x, k);
+                let index = s.m.bin(b, Bin::LShr, addr, five);
+                let off = s.m.bin(b, Bin::Shl, index, two);
+                let value = s.raw_buffer_load_i32(b, h, off, 1, 4, true);
+                s.m.extract(b, value, 0);
+                value
+            });
+            s.m.terminate(b, Term::Ret);
+            assert_eq!(s.m.merge_srv_segments(extended), widen);
+            assert_eq!(s.m.int_k(args(&s.m, reads[0])[4]), Some((8, if widen { 15 } else { 1 })));
+        }
+    }
+
+    #[test]
+    fn scaled_table_reads_require_no_inner_wrap_and_preserve_overlapping_lanes() {
+        for (bounded, enabled) in [(false, true), (true, false), (true, true)] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(SLOT_TABLES);
+            let zero = s.m.i32(0);
+            let input = s.raw_buffer_load_i32(b, h, zero, 1, 4, true);
+            let x = s.m.extract(b, input, 0);
+            let mask = s.m.i32(if bounded { 0xffff } else { u32::MAX });
+            let base = s.m.bin(b, Bin::And, x, mask);
+            let five = s.m.i32(5);
+            let two = s.m.i32(2);
+            let mut reads = Vec::new();
+            for delta in [32, 64] {
+                let k = s.m.i32(delta);
+                let addr = s.m.bin(b, Bin::Add, base, k);
+                let index = s.m.bin(b, Bin::LShr, addr, five);
+                let off = s.m.bin(b, Bin::Shl, index, two);
+                let value = s.raw_buffer_load_i32(b, h, off, 3, 4, true);
+                reads.push((value, s.m.extract(b, value, 1)));
+            }
+            s.m.terminate(b, Term::Ret);
+            assert_eq!(s.m.merge_srv_segments(enabled), bounded && enabled);
+            if bounded && enabled {
+                assert_eq!(s.m.int_k(args(&s.m, reads[0].0)[4]), Some((8, 7)));
+                let V::Inst(i) = reads[1].1 else { panic!("expected extract") };
+                assert!(matches!(s.m.insts[i as usize].op, Op::Extract(v, 2) if v == reads[0].0));
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_pairs_require_a_nonwrapping_sum() {
+        for bounded in [false, true] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(SLOT_TABLES);
+            let zero = s.m.i32(0);
+            let four = s.m.i32(4);
+            let mask = s.m.i32(if bounded { 0xfffc } else { 0xffff_fffc });
+            let input = s.raw_buffer_load_i32(b, h, zero, 3, 4, true);
+            let x = s.m.extract(b, input, 0);
+            let y = s.m.extract(b, input, 1);
+            let base = s.m.bin(b, Bin::And, x, mask);
+            let shift = s.m.bin(b, Bin::And, y, mask);
+            for delta in [zero, four] {
+                let at = s.m.bin(b, Bin::Add, base, delta);
+                let sum = s.m.bin(b, Bin::Add, at, shift);
+                let carry = s.m.cmp(b, pred::IULT, sum, shift);
+                let off = s.m.select(b, carry, at, sum);
+                let value = s.raw_buffer_load_i32(b, h, off, 1, 4, true);
+                s.m.extract(b, value, 0);
+            }
+            s.m.terminate(b, Term::Ret);
+            assert_eq!(s.m.merge_srv_segments(true), bounded);
+        }
+    }
+
+    #[test]
+    fn dynamic_heap_pairs_require_a_safe_span_and_no_intervening_effect() {
+        for case in ["scalar", "vector", "store", "atomic", "barrier", "wrap", "sampler", "uav", "stride"] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let table = s.root_srv_handle(if matches!(case, "stride" | "wrap") { SLOT_STRIDES } else { SLOT_SHIFTS });
+            let word = s.raw_buffer_load_i32(b, table, zero, 1, 4, true);
+            let bias = s.m.extract(b, word, 0);
+            let props = if case == "uav" { 0x100b } else { 11 };
+            let h = s.heap_handle(b, bias, case == "sampler", true, (props, 0));
+            let base = if case == "wrap" {
+                let mask = s.m.i32(0xffff_fffc);
+                s.m.bin(b, Bin::And, bias, mask)
+            } else {
+                bias
+            };
+            let vector = case == "vector";
+            let lo = s.raw_buffer_load_i32(b, h, base, if vector { 3 } else { 1 }, 4, true);
+            let x = s.m.extract(b, lo, 0);
+            match case {
+                "store" => store_uav(&mut s, b, x),
+                "atomic" => {
+                    let ptr = shared(&mut s);
+                    s.m.atomic(b, Rmw::Add, ptr, x);
+                }
+                "barrier" => {
+                    barrier(&mut s, 9);
+                }
+                _ => {}
+            }
+            let delta = s.m.i32(if vector { 8 } else { 4 });
+            let at = s.m.bin(b, Bin::Add, base, delta);
+            let hi = s.raw_buffer_load_i32(b, h, at, 1, 4, true);
+            s.m.extract(b, hi, 0);
+            s.m.terminate(b, Term::Ret);
+            let merge = matches!(case, "scalar" | "vector");
+            assert_eq!(s.m.merge_srv_segments(true), merge, "{case}");
+            let expected = match case {
+                "vector" => 7,
+                "scalar" => 3,
+                _ => 1,
+            };
+            assert_eq!(s.m.raw_load_mask(args(&s.m, lo)), Some(expected), "{case}");
         }
     }
 

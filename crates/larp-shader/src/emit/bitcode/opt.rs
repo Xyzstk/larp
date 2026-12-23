@@ -416,6 +416,8 @@ enum CoalesceHandle {
     /// `SLOT_MEMORY` (`t254`, 64 KiB pages) or a direct `heap_view_slot()`
     /// heap raw SRV: coalesce strictly inside one 16B-aligned granule.
     AlignedGranule16,
+    /// A raw view selected at runtime. Only D2 checks intervening effects.
+    DynamicView,
 }
 
 /// Precomputed per-function category for [`Module::usage`].
@@ -1198,6 +1200,16 @@ impl Module {
                 if !changed {
                     break;
                 }
+            }
+        }
+        if crate::emit::host_nvidia() {
+            // This bounded table pass needs fixed reads, independently of
+            // general handle speculation and general loop motion.
+            if passes & (LOADS | FIXED) == (LOADS | FIXED) {
+                self.hoist_table_chains(
+                    effects.as_deref().expect("effects computed"),
+                    passes & LICM != 0,
+                );
             }
         }
         if d2 && passes & LOADS != 0 {
@@ -2184,6 +2196,200 @@ impl Module {
             Some(b)
         } else {
             None
+        }
+    }
+
+    // The shift table is a root SRV without hardware bounds checks.
+    // Both it and the fallback zero buffer hold SLOT_STRIDES_COUNT words.
+    // The list buffer instead uses a bounded SRV descriptor table.
+    fn speculative_table_read(&self, i: u32, slot: u64) -> bool {
+        let Op::Call(_, a) = &self.insts[i as usize].op else { return false };
+        self.raw_load_mask(a) == Some(1)
+            && self.is_undef(a[3])
+            && self.int_k(a[5]) == Some((32, 4))
+            && self.known_align(a[2], 12) >= 4
+            && self.stable_square_input(a[2], &mut ProofMemo::new())
+            && (slot == u64::from(SLOT_TABLES)
+                || self.known_u32_max(a[2], 12) / 4 < crate::emit::SLOT_STRIDES_COUNT)
+    }
+
+    /// Keep mandatory chains first. Optional chains may depend only on
+    /// the preheader, the mandatory prefix and their own block.
+    fn hoist_table_chains(&mut self, effects: &[Effect], speculate: bool) {
+        if self.blocks.len() < 2 || crate::emit::lower::in_lane_pairs()
+            || !self.funcs.iter().any(|f| f.name == "dx.op.rawBufferLoad.i32")
+        {
+            return;
+        }
+        let tree = self.dominator_tree();
+        let loops = self.natural_loops(&tree);
+        if loops.is_empty() {
+            return;
+        }
+        let Some(uniform) = self.wave_uniform() else { return };
+        let ff = self.fixed_funcs();
+        let stops = |i: u32| matches!(self.insts[i as usize].op, Op::Call(f, _)
+            if effects[f as usize] == Effect::Writes && may_end_lane(&self.funcs[f as usize]));
+        let table_slot = |i| self.raw_table_slot(i, &ff);
+        let mut moves = Vec::new();
+        let mut claimed = vec![false; self.insts.len()];
+        for lp in loops {
+            let mut outside = tree.preds[lp.header].iter().copied().filter(|&p| !lp.in_loop[p]);
+            let (Some(entry), None) = (outside.next(), outside.next()) else { continue };
+            if !matches!(self.blocks[entry].term, Some(Term::Br(to)) if to == lp.header) {
+                continue;
+            }
+            // Bound both the number of long-lived results and the total
+            // number of instructions (shared intermediates may stay live).
+            // This pass runs only on NVIDIA, where uniform descriptor
+            // indices can use a separate register file.
+            const MAX_RESULTS: usize = 32;
+            const MAX_MOVED: usize = 320;
+            let mut prefix = Vec::new();
+            let mut b = lp.header;
+            while lp.in_loop[b] && !prefix.contains(&b) && prefix.len() < 16 {
+                prefix.push(b);
+                if self.blocks[b].body.iter().copied().any(stops) {
+                    break;
+                }
+                let falls = |arm: usize, join| {
+                    lp.in_loop[arm] && matches!(self.blocks[arm].term, Some(Term::Br(j)) if j == join)
+                        && !self.blocks[arm].body.iter().copied().any(stops)
+                };
+                match self.blocks[b].term {
+                    Some(Term::Br(next)) => b = next,
+                    Some(Term::CondBr(_, t, f)) if falls(t, f) => b = f,
+                    Some(Term::CondBr(_, t, f)) if falls(f, t) => b = t,
+                    _ => break,
+                }
+            }
+            let mut selected = Vec::new();
+            let mut results = 0;
+            let mut candidates = prefix.clone();
+            if speculate {
+                candidates.extend(tree.order.iter().copied().filter(|&b| lp.in_loop[b] && !prefix.contains(&b)));
+            }
+            const OPTIONAL_RESULTS: usize = 4;
+            const OPTIONAL_MOVED: usize = 48;
+            let mut extra = 0;
+            let mut moved = 0;
+            for &block in &candidates {
+                let optional = !prefix.contains(&block);
+                for &root in self.blocks[block].body.iter().take_while(|&&i| !stops(i)) {
+                    if results == MAX_RESULTS || (optional && extra >= OPTIONAL_RESULTS) {
+                        break;
+                    }
+                    let heap = match &self.insts[root as usize].op {
+                        Op::Call(f, args) if Some(*f) == ff.annotate => {
+                            let [_, V::Inst(heap), V::Const(props)] = args.as_slice() else { continue };
+                            let heap = *heap;
+                            let Const::Aggregate(fields) = &self.consts[*props as usize].1 else { continue };
+                            if !fields.first().and_then(|&v| self.int_value(V::Const(v)))
+                                .is_some_and(|k| k & 0x7000 == 0 && (1..=13).contains(&(k & 0xff)))
+                            {
+                                continue;
+                            }
+                            let Op::Call(g, h) = &self.insts[heap as usize].op else { continue };
+                            if self.funcs[*g as usize].name != "dx.op.createHandleFromHeap"
+                                || h.len() != 4 || self.int_value(h[2]) != Some(0)
+                                || self.int_value(h[3]) != Some(0)
+                            {
+                                continue;
+                            }
+                            if optional {
+                                let limit = crate::emit::view_heap_limit();
+                                if limit == 0 || self.known_u32_max(h[1], 12) > limit
+                                    || !self.stable_square_input(h[1], &mut ProofMemo::new())
+                                {
+                                    continue;
+                                }
+                            }
+                            Some(heap)
+                        }
+                        Op::Extract(V::Inst(load), 0)
+                            if table_slot(*load) == Some(u64::from(SLOT_SHIFTS)) => None,
+                        _ => continue,
+                    };
+                    let mut stack = vec![root];
+                    let mut chain = Vec::new();
+                    let mut table = false;
+                    let mut valid = true;
+                    while let Some(i) = stack.pop() {
+                        let at = uniform.block_of[i as usize];
+                        if at == usize::MAX {
+                            valid = false;
+                            break;
+                        }
+                        if !lp.in_loop[at] {
+                            valid &= dominates(&tree.idom, at, entry) && uniform.is_u(V::Inst(i), entry);
+                            continue;
+                        }
+                        if selected.contains(&i) && table_slot(i).is_some() {
+                            table = true;
+                            continue;
+                        }
+                        if chain.contains(&i) {
+                            continue;
+                        }
+                        if claimed[i as usize] || (!prefix.contains(&at) && at != block)
+                            || (optional && moved + chain.len() >= OPTIONAL_MOVED)
+                            || selected.len() + chain.len() >= MAX_MOVED
+                        {
+                            valid = false;
+                            break;
+                        }
+                        let op = &self.insts[i as usize].op;
+                        if let Some(slot) = table_slot(i)
+                            && (slot == u64::from(SLOT_TABLES) || slot == u64::from(SLOT_SHIFTS))
+                        {
+                            if optional && !self.speculative_table_read(i, slot) {
+                                valid = false;
+                                break;
+                            }
+                            table = true;
+                        } else if i != root && Some(i) != heap && !self.hoistable_index(i)
+                            && !matches!(op, Op::Cmp(..) | Op::Select(..))
+                        {
+                            valid = false;
+                            break;
+                        }
+                        chain.push(i);
+                        for_each_operand(op, |v| {
+                            if let V::Inst(j) = v {
+                                stack.push(j);
+                            }
+                        });
+                    }
+                    if valid && table {
+                        if optional {
+                            extra += 1;
+                            moved += chain.len();
+                        }
+                        for i in chain {
+                            if !selected.contains(&i) {
+                                selected.push(i);
+                            }
+                        }
+                        results += 1;
+                    }
+                }
+            }
+            for &i in &selected {
+                claimed[i as usize] = true;
+            }
+            if !selected.is_empty() {
+                candidates.retain(|&b| selected.iter().any(|&i| uniform.block_of[i as usize] == b));
+                moves.push((entry, candidates, selected));
+            }
+        }
+        for (entry, prefix, selected) in moves {
+            for b in prefix {
+                let body = std::mem::take(&mut self.blocks[b].body);
+                for i in body {
+                    let dest = if selected.contains(&i) { entry } else { b };
+                    self.blocks[dest].body.push(i);
+                }
+            }
         }
     }
 
@@ -4448,6 +4654,41 @@ impl Module {
         true
     }
 
+    fn root_srv_slot(&self, made: &[V]) -> Option<u64> {
+        self.binding_slot(made, ROOT_CBV_SPACE, 0)
+    }
+
+    fn binding_slot(&self, made: &[V], space: u32, class: u64) -> Option<u64> {
+        let V::Const(bind) = *made.get(1)? else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+            return None;
+        };
+        let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+            _ => None,
+        };
+        if field(2)? != u64::from(space) || field(3)? != class {
+            return None;
+        }
+        field(0)
+    }
+
+    fn raw_table_slot(&self, i: u32, ff: &FixedFuncs) -> Option<u64> {
+        let Op::Call(f, a) = &self.insts[i as usize].op else { return None };
+        if self.funcs[*f as usize].name != "dx.op.rawBufferLoad.i32" || a.len() != 6
+            || self.coalesce_handle_kind(a[1], ff, None, true) != Some(CoalesceHandle::HostTable)
+        {
+            return None;
+        }
+        let V::Inst(ann) = a[1] else { return None };
+        let Op::Call(_, args) = &self.insts[ann as usize].op else { return None };
+        let V::Inst(binding) = args[1] else { return None };
+        let Op::Call(_, made) = &self.insts[binding as usize].op else { return None };
+        self.root_srv_slot(made)
+    }
+
     /// Classifies raw SRV handles by the bounds within which a widened
     /// read cannot straddle a table or view boundary.
     fn coalesce_handle_kind(
@@ -4486,20 +4727,7 @@ impl Module {
             }
         }
         if let Some(made) = binding {
-            let V::Const(bind) = *made.get(1)? else {
-                return None;
-            };
-            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
-                return None;
-            };
-            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
-                Const::Int(x) => Some(x as u64 & 0xffff_ffff),
-                _ => None,
-            };
-            if field(2)? != u64::from(ROOT_CBV_SPACE) || field(3)? != 0 {
-                return None;
-            }
-            let slot = field(0)?;
+            let slot = self.root_srv_slot(made)?;
             if slot == u64::from(SLOT_TABLES)
                 || slot == u64::from(SLOT_SHIFTS)
                 || slot == u64::from(SLOT_STRIDES)
@@ -4531,6 +4759,10 @@ impl Module {
             }
             if self.int_k(idx) == Some((32, heap_slot)) {
                 return Some(CoalesceHandle::AlignedGranule16);
+            }
+            // Only D2 supplies both the heap function and strict binding checks.
+            if require_raw_binding {
+                return Some(CoalesceHandle::DynamicView);
             }
         }
         None
@@ -4788,11 +5020,77 @@ impl Module {
         true
     }
 
-    /// Rewrites single-use `select i1 (c, a, and(a, b))` into `and(a, or(c, b))`
+    // A select masks poison on its unchosen arm. Require a defined
+    // extra operand before exposing it to an eager bitwise operation.
+    fn inverse_select(&mut self, b: usize, c: V, t: V, f: V, uses: &[u32]) -> Option<Op> {
+        if self.is_i1_not(t) == Some(f) {
+            return Some(Op::Bin(Bin::Xor, c, f));
+        }
+        let (outer, other, shared) = if self.is_i1_not(f) == Some(t) {
+            (Bin::Xor, t, None)
+        } else if self.int_k(f) == Some((1, 1)) && self.int_k(t).is_none() {
+            (Bin::Or, t, None)
+        } else if self.int_k(t) == Some((1, 0)) && self.int_k(f).is_none() {
+            (Bin::And, f, None)
+        } else {
+            let mut found = None;
+            for (arm, common, op) in [(t, f, Bin::And), (f, t, Bin::Or)] {
+                if let V::Inst(i) = arm
+                    && uses[i as usize] == 1
+                    && let Op::Bin(kind, x, y) = self.insts[i as usize].op
+                    && kind == op && (x == common || y == common)
+                {
+                    found = Some((op, if x == common { y } else { x }, Some(common)));
+                    break;
+                }
+            }
+            found?
+        };
+        // The condition itself is already handled by simplify in place.
+        if other == c || self.is_undef(other) {
+            return None;
+        }
+        let inner = match (shared, outer) {
+            (Some(_), Bin::And) => Bin::Or,
+            (Some(_), Bin::Or) => Bin::And,
+            _ => outer,
+        };
+        let eager = inner == Bin::Xor || self.stable_square_input(other, &mut ProofMemo::new());
+        if !eager {
+            // Keep the mask on an unproven operand. Factoring still
+            // exposes identical guarded terms to dominating CSE.
+            let common = shared?;
+            let identity = self.bool(outer == Bin::And);
+            let term = if outer == Bin::And {
+                self.select(b, c, other, identity)
+            } else {
+                self.select(b, c, identity, other)
+            };
+            return Some(Op::Bin(outer, common, term));
+        }
+        let yes = self.bool(true);
+        let (op, a, bval) = if inner != Bin::Xor && let Some(x) = self.is_i1_not(other) {
+            // De Morgan avoids a second negated input.
+            let dual = if inner == Bin::And { Bin::Or } else { Bin::And };
+            (Bin::Xor, self.bin(b, dual, c, x), yes)
+        } else {
+            (inner, self.bin(b, Bin::Xor, c, yes), other)
+        };
+        Some(if let Some(common) = shared {
+            Op::Bin(outer, common, self.bin(b, op, a, bval))
+        } else {
+            Op::Bin(op, a, bval)
+        })
+    }
+
+    /// Factor inverse conditions at the select, then rewrite single-use `select i1 (c, a, and(a, b))` into `and(a, or(c, b))`
     /// and `select i1 (c, or(a, b), a)` into `or(a, and(c, b))` in place (2 -> 2
-    /// ops, zero new allocations) when the inner `and`/`or` is in the same block
+    /// ops) when the inner `and`/`or` is in the same block
     /// and `c` dominates it, unlocking `FACTS` `learn(And/Or)` and CSE.
     fn factor_select_i1(&mut self) -> bool {
+        // Preserve the native wave64 form. Pairing itself temporarily
+        // lowers as wave64 even on a wave32-only host.
+        let factor_inverse = !crate::emit::lower::host_runs_wave64();
         let n_insts = self.insts.len();
         if self.blocks.is_empty() || n_insts == 0 {
             return false;
@@ -4835,6 +5133,7 @@ impl Module {
                 continue;
             }
             let body_len = self.blocks[b].body.len();
+            let mut inserts = Vec::new();
             for idx in 0..body_len {
                 let id = self.blocks[b].body[idx];
                 let ty = self.insts[id as usize].ty;
@@ -4849,6 +5148,16 @@ impl Module {
                     || self.is_undef(t)
                     || self.is_undef(f)
                 {
+                    continue;
+                }
+                let before = self.blocks[b].body.len();
+                if factor_inverse && let Some(op) = self.inverse_select(b, c, t, f, &use_count) {
+                    self.insts[id as usize].op = op;
+                    if before < self.blocks[b].body.len() {
+                        inserts.push((idx, before..self.blocks[b].body.len()));
+                    }
+                    mutated[id as usize] = true;
+                    changed = true;
                     continue;
                 }
                 let c_doms_u = |u: u32| -> bool {
@@ -4925,6 +5234,18 @@ impl Module {
                         changed = true;
                     }
                 }
+            }
+            if !inserts.is_empty() {
+                let body = std::mem::take(&mut self.blocks[b].body);
+                let mut out = Vec::with_capacity(body.len());
+                let mut start = 0;
+                for (idx, range) in inserts {
+                    out.extend_from_slice(&body[start..idx]);
+                    out.extend_from_slice(&body[range]);
+                    start = idx;
+                }
+                out.extend_from_slice(&body[start..body_len]);
+                self.blocks[b].body = out;
             }
         }
         changed
@@ -6361,6 +6682,83 @@ mod tests {
             Op::Load(p) => RefKey::Load(*p),
             _ => return None,
         })
+    }
+
+    #[test]
+    fn native_bfe_matches_shift_mask_and_sign_extension() {
+        use crate::emit::{lower::native_bfe, shader::Shader};
+        // Check the emitted opcode and operand order as well as the DXIL
+        // extraction rule. Every input bit and its complement exercise
+        // truncation and sign propagation for every scalar and vector count.
+        for signed in [false, true] {
+            for vector in [false, true] {
+                let mut s = Shader::new(false);
+                let b = s.entry;
+                let data = s.m.i32(0x8765_4321);
+                let offset = s.m.i32(63);
+                for width in 0..128 {
+                    let w = s.m.i32(width);
+                    let result = native_bfe(&mut s, b, data, offset, w, signed, vector);
+                    let V::Inst(i) = result else { panic!("expected BFE instruction") };
+                    let field = match s.m.insts[i as usize].op {
+                        Op::Select(V::Inst(c), V::Inst(t), V::Inst(f)) => {
+                            assert!(!vector && width >= 32);
+                            let Op::Cmp(pred::IUGT, lhs, rhs) = s.m.insts[c as usize].op else {
+                                panic!("missing scalar width check");
+                            };
+                            assert_eq!((lhs, s.m.int_value(rhs)), (w, Some(31)));
+                            let Op::Bin(shift, src, V::Inst(n)) = s.m.insts[t as usize].op else {
+                                panic!("missing full-width shift");
+                            };
+                            assert_eq!(src, data);
+                            assert!(matches!((signed, shift), (true, Bin::AShr) | (false, Bin::LShr)));
+                            assert!(matches!(s.m.insts[n as usize].op,
+                                Op::Bin(Bin::And, a, k) if a == offset && s.m.int_value(k) == Some(31)));
+                            f
+                        }
+                        _ => {
+                            assert!(vector || width < 32);
+                            i
+                        }
+                    };
+                    let Op::Call(func, args) = &s.m.insts[field as usize].op else {
+                        panic!("missing native extract");
+                    };
+                    assert_eq!(s.m.funcs[*func as usize].name, "dx.op.tertiary.i32");
+                    assert_eq!(&args[1..], &[w, offset, data]);
+                    let op = s.m.int_value(args[0]);
+                    assert_eq!(op, Some(if signed { 51 } else { 52 }));
+                    let count = if vector { width & 31 } else { width };
+                    for off in 0..32 {
+                        for bit in 0..32 {
+                            for a in [1u32 << bit, !(1u32 << bit), 0, u32::MAX] {
+                                let shifted = if signed { ((a as i32) >> off) as u32 } else { a >> off };
+                                let expected = if count >= 32 {
+                                    shifted
+                                } else {
+                                    let masked = shifted & ((1 << count) - 1);
+                                    let left = (32 - count) & 31;
+                                    if signed { ((masked << left) as i32 >> left) as u32 } else { masked }
+                                };
+                                let n = width & 31;
+                                let actual = if !vector && width >= 32 {
+                                    shifted
+                                } else if n == 0 {
+                                    0
+                                } else if n + off >= 32 {
+                                    shifted
+                                } else {
+                                    let high = a << (32 - n - off);
+                                    if op == Some(51) { ((high as i32) >> (32 - n)) as u32 }
+                                    else { high >> (32 - n) }
+                                };
+                                assert_eq!(actual, expected, "{signed} {vector} {width} {off} {a:x}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -9833,6 +10231,191 @@ mod tests {
             "select with non-dominating c_late must remain Select"
         );
         k3.m.write();
+    }
+
+    #[test]
+    fn optional_shift_reads_need_bounds_and_leave_consumers_guarded() {
+        for (slot, word, moves) in [
+            (SLOT_SHIFTS, crate::emit::SLOT_STRIDES_COUNT - 1, true),
+            (SLOT_SHIFTS, crate::emit::SLOT_STRIDES_COUNT, false),
+            (SLOT_MEMORY, 0, false),
+        ] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let e = s.entry;
+            let h = s.root_srv_handle(slot);
+            let (head, count) = counted(&mut s.m, e);
+            let arm = s.m.new_block();
+            let latch = s.m.new_block();
+            s.m.blocks[latch].term = s.m.blocks[head].term;
+            let zero = s.m.i32(0);
+            let cond = s.m.cmp(head, pred::NE, count, zero);
+            s.m.blocks[head].term = Some(Term::CondBr(cond, arm, latch));
+            s.m.terminate(arm, Term::Br(latch));
+            if let Op::Phi(edges) = &mut s.m.insts[inst_id(count) as usize].op {
+                edges[1].1 = latch;
+            }
+            let at = s.m.i32(4 * word);
+            let load = s.raw_buffer_load_i32(arm, h, at, 1, 4, true);
+            let shift = s.m.extract(arm, load, 0);
+            let data = s.root_srv_handle(SLOT_MEMORY);
+            let read = s.raw_buffer_load_i32(arm, data, shift, 1, 4, true);
+            let effects = s.m.effects();
+            s.m.hoist_table_chains(&effects, true);
+            assert!(in_block(&s.m, if moves { e } else { arm }, load));
+            assert!(in_block(&s.m, arm, read));
+        }
+    }
+
+    #[test]
+    fn guarded_factor_preserves_a_possibly_poisonous_arm() {
+        let mut k = kit();
+        let b = k.b;
+        let zero = k.m.i32(0);
+        let one = k.m.i32(1);
+        let x = k.m.call(b, k.reads, vec![zero, zero]);
+        let y = k.m.call(b, k.reads, vec![zero, one]);
+        let c = k.m.cmp(b, pred::NE, x, zero);
+        let common = k.m.cmp(b, pred::NE, y, zero);
+        let quotient = k.m.bin(b, Bin::UDiv, y, x);
+        let test = k.m.cmp(b, pred::NE, quotient, zero);
+        let both = k.m.bin(b, Bin::And, test, common);
+        let out = k.m.select(b, c, both, common);
+        k.m.terminate(b, Term::Ret);
+        assert!(k.m.factor_select_i1());
+        let Op::Bin(Bin::And, a, V::Inst(term)) = k.m.insts[inst_id(out) as usize].op else {
+            panic!("expected common conjunct");
+        };
+        assert_eq!(a, common);
+        assert!(matches!(k.m.insts[term as usize].op, Op::Select(cond, v, identity)
+            if cond == c && v == test && k.m.int_k(identity) == Some((1, 1))));
+    }
+
+    #[test]
+    fn equal_arms_and_absorption_keep_the_original_value() {
+        let mut k = kit();
+        let b = k.b;
+        let zero = k.m.i32(0);
+        let one = k.m.i32(1);
+        let i = k.m.call(b, k.reads, vec![zero, zero]);
+        let c = k.m.cmp(b, pred::NE, i, zero);
+        let x = k.m.cmp(b, pred::NE, i, one);
+        let float = k.m.float();
+        let f = k.m.cast(b, Cast::Bitcast, i, float);
+        for value in [x, i, f] {
+            let out = k.m.select(b, c, value, value);
+            assert_eq!(k.m.simplify(inst_id(out), &mut false), Some(value));
+        }
+        for (outer, inner) in [(Bin::And, Bin::Or), (Bin::Or, Bin::And)] {
+            let term = k.m.bin(b, inner, c, x);
+            let out = k.m.bin(b, outer, x, term);
+            assert_eq!(k.m.simplify(inst_id(out), &mut false), Some(x));
+            let same = k.m.bin(b, outer, x, x);
+            assert_eq!(k.m.simplify(inst_id(same), &mut false), Some(x));
+        }
+        let yes = k.m.bool(true);
+        let inv = k.m.bin(b, Bin::Xor, x, yes);
+        let twice = k.m.bin(b, Bin::Xor, inv, yes);
+        assert_eq!(k.m.simplify(inst_id(twice), &mut false), Some(x));
+    }
+
+    #[test]
+    fn boolean_select_truth_tables() {
+        for case in 0..12 {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let mut input = |axis| {
+                let axis = s.m.i32(axis);
+                let v = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[axis]);
+                s.m.cmp(b, pred::NE, v, zero)
+            };
+            let (c, x, y) = (input(0), input(1), input(2));
+            let (yes, no) = (s.m.bool(true), s.m.bool(false));
+            let nx = s.m.bin(b, Bin::Xor, x, yes);
+            let both = s.m.bin(b, Bin::And, x, y);
+            let either = s.m.bin(b, Bin::Or, y, x);
+            let (t, f) = [(x, yes), (x, no), (yes, x), (no, x), (nx, x),
+                (x, nx), (both, y), (y, both), (either, y), (y, either), (nx, yes), (no, nx)][case];
+            let out = s.m.select(b, c, t, f);
+            s.m.terminate(b, Term::Ret);
+            s.m.factor_select_i1();
+            let id = inst_id(out);
+            let result = s.m.simplify(id, &mut false).unwrap_or(out);
+            assert!(!matches!(s.m.insts[id as usize].op, Op::Select(..)), "case {case}");
+            for bits in 0..8 {
+                let (cv, xv, yv) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                let mut values: FxHashMap<V, bool> = FxHashMap::from_iter([(c, cv), (x, xv), (y, yv), (yes, true), (no, false)]);
+                for &i in &s.m.blocks[b].body {
+                    if let Op::Bin(op, a, b) = s.m.insts[i as usize].op {
+                        let value = match op {
+                            Bin::And => values[&a] & values[&b],
+                            Bin::Or => values[&a] | values[&b],
+                            Bin::Xor => values[&a] ^ values[&b],
+                            _ => panic!("unexpected boolean operation"),
+                        };
+                        values.insert(V::Inst(i), value);
+                    }
+                }
+                let arms = [(xv, true), (xv, false), (true, xv), (false, xv), (!xv, xv),
+                    (xv, !xv), (xv & yv, yv), (yv, xv & yv), (xv | yv, yv), (yv, xv | yv), (!xv, true), (false, !xv)];
+                assert_eq!(values[&result], if cv { arms[case].0 } else { arms[case].1 },
+                    "case {case}, bits {bits}");
+            }
+        }
+    }
+
+    #[test]
+    fn table_chains_bound_long_lived_uniform_handles() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let entry = s.entry;
+        let table = s.root_srv_handle(SLOT_TABLES);
+        let (head, _) = counted(&mut s.m, entry);
+        let mut handles = Vec::new();
+        for word in 0..33 {
+            let offset = s.m.i32(4 * word);
+            let load = s.raw_buffer_load_i32(head, table, offset, 1, 4, true);
+            let index = s.m.extract(head, load, 0);
+            handles.push(s.heap_handle(head, index, false, false, (11, 0)));
+        }
+        let effects = s.m.effects();
+        s.m.hoist_table_chains(&effects, false);
+        assert!(handles[..32].iter().all(|&h| in_block(&s.m, entry, h)));
+        assert!(in_block(&s.m, head, handles[32]));
+    }
+
+    #[test]
+    fn table_chains_require_uniform_indices_and_unconditional_entry() {
+        use crate::emit::{lower::with_lane_pairs, shader::Shader};
+        for case in 0..6 {
+            let mut s = Shader::new(false);
+            let e = s.entry;
+            let slot = if case == 4 { SLOT_MEMORY } else { SLOT_TABLES };
+            let table = s.root_srv_handle(slot);
+            let shifts = s.root_srv_handle(SLOT_SHIFTS);
+            let zero = s.m.i32(0);
+            let (head, iter) = counted(&mut s.m, e);
+            if case == 1 {
+                let skip = s.m.new_block();
+                let c = s.m.bool(false);
+                s.m.blocks[e].term = Some(Term::CondBr(c, head, skip));
+                s.m.terminate(skip, Term::Ret);
+            }
+            let offset = if case == 2 { iter } else { zero };
+            let load = s.raw_buffer_load_i32(head, table, offset, 1, 4, true);
+            let idx = s.m.extract(head, load, 0);
+            let srv = s.heap_handle(head, idx, false, case == 3, (11, 0));
+            let shift = s.raw_buffer_load_i32(head, shifts, idx, 1, 4, true);
+            let value = s.m.extract(head, shift, 0);
+            let effects = s.m.effects();
+            if case == 5 {
+                with_lane_pairs(|| s.m.hoist_table_chains(&effects, false));
+            } else {
+                s.m.hoist_table_chains(&effects, false);
+            }
+            let dest = if case == 0 || case == 3 { e } else { head };
+            assert!(in_block(&s.m, dest, load) && in_block(&s.m, dest, value), "{case}");
+            assert!(in_block(&s.m, if case == 0 { e } else { head }, srv), "{case}");
+        }
     }
 
     /// The legacy-multiply selects keep their compares for finite factors of unknown

@@ -382,7 +382,7 @@ impl Pending {
     }
 }
 
-/// Only issued on a list's first use of this heap, before its first indexed draw.
+/// Pins the shared slot generation for either a sweep or an exact pick.
 pub(crate) struct BufferPass<'a>(&'a HostHeap);
 
 impl BufferPass<'_> {
@@ -2726,12 +2726,19 @@ impl HostHeap {
     /// Keep the shared slots and their resources through this list's last
     /// execution, including lists that skip the once-per-frame pass.
     pub(crate) fn hold_buffers<'a>(&'a self, list: &'a crate::host::HostList) -> Option<BufferPass<'a>> {
-        if !list.first(Arc::as_ptr(&self.buffer_users) as usize) {
-            return None;
+        let pass = self.buffer_pass(list);
+        // Use the pinned slot array as the sweep marker. A single pick
+        // earlier in the list must not suppress a later full pass.
+        list.first(Arc::as_ptr(&self.kept) as usize).then_some(pass)
+    }
+
+    /// Keep a generation once per list, but resolve every root change.
+    pub(crate) fn buffer_pass<'a>(&'a self, list: &'a crate::host::HostList) -> BufferPass<'a> {
+        if list.first(Arc::as_ptr(&self.buffer_users) as usize) {
+            list.hold_buffers(self.buffer_users.read());
+            list.hold(Box::new(self.kept.clone()));
         }
-        list.hold_buffers(self.buffer_users.read());
-        list.hold(Box::new(self.kept.clone()));
-        Some(BufferPass(self))
+        BufferPass(self)
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2895,6 +2902,21 @@ impl HostHeap {
             }
             out.entry = super::entry_of([tag, i, generation]);
             out.watch = view.as_ref().and_then(buffer_watch);
+            // Check the same record under the making stripe before find_slot
+            // can open a loose window. A deferred buffer write clears made,
+            // while the sweep's change notification outlives direct picks.
+            if matches!(&view, Some(View::Placed(_, resource, _)) if resource[0] == 1)
+                && let Some(BufferWatch { watch: (from, to), .. }) = out.watch
+                && crate::draw::should_skip_stale_taken_slot(
+                    prev_made != key,
+                    (from, to),
+                    || crate::regions::touches_taken(from as usize, (to - from) as usize),
+                    || crate::shadow::keep_mirror(from, to - from),
+                )
+            {
+                // Preserve the sweep's watch without giving it a copy to refresh.
+                return view;
+            }
             if prev_made == key && let Some(watch @ BufferWatch { extent: Some((base, width)), .. }) = out.watch {
                 // A table bind may have made this slot before the very first
                 // pass. Compare against what was installed, never a prior pass.

@@ -323,6 +323,8 @@ enum MdDef {
 
 #[derive(Default)]
 pub(crate) struct Module {
+    /// Dense or original b0 dwords carrying host table offsets for D2.
+    pub(super) table_offsets: Vec<u32>,
     /// Only explicitly opted-in translations may relax arithmetic and comparisons.
     /// Device probes and other generated shaders always start strict.
     pub(super) allow_fast_math: bool,
@@ -475,6 +477,24 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
+    }
+
+    /// After DCE only instructions in block bodies reach the writer. Compare
+    /// bindings, since optimization can replace the original SSA handle.
+    pub(super) fn has_srv_binding(&self, slot: u8, space: u32) -> bool {
+        self.blocks.iter().flat_map(|b| &b.body).any(|&i| {
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return false };
+            if self.funcs[*f as usize].name != "dx.op.createHandleFromBinding" {
+                return false;
+            }
+            let Some(&V::Const(k)) = args.get(1) else { return true };
+            let Const::Aggregate(fields) = &self.consts[k as usize].1 else { return true };
+            let &[lo, hi, s, class] = fields.as_slice() else { return true };
+            let value = |x| self.int_value(V::Const(x));
+            let slot = i64::from(slot);
+            value(class).is_none_or(|x| x == 0) && value(s).is_none_or(|x| x == i64::from(space))
+                && value(lo).is_none_or(|x| x <= slot) && value(hi).is_none_or(|x| x >= slot)
+        })
     }
 
     /// The value of an integer constant; `None` for anything else.

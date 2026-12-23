@@ -6385,6 +6385,23 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
+/// DXIL masks both counts to five bits, just like vector BFE. Scalar
+/// widths >= 32 instead keep the entire arithmetic or logical shift.
+pub(in crate::emit) fn native_bfe(
+    s: &mut Shader, c: usize, a: V, off: V, width: V, signed: bool, vector: bool,
+) -> V {
+    let op = if signed { 51 } else { 52 };
+    let field = s.op(c, "tertiary.i32", Attr::ReadNone, s.t.i32, op, &[width, off, a]);
+    if vector || s.m.known_u32_max(width, 4) < 32 {
+        return field;
+    }
+    let k31 = s.m.i32(31);
+    let off = s.m.bin(c, Bin::And, off, k31);
+    let shifted = s.m.bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, off);
+    let full = s.m.cmp(c, pred::IUGT, width, k31);
+    s.m.select(c, full, shifted, field)
+}
+
 #[cfg(test)]
 pub(super) fn with_host_float_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<u32>);
@@ -8842,7 +8859,13 @@ impl<'a> Lower<'a> {
             .collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let mut root_srvs = Vec::new();
+        if host_nvidia() && super::shader_d2() {
+            self.s.m.table_offsets = self.user_reads.values()
+                .filter(|u| u.root == RootType::Table)
+                .map(|u| self.user_dense.get(&u.index).copied().unwrap_or(u.index))
+                .collect();
+        }
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
@@ -8863,7 +8886,7 @@ impl<'a> Lower<'a> {
             if self.x.native.stage == HwStage::Ps {
                 match_unused_interpolation(&mut self.s.inputs);
             }
-            self.s.finish()
+            self.s.finish_with_bindings(None, Some(&mut root_srvs)).0
         };
         Ok(Lowered {
             #[cfg(all(test, windows))]
@@ -10581,6 +10604,9 @@ impl<'a> Lower<'a> {
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
         let c = self.cur;
+        if host_nvidia() {
+            return native_bfe(&mut self.s, c, a, off, width, signed, false);
+        }
         let (k31, k32, zero, one, ones) = (
             self.s.m.i32(31),
             self.s.m.i32(32),
@@ -18866,8 +18892,12 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                if host_nvidia() {
+                    native_bfe(&mut self.s, c, a, off, w, name == "v_bfe_i32", true)
+                } else {
+                    let w = m31(self, w);
+                    self.bfe(a, off, w, name == "v_bfe_i32")
+                }
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -18879,14 +18909,18 @@ impl<'a> Lower<'a> {
             }
             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let p = match name {
-                    "v_max_i32" => pred::SGT,
-                    "v_min_i32" => pred::SLT,
-                    "v_max_u32" => pred::IUGT,
-                    _ => pred::IULT,
+                let (p, op) = match name {
+                    "v_max_i32" => (pred::SGT, 37),
+                    "v_min_i32" => (pred::SLT, 38),
+                    "v_max_u32" => (pred::IUGT, 39),
+                    _ => (pred::IULT, 40),
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                self.s.m.select(c, t, a, b)
+                if host_nvidia() {
+                    self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, op, &[a, b])
+                } else {
+                    let t = self.s.m.cmp(c, p, a, b);
+                    self.s.m.select(c, t, a, b)
+                }
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);

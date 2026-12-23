@@ -136,6 +136,60 @@ pub struct RootIndexedView {
     pub shift: u8,
 }
 
+/// Heap metadata shares the five-word cache record with table indices.
+/// A user SGPR dword is at most 255. High bits distinguish non-table
+/// records without changing the cache wire format or its shift bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapUse {
+    /// The byte offset is added after 32-bit mask and shift arithmetic.
+    RootIndexedHeap { slot: u8, dword: u32, right: u8, mask: u32, left: u8, offset: u32 },
+    /// At least one buffer cannot be resolved from CPU root arguments.
+    DynamicBuffer,
+    /// Texture accesses not covered by the table plan.
+    DynamicTexture,
+}
+
+impl HeapUse {
+    fn encode(self) -> RootIndexedView {
+        let mut v = RootIndexedView { table_slot: 0, constant_slot: 0, constant_dword: 0, byte_offset: 0, shift: 0 };
+        match self {
+            Self::DynamicBuffer => v.constant_dword = 1 << 30,
+            Self::DynamicTexture => v.constant_dword = 2 << 30,
+            Self::RootIndexedHeap { slot, dword, right, mask, left, offset } => {
+                v.constant_dword = (3 << 30) | (mask.trailing_ones() << 8) | dword;
+                v.table_slot = right;
+                v.constant_slot = slot;
+                v.shift = left;
+                v.byte_offset = offset;
+            }
+        }
+        v
+    }
+
+    /// The heap starts at byte zero in the lowered program.
+    pub fn index(self, constant: u32) -> Option<u32> {
+        let Self::RootIndexedHeap { right, mask, left, offset, .. } = self else { return None };
+        Some(offset.wrapping_add(((constant >> right) & mask) << left) >> 5)
+    }
+}
+
+impl RootIndexedView {
+    /// Untagged entries retain the table-relative interpretation.
+    pub fn heap_use(&self) -> Option<HeapUse> {
+        let width = (self.constant_dword >> 8) & 63;
+        match self.constant_dword >> 30 {
+            0 => None,
+            2 => Some(HeapUse::DynamicTexture),
+            3 if width <= 32 && self.table_slot < 32 && self.shift < 32 => Some(HeapUse::RootIndexedHeap {
+                slot: self.constant_slot, dword: self.constant_dword & 255,
+                right: self.table_slot, mask: u32::MAX.checked_shr(32 - width).unwrap_or(0),
+                left: self.shift, offset: self.byte_offset,
+            }),
+            _ => Some(HeapUse::DynamicBuffer),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resources {
     /// Every scalar memory access by address (`s_load_*`, `s_store_*`), and
@@ -381,6 +435,35 @@ pub fn track(
         .iter()
         .filter_map(|d| t.root_indexed_view(d, &out.scalar))
         .collect();
+    for d in out.descriptors.iter().filter(|d| d.role == Role::Resource) {
+        let (b, i) = d.site;
+        let inst = &p.blocks[b].insts[i];
+        // BVH instructions use the image encoding but read nodes through raw buffer views.
+        let texture = matches!(inst.fields, Fields::Image { .. }) && !inst.name().starts_with("image_bvh");
+        for leaf in d.source.leaves() {
+            let (&load, &first) = match leaf {
+                Source::Loaded { load, first } | Source::Fetched { load, first } => (load, first),
+                _ => continue,
+            };
+            let Ok(k) = out.scalar.binary_search_by_key(&load, |(site, _)| *site) else { continue };
+            let a = out.scalar[k].1;
+            if !layout.get(a.param).is_some_and(|p| p.root == RootType::ResourceHeap) {
+                continue;
+            }
+            // Even fixed heap texture slots have no table entry in the host plan.
+            let usage = if texture {
+                HeapUse::DynamicTexture
+            } else if matches!(leaf, Source::Loaded { .. }) {
+                t.heap_buffer(a, first).unwrap_or(HeapUse::DynamicBuffer)
+            } else {
+                HeapUse::DynamicBuffer
+            };
+            let entry = usage.encode();
+            if !out.root_indexed_views.contains(&entry) {
+                out.root_indexed_views.push(entry);
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -612,6 +695,31 @@ impl<'a> Tracer<'a> {
                 self.term(inst, src.get(1)?)?,
             ],
         ))
+    }
+
+    fn heap_buffer(&self, address: Address, first: u8) -> Option<HeapUse> {
+        let offset = address.offset.wrapping_add(u32::from(first) * 4);
+        let dynamic = address.dynamic?;
+        let (input, left) = match self.sop2(dynamic, &["s_lshl_b32"]) {
+            Some((_, [Term::Value(v), Term::Const(n)])) => (v, (n & 31) as u8),
+            _ => (dynamic, 0),
+        };
+        let (input, mask) = match self.sop2(input, &["s_and_b32"]) {
+            Some((_, [Term::Value(v), Term::Const(m)] | [Term::Const(m), Term::Value(v)])) => (v, m),
+            _ => (input, u32::MAX),
+        };
+        if mask & mask.wrapping_add(1) != 0 {
+            return None;
+        }
+        let (input, right) = match self.sop2(input, &["s_lshr_b32"]) {
+            Some((_, [Term::Value(v), Term::Const(n)])) => (v, (n & 31) as u8),
+            _ => (input, 0),
+        };
+        let (param, dword) = self.param_of(self.inputs[input.0 as usize]?)?;
+        let root = self.layout.get(param)?;
+        (root.root == RootType::Constants && dword <= 255).then_some(HeapUse::RootIndexedHeap {
+            slot: root.slot, dword, right, mask, left, offset,
+        })
     }
 
     fn root_indexed_view(
@@ -2413,5 +2521,86 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         247 => float(-4.0),
         248 => Some(0x3E22_F983),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod heap_tests {
+    use super::*;
+    fn tracked(texture: bool, root: RootType) -> Vec<HeapUse> {
+        let op = if texture {
+            [0xf000_0108, 0x0004_0501] // image_load v5, v[1:2], s[16:23]
+        } else {
+            [0xe0c8_4000, 0x8004_0000] // buffer_atomic_add through s[16:19]
+        };
+        tracked_ops(&op, root)
+    }
+
+    fn tracked_ops(ops: &[u32], root: RootType) -> Vec<HeapUse> {
+        // s7 = 0; s8 = (s1 & 1023) << 5; load the descriptor from s[6:7] + s8.
+        let mut words = vec![0xbe87_0380u32, 0x8708_ff01, 1023, 0x8f08_8508, 0xf40c_0403, 8 << 25];
+        words.extend_from_slice(ops);
+        words.push(0xbf81_0000);
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = crate::ir::build(&code, false, 16).unwrap();
+        let param = |root, slot, user_data, sgprs| RootParam {
+            root, slot, user_data, sgprs, table_offset_dwords: 0, base_register: 0,
+        };
+        let layout = [param(RootType::Constants, 0, 0, 4), param(root, 1, 6, 1)];
+        let lanes = crate::structure::structure(&p).unwrap();
+        track(&p, &layout, HwStage::Cs, Some(&lanes)).unwrap().root_indexed_views
+            .iter().filter_map(RootIndexedView::heap_use).collect()
+    }
+
+    #[test]
+    fn heap_mask_and_dynamic_texture_have_distinct_plans() {
+        let uses = tracked(false, RootType::ResourceHeap);
+        assert_eq!(uses, [HeapUse::RootIndexedHeap {slot: 0, dword: 1, right: 0, mask: 1023, left: 5, offset: 0}]);
+        assert_eq!(tracked(true, RootType::ResourceHeap), [HeapUse::DynamicTexture]);
+        assert!(tracked(true, RootType::Table).is_empty());
+    }
+
+    #[test]
+    fn heap_bvh_needs_a_buffer_beyond_the_exact_atomic_view() {
+        let uses = tracked_ops(&[
+            0xe0c8_4000, 0x8004_0000, // buffer_atomic_add through s[16:19]
+            0x8708_ff02, 0x3e0, // s8 = s2 & 0x3e0, outside the CPU's low-mask form
+            0xf40c_0403, 8 << 25, // reload s[16:23] from the independent offset
+            0xf000_0001 | (0x67 << 18), 0x0004_0000, // image_bvh64_intersect_ray
+        ], RootType::ResourceHeap);
+        assert_eq!(uses, [
+            HeapUse::RootIndexedHeap { slot: 0, dword: 1, right: 0, mask: 1023, left: 5, offset: 0 },
+            HeapUse::DynamicBuffer,
+        ]);
+    }
+
+    #[test]
+    fn heap_metadata_round_trip() {
+        let usage = HeapUse::RootIndexedHeap { slot: 2, dword: 13, right: 0, mask: 1023, left: 5, offset: 0 };
+        assert_eq!(usage.encode().heap_use(), Some(usage));
+        assert_eq!(usage.index(0xffff_fc2a), Some(42));
+        for other in [HeapUse::DynamicBuffer, HeapUse::DynamicTexture] {
+            assert_eq!(other.encode().heap_use(), Some(other));
+            assert_eq!(other.index(42), None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local console shader dumps"]
+    fn dump_heap_metadata() {
+        let dir = std::env::var("LARP_TEST_DUMP").unwrap();
+        for hash in ["fd08d25a8c755b78", "0a2ea81ca59d6510", "18bbb989c875c8fb", "b68376181e9c8b2f", "fe660f2d6d57de76"] {
+            let bytes = std::fs::read(format!("{dir}/{hash}.mesh.cdxil")).unwrap();
+            let shader = crate::emit::translate(&bytes).unwrap();
+            let uses: Vec<_> = shader.root_indexed_views.iter().filter_map(RootIndexedView::heap_use).collect();
+            assert!(!shader.root_srvs.contains(&crate::emit::SLOT_STRIDES), "{hash}");
+            if hash == "fe660f2d6d57de76" {
+                assert_eq!(uses, [HeapUse::DynamicTexture]);
+            } else {
+                assert_eq!(uses, [HeapUse::RootIndexedHeap {
+                    slot: 4, dword: 0, right: 0, mask: 1023, left: 5, offset: 0,
+                }], "{hash}");
+            }
+        }
     }
 }

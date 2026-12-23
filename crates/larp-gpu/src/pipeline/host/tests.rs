@@ -636,14 +636,8 @@ fn the_largest_root_signatures_stay_within_their_budget() {
     assert_eq!((largest, compute), (56, 49));
 }
 
-#[test]
-fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
-    use larp_shader::emit::SLOT_TABLES;
-
-    // A bind fills list words (`USER_TABLE_WORD`) from the lists it builds for the
-    // program's tables (`State::bind`): a program that reads its list words alone,
-    // without `t<SLOT_TABLES>`, still has them built.
-    let translated = |mut host: larp_shader::emit::HostShader| super::super::Translated {
+fn translated(mut host: larp_shader::emit::HostShader) -> super::super::Translated {
+    super::super::Translated {
         code: super::super::Code::take(&mut host),
         host,
         used: Vec::new(),
@@ -655,7 +649,99 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
         threads: None,
         replaced: false,
         binding_plan: Default::default(),
-    };
+    }
+}
+
+// These are the five-word records that the shader cache hands to Plan::of.
+// A root constant masked to ten bits selects a 32-byte descriptor.
+fn heap_plan(records: &[u32], strides: bool, replaced: bool) -> super::Plan {
+    super::Plan::of(&heap_translation(records, strides, replaced))
+}
+
+fn heap_translation(records: &[u32], strides: bool, replaced: bool) -> super::super::Translated {
+    let mut host = dense(larp_shader::HwStage::Cs, 2);
+    if strides {
+        host.root_srvs.push(larp_shader::emit::SLOT_STRIDES);
+    }
+    host.root_indexed_views = records.iter().map(|&constant_dword| larp_shader::resource::RootIndexedView {
+        table_slot: 0,
+        constant_slot: 0,
+        constant_dword,
+        byte_offset: 0,
+        shift: 5,
+    }).collect();
+    let mut t = translated(host);
+    t.replaced = replaced;
+    t
+}
+
+const ROOT_BUFFER: u32 = (3 << 30) | (10 << 8) | 6;
+const DYNAMIC_BUFFER: u32 = 1 << 30;
+const HEAP_TEXTURE: u32 = 2 << 30;
+
+#[test]
+fn stride_pruned_heap_buffers_keep_copy_dependencies() {
+    for (record, known) in [(HEAP_TEXTURE, true), (DYNAMIC_BUFFER, false), (ROOT_BUFFER, false)] {
+        let t = heap_translation(&[record], false, false);
+        let plan = t.binding_plan();
+        assert!(!plan.needs_strides);
+        let stage = super::Stage {
+            shader: super::super::Shader::for_test("compute", "heap-hazards", t, None),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            fallback: false,
+            plan,
+        };
+        assert_eq!(crate::host::stage_buffers_known(&stage), known, "{record:#x}");
+    }
+}
+
+#[test]
+fn a_heap_buffer_survives_stride_pruning_and_keeps_its_exact_pick() {
+    let plan = heap_plan(&[ROOT_BUFFER], false, false);
+    assert!(plan.uses_heap_buffers && !plan.needs_strides);
+    assert_eq!(plan.heap_buffer, Some(larp_shader::resource::HeapUse::RootIndexedHeap {
+        slot: 0, dword: 6, right: 0, mask: 1023, left: 5, offset: 0,
+    }));
+}
+
+#[test]
+fn mixed_and_unresolved_heap_buffers_require_the_sweep() {
+    for records in [&[DYNAMIC_BUFFER][..], &[ROOT_BUFFER, DYNAMIC_BUFFER], &[ROOT_BUFFER, ROOT_BUFFER + 1]] {
+        let plan = heap_plan(records, false, false);
+        assert!(plan.uses_heap_buffers && !plan.needs_strides, "{records:?}");
+        assert_eq!(plan.heap_buffer, None, "{records:?}");
+    }
+}
+
+#[test]
+fn heap_textures_alone_do_not_prepare_buffers() {
+    let plan = heap_plan(&[HEAP_TEXTURE], false, false);
+    assert!(!plan.uses_heap_buffers && !plan.needs_strides);
+    assert_eq!(plan.heap_buffer, None);
+}
+
+#[test]
+fn explicit_replacement_strides_require_the_sweep_even_without_heap_metadata() {
+    for records in [&[][..], &[ROOT_BUFFER]] {
+        let plan = heap_plan(records, true, true);
+        assert!(plan.uses_heap_buffers && plan.needs_strides);
+        assert_eq!(plan.heap_buffer, None);
+    }
+}
+
+#[test]
+fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
+    use larp_shader::emit::SLOT_TABLES;
+
+    // A bind fills list words (`USER_TABLE_WORD`) from the lists it builds for the
+    // program's tables (`State::bind`): a program that reads its list words alone,
+    // without `t<SLOT_TABLES>`, still has them built.
     for (stage, _) in STAGES {
         let words = super::Plan::of(&translated(dense(stage, 8)));
         assert!(words.words && words.lists, "{stage:?}");

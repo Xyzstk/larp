@@ -387,6 +387,10 @@ fn quad_report(frames: f64) {
 /// frame.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_report(frames: f64) {
+    let [single, fallback] = HEAP_DECISIONS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if single | fallback != 0 {
+        tracing::debug!(single, fallback, "heap bindings: single picks, failed picks");
+    }
     split_report(frames);
     quad_report(frames);
     let views = UPLOAD_VIEWS[0].swap(0, Ordering::Relaxed);
@@ -2262,6 +2266,9 @@ pub(crate) fn input_report(frames: f64) {
         n(1)
     );
 }
+#[cfg(feature = "diagnostics")]
+static HEAP_DECISIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -2646,7 +2653,7 @@ fn leave_span<T>(spans: &mut Spans<T>, (shadow, from, to): &(std::sync::Arc<T>, 
 /// and `buffer_copy_watched` for such untouched pre-reset slots avoids
 /// creating/refreshing stale 4 MiB loose windows over GPU-owned memory; if the
 /// title writes the slot again (`was_written == true`), it mirrors normally.
-fn should_skip_stale_taken_slot(
+pub(crate) fn should_skip_stale_taken_slot(
     was_written: bool,
     watch: (u64, u64),
     touches_taken: impl FnOnce() -> bool,
@@ -2962,6 +2969,66 @@ mod stale_taken_slot_tests {
         let seq = crate::descriptor::stage::seq();
         crate::wcheap::released(adjacent as usize, 0);
         assert_eq!(named(seq), [7]);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a private buffer registry"]
+    fn single_pick_tracks_root_changes_and_preserves_sweep_admission() {
+        if !isolated("single_pick_tracks_root_changes_and_preserves_sweep_admission") {
+            return;
+        }
+        let Some(device) = hardware() else {
+            eprintln!("SKIPPED: no compatible D3D12 hardware");
+            return;
+        };
+        let heap = crate::descriptor::registered_test_view_heap();
+        let host = heap.host().unwrap();
+        let list = device.new_list().unwrap();
+        let mut state = Box::<super::State>::default();
+        state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
+        let usage = larp_shader::resource::HeapUse::RootIndexedHeap {
+            slot: 4, dword: 0, right: 0, mask: 1023, left: 5, offset: 0,
+        };
+        for index in [7, 9] {
+            let address = 0x5771_0000_0000u64 + (u64::from(index) << 24);
+            let resource = [1, 0, 0, 0, 2048, 0, 1, 65537, 0, 1, 0, 1, 0, 0];
+            let mut desc = [10, 1, 5768, 0, 0, 0, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            desc[10] = address as u32;
+            desc[11] = (address >> 32) as u32;
+            crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, heap.handle(index).unwrap());
+            state.set_constants(false, 4, &[index | 0x8000], 0);
+            let gpu = state.hold_single_buffer(&list, false, usage, false).expect("exact slot");
+            assert_eq!(Some(gpu), host.strides_gpu());
+            let shadow = crate::shadow::find(address, 2048).unwrap();
+            assert_eq!(host.kept_by(index).as_ref(), Some(&shadow.buffer));
+            assert!(crate::regions::take(address as usize, 2048));
+            assert!(state.hold_single_buffer(&list, false, usage, false).is_none());
+            if index == 7 {
+                let fallback = device.new_list().unwrap();
+                let result = state.hold_single_buffer(&fallback, false, usage, false)
+                    .or_else(|| state.heap_buffers(&fallback));
+                assert_eq!(result, Some(gpu));
+                let guard = super::HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+                let picks = &guard.as_ref().unwrap()[&(std::ptr::from_ref(host) as usize)];
+                let watched = &picks.slots[&index];
+                assert!(watched.watch.0 <= address && address < watched.watch.1);
+                assert!(watched.copy.is_none());
+                drop(guard);
+                fallback.close();
+                fallback.release();
+            } else {
+                assert!(host.buffer_changes().contains(&index));
+            }
+            assert!(state.hold_single_buffer(&list, false, usage, false).is_none());
+            assert_eq!(crate::regions::untake(address as usize), Some(address as usize + 2048));
+            assert_eq!(state.hold_single_buffer(&list, false, usage, false), Some(gpu));
+        }
+        state.set_constants(false, 4, &[55], 0);
+        assert!(state.hold_single_buffer(&list, false, usage, false).is_none());
+        assert!(host.hold_buffers(&list).is_some());
+        assert!(host.hold_buffers(&list).is_none());
+        list.close();
+        list.release();
     }
 
     #[test]
@@ -5990,6 +6057,17 @@ impl State {
             let t = stage.translated();
             let plan = &stage.plan;
             list.note_stage_bindings(stage, t);
+            let strides = if plan.uses_heap_buffers {
+                let single = plan.heap_buffer.and_then(|usage| {
+                    let picked = self.hold_single_buffer(list, compute, usage, plan.needs_strides);
+                    #[cfg(feature = "diagnostics")]
+                    HEAP_DECISIONS[usize::from(picked.is_none())].fetch_add(1, Ordering::Relaxed);
+                    picked
+                });
+                single.or_else(|| self.heap_buffers(list))
+            } else {
+                None
+            };
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
@@ -6166,7 +6244,7 @@ impl State {
                     if srv && slot == larp_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
+                        match strides {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
@@ -6497,6 +6575,38 @@ impl State {
         // SAFETY: an open list; the buffer of zeros lives as long as the process.
         unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
         true
+    }
+
+    /// Resolve under the same making stripe as a heap pass. Any unproven
+    /// mapping takes the ordinary sweep, whose list marker is independent.
+    fn hold_single_buffer(
+        &self, list: &HostList, compute: bool, usage: larp_shader::resource::HeapUse, needs_strides: bool,
+    ) -> Option<u64> {
+        let larp_shader::resource::HeapUse::RootIndexedHeap { slot, dword, .. } = usage else { return None };
+        let index = usage.index(self.user_value(compute, slot, RootType::Constants, dword))?;
+        for limit in [larp_shader::emit::view_title_limit(), larp_shader::emit::view_heap_limit()] {
+            if limit != 0 && index >= limit {
+                return None;
+            }
+        }
+        let heap = self.heaps.iter().filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This)).find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.strides_gpu()?;
+        let handle = heap.handle(index)?;
+        let (_, pick) = host.buffer_pass(list).pick_buffer(index, handle);
+        // A queued replacement still shows the previous copy. Refresh
+        // exactly what the stripe observed, including on a later retry.
+        if pick.held {
+            return None;
+        }
+        let shadow = pick.shadow?;
+        let (address, len) = pick.watch?.checked_read(|a| shadow.offset_in(a))?;
+        if needs_strides {
+            list.keep(host.strides_buffer()?);
+        }
+        shadow.refresh(list, address, len, Ask::sized(Who::HeapViews, len));
+        Some(gpu)
     }
 
     // Picks::resolve validates the logical start
@@ -7199,8 +7309,11 @@ impl State {
         if t.host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY) {
             notes.push("reads title memory by address too: those reads are not listed".to_owned());
         }
-        if t.host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES) {
+        if stage.plan.uses_heap_buffers {
             notes.push("picks buffers from the view heap by index too: only those user data names are listed".to_owned());
+        }
+        if stage.plan.needs_strides {
+            notes.push(format!("stride table {}", self.strides_heap().unwrap_or_else(|| "none".into())));
         }
         // A host copy at a title address: its buffer and the address's
         // offset there.
@@ -7684,12 +7797,11 @@ impl State {
             if t.host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY) {
                 let _ = write!(text, "; reads title memory by address: {}", crate::memory::where_text());
             }
-            if t.host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES) {
-                let _ = write!(
-                    text,
-                    "; picks buffers from the view heap by index (any buffer view of the heap; not listed), stride table {}",
-                    self.strides_heap().unwrap_or_else(|| "none".into())
-                );
+            if stage.plan.uses_heap_buffers {
+                text.push_str("; picks buffers from the view heap by index (not listed)");
+            }
+            if stage.plan.needs_strides {
+                let _ = write!(text, "; stride table {}", self.strides_heap().unwrap_or_else(|| "none".into()));
             }
             for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav (written)")] {
                 for &(slot, _) in views {
@@ -7796,7 +7908,7 @@ impl State {
             if host.root_uavs.contains(&larp_shader::emit::SLOT_FAULTS) {
                 add("faults-pc");
             }
-            if host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES)
+            if stage.plan.needs_strides
                 && self.strides_heap().is_some_and(|h| h.contains("PC memory"))
             {
                 add("strides-pc");

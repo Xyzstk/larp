@@ -526,6 +526,12 @@ pub(crate) struct Stage {
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    /// A surviving stride-table root, including explicit replacement bindings.
+    pub(crate) needs_strides: bool,
+    /// Buffer preparation is independent of the stride load surviving DCE.
+    pub(crate) uses_heap_buffers: bool,
+    /// A single CPU-evaluable buffer. Mixed or unknown indices use the sweep.
+    pub(crate) heap_buffer: Option<larp_shader::resource::HeapUse>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads list words from its user data (`USER_TABLE_WORD`), which a
@@ -630,7 +636,7 @@ impl Plan {
                     used,
                     named,
                     named_bits,
-                    indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                    indexed: host.root_indexed_views.iter().filter(|v| v.heap_use().is_none() && v.table_slot == slot).copied().collect(),
                     halves,
                     half_dwords,
                     slot_bits: {
@@ -656,7 +662,16 @@ impl Plan {
             })
             .collect();
         let words = host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD));
+        use larp_shader::resource::HeapUse;
+        let needs_strides = host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES);
+        let mut buffers = host.root_indexed_views.iter().filter_map(|v| v.heap_use())
+            .filter(|u| *u != HeapUse::DynamicTexture);
+        let first = buffers.next();
+        let heap_buffer = first.filter(|u| !t.replaced && matches!(u, HeapUse::RootIndexedHeap { .. }) && buffers.next().is_none());
         Plan {
+            needs_strides,
+            uses_heap_buffers: needs_strides || first.is_some(),
+            heap_buffer,
             // Lists also for a program that reads some of their words only
             // from its user data (`USER_TABLE_WORD`): building them is what
             // makes the views they name readable and what the words come from.
@@ -2345,6 +2360,35 @@ mod replacement_fallback_tests {
             replaced,
             binding_plan: Default::default(),
         }
+    }
+
+    #[test]
+    fn dynamic_heap_bvh_requires_a_sweep_alongside_an_exact_buffer() {
+        use larp_shader::{RootParam, RootType, ir, resource, structure};
+
+        let param = |root, slot, user_data, sgprs| RootParam {
+            root, slot, user_data, sgprs, table_offset_dwords: 0, base_register: 0,
+        };
+        let layout = [param(RootType::Constants, 0, 0, 4), param(RootType::ResourceHeap, 1, 6, 1)];
+        let plan = |image| {
+            let words = [
+                0xbe87_0380u32, 0x8f08_8501, // s7 = 0, s8 = s1 << 5
+                0xf40c_0403, 8 << 25, 0xe0c8_4000, 0x8004_0000, // atomic through s[16:19]
+                0x8708_ff02, 0x3e0, // s8 = s2 & 0x3e0, outside the CPU's low-mask form
+                0xf40c_0403, 8 << 25, image, 0x0004_0000, 0xbf81_0000,
+            ];
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p = ir::build(&code, false, 16).expect("valid heap program");
+            let lanes = structure::structure(&p).expect("single block");
+            let resources = resource::track(&p, &layout, HwStage::Cs, Some(&lanes)).expect("heap views");
+            let mut t = translated(HwStage::Cs, vec![], 0, false);
+            t.host.root_indexed_views = resources.root_indexed_views;
+            Plan::of(&t)
+        };
+        assert!(plan(0xf000_0108).heap_buffer.is_some()); // image_load
+        let bvh = plan(0xf000_0001 | (0x67 << 18)); // image_bvh64_intersect_ray
+        assert!(bvh.uses_heap_buffers);
+        assert_eq!(bvh.heap_buffer, None);
     }
 
     #[test]

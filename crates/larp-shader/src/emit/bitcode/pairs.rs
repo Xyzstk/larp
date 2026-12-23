@@ -206,6 +206,14 @@ impl Module {
         if !one_wave && self.holds_group_memory_besides(own) {
             return Err(MEMORY);
         }
+        // A register's inactive value can be lane-dependent even when every use
+        // of the active expression is under the same EXEC guard. Resolve those
+        // uses before propagating variation through phis and cloning either half.
+        // Leave the original reads and effects for the region safety checks.
+        let passes = crate::emit::shader_opt();
+        if passes & super::opt::FOLD != 0 {
+            self.optimise_shader(super::opt::GUARDED | (passes & super::opt::REUSE), false, false);
+        }
         let (rpo, preds, _) = self.analyze();
         let n = self.blocks.len();
         let count = self.insts.len();
@@ -250,6 +258,7 @@ impl Module {
                                     false
                                 }
                                 (Some(WAVE_READ_AT), Op::Call(_, args)) => args.get(2).is_some_and(|&l| is_var(l)),
+                                (_, Op::Select(_, a, b)) if a == b => is_var(*a),
                                 _ => {
                                     let mut any = self.effect(i);
                                     for_each_operand(&inst.op, |v| any |= is_var(v));
@@ -314,6 +323,7 @@ impl Module {
         }
 
         // what the rewrite cannot carry
+        let mut reads_lane = false;
         let mut ballots: HashSet<u32> = HashSet::new();
         // per region (by its head): the instructions in it that read group memory, and that
         // write it; an atomic whose old value nothing uses only writes (a byte or a half of a
@@ -370,6 +380,7 @@ impl Module {
                     {
                         return Err(IN_REGION);
                     }
+                    WAVE_READ_AT => reads_lane = true,
                     WAVE_BALLOT => {
                         ballots.insert(i);
                     }
@@ -508,7 +519,16 @@ impl Module {
         if let Some((ptr, old, first)) = reservation {
             self.guard_wave_counter(ptr, old, first)?;
         }
-        self.well_formed()
+        self.well_formed()?;
+        // Pairing exposes the two halves of ballots and lane reads. Fold their
+        // users together with EXEC guards so inactive register values stop
+        // keeping earlier selects and phis live across the tile's branches.
+        // Only do this after checking the original accesses and paired CFG.
+        if !one_wave && (reads_lane || !ballots.is_empty()) && passes & super::opt::FOLD != 0 {
+            use super::opt::{DEAD, FOLD, GUARDED, REUSE};
+            self.optimise_shader(GUARDED | (passes & (FOLD | REUSE | DEAD)), false, false);
+        }
+        Ok(())
     }
 
     /// Whether the module declares group memory other than `own` (a global with no initial
@@ -814,6 +834,12 @@ impl Pairing<'_> {
         if let (Some(code @ WAVE_IS_FIRST_LANE..=WAVE_PREFIX_OP), Op::Call(f, args)) = (code, &inst.op) {
             return self.wave_op(i, code, *f, args, inst.ty, out);
         }
+        if let Op::Select(_, a, b) = inst.op
+            && a == b
+        {
+            self.map.insert(i, [self.at(a, 0), self.at(a, 1)]);
+            return Ok(());
+        }
         let (mut a, mut b) = (inst.op.clone(), inst.op);
         map_operands(&mut a, |v| *v = self.at(*v, 0));
         map_operands(&mut b, |v| *v = self.at(*v, 1));
@@ -1065,6 +1091,63 @@ mod tests {
         m
     }
 
+    #[test]
+    fn paired_exec_shares_the_active_expression_but_keeps_both_writes() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f = m.dx_func("waveGetLaneIndex", Attr::ReadNone, i32t, &[]);
+        let arr = m.array(64, i32t);
+        let lds = m.global("lds", arr, GROUP_SPACE);
+        let b = m.new_block();
+        let code = m.i32(WAVE_LANE_INDEX as u32);
+        let lane = m.call(b, V::Func(f), vec![code]);
+        let (one, limit) = (m.i32(1), m.i32(16));
+        let active = m.cmp(b, pred::IULT, lane, limit);
+        let old = m.select(b, active, limit, lane);
+        let sum = m.bin(b, Bin::Add, old, one);
+        let value = m.select(b, active, sum, lane);
+        let ptr = m.element(b, lds, lane);
+        m.store(b, ptr, value);
+        m.terminate(b, Term::Ret);
+        crate::emit::with_shader_opt(super::super::opt::DEFAULT, || m.pair_lanes(None)).expect("paired stores");
+        let mut values = Vec::new();
+        for &i in &m.blocks[b].body {
+            if let Op::Store(_, V::Inst(id)) = m.insts[i as usize].op {
+                let Op::Select(c, x, y) = m.insts[id as usize].op else { panic!("expected masked store") };
+                values.push((c, x, y));
+            }
+        }
+        assert_eq!(values.len(), 2);
+        assert_ne!(values[0].0, values[1].0);
+        assert_ne!(values[0].2, values[1].2);
+        assert_eq!(values[0].1, values[1].1);
+        let V::Inst(id) = values[0].1 else { panic!("expected shared sum") };
+        assert!(matches!(m.insts[id as usize].op, Op::Bin(Bin::Add, a, b) if a == limit && b == one));
+    }
+
+    #[test]
+    fn equal_select_arms_do_not_split_a_uniform_phi() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f = m.dx_func("waveGetLaneIndex", Attr::ReadNone, i32t, &[]);
+        let (entry, next) = (m.new_block(), m.new_block());
+        let code = m.i32(WAVE_LANE_INDEX as u32);
+        let lane = m.call(entry, V::Func(f), vec![code]);
+        let k = m.i32(32);
+        let high = m.cmp(entry, pred::IUGE, lane, k);
+        let same = m.select(entry, high, k, k);
+        m.terminate(entry, Term::Br(next));
+        let uniform = m.phi(next, i32t);
+        m.set_phi(uniform, vec![(same, entry)]);
+        let varying = m.phi(next, i32t);
+        m.set_phi(varying, vec![(lane, entry)]);
+        m.terminate(next, Term::Ret);
+        crate::emit::with_shader_opt(0, || m.pair_lanes(None)).expect("paired phis");
+        assert_eq!(m.blocks[next].phis.len(), 3);
+        let first = m.blocks[next].phis[0];
+        assert!(matches!(&m.insts[first as usize].op, Op::Phi(inc) if inc == &[(k, entry)]));
+    }
+
     /// A group barrier of `mode` in `block`.
     fn barrier(m: &mut Module, block: usize, mode: u32) {
         let (i32t, void) = (m.int(32), m.void());
@@ -1176,6 +1259,34 @@ mod tests {
             )
         );
         assert_eq!(s.threads, Some([128, 1, 1]), "the shader is left as it was");
+    }
+
+    #[test]
+    fn uniform_lane_read_exposes_the_same_exec_guard_after_pairing() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let arr = m.array(1, i32t);
+        let counter = m.global("lds", arr, GROUP_SPACE);
+        let group = m.dx_func("groupId.i32", Attr::ReadNone, i32t, &[i32t]);
+        let read = m.dx_func("waveReadLaneAt.i32", Attr::NoUnwind, i32t, &[i32t, i32t]);
+        let write = m.dx_func("output", Attr::NoUnwind, void, &[i32t]);
+        let b = m.new_block();
+        let (zero, one, group_op, read_op) = (m.i32(0), m.i32(1), m.i32(94), m.i32(WAVE_READ_AT as u32));
+        let id = m.call(b, V::Func(group), vec![group_op, zero]);
+        let copy = m.call(b, V::Func(read), vec![read_op, id, zero]);
+        let active = m.cmp(b, pred::NE, id, zero);
+        let again = m.cmp(b, pred::NE, copy, zero);
+        let old = m.select(b, active, id, one);
+        let sum = m.bin(b, Bin::Add, old, one);
+        let value = m.select(b, again, sum, zero);
+        m.call(b, V::Func(write), vec![zero, value]);
+        m.terminate(b, Term::Ret);
+        crate::emit::with_shader_opt(super::super::opt::DEFAULT, || m.pair_lanes(Some((counter, 0, BOTH))))
+            .expect("paired output");
+        let body = &m.blocks[b].body;
+        assert_eq!(body.iter().filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..))).count(), 1);
+        assert_eq!(body.iter().filter(|&&i| m.effect(i)).count(), 2);
     }
 
     #[test]
