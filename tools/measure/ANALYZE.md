@@ -78,3 +78,19 @@ match, the file is rejected with a collection hint. Use sample_memory.py on othe
 Windows installations for its stable, language-independent schema. PDH's recorded Windows
 timezone bias is honored; other CSVs with naive local timestamps require an explicit
 --timezone-offset such as +03:00.
+
+
+## GPU engine and memory sampling (Windows)
+
+sample_gpu.py records per-process GPU engine utilization and dedicated/shared GPU memory through the English Windows PDH API. It does not use NVML or `nvidia-smi`, does not require elevation, and only observes an already-running process.
+
+```powershell
+$larpPid = (Get-Process larp).Id
+python tools/measure/sample_gpu.py --pid $larpPid --duration-sec 300 --interval-ms 1000 --out ..\..\Temp\run.gpu.jsonl
+```
+
+The command writes JSONL samples and a sibling `run.gpu.summary.json` file. Each sample contains the target PID, adapter LUID, engine type/index utilization, and per-adapter dedicated/shared process memory. LUID identifies the adapter; keep engine types and indices separate rather than summing them, since a process can expose multiple engines of the same type.
+
+The first engine-utilization sample is intentionally `null` because PDH needs an elapsed interval to calculate utilization; process-memory counters can be populated immediately. Missing or invalid counters remain `null` and are never treated as zero. Check `pdh_collection_status` and `pdh_array_errors` when a capture has gaps.
+
+This is GPU activity/memory telemetry, not a frame-time profiler. Pair it with PresentMon or the in-game frame report for A/B runs, and keep scene, quality settings, duration, and sample interval identical between runs. The sampler does not launch or control the game.
