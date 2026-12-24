@@ -822,7 +822,8 @@ pub(crate) struct TablePlan {
     pub(crate) halves: Vec<u32>,
     pub(crate) half_dwords: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
-    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
+    /// (`slot_views`), and those whose reads need the view's end
+    /// ([`ended_entries`]), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
@@ -832,6 +833,33 @@ pub(crate) struct TablePlan {
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+}
+
+/// Whether the records of [`ended_entries`] get views with an end: on unless
+/// `LARP_HIT_RECORD_ENDS=0`.
+fn hit_record_ends() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| larp_core::switch::asked("LARP_HIT_RECORD_ENDS").unwrap_or(true));
+    *ON
+}
+
+/// The table entries (root parameter, entry) whose reads may pass the end of the title's view
+/// and rely on the zeros the console gives there. A buffer view named by its bytes' place has no
+/// end (`larp_shader::emit::BYTES_IN_HEAP`): such a read would return whatever memory follows.
+///
+/// They are the 64-byte records of the programs that look up what a ray hit: an object drawn in
+/// a batch reads its paint there by its number in the batch, and where the batch has no paint of
+/// its own the title binds one record, so that every object but the first reads past it. The
+/// programs are known by the two lists of the scene's records that only they read, of 68 and of
+/// 116 bytes each.
+fn ended_entries(table_used: &[larp_shader::UsedResource]) -> Vec<(u8, u32)> {
+    let records = |stride| {
+        table_used.iter().filter(move |u| u.kind == larp_shader::ResourceType::Srv && u.stride == stride)
+    };
+    if records(68).next().is_none() || records(116).next().is_none() {
+        return Vec::new();
+    }
+    records(64).map(|u| (u.slot, u.table_offset_dwords / 8)).collect()
 }
 
 impl Plan {
@@ -852,6 +880,7 @@ impl Plan {
                 .map(|u| (u.slot, u.dword));
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        let ended = if hit_record_ends() { ended_entries(&table_used) } else { Vec::new() };
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -891,7 +920,13 @@ impl Plan {
                     half_dwords,
                     slot_bits: {
                         let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                        for v in host
+                            .slot_views
+                            .iter()
+                            .filter(|v| v.1 != larp_shader::emit::EVERY_ENTRY)
+                            .chain(&ended)
+                            .filter(|v| v.0 == slot)
+                        {
                             let at = v.1 as usize / 64;
                             if bits.len() <= at {
                                 bits.resize(at + 1, 0u64);

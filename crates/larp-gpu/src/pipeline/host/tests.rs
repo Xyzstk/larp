@@ -754,6 +754,71 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
     }
 }
 
+/// Only the programs that read the scene's records of 68 and of 116 bytes get a view of their
+/// own for each list of 64-byte records.
+#[test]
+fn programs_that_look_up_ray_hits_get_an_end_on_their_64_byte_records() {
+    use larp_shader::ResourceType::{Srv, Uav};
+    let list = |kind, slot, entry: u32, stride| larp_shader::UsedResource {
+        kind,
+        root: larp_shader::RootType::Table,
+        table_offset_dwords: entry * 8,
+        lower_bound: entry,
+        stride,
+        dwords: 8,
+        user_data: 0,
+        slot,
+    };
+    let bits = |used: &[larp_shader::UsedResource], slot_views: &[(u8, u32)]| {
+        let mut host = dense(larp_shader::HwStage::Cs, 8);
+        host.slot_views = slot_views.to_vec();
+        let plan = super::Plan::of(&super::super::Translated {
+            code: super::super::Code::take(&mut host),
+            host,
+            used: used.to_vec(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            depth_first: false,
+            diag: None,
+            threads: None,
+            replaced: false,
+            binding_plan: Default::default(),
+        });
+        let mut entries: Vec<(u8, usize)> = Vec::new();
+        for table in &plan.tables {
+            assert!(!table.every_slot);
+            for (at, word) in table.slot_bits.iter().enumerate() {
+                entries.extend((0..64).filter(|k| word & 1 << k != 0).map(|k| (table.slot, at * 64 + k)));
+            }
+        }
+        entries
+    };
+    let lookup = [
+        list(Srv, 2, 7, 64),
+        list(Srv, 2, 13, 4),
+        list(Srv, 2, 28, 116),
+        list(Srv, 2, 29, 68),
+        list(Srv, 2, 70, 64),
+        list(Uav, 2, 31, 64),
+        list(Srv, 3, 5, 64),
+    ];
+    assert_eq!(bits(&lookup, &[]), [(2, 7), (2, 70), (3, 5)]);
+    // The entries the program itself takes as slots stay beside them.
+    assert_eq!(bits(&lookup, &[(2, 13), (2, 7)]), [(2, 7), (2, 13), (2, 70), (3, 5)]);
+    // Without one of the two lists the program looks no hit up, though it reads the same paint.
+    for left_out in [2, 3] {
+        let mut draw = lookup.to_vec();
+        draw.remove(left_out);
+        assert_eq!(bits(&draw, &[]), []);
+        assert_eq!(bits(&draw, &[(2, 13)]), [(2, 13)]);
+    }
+    // A written list of the right size is not one of the scene's.
+    let mut written = lookup;
+    written[2].kind = Uav;
+    assert_eq!(bits(&written, &[]), []);
+}
+
 #[test]
 fn live_pipeline_variants_share_their_translation_plan_without_pinning_it() {
     use std::sync::{Arc, Barrier};

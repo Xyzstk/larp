@@ -6743,6 +6743,101 @@ mod tests {
         crate::shadow::unregister(1, base);
     }
 
+    /// A list's own view of one 64-byte record ends with it, as the title's does: a shader reads
+    /// zeros past it, though other records follow in the same copy. A view of two of them is the
+    /// control: it reads those bytes, as a word naming the record by its bytes' place does
+    /// (`crate::pipeline::host` `ended_entries`, `LARP_HIT_RECORD_ENDS`).
+    #[test]
+    fn a_lists_view_of_one_record_reads_zeros_past_it() {
+        // The buffer registry is process-wide.
+        crate::host::alone_in_process::alone(module_path!(), "a_lists_view_of_one_record_reads_zeros_past_it", &[], || {
+            use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+            const RECORD: usize = 16;
+            const READ: usize = 2 * RECORD;
+            let Some(host) = host() else {
+                eprintln!("skipped: no host GPU here");
+                return;
+            };
+            // Every dword of the title's buffer tells its place; none is zero.
+            let source: Vec<u32> = (0..1 << 14).map(|i| 0x5000_0000 | i).collect();
+            let base = source.as_ptr() as u64;
+            let len = size_of_val(&source[..]);
+            crate::shadow::register(1, base, len as u64);
+            let copy = crate::shadow::find(base, len as u64).expect("the buffer's copy");
+            // Its records from the third on, `count` of them.
+            let records = |count| {
+                let mut resource = [0; 14];
+                resource[0] = 1;
+                resource[4] = len as u32;
+                let mut desc = [0; 16];
+                (desc[1], desc[2], desc[4], desc[6], desc[7]) = (1, 0x1688, 2, count, 4 * RECORD as u32);
+                (desc[10], desc[11]) = (base as u32, (base >> 32) as u32);
+                View::Placed(false, resource, desc)
+            };
+            let heap = HostHeap::new(false, 2).expect("a host view heap");
+            let shown = [1, 2].map(|count| heap.make_held(count - 1, &records(count)).expect("a view of the copy"));
+            assert!(shown.iter().all(|resource| *resource == copy.buffer));
+
+            let range = D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 2,
+                ..Default::default()
+            };
+            let root = crate::host::root_signature_from_params(&host.device, &[
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            ])
+            .expect("a root signature");
+            let shader = b"ByteAddressBuffer one : register(t0); ByteAddressBuffer two : register(t1);
+                RWByteAddressBuffer dst : register(u0);
+                [numthreads(32, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+                    dst.Store(i * 4, one.Load(i * 4)); dst.Store(128 + i * 4, two.Load(i * 4)); }";
+            let bytes = 2 * READ * 4;
+            let out = host.uav_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("a buffer to write");
+            let back = host.read_back_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("a buffer to read back");
+            let mut read = [[0xffff_ffffu32; READ]; 2];
+            let list = host.new_list().expect("a list");
+            list.defer_refresh(&copy, base as usize, len, crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, len as u64));
+            // SAFETY: the views, the signature and the shader match; the dispatch writes exactly
+            // `out`; everything lives until the read back, which `execute` waits for.
+            unsafe {
+                let mut code = None;
+                D3DCompile(shader.as_ptr().cast(), shader.len(), windows::core::s!("records"), None, None,
+                    windows::core::s!("main"), windows::core::s!("cs_5_1"), 0, 0, &mut code, None).expect("the shader");
+                let code = code.expect("the shader");
+                let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                    ..Default::default()
+                }).expect("a pipeline");
+                list.list.SetPipelineState(&pipeline);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootDescriptorTable(0, heap.heap.GetGPUDescriptorHandleForHeapStart());
+                list.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+                list.list.ResourceBarrier(&[crate::host::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&back, 0, &out, 0, bytes as u64);
+                list.defer_read_back(back, read.as_mut_ptr().cast(), [bytes, 1, bytes]);
+                list.close();
+                host.execute(&[&list]);
+                drop(pipeline);
+            }
+            let [one, two] = read;
+            assert_eq!(two[..], source[2 * RECORD..][..READ], "the control: both records are in the copy");
+            assert_eq!(one[..RECORD], source[2 * RECORD..][..RECORD], "the record itself");
+            assert_eq!(one[RECORD..], [0; RECORD], "past the view's end");
+            list.release();
+            crate::shadow::unregister(1, base);
+        });
+    }
+
     #[test]
     fn heap_words_name_bytes_on_4_bytes_as_shaders_read_them() {
         // How translated shaders read a heap word's bytes (`heap_bytes` in larp-shader's `emit::lower`).

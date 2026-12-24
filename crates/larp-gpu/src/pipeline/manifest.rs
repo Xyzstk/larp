@@ -252,6 +252,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SHADOW_HYBRID_WORKERS",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    // Which views of a table a draw makes with an end (`host` `hit_record_ends`): no shader or PSO.
+    "LARP_HIT_RECORD_ENDS",
     // A distance of the title's own (`lod_governor`).
     "LARP_LOD_GOVERNOR",
     "LARP_CARD_SPLIT",
