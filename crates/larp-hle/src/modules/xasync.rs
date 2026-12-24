@@ -1969,16 +1969,19 @@ pub fn finished_with(
     hr
 }
 
-/// Like [`finished_with`], but the result comes from `work`, run on a
-/// thread of ours; the call stays pending until it returns (a dialog, say).
+/// Like [`finished_with`], but `work` runs on a worker thread and keeps the
+/// call pending until it returns. If XAsyncCancel reaches the provider first,
+/// `cancel` runs once on the cancelling thread and should release blocking work.
 pub fn pending_with(
     block: *mut AsyncBlock,
     identity: *const c_void,
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+    cancel: impl FnOnce() + Send + 'static,
 ) -> HRESULT {
     type WorkFn = Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>;
+    type CancelFn = Box<dyn FnOnce() + Send>;
     struct PendingData {
-        inner: Mutex<(Option<WorkFn>, Vec<u8>)>,
+        inner: Mutex<(Option<WorkFn>, Option<CancelFn>, Vec<u8>)>,
         cleaned: AtomicBool,
     }
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
@@ -1987,6 +1990,21 @@ pub fn pending_with(
         let data = unsafe { &*data };
         let state = data.context.cast::<PendingData>();
         match op {
+            OP_CANCEL => {
+                let cancel = {
+                    // SAFETY: provider context owns Arc<PendingData> until cleanup.
+                    let pending = unsafe { &*state };
+                    pending
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .1
+                        .take()
+                };
+                if let Some(cancel) = cancel {
+                    cancel();
+                }
+            }
             OP_CLEANUP => {
                 // SAFETY: owned `Arc` reference from `pending_with`.
                 let arc = unsafe { Arc::from_raw(state) };
@@ -2015,7 +2033,11 @@ pub fn pending_with(
                         Err(hr) => (*hr, 0),
                     };
                     if let Ok(bytes) = result {
-                        worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
+                        worker_state
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .2 = bytes;
                     }
                     // `worker_state` stays alive across `complete_with_context`,
                     // so `context` cannot alias a newer call at the same `block`.
@@ -2027,14 +2049,14 @@ pub fn pending_with(
                 let inner = (*state).inner.lock().unwrap_or_else(|e| e.into_inner());
                 data.buffer
                     .cast::<u8>()
-                    .copy_from(inner.1.as_ptr(), inner.1.len());
+                    .copy_from(inner.2.as_ptr(), inner.2.len());
             },
             _ => {}
         }
         S_OK
     }
     let state = Arc::new(PendingData {
-        inner: Mutex::new((Some(Box::new(work)), Vec::new())),
+        inner: Mutex::new((Some(Box::new(work)), Some(Box::new(cancel)), Vec::new())),
         cleaned: AtomicBool::new(false),
     });
     let context = Arc::into_raw(state);
@@ -2645,29 +2667,47 @@ mod tests {
         let identity = 0x1111usize as *const c_void;
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
 
         assert_eq!(
-            pending_with(&mut *block, identity, move || {
-                let _ = rx.recv();
-                let _ = done_tx.send(());
-                Ok(vec![1, 2, 3, 4])
-            }),
+            pending_with(
+                &mut *block,
+                identity,
+                move || {
+                    let _ = rx.recv();
+                    let _ = done_tx.send(());
+                    Ok(vec![1, 2, 3, 4])
+                },
+                move || {
+                    let _ = cancel_tx.send(());
+                },
+            ),
             S_OK
         );
         assert_eq!(XAsyncGetStatus(&mut *block, false), E_PENDING);
 
         // Cancel while the worker is still blocked: triggers OP_CLEANUP immediately.
         XAsyncCancel(&mut *block);
+        assert_eq!(
+            cancel_rx.try_recv(),
+            Ok(()),
+            "provider cancellation callback did not run"
+        );
         assert_eq!(XAsyncGetStatus(&mut *block, false), E_ABORT);
 
         // Immediately reuse the exact same AsyncBlock for a new pending call.
         let (tx2, rx2) = std::sync::mpsc::channel::<()>();
         let identity2 = 0x2222usize as *const c_void;
         assert_eq!(
-            pending_with(&mut *block, identity2, move || {
-                let _ = rx2.recv();
-                Ok(vec![9, 8])
-            }),
+            pending_with(
+                &mut *block,
+                identity2,
+                move || {
+                    let _ = rx2.recv();
+                    Ok(vec![9, 8])
+                },
+                || {},
+            ),
             S_OK
         );
 
