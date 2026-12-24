@@ -22,8 +22,14 @@ Include `fast_math.hlsli` and use `LARP_PRECISE` for the default `precise` quali
 Use `LARP_LEGACY_MUL(a, b)` to return zero when either operand is zero, or
 `LARP_GUARDED_PRODUCT(zero, value)` when the zero test is already available.
 Only the exact setting `LARP_FAST_REPLACE=1` selects available fast variants.
-They drop the qualifier and the zero guards, allowing contraction and changing
-how zero times infinity or NaN behaves.
+They drop the qualifier, which allows contraction and other groupings. The zero
+guards stay: the programs divide by zero where a feature is off and drop the result
+with a zero factor, and without the guard that product is NaN.
+
+`LARP_FINITE_MUL(a, b)` leaves the guard out of a relaxed build. Use it only where
+neither factor can be infinite or NaN while the loaded values are finite: nothing
+from a division, `log2`, `rsqrt`, `sqrt` or `exp2` may reach it, unless a `saturate`
+or a conversion to an integer lies between.
 
 ## Wave size of the shadow queries
 

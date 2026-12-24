@@ -468,14 +468,14 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
         LARP_PRECISE float backwardPhase = product(product(product(0.07957747f,
             (1.0f - backwardG2)), backwardWeight), mad((sunCos * sunCos), phaseWidth, 1.0f));
 #ifdef LARP_FAST_REPLACE
-        float shadowPhase = 0.07957747f * (1 - anisotropy2) *
-            inversePhasePower(mad(asfloat(shadowParams.x), minusTwiceCos, 1 + anisotropy2));
+        float shadowPhase = product(0.07957747f * (1 - anisotropy2),
+            inversePhasePower(mad(asfloat(shadowParams.x), minusTwiceCos, 1 + anisotropy2)));
 #else
         LARP_PRECISE float shadowPhase = product(0.07957747f, product((1.0f - anisotropy2), (1.0f / exp2(shadowLog))));
 #endif
         LARP_PRECISE float lookupV = product(1.9098593f, (-0.5235988f + ((-0.0f < sunCos) ? obtuse : acute)));
 #ifdef LARP_FAST_REPLACE
-        float mie = mieGain * cosFactor * inversePhasePower(mieBase);
+        float mie = product(mieGain * cosFactor, inversePhasePower(mieBase));
 #else
         LARP_PRECISE float mie = product(product(mieGain, cosFactor), (1.0f / exp2(product(1.5f, log2(mieBase)))));
 #endif
@@ -486,7 +486,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
 #ifdef LARP_FAST_REPLACE
         // sampleDepth is nonnegative. Adding the eye back to the sample
         // leaves depth * ray, so both distance fades can share its length.
-        float rayLength = rayLength2 * invLength;
+        float rayLength = product(rayLength2, invLength);
         bool skipShadow = shadow.Load(shadowBase + 60u) == 0u;
         float shadowRayWeight = 0;
         // A disabled shadow pass need not provide sun data.
@@ -1011,8 +1011,8 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
             LARP_PRECISE float g = product(saturate(product(groundPeak, -2.0f)),
                 (hasMedium ? product(inverseWeight, phaseWeight) : phaseWeight));
 #ifdef LARP_FAST_REPLACE
-            float groundPhase = 0.07957747f * mad(-g, g, 1.0f) *
-                inversePhasePower(mad(minusTwiceCos, g, mad(g, g, 1.0f)));
+            float groundPhase = product(0.07957747f * mad(-g, g, 1.0f),
+                inversePhasePower(mad(minusTwiceCos, g, mad(g, g, 1.0f))));
 #else
             LARP_PRECISE float logPhase = product(1.5f, log2(mad(minusTwiceCos, g, mad(g, g, 1.0f))));
             LARP_PRECISE float groundPhase = product(0.07957747f, product(mad(-g, g, 1.0f), (1.0f / exp2(logPhase))));
@@ -1024,7 +1024,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
             if (phaseTint > 0)
             {
 #ifdef LARP_FAST_REPLACE
-                float3 tint = tintGain * phaseSample.xyz * phaseTint;
+                float3 tint = product3(tintGain * phaseSample.xyz, phaseTint);
 #else
                 LARP_PRECISE float3 tint = product3(product3(asfloat(facingSun ? phaseGain.x : phaseGain.y),
                     phaseSample.xyz), phaseTint);

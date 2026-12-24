@@ -326,6 +326,38 @@ fn collect_fast_precision_hits(
     (checked, hits)
 }
 
+/// A zero factor drops an infinite or NaN one in relaxed builds too, so both macros
+/// have one definition each, outside of every condition but the include guard.
+#[test]
+fn relaxed_builds_keep_the_zero_rule() {
+    let header = include_str!("../../../shaders/replace/fast_math.hlsli");
+    let mut depth = 0i32;
+    let mut rule = Vec::new();
+    for line in header.lines().map(str::trim) {
+        if line.starts_with("#if") {
+            depth += 1;
+        } else if line.starts_with("#endif") {
+            depth -= 1;
+        } else if ["LARP_GUARDED_PRODUCT(", "LARP_LEGACY_MUL("]
+            .iter()
+            .any(|name| line.strip_prefix("#define ").is_some_and(|d| d.starts_with(name)))
+        {
+            rule.push((depth, line));
+        }
+    }
+    assert_eq!(depth, 0);
+    assert_eq!(
+        rule,
+        [
+            (1, "#define LARP_GUARDED_PRODUCT(zero, value) ((zero) ? 0.0f : (value))"),
+            (
+                1,
+                "#define LARP_LEGACY_MUL(a, b) LARP_GUARDED_PRODUCT(((a) == 0.0f) | ((b) == 0.0f), (a) * (b))",
+            ),
+        ]
+    );
+}
+
 #[test]
 fn fast_replacements_use_larp_precise() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
