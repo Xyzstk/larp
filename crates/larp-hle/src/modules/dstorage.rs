@@ -37,6 +37,7 @@ mod completion;
 mod destinations;
 mod file_io;
 mod packed_reuse;
+mod poll_wait;
 mod stats;
 mod store;
 
@@ -436,6 +437,7 @@ struct StatusArray {
     entries: Box<[AtomicI32]>,
     // Empty unless barrier priority is explicitly enabled.
     first_poll: Box<[AtomicU64]>,
+    submits: poll_wait::Submits,
 }
 
 impl StatusArray {
@@ -443,6 +445,7 @@ impl StatusArray {
         Self {
             entries: (0..capacity).map(|_| AtomicI32::new(S_OK)).collect(),
             first_poll: (0..if track_polls { capacity } else { 0 }).map(|_| AtomicU64::new(0)).collect(),
+            submits: poll_wait::Submits::new(capacity, poll_wait::on()),
         }
     }
 
@@ -454,6 +457,7 @@ impl StatusArray {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             first.store(NEXT.fetch_add(2, Ordering::Relaxed), Ordering::Release);
         }
+        self.submits.begin(index);
         entry.store(E_PENDING, Ordering::Release);
         true
     }
@@ -494,7 +498,15 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    unsafe { &*this }.state.result(index as usize, poll_clock_us)
+    let state = &unsafe { &*this }.state;
+    let result = state.result(index as usize, poll_clock_us);
+    if poll_wait::on()
+        && let Some(entry) = state.entries.get(index as usize)
+        && poll_wait::polled(entry, &state.submits, index as usize, result)
+    {
+        return state.result(index as usize, poll_clock_us);
+    }
+    result
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -1144,9 +1156,7 @@ impl Lane {
                 return;
             };
             let first = completion::take_first_failure_before(&mut self.failures, seq);
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            poll_wait::finish(status.entry(), first.unwrap_or(S_OK));
             stats::status_written(status.submitted);
         }
     }

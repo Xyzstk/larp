@@ -377,6 +377,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SUBRENDER_WORKERS",
     "LARP_DSTORAGE_WORKERS",
     "LARP_DSTORAGE_BARRIER_PRIO",
+    "LARP_DSTORAGE_POLL_WAIT",
     "LARP_DSTORAGE_RESOURCE_RETRY",
     "LARP_REA_SCHED",
     // Recording and submission queue selection leave the PSO unchanged.
@@ -533,6 +534,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FRAME_WAITABLE_TIMER",
     "LARP_DENORMALS",
     "LARP_TITLE_PRIORITY_MAX",
+    "LARP_TITLE_PRIORITY_MIN",
     // Background upload heap/arena pre-creation and single-maker coalescing
     // (`ahead`): changes when upload memory is created, never pipeline descriptions.
     "LARP_UPLOAD_AHEAD",
@@ -1640,6 +1642,8 @@ mod tests {
             ("LARP_SUBRENDER_WORKERS", "6"),
             ("LARP_DSTORAGE_WORKERS", "4"),
             ("LARP_DSTORAGE_BARRIER_PRIO", "1"),
+            ("LARP_DSTORAGE_POLL_WAIT", "1"),
+            ("LARP_TITLE_PRIORITY_MIN", "-1"),
             ("LARP_DSTORAGE_RESOURCE_RETRY", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "ab"),

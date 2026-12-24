@@ -626,6 +626,9 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
+const THREAD_PRIORITY_IDLE: i32 = -15;
+const THREAD_PRIORITY_LOWEST: i32 = -2;
+const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
 const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
@@ -634,6 +637,16 @@ const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
 /// Unset, empty, `"off"` / `"none"`, or invalid/non-UTF-8 values keep `None`
 /// (invalid values warn via [`larp_core::switch::number_in`]).
 fn parse_title_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
+    parse_title_priority("LARP_TITLE_PRIORITY_MAX", value).map(|n| n.clamp(-1, 2))
+}
+
+/// Parses `LARP_TITLE_PRIORITY_MIN` in the same way: an opt-in floor clamped
+/// to `-2..=0`.
+fn parse_title_priority_min(value: Option<&std::ffi::OsStr>) -> Option<i32> {
+    parse_title_priority("LARP_TITLE_PRIORITY_MIN", value).map(|n| n.clamp(-2, 0))
+}
+
+fn parse_title_priority(name: &str, value: Option<&std::ffi::OsStr>) -> Option<i32> {
     if let Some(text) = value
         .and_then(std::ffi::OsStr::to_str)
         .map(larp_core::switch::unquoted)
@@ -641,8 +654,7 @@ fn parse_title_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
     {
         return None;
     }
-    larp_core::switch::number_in::<i32>("LARP_TITLE_PRIORITY_MAX", value)
-        .map(|n| n.clamp(-1, 2))
+    larp_core::switch::number_in::<i32>(name, value)
 }
 
 /// The most logical processors a PC may have for `auto` to cap the title's
@@ -701,6 +713,23 @@ fn title_priority_max() -> Option<i32> {
     })
 }
 
+fn title_priority_min() -> Option<i32> {
+    static MIN: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        parse_title_priority_min(std::env::var_os("LARP_TITLE_PRIORITY_MIN").as_deref())
+    })
+}
+
+/// `asked` raised to the floor `min` if it is one of the three priorities
+/// below normal. Any other value stays: a call that Windows refuses (-14, or
+/// -7 outside the real-time class) must still fail for the title.
+fn raised_title_priority(asked: i32, min: Option<i32>) -> i32 {
+    match (asked, min) {
+        (THREAD_PRIORITY_IDLE | THREAD_PRIORITY_LOWEST | THREAD_PRIORITY_BELOW_NORMAL, Some(floor)) => asked.max(floor),
+        _ => asked,
+    }
+}
+
 fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
     if matches!(
         asked,
@@ -727,8 +756,13 @@ fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
 /// `THREAD_PRIORITY_ABOVE_NORMAL` (`1`) so title threads requesting `HIGHEST`
 /// do not starve normal-priority host GPU submission/present, audio, and
 /// watchdog threads on Windows. Default `off` leaves title priorities unchanged.
+///
+/// `LARP_TITLE_PRIORITY_MIN` (`-2..=0`, default `off`) is the floor: a title
+/// thread that asks for less gets it, so that busy threads above it cannot keep
+/// it from running for long. The cap wins where both apply.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    let given = clamped_title_priority(priority, title_priority_max());
+    let raised = raised_title_priority(priority, title_priority_min());
+    let given = clamped_title_priority(raised, title_priority_max());
     static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
     {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -738,7 +772,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
                 asked = priority,
                 given,
                 max = ?title_priority_max(),
-                "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX)"
+                min = ?title_priority_min(),
+                "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX, LARP_TITLE_PRIORITY_MIN)"
             );
         }
     }
@@ -1288,6 +1323,45 @@ mod tests {
             assert_eq!(got, expected, "{raw:?}");
             assert!(warns.is_empty(), "{raw:?} unexpectedly warned: {warns:?}");
         }
+    }
+
+    #[test]
+    fn title_priority_floor_raises_low_requests_and_the_cap_wins() {
+        for (raw, expected, warned) in [
+            (None, None, 0),
+            (Some("off"), None, 0),
+            (Some(" \"NONE\" "), None, 0),
+            (Some("-1"), Some(-1), 0),
+            (Some("0"), Some(0), 0),
+            (Some("-15"), Some(-2), 0),
+            (Some("2"), Some(0), 0),
+            (Some("low"), None, 1),
+        ] {
+            let (got, warns) = capture_warns(|| parse_title_priority_min(raw.map(std::ffi::OsStr::new)));
+            assert_eq!(got, expected, "{raw:?}");
+            assert_eq!(warns.len(), warned, "{raw:?}: {warns:?}");
+            assert!(warns.iter().all(|w| w.contains("LARP_TITLE_PRIORITY_MIN")), "{warns:?}");
+        }
+        let given = |asked, min, max| clamped_title_priority(raised_title_priority(asked, min), max);
+        for (asked, expected) in [
+            (-15, -1),
+            (-2, -1),
+            (-1, -1),
+            (0, 0),
+            (2, 2),
+            (15, 15),
+            (-16, -16),
+            (-14, -14),
+            (-8, -8),
+            (-3, -3),
+            (THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_BEGIN),
+            (THREAD_MODE_BACKGROUND_END, THREAD_MODE_BACKGROUND_END),
+        ] {
+            assert_eq!(given(asked, Some(-1), None), expected, "{asked}");
+            assert_eq!(given(asked, None, None), asked, "{asked}: no floor changes nothing");
+        }
+        assert_eq!(given(-15, Some(0), Some(-1)), -1, "the cap wins over the floor");
+        assert_eq!(given(2, Some(-1), Some(1)), 1);
     }
 
     #[test]
