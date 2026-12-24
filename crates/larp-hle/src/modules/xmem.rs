@@ -3367,7 +3367,7 @@ mod tests {
     /// between a snapshot and its assertion and fail nondeterministically.
     static HEAP_BYTES_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn heap_bytes_guard() -> MutexGuard<'static, ()> {
+    pub(super) fn heap_bytes_guard() -> MutexGuard<'static, ()> {
         HEAP_BYTES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -5946,3 +5946,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "xmem_contention_bench.rs"]
+mod contention_bench;
