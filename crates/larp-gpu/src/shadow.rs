@@ -1490,6 +1490,26 @@ fn take_stored(held: &mut [u8], now: &[u8], from: usize, failed: &[(usize, usize
 #[cfg(feature = "diagnostics")]
 static STORED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Invert sorted disjoint writes clamped to the request in their own
+/// storage. Each write produces at most one preceding gap, so the output
+/// cursor cannot overtake the input. Only the trailing gap can grow it.
+fn refresh_gaps(from: usize, to: usize, ranges: &mut Vec<(usize, usize)>) {
+    let mut at = from;
+    let mut written = 0;
+    for read in 0..ranges.len() {
+        let (lo, hi) = ranges[read];
+        if at < lo {
+            ranges[written] = (at, lo);
+            written += 1;
+        }
+        at = hi;
+    }
+    ranges.truncate(written);
+    if at < to {
+        ranges.push((at, to));
+    }
+}
+
 /// `[from, to)` without the ranges of `skip`, in order.
 pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
@@ -4886,50 +4906,39 @@ impl Shadow {
         } else {
             Vec::new()
         };
-        // Diagnostics: the bytes left alone under shader writes
-        // (`crate::askwhy`).
+        // Diagnostics: the bytes left alone under shader writes.
         #[cfg(feature = "diagnostics")]
         if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
-            crate::askwhy::busy(to - from - left);
+            crate::askwhy::busy(busy.iter().map(|&(a, b)| b - a).sum());
         }
-        // Diagnostics: the write-combined heap's bytes asked about, by
-        // class (`crate::wcheap`).
+        let pending = !busy.is_empty();
+        let whole = [(from, to)];
+        let mut storage = busy;
+        let gaps = if pending {
+            refresh_gaps(from, to, &mut storage);
+            storage.as_slice()
+        } else {
+            &whole
+        };
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
+            crate::wcheap::refresh(&self.held, gaps);
         }
-        // Final ranges there (`crate::finals`): taken once per generation,
-        // never asked about; the rest as below.
-        if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
-                return bytes;
-            }
+        // Final ranges there: taken once per generation, never asked about.
+        if crate::finals::touches(from, to)
+            && let Some(bytes) = self.update_final(gaps)
+        {
+            return bytes;
         }
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame). `busy` is already sorted and
-            // disjoint from `Pending::overlaps_clamped`.
-            let mut gaps = Vec::new();
-            let mut at = from;
-            for (a, e) in busy {
-                if a > at {
-                    gaps.push((at, a));
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                gaps.push((at, to));
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                GAPS[0].fetch_add(1, Ordering::Relaxed);
-                GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
-            }
-            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
+        if !pending {
+            return self.update_free(from, to);
         }
-        self.update_free(from, to)
+        #[cfg(feature = "diagnostics")]
+        {
+            GAPS[0].fetch_add(1, Ordering::Relaxed);
+            GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
+        }
+        gaps.iter().map(|&(a, e)| self.update_free(a, e)).sum()
     }
 
     /// [`Shadow::update`] of `gaps` (in order, apart; where no shader
@@ -11211,6 +11220,45 @@ mod pending_and_shed_tests {
         set.remove(0, end);
         assert!(set.is_empty());
         set.assert_invariants();
+    }
+
+    #[test]
+    fn refresh_gaps_reuses_clamped_writes_and_matches_subtraction() {
+        for mask in 0..4096 {
+            let mut writes = Vec::with_capacity(13);
+            for bit in 0..12 {
+                if mask & (1 << bit) != 0 {
+                    writes.push((bit, bit + 1));
+                }
+            }
+            let expected = outside(0, 12, writes.clone());
+            let before = writes.as_ptr();
+            refresh_gaps(0, 12, &mut writes);
+            assert_eq!(writes, expected, "mask {mask}");
+            assert_eq!(before, writes.as_ptr());
+        }
+    }
+
+    // cargo test --release -p larp-gpu --lib refresh_gaps_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn refresh_gaps_cost() {
+        let writes: Vec<_> = (0..128).map(|i| (4 * i + 3, 4 * i + 5)).collect();
+        let mut times = Vec::new();
+        for pass in 0..16 {
+            let start = std::time::Instant::now();
+            for _ in 0..1000 {
+                let mut gaps = std::hint::black_box(&writes).clone();
+                refresh_gaps(2, 600, &mut gaps);
+                assert_eq!(gaps.len(), 129);
+                std::hint::black_box(gaps);
+            }
+            if pass != 0 {
+                times.push(start.elapsed());
+            }
+        }
+        times.sort_unstable();
+        eprintln!("1000 gap builds min/median/max {:?} {:?} {:?}", times[0], times[7], times[14]);
     }
 
     #[test]

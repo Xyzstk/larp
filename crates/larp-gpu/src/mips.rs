@@ -236,6 +236,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape, TextureLock};
 
+mod landed_ranges;
+use landed_ranges::LandedRanges;
+
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
 
@@ -500,7 +503,7 @@ struct Buffer {
     /// The pieces said landed ([`landed`]): disjoint ranges from its start,
     /// start to end, those that meet or touch joined; the bytes they cover;
     /// whether a request into it failed.
-    landed: BTreeMap<usize, usize>,
+    landed: LandedRanges,
     covered: usize,
     failed: bool,
     /// With [`kept_check`], a read of a change answered from the store:
@@ -1309,7 +1312,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
         let at = memory.at;
         m.buffers.insert(
             at as usize,
-            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
+            Buffer { handle, change, offset, memory, landed: LandedRanges::default(), covered: 0, failed: false, check },
         );
         BUFFERS.fetch_add(1, Relaxed);
         at
@@ -1478,46 +1481,6 @@ pub fn destination(at: usize, len: usize) -> Destination {
     })
 }
 
-/// Adds `[from, to)` to `landed` (a buffer's pieces landed: disjoint ranges,
-/// start to end), joined with those it meets or touches: the bytes it adds
-/// to those covered, and whether it meets bytes already landed.
-fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    // If even the rightmost candidate ends before the new range,
-    // no interval touches it and there is nothing to extract.
-    if landed.range(..=to).next_back().is_none_or(|(_, &end)| end < from) {
-        landed.insert(from, to);
-        return (to - from, false);
-    }
-    // Only the immediate predecessor can reach the left boundary.
-    let first = landed
-        .range(..from)
-        .next_back()
-        .filter(|&(_, &e)| e >= from)
-        .map_or(from, |(&s, _)| s);
-    let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
-    for (s, e) in landed.extract_if(first..=to, |_, _| true) {
-        twice |= s < to && e > from;
-        before += e - s;
-        start = start.min(s);
-        end = end.max(e);
-    }
-    landed.insert(start, end);
-    (end - start - before, twice)
-}
-
-#[test]
-fn cover_inserts_sparse_ranges_and_merges_exact_touch() {
-    let mut landed = BTreeMap::from([(0, 4), (16, 20)]);
-    assert_eq!(cover(&mut landed, 8, 12), (4, false));
-    assert_eq!(landed, BTreeMap::from([(0, 4), (8, 12), (16, 20)]));
-    assert_eq!(cover(&mut landed, 4, 8), (4, false));
-    assert_eq!(landed, BTreeMap::from([(0, 12), (16, 20)]));
-    assert_eq!(cover(&mut landed, 11, 17), (4, true));
-    assert_eq!(landed, BTreeMap::from([(0, 20)]));
-    assert_eq!(cover(&mut landed, 20, 24), (4, false));
-    assert_eq!(landed, BTreeMap::from([(0, 24)]));
-}
-
 /// A storage request into `into` ended, `ok` or failed (`larp_hle`
 /// dstorage, on the worker, before the status entry after it is written).
 /// If that lies in a transient buffer, the bytes it names are landed; the
@@ -1549,7 +1512,7 @@ pub fn landed(into: Destination, ok: bool) {
             return None;
         };
         let size = b.memory.len;
-        if from + len > size {
+        let Some(to) = from.checked_add(len).filter(|&to| to <= size) else {
             // (Not by `destination`, which refuses it: its bytes are not
             // counted.)
             let handle = b.handle;
@@ -1557,8 +1520,8 @@ pub fn landed(into: Destination, ok: bool) {
                 format!("a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s buffer of {size:#x} runs past it")
             });
             return None;
-        }
-        let (added, twice) = cover(&mut b.landed, from, from + len);
+        };
+        let (added, twice) = b.landed.add(from, to);
         b.covered += added;
         b.failed |= !ok;
         if twice {
@@ -5648,6 +5611,34 @@ mod upload_image_tests {
         let Destination::Buffer(hold) = &last else { panic!("late enqueue lost the registration") };
         assert!(Arc::ptr_eq(&memory.upgrade().unwrap(), &hold.memory));
         landed(last, false);
+        assert!(memory.upgrade().is_none());
+    }
+
+    #[test]
+    fn overlapping_storage_requests_keep_the_buffer_until_the_gap_lands() {
+        let handle = hand_out(&Range {
+            kind: Kind::Whole, texinfo: 0, class: 0, desc: [0; 14], first: 0,
+            size: 64, cpu_read: true, shifted: false, content: None,
+        });
+        let at = read_into(handle, 0, 64) as usize;
+        issued(handle);
+        let tail = destination(at + 32, 32);
+        let Destination::Buffer(hold) = &tail else { panic!("missing tail hold") };
+        let memory = Arc::downgrade(&hold.memory);
+        let overlap = destination(at + 16, 32);
+        release(handle);
+        landed(tail, true);
+        landed(overlap, true);
+        // Two 32-byte requests have ended, but their overlap means the
+        // first 16 bytes are still missing. A gap must not retire the buffer.
+        let head = destination(at, 8);
+        let Destination::Buffer(hold) = &head else { panic!("overlap caused premature retirement") };
+        assert!(Arc::ptr_eq(&memory.upgrade().unwrap(), &hold.memory));
+        landed(head, true);
+        let bridge = destination(at + 8, 8);
+        let Destination::Buffer(hold) = &bridge else { panic!("gap caused premature retirement") };
+        assert!(Arc::ptr_eq(&memory.upgrade().unwrap(), &hold.memory));
+        landed(bridge, false);
         assert!(memory.upgrade().is_none());
     }
 
