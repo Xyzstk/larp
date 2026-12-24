@@ -2956,6 +2956,8 @@ fn sweep() {
     let shed_target = crate::cardmem::copies_shed_target();
     if shed_target != 0 {
         crate::shadow::shed_card_copies(shed_target);
+    } else {
+        crate::shadow::return_refused(crate::cardmem::copies_return_most());
     }
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -35254,6 +35256,13 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// How the host gives card memory the CPU maps ([`Host::card_mapped_buffer_as`]).
+#[derive(Clone, Copy)]
+enum CardMapping {
+    GpuUpload,
+    Cvv,
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -35635,20 +35644,15 @@ impl Host {
         self.card_mapped_buffer_as_inner(pool, size, uav, Some(reservation))
     }
 
-    fn card_mapped_buffer_as_inner(
-        &self,
-        pool: Pool,
-        size: u64,
-        uav: bool,
-        reservation: Option<crate::admission::Reservation<'static>>,
-    ) -> Option<(ID3D12Resource, *mut u8)> {
-        #[derive(Clone, Copy)]
-        enum Kind {
-            GpuUpload,
-            Cvv,
-        }
-        static KIND: OnceLock<Option<Kind>> = OnceLock::new();
-        let kind = (*KIND.get_or_init(|| {
+    /// Whether the host has card memory the CPU maps at all
+    /// ([`Host::card_mapped_buffer_as`]): the same for the whole run.
+    pub(crate) fn maps_card_memory(&self) -> bool {
+        self.card_mapping().is_some()
+    }
+
+    fn card_mapping(&self) -> Option<CardMapping> {
+        static KIND: OnceLock<Option<CardMapping>> = OnceLock::new();
+        *KIND.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
@@ -35661,7 +35665,7 @@ impl Host {
             if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
-                Some(Kind::GpuUpload)
+                Some(CardMapping::GpuUpload)
             } else if self.is_discrete_nvidia()
                 && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
             {
@@ -35674,7 +35678,7 @@ impl Host {
                         "card memory the CPU maps"
                     );
                     crate::nvapi::note_status(format!("active: NVAPI CVV ({mib} MiB BAR1)"));
-                    Some(Kind::Cvv)
+                    Some(CardMapping::Cvv)
                 } else {
                     let mib = total >> 20;
                     tracing::info!(
@@ -35690,7 +35694,17 @@ impl Host {
                 crate::nvapi::note_status("off or unavailable");
                 None
             }
-        }))?;
+        })
+    }
+
+    fn card_mapped_buffer_as_inner(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+        reservation: Option<crate::admission::Reservation<'static>>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        let kind = self.card_mapping()?;
         let reservation = match reservation {
             Some(r) => {
                 debug_assert_eq!(r.place(), crate::hostmem::Place::Card);
@@ -35718,7 +35732,7 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             let created = match kind {
-                Kind::GpuUpload => self.device.CreateCommittedResource(
+                CardMapping::GpuUpload => self.device.CreateCommittedResource(
                     &reported_heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
@@ -35726,7 +35740,7 @@ impl Host {
                     None,
                     &mut buffer,
                 ),
-                Kind::Cvv => {
+                CardMapping::Cvv => {
                     let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size);
                     match heap {
                         Ok(heap) => {

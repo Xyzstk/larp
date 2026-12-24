@@ -333,6 +333,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DLSS_BIAS_MASK",
     "LARP_RR_WATER",
     "LARP_COMPACT_CARD_HEAPS",
+    // Where copies of title memory lie (`cardmem`, `shadow`).
+    "LARP_COPIES_RETURN",
     "LARP_LAZY_DEPTH_TWIN",
     "LARP_STALL_S",
     "LARP_STACKS",

@@ -1266,6 +1266,12 @@ pub(crate) fn copies_placeable_cap_for(f: Figures, max_bytes: u64) -> u64 {
     if f.budget == 0 { max_bytes } else { (f.target() / 10 * 4).min(max_bytes) }
 }
 
+/// The bytes of placeable copies that still fit under [`copies_placeable_cap_for`].
+pub(crate) fn copies_placeable_room() -> u64 {
+    let max = crate::shadow::COPIES_PLACEABLE_MOST;
+    figures().map_or(max, |f| copies_placeable_cap_for(f, max)).saturating_sub(COPY_BYTES.load(Relaxed))
+}
+
 /// Target bytes of placeable card/mapped copies to shed back to PC memory in
 /// `Host::sweep()`, or `0` when the card is not under copy-shedding pressure.
 pub(crate) fn copies_shed_target_for(f: Option<Figures>, pressure: u32) -> u64 {
@@ -1277,6 +1283,69 @@ pub(crate) fn copies_shed_target_for(f: Option<Figures>, pressure: u32) -> u64 {
         SHED_MIN
     } else {
         0
+    }
+}
+
+/// How long the card must have had room before copies return to it, and how much ([`Return`]).
+const RETURN_AFTER_MS: u64 = 5_000;
+const RETURN_ROOM: u64 = 256 << 20;
+/// The most bytes that may return at one look.
+const RETURN_MOST: u64 = 64 << 20;
+
+/// Since when the card has had [`RETURN_ROOM`] below the line new cold copies are placed up to
+/// (`LARP_COPIES_RETURN`), by the times of the looks.
+#[derive(Default)]
+struct Return {
+    since: Option<u64>,
+}
+
+impl Return {
+    /// The bytes of copies that may return to the card at a look at `now` (milliseconds): none
+    /// until the room has stood for [`RETURN_AFTER_MS`], under any streaming pressure, or with
+    /// figures not known.
+    fn step(&mut self, f: Option<Figures>, pressure: u32, now: u64) -> u64 {
+        let room = f.filter(|f| f.budget != 0 && pressure == 0).map_or(0, |f| {
+            // (cold copies are refused from 80 % of the budget on, and past the target)
+            (f.budget / 10 * 8).min(f.target()).saturating_sub(f.used)
+        });
+        if room < RETURN_ROOM {
+            self.since = None;
+            return 0;
+        }
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_sub(since) < RETURN_AFTER_MS { 0 } else { RETURN_MOST }
+    }
+}
+
+/// The bytes of copies made in the PC's memory for want of room that may be made anew on the
+/// card now: 0 unless `LARP_COPIES_RETURN=1`.
+pub(crate) fn copies_return_most() -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| larp_core::switch::on("LARP_COPIES_RETURN")) {
+        return 0;
+    }
+    static ROOM: std::sync::Mutex<(Option<std::time::Instant>, Return)> =
+        std::sync::Mutex::new((None, Return { since: None }));
+    let (figures, pressure) = (figures(), pressure_level());
+    let mut room = ROOM.lock().unwrap_or_else(|e| e.into_inner());
+    let start = *room.0.get_or_insert_with(std::time::Instant::now);
+    room.1.step(figures, pressure, start.elapsed().as_millis() as u64)
+}
+
+#[test]
+fn copies_return_only_after_the_card_had_room_for_a_while() {
+    const GB: u64 = 1 << 30;
+    let at = |used: u64| Some(Figures { budget: 8 * GB, system: 8 * GB, used });
+    let line = (8 * GB / 10 * 8).min(at(0).unwrap().target());
+    let mut r = Return::default();
+    assert_eq!(r.step(at(line - RETURN_ROOM), 0, 1_000), 0, "room, but only now");
+    assert_eq!(r.step(at(line - RETURN_ROOM), 0, 5_999), 0);
+    assert_eq!(r.step(at(line - RETURN_ROOM), 0, 6_000), RETURN_MOST);
+    // Too little room, pressure or no figures: the wait begins again.
+    for (f, pressure) in [(at(line - RETURN_ROOM + 1), 0), (at(0), 1), (None, 0)] {
+        assert_eq!(r.step(f, pressure, 7_000), 0);
+        assert_eq!(r.step(at(0), 0, 8_000), 0);
+        assert_eq!(r.step(at(0), 0, 13_000), RETURN_MOST);
     }
 }
 

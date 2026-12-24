@@ -139,6 +139,10 @@ pub(crate) struct Shadow {
     /// (write-combined, over the bus): the CPU writes it and must not read
     /// it ([`WINDOW_MAPPED_MOST`]).
     mapped: bool,
+    /// A window that was to be `mapped` and is in the PC's memory for want of room on the
+    /// card, and when it was made (`crate::host::moment`): see [`return_refused`]. None where
+    /// room would not have helped ([`NotMapped`]).
+    no_room: Option<u64>,
     /// The memory is the GPU's
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
@@ -648,20 +652,44 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
     }
 }
 
+/// Why a window is not in the card's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotMapped {
+    /// There was no room for it: there may be later.
+    NoRoom,
+    /// Something room does not change: the host maps no card memory, or
+    /// did not make the buffer it had room for.
+    Never,
+}
+
+impl NotMapped {
+    /// Of a window refused for want of room, on a host that maps card memory or not.
+    fn refused(maps_card_memory: bool) -> Self {
+        if maps_card_memory { Self::NoRoom } else { Self::Never }
+    }
+
+    /// [`Shadow::no_room`] of a window made in the PC's memory at `now` for this reason.
+    fn no_room(self, now: u64) -> Option<u64> {
+        (self == Self::NoRoom).then_some(now)
+    }
+}
+
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
-fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, crate::cardmem::CopyCharge<'static>)> {
-    let host = host()?;
+fn window_mapped_for(
+    size: u64,
+) -> Result<(ID3D12Resource, *mut u8, crate::cardmem::CopyCharge<'static>), NotMapped> {
+    let host = host().ok_or(NotMapped::Never)?;
     let most = crate::cardmem::copies_mapped_cap(WINDOW_MAPPED_MOST);
     let Some((reservation, charge)) = crate::cardmem::reserve_committed_card_copy(size) else {
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
-        return None;
+        return Err(NotMapped::refused(host.maps_card_memory()));
     };
     if MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         drop(reservation);
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
-        return None;
+        return Err(NotMapped::refused(host.maps_card_memory()));
     }
     let made = host.card_mapped_buffer_as_with_reservation(
         crate::hostmem::Pool::Copies,
@@ -674,7 +702,14 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, crate::cardm
     } else {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
-    made.map(|(buffer, data)| (buffer, data, charge))
+    made.map(|(buffer, data)| (buffer, data, charge)).ok_or(NotMapped::Never)
+}
+
+/// The bytes of windows that still fit under the ceilings of [`window_mapped_for`].
+fn window_mapped_room() -> u64 {
+    crate::cardmem::copies_mapped_cap(WINDOW_MAPPED_MOST)
+        .saturating_sub(MAPPED[0].load(Ordering::Relaxed))
+        .min(crate::cardmem::copies_placeable_room())
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
@@ -2872,6 +2907,174 @@ fn let_go_idle_from<T: SweepCopy, F: Fn(&T) -> bool>(
     }
 }
 
+/// Takes up to `most` bytes of windows out of their table that are in the PC's memory because
+/// the card had no room when they were made (`LARP_COPIES_RETURN`): the next ask for one makes
+/// it anew, on the card if that has room now.
+///
+/// Where a window's copy lies is decided once, when it is made, and [`let_go_idle`] lets go
+/// only windows nothing asked for in a while. One read in every frame is never idle: made in
+/// the PC's memory in a short spike of the card's use, it stayed there for the rest of the run,
+/// each read crossing the bus.
+///
+/// A list may still hold the copy taken out. It keeps it, brings it up to date itself from title
+/// memory, and lets it go when it is reset, so two copies of the same bytes stand for a few
+/// frames. That is right only for bytes shaders do not write: a window with a declared shader
+/// write is left, and so is one a descriptor slot shows.
+pub(crate) fn return_refused(most: u64) {
+    const LEAST_AGE_MS: u64 = 60_000;
+    const LEAST_AGE_FRAMES: u64 = 60;
+    if most == 0 {
+        return;
+    }
+    return_refused_from(
+        &LOOSE,
+        // (no more than fit under the copies' own ceilings: past them they are refused again)
+        most.min(window_mapped_room()),
+        |s| {
+            // (made a while ago: one the card refuses again is not made anew at every sweep)
+            (s.window
+                && !s.owned
+                && s.no_room.is_some_and(|made| crate::host::long_ago(made, LEAST_AGE_MS, LEAST_AGE_FRAMES))
+                && s.last_write.load(Ordering::Relaxed) == u64::MAX
+                && !s.writes_pending()
+                && !crate::host::flights_write(s.start as usize, (s.start + s.len) as usize))
+            .then_some(s.len)
+        },
+        crate::descriptor::stage::changed,
+        |gone| {
+            let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+            tracing::debug!(
+                "sweep: {went} windows of title memory ({} KiB) made in the PC's memory for want of room are made anew \
+                 at their next read (LARP_COPIES_RETURN)",
+                bytes >> 10
+            );
+            for old in gone {
+                retire_copy(old);
+            }
+        },
+    );
+}
+
+fn return_refused_from<T: SweepCopy>(
+    loose: &Mutex<BTreeMap<(u64, u64), Arc<T>>>,
+    most: u64,
+    eligible: impl Fn(&T) -> Option<u64>,
+    mut on_remove: impl FnMut(u64, u64),
+    retire: impl FnOnce(Vec<Arc<T>>),
+) {
+    if most == 0 {
+        return;
+    }
+    let mut candidates: Vec<((u64, u64), Arc<T>)> = {
+        let map = loose.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = 0u64;
+        map.iter()
+            .filter(|&(_, s)| {
+                let Some(size) = eligible(s) else { return false };
+                let fits = bytes.saturating_add(size) <= most;
+                if fits {
+                    bytes += size;
+                    // (as [`begin_probe`]: under the table's lock, and an ask from here on cancels it)
+                    s.probing().store(true, Ordering::Relaxed);
+                }
+                fits
+            })
+            .map(|(&key, s)| (key, s.clone()))
+            .collect()
+    };
+    // Asked outside the table's lock, as in [`shed_loose_from`].
+    candidates.retain(|(_, s)| s.no_views());
+    let mut gone = Vec::new();
+    if !candidates.is_empty() {
+        let mut map = loose.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, probe) in &candidates {
+            let same = map
+                .get(key)
+                .is_some_and(|s| Arc::ptr_eq(s, probe) && s.probing().load(Ordering::Relaxed) && eligible(s).is_some());
+            if same && let Some(removed) = map.remove(key) {
+                gone.push(removed);
+                on_remove(key.0, key.0.saturating_add(key.1));
+            }
+        }
+    }
+    drop(candidates);
+    if !gone.is_empty() {
+        retire(gone);
+    }
+}
+
+#[cfg(test)]
+mod return_tests {
+    use super::*;
+
+    struct Copy {
+        probing: AtomicBool,
+        size: Option<u64>,
+        viewed: bool,
+    }
+
+    impl SweepCopy for Copy {
+        fn probing(&self) -> &AtomicBool {
+            &self.probing
+        }
+        fn no_views(&self) -> bool {
+            !self.viewed
+        }
+    }
+
+    fn copy(size: Option<u64>, viewed: bool) -> Arc<Copy> {
+        Arc::new(Copy { probing: AtomicBool::new(false), size, viewed })
+    }
+
+    /// A copy a list still holds is taken out all the same and told as changed; one a slot
+    /// shows, one not eligible and one past the bytes allowed stay.
+    #[test]
+    fn a_refused_window_in_use_leaves_the_table_and_a_viewed_one_stays() {
+        let held = copy(Some(4), false);
+        let loose = Mutex::new(BTreeMap::from([
+            ((0, 4), held.clone()),
+            ((4, 4), copy(Some(4), true)),
+            ((8, 4), copy(None, false)),
+            ((12, 4), copy(Some(4), false)),
+        ]));
+        let (mut told, mut went) = (Vec::new(), 0);
+        return_refused_from(&loose, 8, |s| s.size, |a, b| told.push((a, b)), |gone| went = gone.len());
+        assert_eq!((told, went), (vec![(0, 4)], 1));
+        let left: Vec<u64> = loose.lock().unwrap().keys().map(|k| k.0).collect();
+        assert_eq!(left, [4, 8, 12]);
+        assert_eq!(Arc::strong_count(&held), 1, "only the list's own hold is left");
+    }
+
+    /// The card has room again and both windows are old enough. The one made in the PC's memory
+    /// for want of room goes, to be made anew; the one room would not have helped stays, sweep
+    /// after sweep.
+    #[test]
+    fn a_window_the_card_can_never_hold_stays_when_there_is_room_again() {
+        const MADE: u64 = 1_000;
+        // As `return_refused` asks a window's reason and age.
+        let aged = |why: NotMapped| why.no_room(MADE).is_some_and(|made| made <= MADE).then_some(4);
+        let loose = Mutex::new(BTreeMap::from([
+            ((0, 4), copy(aged(NotMapped::refused(true)), false)),
+            ((4, 4), copy(aged(NotMapped::refused(false)), false)),
+            ((8, 4), copy(aged(NotMapped::Never), false)),
+        ]));
+        let mut went = Vec::new();
+        for _ in 0..3 {
+            return_refused_from(&loose, 64, |s| s.size, |from, _| went.push(from), drop);
+        }
+        assert_eq!(went, [0]);
+        let left: Vec<u64> = loose.lock().unwrap().keys().map(|k| k.0).collect();
+        assert_eq!(left, [4, 8]);
+    }
+
+    #[test]
+    fn nothing_is_looked_at_with_no_bytes_allowed() {
+        let loose = Mutex::new(BTreeMap::from([((0, 4), copy(Some(4), false))]));
+        return_refused_from(&loose, 0, |_| panic!("looked"), |_, _| panic!("told"), |_| panic!("retired"));
+        assert_eq!(loose.lock().unwrap().len(), 1);
+    }
+}
+
 /// Lets a copy the tables gave up go once the submissions running now have
 /// finished. Its drop takes back counts and releases host objects, nothing a
 /// thread waits for, so the reaper does it; charged whole, whoever else holds
@@ -3647,6 +3850,7 @@ impl Shadow {
             window: false,
             skip_taken: true,
             mapped: false,
+            no_room: None,
             owned: false,
             taken: false,
             pieces: false,
@@ -8107,13 +8311,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     if over_taken {
         return None;
     }
-    let mut charge = None;
+    let (mut charge, mut no_room) = (None, None);
     let (buffer, data) = match window_mapped_for(len) {
-        Some((buffer, data, reserved)) => {
+        Ok((buffer, data, reserved)) => {
             charge = Some(reserved);
             (buffer, data)
         }
-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+        Err(why) => {
+            no_room = why.no_room(crate::host::moment());
+            host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?
+        }
     };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // SAFETY: a live buffer.
@@ -8131,6 +8338,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.skip_taken = true;
     shadow.mapped = charge.is_some();
+    shadow.no_room = no_room;
     shadow.copy_charge = charge;
     let shadow = Arc::new(shadow);
     note(&shadow);
