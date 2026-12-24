@@ -305,6 +305,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // `sleep_enabled`): when the CPU starts a frame, read nowhere else.
     "LARP_REFLEX_SLEEP",
     "LARP_REFLEX_MIN_QUEUE",
+    // Whether that sleep pauses while the processor is the limit.
+    "LARP_REFLEX_CPU_SLEEP",
     // Where a generated picture is inserted for 2x frame generation (`dlssfg`
     // `midframe_on`): when the GPU work of the next frame is split on the
     // single graphics queue. Present timing only; no pipeline's description
@@ -1851,7 +1853,7 @@ mod tests {
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 
-    /// Changing either Reflex sleep option keeps the warm manifest. Their
+    /// Changing any Reflex sleep option keeps the warm manifest. Their
     /// neighbours by name are not left out with it, and neither is a switch a
     /// description is made from.
     #[test]
@@ -1870,6 +1872,8 @@ mod tests {
             ("Larp_Reflex_Sleep", "off"),
             ("LARP_REFLEX_MIN_QUEUE", "0"),
             ("LARP_REFLEX_MIN_QUEUE", "1"),
+            ("LARP_REFLEX_CPU_SLEEP", "auto"),
+            ("LARP_REFLEX_CPU_SLEEP", "off"),
         ] {
             let set = with(Some((key, value)));
             assert_eq!(set, unset, "{key}={value} changed the identity");
