@@ -7443,6 +7443,13 @@ fn create() -> windows::core::Result<Host> {
                  AMD unaffected)"
             );
         }
+        if larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_LIGHT_FORMS != 0 {
+            tracing::info!(
+                xe_hpg = is_intel_xe_hpg(),
+                "shader translation: thirteen lighting programs take lighter, partly approximate forms \
+                 (LARP_LIGHT_WAVE_FORMS=1, made for Arc A-series cards)"
+            );
+        }
         // The runtime's background shader work (the driver compiling shaders again on the "D3D
         // Background Thread"s for minutes after pipelines were made): off on an Intel card under
         // Windows unless `LARP_D3D12_BACKGROUND=1`, and on any card with `LARP_D3D12_BACKGROUND=0`.

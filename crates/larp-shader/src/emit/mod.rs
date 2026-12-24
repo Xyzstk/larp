@@ -168,7 +168,7 @@ use larp_core::wine::on_wine;
 pub use sampler::{MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, StaticSampler, lod_bias};
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
-    EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
+    EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
     coherent_views_enabled, fast_buf_addr, heap_first_lane_enabled, host_float_bits, host_nvidia,
     host_is_intel, host_uses_wave32, intel_forms, ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_amd, set_host_intel,
     set_host_max_wave, host_native16, set_host_native16, host_f32tof16, host_f32tof16_asked, set_host_f32tof16,
@@ -1352,6 +1352,21 @@ fn kept_text(text: String) -> &'static str {
     new
 }
 
+/// Whether a form with every skip left out is too large for the compiler of an Arc A-series
+/// card, by its DXIL and the skips it leaves out: such forms, with their group barriers between
+/// the host waves, took that compiler minutes or spilled. The limits are those the Arc port
+/// found on an A580.
+fn too_deep(dxil_bytes: usize, skips_left_out: usize) -> bool {
+    dxil_bytes > 135_000 || skips_left_out >= 100
+}
+
+#[test]
+fn a_form_is_too_deep_by_either_limit() {
+    assert!(!too_deep(135_000, 99));
+    assert!(too_deep(135_001, 0));
+    assert!(too_deep(0, 100));
+}
+
 /// Whether `native` is a compute program whose thread group is one console wave of 64 lanes:
 /// what [`emit_forms`] may take as lane pairs once it has lowered the program. Its translation
 /// then depends on `bitcode/pairs.rs` too, which [`by_hash::rules_for`] keys for such a program
@@ -1540,6 +1555,8 @@ fn forms(
         // The form with every skip left out that the code after it cannot see
         // ([`ir::without_skips`]): made where it is first tried (below), taken again last.
         let mut deep = None;
+        // That form translated, but put behind the approximate ones ([`too_deep`]).
+        let mut too_deep_form = None;
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -1552,7 +1569,14 @@ fn forms(
                 if let Some((p, st, io, res)) = &*deep {
                     let again = emit_program(c, hash, native, p, st, io, res);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        let later = !exact_only
+                            && lower::light_forms()
+                            && by_hash::light_on_asking(hash)
+                            && again.as_ref().is_ok_and(|(shader, _)| too_deep(shader.dxil.len(), ir::left(p).len()));
+                        if !later {
+                            return again.map(|(shader, _)| shader);
+                        }
+                        too_deep_form = again.ok().map(|(shader, _)| shader);
                     }
                 }
                 // A program named in [`by_hash`]: as the console runs it. The branches around
@@ -1606,6 +1630,9 @@ fn forms(
             if done(&local) {
                 return local.map(|(shader, _)| shader);
             }
+        }
+        if let Some(shader) = too_deep_form {
+            return Ok(shader);
         }
         // Last of all: the per-lane branches around the places still stopped taken as the
         // console takes them, by the whole wave at once ([`widen`]), at two group barriers per

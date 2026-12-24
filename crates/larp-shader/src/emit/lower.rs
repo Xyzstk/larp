@@ -6279,6 +6279,8 @@ pub const INTEL_COMMITTED_GUARD: u8 = 1;
 pub const INTEL_TABLE_ATOMICS: u8 = 2;
 /// See [`lds_wave_fence_on`].
 pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
+/// See [`light_forms`].
+pub const INTEL_LIGHT_FORMS: u8 = 8;
 
 /// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
 /// by the host (an Intel card, not under Wine).
@@ -6329,17 +6331,20 @@ pub fn intel_forms() -> u8 {
     if let Some(forms) = TEST_INTEL_FORMS.get() {
         return forms;
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 3]> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<[Option<bool>; 4]> = std::sync::OnceLock::new();
     let asked = ASKED.get_or_init(|| {
         [
             intel_form_asked("LARP_COMMITTED_GUARD"),
             intel_form_asked("LARP_TABLE_ATOMICS"),
             intel_form_asked("LARP_LDS_WAVE_FENCE"),
+            // (only where asked for: no card has it by default)
+            Some(intel_form_asked("LARP_LIGHT_WAVE_FORMS") == Some(true)),
         ]
     });
     let (intel, wine) = (host_is_intel(), super::on_wine());
     let mut forms = 0;
-    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE].into_iter().zip(asked) {
+    let bits = [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS];
+    for (bit, asked) in bits.into_iter().zip(asked) {
         if intel_form_for(*asked, intel, wine) {
             forms |= bit;
         }
@@ -6366,6 +6371,15 @@ pub(super) fn committed_guard() -> bool {
 /// MaxiMaster3557's cnf-larp-arc-b580 `4222c580`.
 pub fn table_atomics() -> bool {
     intel_forms() & INTEL_TABLE_ATOMICS != 0
+}
+
+/// `LARP_LIGHT_WAVE_FORMS=1` ([`INTEL_LIGHT_FORMS`]): the programs of
+/// `by_hash::light_on_asking` are translated without their whole-wave rule, and
+/// their form with every skip left out is not taken where it is large
+/// (`super::too_deep`). For Arc A-series cards, whose compiler works for minutes on
+/// the exact forms or spills in them. On whatever the host; off unless asked for.
+pub(super) fn light_forms() -> bool {
+    intel_forms() & INTEL_LIGHT_FORMS != 0
 }
 
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD

@@ -540,10 +540,37 @@ pub(super) fn hash(c: &Container) -> u64 {
 }
 
 pub(super) fn rule_of(h: u64) -> Option<Rule> {
-    rule_for_host(h, super::host_nvidia())
+    rule_for_host(h, super::host_nvidia(), super::lower::light_forms())
 }
 
-fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
+/// The programs whose rule `LARP_LIGHT_WAVE_FORMS=1` leaves out
+/// (`super::lower::light_forms`): the ones Intel's compiler for Arc A-series cards was
+/// seen to work on for minutes, or to spill in, under their exact form. The other
+/// programs of [`WHOLE`] keep their rule, `CS_ShadowRenderTiledMiscCB`
+/// (804b342cb4b9d1e9) too: without lane pairs its shadows are 16 x 16-pixel steps.
+pub(super) fn light_on_asking(h: u64) -> bool {
+    matches!(
+        h,
+        0xa53a_7977_fe76_2268 // CS_IrradianceCache_Shade
+            | 0xbe14_e72d_8636_2031 // CS_IrradianceCache_ShadeSecondary
+            | 0x6f22_5b64_1c5b_0708 // TV_Tiled_LocalLights
+            | 0x65de_113e_23fa_4fdd // CS_ShadowRenderTiled* from here on
+            | 0x466e_c41d_3f9d_24c0
+            | 0x56f3_bf2d_9388_e5a7
+            | 0x31d7_0320_7b51_549a
+            | 0x240c_b516_c1af_0bc3
+            | 0x1d44_a723_bdeb_bf27
+            | 0xb4b0_4272_3270_7598
+            | 0xabd7_a221_0689_8c66
+            | 0xab54_55fc_6abb_804f
+            | 0xd7db_5773_1ada_919b
+    )
+}
+
+fn rule_for_host(h: u64, nvidia: bool, light: bool) -> Option<Rule> {
+    if light && light_on_asking(h) {
+        return None;
+    }
     // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
     // On NVIDIA keep both halves in that decision when targeting 32-lane waves.
     if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
@@ -1797,11 +1824,30 @@ mod tiled_shadow_tests {
     #[test]
     fn cascades_alpha_pairs_on_nvidia_only() {
         let alpha = 0x922e_1d0e_e1e1_9a85;
-        assert_eq!(rule_for_host(alpha, true), Some(Rule::LanePairs));
-        assert_eq!(rule_for_host(alpha, false), None);
+        assert_eq!(rule_for_host(alpha, true, false), Some(Rule::LanePairs));
+        assert_eq!(rule_for_host(alpha, false, false), None);
         for h in SHADOWS.into_iter().filter(|&h| h != alpha) {
-            assert_eq!(rule_for_host(h, true), rule_for_host(h, false));
+            assert_eq!(rule_for_host(h, true, false), rule_for_host(h, false, false));
         }
+    }
+
+    /// The light forms take the rule of the thirteen named programs and of no other.
+    #[test]
+    fn light_forms_leave_out_the_named_rules_only() {
+        let mut left_out = 0;
+        for &(h, rule) in super::WHOLE {
+            assert_eq!(rule_for_host(h, false, false), Some(rule), "{h:#018x}");
+            let light = rule_for_host(h, false, true);
+            if super::light_on_asking(h) {
+                assert!(matches!(rule, Rule::WaveWide | Rule::LanePairs), "{h:#018x}");
+                assert_eq!(light, None, "{h:#018x}");
+                left_out += 1;
+            } else {
+                assert_eq!(light, Some(rule), "{h:#018x}");
+            }
+        }
+        assert_eq!(left_out, 13);
+        assert_eq!(rule_for_host(0x804b_342c_b4b9_d1e9, false, true), Some(Rule::LanePairs));
     }
 
     #[test]
