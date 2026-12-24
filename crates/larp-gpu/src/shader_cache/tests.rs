@@ -111,6 +111,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         defer_pixel_discards: false,
         single_return: false,
         no_live_quads: None,
+        kills_go_on: None,
         host_float_bits: 0,
         host_nvidia: true,
         shader_opt: 0x7f,
@@ -1710,6 +1711,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { coherent_views_enabled: true, ..base.settings });
     check(SettingsKeyInputs { loop_exit: true, ..base.settings });
     check(SettingsKeyInputs { join_edges: true, ..base.settings });
+    check(SettingsKeyInputs { kills_go_on: Some("all"), ..base.settings });
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
     check(SettingsKeyInputs { fast_buf_addr: true, ..base.settings });

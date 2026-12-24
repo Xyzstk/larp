@@ -2049,6 +2049,9 @@ struct Lower<'a> {
     quad_live_on: HashSet<Value>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
+    /// Whether the lane is a helper at the program's entry, once asked
+    /// ([`with_kills_going_on`]).
+    helper_at_entry: Option<V>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
     quad_pos: Option<V>,
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
@@ -5141,6 +5144,19 @@ pub(super) fn take_needs() -> Vec<usize> {
 }
 
 thread_local! {
+    /// On inside [`with_kills_going_on`].
+    static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` with every lane of a pixel program going on past its kills to the export, which discards
+/// the killed ones ([`Lower::quad_live`] true, no lane asked for its quad's), as where a quad's
+/// lanes may be apart at the kill. A killed lane then stays its quad's partner in what is
+/// sampled after it.
+pub(super) fn with_kills_going_on<T>(f: impl FnOnce() -> T) -> T {
+    crate::scope::with_cell(&KILLS_GO_ON, true, f)
+}
+
+thread_local! {
     /// [`take_live_quads`].
     static LIVE_QUADS: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
@@ -7919,6 +7935,7 @@ impl<'a> Lower<'a> {
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
             quad_whole: None,
+            helper_at_entry: None,
             quad_pos: None,
             quad_every: None,
             left: &fixed.left,
@@ -12839,6 +12856,12 @@ impl<'a> Lower<'a> {
         if !self.s.pixel || at != Some(self.cur_ir) {
             return Ok(t);
         }
+        if KILLS_GO_ON.get() {
+            if self.quad_live_on.insert(v) {
+                LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
+            }
+            return Ok(t);
+        }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
         let live = self.x.st.masks.get(&v).copied();
         let (true, Some(live)) = (whole.as_ref().is_some_and(|w| w[self.cur_ir]), live) else {
@@ -12882,7 +12905,18 @@ impl<'a> Lower<'a> {
             return first;
         }
         let c = self.cur;
-        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let ask = |l: &mut Self, at: usize| l.s.op(at, "isHelperLane.i1", Attr::ReadOnly, l.s.t.i1, 221, &[]);
+        let helper = if !KILLS_GO_ON.get() {
+            ask(self, c)
+        } else if let Some(helper) = self.helper_at_entry {
+            helper
+        } else {
+            // No lane is discarded before the export in this form: the helpers in the loop are
+            // those the program began with.
+            let helper = ask(self, self.s.entry);
+            self.helper_at_entry = Some(helper);
+            helper
+        };
         self.s.m.select(c, helper, own, first)
     }
 

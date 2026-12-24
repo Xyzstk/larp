@@ -99,6 +99,8 @@ struct SettingsKeyInputs<'a> {
     defer_pixel_discards: bool,
     single_return: bool,
     no_live_quads: Option<&'a str>,
+    /// The pixel programs whose killed lanes run on to the export (`LARP_KILLS_GO_ON`).
+    kills_go_on: Option<&'a str>,
     host_float_bits: u32,
     host_nvidia: bool,
     shader_opt: u32,
@@ -222,6 +224,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if let Some(key) = settings.no_live_quads {
         hash_tagged(hash, b"opt", b"no_live_quads", key.as_bytes());
     }
+    if let Some(key) = settings.kills_go_on {
+        hash_tagged(hash, b"opt", b"kills_go_on", key.as_bytes());
+    }
     hash_bytes(hash, &settings.host_float_bits.to_le_bytes());
     hash_bytes(hash, &[u8::from(settings.host_nvidia)]);
     hash_bytes(hash, &settings.shader_opt.to_le_bytes());
@@ -300,6 +305,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
     let extra_switches =
         collect_extra_switches(larp_shader::SWITCHES, |name| std::env::var_os(name));
     let quads = larp_shader::emit::no_live_quads_key();
+    let kills = larp_shader::emit::kills_go_on_key();
     // The process's answer, not `user_data_dense()`: that one is off while a
     // console-layout translation runs (`host_shader_console_layout`), and a key
     // first made there would be the default key with dense translations under it.
@@ -313,6 +319,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         defer_pixel_discards: larp_shader::emit::defer_pixel_discards(),
         single_return: larp_shader::emit::single_return(),
         no_live_quads: quads.as_deref(),
+        kills_go_on: kills.as_deref(),
         loop_limit,
         view_heap_limit: larp_shader::emit::view_heap_limit(),
         view_title_limit: larp_shader::emit::view_title_limit(),

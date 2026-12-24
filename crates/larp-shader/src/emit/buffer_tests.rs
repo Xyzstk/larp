@@ -4574,7 +4574,7 @@ pub(super) mod gpu {
                 v_cmp_eq_v0(0),
                 s_and_saveexec_vcc(20),
                 s_cbranch_execz(10),
-                // dom: s_cmp_eq_u32 s0, 0; s_cbranch_scc0 +6 (to join)
+                // dom: s_cmp_eq_u32 s0, 0; s_cbranch_scc0 +8 (to join)
                 0xBF00_0000 | 0x06 << 16 | 128 << 8,
                 0xBF80_0000 | 4 << 16 | 6,
                 // arm entry (separate from dom so the internal loop touches neither dom nor join):
@@ -6336,25 +6336,8 @@ pub(super) mod gpu {
         }
     }
 
-    #[test]
-    fn a7_quad_live_uses_quad_op_across_x_and_y() {
-        // Pixel shader with `s_and_b32` + `s_cbranch_scc0` + `s_wqm_b32` that triggers `Atom::QuadLive`:
-        let words: &[u32] = &[
-            // v_cmp_eq_u32 vcc_lo, 0, v0
-            v_cmp_eq_v0(0),
-            // s_and_b32 s0, exec_lo, vcc_lo (SOP2 op 0x0E)
-            0x8000_0000 | (0x0E << 23) | (0 << 16) | (106 << 8) | 126,
-            // s_cbranch_scc0 +4 (SOPP op 0x04 -> skips s_wqm, v_mov, exp[2])
-            0xBF84_0004,
-            // s_wqm_b32 exec_lo, s0 (SOP1 op 0x09)
-            0xBE80_0000 | (126 << 16) | (0x09 << 8) | 0,
-            // v_mov_b32 v1, 1.0 (inline 242)
-            vop1(0x001, 1, 242),
-            // exp mrt0 v1, v1, v1, v1 done vm
-            0xF800_180F,
-            0x0101_0101,
-            S_ENDPGM,
-        ];
+    /// `words`, a pixel program that exports one colour, lowered, and the DXIL operations made.
+    fn lowered_pixel(words: &[u32]) -> (lower::Lowered, Vec<String>) {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64: false,
@@ -6386,7 +6369,7 @@ pub(super) mod gpu {
             usage: 15,
             half: false,
         };
-        let (lowered, ops) = super::super::shader::recording(|| {
+        super::super::shader::recording(|| {
             lower::lower(&lower::Parts {
                 native: &native,
                 p: &p,
@@ -6399,7 +6382,65 @@ pub(super) mod gpu {
                 mesh_stride: 0,
             })
             .expect("lower")
-        });
+        })
+    }
+
+    /// Past a kill every lane goes on to the export, which discards: no lane asks its quad, and
+    /// whether it is a helper is asked once however many first lanes are read.
+    #[test]
+    fn killed_lanes_go_on_to_the_export_without_asking_their_quad() {
+        let words: &[u32] = &[
+            // v_cmp_eq_u32 vcc_lo, 0, v0; s_and_b32 s0, exec_lo, vcc_lo; s_cbranch_scc0 +8
+            v_cmp_eq_v0(0),
+            0x8000_0000 | (0x0E << 23) | (106 << 8) | 126,
+            0xBF84_0008,
+            // s_wqm_b32 exec_lo, s0
+            0xBE80_0000 | (126 << 16) | (0x09 << 8),
+            // v_readfirstlane_b32 s1, v0; v_readfirstlane_b32 s2, v1; v_mov_b32 v1, s1; v_add v1, s2, v1
+            vop1(0x002, 1, 256),
+            vop1(0x002, 2, 257),
+            vop1(0x001, 1, 1),
+            0x25 << 25 | 1 << 17 | 1 << 9 | 2,
+            // s_and_b32 exec_lo, exec_lo, s0 (the killed lanes out); exp mrt0 v1 done vm
+            0x8000_0000 | (0x0E << 23) | (126 << 16) | 126,
+            0xF800_180F,
+            0x0101_0101,
+            S_ENDPGM,
+        ];
+        let count = |ops: &[String], name: &str| ops.iter().filter(|op| op.starts_with(name)).count();
+        let (_, with_quads) = lowered_pixel(words);
+        assert_eq!(count(&with_quads, "quadOp"), 2);
+        assert_eq!(count(&with_quads, "isHelperLane"), 3);
+        let (lowered, ops) = lower::with_kills_going_on(|| lowered_pixel(words));
+        assert_eq!(count(&ops, "quadOp"), 0, "{ops:?}");
+        assert_eq!(count(&ops, "isHelperLane"), 1, "{ops:?}");
+        assert_eq!(ops.last().map(String::as_str), Some("discard"), "{ops:?}");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = lowered.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+    }
+
+    #[test]
+    fn a7_quad_live_uses_quad_op_across_x_and_y() {
+        // Pixel shader with `s_and_b32` + `s_cbranch_scc0` + `s_wqm_b32` that triggers `Atom::QuadLive`:
+        let words: &[u32] = &[
+            // v_cmp_eq_u32 vcc_lo, 0, v0
+            v_cmp_eq_v0(0),
+            // s_and_b32 s0, exec_lo, vcc_lo (SOP2 op 0x0E)
+            0x8000_0000 | (0x0E << 23) | (0 << 16) | (106 << 8) | 126,
+            // s_cbranch_scc0 +4 (SOPP op 0x04 -> skips s_wqm, v_mov, exp[2])
+            0xBF84_0004,
+            // s_wqm_b32 exec_lo, s0 (SOP1 op 0x09)
+            0xBE80_0000 | (126 << 16) | (0x09 << 8) | 0,
+            // v_mov_b32 v1, 1.0 (inline 242)
+            vop1(0x001, 1, 242),
+            // exp mrt0 v1, v1, v1, v1 done vm
+            0xF800_180F,
+            0x0101_0101,
+            S_ENDPGM,
+        ];
+        let (lowered, ops) = lowered_pixel(words);
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = lowered.dxil.clone();
             v.validate(&mut copy).expect("quad_live shader must validate");

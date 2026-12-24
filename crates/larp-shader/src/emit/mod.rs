@@ -913,6 +913,115 @@ pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(live_quads_host())
 }
 
+/// `LARP_KILLS_GO_ON`: the pixel programs every lane of which runs on past its kills to the
+/// export, which discards the killed ones ([`lower::with_kills_going_on`]), before
+/// `LARP_NO_LIVE_QUADS` is asked. For AMD cards under Windows, where the title's own form removes
+/// the device and `LARP_NO_LIVE_QUADS` takes the killed pixels out of their quads: leaves then
+/// have a stepped outline against the sky. Here the quads stay whole and nothing asks a
+/// quad for its live lanes. It costs the shading of the killed pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KillsGoOn {
+    Off,
+    /// An on word: every program but [`KILLS_REMOVED_THE_DEVICE`] on the cards they did it on.
+    On,
+    All,
+    /// The programs of these hashes, in order.
+    Named(Vec<u64>),
+}
+
+/// Programs that removed the device in this form on AMD cards under Windows, as the forks that
+/// have the form found (larp #3535; clouds, glass and ground cover). They asked for helper lanes
+/// inside their loops then, which this form does at the entry now: `all` or a list
+/// has them in it to try.
+const KILLS_REMOVED_THE_DEVICE: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+impl KillsGoOn {
+    fn read(value: Option<&str>) -> (Self, Vec<String>) {
+        let v = value.map(str::trim).unwrap_or_default();
+        if larp_core::switch::on_off(v) == Some(true) {
+            return (KillsGoOn::On, Vec::new());
+        }
+        // `1`/on/true/yes select the safer `On` mode only as a whole value. In a
+        // comma-separated list they must not inherit `LARP_NO_LIVE_QUADS`'s `all` alias: that
+        // would accidentally include the five programs this mode normally leaves out. Only an
+        // explicit `all` entry may widen a list to every program.
+        let has_literal_all = v
+            .split(',')
+            .any(|entry| entry.trim().eq_ignore_ascii_case("all"));
+        let on_words = if !has_literal_all && v.contains(',') {
+            v.split(',')
+                .map(str::trim)
+                .filter(|entry| larp_core::switch::on_off(entry) == Some(true))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let (mode, mut unread) = read_no_live_quads(Some(v));
+        if !on_words.is_empty() {
+            unread.extend(on_words);
+            unread.sort_unstable();
+            unread.dedup();
+            return (KillsGoOn::Off, unread);
+        }
+        let mode = match mode {
+            NoLiveQuads::All => KillsGoOn::All,
+            NoLiveQuads::Named(named) => KillsGoOn::Named(named),
+            _ => KillsGoOn::Off,
+        };
+        (mode, unread)
+    }
+
+    /// `removed`: whether the host is one [`KILLS_REMOVED_THE_DEVICE`] is about.
+    fn takes(&self, removed: bool, hash: u64) -> bool {
+        match self {
+            KillsGoOn::Off => false,
+            KillsGoOn::On => !(removed && KILLS_REMOVED_THE_DEVICE.binary_search(&hash).is_ok()),
+            KillsGoOn::All => true,
+            KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+
+    /// For the shader cache's key: nothing while it takes no program.
+    fn key(&self, removed: bool) -> Option<String> {
+        match self {
+            KillsGoOn::Off => None,
+            KillsGoOn::On if removed => Some("on but known".to_owned()),
+            KillsGoOn::On | KillsGoOn::All => Some("all".to_owned()),
+            KillsGoOn::Named(named) => Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")),
+        }
+    }
+}
+
+fn kills_go_on_read() -> &'static (KillsGoOn, Vec<String>) {
+    static ASKED: std::sync::OnceLock<(KillsGoOn, Vec<String>)> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| KillsGoOn::read(std::env::var("LARP_KILLS_GO_ON").ok().as_deref()))
+}
+
+fn kills_go_on() -> &'static KillsGoOn {
+    &kills_go_on_read().0
+}
+
+/// Entries of LARP_KILLS_GO_ON that are not a 16-digit shader hash or all.
+pub fn kills_go_on_unread() -> &'static [String] {
+    &kills_go_on_read().1
+}
+
+/// `LARP_KILLS_GO_ON` as it comes out on this host, for the translation cache's key and the log.
+pub fn kills_go_on_key() -> Option<String> {
+    kills_go_on().key(kills_removed_the_device())
+}
+
+fn kills_removed_the_device() -> bool {
+    lower::host_is_amd() && !on_wine()
+}
+
 /// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD or an Intel card, under Windows
 /// only. The device losses it avoids were AMD's Windows driver's (`amdxc64`) and the compiler
 /// crash Intel's (`igc-default64`, #2246); under Wine the programs go to vkd3d-proton and
@@ -953,6 +1062,15 @@ fn translate_built_hashed(
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, hash, native, p));
+    }
+    if kills_go_on().takes(kills_removed_the_device(), hash) && !structure::live_quad_sources(p).is_empty() {
+        return match lower::with_kills_going_on(|| translate_structured(c, hash, native, p)) {
+            Err(e) => {
+                FELL_BACK.with(|f| f.set(Some(e)));
+                structure::without_live_quads(|| translate_structured(c, hash, native, p))
+            }
+            done => done,
+        };
     }
     if no_live_quads().takes(live_quads_host(), hash) && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, hash, native, p));
@@ -2498,6 +2616,73 @@ mod windows_amd_default_tests {
         assert!(!windows_switch_for(None, true));
         assert!(!super::live_quads_host_for(true, false, true));
         assert!(!super::lower::heap_first_lane_default(true, true, None));
+    }
+}
+
+#[cfg(test)]
+mod kills_go_on_tests {
+    use super::{KILLS_REMOVED_THE_DEVICE, KillsGoOn};
+
+    #[test]
+    fn kills_go_on_only_where_asked() {
+        for off in [None, Some(""), Some("0"), Some("none")] {
+            let (read, unread) = KillsGoOn::read(off);
+            assert_eq!(read, KillsGoOn::Off, "{off:?}");
+            assert!(unread.is_empty(), "{off:?}: {unread:?}");
+            assert!(!read.takes(false, 1) && read.key(true).is_none());
+        }
+        let (on, unread) = KillsGoOn::read(Some(" 1 "));
+        assert!(unread.is_empty());
+        assert!(
+            on.takes(true, 1)
+                && on.takes(false, KILLS_REMOVED_THE_DEVICE[1])
+                && !on.takes(true, KILLS_REMOVED_THE_DEVICE[1])
+        );
+        assert_ne!(on.key(true), on.key(false), "they translate those five differently");
+        let (all, unread) = KillsGoOn::read(Some("all"));
+        assert!(unread.is_empty());
+        assert!(all.takes(true, KILLS_REMOVED_THE_DEVICE[1]));
+        assert_eq!(all.key(true), on.key(false));
+        let (named, unread) = KillsGoOn::read(Some("43fc2af1f70920f1,0000000000000001"));
+        assert!(unread.is_empty());
+        assert!(named.takes(true, KILLS_REMOVED_THE_DEVICE[1]) && named.takes(true, 1) && !named.takes(true, 2));
+        assert_eq!(named.key(true).as_deref(), Some("0000000000000001,43fc2af1f70920f1"));
+    }
+
+    #[test]
+    fn invalid_entries_are_reported_without_enabling_the_switch() {
+        let (off, unread) = KillsGoOn::read(Some("trees"));
+        assert_eq!(off, KillsGoOn::Off);
+        assert_eq!(unread, vec!["trees".to_owned()]);
+        let (mixed, unread) = KillsGoOn::read(Some("43fc2af1f70920f1,trees"));
+        assert_eq!(mixed, KillsGoOn::Off);
+        assert_eq!(unread, vec!["trees".to_owned()]);
+        let (all, unread) = KillsGoOn::read(Some("all,trees"));
+        assert_eq!(all, KillsGoOn::All);
+        assert_eq!(unread, vec!["trees".to_owned()]);
+
+        // Boolean on-words are whole-value aliases for the safer `On` mode, not `all` list
+        // entries. A typo beside one must never widen the mode to include known device-loss
+        // programs.
+        for on_word in ["1", "on", "true", "yes"] {
+            let input = format!("{on_word},trees");
+            let (off, unread) = KillsGoOn::read(Some(&input));
+            assert_eq!(off, KillsGoOn::Off, "{input}");
+            assert!(unread.contains(&on_word.to_owned()), "{input}: {unread:?}");
+            assert!(unread.contains(&"trees".to_owned()), "{input}: {unread:?}");
+        }
+
+        for input in ["1,", "1,43fc2af1f70920f1"] {
+            let (off, unread) = KillsGoOn::read(Some(input));
+            assert_eq!(off, KillsGoOn::Off, "{input}");
+            assert_eq!(unread, vec!["1".to_owned()], "{input}");
+        }
+
+    }
+
+    #[test]
+    fn the_known_programs_are_in_order_for_the_search() {
+        assert!(KILLS_REMOVED_THE_DEVICE.is_sorted());
     }
 }
 
