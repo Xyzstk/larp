@@ -5440,6 +5440,11 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_heaps(&self) -> bool {
+        self.heaps != [0; 2]
+    }
+
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
         if compute {
             &mut self.compute
@@ -10675,10 +10680,36 @@ pub(crate) fn split_signature() -> Option<ID3D12CommandSignature> {
     host_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32, crate::indirect::PART_BYTES as u32)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_MOCK_HOST_SIGNATURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct MockIndirectSignatureGuard(bool);
+
+#[cfg(test)]
+impl Drop for MockIndirectSignatureGuard {
+    fn drop(&mut self) {
+        TEST_MOCK_HOST_SIGNATURE.set(self.0);
+    }
+}
+
+/// Enables a thread-local mock [`ID3D12CommandSignature`] in [`host_signature`]
+/// so CPU mock-list tests exercise `ExecuteIndirect` without a hardware device.
+#[cfg(test)]
+pub(crate) fn with_mock_indirect_signature() -> MockIndirectSignatureGuard {
+    MockIndirectSignatureGuard(TEST_MOCK_HOST_SIGNATURE.replace(true))
+}
+
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
 pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    #[cfg(test)]
+    if TEST_MOCK_HOST_SIGNATURE.get() {
+        return Some(crate::host::pix_test_support::mock_command_signature());
+    }
     type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.

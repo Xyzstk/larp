@@ -77,6 +77,13 @@ pub(crate) struct DirectoryPass {
     write_after: Option<u64>,
 }
 
+#[cfg(test)]
+impl DirectoryPass {
+    pub(crate) fn reads(&self, id: u64) -> bool {
+        self.read_after.is_some_and(|last| id > last)
+    }
+}
+
 impl DirectoryUse {
     /// Whether this recording has yet to bind the directory.
     pub(crate) fn unused(&self) -> bool {

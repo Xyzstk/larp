@@ -807,6 +807,36 @@ pub(crate) fn compute_record(kind: u32, words: &[u64]) -> bool {
     }
 }
 
+/// Required list edges of a packed barrier record. A depth read may
+/// require an incoming layout bridge before any commands of its guest.
+/// The caller retains the record's resource through translation.
+pub(crate) fn guest_edges(
+    kind: u32,
+    words: &[u64],
+    needs_bridge: impl FnOnce(usize) -> bool,
+) -> Option<[bool; 2]> {
+    let [sync, _, tail @ ..] = words else { return None };
+    let before = *sync as u32;
+    let after = (*sync >> 32) as u32;
+    let split = windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+    if (before | after) & split != 0 {
+        return None;
+    }
+    match (kind, tail) {
+        (0 | GROUP_BUFFER, _) => Some([false; 2]),
+        (GROUP_TEXTURE, [layout, resource, ..]) => {
+            let from = *layout as u32;
+            let read = generic_read(from) || from == LAYOUT_SHADER_RESOURCE;
+            let bridge = read && needs_bridge(*resource as usize);
+            Some([
+                before == SYNC_NONE || from == LAYOUT_UNDEFINED || bridge,
+                after == SYNC_NONE,
+            ])
+        }
+        _ => None,
+    }
+}
+
 /// Only accept global scopes expressible on the compute engine. Do not
 /// erase a graphics dependency to make a barrier appear legal.
 fn compute_global(g: Global) -> bool {

@@ -9889,7 +9889,7 @@ struct Chunk {
 /// a chunk is a buffer in the card's memory that draws read, with an upload
 /// buffer the CPU writes as before; the list's prelude copies the bytes used
 /// up ahead of the list, in large copies ([`HostList::prelude`]).
-fn scratch_twin() -> bool {
+pub(crate) fn scratch_twin() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = larp_core::switch::exact_on("LARP_SCRATCH_ON_CARD", "1");
@@ -10619,6 +10619,8 @@ fn append_excess<T>(dst: &mut Vec<T>, excess: SpareExcess<T>) {
 /// evicted or rejected and no card range metadata needs retirement.
 #[must_use = "drop evicted bind buffers after releasing outer locks"]
 pub(crate) struct RecycledBindBuffers<R = ID3D12Resource> {
+    // The last guest Release may re-enter the resource and descriptor tables.
+    pub(crate) guest_refs: Vec<Box<dyn std::any::Any + Send>>,
     consts: Vec<R>,
     indirect: Vec<std::sync::Arc<R>>,
     // The last submission's card range metadata, retired with the list.
@@ -10630,6 +10632,7 @@ pub(crate) struct RecycledBindBuffers<R = ID3D12Resource> {
 impl<R> Default for RecycledBindBuffers<R> {
     fn default() -> Self {
         Self {
+            guest_refs: Vec::new(),
             consts: Vec::new(),
             indirect: Vec::new(),
             card_resources: Vec::new(),
@@ -10649,12 +10652,12 @@ impl<R> RecycledBindBuffers<R> {
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.consts.is_empty() && self.indirect.is_empty() && self.card_resources.is_empty() && self.card_shadows.is_empty()
+        self.guest_refs.is_empty() && self.consts.is_empty() && self.indirect.is_empty() && self.card_resources.is_empty() && self.card_shadows.is_empty()
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.consts.len() + self.indirect.len() + self.card_resources.len() + self.card_shadows.len()
+        self.guest_refs.len() + self.consts.len() + self.indirect.len() + self.card_resources.len() + self.card_shadows.len()
     }
 }
 
@@ -13126,6 +13129,8 @@ pub(crate) fn recorded_gpu_write_for_test(
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    /// Merged title objects are retired outside the submission locks.
+    guest_refs: Vec<Box<dyn std::any::Any + Send>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -13235,6 +13240,7 @@ impl Deferred {
     /// in the order of its declaration, the order they were dropped in.
     fn clear(&mut self) {
         let Deferred {
+            guest_refs,
             copies,
             uploads,
             upload_bytes,
@@ -13269,6 +13275,7 @@ impl Deferred {
             fed_reads,
             ends_at_write,
         } = self;
+        debug_assert!(guest_refs.is_empty(), "guest references must retire off lock");
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
@@ -23336,6 +23343,33 @@ impl HostList {
         self.recording().binding_only = true;
     }
 
+    /// End one DIRECT guest on this still-open native list. Keep the ordered
+    /// layout entries, named scopes, scratch cursor, deferred steps, open uses,
+    /// card ranges, side-list leases, indirect scratch and all resource holds
+    /// until retirement. Wait-targeted value writes, waits, queries, RR and RT
+    /// stay separate.
+    pub(crate) fn guest_boundary(&self) {
+        self.leave_mesh();
+        crate::barriers::flush(self);
+        {
+            let mut deferred = self.deferred();
+            deferred.at_close.run(true);
+            deferred.refreshed.clear();
+            deferred.textures.clear();
+            deferred.directory = Default::default();
+        }
+        self.own_back();
+        self.after_full_barrier.store(false, Ordering::Relaxed);
+        self.invalidate_reads();
+        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        self.pass_state.store(false, Ordering::Relaxed);
+        // SAFETY: the translation worker exclusively owns an open DIRECT
+        // list outside queries and render passes. Clear native dynamic state
+        // as well as root and OM bindings. The next bind restores its heaps.
+        unsafe { self.list.ClearState(None) };
+        crate::cardzones::own(self, crate::cardzones::START);
+    }
+
     fn recording(&self) -> std::sync::MutexGuard<'_, Recording> {
         self.recording.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -23512,6 +23546,9 @@ impl HostList {
         self.pending_barriers.clear();
         {
             let mut deferred = self.deferred();
+            if !deferred.guest_refs.is_empty() {
+                evicted.guest_refs.append(&mut deferred.guest_refs);
+            }
             deferred.clear();
             self.has_wrote_textures.store(false, Ordering::Relaxed);
             self.has_readback_writes.store(false, Ordering::Relaxed);
@@ -24637,6 +24674,69 @@ impl HostList {
             && self.recording().named.is_empty()
     }
 
+    /// Whether this host list has no recorded work, barriers, queries or RR
+    /// state and would be skipped at submission.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn is_skippable(&self) -> bool {
+        self.is_skippable_with(
+            self.released(),
+            crate::perf_flags::opt_skip_untouched_lists(),
+            crate::pix::capturing(),
+        )
+    }
+
+    /// Pure core of [`Self::is_skippable`] with explicit submission flags.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn is_skippable_with(&self, released: bool, skip_untouched: bool, pix: bool) -> bool {
+        released
+            || (skip_untouched
+                && !pix
+                && self.is_title()
+                && self.untouched()
+                && self.skippable_after_steps())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_recorded_work(&self) -> bool {
+        !(self.untouched() && self.skippable_after_steps())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_copy_and_write_records(
+        &self,
+    ) -> (Vec<(usize, usize, usize)>, Vec<(usize, u8, u64, usize)>) {
+        let d = self.deferred();
+        let copies = d
+            .copies
+            .iter()
+            .filter_map(|step| match *step {
+                Step::Copy(dst, src, len, _) => Some((dst, src, len)),
+                _ => None,
+            })
+            .collect();
+        let writes = d
+            .writes
+            .iter()
+            .map(|&(addr, what, bytes)| match what {
+                crate::queue::Written::Value(v) => (addr, 0u8, v, bytes),
+                crate::queue::Written::GpuTimestamp => (addr, 1u8, 0, bytes),
+                crate::queue::Written::SystemTimestamp => (addr, 2u8, 0, bytes),
+                _ => (addr, 3u8, 0, bytes),
+            })
+            .collect();
+        (copies, writes)
+    }
+
+    /// Whether this recording initialized the per-list indirect clamp budget.
+    pub(crate) fn budget_charged(&self) -> bool {
+        self.deferred().budget_zeroed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_budget_charged_for_test(&self) {
+        self.deferred().budget_zeroed = true;
+    }
+
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
         let pipelines = &mut self.recording().pipelines;
@@ -25601,6 +25701,11 @@ impl HostList {
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred().held.push(thing);
+    }
+
+    /// Retire packed guests' state and title references outside the pool lock.
+    pub(crate) fn hold_guests(&self, refs: Box<dyn std::any::Any + Send>) {
+        self.deferred().guest_refs.push(refs);
     }
 
     /// The title's occlusion queries on the list (`crate::query`).
@@ -37874,6 +37979,10 @@ pub(crate) mod pix_test_support {
         BufferBarrier(usize, crate::barriers::Global),
         UavBarrier(usize),
         Transition(usize, i32, i32),
+        Draw([u32; 4]),
+        Dispatch([u32; 3]),
+        ExecuteIndirect(u32),
+        CopyTexture,
         CopyBufferRegion(usize, usize, u64),
         WriteBufferImmediate(u32),
         Close,
@@ -38163,6 +38272,56 @@ pub(crate) mod pix_test_support {
         t[SLOT_ADD_REF] = mock_add_ref as *const ();
         t[SLOT_RELEASE] = mock_release as *const ();
         t[SLOT_CLOSE] = mock_close as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, ClearState) / size_of::<*const ()>()] =
+            mock_set_object as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, DrawInstanced) / size_of::<*const ()>()] =
+            mock_draw_instanced as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, DrawIndexedInstanced) / size_of::<*const ()>()] =
+            mock_draw_indexed_instanced as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, Dispatch) / size_of::<*const ()>()] =
+            mock_dispatch as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, CopyTextureRegion) / size_of::<*const ()>()] =
+            mock_copy_texture_region as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, ExecuteIndirect) / size_of::<*const ()>()] =
+            mock_execute_indirect as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetPipelineState) / size_of::<*const ()>()] =
+            mock_set_object as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetDescriptorHeaps) / size_of::<*const ()>()] =
+            mock_set_descriptor_heaps as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRootSignature) / size_of::<*const ()>()] =
+            mock_set_object as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootSignature) / size_of::<*const ()>()] =
+            mock_set_object as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRoot32BitConstants) / size_of::<*const ()>()] =
+            mock_set_root_constants as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRoot32BitConstants) / size_of::<*const ()>()] =
+            mock_set_root_constants as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRootConstantBufferView) / size_of::<*const ()>()] =
+            mock_set_root_gpu_va as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootConstantBufferView) / size_of::<*const ()>()] =
+            mock_set_root_gpu_va as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRootShaderResourceView) / size_of::<*const ()>()] =
+            mock_set_root_gpu_va as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootShaderResourceView) / size_of::<*const ()>()] =
+            mock_set_root_gpu_va as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRootUnorderedAccessView) / size_of::<*const ()>()] =
+            mock_set_root_gpu_va as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootUnorderedAccessView) / size_of::<*const ()>()] =
+            mock_set_root_gpu_va as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRootDescriptorTable) / size_of::<*const ()>()] =
+            mock_set_root_table as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootDescriptorTable) / size_of::<*const ()>()] =
+            mock_set_root_table as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, IASetPrimitiveTopology) / size_of::<*const ()>()] =
+            mock_ia_set_primitive_topology as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, RSSetViewports) / size_of::<*const ()>()] =
+            mock_rs_set_viewports as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, RSSetScissorRects) / size_of::<*const ()>()] =
+            mock_rs_set_scissor_rects as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSetBlendFactor) / size_of::<*const ()>()] =
+            mock_om_set_blend_factor as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSetStencilRef) / size_of::<*const ()>()] =
+            mock_om_set_stencil_ref as *const ();
         t[SLOT_RESOURCE_BARRIER] = mock_resource_barrier as *const ();
         t[SLOT_COPY_BUFFER_REGION] = mock_copy_buffer_region as *const ();
         t[SLOT_WRITE_BUFFER_IMMEDIATE] = mock_write_buffer_immediate as *const ();
@@ -38172,6 +38331,146 @@ pub(crate) mod pix_test_support {
         t[SLOT_BEGIN_EVENT] = mock_begin_event as *const ();
         t[SLOT_END_EVENT] = mock_end_event as *const ();
         t
+    }
+
+    unsafe extern "system" fn mock_set_object(_this: *mut c_void, _obj: *mut c_void) {}
+    unsafe extern "system" fn mock_set_descriptor_heaps(
+        _this: *mut c_void,
+        _count: u32,
+        _heaps: *const *mut c_void,
+    ) {}
+    unsafe extern "system" fn mock_set_root_constants(
+        _this: *mut c_void,
+        _root_param: u32,
+        _num_values: u32,
+        _src_data: *const c_void,
+        _dest_offset: u32,
+    ) {}
+    unsafe extern "system" fn mock_set_root_gpu_va(_this: *mut c_void, _root_param: u32, _gpu_va: u64) {}
+    unsafe extern "system" fn mock_set_root_table(
+        _this: *mut c_void,
+        _root_param: u32,
+        _base_descriptor: D3D12_GPU_DESCRIPTOR_HANDLE,
+    ) {}
+    unsafe extern "system" fn mock_ia_set_primitive_topology(
+        _this: *mut c_void,
+        _topology: windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY,
+    ) {}
+    unsafe extern "system" fn mock_rs_set_viewports(
+        _this: *mut c_void,
+        _count: u32,
+        _viewports: *const D3D12_VIEWPORT,
+    ) {}
+    unsafe extern "system" fn mock_rs_set_scissor_rects(
+        _this: *mut c_void,
+        _count: u32,
+        _rects: *const windows::Win32::Foundation::RECT,
+    ) {}
+    unsafe extern "system" fn mock_om_set_blend_factor(_this: *mut c_void, _blend_factor: *const f32) {}
+    unsafe extern "system" fn mock_om_set_stencil_ref(_this: *mut c_void, _stencil_ref: u32) {}
+
+    unsafe extern "system" fn mock_copy_texture_region(
+        this: *mut c_void,
+        _dst: *const D3D12_TEXTURE_COPY_LOCATION,
+        _dst_x: u32,
+        _dst_y: u32,
+        _dst_z: u32,
+        _src: *const D3D12_TEXTURE_COPY_LOCATION,
+        _src_box: *const D3D12_BOX,
+    ) {
+        // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::CopyTexture);
+    }
+
+    unsafe extern "system" fn mock_draw_instanced(
+        this: *mut c_void,
+        vertices: u32,
+        instances: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) {
+        // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::Draw([vertices, instances, first_vertex, first_instance]));
+    }
+
+    unsafe extern "system" fn mock_draw_indexed_instanced(
+        this: *mut c_void,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        _base_vertex: i32,
+        first_instance: u32,
+    ) {
+        // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::Draw([indices, instances, first_index, first_instance]));
+    }
+
+    unsafe extern "system" fn mock_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+        // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::Dispatch([x, y, z]));
+    }
+
+    unsafe extern "system" fn mock_execute_indirect(
+        this: *mut c_void,
+        _sig: *mut c_void,
+        max_count: u32,
+        _args: *mut c_void,
+        _args_offset: u64,
+        _count: *mut c_void,
+        _count_offset: u64,
+    ) {
+        // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::ExecuteIndirect(max_count));
+    }
+
+    /// Standalone in-memory [`ID3D12PipelineState`] for CPU unit tests.
+    pub(crate) fn mock_pso() -> ID3D12PipelineState {
+        let raw = Box::into_raw(Box::new(MockD3D12Resource {
+            vtbl: &raw const MOCK_RES_VTBL.0,
+            refs: AtomicU32::new(1),
+        }));
+        // SAFETY: `raw` points to a live refcounted COM object with IUnknown slots.
+        unsafe { ID3D12PipelineState::from_raw(raw.cast()) }
+    }
+
+    /// Standalone in-memory [`ID3D12RootSignature`] for CPU unit tests.
+    pub(crate) fn mock_root_signature() -> ID3D12RootSignature {
+        let raw = Box::into_raw(Box::new(MockD3D12Resource {
+            vtbl: &raw const MOCK_RES_VTBL.0,
+            refs: AtomicU32::new(1),
+        }));
+        // SAFETY: `raw` points to a live refcounted COM object with IUnknown slots.
+        unsafe { ID3D12RootSignature::from_raw(raw.cast()) }
+    }
+
+    /// Standalone in-memory [`ID3D12CommandSignature`] for CPU unit tests.
+    pub(crate) fn mock_command_signature() -> ID3D12CommandSignature {
+        let raw = Box::into_raw(Box::new(MockD3D12Resource {
+            vtbl: &raw const MOCK_RES_VTBL.0,
+            refs: AtomicU32::new(1),
+        }));
+        // SAFETY: `raw` points to a live refcounted COM object with IUnknown slots.
+        unsafe { ID3D12CommandSignature::from_raw(raw.cast()) }
     }
 
     const RES_VTBL_SLOTS: usize = size_of::<ID3D12Resource_Vtbl>() / size_of::<*const ()>();

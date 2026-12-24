@@ -143,6 +143,8 @@ struct List {
     /// Work units recorded into the current host list since its open or last
     /// length cut (`LARP_LIST_CUT`).
     cut_units: u32,
+    #[cfg(feature = "diagnostics")]
+    merge_splits: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -1822,6 +1824,8 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         thin: thin::Front::default(),
         cut_units: 0,
+        #[cfg(feature = "diagnostics")]
+        merge_splits: std::sync::atomic::AtomicUsize::new(0),
     })
 }
 
@@ -1905,6 +1909,8 @@ fn reset_list(this: This, pipeline: This) {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         list.cut_units = 0;
+        #[cfg(feature = "diagnostics")]
+        list.merge_splits.store(0, std::sync::atomic::Ordering::Relaxed);
         list.kind
     };
     let mut evicted = crate::host::RecycledBindBuffers::default();
@@ -5380,6 +5386,8 @@ mod pix_table_tests {
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             thin: thin::Front::default(),
             cut_units: 0,
+            #[cfg(feature = "diagnostics")]
+            merge_splits: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 

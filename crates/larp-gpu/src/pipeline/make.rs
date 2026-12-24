@@ -148,6 +148,14 @@ impl Pending {
         }
     }
 
+    /// Pre-populated ready [`Pending`] for CPU unit tests (no D3D12 device).
+    #[cfg(test)]
+    pub(crate) fn ready_for_test(shaders: Vec<Arc<Shader>>, host: HostPipeline) -> Arc<Self> {
+        let p = Self::with_key(shaders, None, String::new());
+        let _ = p.made.set(Some(host));
+        Arc::new(p)
+    }
+
     /// What the quad mask variant of `base`'s host pipeline is made from
     /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.

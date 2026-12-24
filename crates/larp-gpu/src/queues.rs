@@ -436,7 +436,7 @@ fn writes_line(frames: f64) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line(frames: f64) {
     writes_line(frames);
-    crate::list::report_routes();
+    crate::list::report_routes(frames);
     use std::sync::atomic::Ordering::Relaxed;
     let c = COUNTS.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
     let u = UNORDERED.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));

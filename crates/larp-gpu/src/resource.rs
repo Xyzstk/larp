@@ -4609,11 +4609,25 @@ pub(crate) mod copyback_tests {
     /// Keep a strong reference outside KEPT. Dropping the last Arc holding this
     /// interface under KEPT would re-enter buffers::forget through Resource::drop.
     pub(crate) fn resource_interface() -> ID3D12Resource {
+        flagged_interface(0)
+    }
+
+    pub(crate) fn flagged_interface(flags: u32) -> ID3D12Resource {
+        let mut texture = resource();
+        texture.desc.flags = flags;
         let mut raw = std::ptr::null();
-        assert_eq!(object::hand_out(RESOURCE, resource(), &RESOURCE_IIDS[0], &RESOURCE_IIDS, &mut raw), S_OK);
+        assert_eq!(object::hand_out(RESOURCE, texture, &RESOURCE_IIDS[0], &RESOURCE_IIDS, &mut raw), S_OK);
         // SAFETY: hand_out returned an owned resource interface. These CPU tests
         // use only its IUnknown AddRef/Release slots, never submit it to a device.
         unsafe { ID3D12Resource::from_raw(raw.cast_mut().cast()) }
+    }
+
+    /// A guest texture whose barrier translation uses an in-memory host copy.
+    pub(crate) fn hosted_interface() -> ID3D12Resource {
+        let guest = resource_interface();
+        let r = super::resource(guest.as_raw().cast());
+        assert!(r.host.made.set(Some((host_texture(), None))).is_ok());
+        guest
     }
 
     /// Wrap a test resource already in its legacy resting state.

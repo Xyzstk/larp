@@ -44,6 +44,7 @@
 //! translation).
 
 use super::*;
+mod merge;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -148,6 +149,15 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// handed over yet.
 #[derive(Default)]
 pub(super) struct Front {
+    buffer_direct: bool,
+    track_waits: bool,
+    packed: bool,
+    /// Addresses/ranges waited on by WAIT_VALUE/WAIT_VALUE64/SYNC_WAIT in
+    /// this recording, kept across eager Close handoff so submit-time merge sees them
+    /// before the worker translates the wait.
+    wait_addrs: merge::WaitTracker,
+    #[cfg(feature = "diagnostics")]
+    split: Option<merge::Split>,
     recording: Option<Arc<Recording>>,
     // Keep the unproven suffix until Close, bounded by BACKLOG.
     classify_whole: bool,
@@ -188,6 +198,7 @@ impl Front {
         }
         keep_uploads(&self.words, &mut self.unrecorded);
         self.words.clear();
+        self.wait_addrs.clear();
         // Calls never handed over are never made: their objects go now.
         self.retained = Retained::default();
     }
@@ -207,6 +218,11 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.buffer_direct = kind == 0 && merge::enabled();
+        self.track_waits = merge::enabled();
+        self.packed = false;
+        #[cfg(feature = "diagnostics")]
+        { self.split = None; }
         self.state_only = kind == 0 && crate::queue::early_prefix_submit();
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
@@ -231,11 +247,17 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        if self.classify_whole && self.words.len().saturating_add(1 + args.len()) > BACKLOG && !holding() {
+        let need = 1 + args.len();
+        if self.buffer_direct && self.words.len().saturating_add(need) > merge::MERGE_BACKLOG {
+            self.give(!holding());
+        } else if self.classify_whole && self.words.len().saturating_add(need) > BACKLOG && !holding() {
             self.give(true);
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
+        if self.track_waits || self.buffer_direct {
+            merge::note_wait_op(&mut self.wait_addrs, op, args);
+        }
         // Close performs the final handoff after marking the front closed.
         if self.words.len() >= chunk() && op != CLOSE {
             self.hand_over();
@@ -248,6 +270,9 @@ impl Front {
             return;
         }
         let need = 1 + args.len() + blobs.iter().map(|blob| blob.len().div_ceil(8)).sum::<usize>();
+        if self.buffer_direct && self.words.len().saturating_add(need) > merge::MERGE_BACKLOG {
+            self.give(!holding());
+        }
         let overflow = self.classify_whole && self.words.len().saturating_add(need) > BACKLOG;
         if (need > chunk() || overflow) && !holding() {
             // A single barrier call can exceed the budget. It must wait
@@ -286,6 +311,9 @@ impl Front {
         if holding() {
             return;
         }
+        if self.buffer_direct && self.words.len() < merge::MERGE_BACKLOG {
+            return;
+        }
         if !defer_chunk(self.classify_whole, self.words.len()) {
             self.give(true);
         } else if !self.prefix_checked && self.words.len() >= CHUNK {
@@ -312,6 +340,7 @@ impl Front {
         if self.words.is_empty() && !self.prefix_sent {
             return;
         }
+        self.buffer_direct = false;
         if wait {
             recording.keep_up(self.words.len());
         }
@@ -365,6 +394,9 @@ impl Front {
             self.words.push(CLOSE);
         }
         self.closed = true;
+        if wait && self.buffer_direct && merge::hold(self) {
+            return;
+        }
         self.give(wait && !holding());
     }
 }
@@ -984,6 +1016,8 @@ pub(super) fn for_rt(this: This) -> This {
 
 impl Front {
     fn external(&mut self, _rt: bool) -> This {
+        #[cfg(feature = "diagnostics")]
+        { self.split = Some(merge::Split::External); }
         self.state_only = false;
         #[cfg(feature = "diagnostics")]
         let rt_first = _rt && self.classify_whole && !self.words.is_empty();
@@ -1081,6 +1115,7 @@ impl crate::queue::EarlyPrefix for [This] {
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    let _counts = merge::enabled().then(|| merge::publish(lists));
     // A repeat names the same recording. finish is idempotent and marking
     // submitted here keeps the recording alive through the second pass.
     for &l in lists {
@@ -1107,12 +1142,19 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         let back = recording.back();
         if !back.is_null() {
+            if std::mem::take(&mut front.packed) {
+                merge::retain_until_done(back, &recording);
+            }
             #[cfg(feature = "diagnostics")]
             if recording.kind == 2 {
                 count_route(held(&recording.inner).route.unwrap_or(Route::EarlyFed));
             }
             out.push(back);
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(counts) = _counts {
+        counts.finish(&out);
     }
     out
 }
@@ -1408,6 +1450,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+const GUEST_BOUNDARY: u64 = after(22);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -1468,7 +1511,8 @@ fn compute_route_counters_separate_fallbacks() {
 
 /// Submitted compute title lists since the previous report, including repeats.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn report_routes() {
+pub(crate) fn report_routes(frames: f64) {
+    merge::report(frames);
     let [native, idle, early, graphics, barriers, indirect, rt, copy, env] =
         ROUTES.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
     let [dispatch, single, gfx, invalid, payload, split, alias, unknown, resource, twin, uav, state, after_i, after_b] =
@@ -1642,14 +1686,19 @@ fn compute_stream(words: &[u64]) -> bool {
 
 // The packed stream stores a group's sync and access pairs as two words.
 fn compute_groups(args: &[u64]) -> bool {
+    packed_groups(args, crate::barriers::compute_record)
+}
+
+fn packed_groups(args: &[u64], mut accept: impl FnMut(u32, &[u64]) -> bool) -> bool {
     let [n, 1, rest @ ..] = args else { return false };
+    if *n > u64::from(MOST_GROUPS) { return false; }
     let Some((headers, mut records)) = rest.split_at_checked(*n as usize) else { return false };
     for &header in headers {
         let kind = header as u32;
         let Some((bytes, _)) = record_layout(kind) else { return false };
         for _ in 0..(header >> 32) {
             let Some((record, tail)) = records.split_at_checked(bytes.div_ceil(8)) else { return false };
-            if !crate::barriers::compute_record(kind, record) {
+            if !accept(kind, record) {
                 return false;
             }
             records = tail;
@@ -2307,6 +2356,7 @@ fn translate_with(list: This, stream: &[u64], abandoned: &AtomicBool, consume_up
             let n = w.first().map_or(0, |&n| n as usize);
             match op {
                 RESET => super::reset_list(list, w[0] as This),
+                GUEST_BOUNDARY => merge::boundary(list, w[0] as This),
                 CLOSE => {
                     super::close(list);
                     closed = true;
@@ -2494,6 +2544,7 @@ mod early_tests {
     fn pending() -> Box<List> {
         let mut list = super::super::boxed(0, std::ptr::null(), Made::Front);
         list.thin.begin(0, std::ptr::null());
+        list.thin.buffer_direct = false;
         // Keep the worker away until the test submits or translates the list.
         held(&list.thin.recording.as_ref().unwrap().inner).scheduled = true;
         list.thin.close();
@@ -2602,6 +2653,7 @@ mod pool_tests {
     fn closing_thin_front_does_not_keep_a_replacement_buffer() {
         let mut front = Front::default();
         front.begin(0, std::ptr::null());
+        front.buffer_direct = false;
         let recording = front.recording.clone().expect("begin created a recording");
         // Keep the worker away; inspect the exact stream queued for it.
         held(&recording.inner).scheduled = true;
@@ -2616,6 +2668,7 @@ mod pool_tests {
     fn closing_thin_front_at_exact_chunk_does_not_take_a_replacement_buffer() {
         let mut front = Front::default();
         front.begin(0, std::ptr::null());
+        front.buffer_direct = false;
         let recording = front.recording.clone().expect("begin created a recording");
         held(&recording.inner).scheduled = true;
 
@@ -3797,6 +3850,8 @@ fn list_for_test(object: Object, host: Option<crate::host::HostList>) -> Box<Lis
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         thin: thin::Front::default(),
         cut_units: 0,
+        #[cfg(feature = "diagnostics")]
+        merge_splits: std::sync::atomic::AtomicUsize::new(0),
     })
 }
 

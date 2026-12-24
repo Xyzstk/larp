@@ -938,7 +938,7 @@ pub(crate) fn is_builder(this: This) -> bool {
 
 
 #[repr(C)]
-struct Pipeline {
+pub(crate) struct Pipeline {
     object: Object,
     packet: [u32; 8],
     /// Each used stage's container.
@@ -1888,4 +1888,96 @@ mod dxil_eviction_tests {
         assert!(s.dxil(t, false).is_err());
         assert!(t.code.resident().is_none());
     }
+}
+
+/// Builds a ready test [`Pipeline`] backed by in-memory mock COM objects
+/// without creating a hardware D3D12 device or mutating global pipeline tables.
+#[cfg(test)]
+pub(crate) fn test_ready_pipeline(
+    compute: bool,
+    hash: &str,
+    user_dwords: u32,
+) -> Box<Pipeline> {
+    let mut host_shader = larp_shader::emit::HostShader {
+        stage: if compute { larp_shader::HwStage::Cs } else { larp_shader::HwStage::Vs },
+        dxil: Vec::new(),
+        user_data: (0..user_dwords)
+            .map(|i| larp_shader::emit::UserData {
+                index: i,
+                root: larp_shader::RootType::Constants,
+                slot: 0,
+                dword: i,
+            })
+            .collect(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    let translated = Translated {
+        code: Code::take(&mut host_shader),
+        host: host_shader,
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: compute.then_some([64, 1, 1]),
+        depth_first: false,
+        diag: None,
+        replaced: false,
+        binding_plan: Mutex::default(),
+    };
+    let plan = Arc::new(host::Plan::of(&translated));
+    let stage_name = if compute { "compute" } else { "vertex" };
+    let shader = Shader::for_test(stage_name, hash, translated, None);
+    let stage = host::Stage {
+        shader: Arc::clone(&shader),
+        user_data: (user_dwords > 0).then_some((0, user_dwords)),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        walks_listed: false,
+        heap_structures: false,
+        quad: false,
+        fallback: false,
+        plan,
+    };
+    let host_pipeline = host::HostPipeline {
+        compute,
+        group_base: None,
+        mesh: false,
+        pso: crate::host::pix_test_support::mock_pso(),
+        root: crate::host::pix_test_support::mock_root_signature(),
+        stages: vec![stage],
+        first_stage_facts: None,
+        slots: 0,
+        inputs: Vec::new(),
+        rects: false,
+        name: hash.to_owned(),
+        state: String::new(),
+        samples: 1,
+        sample_mask: u32::MAX,
+        quad_stage: false,
+        card_name: OnceLock::new(),
+    };
+    let shaders = vec![shader];
+    let host = make::Pending::ready_for_test(shaders.clone(), host_pipeline);
+    let boxed = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        shaders,
+        bound: std::sync::atomic::AtomicBool::new(false),
+        host,
+        quad: OnceLock::new(),
+        builder: false,
+    });
+    object::add_ref(std::ptr::from_ref(&*boxed).cast());
+    boxed
 }

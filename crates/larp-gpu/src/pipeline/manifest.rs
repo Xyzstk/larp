@@ -368,6 +368,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ASYNC_UNBLOCK_S0",
     "LARP_EARLY_FEED_RANGE",
     "LARP_EARLY_PREFIX_SUBMIT",
+    "LARP_MERGE_TITLE_LISTS",
     "LARP_EXACT_UNTOLD",
     "LARP_DYNAMIC_TEX_ORDER",
     // The title's record allocation and overflow guard leave PSOs unchanged.
