@@ -371,6 +371,21 @@ case "$GPU_VENDOR" in
     ;;
 esac
 
+# Mesa (RADV, ANV) keeps 1 GB of compiled shaders for all programs together
+# unless told otherwise, and throws out the oldest past that: less than this
+# title's tens of thousands of pipelines take. A folder of its own, since every
+# other program would trim a shared one back to 1 GB.
+if [[ "$GPU_VENDOR" != "nvidia" ]]; then
+  if [[ -z "${MESA_SHADER_CACHE_DIR:-}" ]]; then
+    export MESA_SHADER_CACHE_DIR="$LARP_LINUX_CACHE/mesa-shader-cache"
+    export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-16G}"
+    [[ "$PRINT_ENV" -eq 1 ]] || mkdir -p "$MESA_SHADER_CACHE_DIR"
+  elif [[ "$PRINT_ENV" -ne 1 ]]; then
+    # Inside the container only a folder that is there can be mounted.
+    mkdir -p "$MESA_SHADER_CACHE_DIR" 2>/dev/null || true
+  fi
+fi
+
 PV_RW="$(larp_collect_pv_paths \
   "$REPO_ROOT" \
   "$GAME_DIR" \
@@ -379,6 +394,7 @@ PV_RW="$(larp_collect_pv_paths \
   "$WINEPREFIX" \
   "$LARP_LINUX_DLSS_DIR" \
   "$LARP_LINUX_FSR_DIR" \
+  "${MESA_SHADER_CACHE_DIR:-}" \
   "${dlss_symlinks[@]}" \
   "${fsr_symlinks[@]}")"
 if [[ -n "$PV_RW" ]]; then
@@ -409,6 +425,8 @@ LARP_LINUX_DATA:              $LARP_LINUX_DATA
 LARP_LINUX_CACHE:             $LARP_LINUX_CACHE
 PRESSURE_VESSEL_FILESYSTEMS_RW=${PRESSURE_VESSEL_FILESYSTEMS_RW:-}
 LARP_CACHE_DIR:               $LARP_CACHE_DIR
+MESA_SHADER_CACHE_DIR:        ${MESA_SHADER_CACHE_DIR-(unset)}
+MESA_SHADER_CACHE_MAX_SIZE:   ${MESA_SHADER_CACHE_MAX_SIZE-(unset)}
 LARP_DATA_DIR:                $LARP_DATA_DIR
 LARP_SHADER_REPLACE:          ${LARP_SHADER_REPLACE:-}
 LARP_DLSS_PATH:               ${LARP_DLSS_PATH:-}
