@@ -363,6 +363,8 @@ pub fn run(
         // SAFETY: this is the image loaded from the plan's input, before title execution.
         unsafe { plan.install(&image) };
     }
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::instance_room::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

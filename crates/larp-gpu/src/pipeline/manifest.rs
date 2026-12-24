@@ -396,6 +396,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // is, so an `=ab` A/B run keeps the manifest (and its A/B segments
     // really do alternate instead of invalidating it).
     "LARP_OPT_RECORD_PRIORITY",
+    // The bound on the title's per-frame object list; no pipeline input.
+    "LARP_INSTANCE_LIST_GUARD",
     // Which threads translate recorded lists; scheduling only, not a PSO input.
     "LARP_DEFER_LISTS",
     // How long a command allocator lives.

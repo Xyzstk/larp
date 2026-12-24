@@ -1281,6 +1281,26 @@ pub struct MaterialInstances {
     pub no_root_constant: u8,
 }
 
+/// The list of objects the visibility code picks for a frame, and its two
+/// appenders, neither of which compares the end with the capacity.
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceList {
+    /// Appends one entry.
+    pub one: Function,
+    /// Appends up to `most_at_once` entries and one batch record.
+    pub many: Function,
+    /// Image offset of the first entry, and of the pointer to the end (u64),
+    /// which lies right after the last entry.
+    pub first: usize,
+    pub end_at: usize,
+    /// The size of an entry.
+    pub entry: usize,
+    pub most_at_once: usize,
+    /// Image offset of the count of batch records (u32), and their capacity.
+    pub batches_at: usize,
+    pub batches: usize,
+}
+
 /// The record pool (R3) as `gpupool_record48_rebuild_q` writes it.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordPool {
@@ -1481,6 +1501,8 @@ pub struct Hooks {
     /// Guard against 16-bit capacity overflow in type-`0x1a` record sets
     /// (`apps/larp` `hooks.rs` `record_set_guard`).
     pub record_set_guard: Option<RecordSetGuard>,
+    /// The per-frame list of picked objects (`apps/larp` `instance_room`).
+    pub instance_list: Option<InstanceList>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1964,6 +1986,26 @@ const HOOKS: &[Hooks] = &[Hooks {
         watermark: 0x908_F02E,
         head_a: 0x908_F030,
         head_b: 0x908_F032,
+    }),
+    instance_list: Some(InstanceList {
+        one: Function {
+            rva: 0x25E_6310,
+            // push rsi, rdi, rbx; mov eax, 20h.
+            entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        many: Function {
+            rva: 0x4F2_AAD0,
+            // push rsi, rdi, rbx; sub rsp, 20h.
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        first: 0x940_BFF0,
+        end_at: 0x957_F170,
+        entry: 32,
+        most_at_once: 320,
+        batches_at: 0x940_BFE0,
+        batches: 5_500,
     }),
     record_set_guard: Some(RecordSetGuard {
         pusher: Function {
@@ -2678,6 +2720,15 @@ mod tests {
         assert_eq!((r.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
         assert!(events.record_rebuild.rva + events.record_rebuild.entry.len() <= r.taken.rva);
         assert_eq!((r.taken.rva, r.store), (0x4F3_FC06, 0x4F3_FC13));
+    }
+
+    #[test]
+    fn the_instance_lists_end_pointer_follows_its_last_entry() {
+        let l = hooks(crate::KNOWN_BUILDS[0].blake3).unwrap().instance_list.unwrap();
+        assert_eq!(l.first + 47_500 * l.entry, l.end_at);
+        // The batch records end at their count: 16 bytes each from +0x93F6820.
+        assert_eq!(0x93F_6820 + l.batches * 16, l.batches_at);
+        assert!(l.one.entry.len() >= 5 && l.many.entry.len() >= 5);
     }
 
     /// The early return's `je` is retargeted from the plain epilogue to the

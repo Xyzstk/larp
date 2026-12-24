@@ -45,6 +45,7 @@ mod nvprofile;
 mod own_log;
 mod pieces;
 mod recommend;
+mod instance_room;
 mod record_room;
 mod run;
 mod safe_mode;

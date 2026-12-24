@@ -564,7 +564,7 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}, record pool overflows {}",
+         material setter ran {}, waiting for a setter of the bound material {}, record pool overflows {}, objects left out of a full instance list {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -574,6 +574,7 @@ fn print_seen() {
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
         crate::record_room::refused(),
+        crate::instance_room::refused(),
     );
 }
 
