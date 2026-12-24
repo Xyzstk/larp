@@ -138,6 +138,7 @@ mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;
+pub mod overlap;
 mod cullfirst;
 pub mod pipeline;
 mod primitive;

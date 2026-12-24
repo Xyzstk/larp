@@ -42,6 +42,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("mips", "streaming mip residency feedback tracking"),
     ("object", "D3D12 COM resource handle wrappers and lifetimes"),
     ("overlay", "debug overlay UI drawing and metrics"),
+    ("overlap", "runtime-only recording of direct dispatches as indirect ones on Intel; no pipeline description or shader code"),
     ("pager", "virtual texture/resource page mapping runtime"),
     ("passes", "diagnostics-only render pass boundary counters"),
     ("passrec", "diagnostics-only render pass recording trace"),

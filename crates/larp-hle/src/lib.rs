@@ -89,6 +89,7 @@ pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;
 pub use larp_gpu::slfg;
 pub use larp_gpu::console;
+pub use larp_gpu::overlap;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::on_wine;

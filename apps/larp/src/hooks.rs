@@ -2323,7 +2323,7 @@ static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std
 
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
-/// (`larp_hle::cardzones::title_records`), and a zone on this thread.
+/// (`larp_hle::cardzones::title_records`, `larp_hle::overlap::phase`), and a zone on this thread.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
@@ -2332,21 +2332,24 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let phase_before = larp_hle::overlap::phase(Some(id));
     let result = original(phase);
+    larp_hle::overlap::phase(phase_before);
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client or when `LARP_CARD_TIMES=1` sums
-/// GPU time by render phase: detours the title's call of a render phase in
+/// In a build that is a profiler's client, when `LARP_CARD_TIMES=1` sums
+/// GPU time by render phase, or when `LARP_DISPATCH_OVERLAP` (`skinning`, or `all`,
+/// which a card without known Xe2 identity takes as that) asks for one phase's dispatches (`larp_hle::overlap`): detours the title's call of a render phase in
 /// the image at `base`, if it is a build we have it for, so the zones of
 /// the card's time are grouped by the phase whose work they are. Call
 /// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_hle::cardzones::on() {
+    if !larp_hle::cardzones::on() && !larp_hle::overlap::wants_phases() {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
+    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases, and LARP_DISPATCH_OVERLAP=skinning finds none";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
         return;

@@ -1254,7 +1254,7 @@ mod tests {
                             dispatch_count += 1;
                             op_order.push('C');
                         }
-                        MockListPixOp::ExecuteIndirect(_) => {
+                        MockListPixOp::ExecuteIndirect(..) => {
                             indirect_count += 1;
                             op_order.push('I');
                         }

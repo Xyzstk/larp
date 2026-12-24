@@ -10353,11 +10353,11 @@ fn packed_words_do_not_overlap_an_aligned_cbv_or_run_past_the_chunk() {
 }
 
 #[cfg(test)]
-mod scratch_cursor_tests {
+pub(crate) mod scratch_cursor_tests {
     use super::*;
 
     // Never return a CPU-only resource to the device's chunk pool, even on unwind.
-    struct Fixture(HostList, Box<[u32; 256]>);
+    pub(crate) struct Fixture(pub(crate) HostList, pub(crate) Box<[u32; 256]>, pub(crate) pix_test_support::MockListLog);
 
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -10365,8 +10365,22 @@ mod scratch_cursor_tests {
         }
     }
 
-    fn fixture() -> Fixture {
-        let mut f = Fixture(pix_test_support::mock_host_list().0, Box::new([0; 256]));
+    impl Fixture {
+        /// The list's scratch is `buffer` alone, `size` bytes mapped at `data`.
+        pub(crate) fn scratch_in(&mut self, buffer: ID3D12Resource, data: *mut u8, gpu: u64, size: u64) {
+            let chunk = Chunk { buffer, data: data as usize, gpu, card: false, upload: None };
+            self.0.scratch.get_mut().unwrap_or_else(|e| e.into_inner()).chunks = vec![(chunk, size)];
+        }
+
+        /// The address of the first scratch buffer's interface.
+        pub(crate) fn first_buffer(&self) -> usize {
+            self.0.scratch.lock().unwrap_or_else(|e| e.into_inner()).chunks[0].0.buffer.as_raw() as usize
+        }
+    }
+
+    pub(crate) fn fixture() -> Fixture {
+        let (list, log) = pix_test_support::mock_host_list();
+        let mut f = Fixture(list, Box::new([0; 256]), log);
         for (i, bytes) in f.1.chunks_mut(128).enumerate() {
             let chunk = Chunk {
                 buffer: crate::resource::copyback_tests::resource_interface(),
@@ -29247,6 +29261,7 @@ impl Meter {
             crate::list::staged_texture_copy_line();
             crate::cardzones::report();
             crate::mesh_rest::line(frames);
+            crate::overlap::line(frames);
             crate::shadow::memory_line();
             crate::shadow::owned_copy_stats_line();
             crate::descriptor::fill_line();
@@ -38856,7 +38871,8 @@ pub(crate) mod pix_test_support {
         Transition(usize, i32, i32),
         Draw([u32; 4]),
         Dispatch([u32; 3]),
-        ExecuteIndirect(u32),
+        /// The most commands, the arguments' buffer and offset, and whether there is a count buffer.
+        ExecuteIndirect(u32, usize, u64, bool),
         CopyTexture,
         CopyBufferRegion(usize, usize, u64),
         WriteBufferImmediate(u32),
@@ -39333,9 +39349,9 @@ pub(crate) mod pix_test_support {
         this: *mut c_void,
         _sig: *mut c_void,
         max_count: u32,
-        _args: *mut c_void,
-        _args_offset: u64,
-        _count: *mut c_void,
+        args: *mut c_void,
+        args_offset: u64,
+        count: *mut c_void,
         _count_offset: u64,
     ) {
         // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
@@ -39343,7 +39359,7 @@ pub(crate) mod pix_test_support {
         obj.ops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(MockListPixOp::ExecuteIndirect(max_count));
+            .push(MockListPixOp::ExecuteIndirect(max_count, args as usize, args_offset, !count.is_null()));
     }
 
     /// Standalone in-memory [`ID3D12PipelineState`] for CPU unit tests.

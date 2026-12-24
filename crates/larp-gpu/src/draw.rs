@@ -7830,8 +7830,8 @@ impl State {
                 }
                 self.sent.forget(true, param);
             }
-            // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            // (As an indirect one where `LARP_DISPATCH_OVERLAP` asks, on an Intel card.)
+            _ => crate::overlap::dispatch(list, &mut self.cursor, [x, y, z]),
         }
         order_compute_output(self, list, p);
         #[cfg(feature = "diagnostics")]

@@ -480,6 +480,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // holds (`draw`): one set or each copy alone. No pipeline's description
     // or translation follows from it.
     "LARP_H3_HELD_SET",
+    // Direct dispatches recorded as indirect ones on an Intel card (`overlap`):
+    // command recording only, never a pipeline's description or shader code.
+    "LARP_DISPATCH_OVERLAP",
     // Telemetry counters and periodic diagnostics (`shadow`, `sessionwatch`).
     "LARP_OWNED_COPY_STATS",
     "LARP_OWNED_SLAB_SMALL_BINS",

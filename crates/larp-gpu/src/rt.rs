@@ -4697,6 +4697,7 @@ mod indexed_table_tests {
 /// Decode the job's packed indices into the bound pass's output and install the addresses it wrote.
 fn record_indices(
     l: &HostList,
+    apart: &mut crate::overlap::OwnPass,
     job: &mut Job,
     output: &mut (u64, u64),
     keep: Option<&ID3D12Resource>,
@@ -4708,7 +4709,7 @@ fn record_indices(
             l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source);
             l.list.SetComputeRootUnorderedAccessView(2, to);
-            l.list.Dispatch(constants[0].div_ceil(2).div_ceil(64), 1, 1);
+            apart.dispatch(constants[0].div_ceil(2).div_ceil(64));
         }
         C[C_DECODED].fetch_add(1, Ordering::Relaxed);
     })
@@ -4946,6 +4947,9 @@ fn record_jobs(
         ready.decode.bind(l);
         passes = true;
     }
+    // Index and position decodes each write a slice of their own (`at` only grows), behind the
+    // one barrier of `pass_wait` and ahead of [`finish_decodes`]'s.
+    let mut apart = crate::overlap::OwnPass::new(l, || true);
     for job in jobs.iter_mut() {
         if let Some(cache) = &job.cached {
             l.keep(&cache.resource);
@@ -4956,7 +4960,7 @@ fn record_jobs(
         }
         let keep = kept_out.as_ref().filter(|_| keeps(job));
         if let Some(output) = if keep.is_some() { own.as_mut() } else { call.as_mut() } {
-            job.kept = record_indices(l, job, output, keep);
+            job.kept = record_indices(l, &mut apart, job, output, keep);
         }
     }
     if let Some((base, at)) = call.as_mut() {
@@ -4973,7 +4977,7 @@ fn record_jobs(
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, *base + *at);
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                    apart.dispatch(vertices.div_ceil(64).max(1));
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = *base + *at;
                 }
                 *at += (u64::from(vertices) * 12).next_multiple_of(256);
@@ -4982,6 +4986,7 @@ fn record_jobs(
             }
         }
     }
+    drop(apart);
     written.extend(kept_out);
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
@@ -5195,7 +5200,9 @@ fn record_jobs(
                         ready.decode.bind(l);
                         // SAFETY: out is a live UAV buffer sized for every decode in this job.
                         let mut output = (unsafe { out.GetGPUVirtualAddress() }, 0);
-                        job.kept = record_indices(l, job, &mut output, Some(&out));
+                        let mut apart = crate::overlap::OwnPass::new(l, || true);
+                        job.kept = record_indices(l, &mut apart, job, &mut output, Some(&out));
+                        drop(apart);
                         let barrier = transition(
                             &out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         );
@@ -6058,13 +6065,31 @@ fn copy_view(address: u64) -> (u64, u32) {
     (address & !15, (address & 15) as u32)
 }
 
+/// Whether no range of the pool is written twice in a call: ranges alive do not meet, so two
+/// are one only at the same place (a structure built twice in the call has its own again).
+fn ranges_apart(at: impl Iterator<Item = u64>) -> bool {
+    let mut seen = HashSet::new();
+    at.into_iter().all(|at| seen.insert(at))
+}
+
+#[cfg(test)]
+#[test]
+fn a_range_written_twice_is_not_apart() {
+    assert!(ranges_apart([].into_iter()));
+    assert!(ranges_apart([0, 256, 512].into_iter()));
+    assert!(!ranges_apart([0, 256, 0].into_iter()));
+}
+
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
-/// decoded indices and positions in place of the console's formats).
+/// decoded indices and positions in place of the console's formats). A geometry's dispatch
+/// writes its own entry (the last one the end too) and its own triangles of the range, so all
+/// of them may overlap unless a range is written twice ([`ranges_apart`]).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
+    let mut apart = crate::overlap::OwnPass::new(l, || ranges_apart(writes.iter().map(|(_, r)| r.at)));
     for (k, range) in writes {
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
@@ -6111,7 +6136,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 l.list.SetComputeRootShaderResourceView(2, ib);
                 l.list.SetComputeRootShaderResourceView(3, tf);
                 l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
-                l.list.Dispatch(groups, 1, 1);
+                apart.dispatch(groups);
             }
             first += triangles;
         }
