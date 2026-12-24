@@ -1,6 +1,56 @@
 //! Pass-through to the host's own implementation of shared APIs.
 
+use std::borrow::Cow;
+
 use larp_pe::ImportSymbol;
+
+// Default host DLL allow-list; console-specific semantics remain overridden
+// by modules, which always wins over the host.
+const DEFAULT_ALLOW: &[&str] = &[
+    "api-ms-win-core-*",
+    "api-ms-win-eventing-*",
+    "api-ms-win-security-*",
+    "api-ms-win-crt-*",
+    "kernel32.dll",
+    "kernelbase.dll",
+    "ntdll.dll",
+    "ucrtbase.dll",
+    "vcruntime140*",
+    "msvcp140*",
+    // Off-machine traffic is refused in `modules::net`.
+    "ws2_32.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "ncrypt.dll",
+    "winhttp.dll",
+    "sspicli.dll",
+    "cabinet.dll",
+    "avrt.dll",
+    // Window, message and shell APIs: the host's desktop window
+    // stands in for the console's single core window.
+    "ext-ms-win-rtcore-ntuser-*",
+    "api-ms-win-shcore-*",
+    "msvcp_win.dll",
+    "ole32.dll",
+    "advapi32.dll",
+    "iphlpapi.dll",
+    // The title's crash handler writes minidumps with it (loaded by name).
+    "dbghelp.dll",
+    // Same APIs as the console's (XAudio2 ordinal 1 is XAudio2Create
+    // on both); Media Foundation reads local media files.
+    "xaudio2_9.dll",
+    "mfplat.dll",
+    "mfreadwrite.dll",
+];
+
+/// Borrows already-normalized names so cached module lookups avoid allocation.
+fn lowercase_dll_key(dll: &str) -> Cow<'_, str> {
+    if dll.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(dll.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(dll)
+    }
+}
 
 /// Which DLLs may be satisfied by the host's own implementation.
 ///
@@ -16,44 +66,8 @@ pub struct HostPolicy {
 
 impl Default for HostPolicy {
     fn default() -> Self {
-        let allow = [
-            "api-ms-win-core-*",
-            "api-ms-win-eventing-*",
-            "api-ms-win-security-*",
-            "api-ms-win-crt-*",
-            "kernel32.dll",
-            "kernelbase.dll",
-            "ntdll.dll",
-            "ucrtbase.dll",
-            "vcruntime140*",
-            "msvcp140*",
-            // Off-machine traffic is refused in `modules::net`.
-            "ws2_32.dll",
-            "bcrypt.dll",
-            "crypt32.dll",
-            "ncrypt.dll",
-            "winhttp.dll",
-            "sspicli.dll",
-            "cabinet.dll",
-            "avrt.dll",
-            // Window, message and shell APIs: the host's desktop window
-            // stands in for the console's single core window.
-            "ext-ms-win-rtcore-ntuser-*",
-            "api-ms-win-shcore-*",
-            "msvcp_win.dll",
-            "ole32.dll",
-            "advapi32.dll",
-            "iphlpapi.dll",
-            // The title's crash handler writes minidumps with it (loaded by name).
-            "dbghelp.dll",
-            // Same APIs as the console's (XAudio2 ordinal 1 is XAudio2Create
-            // on both); Media Foundation reads local media files.
-            "xaudio2_9.dll",
-            "mfplat.dll",
-            "mfreadwrite.dll",
-        ];
         HostPolicy {
-            allow: allow.iter().map(|s| s.to_string()).collect(),
+            allow: DEFAULT_ALLOW.iter().map(|s| s.to_string()).collect(),
         }
     }
 }
@@ -67,23 +81,43 @@ pub(crate) fn is_bare_dll_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
+fn matches_pattern(dll: &str, pattern: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => dll
+            .get(..prefix.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix)),
+        None => dll.eq_ignore_ascii_case(pattern),
+    }
+}
+
 impl HostPolicy {
     /// No pass-through at all: shows the full surface a title needs.
     pub fn none() -> Self {
         HostPolicy { allow: Vec::new() }
     }
 
+    /// Checks a DLL name against this policy without allocating a lowercase copy.
     pub fn allows(&self, dll: &str) -> bool {
-        if !is_bare_dll_name(dll) {
-            return false;
-        }
-        let dll = dll.to_ascii_lowercase();
-        self.allow
-            .iter()
-            .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => dll.starts_with(prefix),
-                None => dll == *pattern,
-            })
+        is_bare_dll_name(dll)
+            && self
+                .allow
+                .iter()
+                .any(|pattern| {
+                    let prefix = pattern.strip_suffix('*');
+                    let bytes = prefix.unwrap_or(pattern).as_bytes();
+                    (prefix.is_some() || dll.len() == bytes.len())
+                        && dll.as_bytes().get(..bytes.len()).is_some_and(|candidate| {
+                            candidate.iter().zip(bytes).all(|(&x, &p)| x.to_ascii_lowercase() == p)
+                        })
+                })
+    }
+
+    /// Checks the built-in policy without constructing a temporary HostPolicy.
+    pub(crate) fn default_allows(dll: &str) -> bool {
+        is_bare_dll_name(dll)
+            && DEFAULT_ALLOW
+                .iter()
+                .any(|pattern| matches_pattern(dll, pattern))
     }
 
     pub(crate) fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Option<usize> {
@@ -166,16 +200,16 @@ mod imp {
     }
 
     fn module(dll: &str) -> Option<usize> {
-        let key = dll.to_ascii_lowercase();
-        if !super::is_bare_dll_name(&key) {
+        if !super::is_bare_dll_name(dll) {
             return None;
         }
+        let key = super::lowercase_dll_key(dll);
         let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&m) = cache.get(&key) {
+        if let Some(&m) = cache.get(key.as_ref()) {
             return Some(m);
         }
-        let handle = load_system_library(&key, std::ptr::null_mut(), 0) as usize;
-        (handle != 0).then(|| *cache.entry(key).or_insert(handle))
+        let handle = load_system_library(key.as_ref(), std::ptr::null_mut(), 0) as usize;
+        (handle != 0).then(|| *cache.entry(key.into_owned()).or_insert(handle))
     }
 }
 
@@ -183,6 +217,155 @@ mod imp {
 mod tests {
     use super::*;
     use larp_pe::ImportSymbol;
+
+    /// Manual release-mode benchmark. Run with:
+    /// `cargo test -p larp-hle --release --lib host_policy_allows_benchmark -- --ignored --nocapture`
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn host_policy_allows_benchmark() {
+        const ITERATIONS: usize = 20_000;
+        let names = [
+            "KERNEL32.DLL",
+            "API-MS-WIN-CORE-FILE-L1-2-0.DLL",
+            "VCRUNTIME140_1.DLL",
+            "not-allowed.dll",
+        ];
+        let policy = HostPolicy::default();
+        let start = std::time::Instant::now();
+        let mut allowed = 0usize;
+        for i in 0..ITERATIONS {
+            allowed +=
+                std::hint::black_box(policy.allows(std::hint::black_box(names[i % names.len()])))
+                    as usize;
+        }
+        let reused = start.elapsed();
+        let start = std::time::Instant::now();
+        for i in 0..ITERATIONS {
+            allowed += std::hint::black_box(
+                HostPolicy::default().allows(std::hint::black_box(names[i % names.len()])),
+            ) as usize;
+        }
+        let rebuilt = start.elapsed();
+        let start = std::time::Instant::now();
+        for i in 0..ITERATIONS {
+            allowed += std::hint::black_box(HostPolicy::default_allows(std::hint::black_box(
+                names[i % names.len()],
+            ))) as usize;
+        }
+        let cached = start.elapsed();
+        assert_eq!(allowed, ITERATIONS / names.len() * 3 * 3);
+        std::hint::black_box(allowed);
+        eprintln!(
+            "reused policy: {:.1} ns/call; default per call: {:.1} ns/call; default static: {:.1} ns/call; allowed={allowed}",
+            reused.as_nanos() as f64 / ITERATIONS as f64,
+            rebuilt.as_nanos() as f64 / ITERATIONS as f64,
+            cached.as_nanos() as f64 / ITERATIONS as f64,
+        );
+    }
+
+    #[test]
+    fn custom_policy_keeps_pattern_bytes_literal() {
+        let custom = HostPolicy {
+            allow: vec!["aPI-*".into(), "UPPER.dll".into(), "pré-*".into(), "valid.dll".into()],
+        };
+        // The legacy contract lowercases input ASCII bytes, not user-supplied patterns.
+        for name in ["Api-Trace", "upper.dll", "PRÉ-trace", "unknown.dll"] {
+            assert!(!custom.allows(name), "{name}");
+        }
+        for name in ["PRé-Trace", "VALID.DLL", "valid.dll"] {
+            assert!(custom.allows(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn default_host_policy_static_matcher_matches_instance() {
+        let policy = HostPolicy::default();
+        for dll in [
+            "kernel32.dll",
+            "KERNEL32.DLL",
+            "api-ms-win-core-file-l1-2-0.dll",
+            "API-MS-WIN-CORE-FILE-L1-2-0.DLL",
+            "vcruntime140_1.dll",
+            "VCRUNTIME140_1.DLL",
+            "not-allowed.dll",
+            r"C:\Windows\System32\kernel32.dll",
+            r"..\kernel32.dll",
+        ] {
+            assert_eq!(HostPolicy::default_allows(dll), policy.allows(dll), "{dll}");
+        }
+    }
+
+    #[test]
+    fn lowercase_dll_key_borrows_normalized_names() {
+        let lower = lowercase_dll_key("kernel32.dll");
+        assert!(matches!(&lower, Cow::Borrowed(_)));
+        assert_eq!(lower.as_ref(), "kernel32.dll");
+
+        let upper = lowercase_dll_key("KERNEL32.DLL");
+        assert!(matches!(&upper, Cow::Owned(_)));
+        assert_eq!(upper.as_ref(), "kernel32.dll");
+
+        let mixed = lowercase_dll_key("KernelBase.DLL");
+        assert!(matches!(&mixed, Cow::Owned(_)));
+        assert_eq!(mixed.as_ref(), "kernelbase.dll");
+
+        let non_ascii = lowercase_dll_key("kernel32-é.dll");
+        assert!(matches!(&non_ascii, Cow::Borrowed(_)));
+        assert_eq!(non_ascii.as_ref(), "kernel32-é.dll");
+    }
+
+    #[test]
+    #[ignore = "manual allocation benchmark; run in release mode"]
+    fn module_cache_key_lookup_benchmark() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        const ITERATIONS: usize = 50_000;
+        const SAMPLES: usize = 5;
+        let names = ["kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll"];
+        let cache = Mutex::new(
+            names
+                .iter()
+                .map(|name| ((*name).to_owned(), 1usize))
+                .collect::<HashMap<_, _>>(),
+        );
+
+        let mut old_samples = [0u128; SAMPLES];
+        let mut new_samples = [0u128; SAMPLES];
+        let mut hits = 0usize;
+
+        for sample in 0..SAMPLES {
+            let start = Instant::now();
+            for i in 0..ITERATIONS {
+                let key = names[i % names.len()].to_ascii_lowercase();
+                let guard = cache.lock().unwrap();
+                hits += std::hint::black_box(guard.get(&key).copied()).unwrap_or_default();
+            }
+            old_samples[sample] = start.elapsed().as_nanos();
+
+            let start = Instant::now();
+            for i in 0..ITERATIONS {
+                let key = lowercase_dll_key(names[i % names.len()]);
+                let guard = cache.lock().unwrap();
+                hits += std::hint::black_box(guard.get(key.as_ref()).copied()).unwrap_or_default();
+            }
+            new_samples[sample] = start.elapsed().as_nanos();
+        }
+
+        let mut old_sorted = old_samples;
+        old_sorted.sort_unstable();
+        let mut new_sorted = new_samples;
+        new_sorted.sort_unstable();
+        eprintln!(
+            "lowercase cache lookup: old {:.1} ns/call (spread {:.1}); Cow {:.1} ns/call (spread {:.1}); hits={hits}",
+            old_sorted[2] as f64 / ITERATIONS as f64,
+            (old_sorted[4] - old_sorted[0]) as f64 / ITERATIONS as f64,
+            new_sorted[2] as f64 / ITERATIONS as f64,
+            (new_sorted[4] - new_sorted[0]) as f64 / ITERATIONS as f64,
+        );
+        assert_eq!(hits, ITERATIONS * SAMPLES * 2);
+    }
 
     #[test]
     fn host_policy_and_system_loader_reject_traversal_import_names() {
