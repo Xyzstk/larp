@@ -11,7 +11,7 @@
 //! such a texture that neither has reached ([`used`]).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -84,12 +84,13 @@ unsafe impl Send for Through {}
 unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+// Cache hits are read-heavy and may be concurrent across per-thread HostLists.
+static THROUGH: RwLock<Option<HashMap<usize, Arc<Through>>>> = RwLock::new(None);
 
-// The Release increment in forget() under THROUGH pairs with both Acquire
-// loads in alias(): before looking up the placed resource and under THROUGH
-// before insertion. Any release in between can invalidate the key, so even
-// an unrelated release conservatively skips caching a newly made buffer.
+// forget() increments this while holding THROUGH's write lock. alias()
+// samples it before lookup and again under the write lock before insertion.
+// Any release in between can invalidate the key, so even an unrelated
+// release conservatively skips caching a newly made buffer.
 static THROUGH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn cache_created<T>(
@@ -107,6 +108,47 @@ fn cache_created<T>(
         (created, map.remove(&key))
     } else {
         (created.clone(), map.insert(key, created))
+    }
+}
+
+/// Read-shared cache lookup. Recheck stale entries under the write lock before
+/// removing them: another recorder may have replaced the entry meanwhile.
+fn cache_lookup<T>(
+    cache: &RwLock<Option<HashMap<usize, Arc<T>>>>,
+    key: usize,
+    fits: impl Fn(&T) -> bool + Copy,
+) -> (Option<Arc<T>>, Option<Arc<T>>) {
+    let stale = {
+        let map = cache.read().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let _read_zone = larp_tracy::zone_fine!("alias cache: shared read held");
+        let Some(map) = map.as_ref() else {
+            return (None, None);
+        };
+        match map.get(&key) {
+            Some(through) if fits(through) => {
+                #[cfg(feature = "diagnostics")]
+                let _hit_zone = larp_tracy::zone_fine!("alias cache: shared read hit");
+                return (Some(through.clone()), None);
+            }
+            Some(_) => true,
+            None => false,
+        }
+    };
+    if !stale {
+        return (None, None);
+    }
+
+    let mut map = cache.write().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let _write_zone = larp_tracy::zone_fine!("alias cache: stale recheck held");
+    let Some(map) = map.as_mut() else {
+        return (None, None);
+    };
+    match map.get(&key) {
+        Some(through) if fits(through) => (Some(through.clone()), None),
+        Some(_) => (None, map.remove(&key)),
+        None => (None, None),
     }
 }
 
@@ -133,15 +175,16 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
     let through = {
         let key = placed as usize;
-        let (cached, stale) = {
-            let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-            let map = map.get_or_insert_with(HashMap::new);
-            match map.get(&key) {
-                Some(through) if through.fits(&of_from, &of_to) => (Some(through.clone()), None),
-                Some(_) => (None, map.remove(&key)),
-                None => (None, None),
-            }
-        };
+        let (cached, stale) = cache_lookup(&THROUGH, key, |through| through.fits(&of_from, &of_to));
+        #[cfg(feature = "diagnostics")]
+        crate::formatviews::add(
+            if cached.is_some() {
+                crate::formatviews::N::AliasCacheHits
+            } else {
+                crate::formatviews::N::AliasCacheMisses
+            },
+            1,
+        );
         if let Some(stale) = stale {
             let n = THROUGH_STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
@@ -230,7 +273,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 // Keep our own Arc until after unlocking so a concurrent
                 // winner cannot cause a final COM release under THROUGH.
                 let (selected, displaced) = {
-                    let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut map = THROUGH.write().unwrap_or_else(|e| e.into_inner());
                     let map = map.get_or_insert_with(HashMap::new);
                     cache_created(
                         map,
@@ -597,7 +640,7 @@ pub(crate) fn forget(resource: usize) {
     // texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
     let removed = {
-        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = THROUGH.write().unwrap_or_else(|e| e.into_inner());
         THROUGH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
         map.as_mut().and_then(|map| map.remove(&resource))
     };
@@ -974,5 +1017,96 @@ mod tests {
                 assert!(dst[start..start + row_bytes].iter().all(|&b| b == 0xAB));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_lookup_keeps_a_matching_entry() {
+        let cache = RwLock::new(Some(HashMap::from([(7usize, Arc::new(11u32))])));
+        let (cached, stale) = cache_lookup(&cache, 7, |value| *value == 11);
+
+        assert_eq!(**cached.as_ref().unwrap(), 11);
+        assert!(stale.is_none());
+        assert!(cache.read().unwrap().as_ref().unwrap().contains_key(&7));
+    }
+
+    #[test]
+    fn cache_lookup_removes_a_stale_entry_for_retirement() {
+        let cache = RwLock::new(Some(HashMap::from([(7usize, Arc::new(11u32))])));
+        let (cached, stale) = cache_lookup(&cache, 7, |value| *value == 12);
+
+        assert!(cached.is_none());
+        assert_eq!(*stale.unwrap(), 11);
+        assert!(cache.read().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cache_lookup_miss_does_not_initialize_the_map() {
+        let cache: RwLock<Option<HashMap<usize, Arc<u32>>>> = RwLock::new(None);
+        let (cached, stale) = cache_lookup(&cache, 7, |_| true);
+
+        assert!(cached.is_none());
+        assert!(stale.is_none());
+        assert!(cache.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn cache_lookup_allows_parallel_readers() {
+        use std::sync::Condvar;
+        use std::time::Duration;
+
+        let cache = RwLock::new(Some(HashMap::from([(7usize, Arc::new(11u32))])));
+        // (hits inside `fits` now, the most at once). Each hit stays inside
+        // `fits`, under the lookup's lock, until a second one is inside as well
+        // or the wait runs out. An exclusive lock never shows two.
+        let inside = (Mutex::new((0usize, 0usize)), Condvar::new());
+        let fits = |value: &u32| {
+            let (state, changed) = &inside;
+            let mut state = state.lock().unwrap();
+            state.0 += 1;
+            state.1 = state.1.max(state.0);
+            changed.notify_all();
+            let (mut state, _) = changed
+                .wait_timeout_while(state, Duration::from_secs(5), |s| s.1 < 2)
+                .unwrap();
+            state.0 -= 1;
+            *value == 11
+        };
+        let hits = std::thread::scope(|scope| {
+            let readers = [(); 2].map(|()| scope.spawn(|| cache_lookup(&cache, 7, fits)));
+            readers.map(|reader| reader.join().unwrap())
+        });
+
+        assert_eq!(
+            inside.0.lock().unwrap().1,
+            2,
+            "two hits were never inside the lookup at once"
+        );
+        for (cached, stale) in hits {
+            assert_eq!(*cached.unwrap(), 11);
+            assert!(stale.is_none());
+        }
+        assert!(cache.read().unwrap().as_ref().unwrap().contains_key(&7));
+    }
+
+    #[test]
+    fn cache_lookup_keeps_an_entry_that_fits_on_the_recheck() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Stale under the read lock, fitting once the write lock is held: what
+        // a lookup sees when another recorder replaced the entry in between.
+        let cache = RwLock::new(Some(HashMap::from([(7usize, Arc::new(11u32))])));
+        let calls = AtomicUsize::new(0);
+        let fits = |value: &u32| calls.fetch_add(1, Ordering::Relaxed) == 1 && *value == 11;
+        let (cached, stale) = cache_lookup(&cache, 7, fits);
+
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(*cached.unwrap(), 11);
+        assert!(stale.is_none());
+        assert!(cache.read().unwrap().as_ref().unwrap().contains_key(&7));
     }
 }

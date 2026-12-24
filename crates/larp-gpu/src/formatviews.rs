@@ -106,8 +106,14 @@ pub(crate) enum N {
     SameFamilyOther,
     /// The title's committed resources (device 0x3f8) with a castable list.
     TitleLists,
+    /// Per frame: lookups that reused an alias-copy layout.
+    #[cfg(feature = "diagnostics")]
+    AliasCacheHits,
+    /// Per frame: lookups that had to build or rebuild an alias-copy layout.
+    #[cfg(feature = "diagnostics")]
+    AliasCacheMisses,
 }
-const COUNTS: usize = 14;
+const COUNTS: usize = 16;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 pub(crate) fn add(n: N, by: u64) {
@@ -160,6 +166,7 @@ pub(crate) fn report(frames: f64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
     let per_frame = |n: N| COUNT[n as usize].swap(0, Relaxed) as f64 / frames.max(1.0);
     let (copies, both) = (per_frame(N::Copies), per_frame(N::Both));
+    let (alias_hits, alias_misses) = (per_frame(N::AliasCacheHits), per_frame(N::AliasCacheMisses));
     let programs: Vec<String> = BOTH
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -176,7 +183,7 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  format views: castable host textures made {}, alive {} ({:.1} MB), alive with a cast view {}; made \
          not castable: no host answer {}, creation failed {}; cast views made {}; left to the copy: shape {}, not \
-         castable {}; per frame: alias copies {:.1}, commands writing a texture and reading its cast view \
+         castable {}; per frame: alias cache hits {:.1}, misses {:.1}; alias copies {:.1}, commands writing a texture and reading its cast view \
          {:.1} (since the start, by program: {}); views of another family refused {}; same-family views given the \
          texture's format, by pair (texture->view): {}, other pairs {}; title castable lists {}",
         at(N::Made),
@@ -188,6 +195,8 @@ pub(crate) fn report(frames: f64) {
         at(N::Views),
         at(N::LeftShape),
         at(N::LeftNotCastable),
+        alias_hits,
+        alias_misses,
         copies,
         both,
         if programs.is_empty() { "none".into() } else { programs.join(", ") },
