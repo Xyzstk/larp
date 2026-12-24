@@ -661,7 +661,7 @@ enum NotMapped {
     /// There was no room for it: there may be later.
     NoRoom,
     /// Something room does not change: the host maps no card memory, or
-    /// did not make the buffer it had room for.
+    /// did not make the buffer it had room for ([`crate::host::Host::mapped_memory_full`]).
     Never,
 }
 
@@ -705,7 +705,8 @@ fn window_mapped_for(
     } else {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
-    made.map(|(buffer, data)| (buffer, data, charge)).ok_or(NotMapped::Never)
+    made.map(|(buffer, data)| (buffer, data, charge))
+        .ok_or_else(|| NotMapped::refused(host.mapped_memory_full(size)))
 }
 
 /// The bytes of windows that still fit under the ceilings of [`window_mapped_for`].

@@ -373,6 +373,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SPARSE_IDLE_FULL_CARD",
     // Where copies of title memory lie (`cardmem`, `shadow`).
     "LARP_COPIES_RETURN",
+    // Whether NVAPI makes the card memory the CPU maps (`nvapi`).
+    "LARP_CVV",
     "LARP_LAZY_DEPTH_TWIN",
     // Which twin copies a list leaves out (`twinsides`).
     "LARP_TWIN_COPY_SKIP",

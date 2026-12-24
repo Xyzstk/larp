@@ -36605,6 +36605,14 @@ impl Host {
         self.card_mapped_buffer_as_inner(pool, size, uav, Some(reservation))
     }
 
+    /// Whether a buffer of `size` bytes was not made in card memory the CPU
+    /// maps because that memory is full now: there may be room later.
+    pub(crate) fn mapped_memory_full(&self, size: u64) -> bool {
+        matches!(self.card_mapping(), Some(CardMapping::Cvv))
+            && !crate::nvapi::stopped()
+            && !crate::nvapi::has_room(&self.device, size)
+    }
+
     /// Whether the host has card memory the CPU maps at all
     /// ([`Host::card_mapped_buffer_as`]): the same for the whole run.
     pub(crate) fn maps_card_memory(&self) -> bool {
@@ -36668,6 +36676,9 @@ impl Host {
         reservation: Option<crate::admission::Reservation<'static>>,
     ) -> Option<(ID3D12Resource, *mut u8)> {
         let kind = self.card_mapping()?;
+        if matches!(kind, CardMapping::Cvv) && (crate::nvapi::stopped() || !crate::nvapi::has_room(&self.device, size)) {
+            return None;
+        }
         let reservation = match reservation {
             Some(r) => {
                 debug_assert_eq!(r.place(), crate::hostmem::Place::Card);
@@ -36704,7 +36715,10 @@ impl Host {
                     &mut buffer,
                 ),
                 CardMapping::Cvv => {
-                    let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size);
+                    let used = || self.video_memory_groups().map(|[card, pc]| [card[1], pc[1]]);
+                    let before = used();
+                    let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size)
+                        .and_then(|heap| crate::nvapi::check_placed(size, before, used()).map(|()| heap));
                     match heap {
                         Ok(heap) => {
                             let r = self.device.CreatePlacedResource(
