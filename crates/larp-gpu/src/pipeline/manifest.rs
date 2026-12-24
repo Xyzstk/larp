@@ -538,6 +538,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // tiers on existing allocations; resource and PSO descriptions stay equal.
     "LARP_RESIDENCY_PRIORITY",
     "LARP_RESIDENCY_ALIAS_POOL",
+    // The size of the heaps placed read-back and shared buffers are cut from
+    // (`heaps`): a buffer is made with the same description in a heap of
+    // any size, so no pipeline's description or translation follows from it.
+    "LARP_H3_SMALL_HEAPS",
     // Whether the NVIDIA driver's mapped DXCache views are trimmed from our
     // working set (`crate::drivercache`): memory only.
     "LARP_DRIVER_CACHE_TRIM",
@@ -1740,6 +1744,8 @@ mod tests {
             ("LARP_RESIDENCY_PRIORITY", "1"),
             ("LARP_RESIDENCY_ALIAS_POOL", "0"),
             ("LARP_RESIDENCY_ALIAS_POOL", "1"),
+            ("LARP_H3_SMALL_HEAPS", "0"),
+            ("LARP_H3_SMALL_HEAPS", "1"),
             ("LARP_VRAM_RESERVE", "0"),
             ("LARP_VRAM_RESERVE", "1"),
             ("LARP_FEED_DIRECT", "0"),

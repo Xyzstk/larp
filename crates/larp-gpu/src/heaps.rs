@@ -47,6 +47,14 @@
 //! piece is given back when the host destroys the buffer, and a [`Tiles`]
 //! only once no tile is mapped to it and no submission may use it.
 //!
+//! **Small heaps.** With `LARP_H3_SMALL_HEAPS` on (off when unset) a heap of
+//! read-back or shared memory is [`SMALL_PC_HEAP`], not [`HEAP`]: a kind
+//! keeps its spare, and any heap one piece still lies in, so what it holds of
+//! the PC's memory comes in steps of that size. Upload memory keeps [`HEAP`]:
+//! the arenas `crate::staging` cuts from it are as large as the largest
+//! piece, so in heaps of that size each would be a heap, and a creation, of
+//! its own.
+//!
 //! **The locks.** `POOLS` protects the heap table, free pieces and idle spare
 //! timestamps. Per-kind `MAKER_GATES` coordinate slow-path creation; their state
 //! lock is held only while rechecking/cutting under `POOLS`, never across
@@ -83,6 +91,9 @@ const MOST: u64 = 32 << 20;
 /// Smaller card/brief heap granularity on <=10 GiB GPUs (vodka#3748):
 /// keeps `MOST` (32 MiB) fully placeable while cutting stranded slack.
 const SMALL_CARD_HEAP: u64 = 32 << 20;
+/// A heap of read-back or shared memory with [`small_pc_heaps`]: [`MOST`],
+/// so that the largest piece still fits one.
+const SMALL_PC_HEAP: u64 = MOST;
 /// Minimum effective card-memory budget to retain idle 128 MiB spare heaps.
 const SPARE_BUDGET_MIN: u64 = 10 << 30;
 
@@ -142,10 +153,34 @@ fn card_heap_size() -> u64 {
     SIZE.load(Ordering::Relaxed)
 }
 
+/// Whether heaps of read-back and shared memory are [`SMALL_PC_HEAP`]
+/// (`LARP_H3_SMALL_HEAPS`, off when unset). Read once per run.
+fn small_pc_heaps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_H3_SMALL_HEAPS");
+        if on {
+            tracing::info!(
+                "perf: heaps of {} MiB for placed read-back and shared buffers (LARP_H3_SMALL_HEAPS)",
+                SMALL_PC_HEAP >> 20
+            );
+        }
+        on
+    })
+}
+
+/// The size of a heap of `kind`, in the PC's memory, with `small` heaps or without.
+fn pc_heap_for(kind: Kind, small: bool) -> u64 {
+    match kind {
+        Kind::ReadBack | Kind::Shared if small => SMALL_PC_HEAP,
+        _ => HEAP,
+    }
+}
+
 fn heap_size_of(kind: Kind) -> u64 {
     match kind {
         Kind::Card | Kind::Brief => card_heap_size(),
-        Kind::Upload | Kind::ReadBack | Kind::Shared => HEAP,
+        Kind::Upload | Kind::ReadBack | Kind::Shared => pc_heap_for(kind, small_pc_heaps()),
         Kind::Geometry => GEOMETRY_BYTES.load(Ordering::Relaxed),
     }
 }
@@ -282,8 +317,17 @@ pub(crate) enum Kind {
 const KINDS: usize = Kind::Geometry as usize + 1;
 const ALL_KINDS: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Brief, Kind::Geometry];
 /// Reserve room for the four regular spares (`Card`, `Upload`, `ReadBack`,
-/// `Shared`) before retaining spares indefinitely under `cardmem` headroom.
-const BASE_SPARE_BYTES: u64 = 4 * HEAP;
+/// `Shared`) before retaining spares indefinitely under `cardmem` headroom:
+/// what one empty heap of each takes, less with `small` heaps in the PC's
+/// memory. The card's counts as [`HEAP`]: a card small enough for
+/// [`SMALL_CARD_HEAP`] keeps no spare of it.
+fn regular_spare_bytes(small: bool) -> u64 {
+    ALL_KINDS
+        .iter()
+        .filter(|&&kind| !matches!(kind, Kind::Brief | Kind::Geometry))
+        .map(|&kind| pc_heap_for(kind, small))
+        .sum()
+}
 /// Continuous disuse before a `Brief` spare (always) or a pressured spare
 /// (when [`should_retain_spare`] returns `false`) is released.
 const SPARE_IDLE: Duration = Duration::from_secs(30);
@@ -667,6 +711,11 @@ fn current_spare_budget() -> Option<SpareBudget> {
 /// to avoid per-frame `CreateHeap` churn before expiring. Host-visible kinds
 /// (`Upload`, `ReadBack`, `Shared`) use only DXGI non-local budget/headroom.
 fn should_retain_spare(kind: Kind, budget: Option<SpareBudget>) -> bool {
+    should_retain_spare_with(kind, budget, regular_spare_bytes(small_pc_heaps()))
+}
+
+/// [`should_retain_spare`] with the four regular spares taking `spares` bytes.
+fn should_retain_spare_with(kind: Kind, budget: Option<SpareBudget>, spares: u64) -> bool {
     if matches!(kind, Kind::Brief | Kind::Geometry) {
         return false;
     }
@@ -679,13 +728,13 @@ fn should_retain_spare(kind: Kind, budget: Option<SpareBudget>) -> bool {
             return false;
         }
         let room = b.local.target().saturating_sub(b.local.used);
-        if room < b.local.reserve() || b.card_spare_ceiling < BASE_SPARE_BYTES {
+        if room < b.local.reserve() || b.card_spare_ceiling < spares {
             return false;
         }
     }
     if place == crate::hostmem::Place::Pc && b.non_local_budget != 0 {
         let non_local_room = b.non_local_budget.saturating_sub(b.non_local_used);
-        let non_local_floor = (b.non_local_budget / NON_LOCAL_MARGIN_DIVISOR).max(BASE_SPARE_BYTES);
+        let non_local_floor = (b.non_local_budget / NON_LOCAL_MARGIN_DIVISOR).max(spares);
         if non_local_room < non_local_floor {
             return false;
         }
@@ -2604,6 +2653,61 @@ mod tests {
         assert_eq!(take(STEP, None), (3, SMALL_CARD_HEAP, false));
     }
 
+    /// With the switch unset every heap in the PC's memory is 128 MiB; with it
+    /// read-back and shared heaps are 32 MiB, which still holds the largest piece.
+    #[test]
+    fn small_heaps_shrink_read_back_and_shared_alone() {
+        let pc = [Kind::Upload, Kind::ReadBack, Kind::Shared];
+        assert_eq!(pc.map(|kind| pc_heap_for(kind, false)), [128 << 20; 3]);
+        assert_eq!(pc.map(|kind| pc_heap_for(kind, true)), [128 << 20, 32 << 20, 32 << 20]);
+        assert!(pc.iter().all(|&kind| pc_heap_for(kind, true) >= MOST));
+    }
+
+    /// On both ways to a new heap: pieces fill it to its own size and no
+    /// further, it is the kind's spare once they are back, and a second one
+    /// that empties beside it is let go with its own size.
+    #[test]
+    fn a_small_heap_is_filled_and_let_go_by_its_own_size() {
+        for gated in [false, true] {
+            for size in [HEAP, SMALL_PC_HEAP] {
+                let pool = Mutex::new(Pool::<u32, ()>::new());
+                let gate = MakerGate::new();
+                let made = std::cell::Cell::new(0u32);
+                let take = || {
+                    let taken = take_from_pool_with(
+                        MOST / 2,
+                        gated,
+                        || pool.lock().unwrap(),
+                        || crate::ahead::Turn::Make(None),
+                        |_| {
+                            made.set(made.get() + 1);
+                            Some((made.get(), size))
+                        },
+                        |_| false,
+                        || {},
+                        &gate,
+                        || {},
+                    )
+                    .expect("a piece");
+                    (taken.number, taken.at)
+                };
+                let whole = (size / (MOST / 2)) as usize;
+                let pieces: Vec<_> = (0..whole).map(|_| take()).collect();
+                assert_eq!(made.get(), 1, "{whole} pieces fill one heap of {size} bytes");
+                assert!(pieces.iter().all(|&(number, at)| number == 0 && at < size));
+                let second = take();
+                assert_eq!((made.get(), second), (2, (1, 0)));
+
+                let give = |(number, at)| pool.lock().unwrap().put_back(number, at, MOST / 2, Instant::now);
+                for &piece in &pieces {
+                    assert!(give(piece).is_none(), "the kind's spare is kept");
+                }
+                let gone = give(second).expect("a second empty heap goes");
+                assert_eq!((gone.heap, gone.free.size), (2, size));
+            }
+        }
+    }
+
     #[test]
     fn non_gated_concurrent_misses_coalesce_heap_creation() {
         use std::sync::atomic::AtomicUsize;
@@ -3748,12 +3852,13 @@ mod tests {
             assert!(should_retain_spare(kind, at_min));
         }
 
-        // Half of the room under target must cover the four standard spares (512 MiB).
+        // Half of the room under target must cover the regular spares.
+        let spares = regular_spare_bytes(small_pc_heaps());
         let budget = 16 * GIB;
         let target = crate::cardmem::Figures { budget, system: budget, used: 0 }.target();
         let with_room = |room| Some(spare_budget(budget, target - room, 0, 0, false));
-        assert!(should_retain_spare(Kind::Card, with_room(GIB)));
-        assert!(!should_retain_spare(Kind::Card, with_room(GIB - 1)));
+        assert!(should_retain_spare(Kind::Card, with_room(2 * spares)));
+        assert!(!should_retain_spare(Kind::Card, with_room(2 * spares - 1)));
         for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
             assert!(should_retain_spare(kind, with_room(GIB - 1)));
         }
@@ -3769,9 +3874,9 @@ mod tests {
             assert_eq!(geometry_bytes(amount), 32 << 20);
         }
         for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Brief] {
-            assert_eq!(heap_size_of(kind), HEAP);
+            assert_eq!(heap_size_of(kind), pc_heap_for(kind, small_pc_heaps()));
         }
-        assert_eq!(BASE_SPARE_BYTES, 4 * HEAP);
+        assert_eq!(regular_spare_bytes(false), 4 * HEAP);
     }
 
     #[test]
@@ -3909,4 +4014,26 @@ mod tests {
         }
     }
 
+    /// The room asked for is what the spares take: 512 MiB with heaps of one
+    /// size, 320 MiB with small ones for read-back and shared memory.
+    #[test]
+    fn the_room_asked_for_spares_follows_the_size_of_the_heaps() {
+        for (small, spares) in [(false, 512 * MIB), (true, 320 * MIB)] {
+            assert_eq!(regular_spare_bytes(small), spares);
+            // Half of the card's room under its target. (With the least budget
+            // that keeps spares: a larger one holds back more than the small
+            // heaps ask for, `cardmem::Figures::reserve`.)
+            let budget = SPARE_BUDGET_MIN;
+            let target = crate::cardmem::Figures { budget, system: budget, used: 0 }.target();
+            let card = |room| Some(spare_budget(budget, target - room, 0, 0, false));
+            assert!(should_retain_spare_with(Kind::Card, card(2 * spares), spares), "small heaps {small}");
+            assert!(!should_retain_spare_with(Kind::Card, card(2 * spares - 1), spares), "small heaps {small}");
+            // The PC's memory, in a budget whose own margin is under both.
+            let pc = |room| Some(spare_budget(budget, 0, 2 * GIB, 2 * GIB - room, false));
+            for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+                assert!(should_retain_spare_with(kind, pc(spares), spares), "{kind:?}, small heaps {small}");
+                assert!(!should_retain_spare_with(kind, pc(spares - 1), spares), "{kind:?}, small heaps {small}");
+            }
+        }
+    }
 }
