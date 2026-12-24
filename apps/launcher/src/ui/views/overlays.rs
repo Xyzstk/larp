@@ -22,7 +22,7 @@ pub fn search(ctx: &egui::Context, app: &mut App, p: &Palette) {
         let edit = ui
             .add(
                 w::edit(&mut app.search_query, f32::INFINITY)
-                    .hint_text("Type a page, an action or a setting"),
+                    .hint_text(w::hint(p, "Type a page, an action or a setting")),
             )
             .labelled_by(l.id);
         if app.focus_search {

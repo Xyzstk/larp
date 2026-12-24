@@ -343,13 +343,15 @@ pub fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
 /// A text field with a visible label that screen readers announce with it.
 pub fn labelled_edit(
     ui: &mut Ui,
+    p: &Palette,
     label: &str,
     text: &mut String,
     hint: &str,
     width: f32,
 ) -> Response {
     let l = ui.label(label);
-    ui.add(edit(text, width).hint_text(hint)).labelled_by(l.id)
+    ui.add(edit(text, width).hint_text(self::hint(p, hint)))
+        .labelled_by(l.id)
 }
 
 /// A one-line text field as tall as the buttons beside it, `width` wide over all.

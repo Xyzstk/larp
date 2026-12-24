@@ -94,6 +94,7 @@ fn step_folder(ui: &mut Ui, app: &mut App, art: &Art, p: &Palette) {
         let width = (ui.available_width() - 320.0).clamp(220.0, 420.0);
         let edit = w::labelled_edit(
             ui,
+            p,
             "Or type the folder path:",
             &mut app.path_input,
             "D:\\Games\\MyGame",

@@ -349,7 +349,10 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
                 // there is, and the whole path is in its tooltip.
                 let width = (ui.available_width() - 184.0).clamp(CONTROL_WIDTH, 640.0);
                 let edit = ui
-                    .add(w::edit(&mut app.path_input, width).hint_text("D:\\Games\\MyGame"))
+                    .add(
+                        w::edit(&mut app.path_input, width)
+                            .hint_text(w::hint(p, "D:\\Games\\MyGame")),
+                    )
                     .labelled_by(label);
                 if !app.path_input.is_empty() {
                     edit.on_hover_text(app.path_input.clone());
@@ -512,7 +515,7 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         "",
         |ui, _| {
             ui.horizontal_wrapped(|ui| {
-                w::labelled_edit(ui, "Name", &mut app.backup_label, "before-update", 160.0);
+                w::labelled_edit(ui, p, "Name", &mut app.backup_label, "before-update", 160.0);
                 if ui.button("Back up saves now").clicked() {
                     app.backup_saves();
                 }
@@ -618,7 +621,7 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 w::edit(&mut app.source_input, CONTROL_WIDTH)
-                    .hint_text("https://host/owner/repository"),
+                    .hint_text(w::hint(p, "https://host/owner/repository")),
             )
             .labelled_by(label);
             if ui.button("Add").clicked() {
