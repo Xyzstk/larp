@@ -117,7 +117,6 @@ impl Budget {
 /// uploads. GPU-written buffers cannot be reconstructed from CPU history.
 #[derive(Default)]
 pub(crate) struct DirtyMirror {
-    pub(crate) deferred: bool,
     closes: u32,
     was: Vec<u8>,
     valid: bool,

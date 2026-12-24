@@ -643,7 +643,9 @@ struct Open {
     ambiguous: bool,
 }
 
-/// Deferred taken-buffer closes waiting for all overlapping write locks to close.
+/// Closes on a taken buffer by locks that do not name it, waiting for all
+/// overlapping write locks to close. A lock that names it is sent at its own
+/// close and only leaves the resource here.
 struct DeferredTaken {
     end: usize,
     resource: Option<Resource>,
@@ -781,7 +783,20 @@ impl OpenState {
                     windows: Some(Vec::new()),
                 });
                 entry.end = entry.end.max(buf_end);
-                entry.record_close(buf_start, lock, lock_end, exact, res_for_buf);
+                if let Some(res) = res_for_buf {
+                    // Work sent before the other lock closes may read these
+                    // bytes: they go up now, as with the switch off.
+                    entry.resource = Some(res);
+                    let inside = lock.ptr >= buf_start && lock_end <= buf_end;
+                    let windows = if exact && inside {
+                        TakenWindows::One(lock.ptr, lock_end)
+                    } else {
+                        TakenWindows::Full
+                    };
+                    ready.push((res, windows));
+                } else {
+                    entry.record_close(buf_start, lock, lock_end, exact, None);
+                }
             } else {
                 let mut entry = self.deferred.remove(&buf_start).unwrap_or_else(|| DeferredTaken {
                     end: buf_end,
@@ -1854,7 +1869,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_writes_at_one_address_close_the_union_once() {
+    fn nested_writes_at_one_address_each_go_up() {
         let resource = Resource { memory: 100, len: 64, mem_flags: 4, bind: 0 };
         let lock = Lock { ptr: 100, size: 4, mode: 2, resource: Some(resource) };
         let null = Lock { resource: None, ..lock };
@@ -1863,17 +1878,19 @@ mod tests {
             let mut state = OpenState::new();
             state.record_open(first, first.ptr + first.size);
             state.record_open(last, last.ptr + last.size);
+            let written = vec![(100, Some(vec![(100, 104)]))];
             let (_, early) = state.unlock_lock(first, first.ptr + first.size, first.resource, &taken, true);
-            assert!(early.is_empty());
+            // One that names no buffer waits for the close that does.
+            assert_eq!(flatten_sends(early), if first.resource.is_some() { written.clone() } else { vec![] });
             let (_, ready) = state.unlock_lock(last, last.ptr + last.size, last.resource, &taken, true);
-            assert_eq!(flatten_sends(ready), vec![(100, Some(vec![(100, 104)]))]);
+            assert_eq!(flatten_sends(ready), written);
             assert!(state.locks.is_empty());
             assert!(state.deferred.is_empty());
         }
     }
 
     #[test]
-    fn wider_or_discard_sibling_at_one_address_forces_full_taken_upload() {
+    fn wider_or_discard_sibling_at_one_address_sends_all_that_may_be_written() {
         let resource = Resource { memory: 100, len: 64, mem_flags: 4, bind: 0 };
         let taken_lock = Lock { ptr: 100, size: 4, mode: 2, resource: Some(resource) };
         let wider_null = Lock { ptr: 100, size: 8, mode: 2, resource: None };
@@ -1884,10 +1901,13 @@ mod tests {
                 let mut state = OpenState::new();
                 state.record_open(first, first.ptr + first.size);
                 state.record_open(last, last.ptr + last.size);
+                let named_first = first.resource.is_some();
                 let (_, early) = state.unlock_lock(first, first.ptr + first.size, first.resource, &taken, true);
-                assert!(early.is_empty());
+                assert_eq!(flatten_sends(early), if named_first { vec![(100, None)] } else { vec![] });
                 let (_, ready) = state.unlock_lock(last, last.ptr + last.size, last.resource, &taken, true);
-                assert_eq!(flatten_sends(ready), vec![(100, None)]);
+                // The wider lock's own close is exact; the narrower one's and a discard's are not.
+                let exact = named_first && last.mode == 2;
+                assert_eq!(flatten_sends(ready), vec![(100, exact.then(|| vec![(100, 108)]))]);
                 assert!(state.locks.is_empty());
                 assert!(state.deferred.is_empty());
             }
@@ -1895,7 +1915,7 @@ mod tests {
     }
 
     #[test]
-    fn different_start_overlapping_taken_locks_defer_and_merge_in_both_orders() {
+    fn different_start_overlapping_taken_locks_send_all_bytes_in_both_orders() {
         let resource = Resource { memory: 0x1000, len: 0x40, mem_flags: 4, bind: 0x80 };
         let lock_a = Lock { ptr: 0x1000, size: 0x10, mode: 2, resource: Some(resource) };
         let lock_b = Lock { ptr: 0x1008, size: 0x10, mode: 2, resource: None };
@@ -1908,11 +1928,11 @@ mod tests {
             state.record_open(lock_b, 0x1018);
 
             let (_, early) = state.unlock_lock(lock_a, 0x1010, lock_a.resource, &taken, true);
-            assert!(early.is_empty(), "unlocking A while B is open must not emit an early send");
-            assert!(state.deferred.contains_key(&0x1000));
+            assert_eq!(flatten_sends(early), vec![(0x1000, Some(vec![(0x1000, 0x1010)]))], "A does not wait for B");
+            assert!(state.deferred.contains_key(&0x1000), "B's close needs the buffer's resource");
 
             let (_, ready) = state.unlock_lock(lock_b, 0x1018, None, &taken, true);
-            assert_eq!(flatten_sends(ready), vec![(0x1000, Some(vec![(0x1000, 0x1018)]))]);
+            assert_eq!(flatten_sends(ready), vec![(0x1000, Some(vec![(0x1008, 0x1018)]))]);
             assert!(state.locks.is_empty());
             assert!(state.deferred.is_empty());
         }
@@ -1941,11 +1961,23 @@ mod tests {
             state.record_open(lock_c, 0x1030);
 
             let (_, early) = state.unlock_lock(lock_a, 0x1010, lock_a.resource, &taken, true);
-            assert!(early.is_empty());
+            assert_eq!(flatten_sends(early), vec![(0x1000, Some(vec![(0x1000, 0x1010)]))]);
 
             let (_, ready) = state.unlock_lock(lock_c, 0x1030, None, &taken, true);
-            assert_eq!(flatten_sends(ready), vec![(0x1000, Some(vec![(0x1000, 0x1010), (0x1020, 0x1030)]))]);
+            assert_eq!(flatten_sends(ready), vec![(0x1000, Some(vec![(0x1020, 0x1030)]))]);
             assert!(state.deferred.is_empty());
+
+            // Neither of two names the buffer: their windows wait for the one that does.
+            let null_a = Lock { resource: None, ..lock_a };
+            let named = Lock { ptr: 0x1030, size: 0x10, mode: 2, resource: Some(resource) };
+            for lock in [null_a, lock_c, named] {
+                state.record_open(lock, lock.ptr + lock.size);
+            }
+            assert!(state.unlock_lock(null_a, 0x1010, None, &taken, true).1.is_empty());
+            assert!(state.unlock_lock(lock_c, 0x1030, None, &taken, true).1.is_empty());
+            let (_, ready) = state.unlock_lock(named, 0x1040, Some(resource), &taken, true);
+            assert_eq!(flatten_sends(ready), vec![(0x1000, Some(vec![(0x1000, 0x1010), (0x1020, 0x1040)]))]);
+            assert!(state.locks.is_empty() && state.deferred.is_empty());
         }
     }
 
@@ -1964,7 +1996,8 @@ mod tests {
                 state.record_open(last, last.ptr + last.size);
 
                 let (_, early) = state.unlock_lock(first, first.ptr + first.size, first.resource, &taken, true);
-                assert!(early.is_empty());
+                let written = vec![(0x1000, Some(vec![(0x1000, 0x1010)]))];
+                assert_eq!(flatten_sends(early), if first.resource.is_some() { written } else { vec![] });
 
                 let (_, ready) = state.unlock_lock(last, last.ptr + last.size, last.resource, &taken, true);
                 assert_eq!(flatten_sends(ready), vec![(0x1000, None)]);
@@ -1983,7 +2016,7 @@ mod tests {
             state.record_open(lock_b_wide, 0x1028);
 
             let (_, r1) = state.unlock_lock(lock_a, 0x1010, lock_a.resource, &taken, true);
-            assert!(r1.is_empty());
+            assert_eq!(flatten_sends(r1), vec![(0x1000, Some(vec![(0x1000, 0x1010)]))]);
             let (_, r2) = state.unlock_lock(lock_b_wide, 0x1028, None, &taken, true);
             assert!(r2.is_empty());
             let (_, r3) = state.unlock_lock(lock_b_small, 0x1018, None, &taken, true);
@@ -2004,7 +2037,7 @@ mod tests {
             state.record_open(lock_buf2, 0x1030);
 
             let (_, r1) = state.unlock_lock(lock_buf2, 0x1030, Some(buf2), &[(0x1020, 0x1040)], true);
-            assert!(r1.is_empty());
+            assert_eq!(flatten_sends(r1), vec![(0x1020, Some(vec![(0x1020, 0x1030)]))]);
             let (_, r2) = state.unlock_lock(lock_wide, 0x1030, None, &[(0x1020, 0x1040)], true);
             assert!(r2.is_empty());
             let (_, r3) = state.unlock_lock(lock_small, 0x1010, None, &[], true);
@@ -2067,8 +2100,16 @@ mod tests {
     }
 
     #[test]
-    fn default_off_uploads_closed_lock_while_other_lock_open() {
+    fn a_closed_lock_goes_up_while_another_lock_is_open() {
+        for on in [false, true] {
+            closes_with_another_lock_open(on);
+        }
+    }
+
+    /// `on`: with LARP_DIRTY_UPLOAD.
+    fn closes_with_another_lock_open(on: bool) {
         let base = 0x4000usize;
+        let taken: &[(usize, usize)] = if on { &[(base, base + 0x40)] } else { &[] };
         let resource = Resource { memory: base, len: 0x40, mem_flags: 4, bind: 0x80 };
         let lock_a = Lock { ptr: base, size: 16, mode: 2, resource: Some(resource) };
         let lock_b = Lock { ptr: base + 32, size: 16, mode: 2, resource: Some(resource) };
@@ -2078,31 +2119,31 @@ mod tests {
         state.record_open(lock_a, base + 16);
 
         // Closing lock A while lock B is still open must immediately emit A's
-        // window and never populate `deferred`.
-        let (seen_a, ready_a) = state.unlock_lock(lock_a, base + 16, Some(resource), &[], false);
+        // window; only the switch keeps the resource for closes without one.
+        let (seen_a, ready_a) = state.unlock_lock(lock_a, base + 16, Some(resource), taken, on);
         assert_eq!(seen_a, Some(true));
         assert_eq!(flatten_sends(ready_a), vec![(base, Some(vec![(base, base + 16)]))]);
-        assert!(state.deferred.is_empty());
+        assert_eq!(state.deferred.is_empty(), !on);
         assert!(state.locks.contains_key(&(base + 32)));
 
         // Closing lock B emits B's window and empties `locks`.
-        let (seen_b, ready_b) = state.unlock_lock(lock_b, base + 48, Some(resource), &[], false);
+        let (seen_b, ready_b) = state.unlock_lock(lock_b, base + 48, Some(resource), taken, on);
         assert_eq!(seen_b, Some(true));
         assert_eq!(flatten_sends(ready_b), vec![(base, Some(vec![(base + 32, base + 48)]))]);
         assert!(state.locks.is_empty());
         assert!(state.deferred.is_empty());
 
-        // Nested same-pointer close (`seen == Some(false)`) emits `TakenWindows::Full`
-        // immediately, matching main.
+        // Nested same-pointer close (`seen == Some(false)`) emits at once too:
+        // the whole buffer, or with the switch the window both locks have.
         state.record_open(lock_a, base + 16);
         state.record_open(lock_a, base + 16);
-        let (seen_nested, ready_nested) = state.unlock_lock(lock_a, base + 16, Some(resource), &[], false);
+        let (seen_nested, ready_nested) = state.unlock_lock(lock_a, base + 16, Some(resource), taken, on);
         assert_eq!(seen_nested, Some(false));
-        assert_eq!(flatten_sends(ready_nested), vec![(base, None)]);
-        assert!(state.deferred.is_empty());
+        assert_eq!(flatten_sends(ready_nested), vec![(base, on.then(|| vec![(base, base + 16)]))]);
+        assert_eq!(state.deferred.is_empty(), !on);
         assert_eq!(state.locks.get(&base).map(|e| e.openers), Some(1));
 
-        let (seen_last, ready_last) = state.unlock_lock(lock_a, base + 16, Some(resource), &[], false);
+        let (seen_last, ready_last) = state.unlock_lock(lock_a, base + 16, Some(resource), taken, on);
         assert_eq!(seen_last, Some(true));
         assert_eq!(flatten_sends(ready_last), vec![(base, Some(vec![(base, base + 16)]))]);
         assert!(state.locks.is_empty());
@@ -2110,7 +2151,7 @@ mod tests {
     }
 
     #[test]
-    fn unlocking_taken_lock_while_other_lock_open_queues_upload_when_default_off() {
+    fn unlocking_taken_lock_while_other_lock_open_queues_upload() {
         let mut title = Box::new([0x11u8; 64]);
         let base = title.as_ptr() as usize;
         let len = title.len();
@@ -2133,36 +2174,19 @@ mod tests {
         title[0..16].copy_from_slice(&bytes_a);
         unlocking(lock_a);
 
-        if !*crate::dirty_upload::ENABLED {
-            assert!(
-                mock.queued(),
-                "default-OFF close of A must immediately queue an upload while B is still open"
-            );
-            assert!(open().deferred.is_empty());
-            let mut gpu = [0xEEu8; 64];
-            mock.drain_into(&mut gpu);
-            assert_eq!(&gpu[0..16], bytes_a.as_slice());
+        // Holds with LARP_DIRTY_UPLOAD unset and set.
+        assert!(mock.queued(), "closing A must queue its upload while B is still open");
+        let mut gpu = [0xEEu8; 64];
+        mock.drain_into(&mut gpu);
+        assert_eq!(&gpu[0..16], bytes_a.as_slice());
 
-            let bytes_b: Vec<u8> = (0xA0u8..0xB0u8).collect();
-            title[32..48].copy_from_slice(&bytes_b);
-            unlocking(lock_b);
-            assert!(mock.queued(), "closing B must queue B's upload");
-            mock.drain_into(&mut gpu);
-            assert_eq!(&gpu[32..48], bytes_b.as_slice());
-        } else {
-            assert!(
-                !mock.queued(),
-                "with LARP_DIRTY_UPLOAD enabled, closing A while B is open defers until B closes"
-            );
-            let bytes_b: Vec<u8> = (0xA0u8..0xB0u8).collect();
-            title[32..48].copy_from_slice(&bytes_b);
-            unlocking(lock_b);
-            assert!(mock.queued(), "closing the last open lock B must emit the deferred upload");
-            let mut gpu = [0xEEu8; 64];
-            mock.drain_into(&mut gpu);
-            assert_eq!(&gpu[0..16], bytes_a.as_slice());
-            assert_eq!(&gpu[32..48], bytes_b.as_slice());
-        }
+        let bytes_b: Vec<u8> = (0xA0u8..0xB0u8).collect();
+        title[32..48].copy_from_slice(&bytes_b);
+        unlocking(lock_b);
+        assert!(mock.queued(), "closing B must queue B's upload");
+        mock.drain_into(&mut gpu);
+        assert_eq!(&gpu[32..48], bytes_b.as_slice());
+        assert!(open().deferred.is_empty());
     }
 
     #[test]

@@ -19,8 +19,8 @@
 //!   medians, fractions and the zeros of sine and cosine, which has not been
 //!   compared in the game, and bit 3 puts
 //!   back the plain product where the title reads the console's zero.
-//! - `LARP_DIRTY_UPLOAD`: with it a closed lock is not uploaded while another
-//!   lock on the same buffer is open, so work sent in between reads old bytes.
+//! - `LARP_DIRTY_UPLOAD`: a closed lock used to wait for the other locks on its
+//!   buffer. That is repaired; a comparison in the game comes first.
 //! - `LARP_D3D12_DEFERRED_RT_BARRIERS` and `LARP_DRIVER_CACHE_TRIM`: the only
 //!   measurement of each is a lower frame rate, and the first also puts aside
 //!   what `LARP_SCOPED_RT_BARRIERS` does for ray tracing.

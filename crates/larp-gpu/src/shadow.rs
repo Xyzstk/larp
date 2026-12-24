@@ -5916,6 +5916,10 @@ pub(crate) struct MockTakenForTest {
 #[cfg(test)]
 impl MockTakenForTest {
     pub(crate) fn new(base: usize, len: usize) -> Self {
+        Self::with_mirror(base, len, crate::dirty_upload::new())
+    }
+
+    fn with_mirror(base: usize, len: usize, mirror: Option<crate::dirty_upload::Mirror>) -> Self {
         use crate::host::pix_test_support::mock_resource;
 
         let lock = pending_and_shed_tests::GLOBAL_SHED_TEST_LOCK
@@ -5927,7 +5931,7 @@ impl MockTakenForTest {
         copy.taken = true;
         copy.owned = true;
         copy.upload_ready.store(true, Ordering::Release);
-        copy.mirror = crate::dirty_upload::new();
+        copy.mirror = mirror;
         let copy = Arc::new(copy);
 
         let key = (base as u64, 0usize);
@@ -6642,7 +6646,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
         let deep = crate::copystat::deep_checks();
         #[cfg(not(feature = "diagnostics"))]
         let deep = false;
-        let mut window = window.filter(|_| !deep || guard.is_some());
+        let window = window.filter(|_| !deep || guard.is_some());
         let step = {
             let mut enqueue = |mirror_pair: Option<(&crate::dirty_upload::Mirror, &mut crate::dirty_upload::DirtyMirror)>,
                                mut snap: Option<(&crate::dirty_upload::Diff, &[u8])>,
@@ -6803,22 +6807,15 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
                     Some(object) => object.lock_open(),
                     None => crate::wcheap::write_open(shadow.start as usize, shadow.len as usize),
                 };
-                if open && closed_bytes(shadow.start, shadow.len, window).is_none() {
-                    // No reliable extent. Wait for the last writer to close.
-                    mirror.deferred = true;
-                    mirror.invalidate();
-                    return;
-                }
                 if !open && mirror.recovering() {
                     mirror.retry_reads(owner, shadow.len as usize, |a, dst| {
                         crate::host::read_title((shadow.start + a as u64) as *const u8, dst)
                     });
                 }
-                if !open && std::mem::take(&mut mirror.deferred) {
-                    window = None;
-                }
                 // An open sibling forbids diffing, but an exact close must
-                // still preserve GPU data outside its own window.
+                // still preserve GPU data outside its own window. One without
+                // an extent sends the whole copy, as without a mirror: work sent
+                // before the sibling closes may read what was written.
                 let eligible = !deep
                     && matches!(why, Upload::Written)
                     && mirror_eligible(shadow, window, open, restore);
@@ -9384,11 +9381,43 @@ mod tests {
             .collect::<Vec<_>>(), [16 << 20, 0]);
     }
 
+    /// Work sent while another lock on the buffer is open reads what the closed
+    /// one wrote, also where the close has no extent (a discard).
     #[test]
-    fn different_start_overlapping_taken_locks_defer_and_upload_all_bytes() {
+    fn a_mirrored_copy_gets_a_close_while_another_lock_is_open() {
+        let mut title = Box::new([0x11u8; 64]);
+        let base = title.as_ptr() as usize;
+        crate::regions::reserved(base, title.len(), 0x2000_3000, 0x283, 0x2404, false);
+        let mock = MockTakenForTest::with_mirror(base, title.len(), Some(crate::dirty_upload::Mirror::default()));
+        let resource = crate::wcheap::Resource { mem_flags: 4, bind: 0x80, memory: base, len: title.len() };
+        let sibling = crate::wcheap::Lock { ptr: base + 32, size: 16, mode: 2, resource: Some(resource) };
+        crate::wcheap::locked(sibling);
+        assert!(crate::wcheap::write_open(base, title.len()));
+
+        title[..16].fill(1);
+        assert_eq!(taken_lock_written(base as u64, Some((base, 16))), Some(true));
+        assert!(mock.queued());
+        let mut gpu = [0xEEu8; 64];
+        mock.drain_into(&mut gpu);
+        assert_eq!(gpu[..], [[1u8; 16].as_slice(), &[0xEE; 48]].concat());
+
+        title[..16].fill(2);
+        assert_eq!(taken_lock_written(base as u64, None), Some(true));
+        assert!(mock.queued());
+        mock.drain_into(&mut gpu);
+        assert_eq!(gpu[..], [[2u8; 16].as_slice(), &[0x11; 48]].concat());
+
+        title[32..48].fill(3);
+        crate::wcheap::unlocking(sibling);
+        assert!(mock.queued());
+        mock.drain_into(&mut gpu);
+        assert_eq!(gpu[..], title[..]);
+    }
+
+    #[test]
+    fn different_start_overlapping_taken_locks_upload_all_bytes() {
         if !*crate::dirty_upload::ENABLED {
-            // Overlapping-lock deferral is only active when LARP_DIRTY_UPLOAD is enabled;
-            // default-OFF immediate uploads are covered in `wcheap::tests`.
+            // B's bytes go up only with LARP_DIRTY_UPLOAD: B names no buffer.
             return;
         }
         use crate::host::pix_test_support::mock_resource;
@@ -9476,9 +9505,9 @@ mod tests {
         title[0..16].copy_from_slice(&(1u8..=16u8).collect::<Vec<_>>());
         crate::wcheap::locked(lock_b);
 
-        // Unlock A while B is still open: must NOT queue any early send.
+        // A's bytes go up at its own close, though B is still open.
         crate::wcheap::unlocking(lock_a);
-        assert!(!queued_for_copy(), "unlocking A while different-start sibling B is open must not send early");
+        assert!(queued_for_copy(), "unlocking A must not wait for the different-start sibling B");
 
         // B writes both overlapping [8..16) and tail [16..24), then unlocks.
         title[8..24].copy_from_slice(&(0xA0u8..0xB0u8).collect::<Vec<_>>());
@@ -9501,7 +9530,7 @@ mod tests {
             s.sends = rest;
             ours
         };
-        assert!(!sends.is_empty(), "final close of B must emit deferred upload for taken buffer");
+        assert!(!sends.is_empty(), "A and B must go up to the taken buffer");
 
         let mut gpu = [0xEEu8; 64];
         for send in &sends {
