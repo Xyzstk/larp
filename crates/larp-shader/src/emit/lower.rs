@@ -13735,7 +13735,7 @@ impl<'a> Lower<'a> {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
-            let mode = self.s.m.i32(MEETING_MODE);
+            let mode = self.meeting_mode();
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         } else if lds_wave_fence {
@@ -13929,11 +13929,18 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// The mode of an LDS meeting: [`MEETING_MODE`], and with it a fence for buffer writes in a
+    /// program `by_hash::FENCED_MEETINGS` names.
+    fn meeting_mode(&mut self) -> V {
+        let buffers = if super::by_hash::current_lowering().fenced_meetings { 2 } else { 0 };
+        self.s.m.i32(MEETING_MODE | buffers)
+    }
+
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
-        let mode = self.s.m.i32(MEETING_MODE);
+        let mode = self.meeting_mode();
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }

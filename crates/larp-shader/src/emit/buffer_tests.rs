@@ -2920,6 +2920,65 @@ pub(super) mod gpu {
         );
     }
 
+    /// Where the two host waves of a console wave meet for LDS, a program
+    /// `by_hash::FENCED_MEETINGS` names also fences its buffer writes: at the accesses every lane
+    /// runs, and around a region only some lanes run. On a host of 64-lane waves nothing changes.
+    #[test]
+    fn the_lds_meetings_of_a_listed_program_fence_buffers_too() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        let write = [0xD834_0000, 0x0000_0506]; // ds_write_b32 v6, v5
+        let read = [0xD8D8_0000, 0x0900_0006]; // ds_read_b32 v9, v6
+        let straight = [vop1(1, 5, 128), vop1(1, 6, 128), write[0], write[1], read[0], read[1]];
+        // lane 0 alone writes, every lane reads
+        let region = [
+            vop1(1, 5, 128), vop1(1, 6, 128), v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(2),
+            write[0], write[1], s_or_exec64(20), read[0], read[1],
+        ];
+        let modes = |body: &[u32], listed: bool, host_wave32: bool| {
+            let _in = enter_lowering(Lowering { fenced_meetings: listed, ..Lowering::default() });
+            let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let mut modes = Vec::new();
+            let shader = build_cs_full(
+                body,
+                false,
+                test_cs_io([64, 1, 1]),
+                true,
+                false,
+                None,
+                256,
+                (|_| {}, |l: &lower::Lowered| modes = l.barrier_modes.clone()),
+            );
+            lower::TEST_HOST_WAVE32.set(was);
+            (modes, shader.lds_meetings[0] as usize)
+        };
+        for body in [&straight[..], &region[..]] {
+            let (plain, meetings) = modes(body, false, true);
+            assert!(meetings > 0 && plain.iter().all(|&m| m == 1 | 8), "{plain:?}");
+            let (fenced, same) = modes(body, true, true);
+            assert_eq!((same, fenced.len()), (meetings, plain.len()), "no meeting more or less");
+            assert_eq!(fenced.iter().filter(|&&m| m == 1 | 2 | 8).count(), meetings, "{fenced:?}");
+            assert_eq!(modes(body, true, false), modes(body, false, false), "a host of 64-lane waves");
+        }
+    }
+
+    /// The six programs that pick the groups of far trees are listed, with no other detail.
+    #[test]
+    fn the_far_trees_programs_fence_their_meetings() {
+        use super::super::by_hash::{Lowering, lowering_of};
+        let fenced = Lowering { fenced_meetings: true, ..Lowering::default() };
+        for h in [
+            0x1c4b3c0547e3e6fa,
+            0x651c3e09492461e5,
+            0x038bdace6570bb21,
+            0x508bd37c5156bbe2,
+            0xa80875c42562d595,
+            0x67988243e32ad516,
+        ] {
+            assert_eq!(lowering_of(h), fenced, "{h:016x}");
+        }
+        assert_eq!(lowering_of(0x1c4b3c0547e3e6fb), Lowering::default());
+    }
+
     /// A loop each lane leaves on its own whose test counts the lanes still going around below
     /// each lane (`v_mbcnt` of `exec`). The lowest of them leaves each round, so console lanes
     /// 0..31 are gone after 32 rounds and lanes 32..63 go around 32 more.
