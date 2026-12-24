@@ -51,6 +51,9 @@ const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 const LIVE_US: u64 = 100_000;
 /// Preserve recent direct-camera motion across a brief frame hitch.
 const HITCH_US: u64 = 250_000;
+/// How often the look's delivery summary is logged while the mouse moves.
+#[cfg(any(test, feature = "diagnostics"))]
+const STATS_EVERY_US: u64 = 5_000_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -91,6 +94,9 @@ impl Motion {
 static MOTION: Mutex<Motion> = Mutex::new(Motion::NONE);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// How the motion reached the look lately (`LookStats`); diagnostics only.
+#[cfg(feature = "diagnostics")]
+static LOOK_STATS: Mutex<LookStats> = Mutex::new(LookStats::NEW);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -104,10 +110,20 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
 }
 
 /// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
-/// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
+/// unless opted out via `native_aim = 0` in `controls.ini` (which wins) or
+/// `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
+    mouse::mnk_enabled()
+        && mouse::native_aim()
+            .unwrap_or_else(|| parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref()))
 });
+
+/// Radians per count at `sensitivity = 1.0`: `aim_sensitivity` in
+/// `controls.ini` (live), else `LARP_MOUSE_CAMERA_SENS`, else the default.
+fn camera_sens() -> f32 {
+    mouse::aim_sensitivity().unwrap_or(*CAMERA_SENS)
+}
+
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("LARP_MOUSE_CAMERA_SENS")
@@ -225,6 +241,96 @@ fn add_motion_at(dx: i32, dy: i32, now: u64) {
     motion.last_us = now;
 }
 
+/// The look scales the title left in the block (`+0x30` heading, `+0x34`
+/// pitch; less while zoomed or aiming), or `None` when it zeroed both: the
+/// title has locked the look (a minigame or scripted camera), and the stick
+/// moves nothing there, so the mouse must not either. A value out of range
+/// otherwise counts as 1.
+fn look_scale(zoom_x: f32, zoom_y: f32) -> Option<(f32, f32)> {
+    if zoom_x == 0.0 && zoom_y == 0.0 {
+        return None;
+    }
+    let pick = |z: f32| if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 };
+    Some((pick(zoom_x), pick(zoom_y)))
+}
+
+/// Counts of how raw motion reached the look, for one log line every
+/// [`STATS_EVERY_US`] while the mouse moves. A *hole* is an ask that got no
+/// motion between two that did: with the mouse turning steadily, that is a
+/// frame whose motion was still waiting in a message queue, and the next
+/// ask gets two frames' worth (the stall-then-jump of a batched pump).
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LookStats {
+    since_us: u64,
+    asks: u32,
+    moving: u32,
+    holes: u32,
+    dropped: u32,
+    max_counts: u32,
+    /// Whether the last two asks got motion (newest in bit 0).
+    recent: u8,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl LookStats {
+    const NEW: Self = Self { since_us: 0, asks: 0, moving: 0, holes: 0, dropped: 0, max_counts: 0, recent: 0 };
+
+    /// One ask that took `counts` (`|dx| + |dy|`); `dropped`: its motion
+    /// was not fresh and was thrown away.
+    fn note(&mut self, counts: u32, dropped: bool) {
+        self.asks += 1;
+        if dropped {
+            self.dropped += 1;
+        }
+        let moved = counts > 0;
+        if moved {
+            self.moving += 1;
+            self.max_counts = self.max_counts.max(counts);
+            // ..., moved, still, moved now.
+            if self.recent & 0b11 == 0b10 {
+                self.holes += 1;
+            }
+        }
+        self.recent = (self.recent << 1) | u8::from(moved);
+    }
+
+    /// The counts so far when [`STATS_EVERY_US`] has passed since the last
+    /// summary and the mouse moved in it; starts the next period then.
+    fn take_due(&mut self, now: u64) -> Option<Self> {
+        if self.since_us == 0 {
+            self.since_us = now;
+            return None;
+        }
+        if now.saturating_sub(self.since_us) < STATS_EVERY_US {
+            return None;
+        }
+        let out = *self;
+        *self = Self { since_us: now, recent: self.recent, ..Self::NEW };
+        (out.moving > 0 || out.dropped > 0).then_some(out)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn note_look_stats(counts: u32, dropped: bool, now: u64) {
+    let due = {
+        let mut s = LOOK_STATS.lock().unwrap_or_else(|e| e.into_inner());
+        s.note(counts, dropped);
+        s.take_due(now)
+    };
+    if let Some(s) = due {
+        tracing::info!(
+            asks = s.asks,
+            with_motion = s.moving,
+            holes = s.holes,
+            dropped = s.dropped,
+            max_counts = s.max_counts,
+            raw_thread = mouse::raw_thread_active(),
+            "mouse camera: delivery over the last 5 s (holes: an ask without motion between two with it)"
+        );
+    }
+}
+
 /// Drops motion not yet given to the camera (the mouse was let go), with its
 /// stamp.
 pub fn clear_motion() {
@@ -304,8 +410,14 @@ fn take_motion_at(block: usize, now: u64) -> (i32, i32) {
         taken
     };
     let (gap_us, motion_age_us) = motion_timing(now, last, || last_motion);
-    let (dx, dy) = if last != 0 && motion_fresh(gap_us, motion_age_us) { (dx, dy) } else { (0, 0) };
+    let fresh = last != 0 && motion_fresh(gap_us, motion_age_us);
+    #[cfg(feature = "diagnostics")]
+    let counts = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+    let (dx, dy) = if fresh { (dx, dy) } else { (0, 0) };
     *latch = (block, now, dx, dy);
+    drop(latch);
+    #[cfg(feature = "diagnostics")]
+    note_look_stats(if fresh { counts } else { 0 }, !fresh && counts > 0, now);
     (dx, dy)
 }
 
@@ -340,6 +452,19 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
+    // SAFETY: `block` is the live `LookInputBlock` whose callee just filled
+    // `+0x00..+0x38`.
+    let (zoom_x, zoom_y) = unsafe {
+        (
+            (block as *const u8).add(0x30).cast::<f32>().read_unaligned(),
+            (block as *const u8).add(0x34).cast::<f32>().read_unaligned(),
+        )
+    };
+    let Some((sx, sy)) = look_scale(zoom_x, zoom_y) else {
+        // The title locked the look on this block: hold the motion back
+        // (another block may still take it this frame).
+        return;
+    };
     let (dx, dy) = take_motion(block as usize);
     if dx == 0 && dy == 0 {
         return;
@@ -347,15 +472,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let [dx, dy] = crate::modules::gameinput::relative_look_counts(dx as f32, dy as f32);
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
+        let sens = camera_sens() * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
         unsafe {
-            let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
-            let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
-            let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 };
-            let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -dx * sens * sx;
@@ -529,11 +650,16 @@ pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
-        Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-            radians_per_count = *CAMERA_SENS,
-            "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct)"
-        ),
+        Ok(()) => {
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                radians_per_count = camera_sens(),
+                "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct)"
+            );
+            if mouse::raw_thread_wanted() {
+                mouse::start_raw_thread();
+            }
+        }
         Err(e) => {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
@@ -552,6 +678,57 @@ mod tests {
     };
 
     static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A short gap keeps the motion; a hitch keeps it only while the mouse
+    /// was moving; a menu-length gap never does.
+    #[test]
+    fn motion_survives_a_hitch_but_not_a_menu() {
+        use super::{HITCH_US, LIVE_US, motion_fresh};
+        assert!(motion_fresh(16_000, 1_000_000), "an ordinary frame, the mouse just started");
+        assert!(motion_fresh(LIVE_US - 1, u64::MAX));
+        assert!(motion_fresh(180_000, 3_000), "a 180 ms frame while turning");
+        assert!(motion_fresh(HITCH_US - 1, LIVE_US - 1));
+        assert!(!motion_fresh(180_000, LIVE_US), "a 180 ms frame, the mouse long still");
+        assert!(!motion_fresh(HITCH_US, 0), "a menu or the map, even while moving");
+        assert!(!motion_fresh(2_000_000, 0));
+    }
+
+    /// Both scales zeroed is the title's look lock; anything else scales the
+    /// motion, with values out of range read as 1.
+    #[test]
+    fn look_scale_respects_the_titles_lock() {
+        use super::look_scale;
+        assert_eq!(look_scale(0.0, 0.0), None);
+        assert_eq!(look_scale(-0.0, 0.0), None);
+        assert_eq!(look_scale(1.0, 1.0), Some((1.0, 1.0)));
+        assert_eq!(look_scale(0.35, 0.35), Some((0.35, 0.35)), "aiming / zoomed");
+        assert_eq!(look_scale(0.0, 0.5), Some((1.0, 0.5)), "one axis alone is not a lock");
+        assert_eq!(look_scale(f32::NAN, 5.0), Some((1.0, 1.0)));
+    }
+
+    /// Holes are asks without motion between two with it; a summary comes
+    /// once per period and only when something moved.
+    #[test]
+    fn look_stats_count_holes_and_summarise_per_period() {
+        use super::{LookStats, STATS_EVERY_US};
+        let mut s = LookStats::NEW;
+        assert_eq!(s.take_due(10), None, "the first call starts the period");
+        for c in [5, 0, 7, 0, 0, 3, 4, 0, 9] {
+            s.note(c, false);
+        }
+        s.note(0, true);
+        assert_eq!(s.asks, 10);
+        assert_eq!(s.moving, 5);
+        assert_eq!(s.holes, 2, "5,0,7 and 4,0,9; 7,0,0,3 is two still asks, not a hole");
+        assert_eq!(s.max_counts, 9);
+        assert_eq!(s.dropped, 1);
+        assert_eq!(s.take_due(10 + STATS_EVERY_US - 1), None);
+        let out = s.take_due(10 + STATS_EVERY_US).expect("due");
+        assert_eq!(out.holes, 2);
+        assert_eq!((s.asks, s.holes, s.moving), (0, 0, 0), "the next period starts empty");
+        s.note(0, false);
+        assert_eq!(s.take_due(10 + 2 * STATS_EVERY_US), None, "nothing moved: no line");
+    }
 
     /// The timing tests' "now" (µs since `START`): they pass fixed times to the
     /// `_at` functions, so no assertion depends on the wall clock.
