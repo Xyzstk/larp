@@ -8384,19 +8384,21 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
 }
 
 /// For device-removed reports: the copy of title memory whose host range
-/// starts closest below host GPU address `va`, and where `va` is in it.
+/// starts closest below host GPU address `va`, and where `va` is in it. A list
+/// of copies that another thread keeps locked is left out, and said to be.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
-        .values()
-        .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
-        .collect();
-    all.extend(
-        LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|s| (s.gpu, s.start, s.len)),
-    );
+    let place = |s: &Shadow| (s.gpu, s.start, s.len);
+    let named = crate::host::lock_for_report(|| BUFFERS.try_read())
+        .map(|map| map.values().filter_map(|e| e.shadow.as_deref().map(place)).collect::<Vec<_>>());
+    let loose = crate::host::lock_for_report(|| LOOSE.try_lock())
+        .map(|map| map.values().map(|s| place(s)).collect::<Vec<_>>());
+    let mut unread = String::new();
+    for (list, of) in [(&named, "the title's buffers"), (&loose, "other title memory")] {
+        if list.is_none() {
+            unread.push_str(&format!("; the copies of {of} are not looked at: another thread keeps their list locked"));
+        }
+    }
+    let all: Vec<(u64, u64, u64)> = [named, loose].into_iter().flatten().flatten().collect();
     let below = all.iter().filter(|c| c.0 <= va).max();
     let above = all.iter().filter(|c| c.0 > va).min();
     let mut text = match below {
@@ -8412,7 +8414,7 @@ pub(crate) fn near(va: u64) -> String {
             all.len()
         ));
     }
-    text
+    text + &unread
 }
 
 #[cfg(test)]
@@ -8421,6 +8423,18 @@ pub(crate) use tests::readback_source;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removal_report_goes_on_past_a_list_of_copies_that_stays_locked() {
+        let held = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(near(0x1000)));
+        // (The limit only ends the test where the report waits for the lock.)
+        let said = receive.recv_timeout(std::time::Duration::from_secs(30));
+        drop(held);
+        let said = said.expect("the report waited for the lock");
+        assert!(said.contains("the copies of other title memory are not looked at"), "{said}");
+    }
 
     #[test]
     fn exclusive_matches_all_overlaps_after_registry_changes() {

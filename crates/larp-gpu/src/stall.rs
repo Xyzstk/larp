@@ -15,6 +15,11 @@
 //! and the journal's: held or free, and the thread that last took each).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
+//!
+//! It also looks for a removed host device while no frame begins: a wait of
+//! ours for the card finds that by itself, but with every thread at a lock or
+//! in the title nobody asks, and the picture stands still for good
+//! ([`Removal`]).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -38,7 +43,7 @@ pub(crate) enum Doing {
     ChangeWait,
     /// Our handler of a write to a guarded block (argument: the address).
     Handler,
-    /// Waiting for the card (a fence).
+    /// Waiting for the card (a fence; argument: [`card_wait`]'s name).
     CardWait,
     /// Waiting for the line of submissions sent ahead to move (a flight
     /// landed, joined, or the relay moved).
@@ -204,6 +209,68 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     Noted { before: Some(before), zone }
 }
 
+/// The names of the waits for the card so far, a handful: what a slot's
+/// argument stands for is its place here, from 1.
+static CARD_WAITS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// The number of `what` in `names`, noted there if it is new.
+fn number_of(names: &mut Vec<&'static str>, what: &'static str) -> u64 {
+    let at = names.iter().position(|&n| n == what).unwrap_or_else(|| {
+        names.push(what);
+        names.len() - 1
+    });
+    at as u64 + 1
+}
+
+/// [`doing`] a wait for the card, of the name `what`.
+pub(crate) fn card_wait(what: &'static str) -> Noted {
+    let number = number_of(&mut CARD_WAITS.lock().unwrap_or_else(|e| e.into_inner()), what);
+    doing(Doing::CardWait, number)
+}
+
+/// The report runs on the stall watcher, which must not wait for a lock
+/// held by a stalled thread, especially before ending a run with a lost device.
+fn card_wait_names(names: &std::sync::Mutex<Vec<&'static str>>) -> Option<Vec<&'static str>> {
+    use std::sync::TryLockError;
+    match names.try_lock() {
+        Ok(names) => Some(names.clone()),
+        Err(TryLockError::Poisoned(names)) => Some(names.into_inner().clone()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Where or for what a slot waits, for the report. Keep its numeric argument
+/// if the registry is held, rather than delaying the report or misnaming it.
+fn at_text(what: Doing, arg: u64, card_waits: Option<&[&'static str]>) -> String {
+    let name = (arg as usize).checked_sub(1).and_then(|i| card_waits.and_then(|names| names.get(i)));
+    match (what, name) {
+        (Doing::CardWait, Some(name)) => format!("({name})"),
+        (Doing::CardWait, None) if card_waits.is_none() => format!("at {arg:#x} (card wait name registry locked)"),
+        _ => format!("at {arg:#x}"),
+    }
+}
+
+/// Looks for a removed device while no frame begins.
+#[derive(Default)]
+struct Removal {
+    /// Looks in a row that found it removed.
+    seen: u32,
+}
+
+impl Removal {
+    /// Looks in a row, one a second, that must find the device removed before
+    /// the watcher ends the run: a thread of ours at a wait for the card asks
+    /// once a second, and what it reports names the wait.
+    const LOOKS: u32 = 5;
+
+    /// One look: whether the watcher is to end the run. Not while another
+    /// thread does (`failing`), whose reports take their time.
+    fn look(&mut self, removed: bool, failing: bool) -> bool {
+        self.seen = if removed && !failing { self.seen + 1 } else { 0 };
+        self.seen >= Self::LOOKS
+    }
+}
+
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
 /// the last call, all threads: summed from the slots.
 #[cfg(feature = "diagnostics")]
@@ -267,7 +334,65 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_stall_s, stack_reason};
+    use super::{Doing, Removal, at_text, card_wait_names, number_of, parse_stall_s, stack_reason};
+
+    #[test]
+    fn a_wait_for_the_card_is_reported_by_its_name() {
+        let mut names = Vec::new();
+        assert_eq!(number_of(&mut names, "the relay"), 1);
+        assert_eq!(number_of(&mut names, "frame generation"), 2);
+        assert_eq!(number_of(&mut names, "the relay"), 1, "noted once");
+        assert_eq!(at_text(Doing::CardWait, 1, Some(&names)), "(the relay)");
+        assert_eq!(at_text(Doing::CardWait, 2, Some(&names)), "(frame generation)");
+        // No name, one not known, and an address of another wait.
+        assert_eq!(at_text(Doing::CardWait, 0, Some(&names)), "at 0x0");
+        assert_eq!(at_text(Doing::CardWait, 3, Some(&names)), "at 0x3");
+        assert_eq!(at_text(Doing::ReadingWait, 1, Some(&names)), "at 0x1");
+    }
+
+    #[test]
+    fn stall_report_keeps_numeric_card_wait_when_name_registry_is_held() {
+        let names = std::sync::Mutex::new(vec!["the relay"]);
+        assert_eq!(card_wait_names(&names), Some(vec!["the relay"]));
+        // Keep the lock held until the reporter returns. The long timeout
+        // is only a deadlock fail-safe; no short timing measurement decides
+        // whether it succeeded. Release the lock before joining even on error.
+        let held = names.lock().unwrap();
+        let card_waits = std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let names = &names;
+            let report = scope.spawn(move || {
+                let _ = send.send(card_wait_names(names));
+            });
+            let result = receive.recv_timeout(std::time::Duration::from_secs(30));
+            drop(held);
+            report.join().unwrap();
+            result.expect("stall report waited for the held name registry")
+        });
+        assert!(card_waits.is_none());
+        assert_eq!(
+            at_text(Doing::CardWait, 1, card_waits.as_deref()),
+            "at 0x1 (card wait name registry locked)"
+        );
+        assert_eq!(at_text(Doing::ReadingWait, 1, card_waits.as_deref()), "at 0x1");
+        assert_eq!(at_text(Doing::CardWait, 1, card_wait_names(&names).as_deref()), "(the relay)");
+    }
+
+    #[test]
+    fn the_watcher_ends_a_run_whose_device_is_gone_and_that_nobody_else_ends() {
+        let mut removal = Removal::default();
+        for look in 1..Removal::LOOKS {
+            assert!(!removal.look(true, false), "look {look}");
+        }
+        assert!(removal.look(true, false));
+        // A device that is there starts the count again, and a thread that
+        // reports the removal is left to it, however long it takes.
+        assert!(!removal.look(false, false));
+        assert!(!removal.look(true, false));
+        for _ in 0..100 {
+            assert!(!removal.look(true, true));
+        }
+    }
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -306,6 +431,7 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0u32;
+            let (mut removal, mut looked) = (Removal::default(), 0);
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -313,9 +439,19 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (removal, looked) = (Removal::default(), 0);
                     continue;
                 }
                 let s = since.elapsed().as_secs();
+                if s != looked {
+                    looked = s;
+                    if removal.look(crate::host::device_removed(), crate::host::failing()) {
+                        say(&format!("the host GPU device is removed, no frame begun for {s} s (frame {frame})"));
+                        crate::host::fail(format_args!(
+                            "host GPU device removed; found by the stall watcher, no frame begun for {s} s (frame {frame})"
+                        ));
+                    }
+                }
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
@@ -388,6 +524,7 @@ pub(crate) fn say(why: &str) {
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
     let mut lines = Vec::new();
     let mut idle = 0;
+    let card_waits = card_wait_names(&CARD_WAITS);
     for s in &SLOT[..taken] {
         let what = Doing::from(s.what.load(Relaxed));
         match what {
@@ -400,7 +537,7 @@ pub(crate) fn say(why: &str) {
         }
         let thread = s.thread.load(Relaxed);
         let arg = s.arg.load(Relaxed);
-        let at = format!("at {arg:#x}");
+        let at = at_text(what, arg, card_waits.as_deref());
         lines.push(format!(
             "thread {thread} \"{}\": {what:?} {at} for {} ms",
             name_of(thread),
@@ -416,8 +553,9 @@ pub(crate) fn say(why: &str) {
         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
     };
     let head = format!(
-        "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
+        "stall: {why}; {}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
         crate::host::submitting_now(),
+        crate::host::fences_now(),
         lines.len(),
         if locks.0 { "held" } else { "free" },
         taker(0),

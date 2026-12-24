@@ -4154,6 +4154,48 @@ pub(crate) fn submitting_now() -> String {
     )
 }
 
+/// Per host queue, what its fence has reached and what was last put on the
+/// queue to signal, for the stall's report: a wait on a value above the last
+/// signalled one waits for a submission that never went, one between the two
+/// for the card. The copy queue's is not said while another thread holds its
+/// list. Takes no lock it would have to wait for.
+pub(crate) fn fences_now() -> String {
+    let Some(host) = host_if_initialized() else { return "no host device".to_owned() };
+    let [graphics, compute] = relay_completions(host);
+    // SAFETY: a plain query on a fence owned by the host.
+    let copy = completed_fence(unsafe { host.copy_fence.GetCompletedValue() });
+    let sent = host.signalled.each_ref().map(|s| Some(s.load(Ordering::Acquire)));
+    let copy_sent = COPY_SIGNALLED.try_lock().ok().map(|s| s.entries.back().map_or(s.dropped_up_to, |e| e.0));
+    // (What the card has done leaves that list, so its last can be below.)
+    let copy_sent = copy_sent.map(|sent| sent.max(copy.unwrap_or(0)));
+    fences_text([
+        (crate::queues::name(crate::queues::GRAPHICS), graphics, sent[crate::queues::GRAPHICS]),
+        (crate::queues::name(crate::queues::COMPUTE), compute, sent[crate::queues::COMPUTE]),
+        ("copy", copy, copy_sent),
+    ])
+}
+
+/// [`fences_now`] of (queue, reached, signalled); `None`: not known.
+fn fences_text(queues: [(&str, Option<u64>, Option<u64>); 3]) -> String {
+    let said = queues.map(|(name, reached, sent)| {
+        let open = match (reached, sent) {
+            (Some(reached), Some(sent)) if sent > reached => format!(" ({} open)", sent - reached),
+            _ => String::new(),
+        };
+        format!("{name} {} of {}{open}", FenceCompletion(reached), FenceCompletion(sent))
+    });
+    format!("fences reached of signalled: {}", said.join(", "))
+}
+
+#[cfg(test)]
+#[test]
+fn the_fences_of_a_stall_say_what_the_card_still_owes() {
+    assert_eq!(
+        fences_text([("graphics", Some(7), Some(9)), ("compute", Some(4), Some(4)), ("copy", None, None)]),
+        "fences reached of signalled: graphics 7 of 9 (2 open), compute 4 of 4, copy unknown of unknown"
+    );
+}
+
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline creations running,
 /// and the trail.
@@ -5615,7 +5657,33 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     fail_with_retirement(what, None)
 }
 
+/// A thread is in [`fail`], which ends the process: the reports it collects
+/// take a while.
+static FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a thread is ending the run already ([`fail`]).
+pub(crate) fn failing() -> bool {
+    FAILING.load(Ordering::Relaxed)
+}
+
+/// The lock that `take` tries, for a report on the way out of a run ([`fail`]): `None` if it is
+/// not free within half a second. The thread that has it may stand in a call that the lost
+/// device never ends, or be the one that reports, and the run has to end all the same.
+pub(crate) fn lock_for_report<G>(take: impl Fn() -> Result<G, std::sync::TryLockError<G>>) -> Option<G> {
+    use std::sync::TryLockError;
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match take() {
+            Ok(held) => return Some(held),
+            Err(TryLockError::Poisoned(held)) => return Some(held.into_inner()),
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() >= until => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+}
+
 fn fail_with_retirement(what: std::fmt::Arguments, retirement: Option<RetirementWait>) -> ! {
+    FAILING.store(true, Ordering::Relaxed);
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host() {
@@ -27422,7 +27490,7 @@ pub(crate) fn wait_card(event: HANDLE, what: &'static str) {
 }
 
 fn wait_card_with_retirement(event: HANDLE, what: &'static str, retirement: Option<RetirementWait>) {
-    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+    let _noted = crate::stall::card_wait(what);
     let started = std::time::Instant::now();
     let mut warned = false;
     let mut feed = WaitFeed::NotYet;
