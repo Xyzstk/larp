@@ -1111,6 +1111,14 @@ const RESEND_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
 #[cfg(any(windows, test))]
 const RESEND_MOST: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Whether a write of `len` bytes went out: `put` is the count it ended with,
+/// in time or behind the cancel that lost to it, `None` for one that failed or
+/// was cancelled. A pad takes no part of a report, so a short one did not.
+#[cfg(any(windows, test))]
+fn went_out(len: usize, put: Option<u32>) -> bool {
+    put.is_some_and(|put| put as usize == len)
+}
+
 /// What a pad was sent, and what it is still owed.
 #[cfg(any(windows, test))]
 struct Output {
@@ -1779,6 +1787,16 @@ mod host {
     /// `false` when it did not go out (the reader then notices a pad that
     /// went away on its own).
     fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
+        write_late(handle, event, report, || {})
+    }
+
+    /// [`write`], with what happens between the end of the wait and the cancel.
+    fn write_late(
+        handle: HANDLE,
+        event: HANDLE,
+        report: &[u8],
+        out_of_time: impl FnOnce(),
+    ) -> bool {
         // SAFETY: plain data; only the event is set.
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = event;
@@ -1799,16 +1817,103 @@ mod host {
             return false;
         }
         // SAFETY: the write started above.
-        if unsafe { GetOverlappedResultEx(handle, &overlapped, &mut put, WRITE_MS, 0) } != 0 {
-            return true;
+        let ended = unsafe {
+            // Out of time, cancel the write and wait for it to end, so nothing
+            // reads the report once we return. The cancel can lose to the
+            // write: that one ended well, and says so here.
+            GetOverlappedResultEx(handle, &overlapped, &mut put, WRITE_MS, 0) != 0 || {
+                out_of_time();
+                CancelIoEx(handle, &overlapped);
+                GetOverlappedResult(handle, &overlapped, &mut put, 1) != 0
+            }
+        };
+        super::went_out(report.len(), ended.then_some(put))
+    }
+
+    /// How a report's write ends, with Windows' own overlapped writes: a pipe
+    /// without a buffer stands in for the pad, so a write waits until it is
+    /// read. One read after the wait but before the cancel is the race in
+    /// which the cancel comes too late.
+    #[cfg(test)]
+    #[test]
+    fn a_write_that_ends_behind_the_wait_went_out_only_in_full() {
+        // Declared here: `Win32_System_Pipes` is not among the crate's features.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open: u32,
+                mode: u32,
+                instances: u32,
+                out: u32,
+                into: u32,
+                wait: u32,
+                security: *const std::ffi::c_void,
+            ) -> HANDLE;
+            fn SetNamedPipeHandleState(
+                pipe: HANDLE,
+                mode: *const u32,
+                most: *const u32,
+                wait: *const u32,
+            ) -> i32;
         }
-        // SAFETY: cancel the write and wait for it to end, so nothing reads
-        // the report once we return. The cancel can lose to the write: that
-        // one went out, and says so here.
-        unsafe {
-            CancelIoEx(handle, &overlapped);
-            GetOverlappedResult(handle, &overlapped, &mut put, 1) != 0
+        const PIPE_ACCESS_INBOUND: u32 = 1;
+        const PIPE_NOWAIT: u32 = 1;
+
+        /// Writes one report into a new pipe, of which `read` bytes are read
+        /// once the wait is over. Whether the write went out, whether the wait
+        /// ran out, and how many bytes were read.
+        fn run(case: &str, read: usize, no_wait: bool) -> (bool, bool, u32) {
+            let name = format!(r"\\.\pipe\larp-pad-write-{}-{case}", std::process::id());
+            let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            // SAFETY: the name ends with a zero; every handle is checked, used
+            // while open and closed once.
+            unsafe {
+                let name = name.as_ptr();
+                let pad =
+                    CreateNamedPipeW(name, PIPE_ACCESS_INBOUND, 0, 1, 0, 0, 0, std::ptr::null());
+                assert_ne!(pad, INVALID_HANDLE_VALUE, "{case}: {}", GetLastError());
+                let handle = CreateFileW(
+                    name,
+                    GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                );
+                assert_ne!(handle, INVALID_HANDLE_VALUE, "{case}: {}", GetLastError());
+                if no_wait {
+                    let (mode, keep) = (PIPE_NOWAIT, std::ptr::null());
+                    assert_ne!(SetNamedPipeHandleState(handle, &mode, keep, keep), 0, "{case}");
+                }
+                let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+                assert!(!event.is_null(), "{case}");
+                let (mut late, mut got, mut buffer) = (false, 0, vec![0u8; read]);
+                let went = write_late(handle, event, &[0xA5; 547], || {
+                    late = true;
+                    if read > 0 {
+                        let to = buffer.as_mut_ptr();
+                        let ok = ReadFile(pad, to, read as u32, &mut got, std::ptr::null_mut());
+                        assert_ne!(ok, 0, "{case}: {}", GetLastError());
+                    }
+                });
+                assert!(buffer[..got as usize].iter().all(|&b| b == 0xA5), "{case}");
+                CloseHandle(event);
+                CloseHandle(handle);
+                CloseHandle(pad);
+                (went, late, got)
+            }
         }
+
+        // The cancel lost: the write had ended in full, so the pad has it.
+        assert_eq!(run("full", 547, false), (true, true, 547));
+        // The cancel won, over a write nobody read and over one read in part.
+        assert_eq!(run("none", 0, false), (false, true, 0));
+        assert_eq!(run("part", 100, false), (false, true, 100));
+        // Windows calls this write a success, with no byte put. (Wine may let
+        // it wait instead, so only the result counts.)
+        assert!(!run("short", 0, true).0);
     }
 
     // The first path opened owns the connection until it goes away. Windows
@@ -3411,6 +3516,62 @@ mod tests {
                 let (went, release) = synced(&mut out, (0, 0), idle, t0, true);
                 assert_eq!(went, Some(true));
                 assert_eq!(release.expect("a report")[right.clone()], effect_off(), "went out: {works}");
+            }
+        }
+    }
+
+    /// A report went out only in full: a short, failed or cancelled one leaves
+    /// the state owed, over USB and Bluetooth, and one that ended in full
+    /// behind the cancel does not.
+    #[test]
+    fn a_short_report_did_not_go_out() {
+        let (idle, t0) = (Triggers::default(), std::time::Instant::now());
+        // The motors' bytes: the small one, then the large one.
+        let pads = [
+            (Sony::DualShock4, false, 32, 4..6),
+            (Sony::DualSense, false, 48, 3..5),
+            (Sony::DualSense, true, 547, 5..7),
+        ];
+        for (pad, bluetooth, length, motors) in pads {
+            let mut out = settled(pad, bluetooth, length, t0);
+            let mut send = |speeds, at, put: fn(u32) -> Option<u32>| {
+                let mut sent = [0; 2];
+                let went = out.sync(speeds, idle, None, || at, |report| {
+                    sent.copy_from_slice(&report[motors.clone()]);
+                    if bluetooth {
+                        assert_eq!(&report[74..78], &crc32(&[&[0xA2], &report[..74]]).to_le_bytes());
+                    }
+                    went_out(report.len(), put(report.len() as u32))
+                });
+                (went, sent)
+            };
+            let ends: [fn(u32) -> Option<u32>; 3] = [|len| Some(len - 1), |_| Some(0), |_| None];
+            let mut at = t0;
+            for (speeds, bytes) in [((0xFF00, 0), [0, 0xFF]), ((0, 0), [0, 0])] {
+                for put in ends {
+                    assert_eq!(send(speeds, at, put), (Some(false), bytes), "{pad:?} {speeds:?}");
+                    at += RESEND_MOST;
+                }
+                assert_eq!(send(speeds, at, Some), (Some(true), bytes), "{pad:?} {speeds:?}");
+                assert_eq!(send(speeds, at + RESEND_MOST, Some).0, None, "{pad:?} {speeds:?}: sent once");
+            }
+        }
+    }
+
+    /// Every motor level reaches the pad as it is in the enhanced mode, next to
+    /// a trigger effect, over both transports.
+    #[test]
+    fn enhanced_rumble_keeps_every_motor_level_and_the_trigger_effect() {
+        let right = encode_multi_position(0x21, [2; 10], 0);
+        let triggers = Triggers { right, ..Triggers::default() };
+        for (bluetooth, length, common) in [(false, 48, 1), (true, 547, 3)] {
+            for level in 1..=255u8 {
+                let speeds = (u16::from(level) << 8, u16::from(255 - level) << 8);
+                let mut r = rumble_report(Sony::DualSense, bluetooth, length, speeds.0, speeds.1, triggers);
+                assert!(apply_enhanced_rumble(&mut r, bluetooth));
+                assert_eq!((r[common + 3], r[common + 2]), (level, 255 - level));
+                assert_eq!((r[common], r[common + 38]), (0x02 | 0x04, 0x04));
+                assert_eq!(&r[common + 10..common + 21], &right);
             }
         }
     }
