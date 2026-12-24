@@ -1629,6 +1629,11 @@ thread_local! {
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many widened `emit_program` iterations the last [`widen`] on this thread ran, for tests.
     pub(super) static WIDEN_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// [`widen`] without its guess of the inner branches ([`inner_lane_branches`]), for tests.
+    pub(super) static NO_GUESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`widen`] with the passes of the round that tries its guess refusing that round, as a
+    /// structure pass would a guessed branch whose lane conditions grow too large, for tests.
+    pub(super) static REFUSE_TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The refusal text of [`BARRIER_IN_WIDE`].
@@ -1767,10 +1772,8 @@ fn widen_seeded(
         }
         return initial;
     }
-    let wide: std::collections::HashSet<usize> = lower::branches_around_of(p, st, res, initial_needs)
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let around = lower::branches_around_of(p, st, res, initial_needs).unwrap_or_default();
+    let mut wide: std::collections::HashSet<usize> = around.iter().copied().collect();
     if wide.is_empty() {
         #[cfg(test)]
         {
@@ -1779,7 +1782,15 @@ fn widen_seeded(
         }
         return initial;
     }
-    widen_loop(c, hash, native, p, io, None, None, wide)
+    // (the attempt is the first stuck round: its guess of the inner branches, on trial in the
+    // next one, as `widen_loop` guesses on a first stuck round of its own)
+    let mut guessed = Vec::new();
+    if guess_allowed() {
+        guessed = inner_lane_branches(p, st, &around, initial_needs);
+        guessed.retain(|b| !wide.contains(b));
+        wide.extend(guessed.iter().copied());
+    }
+    widen_loop(c, hash, native, p, io, None, None, wide, Some(guessed))
 }
 
 /// `first`: the caller's structure, IO and resources of `p` (`structure(p)`, no branch wide),
@@ -1800,6 +1811,14 @@ fn widen(
 /// several console waves). `first`: the caller's structure, IO and resources of `p`
 /// (`structure(p)`, no branch wide), taken for the first round when it has none wide rather
 /// than made again.
+///
+/// Each round is a structure pass and a lowering of the whole program, and a branch on a lane
+/// mask inside one taken wave-wide often turns per-lane only once that one is wide (the lanes
+/// outside its mask run there now): the rounds would widen the branches around a need one
+/// ring at a time. So the first stuck round also widens those inner branches
+/// ([`inner_lane_branches`]), as a guess: kept if the round it makes translates, else (stuck,
+/// refused by the lowering or by the structure, IO or resource passes before it) dropped, and
+/// that round made again without them, as without the guess.
 fn widen_with(
     c: &Container,
     hash: u64,
@@ -1836,9 +1855,15 @@ fn widen_with(
         per_lane.as_ref(),
         first,
         initial_wide.into_iter().collect(),
+        None,
     )
 }
 
+/// The rounds of [`widen_with`] from `wide`. `seeded_guess`: `None` to guess the inner branches
+/// on the first stuck round (where guessing is allowed); `Some` when the caller made that round
+/// itself, with the branches it guessed there, already in `wide` and on trial in the first
+/// round here (none: no guess).
+#[allow(clippy::too_many_arguments)]
 fn widen_loop(
     c: &Container,
     hash: u64,
@@ -1848,6 +1873,7 @@ fn widen_loop(
     per_lane: Option<&resource::Resources>,
     mut first: Option<(&structure::Structured, &resource::Resources)>,
     mut wide: std::collections::HashSet<usize>,
+    seeded_guess: Option<Vec<usize>>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     let several_waves = match native.io {
         crate::native::StageIo::Cs(cs) => {
@@ -1855,6 +1881,9 @@ fn widen_loop(
         }
         _ => false,
     };
+    // (the inner branches guessed on the first stuck round, on trial in the next one)
+    let mut may_guess = seeded_guess.is_none() && guess_allowed();
+    let mut guessed: Vec<usize> = seeded_guess.unwrap_or_default();
     #[cfg(test)]
     let mut passes = 0usize;
     loop {
@@ -1866,18 +1895,47 @@ fn widen_loop(
         let (st, res) = match first.take() {
             Some(f) => f,
             None => {
-                made_st = structure::structure_wide(p, &wide)?;
-                let res = match per_lane {
-                    Some(res) => res,
-                    None => {
-                        tracked = resource::track(p, &native.layout, native.stage, Some(&made_st))?;
-                        &tracked
+                let made = structure::structure_wide(p, &wide).and_then(|st| {
+                    let tracked = match per_lane {
+                        Some(_) => None,
+                        None => Some(resource::track(p, &native.layout, native.stage, Some(&st))?),
+                    };
+                    Ok((st, tracked))
+                });
+                #[cfg(test)]
+                let made = if REFUSE_TRIAL.get() && !guessed.is_empty() {
+                    Err(ShaderError::Isa {
+                        offset: 0,
+                        reason: "a guess refused, for tests",
+                    })
+                } else {
+                    made
+                };
+                (made_st, tracked) = match made {
+                    Ok(made) => made,
+                    Err(_) if !guessed.is_empty() => {
+                        // (the passes refused the round with the guess: again without it)
+                        let trial = std::mem::take(&mut guessed);
+                        wide.retain(|b| !trial.contains(b));
+                        continue;
                     }
+                    Err(e) => return Err(e),
+                };
+                let res = match (per_lane, &tracked) {
+                    (Some(res), _) | (None, Some(res)) => res,
+                    (None, None) => unreachable!("tracked when there is no per-lane form"),
                 };
                 (&made_st, res)
             }
         };
         if several_waves && barrier_in_wide(p, st, &wide) {
+            // A speculative branch may be the only one enclosing a barrier.
+            // Retry without it before refusing the required widening.
+            if !guessed.is_empty() {
+                let trial = std::mem::take(&mut guessed);
+                wide.retain(|b| !trial.contains(b));
+                continue;
+            }
             #[cfg(test)]
             {
                 WIDENED.set(0);
@@ -1894,6 +1952,11 @@ fn widen_loop(
             && (matches!(&r, Err(ShaderError::Unsupported { what, .. })
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK)
                 || matches!(&r, Ok((_, Some(64)))));
+        if !guessed.is_empty() && (stuck || r.is_err()) {
+            let trial = std::mem::take(&mut guessed);
+            wide.retain(|b| !trial.contains(b));
+            continue;
+        }
         if !stuck {
             // The console-wave form ([`lower::with_made`]) gives every thread the console
             // wave's scalars only if none written where some lanes run is read where the
@@ -1902,6 +1965,12 @@ fn widen_loop(
             if lower::made_on() && r.is_ok() {
                 let escapes = lower::scalar_escapes(p, st);
                 if escapes.is_none_or(|e| !e.is_empty()) {
+                    // A speculative widening can also fail the final scalar check.
+                    if !guessed.is_empty() {
+                        let trial = std::mem::take(&mut guessed);
+                        wide.retain(|b| !trial.contains(b));
+                        continue;
+                    }
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a scalar written where some lanes run, read where the others run",
@@ -1915,9 +1984,10 @@ fn widen_loop(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, st, res, &needs)
-            .unwrap_or_default()
-            .into_iter()
+        let around = lower::branches_around_of(p, st, res, &needs).unwrap_or_default();
+        let more: Vec<usize> = around
+            .iter()
+            .copied()
             .filter(|b| !wide.contains(b))
             .collect();
         if more.is_empty() {
@@ -1928,8 +1998,104 @@ fn widen_loop(
             }
             return r;
         }
+        if std::mem::take(&mut may_guess) {
+            guessed = inner_lane_branches(p, st, &around, &needs);
+            guessed.retain(|b| !wide.contains(b));
+        }
         wide.extend(more);
+        wide.extend(guessed.iter().copied());
     }
+}
+
+/// Whether the widening ([`widen_seeded`], [`widen_loop`]) guesses the inner branches: always,
+/// but in tests that ask it not to ([`NO_GUESS`]).
+fn guess_allowed() -> bool {
+    #[cfg(test)]
+    if NO_GUESS.get() {
+        return false;
+    }
+    true
+}
+
+/// The branches on a lane mask (`s_cbranch_execz`, `execnz`, `vccz`, `vccnz`) inside the
+/// region of a branch of `around` (per-lane branches of `st` about to be taken wave-wide,
+/// [`lower::lane_regions`]) whose own region in `p`'s control flow (the blocks reached from
+/// the branch before its immediate post-dominator) holds a block of `needs` that it reaches
+/// without passing a branch of `around`: those that [`widen_with`]'s later rounds may find
+/// per-lane, one ring at a time. (A need behind a branch of `around` inside the region is that
+/// branch's: the round widens it, and the one around it decides nothing more for those lanes,
+/// so the round settles the need without it, and guessing it would only widen more.)
+fn inner_lane_branches(
+    p: &ir::Program,
+    st: &structure::Structured,
+    around: &[usize],
+    needs: &[usize],
+) -> Vec<usize> {
+    let regions = lower::lane_regions(st).unwrap_or_default();
+    let inside = |d: usize| {
+        regions
+            .iter()
+            .any(|(a, r)| around.contains(a) && r.get(d).copied().unwrap_or(false))
+    };
+    let lane_mask = |d: usize| {
+        matches!(p.blocks[d].exit, ir::Exit::Branch { .. })
+            && matches!(
+                p.blocks[d].insts.last().map(|i| i.name()),
+                Some("s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz")
+            )
+    };
+    // A branch on EXEC right after the block's instruction that sets EXEC to every lane from no
+    // register (`s_mov_b32 exec_lo, -1`): every lane is in EXEC there, so the branch decides
+    // nothing for a lane, and guessing it only widens one more branch. (One set in another
+    // block and joined with an EXEC left as it was is not this: which lanes reach the join
+    // depends on the widening, and those stay guessed.)
+    let whole_exec = |d: usize| {
+        let [.., set, branch] = p.blocks[d].insts.as_slice() else {
+            return false;
+        };
+        let high = set.write(ir::Reg::S(ir::EXEC + 1));
+        matches!(branch.name(), "s_cbranch_execz" | "s_cbranch_execnz")
+            && set.reads.is_empty()
+            // (a 64-lane wave's full EXEC is both dwords)
+            && (high.is_some() || !p.wave64)
+            && set
+                .write(ir::Reg::S(ir::EXEC))
+                .is_some_and(|low| st.mask_bits(low, high) == Some(structure::Bool::TRUE))
+    };
+    let candidates: Vec<usize> = (0..p.blocks.len())
+        .filter(|&d| !around.contains(&d) && lane_mask(d) && inside(d) && !whole_exec(d))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // (on `p`'s own control flow: the regions of `st` above are on the structured graph, whose
+    // edges differ where branches are wide)
+    let n = p.blocks.len();
+    let pdom = lower::PostDominators::of(n, |b| p.blocks[b].exit.successors());
+
+    candidates
+        .into_iter()
+        .filter(|&d| {
+            // A closed cycle has no immediate post-dominator; None leaves the walk bounded
+            // by seen rather than stopping at an arbitrary block in the cycle.
+            let ipdom = pdom.immediate(d);
+            let mut seen = vec![false; n];
+            let mut stack: Vec<usize> = p.blocks[d].exit.successors().iter().copied().collect();
+            while let Some(b) = stack.pop() {
+                if Some(b) == ipdom || b == d || std::mem::replace(&mut seen[b], true) {
+                    continue;
+                }
+                if needs.contains(&b) {
+                    return true;
+                }
+                if around.contains(&b) {
+                    continue;
+                }
+                stack.extend(p.blocks[b].exit.successors().iter().copied());
+            }
+            false
+        })
+        .collect()
 }
 
 /// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
@@ -3159,7 +3325,7 @@ mod widen_tests {
         let initial_wide = initial_wide(&c, &b);
         super::WIDENED.set(0);
         let seed: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
-        let (shader, _) = super::widen_loop(&c, super::by_hash::hash(&c), &b.native, &b.p, &b.io, None, None, seed)?;
+        let (shader, _) = super::widen_loop(&c, super::by_hash::hash(&c), &b.native, &b.p, &b.io, None, None, seed, Some(Vec::new()))?;
         validate_dxil(&shader.dxil);
         Ok(shader)
     }
@@ -3458,6 +3624,170 @@ mod widen_tests {
             !super::barrier_in_wide(&p, &st, &wide),
             "acyclic post-dominator q=2 -> exit must not refuse widening",
         );
+    }
+
+    /// VOPC `v_cmp_eq_u32 vcc_lo, 0, v0`: lane 0's bit.
+    const V_CMP_EQ_0_V0: u32 = 0x7C00_0000 | 0xC2 << 17 | 128;
+    /// SOPP `s_cbranch_vccz` `skip` dwords from the next instruction.
+    const fn s_cbranch_vccz(skip: i16) -> u32 {
+        0xBF80_0000 | 6 << 16 | skip as u16 as u32
+    }
+    /// SOPP `s_cbranch_execz` `skip` dwords from the next instruction.
+    const fn s_cbranch_execz(skip: i16) -> u32 {
+        0xBF80_0000 | 8 << 16 | skip as u16 as u32
+    }
+    /// SOPP `s_cbranch_scc0` `skip` dwords from the next instruction.
+    const fn s_cbranch_scc0(skip: i16) -> u32 {
+        0xBF80_0000 | 4 << 16 | skip as u16 as u32
+    }
+    /// SOPP `s_cbranch_scc1` `skip` dwords from the next instruction.
+    const fn s_cbranch_scc1(skip: i16) -> u32 {
+        0xBF80_0000 | 5 << 16 | skip as u16 as u32
+    }
+    /// SOPC `s_cmp_eq_u32 s<s>, 0`.
+    const fn s_cmp_eq_0(s: u32) -> u32 {
+        0xBF00_0000 | 6 << 16 | 128 << 8 | s
+    }
+
+    /// The block of `b` that ends in the instruction `name` (the one such).
+    fn ending_in(b: &Built, name: &str) -> usize {
+        let found: Vec<usize> = (0..b.p.blocks.len())
+            .filter(|&d| b.p.blocks[d].insts.last().is_some_and(|i| i.name() == name))
+            .collect();
+        assert_eq!(found.len(), 1, "blocks ending in {name}: {found:?}");
+        found[0]
+    }
+
+    /// Block `d`'s (taken, not taken) successors.
+    fn branch_of(b: &Built, d: usize) -> (usize, usize) {
+        match b.p.blocks[d].exit {
+            ir::Exit::Branch { taken, not_taken } => (taken, not_taken),
+            ref other => panic!("block {d} ends in {other:?}, not a branch"),
+        }
+    }
+
+    /// Whether block `d` of `b` holds an `s_load_dwordx4`.
+    fn loads(b: &Built, d: usize) -> bool {
+        b.p.blocks[d].insts.iter().any(|i| i.name() == "s_load_dwordx4")
+    }
+
+    /// `inner_lane_branches` of `b` with its `s_cbranch_vccz` (a per-lane skip on lane 0's
+    /// compare) about to be taken wave-wide and the lowering's needs at `needs`.
+    fn guess(b: &Built, needs: &[usize]) -> Vec<usize> {
+        super::inner_lane_branches(&b.p, &b.st, &[ending_in(b, "s_cbranch_vccz")], needs)
+    }
+
+    /// A per-lane skip on VCC whose region sets EXEC to VCC and skips on it (`s_cbranch_execz`)
+    /// over a descriptor load `A`, to its join `J` with another load, before the outer join.
+    fn skip_in_a_skip() -> Vec<u32> {
+        let mut body = vec![
+            V_CMP_EQ_0_V0,
+            s_cbranch_vccz(6),
+            s_mov_b32(EXEC_LO, VCC_LO),
+            s_cbranch_execz(2),
+        ];
+        body.extend_from_slice(&s_load_dwordx4(12, 4)); // A
+        body.extend_from_slice(&s_load_dwordx4(16, 4)); // J
+        body
+    }
+
+    /// A block that needs every lane inside the inner skip (`A`, in its region: the blocks
+    /// from the skip before its immediate post-dominator) is guessed; the same program with
+    /// the need at the skip's join (`J`, the post-dominator itself) is not.
+    #[test]
+    fn the_guess_takes_an_inner_skip_needed_inside_it_not_one_needed_at_its_join() {
+        let b = build_fixture(&skip_in_a_skip(), 32, false);
+        let skip = ending_in(&b, "s_cbranch_execz");
+        let (join, inside) = branch_of(&b, skip);
+        assert!(loads(&b, inside) && loads(&b, join), "the program's shape");
+        assert_eq!(guess(&b, &[inside]), vec![skip], "a need inside the skip");
+        assert_eq!(guess(&b, &[join]), Vec::<usize>::new(), "a need at the join");
+    }
+
+    /// [`skip_in_a_skip`] with a branch on SCC inside the inner skip, over `A` to the join `J`.
+    fn guard_in_a_skip_in_a_skip() -> Vec<u32> {
+        let mut body = vec![
+            V_CMP_EQ_0_V0,
+            s_cbranch_vccz(8),
+            s_mov_b32(EXEC_LO, VCC_LO),
+            s_cbranch_execz(4),
+            s_cmp_eq_0(0),
+            s_cbranch_scc1(2),
+        ];
+        body.extend_from_slice(&s_load_dwordx4(12, 4)); // A
+        body.extend_from_slice(&s_load_dwordx4(16, 4)); // J
+        body
+    }
+
+    /// A need (`A`) that the inner skip reaches only through a branch of `around` (the SCC
+    /// branch, as if per-lane and about to be taken wave-wide with the outer skip) is that
+    /// branch's, and the inner skip is not guessed; with only the outer skip in `around`, the
+    /// same need makes the guess.
+    #[test]
+    fn the_guess_skips_an_inner_skip_whose_need_is_behind_a_branch_of_around() {
+        let b = build_fixture(&guard_in_a_skip_in_a_skip(), 32, false);
+        let outer = ending_in(&b, "s_cbranch_vccz");
+        let skip = ending_in(&b, "s_cbranch_execz");
+        let guard = ending_in(&b, "s_cbranch_scc1");
+        let (join, a) = branch_of(&b, guard);
+        assert!(loads(&b, a) && loads(&b, join), "the program's shape");
+        assert_eq!(branch_of(&b, skip).0, join, "the inner skip joins at J");
+        let with_guard = super::inner_lane_branches(&b.p, &b.st, &[outer, guard], &[a]);
+        assert_eq!(with_guard, Vec::<usize>::new(), "the need is the guard's");
+        assert_eq!(guess(&b, &[a]), vec![skip], "the outer skip alone: guessed");
+    }
+
+    /// The inner skip around a loop (`L`, its backedge from its own end) before its join `J`.
+    fn loop_in_a_skip() -> Vec<u32> {
+        let mut body = vec![
+            V_CMP_EQ_0_V0,
+            s_cbranch_vccz(8),
+            s_mov_b32(EXEC_LO, VCC_LO),
+            s_cbranch_execz(4),
+        ];
+        body.extend_from_slice(&s_load_dwordx4(12, 4)); // L
+        body.extend([s_cmp_eq_0(0), s_cbranch_scc0(-4)]); // back to L
+        body.extend_from_slice(&s_load_dwordx4(16, 4)); // J
+        body
+    }
+
+    /// A need in a loop inside the inner skip is found through the loop's backedge (and the
+    /// walk ends); the need at the skip's join is still not.
+    #[test]
+    fn the_guess_takes_an_inner_skip_needed_in_a_loop_inside_it() {
+        let b = build_fixture(&loop_in_a_skip(), 32, false);
+        let skip = ending_in(&b, "s_cbranch_execz");
+        let (join, body) = branch_of(&b, skip);
+        assert_eq!(branch_of(&b, body).0, body, "the loop's backedge");
+        assert!(loads(&b, body) && loads(&b, join), "the program's shape");
+        assert_eq!(guess(&b, &[body]), vec![skip], "a need in the loop");
+        assert_eq!(guess(&b, &[join]), Vec::<usize>::new(), "a need at the join");
+    }
+
+    /// The inner skip inside a loop (`D`, over `A`, to `J`, whose backedge returns to the
+    /// header `H` above the skip, through a scalar branch that makes `D` a block of its own).
+    fn skip_in_a_loop() -> Vec<u32> {
+        let mut body = vec![V_CMP_EQ_0_V0, s_cbranch_vccz(11), s_mov_b32(EXEC_LO, VCC_LO)];
+        body.extend_from_slice(&s_load_dwordx4(20, 4)); // H
+        body.extend([s_cmp_eq_0(1), s_cbranch_scc1(1), s_mov_b32(22, 0x80)]);
+        body.push(s_cbranch_execz(2)); // D
+        body.extend_from_slice(&s_load_dwordx4(12, 4)); // A
+        body.extend([s_cmp_eq_0(0), s_cbranch_scc0(-10)]); // J, back to H
+        body
+    }
+
+    /// The header above the inner skip is reached from it only through the loop's backedge,
+    /// past the skip's join: a need there is not in the skip's region and is not guessed; one
+    /// inside the skip is.
+    #[test]
+    fn the_guess_stops_at_the_inner_skips_join_before_a_backedge() {
+        let b = build_fixture(&skip_in_a_loop(), 32, false);
+        let skip = ending_in(&b, "s_cbranch_execz");
+        let (join, inside) = branch_of(&b, skip);
+        let header = branch_of(&b, join).0;
+        assert!(header != skip && loads(&b, header) && loads(&b, inside), "the program's shape");
+        assert_eq!(guess(&b, &[inside]), vec![skip], "a need inside the skip");
+        assert_eq!(guess(&b, &[header]), Vec::<usize>::new(), "a need in the loop's header");
     }
 }
 
