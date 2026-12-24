@@ -7,7 +7,9 @@
 //!
 //! - **prebuild** ([`prebuild`]): the host's sizes of the same inputs, translated as the build
 //!   translates them ([`header`], [`describe`]: levels, counts, formats, flags, which buffers
-//!   are present; no buffer is read, as D3D12's prebuild reads none). Every size the title has
+//!   are present; no buffer is read, as D3D12's prebuild reads none), asked of the device at
+//!   every ask, or with `LARP_RT_SIZES_CACHE` on (off by default) once for each distinct inputs
+//!   and kept ([`host_sizes`]). Every size the title has
 //!   for a structure and its scratch comes from this call, so its arena, budget and caps count
 //!   the host's bytes. Inputs the layer does not build by their description (procedural, a
 //!   format or layout it does not take) are answered 0, the title's own word for no
@@ -3156,8 +3158,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    job.info = host_sizes(&ready.device, &inputs, &geometries);
 }
 
 thread_local! {
@@ -3456,6 +3457,845 @@ fn host_inputs(
     }
 }
 
+// ---- the host's sizes, kept by the inputs they are of ----
+
+/// The dwords of keys [`SIZES`] keeps at most (1 MiB of them): a bottom level of one geometry is
+/// [`SIZES_HEAD`] + [`SIZES_GEOMETRY`] dwords, so some 20,000 of those. Not measured: the
+/// distinct inputs of a run (the report counts the times the bound emptied it).
+const SIZES_WORDS: usize = 1 << 18;
+/// Dwords of a key before its geometries, and for each geometry ([`sizes_key`]).
+const SIZES_HEAD: usize = 5;
+const SIZES_GEOMETRY: usize = 8;
+
+/// Asks of the host's sizes since the last report ([`host_sizes`]; diagnostics builds, which
+/// ask the device every time and compare): the device's answer was the one kept, was another
+/// than the one kept, was asked for inputs with none kept and kept, was asked for inputs with
+/// no key; and the times the bound emptied the kept ones.
+#[cfg(feature = "diagnostics")]
+const SIZED_KEPT: usize = 0;
+#[cfg(feature = "diagnostics")]
+const SIZED_DIFFERENT: usize = 1;
+#[cfg(feature = "diagnostics")]
+const SIZED_ASKED: usize = 2;
+#[cfg(feature = "diagnostics")]
+const SIZED_UNKEYED: usize = 3;
+#[cfg(feature = "diagnostics")]
+const SIZED_EMPTIED: usize = 4;
+#[cfg(feature = "diagnostics")]
+static SIZED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The host device's sizes (result, scratch, update scratch) by [`sizes_key`]. D3D12 sizes a
+/// structure from its inputs' CPU parameters alone ("It may not inspect/dereference any GPU
+/// virtual addresses, other than to check to see if a pointer is NULL or not"), and the sizes
+/// it reports hold for every later build with those inputs. The layer already takes one answer
+/// for another's: the title sizes a structure's memory by its prebuild, and the build is sized
+/// by an ask of its own ([`size_job`]) of the same inputs. So the answer kept for a key is given
+/// to every ask with that key. D3D12 does not say in so many words that two asks answer alike:
+/// diagnostics builds ask every time and count an answer that differs. The process has one
+/// device ([`READY`]), so a key names none.
+#[derive(Default)]
+struct Sizes {
+    by_key: HashMap<Box<[u32]>, [u64; 3]>,
+    /// Dwords of the keys kept.
+    words: usize,
+}
+
+impl Sizes {
+    fn get(&self, key: &[u32]) -> Option<[u64; 3]> {
+        self.by_key.get(key).copied()
+    }
+
+    /// Keeps `sizes` for `key` within `most` dwords of keys. Where that takes the room of the
+    /// ones kept before, they are taken out and returned, for the caller to drop outside the
+    /// lock this is under. A key longer than `most` is not kept.
+    fn keep(&mut self, key: &[u32], sizes: [u64; 3], most: usize) -> Option<Sizes> {
+        if let Some(kept) = self.by_key.get_mut(key) {
+            *kept = sizes;
+            return None;
+        }
+        if key.len() > most {
+            return None;
+        }
+        let emptied = (self.words + key.len() > most).then(|| std::mem::take(self));
+        self.by_key.insert(key.into(), sizes);
+        self.words += key.len();
+        emptied
+    }
+}
+
+static SIZES: std::sync::RwLock<Option<Sizes>> = std::sync::RwLock::new(None);
+
+thread_local! {
+    /// The key of the ask being answered ([`host_sizes`]), kept for its capacity.
+    static SIZES_KEY: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Everything D3D12 may size a structure from, as dwords in `key` (emptied first): the level,
+/// the build flags, the count, the layout and whether a top level has instances; for a bottom
+/// level, each geometry's flags, which of its transform, index buffer and vertex buffer it has,
+/// its formats, counts and stride. An address is in it only as there or not. False for inputs
+/// it does not take: a geometry that is not triangles ([`decode_geometry`] makes no other), or a
+/// count that is not `geometries`, or a key larger than the bound; their sizes are asked of the device every time.
+fn sizes_key(
+    key: &mut Vec<u32>,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+) -> bool {
+    key.clear();
+    let top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    // SAFETY: a top level's inputs hold its instances' address (`host_inputs`), read as a
+    // number.
+    let instances = top && unsafe { inputs.Anonymous.InstanceDescs } != 0;
+    key.extend_from_slice(&[
+        inputs.Type.0 as u32,
+        inputs.Flags.0 as u32,
+        inputs.NumDescs,
+        inputs.DescsLayout.0 as u32,
+        u32::from(instances),
+    ]);
+    debug_assert_eq!(key.len(), SIZES_HEAD);
+    if top {
+        return true;
+    }
+    if inputs.NumDescs as usize != geometries.len() {
+        return false;
+    }
+    // The scratch key is thread-local and retained for reuse. Do not build an uncacheable
+    // key: a huge BLAS would otherwise allocate and retain an unbounded Vec on each worker.
+    if geometries.len() > (SIZES_WORDS - SIZES_HEAD) / SIZES_GEOMETRY {
+        return false;
+    }
+    key.reserve(geometries.len() * SIZES_GEOMETRY);
+    for d in geometries {
+        if d.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+            return false;
+        }
+        // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES`.
+        let t = unsafe { d.Anonymous.Triangles };
+        let present = u32::from(t.Transform3x4 != 0)
+            | u32::from(t.IndexBuffer != 0) << 1
+            | u32::from(t.VertexBuffer.StartAddress != 0) << 2;
+        let stride = t.VertexBuffer.StrideInBytes;
+        key.extend_from_slice(&[
+            d.Flags.0 as u32,
+            present,
+            t.IndexFormat.0 as u32,
+            t.VertexFormat.0 as u32,
+            t.IndexCount,
+            t.VertexCount,
+            stride as u32,
+            (stride >> 32) as u32,
+        ]);
+    }
+    debug_assert_eq!(key.len(), SIZES_HEAD + geometries.len() * SIZES_GEOMETRY);
+    true
+}
+
+/// How [`sizes_with`] answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answered {
+    /// With the sizes kept for the key (`check`: which the device gave again).
+    Kept,
+    /// With the device's, where the sizes kept for the key were others (`check` only).
+    Different,
+    /// With the device's, now kept for the key; `emptied`: the bound emptied the ones kept
+    /// before.
+    Asked { emptied: bool },
+    /// With the device's, for inputs with no key.
+    Unkeyed,
+}
+
+/// The sizes of the inputs of `key` (`None`: inputs [`sizes_key`] does not take): those `kept`
+/// for it, else the device's (`ask`), kept for the next ask within `most` dwords of keys. With
+/// `check` the device is asked every time and its answer taken, compared with the one kept.
+/// `ask` runs with no lock held.
+fn sizes_with(
+    kept: &std::sync::RwLock<Option<Sizes>>,
+    key: Option<&[u32]>,
+    most: usize,
+    check: bool,
+    ask: impl FnOnce() -> [u64; 3],
+) -> ([u64; 3], Answered) {
+    let Some(key) = key else { return (ask(), Answered::Unkeyed) };
+    let found = {
+        let guard = kept.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|s| s.get(key))
+    };
+    if let Some(sizes) = found {
+        if !check {
+            return (sizes, Answered::Kept);
+        }
+        let now = ask();
+        return (now, if now == sizes { Answered::Kept } else { Answered::Different });
+    }
+    let sizes = ask();
+    // (the ones emptied are dropped after the lock is: the statement's guard goes first)
+    let emptied =
+        kept.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Sizes::default).keep(key, sizes, most);
+    (sizes, Answered::Asked { emptied: emptied.is_some() })
+}
+
+/// [`sizes_cache_on`] of a value already read: `LARP_RT_SIZES_CACHE`, on only for an on word.
+/// Unset, empty, an off word or any other value (that one with a warning) is off.
+fn sizes_cache_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_RT_SIZES_CACHE", value).unwrap_or(false)
+}
+
+/// Whether the host's sizes are kept by their inputs ([`Sizes`]): `LARP_RT_SIZES_CACHE`, off by
+/// default until a matched main-against-this measurement shows the kept sizes pay for their key
+/// and lock. Read once.
+fn sizes_cache_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = sizes_cache_value(std::env::var_os("LARP_RT_SIZES_CACHE").as_deref());
+        tracing::info!(on, "host ray tracing: structure sizes kept by their inputs (LARP_RT_SIZES_CACHE)");
+        on
+    })
+}
+
+/// The host device's sizes of a structure of `inputs` (a bottom level's descriptions
+/// `geometries`, as `inputs` points at them): what
+/// `GetRaytracingAccelerationStructurePrebuildInfo` answers. With `LARP_RT_SIZES_CACHE` off (the
+/// default) the device is asked at every prebuild, build and update, as before the sizes were
+/// kept. With it on, the device is asked once for each distinct inputs ([`Sizes`]); diagnostics
+/// builds then ask every time and count a kept answer that differs (said, the first 8).
+fn host_sizes(
+    device: &ID3D12Device5,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    let ask = || {
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
+        [info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes]
+    };
+    let sizes = sizes_kept_or_asked(&SIZES, sizes_cache_on(), inputs, geometries, ask);
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+        ResultDataMaxSizeInBytes: sizes[0],
+        ScratchDataSizeInBytes: sizes[1],
+        UpdateScratchDataSizeInBytes: sizes[2],
+    }
+}
+
+/// [`host_sizes`] with the kept sizes `kept`, the switch `on` and the device's answer `ask`
+/// given. Off: `ask`, with no key made, nothing looked up and nothing kept. On: [`sizes_with`]
+/// by the inputs' [`sizes_key`].
+fn sizes_kept_or_asked(
+    kept: &std::sync::RwLock<Option<Sizes>>,
+    on: bool,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    ask: impl FnOnce() -> [u64; 3],
+) -> [u64; 3] {
+    if !on {
+        return ask();
+    }
+    // (taken out for the ask, so the thread's key is not borrowed across the device's call)
+    let mut key = SIZES_KEY.take();
+    let keyed = sizes_key(&mut key, inputs, geometries);
+    let (sizes, how) =
+        sizes_with(kept, keyed.then_some(&key[..]), SIZES_WORDS, cfg!(feature = "diagnostics"), ask);
+    #[cfg(feature = "diagnostics")]
+    count_sizes(how, &key, sizes);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = how;
+    SIZES_KEY.set(key);
+    sizes
+}
+
+/// Counts how an ask of [`host_sizes`] was answered, for the report; a kept answer that was
+/// not the device's is said (the first 8), with the start of its key.
+#[cfg(feature = "diagnostics")]
+fn count_sizes(how: Answered, key: &[u32], sizes: [u64; 3]) {
+    let counted = match how {
+        Answered::Kept => SIZED_KEPT,
+        Answered::Different => {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    key = ?&key[..key.len().min(SIZES_HEAD + 2 * SIZES_GEOMETRY)],
+                    now = ?sizes,
+                    "host ray tracing: the device's sizes of a structure's inputs are not those it gave the same \
+                     inputs before (the first 8 are said)"
+                );
+            }
+            SIZED_DIFFERENT
+        }
+        Answered::Asked { emptied } => {
+            if emptied {
+                SIZED[SIZED_EMPTIED].fetch_add(1, Ordering::Relaxed);
+            }
+            SIZED_ASKED
+        }
+        Answered::Unkeyed => SIZED_UNKEYED,
+    };
+    SIZED[counted].fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod host_sizes_tests {
+    use std::cell::Cell;
+    use std::collections::HashSet;
+    use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc, Barrier, Mutex, RwLock};
+
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    use super::{
+        Answered, SIZES_GEOMETRY, SIZES_HEAD, SIZES_WORDS, Sizes, host_inputs, sizes_cache_value, sizes_key,
+        sizes_kept_or_asked, sizes_with,
+    };
+
+    /// What a triangle geometry gives D3D12's prebuild: its numbers and its three addresses.
+    #[derive(Clone, Copy)]
+    struct Triangles {
+        flags: i32,
+        transform: u64,
+        index_format: DXGI_FORMAT,
+        vertex_format: DXGI_FORMAT,
+        indices: u32,
+        vertices: u32,
+        index_buffer: u64,
+        vertex_buffer: u64,
+        stride: u64,
+    }
+
+    const BASE: Triangles = Triangles {
+        flags: 1,
+        transform: 0x1000,
+        index_format: DXGI_FORMAT_R16_UINT,
+        vertex_format: DXGI_FORMAT_R32G32B32_FLOAT,
+        indices: 300,
+        vertices: 100,
+        index_buffer: 0x2000,
+        vertex_buffer: 0x3000,
+        stride: 12,
+    };
+
+    fn desc(t: Triangles) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(t.flags),
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: t.transform,
+                    IndexFormat: t.index_format,
+                    VertexFormat: t.vertex_format,
+                    IndexCount: t.indices,
+                    VertexCount: t.vertices,
+                    IndexBuffer: t.index_buffer,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: t.vertex_buffer,
+                        StrideInBytes: t.stride,
+                    },
+                },
+            },
+        }
+    }
+
+    /// The key of a bottom level of `geometries` built with `flags`, as [`host_inputs`] makes its
+    /// inputs.
+    fn bottom(flags: u32, geometries: &[Triangles]) -> Option<Vec<u32>> {
+        let descs: Vec<_> = geometries.iter().copied().map(desc).collect();
+        let inputs = host_inputs(false, flags, descs.len() as u32, &descs, 0);
+        let mut key = vec![0xDEAD_BEEF];
+        sizes_key(&mut key, &inputs, &descs).then_some(key)
+    }
+
+    /// The key of a top level of `count` instances at `instances`.
+    fn top(flags: u32, count: u32, instances: u64) -> Option<Vec<u32>> {
+        let inputs = host_inputs(true, flags, count, &[], instances);
+        let mut key = vec![0xDEAD_BEEF];
+        sizes_key(&mut key, &inputs, &[]).then_some(key)
+    }
+
+    /// D3D12 may size a structure from every CPU parameter of its inputs, and from an address
+    /// only as null or not ("It may not inspect/dereference any GPU virtual addresses, other
+    /// than to check to see if a pointer is NULL or not"): a key must tell apart inputs that
+    /// differ in any of the former, and must not tell apart inputs that differ only in what a
+    /// present address is.
+    #[test]
+    fn a_key_holds_every_number_d3d12_sizes_from_and_an_address_only_as_present() {
+        const FLAGS: u32 = 0x14;
+        let base = bottom(FLAGS, &[BASE]).expect("triangles have a key");
+        assert_eq!(base.len(), SIZES_HEAD + SIZES_GEOMETRY, "the key is emptied first, then one geometry");
+        // Other addresses, each still present: the same inputs to the device.
+        let moved = Triangles { transform: 0xAAAA_0000, index_buffer: 0xBBBB_0000, vertex_buffer: 0xCCCC_0000, ..BASE };
+        assert_eq!(bottom(FLAGS, &[moved]), Some(base.clone()), "a present address is not part of the key");
+        // Each of these is other inputs to the device.
+        let others = [
+            ("build flags", bottom(FLAGS | 0x01, &[BASE])),
+            ("geometry flags", bottom(FLAGS, &[Triangles { flags: 0, ..BASE }])),
+            ("index format", bottom(FLAGS, &[Triangles { index_format: DXGI_FORMAT_R32_UINT, ..BASE }])),
+            (
+                "vertex format",
+                bottom(FLAGS, &[Triangles { vertex_format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..BASE }]),
+            ),
+            ("index count", bottom(FLAGS, &[Triangles { indices: 303, ..BASE }])),
+            ("vertex count", bottom(FLAGS, &[Triangles { vertices: 101, ..BASE }])),
+            ("stride", bottom(FLAGS, &[Triangles { stride: 16, ..BASE }])),
+            ("stride, high dword", bottom(FLAGS, &[Triangles { stride: 12 | 1 << 32, ..BASE }])),
+            ("no transform", bottom(FLAGS, &[Triangles { transform: 0, ..BASE }])),
+            ("no index buffer", bottom(FLAGS, &[Triangles { index_buffer: 0, ..BASE }])),
+            ("no vertex buffer", bottom(FLAGS, &[Triangles { vertex_buffer: 0, ..BASE }])),
+            ("a second geometry", bottom(FLAGS, &[BASE, BASE])),
+            ("no geometry", bottom(FLAGS, &[])),
+            ("a top level of one instance", top(FLAGS, 1, 0x4000)),
+            ("a top level of two instances", top(FLAGS, 2, 0x4000)),
+            ("a top level with other build flags", top(FLAGS | 0x01, 1, 0x4000)),
+            ("a top level with no instance address", top(FLAGS, 1, 0)),
+        ];
+        let mut seen = HashSet::from([base]);
+        for (what, key) in others {
+            let key = key.unwrap_or_else(|| panic!("{what}: these inputs have a key"));
+            assert!(seen.insert(key), "{what}: other inputs to the device must have a key of their own");
+        }
+        assert_eq!(top(FLAGS, 1, 0x4000), top(FLAGS, 1, 0x8_0000), "a present instance address is not part of the key");
+    }
+
+    /// The layer builds triangles only; anything else is not put into a key (and so is asked of
+    /// the device every time), as are inputs whose count is not their descriptions'.
+    #[test]
+    fn inputs_a_key_does_not_take_have_none() {
+        let boxes = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                    AABBCount: 4,
+                    AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 0x1000, StrideInBytes: 24 },
+                },
+            },
+        };
+        let mut key = Vec::new();
+        let mixed = [desc(BASE), boxes];
+        assert!(!sizes_key(&mut key, &host_inputs(false, 0, 2, &mixed, 0), &mixed));
+        // Positive control: the triangles alone have one.
+        let triangles = [desc(BASE)];
+        assert!(sizes_key(&mut key, &host_inputs(false, 0, 1, &triangles, 0), &triangles));
+        let mut short = host_inputs(false, 0, 1, &triangles, 0);
+        short.NumDescs = 2;
+        assert!(!sizes_key(&mut key, &short, &triangles));
+    }
+
+    #[test]
+    fn bottom_levels_larger_than_the_key_bound_are_not_keyed() {
+        let max = (SIZES_WORDS - SIZES_HEAD) / SIZES_GEOMETRY;
+        let geometries = vec![desc(BASE); max + 1];
+        let inputs = host_inputs(false, 0, geometries.len() as u32, &geometries, 0);
+        let mut key = Vec::new();
+        assert!(!sizes_key(&mut key, &inputs, &geometries));
+        assert_eq!(key.len(), SIZES_HEAD);
+        assert!(
+            key.capacity() <= 32,
+            "oversized geometry lists must not allocate a full key"
+        );
+    }
+
+    #[test]
+    fn the_device_is_asked_once_for_the_same_inputs() {
+        let kept = RwLock::new(None);
+        let asked = Cell::new(0u32);
+        let ask = |sizes: [u64; 3]| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                sizes
+            }
+        };
+        let (a, b) = ([1u32, 2, 3], [1u32, 2, 4]);
+        let fresh = Answered::Asked { emptied: false };
+        assert_eq!(sizes_with(&kept, Some(&a), 64, false, ask([100, 200, 300])), ([100, 200, 300], fresh));
+        assert_eq!(asked.get(), 1);
+        // Other inputs: asked, and given their own sizes.
+        assert_eq!(sizes_with(&kept, Some(&b), 64, false, ask([7, 8, 9])), ([7, 8, 9], fresh));
+        assert_eq!(asked.get(), 2);
+        // The same inputs again: the sizes the device gave them, not asked again (the device
+        // would say 0 0 0 here) and not the other inputs' sizes.
+        for _ in 0..3 {
+            assert_eq!(sizes_with(&kept, Some(&a), 64, false, ask([0; 3])), ([100, 200, 300], Answered::Kept));
+            assert_eq!(sizes_with(&kept, Some(&b), 64, false, ask([0; 3])), ([7, 8, 9], Answered::Kept));
+        }
+        assert_eq!(asked.get(), 2, "kept sizes are answered without the device");
+    }
+
+    #[test]
+    fn simultaneous_cold_misses_query_without_holding_the_cache_lock() {
+        let kept = Arc::new(RwLock::new(None));
+        let entered = Arc::new(Barrier::new(2));
+        let checked = Arc::new(Barrier::new(2));
+        let probe = Arc::new(Mutex::new(()));
+        let lock_free = Arc::new(AtomicBool::new(true));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let key = Arc::new(vec![1u32, 2, 3]);
+
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let kept = Arc::clone(&kept);
+                let entered = Arc::clone(&entered);
+                let checked = Arc::clone(&checked);
+                let probe = Arc::clone(&probe);
+                let lock_free = Arc::clone(&lock_free);
+                let asked = Arc::clone(&asked);
+                let key = Arc::clone(&key);
+                let query_kept = Arc::clone(&kept);
+                std::thread::spawn(move || {
+                    sizes_with(&kept, Some(&key), 64, false, || {
+                        asked.fetch_add(1, Ordering::Relaxed);
+                        let _ = entered.wait();
+                        {
+                            let _probe = probe.lock().unwrap();
+                            if let Ok(guard) = query_kept.try_write() {
+                                drop(guard);
+                            } else {
+                                lock_free.store(false, Ordering::Relaxed);
+                            }
+                        }
+                        let _ = checked.wait();
+                        [100, 200, 300]
+                    })
+                })
+            })
+            .collect();
+
+        for thread in threads {
+            assert_eq!(
+                thread.join().expect("cache worker"),
+                ([100, 200, 300], Answered::Asked { emptied: false })
+            );
+        }
+        assert!(lock_free.load(Ordering::Relaxed), "the device query must run without the cache lock");
+        assert_eq!(asked.load(Ordering::Relaxed), 2, "both cold misses query the device");
+        let kept = kept.read().unwrap();
+        let sizes = kept.as_ref().expect("the raced misses keep their answer");
+        assert_eq!(sizes.get(&key), Some([100, 200, 300]));
+        assert_eq!(sizes.words, key.len(), "the same key is kept only once");
+    }
+
+    #[test]
+    fn a_check_asks_every_time_and_answers_with_the_devices_sizes() {
+        let kept = RwLock::new(None);
+        let key = [5u32, 6];
+        let fresh = Answered::Asked { emptied: false };
+        assert_eq!(sizes_with(&kept, Some(&key), 64, true, || [10, 20, 30]), ([10, 20, 30], fresh));
+        let asked = Cell::new(false);
+        let again = sizes_with(&kept, Some(&key), 64, true, || {
+            asked.set(true);
+            [10, 20, 30]
+        });
+        assert_eq!(again, ([10, 20, 30], Answered::Kept));
+        assert!(asked.get(), "a check asks the device also where sizes are kept");
+        // A device that sizes the same inputs otherwise is found out, and its answer is the one
+        // given, as before sizes were kept.
+        assert_eq!(sizes_with(&kept, Some(&key), 64, true, || [10, 20, 31]), ([10, 20, 31], Answered::Different));
+    }
+
+    #[test]
+    fn inputs_with_no_key_are_asked_every_time_and_not_kept() {
+        let kept = RwLock::new(None);
+        assert_eq!(sizes_with(&kept, None, 64, false, || [1, 2, 3]), ([1, 2, 3], Answered::Unkeyed));
+        assert_eq!(sizes_with(&kept, None, 64, false, || [4, 5, 6]), ([4, 5, 6], Answered::Unkeyed));
+        assert!(kept.read().unwrap().is_none(), "nothing is kept for inputs with no key");
+    }
+
+    #[test]
+    fn the_bound_empties_the_kept_sizes_and_a_longer_key_is_not_kept() {
+        let mut sizes = Sizes::default();
+        let (a, b, c) = ([1u32; 4], [2u32; 4], [3u32; 4]);
+        assert!(sizes.keep(&a, [1; 3], 10).is_none());
+        assert!(sizes.keep(&b, [2; 3], 10).is_none());
+        assert_eq!((sizes.get(&a), sizes.get(&b), sizes.words), (Some([1; 3]), Some([2; 3]), 8));
+        // Kept again: no more dwords, nothing emptied.
+        assert!(sizes.keep(&a, [1; 3], 10).is_none());
+        assert_eq!(sizes.words, 8);
+        // A third key of 4 dwords does not fit in 10: the others go (handed back), it stays.
+        let emptied = sizes.keep(&c, [3; 3], 10).expect("the bound empties the ones kept");
+        assert_eq!((emptied.get(&a), emptied.get(&b), emptied.get(&c)), (Some([1; 3]), Some([2; 3]), None));
+        assert_eq!((sizes.get(&a), sizes.get(&b), sizes.get(&c), sizes.words), (None, None, Some([3; 3]), 4));
+        // A key longer than the bound is not kept, and empties nothing.
+        let long = [9u32; 11];
+        assert!(sizes.keep(&long, [9; 3], 10).is_none());
+        assert_eq!((sizes.get(&long), sizes.get(&c), sizes.words), (None, Some([3; 3]), 4));
+        // Through `sizes_with`, the emptying is reported and the new sizes are kept.
+        let kept = RwLock::new(Some(sizes));
+        assert_eq!(sizes_with(&kept, Some(&a), 10, false, || [1; 3]), ([1; 3], Answered::Asked { emptied: false }));
+        assert_eq!(sizes_with(&kept, Some(&b), 10, false, || [2; 3]), ([2; 3], Answered::Asked { emptied: true }));
+        assert_eq!(sizes_with(&kept, Some(&b), 10, false, || [0; 3]), ([2; 3], Answered::Kept));
+        assert_eq!(sizes_with(&kept, Some(&c), 10, false, || [5; 3]), ([5; 3], Answered::Asked { emptied: false }));
+    }
+
+    /// `LARP_RT_SIZES_CACHE` is opt-in: unset, empty, an off word or an unknown value keeps the
+    /// sizes unkept; only an on word keeps them.
+    #[test]
+    fn the_sizes_cache_switch_is_off_unless_an_on_word() {
+        use std::ffi::OsStr;
+        let on = |value: Option<&str>| sizes_cache_value(value.map(OsStr::new));
+        for off in [None, Some(""), Some("  "), Some("\"\""), Some("0"), Some("off"), Some("No"), Some("maybe")] {
+            assert!(!on(off), "{off:?} must leave the sizes cache off");
+        }
+        for word in ["1", " 1 ", "on", "ON", "true", "yes", "\"1\""] {
+            assert!(on(Some(word)), "{word:?} must turn the sizes cache on");
+        }
+    }
+
+    /// With the switch off every ask is the device's, as before sizes were kept: nothing is
+    /// looked up and nothing kept. On, the same inputs are kept (positive control).
+    #[test]
+    fn with_the_switch_off_the_device_is_asked_every_time_and_nothing_is_kept() {
+        let descs = [desc(BASE)];
+        let inputs = host_inputs(false, 0, 1, &descs, 0);
+        let kept = RwLock::new(None);
+        let asked = Cell::new(0u32);
+        let ask = |sizes: [u64; 3]| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                sizes
+            }
+        };
+        assert_eq!(sizes_kept_or_asked(&kept, false, &inputs, &descs, ask([1, 2, 3])), [1, 2, 3]);
+        assert_eq!(sizes_kept_or_asked(&kept, false, &inputs, &descs, ask([4, 5, 6])), [4, 5, 6]);
+        assert_eq!(asked.get(), 2, "off: the device is asked at every ask");
+        assert!(kept.read().unwrap().is_none(), "off: no sizes are kept");
+
+        assert_eq!(sizes_kept_or_asked(&kept, true, &inputs, &descs, ask([7, 8, 9])), [7, 8, 9]);
+        let again = sizes_kept_or_asked(&kept, true, &inputs, &descs, ask([7, 8, 9]));
+        assert_eq!(again, [7, 8, 9]);
+        // Diagnostics builds ask every time, also where sizes are kept.
+        assert_eq!(asked.get(), if cfg!(feature = "diagnostics") { 4 } else { 3 }, "on: kept sizes answer a repeat");
+        let guard = kept.read().unwrap();
+        let sizes = guard.as_ref().expect("on: the sizes are kept");
+        assert_eq!(sizes.by_key.len(), 1, "on: one key for the same inputs");
+    }
+
+    /// A device on the default adapter that builds ray-tracing structures; without one, `None`
+    /// and why is said.
+    fn structures_device() -> Option<ID3D12Device5> {
+        use windows::core::Interface;
+
+        let mut created: Option<ID3D12Device> = None;
+        // SAFETY: plain creation of a device on the default adapter.
+        let made = unsafe {
+            D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut created)
+        };
+        let device = match (made, created) {
+            (Ok(()), Some(device)) => device,
+            (made, _) => {
+                eprintln!("skipped: no D3D12 device to ask sizes of: {made:?}");
+                return None;
+            }
+        };
+        let tier = crate::host::raytracing_tier(&device).unwrap_or(0);
+        let device = device.cast::<ID3D12Device5>().ok().filter(|_| tier >= D3D12_RAYTRACING_TIER_1_0.0);
+        if device.is_none() {
+            eprintln!("skipped: the device builds no ray-tracing structures (tier {tier})");
+        }
+        device
+    }
+
+    /// The device's own answer for `inputs`, as [`super::host_sizes`] asks it.
+    fn device_sizes(
+        device: &ID3D12Device5,
+        inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    ) -> [u64; 3] {
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
+        [info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes]
+    }
+
+    /// What keeping sizes rests on, asked of the device this runs on: the same inputs are sized
+    /// the same at every ask, whatever addresses they hold. Skipped without a device that
+    /// builds structures.
+    #[test]
+    fn the_device_sizes_the_same_inputs_the_same_whatever_their_addresses() {
+        let Some(device) = structures_device() else { return };
+        let ask = |inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS| device_sizes(&device, inputs);
+        let moved = |t: Triangles| Triangles {
+            transform: t.transform * 0x10,
+            index_buffer: t.index_buffer * 0x10,
+            vertex_buffer: t.vertex_buffer * 0x10,
+            ..t
+        };
+        let plain = Triangles { transform: 0, ..BASE };
+        let unindexed =
+            Triangles { index_format: DXGI_FORMAT_UNKNOWN, indices: 0, index_buffer: 0, vertices: 300, ..BASE };
+        for flags in [0x00, 0x01, 0x03, 0x04, 0x08, 0x15] {
+            for geometries in [vec![BASE], vec![plain], vec![unindexed], vec![BASE, plain, unindexed]] {
+                let here: Vec<_> = geometries.iter().copied().map(desc).collect();
+                let there: Vec<_> = geometries.iter().copied().map(moved).map(desc).collect();
+                let inputs = host_inputs(false, flags, here.len() as u32, &here, 0);
+                let others = host_inputs(false, flags, there.len() as u32, &there, 0);
+                let (mut key, mut other) = (Vec::new(), Vec::new());
+                assert!(sizes_key(&mut key, &inputs, &here) && sizes_key(&mut other, &others, &there));
+                assert_eq!(key, other);
+                let first = ask(&inputs);
+                assert!(first[0] > 0, "the device sizes these inputs: {first:?}");
+                assert_eq!(ask(&inputs), first, "asked again, flags {flags:#x}");
+                assert_eq!(ask(&others), first, "other addresses, flags {flags:#x}");
+            }
+            for count in [0, 1, 1000] {
+                let (inputs, others) =
+                    (host_inputs(true, flags, count, &[], 0x4000), host_inputs(true, flags, count, &[], 0x8_0000));
+                let first = ask(&inputs);
+                assert_eq!(ask(&inputs), first, "a top level asked again, flags {flags:#x}");
+                assert_eq!(ask(&others), first, "a top level at another address, flags {flags:#x}");
+            }
+        }
+    }
+
+    /// What one ask costs on the device this runs on, with the sizes kept and not, where no
+    /// inputs repeat and where all do. Three ways, by the structure asked about (the key and the
+    /// device's own walk both grow with a bottom level's geometries) and by the threads asking
+    /// at once (the kept sizes are behind one lock):
+    /// - the device alone: [`sizes_kept_or_asked`] with the switch off, as before sizes were kept;
+    /// - on, no inputs repeat: every ask makes its key, finds nothing, asks the device and keeps
+    ///   the answer (and the bound empties the kept ones as often as it comes to);
+    /// - on, all inputs repeat: every ask makes its key and is answered with the sizes kept.
+    ///
+    /// Prints nanoseconds an ask, the median of the rounds with the three taken in turn, and the
+    /// share of asks that must repeat for the kept sizes to cost no more than the device alone.
+    /// The figures are the result. Asserted is only what they stand on: which asks reached the
+    /// device, and that all three answer with the device's sizes. The asks are a loop's, not the
+    /// title's: how many of a route's asks repeat, and of what structures, is not found here, and
+    /// the threads ask back to back, so theirs are figures of the lock at its most contended and
+    /// of a device with nothing else to do.
+    ///
+    /// `cargo test --release -p larp-gpu --lib rt::host_sizes_tests::figures_of_an_ask_with_the_sizes_kept_and_not -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires a D3D12 device that builds ray-tracing structures; prints figures, to be run optimised"]
+    fn figures_of_an_ask_with_the_sizes_kept_and_not() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Way {
+            Device,
+            NoneRepeat,
+            AllRepeat,
+        }
+        const WAYS: [Way; 3] = [Way::Device, Way::NoneRepeat, Way::AllRepeat];
+        const ROUNDS: usize = 9;
+        const FLAGS: u32 = 0x14;
+        /// The one inputs [`Way::AllRepeat`] asks about; the others' are all greater.
+        const REPEATED: u32 = 1;
+
+        if cfg!(feature = "diagnostics") {
+            eprintln!("skipped: a diagnostics build asks the device at every ask, kept or not");
+            return;
+        }
+        let Some(device) = structures_device() else { return };
+        let most_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) as u32;
+        let fold = |sizes: [u64; 3]| sizes[0] ^ sizes[1].rotate_left(21) ^ sizes[2].rotate_left(42);
+
+        // One thread's asks: `asks` of them timed, after one that is not (it makes the thread's
+        // key, and keeps the repeated inputs' sizes). `geometries` 0 is a top level. The inputs
+        // of ask `i` are number `first + i` of this thread's, each asked about once in a run
+        // but by `Way::Device` and `Way::NoneRepeat` alike. Returns the time taken, the timed
+        // asks that reached the device and the sum of the timed answers.
+        let asks_of = |way: Way,
+                       kept: &RwLock<Option<Sizes>>,
+                       geometries: usize,
+                       thread: u32,
+                       first: u32,
+                       asks: u32,
+                       start: &Barrier| {
+            let mut descs = vec![desc(BASE); geometries];
+            let asked = Cell::new(0u32);
+            let mut ask = |i: u32| {
+                let number = if way == Way::AllRepeat { REPEATED } else { 2 + (first + i) * most_threads + thread };
+                let inputs = if geometries == 0 {
+                    host_inputs(true, FLAGS, number, &[], 0x4000)
+                } else {
+                    descs[0] = desc(Triangles { vertices: number, ..BASE });
+                    host_inputs(false, FLAGS, descs.len() as u32, &descs, 0)
+                };
+                sizes_kept_or_asked(kept, way != Way::Device, &inputs, &descs, || {
+                    asked.set(asked.get() + 1);
+                    device_sizes(&device, &inputs)
+                })
+            };
+            let warmed = ask(0);
+            start.wait();
+            let before = asked.get();
+            let began = Instant::now();
+            let mut sum = 0u64;
+            for i in 1..=asks {
+                sum = sum.wrapping_add(fold(ask(i)));
+            }
+            let took = began.elapsed();
+            if way == Way::AllRepeat {
+                assert_eq!(sum, fold(warmed).wrapping_mul(u64::from(asks)), "a repeat's sizes are the first ask's");
+            }
+            (took, asked.get() - before, black_box(sum))
+        };
+
+        let mut first = 0u32;
+        for threads in [1, most_threads] {
+            println!(
+                "\nns an ask, {threads} thread(s) asking at once (median of {ROUNDS} rounds); \
+                 against the device alone in brackets"
+            );
+            println!(
+                "{:<24}{:>10}{:>24}{:>24}{:>26}",
+                "structure", "device", "on, none repeat", "on, all repeat", "repeats to break even"
+            );
+            for geometries in [0usize, 1, 4, 16, 64, 256, 1024, 8192] {
+                let asks = (8192 / geometries.max(1) as u32).clamp(32, 2048);
+                // (kept apart: the bound emptying the first must not take the second's one key)
+                let (fresh, repeated) = (RwLock::new(None), RwLock::new(None));
+                let mut ns = [Vec::new(), Vec::new(), Vec::new()];
+                for round in 0..ROUNDS {
+                    let mut sums = [Vec::new(), Vec::new(), Vec::new()];
+                    for turn in 0..WAYS.len() {
+                        let w = (round + turn) % WAYS.len();
+                        let way = WAYS[w];
+                        let kept = if way == Way::AllRepeat { &repeated } else { &fresh };
+                        let start = Barrier::new(threads as usize);
+                        let done: Vec<(Duration, u32, u64)> = std::thread::scope(|scope| {
+                            let asking: Vec<_> = (0..threads)
+                                .map(|thread| {
+                                    let (asks_of, start) = (&asks_of, &start);
+                                    scope.spawn(move || asks_of(way, kept, geometries, thread, first, asks, start))
+                                })
+                                .collect();
+                            asking.into_iter().map(|t| t.join().expect("an asking thread")).collect()
+                        });
+                        let reached = if way == Way::AllRepeat { 0 } else { asks };
+                        for (_, asked, _) in &done {
+                            assert_eq!(*asked, reached, "timed asks that reached the device, {geometries} geometries");
+                        }
+                        let took: Duration = done.iter().map(|d| d.0).sum();
+                        ns[w].push(took.as_nanos() as f64 / f64::from(asks * threads));
+                        sums[w] = done.iter().map(|d| d.2).collect();
+                    }
+                    assert_eq!(sums[0], sums[1], "asked and kept, the sizes are the device's, {geometries} geometries");
+                    first += asks + 1;
+                }
+                let median = |v: &mut Vec<f64>| {
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                };
+                let [alone, none, all] = ns.each_mut().map(median);
+                let (dearer, cheaper) = (none - alone, alone - all);
+                let even = match (dearer > 0.0, cheaper > 0.0) {
+                    (false, _) => "any share".to_owned(),
+                    (true, false) => "never".to_owned(),
+                    (true, true) => format!("{:.1}%", 100.0 * dearer / (dearer + cheaper)),
+                };
+                let against = |ns: f64| format!("{ns:.0} ({:+.1}%)", 100.0 * (ns - alone) / alone);
+                let structure = match geometries {
+                    0 => "top level".to_owned(),
+                    1 => "bottom, 1 geometry".to_owned(),
+                    n => format!("bottom, {n} geometries"),
+                };
+                println!("{structure:<24}{alone:>10.0}{:>24}{:>24}{even:>26}", against(none), against(all));
+            }
+        }
+    }
+}
+
 /// In place of the DLL's `GetRaytracingAccelerationStructurePrebuildInfo(inputs, stream,
 /// info)`: the sizes (result, scratch, update scratch) the title is told for a structure of the
 /// 24-byte D3D12 inputs at `inputs` (descriptions as the build's, [`header`] and [`describe`]),
@@ -3493,9 +4333,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags & !0x20, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = host_sizes(&ready.device, &inputs, &geometries);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -7211,6 +8049,20 @@ pub(crate) fn report(frames: f64) {
             if zero.is_empty() { "none".to_owned() } else { zero.join(", ") },
             per(C_PREBUILD_CONSOLE),
             per(C_PREBUILD_STREAM),
+        );
+        let sized: Vec<u64> = SIZED.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
+        tracing::debug!(
+            "  host ray tracing, the host's sizes of a structure's inputs (the title's prebuilds and each build's \
+             own) per frame: the sizes kept for the same inputs {:.2} (not asked of the device outside this build, \
+             which asks every time and compares), asked and kept {:.2}, asked for inputs with no key {:.2}; kept \
+             sizes that were not the device's {} (must be 0); the kept ones emptied at their bound {} times; \
+             LARP_RT_SIZES_CACHE {}",
+            sized[SIZED_KEPT] as f64 / frames,
+            sized[SIZED_ASKED] as f64 / frames,
+            sized[SIZED_UNKEYED] as f64 / frames,
+            sized[SIZED_DIFFERENT],
+            sized[SIZED_EMPTIED],
+            if sizes_cache_on() { "on" } else { "off (none kept or counted: every ask is the device's)" },
         );
     }
     {

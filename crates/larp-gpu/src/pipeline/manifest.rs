@@ -486,6 +486,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // Background upload heap/arena pre-creation and single-maker coalescing
     // (`ahead`): changes when upload memory is created, never pipeline descriptions.
     "LARP_UPLOAD_AHEAD",
+    // Whether ray tracing keeps the device's structure sizes by their inputs (`rt`
+    // `host_sizes`): the same sizes either way, asked of the device once or at every ask; no
+    // pipeline's description or translation follows from it, so an A/B keeps the manifest.
+    "LARP_RT_SIZES_CACHE",
     // The title's clzero loops run as stores of ours (`larp_loader::zeroloops`):
     // CPU code only, never a pipeline's description or shader code.
     "LARP_ZERO_LOOPS",
