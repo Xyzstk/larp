@@ -22,6 +22,8 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod conflicts;
+
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -310,6 +312,33 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Whether version folder version of container folder dir has a
+/// readable manifest naming that container.
+fn names_this(dir: &Path, version: &Path) -> bool {
+    let Some(name) = std::fs::read(version.join(MANIFEST))
+        .ok()
+        .and_then(|b| parse_manifest(&b))
+        .map(|mut n| n.swap_remove(0))
+    else {
+        return false;
+    };
+    let expected = container_dir(Path::new(""), &name);
+    dir.file_name()
+        .zip(expected.file_name())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// A count written before the manifest detects a cut at a string boundary.
+fn blob_count_matches(io: &SaveIo, path: &Path, count: usize) -> std::io::Result<bool> {
+    let Ok(count) = u32::try_from(count) else { return Ok(false) };
+    match io.retry(|| std::fs::read(path.join(BLOB_COUNT))) {
+        Ok(bytes) => Ok(bytes == count.to_le_bytes()),
+        // Older versions predate the count.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
 fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
@@ -340,11 +369,8 @@ fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
         // A manifest cut at a string boundary parses with fewer blob names
         // whose files are here; the count, written before it, tells. None:
         // a version written before the count.
-        match io.retry(|| std::fs::read(path.join(BLOB_COUNT))) {
-            Ok(count) if count == (blob_names.len() as u32).to_le_bytes() => {}
-            Ok(_) => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if !blob_count_matches(io, &path, blob_names.len())? {
+            continue;
         }
         let expected = container_dir(Path::new(""), &name);
         if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
@@ -365,7 +391,13 @@ fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
             continue;
         }
         for old in &committed[i + 1..] {
-            let _ = io.remove(&dir.join(format!("v{old}")));
+            let old = dir.join(format!("v{old}"));
+            if names_this(dir, &old) {
+                let _ = io.remove(&old);
+            } else {
+                // Only an empty folder goes: what a held one left behind.
+                let _ = std::fs::remove_dir(&old);
+            }
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs }));
     }
@@ -782,9 +814,11 @@ impl Provider {
         let io = SaveIo::default();
         io.retry(|| std::fs::create_dir_all(&root)).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
+        conflicts::opened(saves); // apply last-run choices before anything is read
         if let Err(e) = containers(&io, &root, None) {
             tracing::warn!(root = %root.display(), %e, "game save: some containers could not be scanned during provider open");
         }
+        conflicts::scanned(&root);
         Ok(Provider { root })
     }
 
@@ -843,6 +877,7 @@ impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
+        conflicts::touched(&self.dir); // the title's copy is now in memory
         let io = SaveIo::default();
         let current = match current(&io, &self.dir) {
             Ok(v) => v,
@@ -1531,6 +1566,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
+    conflicts::touched(&c.dir); // a choice for it now waits for the next start
     let io = SaveIo::default();
     let version = current_named(&io, &c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?

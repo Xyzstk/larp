@@ -267,14 +267,63 @@ pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
-/// Schedules the top panel for the next present with a completed picture.
-pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+/// The notices at the top, each under its own name, in the order they came:
+/// drawn as one panel, one under the other with a line between them, so
+/// that two notices do not take turns there.
+static NOTICES: Mutex<Vec<(&'static str, Panel)>> = Mutex::new(Vec::new());
+
+/// The name [`show_at_top`] and [`hide_top`] use.
+const TOP: &str = "top";
+
+/// Shows `panel` at the top under `name` from the next present on, in place
+/// of the one shown under that name, beside the other names' notices.
+pub fn show_notice(name: &'static str, panel: Panel) {
+    let mut notices = NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+    match notices.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, shown)) if *shown == panel => return,
+        Some((_, shown)) => *shown = panel,
+        None => notices.push((name, panel)),
+    }
+    stack(&notices);
 }
 
-/// Shows no panel at the top from the next present on.
+/// Takes the notice under `name` away from the top from the next present on.
+pub fn hide_notice(name: &'static str) {
+    let mut notices = NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+    let before = notices.len();
+    notices.retain(|(n, _)| *n != name);
+    if notices.len() != before {
+        stack(&notices);
+    }
+}
+
+/// Puts the notices at the top as one panel (with [`NOTICES`] held, so that
+/// the panel shown is the last list's).
+fn stack(notices: &[(&'static str, Panel)]) {
+    let Some(columns) = notices.iter().map(|(_, p)| p.columns).max() else {
+        take_away(Place::Top);
+        return;
+    };
+    let mut rows = Vec::new();
+    for (i, (_, panel)) in notices.iter().enumerate() {
+        if i > 0 {
+            rows.push(Row { band: Band::Rule, spans: Vec::new() });
+        }
+        rows.extend(panel.rows.iter().cloned());
+    }
+    put(Place::Top, Panel { columns, rows });
+}
+
+/// Shows `panel` in the middle of the top from the next present on, in
+/// place of the one shown there by this function, above or below the
+/// notices of [`show_notice`].
+pub(crate) fn show_at_top(panel: Panel) {
+    show_notice(TOP, panel);
+}
+
+/// Takes the panel of [`show_at_top`] away from the next present on.
 pub(crate) fn hide_top() {
-    take_away(Place::Top);
+    hide_notice(TOP);
 }
 
 /// How long a note stays on the screen.
@@ -3335,5 +3384,46 @@ mod tests {
         if cfg!(windows) {
             assert_ne!(ru_ascii.pixels, bmp_ascii.pixels);
         }
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    fn notice(text: &str, columns: u16) -> Panel {
+        Panel { columns, rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text: text.into(), tone: Tone::Text }] }] }
+    }
+
+    fn top_texts() -> Option<(u16, Vec<String>)> {
+        let slot = &SLOTS[Place::Top as usize];
+        if slot.epoch.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let shown = slot.panel.lock().unwrap();
+        let shown = shown.as_ref().unwrap();
+        let panel = match &*shown.content {
+            Content::Panel(panel) => panel.clone(),
+            Content::Painted(_) | Content::Small(_) => panic!("a painted picture at the top"),
+        };
+        let texts = panel.rows.iter().map(|r| match r.band {
+            Band::Rule => "-".to_string(),
+            _ => r.spans.iter().map(|s| s.text.as_str()).collect(),
+        });
+        Some((panel.columns, texts.collect()))
+    }
+
+    #[test]
+    fn notices_at_the_top_stand_in_a_list() {
+        show_at_top(notice("pipelines 1", 50));
+        show_notice("saves", notice("saves", 70));
+        assert_eq!(top_texts(), Some((70, vec!["pipelines 1".into(), "-".into(), "saves".into()])));
+        // An update keeps its place; hiding one leaves the other.
+        show_at_top(notice("pipelines 2", 50));
+        assert_eq!(top_texts(), Some((70, vec!["pipelines 2".into(), "-".into(), "saves".into()])));
+        hide_top();
+        assert_eq!(top_texts(), Some((70, vec!["saves".into()])));
+        hide_notice("saves");
+        assert_eq!(top_texts(), None);
     }
 }

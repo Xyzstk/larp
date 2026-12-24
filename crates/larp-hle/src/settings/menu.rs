@@ -14,6 +14,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 use crate::modules::gameinput::mouse;
 
 use super::{Pick, QUEUED, State, file, save, share, state};
+use crate::modules::xgamesave::conflicts::{self, Choice, Chosen, Conflict};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -109,6 +110,14 @@ const PAGE_COUNT: usize = 3;
 const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
+/// The page after the settings' pages: save slots holding more than one
+/// version (`crate::modules::xgamesave::conflicts`), there only while some do.
+const SAVES: usize = PAGE_COUNT;
+
+/// Pages shown: the settings' pages, and Saves when there are conflicts.
+fn page_count() -> usize {
+    PAGE_COUNT + usize::from(!conflicts::list().is_empty())
+}
 
 /// Look sensitivity multiplier presets offered in `F10 -> Controls`.
 const SENS_STEPS: &[f32] = &[
@@ -165,8 +174,8 @@ pub(super) struct Menu {
     playtime: Option<crate::playtime::Minutes>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; PAGE_COUNT],
-    top: [usize; PAGE_COUNT],
+    cursor: [usize; PAGE_COUNT + 1],
+    top: [usize; PAGE_COUNT + 1],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
     edit: Option<usize>,
@@ -689,6 +698,10 @@ fn act_on(s: &mut State, act: u32) {
         act_on_controls(s, act);
         return;
     }
+    if page == SAVES {
+        act_on_saves(s, act);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -728,9 +741,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = (page + page_count() - 1) % page_count();
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGE_COUNT;
+        s.menu.page = (page + 1) % page_count();
     } else if act & CONFIRM != 0 && !special(o) {
         match s.opts[o].fixed() {
             Some(fixed) => {
@@ -979,9 +992,9 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[TAB_CONTROLS] = (at + 1) % rows.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (TAB_CONTROLS + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = (TAB_CONTROLS + page_count() - 1) % page_count();
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (TAB_CONTROLS + 1) % PAGE_COUNT;
+        s.menu.page = (TAB_CONTROLS + 1) % page_count();
     } else if act & CONFIRM != 0 {
         match cur {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
@@ -1001,6 +1014,71 @@ fn act_on_controls(s: &mut State, act: u32) {
                 s.menu.edit = Some(control_current_edit_idx(cur));
             }
         }
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    keep_cursor_in_view(s);
+}
+
+/// What a conflict's row can be set to: no choice yet, then its choices.
+pub(super) fn saves_options(c: &Conflict) -> Vec<Option<Choice>> {
+    std::iter::once(None).chain(c.choices().into_iter().map(Some)).collect()
+}
+
+pub(super) fn choice_text(choice: Option<Choice>) -> String {
+    match choice {
+        None => larp_core::i18n::text("menu.saves.later").to_owned(),
+        Some(Choice::Keep(n)) => larp_core::i18n::format("menu.saves.keep", &[&n]),
+        Some(Choice::Use(n)) => larp_core::i18n::format("menu.saves.use", &[&n]),
+    }
+}
+
+/// Makes `choice` for conflict `at` of `conflicts::list()` (`c`): the
+/// menu's note says what became of it, and it is printed.
+pub(super) fn choose_save(s: &mut State, at: usize, c: &Conflict, choice: Option<Choice>) {
+    let note = match conflicts::choose(at, choice) {
+        Ok(Chosen::Now(n)) => larp_core::i18n::format("menu.saves.effect.done", &[&n]),
+        Ok(Chosen::NextStart(path)) => larp_core::i18n::format("menu.saves.written", &[&path.display()]),
+        Ok(Chosen::Partly { kept, why }) => larp_core::i18n::format("menu.saves.partly", &[&kept, &why]),
+        Err(why) => larp_core::i18n::format("menu.saves.not_written", &[&why]),
+    };
+    println!("settings       menu: save slot {} -> {}; {note}", c.label(), choice_text(choice));
+    s.menu.note = Some(note);
+}
+
+/// The Saves page's share of `act_on`.
+fn act_on_saves(s: &mut State, act: u32) {
+    let list = conflicts::list();
+    let at = s.menu.cursor[SAVES].min(list.len().saturating_sub(1));
+    let Some(c) = list.get(at) else { return };
+    s.menu.note = None;
+    let options = saves_options(c);
+    if let Some(e) = s.menu.edit {
+        let n = options.len();
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            choose_save(s, at, c, options[e.min(n - 1)]);
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+    let pages = page_count();
+    if act & UP != 0 {
+        s.menu.cursor[SAVES] = (at + list.len() - 1) % list.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[SAVES] = (at + 1) % list.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (SAVES + pages - 1) % pages;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (SAVES + 1) % pages;
+    } else if act & CONFIRM != 0 && c.done.is_none() {
+        s.menu.edit = Some(options.iter().position(|o| *o == c.choice).unwrap_or(0));
     } else if act & BACK != 0 {
         close(s);
         return;
@@ -1267,7 +1345,10 @@ const PAGE_NAMES: [&str; 3] = [
 
 fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = PAGE_NAMES.map(larp_core::i18n::text);
+    let mut page_names = PAGE_NAMES.map(larp_core::i18n::text).to_vec();
+    if page_count() > SAVES {
+        page_names.push(larp_core::i18n::text("menu.page.saves"));
+    }
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
@@ -1570,6 +1651,10 @@ fn show_classic(s: &State) {
         show_controls(s);
         return;
     }
+    if page == SAVES {
+        show_saves(s);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
@@ -1724,6 +1809,125 @@ mod page_name_tests {
             );
         }
     }
+}
+
+/// One line on each version of a conflict: its state, size and date.
+pub(super) fn versions_text(c: &Conflict) -> String {
+    use larp_core::i18n::{format, text};
+    c.versions
+        .iter()
+        .map(|v| {
+            let state = if Some(v.number) == c.in_use {
+                text("menu.saves.state.in_use").to_owned()
+            } else {
+                match &v.owner {
+                    None => text("menu.saves.state.unreadable").to_owned(),
+                    Some(_) if !v.complete => text("menu.saves.state.incomplete").to_owned(),
+                    Some(o) if Some(o) == c.slot.as_ref() => text("menu.saves.state.this_slot").to_owned(),
+                    Some(o) => format("menu.saves.state.other", &[o]),
+                }
+            };
+            let size = format!("{} KB", v.bytes.div_ceil(1024));
+            let date = v.modified.map(conflicts::local_time).unwrap_or_default();
+            let line = format("menu.saves.version", &[&v.number, &state, &size, &date]);
+            // No date (a version folder with no files): no empty field after the size.
+            if date.is_empty() { line.trim_end().trim_end_matches(',').to_owned() } else { line }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// What `choice` does for `c`: at once if the title has not read or written
+/// the slot in this run, else at the next start.
+pub(super) fn effect_text(c: &Conflict, choice: Option<Choice>) -> String {
+    use larp_core::i18n::{format, text};
+    match (choice, c.done, c.in_game) {
+        (_, Some(n), _) => format("menu.saves.effect.done", &[&n]),
+        (None, ..) => text("menu.saves.effect.later").to_owned(),
+        (Some(Choice::Keep(n)), _, true) => format("menu.saves.effect.keep", &[&n]),
+        (Some(Choice::Use(n)), _, true) => format("menu.saves.effect.use", &[&n]),
+        (Some(Choice::Keep(n)), _, false) => format("menu.saves.effect.keep_now", &[&n]),
+        (Some(Choice::Use(n)), _, false) => format("menu.saves.effect.use_now", &[&n]),
+    }
+}
+
+/// Under the effect: when the slot's choice takes effect, and why.
+pub(super) fn caveat_text(c: Option<&Conflict>) -> String {
+    match c {
+        Some(c) if c.done.is_some() => String::new(),
+        Some(c) if !c.in_game => larp_core::i18n::text("menu.saves.caveat_now").to_owned(),
+        _ => larp_core::i18n::text("menu.saves.caveat").to_owned(),
+    }
+}
+
+/// The Saves page: a row a slot with more than one version, the choice made
+/// for it, and under the list the versions of the slot the cursor is on.
+fn show_saves(s: &State) {
+    let list = conflicts::list();
+    let at = s.menu.cursor[SAVES].min(list.len().saturating_sub(1));
+    let top = s.menu.top[SAVES];
+    let width = (COLUMNS - 2) as usize;
+    let mut rows = vec![title_row(SAVES)];
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, larp_core::i18n::text("menu.page_about.saves"), Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    for slot in 0..VISIBLE {
+        let Some(c) = list.get(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = top + slot == at;
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let mut spans = vec![span(LABEL_AT, c.label(), label_tone)];
+        match s.menu.edit.filter(|_| selected) {
+            Some(e) => {
+                let options = saves_options(c);
+                let shown = options[e.min(options.len() - 1)];
+                spans.push(span(VALUE_AT, format!("< {} >", choice_text(shown)), Tone::Value));
+            }
+            None => spans.push(span(VALUE_AT, choice_text(c.choice), Tone::Value)),
+        }
+        if c.done.is_some() {
+            spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now));
+        } else if c.choice.is_some() {
+            spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.start"), Tone::Later));
+        }
+        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+    }
+    rows.push(rule());
+    let selected = list.get(at);
+    let mut details = selected.map_or_else(Vec::new, |c| wrap(&versions_text(c), width));
+    details.resize(ABOUT_ROWS, String::new());
+    for line in details.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let shown = selected.and_then(|c| match s.menu.edit {
+        Some(e) => {
+            let options = saves_options(c);
+            options[e.min(options.len() - 1)]
+        }
+        None => c.choice,
+    });
+    let mut effect = selected.map_or_else(Vec::new, |c| wrap(&effect_text(c, shown), width));
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    }
+    let line = s.menu.note.clone().unwrap_or_else(|| caveat_text(selected));
+    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    rows.push(rule());
+    let hints = if s.menu.edit.is_some() {
+        larp_core::i18n::text("menu.hints.edit")
+    } else {
+        larp_core::i18n::text("menu.hints.browse")
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
 }
 
 #[cfg(test)]
@@ -1970,6 +2174,59 @@ mod dialog_cap_tests {
     }
 }
 
+#[cfg(test)]
+mod saves_tests {
+    use super::*;
+    use crate::modules::xgamesave::conflicts::Candidate;
+
+    fn version(number: u64, owner: Option<&str>, complete: bool) -> Candidate {
+        Candidate { number, owner: owner.map(str::to_owned), complete, bytes: 2048, modified: None }
+    }
+
+    /// A slot whose v1 is in use, beside versions that cannot be read (v2,
+    /// v3), one with parts missing (v4) and one of another slot (v5).
+    fn slot(in_use: Option<u64>) -> Conflict {
+        Conflict {
+            slot: Some("SARC0000".into()),
+            folder: "SARC0000~0123456789abcdef".into(),
+            dir: std::path::PathBuf::from("SARC0000~0123456789abcdef"),
+            in_use,
+            versions: vec![
+                version(5, Some("SARC0015"), true),
+                version(4, Some("SARC0000"), false),
+                version(3, None, false),
+                version(2, None, false),
+                version(1, Some("SARC0000"), true),
+            ],
+            choice: None,
+            done: None,
+            in_game: false,
+        }
+    }
+
+    #[test]
+    fn unreadable_versions_are_shown_as_such_and_not_offered() {
+        let c = slot(Some(1));
+        assert_eq!(
+            versions_text(&c),
+            "v5 names SARC0015, 2 KB; v4 parts missing, 2 KB; v3 unreadable, 2 KB; v2 unreadable, 2 KB; v1 in use, 2 KB"
+        );
+        // Decide later, keep v1, or use the other slot's complete v5: never v2, v3 or v4.
+        let options = saves_options(&c);
+        assert_eq!(options, [None, Some(Choice::Keep(1)), Some(Choice::Use(5))]);
+        let texts: Vec<_> = options.into_iter().map(choice_text).collect();
+        assert_eq!(texts, ["decide later", "keep v1", "use v5"]);
+    }
+
+    #[test]
+    fn a_slot_with_nothing_readable_offers_only_to_decide_later() {
+        let mut c = slot(None);
+        c.versions.retain(|v| v.owner.is_none());
+        assert_eq!(versions_text(&c), "v3 unreadable, 2 KB; v2 unreadable, 2 KB");
+        assert_eq!(saves_options(&c), [None]);
+        assert_eq!(effect_text(&c, None), "Nothing changes; the slot is offered again at the next start.");
+    }
+}
 
 #[cfg(test)]
 mod batch_tests {
