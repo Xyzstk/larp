@@ -29,18 +29,21 @@ use windows::core::s;
 /// pipelines bound, and rest draws ([`line`]).
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// A mesh pipeline was bound on a host list.
-pub(crate) fn note_mesh_bind() {
-    COUNTS[0].fetch_add(1, Ordering::Relaxed);
+/// A mesh pipeline was bound on a host list while the diagnostic mode is enabled.
+pub(crate) fn note_mesh_bind(mode: Mode) {
+    note_mesh_bind_count(mode, &COUNTS);
 }
 
 /// Logs per-frame mesh and rest bind counts alongside the frame-rate line.
 pub(crate) fn line(frames: f64) {
-    let [mesh, rests, draws] = [0, 1, 2].map(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    if mode() != Mode::Off && mesh + rests > 0.0 {
+    let mode = mode();
+    let Some([mesh, rests, draws]) = drain_counts(mode, &COUNTS) else {
+        return;
+    };
+    let [mesh, rests, draws] = [mesh, rests, draws].map(|count| count as f64 / frames);
+    if mesh + rests > 0.0 {
         tracing::info!(
-            "mesh pipelines per frame (LARP_MESH_REST={:?}): {mesh:.1} bound, {rests:.1} rest pipelines bound ({draws:.1} with a draw)",
-            mode()
+            "mesh pipelines per frame (LARP_MESH_REST={mode:?}): {mesh:.1} bound, {rests:.1} rest pipelines bound ({draws:.1} with a draw)"
         );
     }
 }
@@ -70,6 +73,19 @@ pub(crate) fn mode() -> Mode {
         }
         mode
     })
+}
+
+fn note_mesh_bind_count(mode: Mode, counts: &[AtomicU64; 3]) {
+    if mode != Mode::Off {
+        counts[0].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn drain_counts(mode: Mode, counts: &[AtomicU64; 3]) -> Option<[u64; 3]> {
+    if mode == Mode::Off {
+        return None;
+    }
+    Some([0, 1, 2].map(|index| counts[index].swap(0, Ordering::Relaxed)))
 }
 
 /// A vertex shader alone, with an empty root signature; its one point is
@@ -213,4 +229,37 @@ pub(crate) fn fence(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; a UAV barrier naming no resource.
     unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::*;
+
+    #[test]
+    fn off_mode_skips_mesh_bind_increment_and_frame_drain() {
+        let counts = [
+            AtomicU64::new(7),
+            AtomicU64::new(11),
+            AtomicU64::new(13),
+        ];
+
+        note_mesh_bind_count(Mode::Off, &counts);
+        assert_eq!(counts[0].load(Ordering::Relaxed), 7);
+        assert_eq!(drain_counts(Mode::Off, &counts), None);
+        assert_eq!(counts[1].load(Ordering::Relaxed), 11);
+        assert_eq!(counts[2].load(Ordering::Relaxed), 13);
+    }
+
+    #[test]
+    fn enabled_mode_records_and_drains_mesh_rest_counts() {
+        let counts = [
+            AtomicU64::new(7),
+            AtomicU64::new(11),
+            AtomicU64::new(13),
+        ];
+
+        note_mesh_bind_count(Mode::Bind, &counts);
+        assert_eq!(drain_counts(Mode::Bind, &counts), Some([8, 11, 13]));
+        assert_eq!(drain_counts(Mode::Bind, &counts), Some([0, 0, 0]));
+    }
 }
