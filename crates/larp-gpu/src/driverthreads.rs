@@ -389,7 +389,8 @@ mod tests {
     }
 
     /// A thread with a name that runs until its sender is dropped: its number,
-    /// the sender, and at its end how many CPU sets it had.
+    /// the sender, and at its end how many CPU sets it had (0 under Wine,
+    /// which has no `GetThreadSelectedCpuSets`: the call ends the process).
     fn worker(name: &str) -> (u32, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<u32>) {
         let (tid, told) = std::sync::mpsc::channel();
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
@@ -398,10 +399,12 @@ mod tests {
             let _ = tid.send(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
             let _ = stopped.recv();
             let mut own = 0;
-            // SAFETY: the current-thread pseudo handle and a writable count.
-            unsafe {
-                let thread = windows_sys::Win32::System::Threading::GetCurrentThread();
-                GetThreadSelectedCpuSets(thread, std::ptr::null_mut(), 0, &mut own);
+            if !crate::host::on_wine() {
+                // SAFETY: the current-thread pseudo handle and a writable count.
+                unsafe {
+                    let thread = windows_sys::Win32::System::Threading::GetCurrentThread();
+                    GetThreadSelectedCpuSets(thread, std::ptr::null_mut(), 0, &mut own);
+                }
             }
             own
         };
