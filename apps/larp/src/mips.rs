@@ -737,12 +737,26 @@ fn release_in_place_in(handle: u64, cpu_read_handles: &TrackedHandles<()>) {
 }
 
 /// The in-place handle `handle` holds the levels from entry `first` on.
-fn set_levels(handle: u64, first: u32) {
+/// `Some(end)`: the layer's texture will lack levels the title counts as
+/// held (a growth before this one did not bring them), and this change's
+/// reads are to bring the entries from `first` up to `end`
+/// (`layer::set_levels`).
+fn set_levels(handle: u64, first: u32) -> Option<u32> {
     if layer::is_handle(handle) {
-        layer::set_levels(handle, first);
+        layer::set_levels(handle, first)
     } else {
         warn(Warn::NotHandle, || format!("an in-place texture's memory is no handle ({handle:#x})"));
+        None
     }
+}
+
+/// The count of levels a growth's reads start above: the title's `cur`, or
+/// fewer where the layer's texture holds whole only the entries from
+/// `held_from` on (`layer::set_levels`; a class has `entries` of them). The
+/// reads are then the title's own of a growth from that count, which bring
+/// the levels between again.
+fn growth_from(held_from: Option<u32>, entries: u32, cur: u32) -> u32 {
+    held_from.map_or(cur, |end| entries.saturating_sub(end).min(cur))
 }
 
 /// In place of `tex_mip_residency_update_q(job) -> issued seq` 0x140122CE0,
@@ -908,6 +922,10 @@ fn slot_takes(t: &At, slot: Slot, memory: u64) {
 /// the layer answered from a texture on the card (`layer::wants_reads`)
 /// makes none of the reads; the rest is as the title's (the job's stamp,
 /// lists and the pool's count are the residency update's, unchanged).
+/// Where the layer's texture lacks levels the title counts as held (a
+/// growth before this one did not bring them), a growth in place reads from
+/// the levels the layer holds, not from `cur` ([`growth_from`]): the same
+/// reads the title makes for a growth from that count.
 fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     let slot = t.slot(texinfo);
     let (cur, w) = (entry.cur(), entry.wanted());
@@ -946,9 +964,11 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         (self::memory(slot.texture()), 0)
     } else if n < cur {
         // 0x1443C4945: in place -> in place, the slot texture's handle grows.
+        // (From fewer levels than `cur` where the layer's texture lacks
+        // some of them: then the reads below bring those too.)
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
-        (handle, cur)
+        let held_from = set_levels(handle, class.first(w));
+        (handle, growth_from(held_from, class.entries(), cur))
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new handle.
         (entry.memory(), 0)
@@ -1036,7 +1056,8 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
     } else {
         // 0x1443C4F6D: in place, to fewer.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
+        // (A drop reads nothing, whatever the layer's texture lacks.)
+        let _ = set_levels(handle, class.first(w));
         layer::issued(handle);
         if u32::from(slot.resident()) > w {
             slot.set_resident(w);
@@ -2862,6 +2883,30 @@ mod abort_tests {
     fn only_a_device_removal_delays_the_abort() {
         assert_eq!(wait_before_abort(false), None);
         assert_eq!(wait_before_abort(true), Some(REMOVAL_WAIT));
+    }
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::growth_from;
+
+    /// A class of 6 entries: a count of `k` levels starts at entry `6 - k`
+    /// (`Class::first`), and the title counts 3 levels as held.
+    #[test]
+    fn a_growth_reads_from_the_levels_the_layer_holds() {
+        // Nothing missing: the title's count.
+        assert_eq!(growth_from(None, 6, 3), 3);
+        // The layer holds entry 5 alone, one level: entries 4 and 3 are read again.
+        assert_eq!(growth_from(Some(5), 6, 3), 1);
+        // It holds entries 4 and 5.
+        assert_eq!(growth_from(Some(4), 6, 3), 2);
+        // It holds no whole level (the end is the class's last entry, or
+        // the texture's last level past it): every entry is read, as for a
+        // first residency.
+        assert_eq!(growth_from(Some(6), 6, 3), 0);
+        assert_eq!(growth_from(Some(9), 6, 3), 0);
+        // Never from more levels than the title counts.
+        assert_eq!(growth_from(Some(2), 6, 3), 3);
     }
 }
 

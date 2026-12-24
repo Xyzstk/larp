@@ -359,6 +359,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Where host textures lie in the card's memory: no description follows.
     "LARP_TEXHEAP_MB",
     "LARP_TEXHEAP_FIT",
+    // Which reads a streamed texture's levels arrive by, not what they hold.
+    "LARP_MIP_GAP_REPAIR",
     "LARP_COMMIT_PRESSURE",
     "LARP_FSR_VERSION",
     // Whether DLSS super resolution is given the title's reactive mask

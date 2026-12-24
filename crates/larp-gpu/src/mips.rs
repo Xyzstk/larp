@@ -56,6 +56,31 @@
 //! kind. The bytes are detiled on the CPU: detiling on the card would save
 //! the CPU's second pass over them, not the buffer.
 //!
+//! **Levels that did not arrive.** A growth whose reads did not bring every
+//! piece of its levels (a read that failed, no upload memory, a piece whole
+//! in no read) does not take the place of a complete coarser texture: the
+//! handle goes on showing that one. The title counts the levels as resident
+//! all the same and reads only the levels above them for its next growth,
+//! which would then lack the levels between and fail as well, every time
+//! until the title dropped the texture. So [`set_levels`] works out what the
+//! handle will hold once its open changes are complete ([`chain_after`]);
+//! where that is short of the levels the title counts as held, the change
+//! is opened over the missing levels too and the front end is told where
+//! they end: it starts its reads there, with the title's own reads of a
+//! growth from that level. The same holds for a handle that shows a texture
+//! with pieces missing (a first change that lost some), one the host
+//! refused, or none. A drop reads nothing: one to the levels the texture
+//! shown holds, or coarser, ends the shortfall by itself; one that stays
+//! finer leaves the texture shown as it is. A description that is detiled
+//! only from a read of its whole image (a volume, a thick or multisampled
+//! layout) is asked again only by a growth to level 0, whose reads are then
+//! that image. A handle asked again [`AGAIN_TRIES`] times in vain is left
+//! as it is until it shows what the title counts (reads that disagree with
+//! the layout fail every time). A handle with nothing missing pays a look
+//! at its open changes for this, seldom more than one. Counted in every
+//! build and said in the periodic line ([`SHORT`]); `LARP_MIP_GAP_REPAIR=0`
+//! leaves every growth's reads as the title cuts them.
+//!
 //! **Completion.** A buffer's bytes land in pieces (a read is cut into
 //! requests that finish on several workers in any order): each request
 //! that names memory in a buffer says so when it ends ([`landed`], with the
@@ -456,6 +481,13 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// One of its reads failed or brought none of its levels: it will not
+    /// hold them all, and a change opened behind it does not count on it
+    /// ([`chain_after`]).
+    lost: bool,
+    /// It was asked to bring levels again that the title counts as held
+    /// (module comment, "Levels that did not arrive").
+    again: bool,
 }
 
 /// A handle's record.
@@ -479,6 +511,11 @@ struct Record {
     /// Changes not complete, oldest first.
     changes: VecDeque<Change>,
     next_change: u64,
+    /// The last change completed left the texture shown without levels it
+    /// was to hold (module comment, "Levels that did not arrive"), and the
+    /// changes that asked for them again and did not bring them either.
+    short: bool,
+    again_failed: u8,
     /// With `range.cpu_read`: level 0's slices detiled so far, and the
     /// image once they all are.
     cpu_slices: BTreeMap<u32, Vec<u8>>,
@@ -1090,6 +1127,17 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 /// with the store's texture of its name if it has one (no read), else a
 /// texture of its own.
 fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+    open_change_with(store, r, first, new, Hosted::for_handle);
+}
+
+/// [`open_change`], a texture of its own described by `describe`.
+fn open_change_with(
+    store: &mut Store,
+    r: &mut Record,
+    first: u32,
+    new: (u32, u32),
+    describe: impl FnOnce(&Shape) -> Option<Arc<Hosted>>,
+) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -1098,7 +1146,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
+        None => (shape.as_deref().and_then(describe), false, None),
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -1132,6 +1180,8 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found,
         found_hashes,
         hashes: Hashes::new(),
+        lost: false,
+        again: false,
     });
 }
 
@@ -1159,6 +1209,8 @@ pub fn hand_out(range: &Range) -> u64 {
         target: range.first,
         changes: VecDeque::new(),
         next_change: 0,
+        short: false,
+        again_failed: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: None,
@@ -1216,17 +1268,121 @@ fn free(m: &mut Mips, handle: u64) {
 /// shows its levels as before until the change is complete. A change may be
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
-pub fn set_levels(handle: u64, first: u32) {
+///
+/// `Some(end)`: the handle will not hold every level the title counts as
+/// held before this change (module comment, "Levels that did not arrive"),
+/// and the change's reads are to bring the levels from `first` up to `end`,
+/// not only up to the level the title held: a growth from the levels from
+/// `end` on. `None`: the reads as the title cuts them.
+pub fn set_levels(handle: u64, first: u32) -> Option<u32> {
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return None;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        let before = r.target;
-        add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
-    });
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        set_levels_in(&mut m.store, r, first, gap_repair(), Hosted::for_handle)
+    })
 }
+
+/// [`set_levels`] of the record `r`: with `repair`, levels that did not
+/// arrive are asked again; the change's own texture is described by
+/// `describe`.
+fn set_levels_in(
+    store: &mut Store,
+    r: &mut Record,
+    first: u32,
+    repair: bool,
+    describe: impl FnOnce(&Shape) -> Option<Arc<Hosted>>,
+) -> Option<u32> {
+    let before = r.target;
+    add(if first < before { GROWN } else { SHRUNK }, 1);
+    let end = if repair { brought_to(r, first) } else { before.max(first) };
+    open_change_with(store, r, first, (first, end), describe);
+    let c = r.changes.back_mut()?;
+    // (A change answered from the store reads nothing.)
+    c.again = end > before.max(first) && !c.found;
+    c.again.then_some(end)
+}
+
+/// Whether levels that did not arrive are asked again (module comment):
+/// `LARP_MIP_GAP_REPAIR`, on unless it is switched off.
+fn gap_repair() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_MIP_GAP_REPAIR") != Some(false))
+}
+
+/// How often a handle's missing levels are asked again and do not arrive
+/// before it is left as it is: what makes a read fail may make every read of
+/// the texture fail (its layout disagreeing with the title's reads), and each
+/// try reads the levels from the file again.
+const AGAIN_TRIES: u8 = 2;
+
+/// The first title level from which `r` shows a whole texture once its open
+/// changes are complete, as far as can be told now (`shown`: that of the
+/// texture it shows); none: no whole texture. A change answered from the
+/// store shows a whole one. One that reads is counted on unless a read of it
+/// is lost already or its reads left pieces out, and only where the levels
+/// it keeps are in the texture before it; else that texture stays, as
+/// [`complete`] leaves it. A texture the host refused is not counted on: the
+/// one before it stays, but not behind one of the store, which is shown
+/// whatever became of it since it was found.
+fn chain_after(r: &Record, shown: Option<u32>) -> Option<u32> {
+    r.changes.iter().fold(shown, |held, c| {
+        let (Some(shape), Some(hosted)) = (&c.shape, &c.hosted) else { return held };
+        // A maker can settle while the change still has reads on the way.
+        // And an issued change can be complete but waiting behind another.
+        if hosted.unmade() {
+            return held.filter(|_| !c.found);
+        }
+        if !c.found && c.issued && c.open == 0 {
+            let (levels, slices) = piece_bounds(shape.layout(), c.new);
+            if c.done.missing(levels, slices) != 0 {
+                return held;
+            }
+        }
+        let keeps = c.new.1 < shape.layout().desc.mips;
+        let whole = c.found || (!c.lost && (!keeps || held.is_some_and(|held| held <= c.new.1)));
+        if whole { Some(c.first) } else { held }
+    })
+}
+
+/// Where the levels a change of `r` to the levels from `first` on brings
+/// end: at the level the title held before it (`r.target`; a drop brings
+/// none), or at a coarser one where the handle will not hold the levels
+/// from there on (module comment, "Levels that did not arrive").
+fn brought_to(r: &Record, first: u32) -> u32 {
+    let before = r.target;
+    if first > before {
+        return first;
+    }
+    let predicted = chain_after(r, held_from(r));
+    if predicted.is_some_and(|held| held <= before) {
+        return before;
+    }
+    // Reserve an attempt at opening, not only after its reads finish.
+    // Known-lost open repairs may be followed by more growths meanwhile.
+    let attempts = usize::from(r.again_failed) + r.changes.iter().filter(|c| c.again).count();
+    if attempts >= usize::from(AGAIN_TRIES) {
+        return before;
+    }
+    let Some(full) = crate::texevents::handle_shape(&r.key, 0) else { return before };
+    let layout = full.layout();
+    let levels = layout.desc.mips;
+    let held = predicted.map_or(levels, |held| held.min(levels));
+    if held <= before {
+        return before;
+    }
+    // Detiled only from a read of the whole image ([`detile`]): the reads
+    // of a growth to level 0 from no level are that image.
+    if layout.thick || layout.desc.dimension == larp_formats::texture::Dimension::Tex3d || layout.desc.samples != 1 {
+        return if first == 0 { levels } else { before };
+    }
+    held
+}
+
+#[cfg(test)]
+mod gap_tests;
 
 /// Whether the front end makes the storage reads of the handle's open
 /// change: not for one whose texture was found in the store (but with
@@ -1365,6 +1521,9 @@ pub fn release(handle: u64) {
         }
         add(RELEASED, 1);
         if let Ok(r) = record_in(&mut m.slots, handle) {
+            if r.short {
+                SHORT[SHORT_NOW].fetch_sub(1, Relaxed);
+            }
             let_go(&mut m.store, r);
         }
         free(m, handle);
@@ -1564,6 +1723,7 @@ pub fn landed(into: Destination, ok: bool) {
             return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
+        c.lost = true;
         c.open -= 1;
         advance(&mut m.store, handle, r);
         None
@@ -1634,6 +1794,7 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
+        c.lost |= d.misplaced || d.done.is_empty();
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
@@ -2028,10 +2189,62 @@ fn keep_previous_chain(previous: Option<u32>, first: u32, complete: bool) -> boo
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
+    advance_with(store, handle, r, &mut exchange, &SHORT);
+}
+
+/// [`advance`], a change's texture shown by `show` ([`exchange`]) and the
+/// handles left short of levels counted in `counts` ([`SHORT`]).
+fn advance_with(
+    store: &mut Store,
+    handle: u64,
+    r: &mut Record,
+    show: &mut impl FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
+    counts: &[AtomicU64; SHORT_COUNTS],
+) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c);
+        let textured = c.shape.is_some() && c.hosted.is_some();
+        let (first, brought, again) = (c.first, c.found || c.new.0 < c.new.1, c.again);
+        complete(store, handle, r, c, show);
+        // (A change with no texture shows nothing, as before it.)
+        if textured {
+            shortfall(r, first, brought, again, counts);
+        }
     }
+}
+
+/// The first title level from which the texture `r` shows holds every piece
+/// of its levels; none: it shows no such texture (none, one with pieces
+/// missing, one the host refused).
+fn held_from(r: &Record) -> Option<u32> {
+    r.shown.as_ref().filter(|(_, _, hosted)| r.shown_whole && !hosted.unmade()).map(|(first, ..)| *first)
+}
+
+/// A change of `r` to the levels from `first` on is complete (`brought`: it
+/// was to bring levels, by its reads or from the store; `again`: levels the
+/// title counted as held among them): whether the texture shown lacks levels
+/// from `first` on is kept for the next change and its turns are counted
+/// in `counts` ([`SHORT`]).
+fn shortfall(r: &mut Record, first: u32, brought: bool, again: bool, counts: &[AtomicU64; SHORT_COUNTS]) {
+    let short = !held_from(r).is_some_and(|held| held <= first);
+    match (r.short, short) {
+        (false, true) => {
+            counts[SHORT_FOUND].fetch_add(1, Relaxed);
+            counts[SHORT_NOW].fetch_add(1, Relaxed);
+        }
+        (true, false) => {
+            counts[if brought { SHORT_FILLED } else { SHORT_DROPPED }].fetch_add(1, Relaxed);
+            counts[SHORT_NOW].fetch_sub(1, Relaxed);
+        }
+        _ => {}
+    }
+    if !short {
+        r.again_failed = 0;
+    } else if again {
+        r.again_failed = r.again_failed.saturating_add(1);
+        counts[SHORT_AGAIN_FAILED].fetch_add(1, Relaxed);
+    }
+    r.short = short;
 }
 
 /// Upper bound for the old/new subresource pairs copied when replacing a
@@ -2051,7 +2264,13 @@ fn copy_subresource_capacity(whole: bool, levels: usize, slices: u32) -> usize {
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+fn complete(
+    store: &mut Store,
+    handle: u64,
+    r: &mut Record,
+    c: Change,
+    show: &mut impl FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
+) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
@@ -2060,7 +2279,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             store.release(name, &hosted);
             return;
         }
-        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
+        show(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
@@ -2084,6 +2303,12 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
         return;
     }
+    // A drop to levels the whole texture shown never got (the growths to
+    // them failed): there is nothing to copy them from, and it stays.
+    if c.new.0 == c.new.1 && held_from(r).is_some_and(|held| c.first < held) {
+        store.deferred.push(hosted);
+        return;
+    }
     // Whether it will hold every piece of its levels, and their hashes.
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
@@ -2092,7 +2317,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     if !kept.is_empty() {
         match &r.shown {
             Some((_, old_shape, old)) => {
-                whole &= r.shown_whole;
+                // (One the host refused has no level to copy.)
+                whole &= r.shown_whole && !old.unmade();
                 let copy_levels = if whole {
                     kept.iter()
                         .filter(|&&level| {
@@ -2139,14 +2365,14 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
-    let previous = r.shown.as_ref().filter(|_| r.shown_whole).map(|(first, ..)| *first);
-    if keep_previous_chain(previous, c.first, whole) {
+    // (Nor does a texture the host has refused by now take its place.)
+    if keep_previous_chain(held_from(r), c.first, whole && !hosted.unmade()) {
         // The upload queue owns its references. Release our last hold
         // outside MIPS just as the store does for an evicted texture.
         store.deferred.push(hosted);
         return;
     }
-    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
+    show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -4441,6 +4667,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         target: 0,
         changes: VecDeque::new(),
         next_change: 0,
+        short: false,
+        again_failed: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: Some(Box::new(Loading {
@@ -5384,6 +5612,8 @@ mod upload_image_tests {
             target: 0,
             changes: VecDeque::new(),
             next_change: 2,
+            short: false,
+            again_failed: 0,
             cpu_slices: BTreeMap::new(),
             cpu_image: None,
             loaded: None,
@@ -5395,6 +5625,7 @@ mod upload_image_tests {
             shape: Some(crate::texevents::handle_shape(&key, 0).expect("full layout")),
             hosted: Some(candidate), open: 0, issued: true, done: DonePieces::new(0..1, 1),
             name: None, found: false, found_hashes: None, hashes: Hashes::new(),
+            lost: false, again: false,
         });
         advance(&mut store, HANDLE | 0xffe9 << 24 | 1, &mut r);
         assert!(r.changes.is_empty());
@@ -6029,6 +6260,8 @@ mod upload_image_tests {
             target: 0,
             changes: VecDeque::new(),
             next_change: 0,
+            short: false,
+            again_failed: 0,
             cpu_slices: BTreeMap::new(),
             cpu_image: None,
             loaded: Some(Box::new(Loading {
@@ -6581,6 +6814,37 @@ fn premise(kind: usize, what: impl FnOnce() -> String) {
     }
 }
 
+/// The handles left short of levels (module comment, "Levels that did not
+/// arrive"), since the start, in every build: those a completed change
+/// found short; of them, those a later change filled (by its reads or with
+/// a texture of the store) and those a drop to the levels shown ended; the
+/// changes that asked for missing levels again and did not bring them; the
+/// handles short now.
+const SHORT_FOUND: usize = 0;
+const SHORT_FILLED: usize = 1;
+const SHORT_DROPPED: usize = 2;
+const SHORT_AGAIN_FAILED: usize = 3;
+const SHORT_NOW: usize = 4;
+const SHORT_COUNTS: usize = 5;
+static SHORT: [AtomicU64; SHORT_COUNTS] = [const { AtomicU64::new(0) }; SHORT_COUNTS];
+
+/// Whether one of `counts` is not what the line said last (`said`, which
+/// has them from now on). Each is compared: the release of a short handle
+/// moves the last one alone.
+fn short_moved(said: &[AtomicU64; SHORT_COUNTS], counts: [u64; SHORT_COUNTS]) -> bool {
+    said.iter().zip(counts).fold(false, |moved, (said, n)| moved | (said.swap(n, Relaxed) != n))
+}
+
+/// The periodic line's sentence of [`SHORT`]'s counts.
+fn short_line(counts: [u64; SHORT_COUNTS]) -> String {
+    format!(
+        "mip handles: {} textures were left without levels their reads were to bring since the start (a read or an \
+         upload that failed); {} of them got the levels from a later read and {} were dropped by the title to the \
+         levels they showed; {} reads that asked for missing levels again did not bring them; {} lack levels now",
+        counts[SHORT_FOUND], counts[SHORT_FILLED], counts[SHORT_DROPPED], counts[SHORT_AGAIN_FAILED], counts[SHORT_NOW],
+    )
+}
+
 // Per-frame counts (diagnostics builds).
 const HANDED_WHOLE: usize = 0;
 const HANDED_IN_PLACE: usize = 1;
@@ -6669,7 +6933,8 @@ fn ahead_skips_line(skips: AheadSkips) -> Option<String> {
 /// diagnostics build the handles' counts per frame and any worker mip-ahead
 /// skips; in every build mip-ahead skips caused by critical commit pressure
 /// and the premises found wrong since the start, when one of the counts moved
-/// since the line last said them.
+/// since the line last said them, and likewise the handles left short of
+/// levels ([`SHORT`]).
 pub(crate) fn line(frames: f64) {
     let ahead_skips = AHEAD_SKIPS.take();
     #[cfg(feature = "diagnostics")]
@@ -6808,6 +7073,12 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+    // The handles left short of levels, when a count of them moved.
+    static SHORT_SAID: [AtomicU64; SHORT_COUNTS] = [const { AtomicU64::new(0) }; SHORT_COUNTS];
+    let short: [u64; SHORT_COUNTS] = std::array::from_fn(|i| SHORT[i].load(Relaxed));
+    if short_moved(&SHORT_SAID, short) {
+        tracing::info!("{}", short_line(short));
     }
 }
 

@@ -785,6 +785,26 @@ impl Hosted {
         Arc::new(Hosted::described(D3D12_RESOURCE_DESC::default(), [0; 14], MIP_HANDLE))
     }
 
+    /// A mip handle's texture of `shape`, described as [`Hosted::for_handle`]
+    /// describes it and with no host asked, for tests of what `crate::mips`
+    /// copies between such textures: not made, or with `refused` settled as
+    /// one the host had no memory for ([`Hosted::unmade`]).
+    #[cfg(test)]
+    pub(crate) fn described_for_test(shape: &Shape, refused: bool) -> Option<Arc<Hosted>> {
+        let hosted = Self::described(crate::resource::placed_host_desc(&shape.desc)?, shape.desc, MIP_HANDLE);
+        if refused {
+            let _ = hosted.made.set(None);
+        }
+        Some(Arc::new(hosted))
+    }
+
+    /// The host has no memory for this texture of [`Self::described_for_test`]:
+    /// a drain asked for it since it was described.
+    #[cfg(test)]
+    pub(crate) fn refuse_for_test(&self) {
+        assert!(self.made.set(None).is_ok(), "the texture was not made or refused before");
+    }
+
     /// A mip handle's texture already placed on a test device, for isolated
     /// hardware tests of `crate::mips` and `crate::host::retire`: dropping it
     /// balances the alive counters and retires `texture` through
