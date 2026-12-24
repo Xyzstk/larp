@@ -525,6 +525,7 @@
         "perf.budget_left": "剩余显存预算",
         "perf.compiling": "编译中",
         "perf.compiling_detail": "当前 {0}，队列 {1}",
+        "perf.driver": "驱动",
         "perf.heaps_free": "堆空闲空间",
         "perf.longest": "最长帧",
         "perf.pipelines": "管线数",

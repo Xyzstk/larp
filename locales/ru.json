@@ -519,6 +519,7 @@
     "perf.budget_left": "Остаток бюджета",
     "perf.compiling": "компиляция",
     "perf.compiling_detail": "{0} сейчас, {1} в очер.",
+    "perf.driver": "драйвер",
     "perf.heaps_free": "свободно в кучах",
     "perf.longest": "макс. кадр",
     "perf.pipelines": "пайплайны",

@@ -522,6 +522,7 @@
         "perf.budget_left": "Budget residuo",
         "perf.compiling": "compilazione",
         "perf.compiling_detail": "{0} ora, {1} in coda",
+        "perf.driver": "driver",
         "perf.heaps_free": "heap liberi",
         "perf.longest": "più lungo",
         "perf.pipelines": "pipeline",

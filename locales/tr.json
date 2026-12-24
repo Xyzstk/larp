@@ -522,6 +522,7 @@
         "perf.budget_left": "Kalan bütçe",
         "perf.compiling": "derleniyor",
         "perf.compiling_detail": "{0} şimdi, {1} sırada",
+        "perf.driver": "sürücü",
         "perf.heaps_free": "yığın boş alan",
         "perf.longest": "en uzun",
         "perf.pipelines": "ardışık düzen",

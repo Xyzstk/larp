@@ -525,6 +525,7 @@
         "perf.budget_left": "Restbudget",
         "perf.compiling": "kompiliert",
         "perf.compiling_detail": "{0} aktiv, {1} wartend",
+        "perf.driver": "Treiber",
         "perf.heaps_free": "Heap frei",
         "perf.longest": "längster",
         "perf.pipelines": "Pipelines",

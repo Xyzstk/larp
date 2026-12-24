@@ -258,6 +258,7 @@
     "perf.budget_left": "سهم حافظهٔ باقی‌مانده",
     "perf.compiling": "در حال کامپایل",
     "perf.compiling_detail": "اکنون {0}، در صف {1}",
+    "perf.driver": "درایور",
     "perf.heaps_free": "فضای آزاد هیپ‌ها",
     "perf.longest": "طولانی‌ترین",
     "perf.pipelines": "پایپ‌لاین‌ها",

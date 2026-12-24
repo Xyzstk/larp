@@ -4,7 +4,8 @@
 //! thousandth of the last minute's frames and for its longest frame, how busy the card is and what
 //! a frame copies, the process's and the card's memory (use / system budget, the layer's
 //! target and the remaining system budget), what of the card's memory each pool holds
-//! (`crate::hostmem`), and the host pipelines made and being made. F9 (`larp_hle`'s gameinput)
+//! (`crate::hostmem`), the host pipelines made and being made, and at the bottom the processor, the
+//! card and its driver, for a picture of the panel to say what it was taken on. F9 (`larp_hle`'s gameinput)
 //! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
 //! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
 //! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
@@ -442,11 +443,17 @@ mod sampler {
         span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
     }
 
-    /// A row of a label at the left and its value at the right.
+    /// A row of a label at the left and its value at the right. A value as
+    /// wide as the panel starts clear of the label, and [`Panel::fit`] makes
+    /// the panel wide enough for it.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
+        let mut value = right(value, tone);
+        if value.column == 0 {
+            value.column = larp_core::i18n::display_width(label) as u16 + super::super::FIT_GAP;
+        }
         Row {
             band: Band::Plain,
-            spans: vec![span(0, label, Tone::Dim), right(value, tone)],
+            spans: vec![span(0, label, Tone::Dim), value],
         }
     }
 
@@ -589,6 +596,32 @@ mod sampler {
             rows.push(Row { band: Band::Plain, spans });
             rows.push(meter(vec![(share(bytes), c)], None, 2));
         }
+    }
+
+    /// A processor's or a card's name without what says nothing on a narrow
+    /// panel: trademark marks, the clock, the count of cores, the graphics a
+    /// processor comes with and the maker of a GeForce.
+    fn short_name(name: &str) -> String {
+        let name = name.replace("(R)", "").replace("(TM)", "").replace("(tm)", "");
+        let name = [" @ ", " w/ ", " with "].iter().fold(name.as_str(), |name, end| name.split(end).next().unwrap_or_default());
+        let name = name.trim().trim_start_matches("NVIDIA GeForce ");
+        let words: Vec<&str> = name
+            .split_whitespace()
+            .filter(|w| !matches!(*w, "CPU" | "Processor") && !w.ends_with("-Core"))
+            .collect();
+        words.join(" ")
+    }
+
+    /// The panel's last rows: the processor, the card and its driver, each
+    /// left out where the system does not name it.
+    fn system_rows(cpu: Option<&str>, card: Option<&(String, Option<String>)>) -> Vec<Row> {
+        let named = [
+            ("CPU", cpu.map(short_name)),
+            ("GPU", card.map(|c| short_name(&c.0))),
+            (larp_core::i18n::text("perf.driver"), card.and_then(|c| c.1.clone())),
+        ];
+        let named = named.into_iter().filter_map(|(label, value)| Some((label, value.filter(|v| !v.is_empty())?)));
+        named.map(|(label, value)| line(label, value, Tone::Dim)).collect()
     }
 
     fn memory_usage_text(used: u64, total: u64) -> String {
@@ -741,13 +774,82 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
+            // (The processor asked once: it does not change.)
+            static CPU: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            let cpu = CPU.get_or_init(crate::hwinfo::cpu_name);
+            rows.extend(system_rows(cpu.as_deref(), crate::host::card_shown()));
             Panel { columns: COLUMNS, rows }
         }
     }
 
     #[cfg(test)]
     mod tests {
-        use super::{PresentCount, Sampler, memory_usage_text};
+        use super::{COLUMNS, Panel, PresentCount, Sampler, memory_usage_text, short_name, system_rows};
+
+        #[test]
+        fn names_are_cut_to_what_tells_parts_apart() {
+            for (name, short) in [
+                ("Intel(R) Core(TM) i7-13650HX CPU @ 2.10GHz", "Intel Core i7-13650HX"),
+                ("13th Gen Intel(R) Core(TM) i7-13650HX", "13th Gen Intel Core i7-13650HX"),
+                ("AMD Ryzen 7 7800X3D 8-Core Processor", "AMD Ryzen 7 7800X3D"),
+                ("AMD Ryzen 7 5800H with Radeon Graphics", "AMD Ryzen 7 5800H"),
+                ("AMD Ryzen 7 8845HS w/ Radeon 780M Graphics", "AMD Ryzen 7 8845HS"),
+                ("NVIDIA GeForce RTX 5060 Laptop GPU", "RTX 5060 Laptop GPU"),
+                ("AMD Radeon RX 7800 XT", "AMD Radeon RX 7800 XT"),
+                ("Intel(R) Arc(TM) A770 Graphics", "Intel Arc A770 Graphics"),
+                ("", ""),
+            ] {
+                assert_eq!(short_name(name), short);
+            }
+        }
+
+        /// Names of 29, 30 and more characters on the panel of 30.
+        #[test]
+        fn a_long_name_is_not_drawn_over_its_label() {
+            let width = |text: &str| larp_core::i18n::display_width(text) as u16;
+            for cpu in ["13th Gen Intel(R) Core(TM) i9-13900K", "13th Gen Intel(R) Core(TM) i7-13650HX"] {
+                let card = ("NVIDIA RTX PRO 6000 Blackwell Workstation Edition".to_owned(), None);
+                for card in [None, Some(&card)] {
+                    let panel = Panel { columns: COLUMNS, rows: system_rows(Some(cpu), card) }.fit(COLUMNS);
+                    for row in &panel.rows {
+                        let [label, value] = &row.spans[..] else { panic!("a label and a value") };
+                        assert!(value.column >= width(&label.text) + 2, "{}", value.text);
+                        assert!(value.column + width(&value.text) <= panel.columns, "{}", value.text);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_last_rows_name_what_the_system_names() {
+            let values = |cpu: Option<&str>, card: Option<(&str, Option<&str>)>| -> Vec<String> {
+                let card = card.map(|(name, driver)| (name.to_owned(), driver.map(str::to_owned)));
+                system_rows(cpu, card.as_ref()).iter().map(|row| row.spans[1].text.clone()).collect()
+            };
+            assert_eq!(
+                values(Some("AMD Ryzen 7 7800X3D 8-Core Processor"), Some(("NVIDIA GeForce RTX 5060", Some("591.44")))),
+                ["AMD Ryzen 7 7800X3D", "RTX 5060", "591.44"]
+            );
+            assert_eq!(values(None, Some(("AMD Radeon RX 7800 XT", None))), ["AMD Radeon RX 7800 XT"]);
+            assert_eq!(values(Some(" "), None), Vec::<String>::new());
+        }
+
+        /// What DXVK answers for every NVIDIA and every other card: 999.99 and
+        /// 35.0.65535.65535, whatever driver is installed.
+        #[test]
+        fn a_driver_version_made_up_by_wines_dxgi_has_no_row() {
+            let rows = |vendor: u32, made_up: u64, on_wine: bool| -> Vec<String> {
+                let card = ("card".to_owned(), crate::host::driver_shown(vendor, Some(made_up), on_wine));
+                system_rows(Some("processor"), Some(&card)).iter().map(|row| row.spans[1].text.clone()).collect()
+            };
+            for (vendor, made_up, as_real) in [
+                (0x10de, 0x0023_0000_0013_270f, "999.99"),
+                (0x1002, 0x0023_0000_ffff_ffff, "35.0.65535.65535"),
+            ] {
+                assert_eq!(rows(vendor, made_up, true), ["processor", "card"]);
+                assert_eq!(rows(vendor, made_up, false), ["processor", "card", as_real]);
+            }
+        }
 
         #[test]
         fn sampler_reserves_a_minute_without_growth_at_500_fps() {

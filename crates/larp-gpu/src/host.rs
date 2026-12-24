@@ -7824,15 +7824,10 @@ fn create() -> windows::core::Result<Host> {
 /// budget the system gives this process of it.
 fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
     let driver = match driver {
-        Some(v) => {
-            let part = |shift: u32| (v >> shift) & 0xffff;
-            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
-            if vendor == 0x10de {
-                let public = Host::nvidia_driver_version_from_umd(v);
-                text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
-            }
-            text
-        }
+        Some(v) => match nvidia_public(vendor, v) {
+            Some(public) => format!("driver {} (NVIDIA {public})", driver_package(v)),
+            None => format!("driver {}", driver_package(v)),
+        },
         None => "driver version not given by the system".to_owned(),
     };
     let budget = match budget_mb {
@@ -7842,6 +7837,36 @@ fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: 
     format!(
         "gpu            {name} (vendor {vendor:#06x}, device {device:#06x}), {driver}, {own_mb} MB of its own memory, {budget}"
     )
+}
+
+/// A driver's version as the system gives it, in its four parts.
+fn driver_package(v: u64) -> String {
+    let part = |shift: u32| (v >> shift) & 0xffff;
+    format!("{}.{}.{}.{}", part(48), part(32), part(16), part(0))
+}
+
+/// The number NVIDIA calls that driver by (591.44); `None` for another
+/// vendor's.
+fn nvidia_public(vendor: u32, v: u64) -> Option<String> {
+    let public = (vendor == 0x10de).then(|| Host::nvidia_driver_version_from_umd(v))?;
+    Some(format!("{}.{:02}", public / 100, public % 100))
+}
+
+/// The driver as the performance panel names it: by the number the player
+/// installs it by, where the vendor has one of its own. `None` on Wine:
+/// DXVK answers with a version it made up, not the installed driver's.
+pub(crate) fn driver_shown(vendor: u32, driver: Option<u64>, on_wine: bool) -> Option<String> {
+    let v = driver.filter(|_| !on_wine)?;
+    Some(nvidia_public(vendor, v).unwrap_or_else(|| driver_package(v)))
+}
+
+/// The host device's card and its driver ([`driver_shown`]) for the
+/// performance panel, from [`say_card`].
+static CARD_SHOWN: OnceLock<(String, Option<String>)> = OnceLock::new();
+
+/// The card's name and its driver, once the host device is made.
+pub(crate) fn card_shown() -> Option<&'static (String, Option<String>)> {
+    CARD_SHOWN.get()
 }
 
 /// Says [`card_line`] for the host device's adapter in the log's summary
@@ -7854,6 +7879,8 @@ fn say_card(adapter: Option<&IDXGIAdapter3>) {
         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..end]);
         let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+        let shown = driver_shown(desc.VendorId, driver, on_wine());
+        let _ = CARD_SHOWN.set((name.trim().to_owned(), shown));
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let budget = adapter
             .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
@@ -7876,6 +7903,12 @@ fn say_card(adapter: Option<&IDXGIAdapter3>) {
 #[cfg(test)]
 #[test]
 fn the_card_line_names_the_card_its_driver_and_its_memory() {
+    assert_eq!(nvidia_public(0x10de, 0x0020_0000_000f_23b8).as_deref(), Some("591.44"));
+    assert_eq!(nvidia_public(0x1002, 0x0020_0000_000f_23b8), None);
+    assert_eq!(driver_package(0x0020_0000_000f_23b8), "32.0.15.9144");
+    assert_eq!(driver_shown(0x10de, Some(0x0020_0000_000f_23b8), false).as_deref(), Some("591.44"));
+    assert_eq!(driver_shown(0x1002, Some(0x0020_0000_000f_23b8), false).as_deref(), Some("32.0.15.9144"));
+    assert_eq!(driver_shown(0x10de, None, false), None);
     assert_eq!(
         card_line("NVIDIA GeForce RTX 5060 Laptop GPU", 0x10de, 0x2d19, Some(0x0020_0000_000f_23b8), 7899, Some(7131)),
         "gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA \

@@ -524,6 +524,7 @@
         "perf.budget_left": "剩餘視訊記憶體預算",
         "perf.compiling": "編譯中",
         "perf.compiling_detail": "目前 {0}，佇列 {1}",
+        "perf.driver": "驅動",
         "perf.heaps_free": "堆積可用空間",
         "perf.longest": "最長幀",
         "perf.pipelines": "管線數",

@@ -525,6 +525,7 @@
         "perf.budget_left": "Budget restant",
         "perf.compiling": "compilation",
         "perf.compiling_detail": "{0} en cours, {1} en file",
+        "perf.driver": "pilote",
         "perf.heaps_free": "espace libre tas",
         "perf.longest": "plus longue",
         "perf.pipelines": "pipelines",

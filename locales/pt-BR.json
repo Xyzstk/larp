@@ -521,6 +521,7 @@
         "perf.budget_left": "Orçamento restante",
         "perf.compiling": "compilando",
         "perf.compiling_detail": "{0} agora, {1} na fila",
+        "perf.driver": "driver",
         "perf.heaps_free": "espaço livre dos heaps",
         "perf.longest": "mais longo",
         "perf.pipelines": "pipelines",

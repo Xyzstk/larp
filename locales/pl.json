@@ -521,6 +521,7 @@
         "perf.budget_left": "Pozostały budżet",
         "perf.compiling": "kompilacja",
         "perf.compiling_detail": "{0} teraz, {1} w kolejce",
+        "perf.driver": "sterownik",
         "perf.heaps_free": "wolne miejsce w stertach",
         "perf.longest": "najdłuższa",
         "perf.pipelines": "shadery",

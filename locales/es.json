@@ -523,6 +523,7 @@
         "perf.budget_left": "Presupuesto libre",
         "perf.compiling": "compilando",
         "perf.compiling_detail": "{0} ahora, {1} en cola",
+        "perf.driver": "controlador",
         "perf.heaps_free": "espacio libre de montones",
         "perf.longest": "más largo",
         "perf.pipelines": "pipelines",
