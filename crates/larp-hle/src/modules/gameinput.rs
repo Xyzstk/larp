@@ -379,10 +379,14 @@ struct PadState {
 impl PadState {
     /// Whether anything on the pad is pressed or held off its rest.
     fn pressed(&self) -> bool {
-        self.buttons != 0
-            || [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
-                .iter()
-                .any(|v| v.abs() > 0.25)
+        self.buttons != 0 || self.axes().iter().any(|v| v.abs() > AXIS_OFF_REST)
+    }
+
+    /// Triggers and stick axes in one [`PadState`].
+    const AXES: usize = 6;
+
+    fn axes(&self) -> [f32; Self::AXES] {
+        [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
     }
 }
 
@@ -463,26 +467,75 @@ fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-struct PadActivity([AtomicU64; PADS]);
+/// A trigger or stick axis past this may be in use ([`PadState::pressed`]).
+const AXIS_OFF_REST: f32 = 0.25;
+/// An axis past this is held there by a hand. Worn sticks rest short of it.
+const AXIS_HELD: f32 = 0.5;
+/// An axis between the two is in use while it moves. Its rest has this much
+/// play either way and is pulled along past it, which is movement: noise back
+/// and forth in twice this stops counting, and a slow push counts at each step.
+const AXIS_MOVE: f32 = 0.05;
+
+/// Per slot, the rest of each axis ([`AXIS_MOVE`]); `None` before the pad's
+/// first reading.
+#[derive(Default)]
+struct PadRests([Option<[f32; PadState::AXES]>; PADS]);
+
+impl PadRests {
+    /// Whether a hand is on the pad, to be asked once per reading. A button
+    /// down counts, and an axis that is held or moves; one that rests off
+    /// centre does not, or a worn stick would keep the keyboard and mouse out
+    /// for good. The first reading of a pad is its rest.
+    fn in_hand(&mut self, slot: usize, pad: &PadState) -> bool {
+        let axes = pad.axes();
+        let rest = self.0[slot].get_or_insert(axes);
+        let mut used = pad.buttons != 0;
+        for (rest, axis) in rest.iter_mut().zip(axes) {
+            let pulled = rest.clamp(axis - AXIS_MOVE, axis + AXIS_MOVE);
+            let moved = pulled != *rest;
+            *rest = pulled;
+            used |= axis.abs() > AXIS_HELD || (moved && axis.abs() > AXIS_OFF_REST);
+        }
+        used
+    }
+
+    fn gone(&mut self, slot: usize) {
+        self.0[slot] = None;
+    }
+}
+
+struct PadActivity {
+    /// Per slot, until when (µs) its pad keeps its priority.
+    until: [AtomicU64; PADS],
+    rests: Mutex<PadRests>,
+}
 
 impl PadActivity {
-    const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
+    const fn new() -> Self {
+        Self { until: [const { AtomicU64::new(0) }; PADS], rests: Mutex::new(PadRests([None; PADS])) }
+    }
 
-    /// True at the start of a physical input burst, once per slot until its priority expires.
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) -> bool {
-        if !pad.pressed() {
-            return false;
-        }
+    /// [`PadRests::in_hand`].
+    fn in_hand(&self, slot: usize, pad: &PadState) -> bool {
+        lock(&self.rests).in_hand(slot, pad)
+    }
+
+    /// Renews the slot's priority. True at the start of a physical input
+    /// burst, once per slot until its priority expires.
+    fn observe(&self, slot: usize, now: u64) -> bool {
         // A late sample must not shorten the slot's active window.
-        let previous = self.0[slot].fetch_max(now.saturating_add(300_000), Ordering::Relaxed);
+        let previous = self.until[slot].fetch_max(now.saturating_add(300_000), Ordering::Relaxed);
         previous <= now
     }
 
-    fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
+    fn gone(&self, slot: usize) {
+        self.until[slot].store(0, Ordering::Relaxed);
+        lock(&self.rests).gone(slot);
+    }
 
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
-            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
+            mouse::ControlsMode::Auto => !self.until.iter().any(|until| now < until.load(Ordering::Relaxed)),
             mouse::ControlsMode::Mnk | mouse::ControlsMode::Direct => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
@@ -492,12 +545,17 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
-/// Both native HID and packet-based backends reach this before any keyboard mapping.
-fn observe_host_pad(slot: usize, pad: &PadState) {
-    if ACTIVITY.observe(slot, pad, now()) {
+/// Both native HID and packet-based backends reach this before any keyboard
+/// mapping, once per reading. True while a hand is on the pad.
+fn observe_host_pad(slot: usize, pad: &PadState) -> bool {
+    if !ACTIVITY.in_hand(slot, pad) {
+        return false;
+    }
+    if ACTIVITY.observe(slot, now()) {
         #[cfg(windows)]
         mouse::on_controller_gesture();
     }
+    true
 }
 
 fn maps_keys() -> bool {
@@ -509,13 +567,117 @@ fn maps_keys() -> bool {
 fn a_late_pad_sample_cannot_shorten_an_active_burst() {
     use mouse::ControlsMode::Auto;
     let activity = PadActivity::new();
-    let pressed = PadState { buttons: A, ..Default::default() };
 
-    assert!(activity.observe(0, &pressed, 200_000));
-    assert!(!activity.observe(0, &pressed, 100_000));
+    assert!(activity.observe(0, 200_000));
+    assert!(!activity.observe(0, 100_000));
     assert!(!activity.maps_keys(Auto, true, 499_999));
     assert!(activity.maps_keys(Auto, true, 500_000));
-    assert!(activity.observe(0, &pressed, 500_000));
+    assert!(activity.observe(0, 500_000));
+}
+
+/// What [`PadActivity::in_hand`] says to `pad` in slot 0.
+#[cfg(test)]
+fn in_hand(activity: &PadActivity, pad: PadState) -> bool {
+    activity.in_hand(0, &pad)
+}
+
+/// The stick of a worn pad, and its noise, for ten seconds of polls.
+#[cfg(test)]
+#[test]
+fn a_stick_that_rests_off_centre_is_not_in_use() {
+    use mouse::ControlsMode::Auto;
+    let activity = PadActivity::new();
+    let worn = PadState { left_x: -0.28, right_y: 0.44, left_trigger: 0.3, ..Default::default() };
+    assert!(worn.pressed(), "by its position alone it is pressed for good");
+    for poll in 0..1250_u16 {
+        let noise = f32::from(poll % 5) * 0.01 - 0.02;
+        let pad = PadState { left_x: worn.left_x + noise, right_y: worn.right_y - noise, ..worn };
+        assert!(!in_hand(&activity, pad), "poll {poll}");
+    }
+    // Another axis moving below the limit does not make the worn one count.
+    assert!(!in_hand(&activity, PadState { left_y: 0.2, ..worn }));
+    // A hand moves the same stick, and it falls back to where it rests.
+    assert!(in_hand(&activity, PadState { right_y: 0.9, ..worn }));
+    assert!(in_hand(&activity, worn), "the way back is movement");
+    assert!(activity.observe(0, 1_000_000));
+    assert!(!activity.maps_keys(Auto, true, 1_000_001));
+    assert!(!in_hand(&activity, worn));
+    assert!(activity.maps_keys(Auto, true, 1_300_000), "the keyboard and mouse are back");
+}
+
+/// Noise wider than the play one way is taken for a move once, not at every poll.
+#[cfg(test)]
+#[test]
+fn a_worn_stick_that_jitters_between_two_values_is_not_in_use() {
+    for (low, high) in [(0.41, 0.47), (0.36, 0.45), (-0.47, -0.41)] {
+        let activity = PadActivity::new();
+        let used = (0..1250_u16)
+            .filter(|poll| {
+                let left_x = if poll % 2 == 0 { low } else { high };
+                in_hand(&activity, PadState { left_x, ..Default::default() })
+            })
+            .count();
+        assert!(used <= 1, "{low} to {high}: in use at {used} polls");
+        // A hand is still noticed from there.
+        assert!(in_hand(&activity, PadState { left_x: 0.8, ..Default::default() }));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_deliberate_push_is_in_use_until_the_release() {
+    let activity = PadActivity::new();
+    let stick = |left_y: f32| PadState { left_y, ..Default::default() };
+    assert!(!in_hand(&activity, stick(0.0)));
+    // One percent of the way a poll: each step is less than the noise limit.
+    let first = (1..=100_u8).find(|&step| in_hand(&activity, stick(f32::from(step) / 100.0)));
+    let first = f32::from(first.expect("a slow push counts")) / 100.0;
+    assert!(first <= AXIS_OFF_REST + 2.0 * AXIS_MOVE, "{first}");
+    // Held still past half way it stays in use, either way.
+    for value in [0.6, 1.0, -0.6, -1.0] {
+        for _ in 0..200 {
+            assert!(in_hand(&activity, stick(value)), "{value}");
+        }
+    }
+    assert!(!in_hand(&activity, stick(0.0)), "let go");
+    assert!(!in_hand(&activity, stick(0.02)));
+}
+
+#[cfg(test)]
+#[test]
+fn triggers_and_buttons_are_in_use_while_down() {
+    let activity = PadActivity::new();
+    let idle = PadState::default();
+    assert!(!in_hand(&activity, idle));
+    for down in [
+        PadState { left_trigger: 1.0, ..idle },
+        PadState { right_trigger: 0.55, ..idle },
+        PadState { buttons: A, ..idle },
+        // Beside a stick that rests off centre too.
+        PadState { buttons: B, right_x: 0.3, ..idle },
+    ] {
+        for _ in 0..200 {
+            assert!(in_hand(&activity, down), "{down:?}");
+        }
+        assert!(!in_hand(&activity, idle), "let go of {down:?}");
+    }
+    // A light pull counts as it is made.
+    assert!(in_hand(&activity, PadState { right_trigger: 0.35, ..idle }));
+}
+
+/// A pad already in use at its first reading counts; one that only rests off
+/// centre does not, also after another pad was in its slot.
+#[cfg(test)]
+#[test]
+fn the_first_reading_of_a_pad_is_its_rest() {
+    let activity = PadActivity::new();
+    let worn = PadState { right_x: 0.4, ..Default::default() };
+    assert!(!in_hand(&activity, worn));
+    activity.gone(0);
+    assert!(!in_hand(&activity, PadState { right_x: -0.4, ..worn }));
+    activity.gone(0);
+    assert!(in_hand(&activity, PadState { left_y: 1.0, ..worn }));
+    assert!(!activity.in_hand(1, &worn), "each slot has its own");
 }
 
 #[cfg(test)]
@@ -523,20 +685,19 @@ fn a_late_pad_sample_cannot_shorten_an_active_burst() {
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
     use mouse::ControlsMode::{Auto, Direct, Mnk, Pad};
     let activity = PadActivity::new();
-    let pressed = PadState { buttons: A, ..Default::default() };
-    assert!(!activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10));
+    assert!(!activity.in_hand(0, &PadState { left_x: 0.1, ..Default::default() }));
     assert!(activity.maps_keys(Auto, false, 10));
-    assert!(activity.observe(0, &pressed, 100));
+    assert!(activity.observe(0, 100));
     assert!(!activity.maps_keys(Auto, true, 101));
     assert!(activity.maps_keys(Mnk, true, 101));
     assert!(activity.maps_keys(Direct, true, 101));
     // Polling a held, unchanged packet renews its priority.
-    assert!(!activity.observe(0, &pressed, 290_100));
-    activity.observe(1, &pressed, 300_000);
+    assert!(!activity.observe(0, 290_100));
+    activity.observe(1, 300_000);
     activity.gone(0);
     assert!(!activity.maps_keys(Auto, true, 599_999));
     assert!(activity.maps_keys(Auto, true, 600_000));
-    activity.observe(1, &pressed, 610_000);
+    activity.observe(1, 610_000);
     activity.gone(1);
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
@@ -593,9 +754,7 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        observe_host_pad(slot, pad);
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
-            HOST_PAD_USED.store(true, Ordering::Relaxed);
+        if observe_host_pad(slot, pad) && !HOST_PAD_USED.swap(true, Ordering::Relaxed) {
             tracing::debug!(slot, "input: first activity on a host pad");
         }
     }
@@ -1903,7 +2062,9 @@ impl Source for PlayStationSource {
             slot,
             playstation::mode(),
             playstation::pads_into,
-            |slot, ps_pad| observe_host_pad(slot, ps_pad),
+            |slot, ps_pad| {
+                observe_host_pad(slot, ps_pad);
+            },
         )
     }
 
@@ -3169,7 +3330,7 @@ mod playstation_source_tests {
             let pad = self.pads.lock().unwrap()[slot]?;
             // As SDL's and XInput's reads (`Packets::read_as`), without the
             // mouse: a pad with something down marks its slot active.
-            ACTIVITY.observe(slot, &pad, now());
+            if pad.pressed() { ACTIVITY.observe(slot, now()); }
             Some(pad)
         }
 
@@ -3372,7 +3533,7 @@ mod playstation_source_tests {
         // lowest vacant slot.
         inner_pads.lock().unwrap()[0] = Some(xb);
         assert_eq!(poll()[..3], [Some(xb), Some(ds4), Some(ds)]);
-        assert_ne!(ACTIVITY.0[0].load(Ordering::Relaxed), 0, "the takeover cleared the inner pad's activity");
+        assert_ne!(ACTIVITY.until[0].load(Ordering::Relaxed), 0, "the takeover cleared the inner pad's activity");
         assert_eq!(owners()[..3], [u64::MAX, 43, 42]);
         reset();
     }
@@ -3404,20 +3565,20 @@ mod playstation_source_tests {
                         out.clear();
                         out.push((42, ds));
                     },
-                    |slot, pad| { ACTIVITY.observe(slot, pad, 1); },
+                    |slot, pad| { if pad.pressed() { ACTIVITY.observe(slot, 1); } },
                 )
             })
         };
 
         // HID owns the slot and has recently been active.
         assert_eq!(poll()[..1], [Some(ds)]);
-        assert_ne!(ACTIVITY.0[0].load(Ordering::Relaxed), 0);
+        assert_ne!(ACTIVITY.until[0].load(Ordering::Relaxed), 0);
 
         // An idle inner pad takes the slot. Its read must not leave the old
         // HID pad's activity window alive for another 300 ms.
         inner_pads.lock().unwrap()[0] = Some(idle);
         assert_eq!(poll()[..1], [Some(idle)]);
-        assert_eq!(ACTIVITY.0[0].load(Ordering::Relaxed), 0);
+        assert_eq!(ACTIVITY.until[0].load(Ordering::Relaxed), 0);
 
         reset();
     }
@@ -3449,11 +3610,11 @@ mod playstation_source_tests {
         // An inner pad with no HID pad anywhere: pressed, then let go.
         inner_pads.lock().unwrap()[0] = Some(pressed);
         assert_eq!(poll()[..1], [Some(pressed)]);
-        ACTIVITY.observe(0, &pressed, 1);
+        ACTIVITY.observe(0, 1);
         inner_pads.lock().unwrap()[0] = Some(idle);
         assert_eq!(poll()[..1], [Some(idle)]);
         // Its idle sample is not a takeover, so the window it opened stays.
-        assert_ne!(ACTIVITY.0[0].load(Ordering::Relaxed), 0);
+        assert_ne!(ACTIVITY.until[0].load(Ordering::Relaxed), 0);
 
         reset();
     }
@@ -3501,7 +3662,7 @@ mod playstation_source_tests {
         inner_pads.lock().unwrap()[0] = Some(xb);
         assert_eq!(poll(&[])[..2], [Some(xb), None]);
         assert_eq!(SENT.take(), [(42, 0, 0)], "the takeover left the HID pad rumbling");
-        assert_ne!(ACTIVITY.0[0].load(Ordering::Relaxed), 0, "the takeover cleared the inner pad's activity");
+        assert_ne!(ACTIVITY.until[0].load(Ordering::Relaxed), 0, "the takeover cleared the inner pad's activity");
         assert_eq!(poll(&[])[..2], [Some(xb), None]);
         assert!(SENT.take().is_empty(), "the stop went out more than once");
 

@@ -10,7 +10,7 @@
 //! several pads hands control to a remaining connected pad; unplugging the last
 //! pad disconnects the logical device so [`super::drop_pause`] still triggers.
 
-use super::{LastInput, PADS, PadState};
+use super::{LastInput, PADS, PadRests, PadState};
 
 /// Axis/trigger threshold required to auto-switch the active host pad.
 /// Higher than [`PadState::pressed`] (`0.25`) so mild resting stick drift on an
@@ -55,6 +55,8 @@ pub(super) struct Takeover {
     prev_buttons: [u32; PADS],
     /// Per-axis/trigger direction bits above threshold on the previous poll.
     prev_axes: [u16; PADS],
+    /// Where each host slot's sticks and triggers rest.
+    rests: PadRests,
 }
 
 pub(super) struct PollResult {
@@ -62,7 +64,8 @@ pub(super) struct PollResult {
     pub(super) fallback: Option<PadState>,
     /// Previous host slot whose rumble motors should be stopped after an active-pad switch.
     pub(super) switched_from: Option<usize>,
-    /// Input family of the selected pad, only while that pad is actually pressed.
+    /// Input family of the selected pad, only while a hand is on that pad
+    /// ([`PadRests::in_hand`]).
     pub(super) active_input: Option<LastInput>,
 }
 
@@ -100,6 +103,7 @@ impl Takeover {
         input_kinds: [Option<LastInput>; PADS],
     ) -> PollResult {
         let mut new_input = [false; PADS];
+        let mut in_hand = [false; PADS];
         let active = self.slot.and_then(|slot| {
             pads[slot]
                 .as_ref()
@@ -108,6 +112,7 @@ impl Takeover {
         for (i, pad) in pads.iter().enumerate() {
             if let Some(p) = pad {
                 if !blocked {
+                    in_hand[i] = self.rests.in_hand(i, p);
                     let axes = deliberate_axes(p);
                     if self.seen[i] {
                         // What the active pad holds as well may be a late copy
@@ -129,6 +134,7 @@ impl Takeover {
                 self.seen[i] = false;
                 self.prev_buttons[i] = 0;
                 self.prev_axes[i] = 0;
+                self.rests.gone(i);
             }
         }
 
@@ -187,12 +193,7 @@ impl Takeover {
             switched_from = Some(cur);
         }
 
-        let active_input = self.slot.and_then(|slot| {
-            pads[slot]
-                .as_ref()
-                .filter(|pad| pad.pressed())
-                .and_then(|_| input_kinds[slot])
-        });
+        let active_input = self.slot.filter(|&slot| in_hand[slot]).and_then(|slot| input_kinds[slot]);
 
         let fallback = if let (Some(dev), Some(active)) = (self.device, self.slot) {
             let active_state = pads[active];
@@ -467,6 +468,27 @@ mod tests {
         let res = t.poll_with_inputs(&mut pads, false, false, kinds);
         assert_eq!(res.switched_from, Some(0));
         assert_eq!(res.active_input, Some(LastInput::PlayStationPad));
+    }
+
+    /// A worn stick of the pad in use must not take the prompts, and with
+    /// them the mouse, from the player's keyboard at every poll.
+    #[test]
+    fn a_worn_stick_of_the_active_pad_is_no_input() {
+        let mut t = Takeover::default();
+        let kinds = [Some(LastInput::Pad), None, None, None];
+        let mut input = |state, blocked| {
+            t.poll_with_inputs(&mut [state, None, None, None], false, blocked, kinds).active_input
+        };
+        for poll in 0..100_u8 {
+            let noise = f32::from(poll % 5) * 0.01 - 0.02;
+            assert_eq!(input(axes(0.4 + noise, 0.0, 0.0, 0.0), false), None, "poll {poll}");
+        }
+        assert_eq!(input(axes(0.9, 0.0, 0.0, 0.0), false), Some(LastInput::Pad));
+        assert_eq!(input(axes(0.4, 0.0, 0.0, 0.0), false), Some(LastInput::Pad), "the way back");
+        assert_eq!(input(axes(0.4, 0.0, 0.0, 0.0), false), None);
+        // The settings overlay hands over neutral states: they move no rest.
+        assert_eq!(input(pad(0), true), None);
+        assert_eq!(input(axes(0.4, 0.0, 0.0, 0.0), false), None, "after the overlay");
     }
 
     #[test]
