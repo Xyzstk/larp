@@ -2659,11 +2659,12 @@ impl<T: StoreTexture> Store<T> {
     /// A finer set of `name`'s source in the store that a handle of
     /// description `key` could be given ([`Store::find`]): made, and of that
     /// description. Only such a set lets a coarser one go.
+    /// A pending texture (unmade() == false) does not have allocated bytes yet.
     fn has_usable_finer(&self, name: Name, key: &[u32; 14]) -> bool {
         self.by_content.finer(name).any(|first| {
             self.by_name
                 .get(&Name { first, ..name })
-                .is_some_and(|s| s.key == *key && !s.hosted.unmade())
+                .is_some_and(|s| s.key == *key && s.hosted.bytes().is_some())
         })
     }
 
@@ -2722,7 +2723,7 @@ impl<T: StoreTexture> Store<T> {
     /// the store is short of room ([`Store::short_of_room`]).
     /// Retaining the index in place avoids allocating a temporary name list.
     fn drop_coarser_kept(&mut self, name: Name, frame: u64) {
-        let Some(finer_key) = self.by_name.get(&name).filter(|s| !s.hosted.unmade()).map(|s| s.key) else {
+        let Some(finer_key) = self.by_name.get(&name).filter(|s| s.hosted.bytes().is_some()).map(|s| s.key) else {
             return;
         };
         if !self.short_of_room(0) {
@@ -8229,6 +8230,73 @@ mod store_content_tests {
         assert_eq!(store.kept_bytes, 64);
         release(&mut store, fine, &fine_texture, 22);
         assert!(store.find(coarse, &[0; 14], 0).is_some());
+    }
+
+    #[test]
+    fn pending_finer_does_not_replace_kept_coarser_until_allocated() {
+        let coarse = name(3, 7, 6);
+        let fine = name(3, 7, 2);
+        let coarse_texture = FakeTexture::made(64);
+        let fine_texture = FakeTexture::pending();
+        assert!(!fine_texture.unmade());
+        assert_eq!(fine_texture.bytes(), None);
+        let mut store = roomy();
+        keep(&mut store, coarse, &coarse_texture, 10);
+        store.pressure_need = 1;
+        enter(&mut store, fine, &fine_texture, 11);
+        assert!(store.by_name.contains_key(&coarse));
+        assert_eq!(store.kept_bytes, 64);
+        assert!(store.deferred.is_empty());
+        // Pending store reuse is still allowed; only replacement requires allocated bytes.
+        let (found, _) = store.find(fine, &[0; 14], 0).expect("pending reuse");
+        assert!(found.same(&fine_texture));
+        release(&mut store, fine, &found, 12);
+        fine_texture.make(128);
+        release(&mut store, fine, &fine_texture, 13);
+        assert!(!store.by_name.contains_key(&coarse));
+        assert_eq!(store.kept_bytes, 128);
+        assert_eq!(store.deferred.len(), 1);
+        assert!(store.deferred[0].same(&coarse_texture));
+    }
+
+    #[test]
+    fn releasing_coarser_while_finer_is_pending_or_failed_is_not_replacement() {
+        let coarse = name(3, 7, 6);
+        let fine = name(3, 7, 2);
+        let coarse_texture = FakeTexture::made(64);
+        let pending = FakeTexture::pending();
+        let mut store = roomy();
+        store.pressure_need = 1;
+        enter(&mut store, fine, &pending, 20);
+        keep(&mut store, coarse, &coarse_texture, 21);
+        assert_eq!(store.kept_bytes, 64);
+        assert!(store.deferred.is_empty());
+        pending.0.bytes.set(None).expect("pending allocation failed");
+        assert!(pending.unmade());
+        release(&mut store, fine, &pending, 22);
+        assert!(!store.by_name.contains_key(&fine));
+        assert!(store.find(coarse, &[0; 14], 0).is_some_and(|(t, _)| t.same(&coarse_texture)));
+        assert_consistent(&store);
+    }
+
+    #[test]
+    fn pending_finer_does_not_override_ordinary_kept_ceiling() {
+        let coarse = name(3, 7, 6);
+        let fine = name(3, 7, 2);
+        let coarse_texture = FakeTexture::made(64);
+        let pending = FakeTexture::pending();
+        let mut store = Store::<FakeTexture>::default();
+        enter(&mut store, fine, &pending, 30);
+        enter(&mut store, coarse, &coarse_texture, 31);
+        store.release_at(coarse, &coarse_texture, 32, |store| {
+            store.trim_to_limit(|store, why| store.drop_oldest(32, why));
+        });
+        assert!(!store.by_name.contains_key(&coarse));
+        assert_eq!(store.kept_bytes, 0);
+        assert!(store.by_name.contains_key(&fine));
+        assert_eq!(store.deferred.len(), 1);
+        assert!(store.deferred[0].same(&coarse_texture));
+        assert_consistent(&store);
     }
 
     #[test]
