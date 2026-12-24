@@ -1050,6 +1050,108 @@ pub(super) fn rumble_report_with_lightbar(
     r
 }
 
+/// The rest before a report that did not go out is sent again: a try can hold
+/// the pad's reader up for `host::WRITE_MS`, and with it the pad's input.
+/// Counted from the end of the failed try, which may have taken all of that
+/// time. Doubled at each failure in a row, up to [`RESEND_MOST`].
+#[cfg(any(windows, test))]
+const RESEND_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+#[cfg(any(windows, test))]
+const RESEND_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a pad was sent, and what it is still owed.
+#[cfg(any(windows, test))]
+struct Output {
+    pad: Sony,
+    bluetooth: bool,
+    /// The device's output report length.
+    length: usize,
+    /// The speeds, effects and light bar of the last report that went out. A
+    /// new connection's motors are still.
+    speeds: (u16, u16),
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    /// The light bar may show a colour of the title's.
+    lit: bool,
+    /// The reports that did not go out since the last one that did, the
+    /// state the last of them asked for, and when that state is sent again.
+    failed: u32,
+    tried: ((u16, u16), Triggers, Option<[u8; 3]>),
+    again: Option<std::time::Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl Output {
+    /// Trigger effects nobody knows: a pad keeps the last one it was sent (a
+    /// run that ended, or crashed, with one set leaves it stiff). As if one
+    /// were set, so the next report releases both triggers.
+    const UNKNOWN: Triggers = Triggers { left: [0xFF; 11], right: [0xFF; 11] };
+
+    fn new(pad: Sony, bluetooth: bool, length: usize) -> Self {
+        Output {
+            pad,
+            bluetooth,
+            length,
+            speeds: (0, 0),
+            triggers: Self::UNKNOWN,
+            lightbar: None,
+            lit: false,
+            failed: 0,
+            tried: ((0, 0), Self::UNKNOWN, None),
+            again: None,
+        }
+    }
+
+    /// Sends the state the title wants through `write` (`false`: the report
+    /// did not go out) if the pad was not sent it yet. `None`: nothing was
+    /// sent; else whether the report went out.
+    ///
+    /// After one that did not, what the pad has is not known (it may have
+    /// taken the report all the same), so the state wanted is owed even where
+    /// it is the one sent before: a stop is never left out. The same state
+    /// rests first ([`RESEND_AFTER`]); another goes at once, as ever.
+    /// `clock` is read again behind a failed write: the rest starts there.
+    fn sync(
+        &mut self,
+        speeds: (u16, u16),
+        triggers: Triggers,
+        lightbar: Option<[u8; 3]>,
+        clock: impl Fn() -> std::time::Instant,
+        write: impl FnOnce(&[u8]) -> bool,
+    ) -> Option<bool> {
+        let new_lightbar = lightbar.is_some() && lightbar != self.lightbar;
+        let changed = speeds != self.speeds || triggers != self.triggers || new_lightbar;
+        let wanted = (speeds, triggers, lightbar);
+        match self.again {
+            Some(at) if wanted == self.tried && clock() < at => return None,
+            None if !changed => return None,
+            _ => {}
+        }
+        let sent = if self.again.is_some() { Self::UNKNOWN } else { self.triggers };
+        let report = rumble_report_with_lightbar(
+            self.pad,
+            self.bluetooth,
+            self.length,
+            speeds.0,
+            speeds.1,
+            resolve_trigger_transition(sent, triggers),
+            lightbar,
+        );
+        let out = write(&report);
+        if out {
+            (self.speeds, self.triggers, self.lightbar) = wanted;
+            self.lit = lightbar.is_some();
+            (self.failed, self.again) = (0, None);
+        } else {
+            let rest = RESEND_AFTER.saturating_mul(1 << self.failed.min(16)).min(RESEND_MOST);
+            self.lit |= lightbar.is_some();
+            self.failed = self.failed.saturating_add(1);
+            (self.tried, self.again) = (wanted, Some(clock() + rest));
+        }
+        Some(out)
+    }
+}
+
 /// Builds the shutdown output report sent when the game exits: stops both
 /// rumble motors, explicitly releases both DualSense adaptive triggers (`0x05`),
 /// and optionally restores the default light bar colour if the title changed it.
@@ -1216,7 +1318,7 @@ mod host {
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar, mac,
-        parse, raw_clicks, release_report, resolve_trigger_transition, rumble_report_with_lightbar,
+        parse, raw_clicks, release_report, rumble_report_with_lightbar,
         serial_mac, sync_active_hooks, triggers,
     };
 
@@ -1634,12 +1736,12 @@ mod host {
             return true;
         }
         // SAFETY: cancel the write and wait for it to end, so nothing reads
-        // the report once we return.
+        // the report once we return. The cancel can lose to the write: that
+        // one went out, and says so here.
         unsafe {
             CancelIoEx(handle, &overlapped);
-            GetOverlappedResult(handle, &overlapped, &mut put, 1);
+            GetOverlappedResult(handle, &overlapped, &mut put, 1) != 0
         }
-        false
     }
 
     // The first path opened owns the connection until it goes away. Windows
@@ -1812,17 +1914,9 @@ mod host {
                 CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
             )
         };
-        // The speeds and effects the pad was sent last (a new connection's
-        // motors are still) and the ones the title wants.
-        let (mut sent, mut wanted) = ((0, 0), (0, 0));
-        // A pad keeps the last trigger effect it was sent (a run that ended,
-        // or crashed, with one set leaves it stiff); as if one were set, so
-        // the first report releases both triggers.
-        let mut sent_triggers = Triggers {
-            left: [0xFF; 11],
-            right: [0xFF; 11],
-        };
-        let mut sent_lightbar: Option<[u8; 3]> = None;
+        // What the pad was sent, and the speeds the title wants.
+        let mut sent = super::Output::new(kind, bluetooth, reports.output);
+        let mut wanted = (0, 0);
         let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -1836,31 +1930,16 @@ mod host {
             }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
-            let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
-                && reports.output > 0
-                && !wrote.is_null()
-            {
-                let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = lightbar;
-                let report = rumble_report_with_lightbar(
-                    kind,
-                    bluetooth,
-                    reports.output,
-                    wanted.0,
-                    wanted.1,
-                    outgoing_triggers,
-                    lightbar,
-                );
-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
-                {
+            if reports.output > 0 && !wrote.is_null() {
+                let out = sent.sync(wanted, wanted_triggers, lightbar, Instant::now, |report| {
+                    write(handle, wrote, report)
+                });
+                if out == Some(false) && !write_failed && !RELEASING.load(Ordering::Acquire) {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
                         bluetooth,
-                        "a PlayStation pad rumble report did not go out"
+                        "a PlayStation pad rumble report did not go out; it is sent again (said once)"
                     );
                 }
             }
@@ -1992,7 +2071,7 @@ mod host {
             }
             if reports.output > 0 && !wrote.is_null() {
                 let report =
-                    release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
+                    release_report(kind, bluetooth, reports.output, sent.lit);
                 let _ = write(handle, wrote, &report);
             }
         }
@@ -3003,6 +3082,132 @@ mod tests {
         // Late `set_levels` during shutdown must not repopulate trigger state.
         set_levels(1.0, 1.0);
         assert_eq!(triggers(), Triggers::default());
+    }
+
+    /// A pad of a new connection behind its first report, the clock at `at`,
+    /// and one [`Output::sync`] with no light bar: what it returned, and the
+    /// report it wrote.
+    fn settled(pad: Sony, bluetooth: bool, length: usize, at: std::time::Instant) -> Output {
+        let mut out = Output::new(pad, bluetooth, length);
+        assert_eq!(synced(&mut out, (0, 0), Triggers::default(), at, true).0, Some(true));
+        assert_eq!(synced(&mut out, (0, 0), Triggers::default(), at, true), (None, None));
+        out
+    }
+
+    fn synced(
+        out: &mut Output,
+        speeds: (u16, u16),
+        triggers: Triggers,
+        at: std::time::Instant,
+        works: bool,
+    ) -> (Option<bool>, Option<Vec<u8>>) {
+        let mut wrote = None;
+        let went = out.sync(speeds, triggers, None, || at, |report| {
+            wrote = Some(report.to_vec());
+            works
+        });
+        (went, wrote)
+    }
+
+    /// A start that did not go out is sent again, byte for byte, after a rest.
+    #[test]
+    fn a_rumble_that_did_not_go_out_is_sent_again_after_a_rest() {
+        let (idle, t0) = (Triggers::default(), std::time::Instant::now());
+        let mut out = settled(Sony::DualShock4, false, 32, t0);
+        let (went, first) = synced(&mut out, (512, 0), idle, t0, false);
+        assert_eq!(went, Some(false));
+        assert_eq!(first.as_ref().map(|r| (r[4], r[5])), Some((0, 2)));
+        // Not at the pad's next input report: that would hold up its input.
+        assert_eq!(synced(&mut out, (512, 0), idle, t0 + RESEND_AFTER / 2, true), (None, None));
+        let t1 = t0 + RESEND_AFTER;
+        assert_eq!(synced(&mut out, (512, 0), idle, t1, false), (Some(false), first.clone()));
+        // The second rest is twice as long.
+        assert_eq!(synced(&mut out, (512, 0), idle, t1 + RESEND_AFTER, true), (None, None));
+        assert_eq!(synced(&mut out, (512, 0), idle, t1 + RESEND_AFTER * 2, true), (Some(true), first));
+        assert_eq!(synced(&mut out, (512, 0), idle, t1 + RESEND_MOST, true), (None, None), "sent once");
+    }
+
+    /// A write that fails may take as long as one is waited for, longer than
+    /// the first rest: the rest starts at its end, so the pad's input is read
+    /// between two tries. Another state still goes at once.
+    #[test]
+    fn the_rest_starts_when_the_failed_write_ends() {
+        use std::time::Duration;
+        const SLOW: Duration = Duration::from_millis(100);
+        const TICK: Duration = Duration::from_millis(1);
+        let idle = Triggers::default();
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut out = settled(Sony::DualShock4, false, 32, clock.get());
+        let sync = |out: &mut Output, speeds| {
+            out.sync(speeds, idle, None, || clock.get(), |_| {
+                clock.set(clock.get() + SLOW);
+                false
+            })
+        };
+        assert!(SLOW > RESEND_AFTER);
+        for rest in [RESEND_AFTER, RESEND_AFTER * 2] {
+            assert_eq!(sync(&mut out, (512, 0)), Some(false));
+            let ended = clock.get();
+            assert_eq!(sync(&mut out, (512, 0)), None, "tried again with no rest");
+            clock.set(ended + rest - TICK);
+            assert_eq!(sync(&mut out, (512, 0)), None, "tried again before {rest:?}");
+            assert_eq!(clock.get(), ended + rest - TICK, "nothing was written");
+            clock.set(ended + rest);
+        }
+        assert_eq!(sync(&mut out, (512, 0)), Some(false));
+        assert_eq!(sync(&mut out, (0, 0)), Some(false), "a stop does not rest");
+    }
+
+    /// The stop goes out whatever became of the start: a start that did not
+    /// go out may have reached the pad, and a stop that did not is sent again.
+    #[test]
+    fn a_stop_is_never_left_out() {
+        let (idle, t0) = (Triggers::default(), std::time::Instant::now());
+        for start_works in [true, false] {
+            let mut out = settled(Sony::DualShock4, false, 32, t0);
+            assert_eq!(synced(&mut out, (512, 0), idle, t0, start_works).0, Some(start_works));
+            // At once: another state does not rest.
+            let (went, stop) = synced(&mut out, (0, 0), idle, t0, false);
+            assert_eq!(went, Some(false), "start went out: {start_works}");
+            assert_eq!(stop.as_ref().map(|r| (r[4], r[5])), Some((0, 0)));
+            let later = t0 + RESEND_MOST;
+            assert_eq!(synced(&mut out, (0, 0), idle, later, true), (Some(true), stop));
+            assert_eq!(synced(&mut out, (0, 0), idle, later + RESEND_MOST, true), (None, None));
+        }
+    }
+
+    /// A trigger effect whose report did not go out is released by name all
+    /// the same once the title wants none.
+    #[test]
+    fn a_trigger_effect_that_may_have_reached_the_pad_is_released() {
+        let (idle, t0) = (Triggers::default(), std::time::Instant::now());
+        let pull = Triggers { right: encode_multi_position(0x21, [2; 10], 0), ..idle };
+        for (bluetooth, length, right) in [(false, 48, 11..22), (true, 547, 13..24)] {
+            for works in [true, false] {
+                let mut out = settled(Sony::DualSense, bluetooth, length, t0);
+                let set = synced(&mut out, (0, 0), pull, t0, works).1.expect("a report");
+                assert_eq!(set[right.clone()], pull.right);
+                let (went, release) = synced(&mut out, (0, 0), idle, t0, true);
+                assert_eq!(went, Some(true));
+                assert_eq!(release.expect("a report")[right.clone()], effect_off(), "went out: {works}");
+            }
+        }
+    }
+
+    /// A pad that takes no report at all is tried less and less often, and a
+    /// colour it may show counts for the reset at the exit.
+    #[test]
+    fn a_pad_that_takes_no_report_is_tried_every_five_seconds_at_most() {
+        let t0 = std::time::Instant::now();
+        let mut out = settled(Sony::DualSense, false, 48, t0);
+        let mut tries = 0;
+        for ms in (0..60_000).step_by(4) {
+            let at = t0 + std::time::Duration::from_millis(ms);
+            let went = out.sync((1, 1), Triggers::default(), Some([1, 2, 3]), || at, |_| false);
+            tries += u32::from(went.is_some());
+        }
+        assert!((15..=20).contains(&tries), "{tries} tries in a minute");
+        assert!(out.lit);
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then
