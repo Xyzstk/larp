@@ -248,7 +248,7 @@ impl Front {
             return;
         }
         let need = 1 + args.len();
-        if self.buffer_direct && self.words.len().saturating_add(need) > merge::MERGE_BACKLOG {
+        if self.buffer_direct && self.words.len().saturating_add(need) > merge::HOLD_LIMIT {
             self.give(!holding());
         } else if self.classify_whole && self.words.len().saturating_add(need) > BACKLOG && !holding() {
             self.give(true);
@@ -270,7 +270,7 @@ impl Front {
             return;
         }
         let need = 1 + args.len() + blobs.iter().map(|blob| blob.len().div_ceil(8)).sum::<usize>();
-        if self.buffer_direct && self.words.len().saturating_add(need) > merge::MERGE_BACKLOG {
+        if self.buffer_direct && self.words.len().saturating_add(need) > merge::HOLD_LIMIT {
             self.give(!holding());
         }
         let overflow = self.classify_whole && self.words.len().saturating_add(need) > BACKLOG;
@@ -311,7 +311,7 @@ impl Front {
         if holding() {
             return;
         }
-        if self.buffer_direct && self.words.len() < merge::MERGE_BACKLOG {
+        if self.buffer_direct && self.words.len() <= merge::HOLD_LIMIT {
             return;
         }
         if !defer_chunk(self.classify_whole, self.words.len()) {

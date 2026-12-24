@@ -569,6 +569,30 @@ fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
     }
 }
 
+/// End any queries left open by a guest at a merged guest boundary without
+/// resolving the list's accumulated occlusion chunks yet (`close` resolves all
+/// chunks once at the end of the native list).
+pub(crate) fn close_open(list: &crate::host::HostList) {
+    if !list.queries().open() {
+        return;
+    }
+    let mut q = list.queries().state();
+    if q.open.is_empty() {
+        list.queries().open.store(false, Ordering::Relaxed);
+        return;
+    }
+    q.end_segment(list);
+    list.queries().open.store(false, Ordering::Relaxed);
+    drain_open(&mut q.open, |o| {
+        count(C_OPEN_AT_CLOSE, 1);
+        list.defer_write(
+            o.answers.answer(o.index) as *mut u8,
+            crate::queue::Written::Own(OLD),
+            8,
+        );
+    });
+}
+
 /// Before `list` closes: its open segment ends, queries still open get the
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {

@@ -18371,6 +18371,33 @@ impl Host {
         })
     }
 
+    /// Whether the host GPU supports per-draw variable shading rate; logged once.
+    pub(crate) fn variable_shading_rate(&self) -> bool {
+        static VRS: OnceLock<bool> = OnceLock::new();
+        *VRS.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS6,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let supported = ok
+                && options.VariableShadingRateTier
+                    != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+            tracing::info!(
+                supported,
+                tier = options.VariableShadingRateTier.0,
+                "host device: variable shading rate"
+            );
+            supported
+        })
+    }
+
     /// A new list, open for recording on one of this thread's allocators.
     #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
@@ -23657,27 +23684,40 @@ impl HostList {
     /// End one DIRECT guest on this still-open native list. Keep the ordered
     /// layout entries, named scopes, scratch cursor, deferred steps, open uses,
     /// card ranges, side-list leases, indirect scratch and all resource holds
-    /// until retirement. Wait-targeted value writes, waits, queries, RR and RT
-    /// stay separate.
+    /// until retirement. Wait-targeted value writes, waits, RR and RT stay
+    /// separate.
     pub(crate) fn guest_boundary(&self) {
         self.leave_mesh();
-        crate::barriers::flush(self);
+        crate::query::close_open(self);
+        let rt = self.rt_read.load(Ordering::Relaxed) || self.rt_write.load(Ordering::Relaxed);
+        let foreign = self.pass_state.swap(false, Ordering::Relaxed);
+        let replayable = !foreign;
+        let will_soft = crate::barrier_compiler::SoftBoundarySplicer::will_soft(
+            true,
+            replayable && self.is_direct && !self.compute_list,
+            rt,
+        );
+        if !will_soft {
+            crate::barriers::flush(self);
+        }
         {
             let mut deferred = self.deferred();
             deferred.at_close.run(true);
             deferred.refreshed.clear();
             deferred.textures.clear();
             deferred.directory = Default::default();
+            // `merge::boundary_with` closes any list with `budget_charged()`
+            // before calling `guest_boundary()`, so each guest keeps its own
+            // independent `2^27` indirect clamp budget. `guest_boundary()` never
+            // calls `card_budget_out()` on a still-open list.
         }
         self.own_back();
-        self.after_full_barrier.store(false, Ordering::Relaxed);
+        if !will_soft {
+            self.after_full_barrier.store(false, Ordering::Relaxed);
+        }
         self.invalidate_reads();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
-        self.pass_state.store(false, Ordering::Relaxed);
-        // SAFETY: the translation worker exclusively owns an open DIRECT
-        // list outside queries and render passes. Clear native dynamic state
-        // as well as root and OM bindings. The next bind restores its heaps.
-        unsafe { self.list.ClearState(None) };
+        crate::barrier_compiler::SoftBoundarySplicer::reset_with(self, true, replayable, rt);
         crate::cardzones::own(self, crate::cardzones::START);
     }
 
@@ -38449,6 +38489,7 @@ pub(crate) mod pix_test_support {
         CopyTexture,
         CopyBufferRegion(usize, usize, u64),
         WriteBufferImmediate(u32),
+        Blend,
         Close,
     }
 
@@ -38478,11 +38519,15 @@ pub(crate) mod pix_test_support {
         refs: AtomicU32,
         ops: Arc<Mutex<Vec<MockListPixOp>>>,
         failures: Arc<Mutex<Vec<String>>>,
+        clear_states: Arc<AtomicU32>,
+        shading_rates: Arc<AtomicU32>,
     }
 
     pub(crate) struct MockListLog {
         pub(crate) ops: Arc<Mutex<Vec<MockListPixOp>>>,
         pub(crate) failures: Arc<Mutex<Vec<String>>>,
+        pub(crate) clear_states: Arc<AtomicU32>,
+        pub(crate) shading_rates: Arc<AtomicU32>,
     }
 
     static UNEXPECTED_MOCK_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -38737,7 +38782,7 @@ pub(crate) mod pix_test_support {
         t[SLOT_RELEASE] = mock_release as *const ();
         t[SLOT_CLOSE] = mock_close as *const ();
         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, ClearState) / size_of::<*const ()>()] =
-            mock_set_object as *const ();
+            mock_clear_state as *const ();
         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, DrawInstanced) / size_of::<*const ()>()] =
             mock_draw_instanced as *const ();
         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, DrawIndexedInstanced) / size_of::<*const ()>()] =
@@ -38786,6 +38831,10 @@ pub(crate) mod pix_test_support {
             mock_om_set_blend_factor as *const ();
         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSetStencilRef) / size_of::<*const ()>()] =
             mock_om_set_stencil_ref as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList1_Vtbl, OMSetDepthBounds) / size_of::<*const ()>()] =
+            mock_om_set_depth_bounds as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList5_Vtbl, RSSetShadingRate) / size_of::<*const ()>()] =
+            mock_rs_set_shading_rate as *const ();
         t[SLOT_RESOURCE_BARRIER] = mock_resource_barrier as *const ();
         t[SLOT_COPY_BUFFER_REGION] = mock_copy_buffer_region as *const ();
         t[SLOT_WRITE_BUFFER_IMMEDIATE] = mock_write_buffer_immediate as *const ();
@@ -38797,6 +38846,20 @@ pub(crate) mod pix_test_support {
         t
     }
 
+    unsafe extern "system" fn mock_clear_state(this: *mut c_void, _pso: *mut c_void) {
+        // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.clear_states.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "system" fn mock_rs_set_shading_rate(
+        this: *mut c_void,
+        _base: D3D12_SHADING_RATE,
+        _combiners: *const D3D12_SHADING_RATE_COMBINER,
+    ) {
+        // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.shading_rates.fetch_add(1, Ordering::Relaxed);
+    }
     unsafe extern "system" fn mock_set_object(_this: *mut c_void, _obj: *mut c_void) {}
     unsafe extern "system" fn mock_set_descriptor_heaps(
         _this: *mut c_void,
@@ -38830,8 +38893,13 @@ pub(crate) mod pix_test_support {
         _count: u32,
         _rects: *const windows::Win32::Foundation::RECT,
     ) {}
-    unsafe extern "system" fn mock_om_set_blend_factor(_this: *mut c_void, _blend_factor: *const f32) {}
+    unsafe extern "system" fn mock_om_set_blend_factor(this: *mut c_void, _blend_factor: *const f32) {
+        // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Blend);
+    }
     unsafe extern "system" fn mock_om_set_stencil_ref(_this: *mut c_void, _stencil_ref: u32) {}
+    unsafe extern "system" fn mock_om_set_depth_bounds(_this: *mut c_void, _min: f32, _max: f32) {}
 
     unsafe extern "system" fn mock_copy_texture_region(
         this: *mut c_void,
@@ -39125,11 +39193,15 @@ pub(crate) mod pix_test_support {
     pub(crate) fn mock_host_list() -> (HostList, MockListLog) {
         let ops = Arc::new(Mutex::new(Vec::new()));
         let failures = Arc::new(Mutex::new(Vec::new()));
+        let clear_states = Arc::new(AtomicU32::new(0));
+        let shading_rates = Arc::new(AtomicU32::new(0));
         let raw = Box::into_raw(Box::new(MockD3D12List {
             vtbl: &raw const MOCK_VTBL.0,
             refs: AtomicU32::new(2),
             ops: Arc::clone(&ops),
             failures: Arc::clone(&failures),
+            clear_states: Arc::clone(&clear_states),
+            shading_rates: Arc::clone(&shading_rates),
         }));
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
@@ -39191,7 +39263,7 @@ pub(crate) mod pix_test_support {
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
         };
-        (host_list, MockListLog { ops, failures })
+        (host_list, MockListLog { ops, failures, clear_states, shading_rates })
     }
 
     #[test]

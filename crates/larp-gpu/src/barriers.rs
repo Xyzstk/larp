@@ -844,6 +844,10 @@ pub(crate) fn compute_record(kind: u32, words: &[u64]) -> bool {
 
 /// Required list edges of a packed barrier record. A depth read may
 /// require an incoming layout bridge before any commands of its guest.
+/// Texture `SYNC_NONE` and `LAYOUT_UNDEFINED` edges are cut conservatively
+/// because distinct guest texture pointers may alias overlapping physical
+/// memory in the pool heap (`crate::poolheap::pooled`), and host backing
+/// ownership is not proven disjoint at classification time.
 /// The caller retains the record's resource through translation.
 pub(crate) fn guest_edges(
     kind: u32,
@@ -870,6 +874,59 @@ pub(crate) fn guest_edges(
         }
         _ => None,
     }
+}
+
+#[test]
+fn guest_edges_cuts_sync_none_undefined_and_depth_bridge_conservatively() {
+    let sync = |a: u32, b: u32| u64::from(a) | (u64::from(b) << 32);
+    // Global and buffer records carry no texture scope cuts.
+    assert_eq!(
+        guest_edges(0, &[sync(SYNC_ALL, SYNC_ALL), 0], |_| unreachable!()),
+        Some([false, false])
+    );
+    assert_eq!(
+        guest_edges(GROUP_BUFFER, &[sync(SYNC_ALL, SYNC_ALL), 0, 0x1000, 0, 64], |_| unreachable!()),
+        Some([false, false])
+    );
+    // Split sync bit is rejected.
+    let split = windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+    assert_eq!(guest_edges(0, &[sync(split, SYNC_ALL), 0], |_| false), None);
+    // Texture with SYNC_NONE before/after or LAYOUT_UNDEFINED cuts unconditionally.
+    let tex_a = 0x1234usize;
+    assert_eq!(
+        guest_edges(
+            GROUP_TEXTURE,
+            &[sync(SYNC_NONE, SYNC_ALL), 0, 0, tex_a as u64],
+            |_| false,
+        ),
+        Some([true, false])
+    );
+    assert_eq!(
+        guest_edges(
+            GROUP_TEXTURE,
+            &[sync(SYNC_ALL, SYNC_NONE), 0, 0, tex_a as u64],
+            |_| false,
+        ),
+        Some([false, true])
+    );
+    assert_eq!(
+        guest_edges(
+            GROUP_TEXTURE,
+            &[sync(SYNC_ALL, SYNC_ALL), 0, u64::from(LAYOUT_UNDEFINED), tex_a as u64],
+            |_| false,
+        ),
+        Some([true, false])
+    );
+    // Depth-stencil read sets incoming cut.
+    let tex_d = 0x5678usize;
+    assert_eq!(
+        guest_edges(
+            GROUP_TEXTURE,
+            &[sync(SYNC_ALL, SYNC_ALL), 0, u64::from(LAYOUT_GENERIC_READ), tex_d as u64],
+            |r| r == tex_d,
+        ),
+        Some([true, false])
+    );
 }
 
 /// Only accept global scopes expressible on the compute engine. Do not

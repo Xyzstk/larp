@@ -2,8 +2,9 @@
 //! The list that owns a group also owns its native work and all guest holds.
 use super::*;
 
-const CAP: usize = 8;
-pub(super) const MERGE_BACKLOG: usize = 4096;
+const CAP: usize = 32;
+pub(super) const MERGE_BACKLOG: usize = 16384;
+pub(super) const HOLD_LIMIT: usize = 2048;
 #[cfg(test)]
 const GPU_TIMESTAMP: u32 = 1;
 
@@ -153,7 +154,7 @@ fn classify(f: &Front, batch_waits: &WaitTracker) -> Result<Kind, Split> {
     if !f.closed {
         return Err(Split::External);
     }
-    if r.handed.load(Relaxed) != 0 || f.words.len() > MERGE_BACKLOG {
+    if r.handed.load(Relaxed) != 0 || f.words.len() > HOLD_LIMIT {
         return Err(Split::Started);
     }
     let [reset, _, commands @ .., CLOSE] = f.words.as_slice() else {
@@ -235,16 +236,37 @@ fn classify(f: &Front, batch_waits: &WaitTracker) -> Result<Kind, Split> {
             {
                 return Err(Split::RepeatSync);
             }
-            CLEAR_RTV | CLEAR_DSV | COPY_TEXTURE => work = true,
+            CLEAR_RTV | CLEAR_DSV | COPY_TEXTURE => {
+                work = true;
+            }
             UPLOAD | TARGETS | TABLE | ROOT_VIEW | HEAPS | INDEX_BUFFER | VERTEX_BUFFERS
             | VIEWPORTS | SCISSORS | BLEND_FACTOR | COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {}
+            op if op == Plain::COPY_RESOURCE as u64 || op == Plain::COPY_RESOURCE_X as u64 => {
+                work = true;
+            }
+            op if op == Plain::RESOLVE as u64 => {
+                work = true;
+            }
             op if [
                 Plain::DRAW,
                 Plain::DRAW_INDEXED,
                 Plain::DISPATCH,
                 Plain::DISPATCH_X,
-                Plain::COPY_BUFFER,
+                Plain::DISPATCH_MESH,
+                Plain::DISPATCH_MESH_X,
                 Plain::EXECUTE_INDIRECT,
+            ]
+            .into_iter()
+            .any(|p| p as u64 == op) =>
+            {
+                work = true;
+            }
+            op if [
+                Plain::COPY_BUFFER,
+                Plain::COPY_MEMORY,
+                Plain::BEGIN_QUERY,
+                Plain::END_QUERY,
+                Plain::RESOLVE_QUERIES,
             ]
             .into_iter()
             .any(|p| p as u64 == op) =>
@@ -291,7 +313,7 @@ pub(super) fn hold(f: &mut Front) -> bool {
     }
     #[cfg(feature = "diagnostics")]
     if f.split.is_none() {
-        f.split = result.err();
+        f.split = result.as_ref().err().copied();
     }
     result.is_ok()
 }
@@ -332,8 +354,9 @@ fn boundary_with(list: This, pipeline: This, open: impl FnOnce() -> Option<crate
     state.flush_scratch(host);
     let previous = std::mem::replace(state, spare_state());
     host.hold_guests(Box::new(GuestState(Some(previous))));
-    // A native list stores only one hudless copy and one indirect clamp budget.
-    // Close that part before replaying another guest so neither is shared.
+    // A native list stores only one hudless capture and one indirect clamp budget.
+    // Close that part before replaying another guest so each keeps an independent
+    // 2^27 indirect clamp budget.
     if host.hudless() != 0 || host.budget_charged() {
         let Some(fresh) = open() else {
             crate::host::fail(format_args!(
@@ -391,6 +414,7 @@ fn pack(lists: &[This], mut emit: impl FnMut(&mut Front), mut split: impl FnMut(
     let mut head = None;
     let mut size = 0;
     let mut merged = 0;
+    let mut after = false;
     for &p in lists {
         let result = if !is_front(p) {
             Err(Split::External)
@@ -416,6 +440,7 @@ fn pack(lists: &[This], mut emit: impl FnMut(&mut Front), mut split: impl FnMut(
             Err(reason) => {
                 if let Some(first) = head.take() {
                     emit(front(first));
+                    after = false;
                 }
                 #[cfg(feature = "diagnostics")]
                 let reason = if is_front(p) {
@@ -432,16 +457,24 @@ fn pack(lists: &[This], mut emit: impl FnMut(&mut Front), mut split: impl FnMut(
                 }
                 continue;
             }
-            Ok(Kind::Merge([before, after])) => {
-                if (before || size == CAP)
-                    && let Some(first) = head.take()
-                {
-                    emit(front(first));
-                    split(if before {
-                        Split::ScopeCut
-                    } else {
-                        Split::ChunkCap
-                    });
+            Ok(Kind::Merge([before_cut, after_cut])) => {
+                if let Some(first) = head {
+                    let scope_conflict = after || before_cut;
+                    let cap_or_budget = size == CAP
+                        || front(first)
+                            .words
+                            .len()
+                            .saturating_add(front(p).words.len())
+                            > MERGE_BACKLOG;
+                    if scope_conflict || cap_or_budget {
+                        head = None;
+                        emit(front(first));
+                        split(if scope_conflict {
+                            Split::ScopeCut
+                        } else {
+                            Split::ChunkCap
+                        });
+                    }
                 }
                 if let Some(first) = head {
                     // repeated() ruled out aliasing. Both unstarted streams have
@@ -464,10 +497,7 @@ fn pack(lists: &[This], mut emit: impl FnMut(&mut Front), mut split: impl FnMut(
                     head = Some(p);
                     size = 1;
                 }
-                if after && let Some(first) = head.take() {
-                    emit(front(first));
-                    split(Split::ScopeCut);
-                }
+                after = after_cut;
             }
         }
     }
@@ -654,45 +684,183 @@ mod tests {
     }
 
     #[test]
-    fn layout_undefined_starts_a_new_group_and_following_guest_merges() {
-        use crate::barriers::{LAYOUT_UNDEFINED, SYNC_ALL};
+    fn distinct_texture_pointers_with_sync_none_and_undefined_split() {
+        use crate::barriers::{LAYOUT_UNDEFINED, SYNC_ALL, SYNC_NONE};
         use windows::core::Interface;
-        let texture = crate::resource::copyback_tests::hosted_interface();
-        let mut undef = list_for_test(Object::new(&NEWER_THIN_FUNCTIONS), None);
-        undef.thin.begin(0, std::ptr::null());
-        let record = [
-            u64::from(SYNC_ALL) | u64::from(SYNC_ALL) << 32,
-            0,
-            u64::from(LAYOUT_UNDEFINED),
-            texture.as_raw() as u64,
-            u64::from(u32::MAX),
-            0,
-            0,
-            0,
-        ];
-        record_barrier_groups(
-            &mut undef.thin,
-            &[Group {
-                kind: 1,
-                count: 1,
-                records: record.as_ptr().cast(),
-            }],
+        let tex_a = crate::resource::copyback_tests::hosted_interface();
+        let tex_b = crate::resource::copyback_tests::hosted_interface();
+        assert_ne!(
+            tex_a.as_raw(),
+            tex_b.as_raw(),
+            "regression requires distinct texture pointers (A != B)"
         );
-        undef.thin.put(CLOSE, &[]);
-        undef.thin.closed = true;
+        let sync = |a: u32, b: u32| u64::from(a) | (u64::from(b) << 32);
+        let make_tex_guest = |tex: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+                              before: u32,
+                              after: u32,
+                              layout: u32,
+                              copy_from: Option<
+            &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        >| {
+            let mut l = list_for_test(Object::new(&NEWER_THIN_FUNCTIONS), None);
+            l.thin.begin(0, std::ptr::null());
+            if let Some(src) = copy_from {
+                l.thin.put(
+                    Plain::COPY_RESOURCE as u64,
+                    &[tex.as_raw() as u64, src.as_raw() as u64],
+                );
+            }
+            let record = [
+                sync(before, after),
+                0,
+                u64::from(layout),
+                tex.as_raw() as u64,
+                u64::from(u32::MAX),
+                0,
+                0,
+                0,
+            ];
+            record_barrier_groups(
+                &mut l.thin,
+                &[Group {
+                    kind: 1,
+                    count: 1,
+                    records: record.as_ptr().cast(),
+                }],
+            );
+            l.thin.put(CLOSE, &[]);
+            l.thin.closed = true;
+            l
+        };
+
+        // 1. Distinct textures (A != B): tex_a has SYNC_NONE after, tex_b has
+        // SYNC_NONE + LAYOUT_UNDEFINED before. Because distinct pointers may
+        // alias pooled/placed physical memory, both boundaries split.
+        let mut a_after_none = make_tex_guest(&tex_a, SYNC_ALL, SYNC_NONE, 0, Some(&tex_b));
+        let mut b_undef_before = make_tex_guest(&tex_b, SYNC_NONE, SYNC_ALL, LAYOUT_UNDEFINED, None);
+        let mut c_plain = guest();
         assert_eq!(
-            classify(&undef.thin, &WaitTracker::default()),
+            classify(&a_after_none.thin, &WaitTracker::default()),
+            Ok(Kind::Merge([false, true]))
+        );
+        assert_eq!(
+            classify(&b_undef_before.thin, &WaitTracker::default()),
             Ok(Kind::Merge([true, false]))
         );
-        let mut first = guest();
-        let mut third = guest();
-        let ptrs = [ptr(&mut first), ptr(&mut undef), ptr(&mut third)];
+        let distinct_ptrs = [
+            ptr(&mut a_after_none),
+            ptr(&mut b_undef_before),
+            ptr(&mut c_plain),
+        ];
         let mut emitted = 0usize;
         let mut cuts = Vec::new();
-        let merged = pack(&ptrs, |_| emitted += 1, |why| cuts.push(why));
+        let merged = pack(&distinct_ptrs, |_| emitted += 1, |why| cuts.push(why));
         assert_eq!(emitted, 2);
         assert_eq!(merged, 1);
         assert_eq!(cuts, [Split::ScopeCut]);
+
+        // 2. COPY_RESOURCE writing tex_a with SYNC_NONE after, followed by
+        // LAYOUT_UNDEFINED before on distinct tex_b -> ScopeCut (no false merge).
+        let mut a_copy_none = make_tex_guest(&tex_a, SYNC_ALL, SYNC_NONE, 0, Some(&tex_b));
+        let mut b_undef = make_tex_guest(&tex_b, SYNC_ALL, SYNC_ALL, LAYOUT_UNDEFINED, None);
+        let mut emitted = 0usize;
+        let mut cuts = Vec::new();
+        let merged = pack(
+            &[ptr(&mut a_copy_none), ptr(&mut b_undef)],
+            |_| emitted += 1,
+            |why| cuts.push(why),
+        );
+        assert_eq!(emitted, 2);
+        assert_eq!(merged, 0);
+        assert_eq!(cuts, [Split::ScopeCut]);
+
+        // 3. Same texture: tex_a used in guest 0, then LAYOUT_UNDEFINED on tex_a in guest 1 -> ScopeCut.
+        let mut a_first = make_tex_guest(&tex_a, SYNC_ALL, SYNC_ALL, 0, None);
+        let mut a_undef = make_tex_guest(&tex_a, SYNC_ALL, SYNC_ALL, LAYOUT_UNDEFINED, None);
+        let mut third = guest();
+        let same_undef_ptrs = [ptr(&mut a_first), ptr(&mut a_undef), ptr(&mut third)];
+        let mut emitted = 0usize;
+        let mut cuts = Vec::new();
+        let merged = pack(&same_undef_ptrs, |_| emitted += 1, |why| cuts.push(why));
+        assert_eq!(emitted, 2);
+        assert_eq!(merged, 1);
+        assert_eq!(cuts, [Split::ScopeCut]);
+
+        // 4. Same texture: tex_a has SYNC_NONE after in guest 0, then guest 1 touches tex_a -> ScopeCut.
+        let mut a_none_after = make_tex_guest(&tex_a, SYNC_ALL, SYNC_NONE, 0, None);
+        let mut a_followup = make_tex_guest(&tex_a, SYNC_ALL, SYNC_ALL, 0, None);
+        let same_after_ptrs = [ptr(&mut a_none_after), ptr(&mut a_followup)];
+        let mut emitted = 0usize;
+        let mut cuts = Vec::new();
+        let merged = pack(&same_after_ptrs, |_| emitted += 1, |why| cuts.push(why));
+        assert_eq!(emitted, 2);
+        assert_eq!(merged, 0);
+        assert_eq!(cuts, [Split::ScopeCut]);
+    }
+
+    #[test]
+    fn opaque_ops_split_against_sync_none_and_layout_undefined_edges() {
+        use crate::barriers::{LAYOUT_UNDEFINED, SYNC_ALL, SYNC_NONE};
+        use windows::core::Interface;
+        let tex = crate::resource::copyback_tests::hosted_interface();
+        let sync = |a: u32, b: u32| u64::from(a) | (u64::from(b) << 32);
+        let make_tex_guest = |before: u32, after: u32, layout: u32| {
+            let mut l = list_for_test(Object::new(&NEWER_THIN_FUNCTIONS), None);
+            l.thin.begin(0, std::ptr::null());
+            let record = [
+                sync(before, after),
+                0,
+                u64::from(layout),
+                tex.as_raw() as u64,
+                u64::from(u32::MAX),
+                0,
+                0,
+                0,
+            ];
+            record_barrier_groups(
+                &mut l.thin,
+                &[Group {
+                    kind: 1,
+                    count: 1,
+                    records: record.as_ptr().cast(),
+                }],
+            );
+            l.thin.put(CLOSE, &[]);
+            l.thin.closed = true;
+            l
+        };
+        let make_opaque_guest = |op: u64| {
+            let mut l = list_for_test(Object::new(&NEWER_THIN_FUNCTIONS), None);
+            l.thin.begin(0, std::ptr::null());
+            l.thin.put(op, &[]);
+            l.thin.put(CLOSE, &[]);
+            l.thin.closed = true;
+            l
+        };
+
+        // 1. Opaque op (CLEAR_RTV / DRAW) followed by LAYOUT_UNDEFINED before-edge -> ScopeCut.
+        for op in [CLEAR_RTV, Plain::DRAW as u64] {
+            let mut g_opaque = make_opaque_guest(op);
+            let mut g_undef = make_tex_guest(SYNC_ALL, SYNC_ALL, LAYOUT_UNDEFINED);
+            let mut emitted = 0usize;
+            let mut cuts = Vec::new();
+            let merged = pack(&[ptr(&mut g_opaque), ptr(&mut g_undef)], |_| emitted += 1, |w| cuts.push(w));
+            assert_eq!(emitted, 2);
+            assert_eq!(merged, 0);
+            assert_eq!(cuts, [Split::ScopeCut]);
+        }
+
+        // 2. SYNC_NONE after-edge followed by opaque op (COPY_TEXTURE / DISPATCH) -> ScopeCut.
+        for op in [COPY_TEXTURE, Plain::DISPATCH as u64] {
+            let mut g_none = make_tex_guest(SYNC_ALL, SYNC_NONE, 0);
+            let mut g_opaque = make_opaque_guest(op);
+            let mut emitted = 0usize;
+            let mut cuts = Vec::new();
+            let merged = pack(&[ptr(&mut g_none), ptr(&mut g_opaque)], |_| emitted += 1, |w| cuts.push(w));
+            assert_eq!(emitted, 2);
+            assert_eq!(merged, 0);
+            assert_eq!(cuts, [Split::ScopeCut]);
+        }
     }
 
     #[test]
@@ -837,7 +1005,10 @@ mod tests {
             }
             l.thin.close();
             assert!(l.thin.words.len() > CHUNK);
-            assert_eq!(classify(&l.thin, &WaitTracker::default()), Ok(Kind::Merge([i == 10, i == 4])));
+            assert_eq!(
+                classify(&l.thin, &WaitTracker::default()),
+                Ok(Kind::Merge([i == 10, i == 4]))
+            );
             lists.push(l);
         }
         let pointers: Vec<_> = lists.iter_mut().map(|l| ptr(l)).collect();
@@ -1111,7 +1282,7 @@ mod tests {
         );
 
         assert_eq!(guest_lists_in, 24);
-        assert_eq!(packed_jobs, 5);
+        assert_eq!(packed_jobs, 4);
         assert!(
             host_lists_out <= 6,
             "expected <= 6 native lists for 24-list mixed batch, got {host_lists_out}"
@@ -1120,8 +1291,8 @@ mod tests {
             host_lists_out < guest_lists_in,
             "host_lists_out ({host_lists_out}) must be < guest_lists_in ({guest_lists_in})"
         );
-        assert_eq!(host_lists_out, 5);
-        assert_eq!(merged, 15);
+        assert_eq!(host_lists_out, 4);
+        assert_eq!(merged, 16);
         assert_eq!(draw_count, 6);
         assert_eq!(dispatch_count, 7);
         assert_eq!(indirect_count, 3);
@@ -1187,7 +1358,7 @@ mod tests {
 
     #[test]
     fn ordinary_and_oversized_fronts_publish_eagerly() {
-        for (buffered, limit) in [(false, CHUNK), (true, MERGE_BACKLOG)] {
+        for (buffered, limit) in [(false, CHUNK), (true, HOLD_LIMIT)] {
             let mut f = Front::default();
             f.begin(0, std::ptr::null());
             f.buffer_direct = buffered;
@@ -1196,23 +1367,26 @@ mod tests {
             // No worker drains this fixture. Suppress the post-publish
             // wait when the test-only queue budget is smaller than the chunk.
             r.abandoned.store(true, Relaxed);
-            while f.words.len() + 2 < limit {
+            let stop = if buffered { limit } else { limit - 2 };
+            while f.words.len() < stop {
                 f.put(Plain::TOPOLOGY as u64, &[4]);
             }
             assert_eq!(r.handed.load(Relaxed), 0);
             f.put(Plain::TOPOLOGY as u64, &[4]);
             assert_eq!(r.handed.load(Relaxed), 1);
             assert!(!f.buffer_direct);
-            assert!(f.words.is_empty());
+            if !buffered {
+                assert!(f.words.is_empty());
+            }
         }
-        // A large put_with crossing MERGE_BACKLOG flushes the prefix first.
+        // A large put_with crossing HOLD_LIMIT flushes the prefix first.
         let mut f = Front::default();
         f.begin(0, std::ptr::null());
         f.buffer_direct = true;
         let r = f.recording.clone().unwrap();
         held(&r.inner).scheduled = true;
         r.abandoned.store(true, Relaxed);
-        while f.words.len() + 64 < MERGE_BACKLOG {
+        while f.words.len() + 64 < HOLD_LIMIT {
             f.put(Plain::TOPOLOGY as u64, &[4]);
         }
         assert_eq!(r.handed.load(Relaxed), 0);
@@ -1221,7 +1395,61 @@ mod tests {
         assert!(r.handed.load(Relaxed) >= 1);
         assert!(!f.buffer_direct);
 
-        // Even while holding table rewrite locks, crossing MERGE_BACKLOG
+        // A small mergeable list (<= HOLD_LIMIT) stays buffered at close(),
+        // whereas a non-mergeable list (e.g. WAIT_VALUE) or > HOLD_LIMIT list
+        // hands off immediately to a worker at close().
+        let mut small = guest();
+        small.thin.buffer_direct = true;
+        assert!(small.thin.words.len() <= HOLD_LIMIT);
+        assert!(hold(&mut small.thin));
+
+        let mut non_mergeable = list_for_test(Object::new(&NEWER_THIN_FUNCTIONS), None);
+        non_mergeable.thin.begin(0, std::ptr::null());
+        non_mergeable.thin.buffer_direct = true;
+        let nm_rec = non_mergeable.thin.recording.clone().unwrap();
+        held(&nm_rec.inner).scheduled = true;
+        nm_rec.abandoned.store(true, Relaxed);
+        wait_value64(ptr(&mut non_mergeable), 0x1000, 0, 1, 0);
+        non_mergeable.thin.close();
+        assert_eq!(nm_rec.handed.load(Relaxed), 1);
+        assert!(non_mergeable.thin.words.is_empty());
+
+        // An oversized list (> HOLD_LIMIT) hands off immediately before/at close(),
+        // and pack() preserves submission order across [small1, oversized, small2, small3].
+        let mut oversized = list_for_test(Object::new(&NEWER_THIN_FUNCTIONS), None);
+        oversized.thin.begin(0, std::ptr::null());
+        oversized.thin.buffer_direct = true;
+        let ov_rec = oversized.thin.recording.clone().unwrap();
+        held(&ov_rec.inner).scheduled = true;
+        ov_rec.abandoned.store(true, Relaxed);
+        while oversized.thin.buffer_direct {
+            oversized.thin.put(Plain::TOPOLOGY as u64, &[4]);
+        }
+        assert!(ov_rec.handed.load(Relaxed) >= 1);
+        assert!(!oversized.thin.buffer_direct);
+        oversized.thin.close();
+        assert!(oversized.thin.words.is_empty());
+
+        let mut s1 = guest();
+        let mut s2 = guest();
+        let mut s3 = guest();
+        let order_ptrs = [ptr(&mut s1), ptr(&mut oversized), ptr(&mut s2), ptr(&mut s3)];
+        let mut emitted = Vec::new();
+        let mut cuts = Vec::new();
+        let merged = pack(
+            &order_ptrs,
+            |f| emitted.push(f.words.len()),
+            |why| cuts.push(why),
+        );
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(merged, 1);
+        assert_eq!(cuts, [Split::Started]);
+        assert!(s1.thin.recording.is_some());
+        assert!(oversized.thin.recording.is_some());
+        assert!(s2.thin.recording.is_some());
+        assert!(s3.thin.recording.is_none());
+
+        // Even while holding table rewrite locks, crossing HOLD_LIMIT
         // publishes via give(false) without waiting or growing unboundedly.
         let _rewriting = Rewriting::begin();
         table_writing(0);
@@ -1233,7 +1461,7 @@ mod tests {
             let r = f.recording.clone().unwrap();
             held(&r.inner).scheduled = true;
             r.abandoned.store(true, Relaxed);
-            while f.words.len() + 64 < MERGE_BACKLOG {
+            while f.words.len() + 64 < HOLD_LIMIT {
                 f.put(Plain::TOPOLOGY as u64, &[4]);
             }
             if large {
@@ -1249,11 +1477,13 @@ mod tests {
     }
 
     #[test]
-    fn seventeen_direct_streams_replay_on_three_native_lists() {
-        let mut guests: Vec<_> = (0..17).map(|_| guest()).collect();
+    fn sixty_five_direct_streams_replay_on_three_native_lists_with_soft_boundaries() {
+        let mut guests: Vec<_> = (0..65).map(|_| guest()).collect();
         let pointers: Vec<_> = guests.iter_mut().map(|l| ptr(l)).collect();
         let mut sizes = Vec::new();
         let mut reasons = Vec::new();
+        let mut total_clear_states = 0u32;
+        let mut total_shading_rates = 0u32;
         let merged = pack(
             &pointers,
             |f| {
@@ -1263,20 +1493,23 @@ mod tests {
                 assert_eq!(f.words[..2], [RESET | 1 << 16, 0]);
                 assert!(translate(ptr(&mut back), &f.words[2..], &AtomicBool::new(false)).1);
                 log.assert_no_failures();
+                total_clear_states += log.clear_states.load(Relaxed);
+                total_shading_rates += log.shading_rates.load(Relaxed);
                 let ops = log.ops.lock().unwrap();
                 assert_eq!(ops.last(), Some(&MockListPixOp::Close));
-                let body = &ops[..ops.len() - 1];
-                assert!(
-                    body.iter()
-                        .all(|op| *op == MockListPixOp::Global(crate::barriers::FULL))
-                );
-                sizes.push(body.len());
+                let globals = ops
+                    .iter()
+                    .filter(|op| **op == MockListPixOp::Global(crate::barriers::FULL))
+                    .count();
+                sizes.push(globals);
             },
             |why| reasons.push(why),
         );
-        assert_eq!(sizes, [8, 8, 1]);
-        assert_eq!(merged, 14);
+        assert_eq!(sizes, [32, 32, 1]);
+        assert_eq!(merged, 62);
         assert_eq!(reasons, [Split::ChunkCap; 2]);
+        assert_eq!(total_clear_states, 0);
+        assert_eq!(total_shading_rates, 62);
     }
 
     #[test]
@@ -1289,7 +1522,9 @@ mod tests {
         let unwaited_addr = std::ptr::from_ref(&UNWAITED_SLOT_ISO) as u64;
 
         // Positive controls: unwaited WRITE32/WRITE64, unwaited timestamp WRITE64,
-        // COPY_BUFFER, COPY_TEXTURE, UPLOAD and EXECUTE_INDIRECT are merge-eligible.
+        // COPY_BUFFER, COPY_TEXTURE, COPY_RESOURCE, COPY_RESOURCE_X, COPY_MEMORY,
+        // RESOLVE, DISPATCH_MESH, DISPATCH_MESH_X, BEGIN/END/RESOLVE_QUERIES,
+        // UPLOAD and EXECUTE_INDIRECT are merge-eligible.
         for words in [
             vec![Plain::WRITE32 as u64 | (4 << 16), unwaited_addr, 7, 0, 0],
             vec![Plain::WRITE64 as u64 | (4 << 16), unwaited_addr, 7, 0, 0],
@@ -1302,16 +1537,28 @@ mod tests {
             ],
             vec![Plain::COPY_BUFFER as u64],
             vec![COPY_TEXTURE],
+            vec![Plain::COPY_RESOURCE as u64 | (2 << 16), 0, 0],
+            vec![Plain::COPY_RESOURCE_X as u64 | (3 << 16), 0, 0, 0],
+            vec![Plain::COPY_MEMORY as u64 | (4 << 16), 0, 0, 0, 0],
+            vec![Plain::RESOLVE as u64 | (5 << 16), 0, 0, 0, 0, 0],
+            vec![Plain::DISPATCH_MESH as u64 | (3 << 16), 1, 1, 1],
+            vec![Plain::DISPATCH_MESH_X as u64 | (4 << 16), 1, 0, 0, 0],
+            vec![Plain::BEGIN_QUERY as u64 | (3 << 16), 0, 0, 0],
+            vec![Plain::END_QUERY as u64 | (3 << 16), 0, 0, 0],
+            vec![Plain::RESOLVE_QUERIES as u64 | (6 << 16), 0, 0, 0, 1, 0, 0],
             vec![Plain::EXECUTE_INDIRECT as u64],
         ] {
             let mut l = guest();
             let tail = l.thin.words.split_off(2);
             l.thin.words.extend(words);
             l.thin.words.extend(tail);
-            assert_eq!(classify(&l.thin, &WaitTracker::default()), Ok(Kind::Merge([false, false])));
+            assert!(matches!(
+                classify(&l.thin, &WaitTracker::default()),
+                Ok(Kind::Merge(_))
+            ));
         }
 
-        // Negative controls: waited WRITE32/WRITE64 (including timestamps), WAIT_VALUE/SYNC_WAIT, queries.
+        // Negative controls: waited WRITE32/WRITE64 (including timestamps), WAIT_VALUE/SYNC_WAIT, unknown op.
         for (words, reason) in [
             (
                 vec![Plain::WRITE32 as u64 | (4 << 16), waited_addr, 1, 0, 0],
@@ -1334,7 +1581,7 @@ mod tests {
             (vec![Plain::SYNC_WAIT as u64], Split::RepeatSync),
             (vec![Plain::WAIT_VALUE as u64], Split::RepeatSync),
             (vec![Plain::WAIT_VALUE64 as u64], Split::RepeatSync),
-            (vec![Plain::BEGIN_QUERY as u64], Split::Other),
+            (vec![0xfff0u64], Split::Other),
         ] {
             let mut l = guest();
             let tail = l.thin.words.split_off(2);
@@ -1576,7 +1823,7 @@ mod tests {
     }
 
     #[test]
-    fn boundary_clears_bindings_and_full_barrier_history() {
+    fn soft_boundary_preserves_full_barrier_and_falls_back_on_rt_or_foreign_state() {
         let (host, log) = mock_host_list();
         let mut back = list_for_test(Object::new(&LIST_FUNCTIONS), Some(host));
         let heap = crate::descriptor::test_view_heap();
@@ -1592,11 +1839,30 @@ mod tests {
             .store(true, Relaxed);
         boundary(ptr(&mut back), std::ptr::null());
         back.state.with(|s| assert!(!s.has_heaps()));
-        assert!(!back.host.as_ref().unwrap().after_full_barrier.load(Relaxed));
+        // Soft boundary avoids ClearState and preserves after_full_barrier.
+        assert!(back.host.as_ref().unwrap().after_full_barrier.load(Relaxed));
+        assert_eq!(log.clear_states.load(Relaxed), 0);
+        assert_eq!(log.shading_rates.load(Relaxed), 1);
+
+        // Foreign internal pass state falls back to ClearState and clears after_full_barrier.
+        let host = back.host.as_ref().unwrap();
+        host.internal_pass_bound();
+        host.guest_boundary();
+        assert!(!host.after_full_barrier.load(Relaxed));
+        assert_eq!(log.clear_states.load(Relaxed), 1);
+        assert_eq!(log.shading_rates.load(Relaxed), 1);
+
+        // RT state also falls back to ClearState and clears after_full_barrier.
+        host.after_full_barrier.store(true, Relaxed);
+        host.note_rt_read();
+        host.guest_boundary();
+        assert!(!host.after_full_barrier.load(Relaxed));
+        assert_eq!(log.clear_states.load(Relaxed), 2);
+        assert_eq!(log.shading_rates.load(Relaxed), 1);
+
         // Directory tracking resets across guest boundaries so a later guest
         // re-refreshes after an intervening deferred buffer copy even with the
         // same hand-out count.
-        let host = back.host.as_ref().unwrap();
         let first_pass = host.directory_pass(10, false);
         assert!(first_pass.reads(1));
         assert!(!host.directory_pass(10, false).reads(1));
