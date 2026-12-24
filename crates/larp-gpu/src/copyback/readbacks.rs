@@ -474,7 +474,9 @@ impl Writes {
 }
 
 /// One object's ranges to copy behind a submission, sharing a read-back buffer.
-pub(super) struct Copy {
+pub(crate) struct Copy {
+    /// Frame stamped at recording, before ownership passes to the deferred list.
+    frame: u64,
     rb: Arc<Readback>,
     tracked: bool,
     /// Holds the card buffer until the copy has run.
@@ -492,13 +494,6 @@ impl Copy {
     fn bytes(&self) -> u64 {
         self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
     }
-}
-
-/// A copy recorded behind a submission, landed once it has run.
-pub(crate) struct Back {
-    copy: Copy,
-    /// The frame it was sent in.
-    frame: u64,
 }
 
 /// The ranges of readback objects the lists of `runs` declared written
@@ -556,6 +551,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             continue;
         };
         out.push(Copy {
+            frame: 0,
             tracked,
             rb,
             shadow,
@@ -581,7 +577,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             };
             let len = rb.len;
             // Verification has no writer declaration in this submission.
-            out.push(Copy { tracked: false, rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
+            out.push(Copy { frame: 0, tracked: false, rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
         }
     }
     out
@@ -632,9 +628,9 @@ pub(super) fn exclusive(copies: &[Copy]) -> bool {
     !copies.is_empty() && copies.iter().all(|c| c.tracked && c.shadow.exclusive_readback())
 }
 
-impl Back {
+impl Copy {
     pub(crate) fn mark_reader(&self, number: u64) {
-        self.copy.shadow.last_readback.store(number, Relaxed);
+        self.shadow.last_readback.store(number, Relaxed);
     }
 }
 
@@ -658,12 +654,12 @@ pub(super) fn not_recorded(copies: &[Copy]) {
 
 /// `copies` are recorded behind the submission `last` ends, sent in
 /// `frame`: they land with it ([`land`]).
-pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
+pub(super) fn recorded(last: &HostList, mut copies: Vec<Copy>, frame: u64) {
     if copies.is_empty() {
         return;
     }
-    let mut backs = Vec::with_capacity(copies.len());
-    for c in copies {
+    for c in &mut copies {
+        c.frame = frame;
         #[cfg(feature = "diagnostics")]
         let compare = c.verify.is_some();
         #[cfg(not(feature = "diagnostics"))]
@@ -677,9 +673,42 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
             c.rb.sent.fetch_add(1, Relaxed);
             c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
         }
-        backs.push(Back { copy: c, frame });
     }
-    last.defer_readback_backs(backs);
+    last.defer_readback_backs(copies);
+}
+
+/// Transfers a recorded batch into the deferred list, keeping a previous batch first.
+pub(crate) fn defer_batch<T>(pending: &mut Vec<T>, batch: Vec<T>) {
+    if pending.is_empty() {
+        *pending = batch;
+    } else {
+        pending.extend(batch);
+    }
+}
+
+#[test]
+fn deferred_batch_reuses_first_allocation_and_preserves_owned_order() {
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Owned(u64, Rc<RefCell<Vec<u64>>>);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(self.0);
+        }
+    }
+
+    let dropped = Rc::new(RefCell::new(Vec::new()));
+    let first = vec![Owned(1, dropped.clone()), Owned(2, dropped.clone())];
+    let allocation = first.as_ptr();
+    let mut pending = Vec::new();
+    defer_batch(&mut pending, first);
+    assert_eq!(pending.as_ptr(), allocation);
+    defer_batch(&mut pending, vec![Owned(3, dropped.clone()), Owned(4, dropped.clone())]);
+    assert_eq!(pending.iter().map(|o| o.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    assert!(dropped.borrow().is_empty());
+    drop(pending);
+    dropped.borrow_mut().sort_unstable();
+    assert_eq!(*dropped.borrow(), [1, 2, 3, 4]);
 }
 
 /// The hash of the object's title memory now; `None` if not readable.
@@ -696,11 +725,11 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
 
 /// The copies of a submission that has run: each range written at the
 /// title's address as the layer's own write.
-pub(crate) fn land(backs: Vec<Back>) {
+pub(crate) fn land(backs: Vec<Copy>) {
     let _zone = larp_tracy::zone!("copies back: readback objects land");
     let frame = crate::frame::current();
-    for back in backs {
-        let c = &back.copy;
+    for copy in backs {
+        let c = &copy;
         let rb = &c.rb;
         #[cfg(feature = "diagnostics")]
         if let Some(v) = c.verify {
@@ -708,7 +737,7 @@ pub(crate) fn land(backs: Vec<Back>) {
             continue;
         }
         rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        let waited = frame.saturating_sub(back.frame);
+        let waited = frame.saturating_sub(c.frame);
         add(LATENCY_FRAMES, waited);
         EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
         let alive = rb.lock_alive();
@@ -739,7 +768,7 @@ pub(crate) fn land(backs: Vec<Back>) {
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
         rb.finish_land(title_hash(rb));
-        rb.landed_sent.store(back.frame + 1, Relaxed);
+        rb.landed_sent.store(c.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);

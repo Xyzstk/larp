@@ -449,6 +449,7 @@ fn direct_stream_ops_readback_waits_for_producer_and_orders_rewrite() {
         gpu_finished(host, &queue, &[Some(first.list.cast().unwrap())]);
         ticket.send(&gate, 1, &lane).unwrap();
         first.publish_readback(ticket.copy_fence_value);
+        assert_eq!(shadow.last_readback.load(Relaxed), ticket.copy_fence_value);
         let dependency = lane.dependency(writers());
         let outstanding = rb.in_air.lock().unwrap().len();
         let completed = lane.fence.GetCompletedValue();
@@ -457,8 +458,10 @@ fn direct_stream_ops_readback_waits_for_producer_and_orders_rewrite() {
         gpu_finished(host, &queue, &[Some(second.list.cast().unwrap())]);
         assert_eq!((dependency, outstanding, completed), (Some(1), 1, 0));
         assert_eq!(lane.dependency(writers()), None);
+        let sent_frame = *rb.in_air.lock().unwrap().front().expect("recorded frame");
         first.land_readbacks_for_test();
         assert_eq!(std::slice::from_raw_parts(guest.pointer(), 4), HEADWORD);
+        assert_eq!(rb.landed_sent.load(Relaxed), sent_frame + 1);
         // Drop the completed ticket so its COPY allocator/list pair returns to
         // the lane pool, then record and run a second async readback on it.
         drop(ticket);
@@ -473,6 +476,7 @@ fn direct_stream_ops_readback_waits_for_producer_and_orders_rewrite() {
         );
         reused_ticket.send(&gate, 1, &lane).unwrap();
         second.publish_readback(reused_ticket.copy_fence_value);
+        assert_eq!(shadow.last_readback.load(Relaxed), reused_ticket.copy_fence_value);
         queue.Wait(&lane.fence, reused_ticket.copy_fence_value).unwrap();
         gpu_finished(host, &queue, &[Some(third.list.cast().unwrap())]);
         second.land_readbacks_for_test();
@@ -508,7 +512,9 @@ fn direct_stream_ops_readback_waits_for_producer_and_orders_rewrite() {
     let fallback = copyback::behind(host, &[&third], 3, &mut Vec::new(), None)
         .expect("synchronous readback stays on the producer queue");
     gpu_finished(host, &queue, &[Some(fallback.list)]);
+    let sent_frame = *rb.in_air.lock().unwrap().front().unwrap();
     third.land_readbacks_for_test();
+    assert_eq!(rb.landed_sent.load(Relaxed), sent_frame + 1);
     // SAFETY: both landing writes completed while guest still owns the region.
     assert_eq!(unsafe { std::slice::from_raw_parts(guest.pointer(), 4) }, HEADWORD);
     guest.release();

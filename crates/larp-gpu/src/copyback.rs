@@ -261,7 +261,7 @@ pub(crate) fn behind(
             |list| readbacks::record_regions(list, &buffer_copies),
         )
     {
-        // Flight owns the detached last list and through Back both buffers and the Arc<Shadow>.
+        // Flight owns the detached last list and through its readback batch both buffers and the Arc<Shadow>.
         readbacks::recorded(last, buffer_copies, crate::frame::current());
         *slot = Some(Box::new(ticket));
         return None;

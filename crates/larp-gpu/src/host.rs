@@ -13400,7 +13400,7 @@ struct Deferred {
     readbacks: Vec<crate::copyback::readbacks::Writes>,
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
-    readback_backs: Vec<crate::copyback::readbacks::Back>,
+    readback_backs: Vec<crate::copyback::readbacks::Copy>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -25437,8 +25437,8 @@ impl HostList {
 
     /// For `crate::copyback`: copies of readback objects recorded behind
     /// this submission of the list, landed once it has run (`read_backs`).
-    pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
-        self.deferred().readback_backs.extend(backs);
+    pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Copy>) {
+        crate::copyback::readbacks::defer_batch(&mut self.deferred().readback_backs, backs);
     }
 
     pub(crate) fn publish_readback(&self, value: u64) {
