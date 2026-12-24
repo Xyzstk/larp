@@ -33,13 +33,14 @@ pub(super) fn requested(hash: &str, run: usize, base: usize) -> bool {
         return false;
     }
     // Check before planning any detours. The scheduler cannot undo a partial install.
-    if !patches::mirror_matches(|rva, len| {
+    let read = |rva, len| {
         // SAFETY: recording_threads supplies the mapped retail image selected above,
         // before any hook is installed. All ranges are in its code section.
         unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }
-    }) {
+    };
+    if !patches::mirror_matches(read) || !patches::viewport_matches(read) {
         tracing::warn!(
-            "recording threads: mirror upload code differs, continuing without the scheduler"
+            "recording threads: mirror or viewport code differs, continuing without the scheduler"
         );
         return false;
     }
@@ -302,7 +303,9 @@ impl Frame {
     fn ready_to_hoist(&self, part: Part) -> bool {
         match part {
             Part::A2 => self.a1_done || (self.rt1_ready && self.dil.is_some()),
-            Part::C => self.rt1_ready || self.a1_done,
+            // A1 unlocks the target C locks again, through the title's shared
+            // lock state, only near its end.
+            Part::C => self.a1_done && self.past_46,
             Part::B => (self.rt4_ready && self.past_46) || self.a2_done,
             Part::WaterB => self.water_ready,
             _ => true,
@@ -780,7 +783,7 @@ impl Active {
                 self.dil = self.wait(|f| f.a1_done || (f.rt1_ready && f.dil.is_some()));
             }
             Part::C => {
-                self.wait(|f| f.rt1_ready || f.a1_done);
+                self.wait(|f| f.ready_to_hoist(Part::C));
             }
             Part::B => {
                 self.wait(|f| f.ready_to_hoist(Part::B));

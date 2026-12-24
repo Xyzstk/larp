@@ -247,16 +247,19 @@ fn split_jobs_require_their_inputs_before_hoisting() {
     s.frame.dil = None;
     s.frame.rt1_ready = true;
     s.frame.past_46 = true;
-    assert_eq!(ready(&s, true), [false, true, true, false]);
+    assert_eq!(ready(&s, true), [false, false, true, false]);
     s.frame.dil = Some(0);
     s.frame.rt4_ready = false;
     s.frame.water_ready = true;
-    assert_eq!(ready(&s, true), [true, true, false, true]);
+    assert_eq!(ready(&s, true), [true, false, false, true]);
     s.frame.rt1_ready = false;
     s.frame.dil = None;
     s.frame.a1_done = true;
     s.frame.a2_done = true;
     assert_eq!(ready(&s, true), [true; 4]);
+    s.frame.past_46 = false;
+    assert_eq!(ready(&s, true), [true, false, true, true]);
+    s.frame.past_46 = true;
     assert_eq!(ready(&s, false), [false; 4]);
 }
 
@@ -1519,7 +1522,7 @@ fn run_retail_sim(
                 let part = tasks[idx].part;
                 // FIFO can still pop a consumer before its producer exits.
                 if (matches!(part, Part::A2 | Part::C) && !state.frame.a1_done)
-                    || (part == Part::B && !state.frame.past_46)
+                    || (matches!(part, Part::B | Part::C) && !state.frame.past_46)
                     || (part == Part::WaterB && !state.frame.water_ready)
                 {
                     continue;
@@ -1815,7 +1818,7 @@ fn light_workers_publish_before_exit_and_release_on_early_return() {
                                 assert!(f.a1_done || f.rt1_ready);
                                 assert_eq!(ACTIVE.get().dil, (early != Some(A1)).then_some(1));
                             }
-                            C => assert!(f.a1_done || f.rt1_ready),
+                            C => assert!(f.a1_done && f.past_46),
                             B => assert!(f.a2_done || (f.rt4_ready && f.past_46)),
                             _ => {}
                         }
@@ -1843,9 +1846,12 @@ fn light_workers_publish_before_exit_and_release_on_early_return() {
                     }
                 }));
             }
+            // C waits for A1 to end, so nothing C does can let A1 go on.
+            if early != Some(A1) {
+                resume_a1.send(()).unwrap();
+            }
             for _ in 0..workers - 2 {
                 match receive.recv_timeout(Duration::from_secs(10)).unwrap() {
-                    C if early != Some(A1) => resume_a1.send(()).unwrap(),
                     B if early.is_none() => resume_a2.send(()).unwrap(),
                     _ => {}
                 }

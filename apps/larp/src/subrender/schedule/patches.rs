@@ -27,6 +27,15 @@ const CBV_TABLE: usize = 0x5540;
 const CBV_FLAGS: usize = 0x70C0;
 const GRAPHICS_CONTEXT: usize = 0x12A8;
 const MIRROR_BYTES: usize = 48;
+const SET_VIEWPORT: usize = 0x0500_3EE0;
+const VIEWPORT_BYTES: usize = 0x730;
+
+// lea rcx,[rbx+780h]; mov [rsp+98h],rcx: the lighting's viewport, and the slot
+// it is read from again after the call that sets it.
+const VIEWPORT_CODE: (usize, &[u8]) = (
+    0x015B_4B2B,
+    &[0x48, 0x8D, 0x8B, 0x80, 0x07, 0x00, 0x00, 0x48, 0x89, 0x8C, 0x24, 0x98, 0x00, 0x00, 0x00],
+);
 
 // Check the stack source and length, upload call, notify and slot clear, plus
 // both wrappers through their tail jumps. call_site rechecks the call at install.
@@ -61,6 +70,12 @@ pub(super) fn mirror_matches<'a>(mut read: impl FnMut(usize, usize) -> &'a [u8])
         .all(|&(rva, bytes)| read(rva, bytes.len()) == bytes)
 }
 
+/// Whether the lighting keeps its viewport where the hook looks for it.
+pub(super) fn viewport_matches<'a>(read: impl FnOnce(usize, usize) -> &'a [u8]) -> bool {
+    let (rva, bytes) = VIEWPORT_CODE;
+    read(rva, bytes.len()) == bytes
+}
+
 unsafe extern "C" {
     fn larp_light_begin();
     fn larp_light_dil();
@@ -80,6 +95,7 @@ fn calls(
         (0x043C_3B41, LOCK, batch_lock as *const ()),
         (0x043C_42AC, LOCK, pop_lock as *const ()),
         (0x043C_430F, EXEC, execute as *const ()),
+        (0x015B_4B3A, SET_VIEWPORT, larp_light_viewport as *const ()),
         (
             0x015B_4B3F,
             LIGHT_TRANSITIONS,
@@ -261,6 +277,56 @@ extern "system" fn first_rt(ctx: usize, index: u32) -> u64 {
     let result = original(ctx, index);
     ACTIVE.get().rt_complete(index);
     result
+}
+
+/// The lighting phase has one viewport, whose matrices and jitter its passes
+/// change as they go: each part of a split works on a copy of its own.
+#[repr(align(64))]
+struct Viewport(std::cell::UnsafeCell<[u8; VIEWPORT_BYTES]>);
+
+// SAFETY: one worker runs a part, and the render thread joins the whole batch
+// before the next frame's parts start.
+unsafe impl Sync for Viewport {}
+
+static VIEWPORTS: [Viewport; 4] =
+    [const { Viewport(std::cell::UnsafeCell::new([0; VIEWPORT_BYTES])) }; 4];
+
+/// The copy of the viewport at `source` for the part this worker runs, or
+/// `source` itself where the lighting is not split.
+extern "C" fn own_viewport(source: usize) -> usize {
+    let copy = match ACTIVE.get().part {
+        Part::A1 => 0,
+        Part::A2 => 1,
+        Part::B => 2,
+        Part::C => 3,
+        _ => return source,
+    };
+    let to = VIEWPORTS[copy].0.get().cast::<u8>();
+    // SAFETY: the title passes its phase's whole viewport, which no split part
+    // writes: each sets its copy here, before anything else uses the viewport.
+    // The copy is this worker's ([`Viewport`]).
+    unsafe { std::ptr::copy_nonoverlapping(source as *const u8, to, VIEWPORT_BYTES) };
+    to as usize
+}
+
+/// In place of the call that sets the lighting's viewport (rcx). The caller
+/// keeps the pointer at rsp + 98h and reads it from there later, so the copy
+/// goes there too ([`VIEWPORT_CODE`]).
+#[unsafe(naked)]
+extern "system" fn larp_light_viewport(_viewport: usize) -> usize {
+    core::arch::naked_asm!(
+        "sub rsp, 0x28",
+        "call {own}",
+        "add rsp, 0x28",
+        "mov rcx, rax",
+        "mov [rsp + 0xa0], rax",
+        "mov rax, [rip + {image}]",
+        "add rax, {set}",
+        "jmp rax",
+        own = sym own_viewport,
+        image = sym IMAGE,
+        set = const SET_VIEWPORT,
+    )
 }
 
 type Upload = extern "system" fn(usize, u32, *const u8, usize) -> usize;
@@ -1053,6 +1119,62 @@ mod tests {
         }
     }
 
+    /// The title's side of the call: the pointer in rcx and at rsp + 98h, which
+    /// is read back after it into `saved`.
+    #[unsafe(naked)]
+    extern "system" fn set_viewport(_viewport: usize, _saved: *mut usize) -> usize {
+        core::arch::naked_asm!(
+            "push rbx",
+            "sub rsp, 0xa0",
+            "mov rbx, rdx",
+            "mov [rsp + 0x98], rcx",
+            "call {stub}",
+            "mov rdx, [rsp + 0x98]",
+            "mov [rbx], rdx",
+            "add rsp, 0xa0",
+            "pop rbx",
+            "ret",
+            stub = sym larp_light_viewport,
+        )
+    }
+
+    #[test]
+    fn each_lighting_part_gets_a_viewport_of_its_own_in_both_places() {
+        extern "system" fn set(viewport: usize) -> usize {
+            viewport
+        }
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        let before = IMAGE.swap((set as *const () as usize).wrapping_sub(SET_VIEWPORT), Ordering::Relaxed);
+        let source = [0xABu8; VIEWPORT_BYTES];
+        let at = source.as_ptr() as usize;
+        let mut seen = Vec::new();
+        for part in [Part::Whole, Part::A1, Part::A2, Part::B, Part::C, Part::WaterA, Part::WaterB] {
+            let old = ACTIVE.replace(Active { part, generation: 0, dil: None });
+            let mut saved = 0;
+            let passed = set_viewport(at, &mut saved);
+            ACTIVE.set(old);
+            assert_eq!(passed, saved, "{part:?}");
+            if matches!(part, Part::Whole | Part::WaterA | Part::WaterB) {
+                assert_eq!(passed, at, "{part:?}");
+                continue;
+            }
+            assert!(passed != at && !seen.contains(&passed), "{part:?}");
+            seen.push(passed);
+            // SAFETY: a whole copy in static memory that this test alone uses.
+            let copy = unsafe { &mut *(passed as *mut [u8; VIEWPORT_BYTES]) };
+            assert_eq!(*copy, source);
+            copy.fill(0);
+        }
+        IMAGE.store(before, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_viewport_check_ends_at_its_call() {
+        assert_eq!(VIEWPORT_CODE.0 + VIEWPORT_CODE.1.len(), 0x015B_4B3A);
+        assert!(viewport_matches(|_, len| &VIEWPORT_CODE.1[..len]));
+        assert!(!viewport_matches(|_, _| &[0; 15]));
+    }
+
     #[test]
     fn only_later_light_parts_skip_bulk_transitions() {
         use Part::*;
@@ -1072,6 +1194,7 @@ mod tests {
             (0x043C_3B41, 0x00AD_7AFA),
             (0x043C_42AC, 0x00AD_738F),
             (0x043C_430F, 0x0000_005C),
+            (0x015B_4B3A, 0x03A4_F3A1),
             (0x015B_4B3F, 0x00A7_8AEC),
             (0x015B_4B44, 0x03F3_91F7),
             (0x015B_4B71, 0xFEDB_4EDA),
