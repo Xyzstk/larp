@@ -1047,6 +1047,56 @@ mod struct_lift_tests {
                 "{label}: neither preserved skip nor intra-block SESE may cross the hazard!"
             );
         }
+
+        // 3. The check behind the partitioner: if an instruction in a run does make a group
+        //    barrier, the form fails, as only the lanes under the guard would reach it. The
+        //    saved mask of the hazards stands in for one: let into the run, its read makes the
+        //    two host waves of the console wave meet.
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE32.set(self.0);
+                lift::ADMIT_MASK_READS.set(false);
+            }
+        }
+        let _reset = Reset(lower::TEST_HOST_WAVE32.replace(Some(true)));
+        let mut body = plain[..2].to_vec();
+        body.extend_from_slice(&saved_mask);
+        body.extend_from_slice(&plain[2..]);
+        let (native, p) = make_skip_program(&body, 0);
+        let p = with_shader_struct_lift(false, || ir::without_skips(&p, true)).expect("OFF strips the skip");
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let lowered = |admit: bool| {
+            lift::ADMIT_MASK_READS.set(admit);
+            with_shader_struct_lift(true, || {
+                lower::with_stripped_skips(|| {
+                    lower::lower(&lower::Parts {
+                        native: &native,
+                        p: &p,
+                        st: &st,
+                        io: &io,
+                        res: &res,
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
+                        prims: Vec::new(),
+                        mesh_stride: 0,
+                    })
+                })
+            })
+            .map(|l| l.wave_size)
+        };
+        assert_eq!(
+            lowered(false).ok(),
+            Some(Some(32)),
+            "control: with the read outside of every run the program lowers in waves of 32"
+        );
+        let refused = lowered(true).expect_err("a group barrier in an arm only some lanes run must fail the form");
+        assert!(
+            refused.to_string().contains("a meeting inside a run of instructions only some lanes take"),
+            "refused for another reason: {refused}"
+        );
     }
 
     #[test]

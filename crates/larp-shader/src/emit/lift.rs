@@ -65,6 +65,20 @@ const DEMAND_NODE_BUDGET: usize = 65_536;
 thread_local! {
     #[cfg(test)]
     pub(super) static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Lets a read of a saved mask as a number into a run: in a console wave run as two host
+    /// waves such a read makes a group barrier, which the lowering of a run has to refuse.
+    #[cfg(test)]
+    pub(super) static ADMIT_MASK_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a read of a saved mask as a number ends a run: always, but for the one test that lets
+/// it in (`ADMIT_MASK_READS`).
+fn mask_read_ends_run(st: &Structured, inst: &Inst) -> bool {
+    #[cfg(test)]
+    if ADMIT_MASK_READS.get() {
+        return false;
+    }
+    super::lower::reads_mask_as_data(st, inst)
 }
 
 fn collect_source_values(p: &Program, src: &Source, out: &mut HashSet<Value>) {
@@ -982,7 +996,7 @@ fn classify_sese_inst(
             if g == Bool::TRUE
                 || g == Bool::FALSE
                 // A saved-mask SGPR read materializes a ballot, possibly exchanging halves.
-                || super::lower::reads_mask_as_data(st, inst)
+                || mask_read_ends_run(st, inst)
                 || v.dpp.is_some()
                 || name.contains("lane")
                 || name.starts_with("v_mbcnt")
