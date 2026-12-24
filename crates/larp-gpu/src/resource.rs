@@ -3248,6 +3248,7 @@ fn host_texture(
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
                     pooled.set(true);
+                    crate::poolheap::first_use(&t, state);
                     return Ok(Some(t));
                 }
                 (made, _) => {

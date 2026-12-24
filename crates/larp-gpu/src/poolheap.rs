@@ -70,6 +70,13 @@
 //! placement at the first host copy asked for in it, so no member of it is
 //! made one way and the next another; with room, nothing else here is used.
 //!
+//! D3D12 asks a texture placed in a heap to be cleared, discarded or copied
+//! into whole before anything else uses it, where it is a target or a depth
+//! texture; a committed one comes ready. The title, whose console asks
+//! nothing of the sort, takes some into use for the first time with no
+//! discard. So each is discarded once here, ahead of the first submission
+//! sent after it was made ([`first_use`], [`take_first_uses`]).
+//!
 //! The memory of a texture taken into use holds what the member before it
 //! left: `crate::barriers` gives it zeros where the title's shaders may read
 //! it unwritten.
@@ -82,7 +89,8 @@
 //! is fixed per member and nothing is reserved by asking: a copy made and
 //! let go unused (another thread's was stored first) leaves nothing behind.
 //! A submission takes it for its look at the replaced layouts with only its
-//! own lock held, and never while it looks at or makes slots.
+//! own lock held, and never while it looks at or makes slots. [`FIRST_USES`]
+//! is taken under a texture's own lock too, and nothing is taken under it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -320,6 +328,15 @@ impl State {
         Looked { ended, evict }
     }
 
+    /// The heaps, by address, that a barrier recorded for a submission
+    /// already counted as started may still touch: those not handed to
+    /// retirement for eviction. One handed over later waits for that
+    /// submission.
+    fn resident(&self) -> HashSet<usize> {
+        let replaced = self.replaced.iter().filter(|r| !matches!(r.eviction, Eviction::Handed));
+        self.layouts.iter().flat_map(|l| l.heaps.iter()).chain(replaced.flat_map(|r| r.heaps.iter())).map(raw).collect()
+    }
+
     /// Tells [`replaced_due`] what there is to look at.
     fn publish(&self) {
         OLDEST.store(self.layouts.iter().map(|l| l.placement).min().unwrap_or(u64::MAX), Relaxed);
@@ -418,6 +435,78 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
     found
+}
+
+/// The textures placed in a pool's heap and not used yet, with the host
+/// layout each was made in.
+static FIRST_USES: Mutex<Vec<(ID3D12Resource, u32)>> = Mutex::new(Vec::new());
+
+/// `LARP_ALIAS_INIT`, off unless asked for: the pool gives textures that share a title page one
+/// place, so the discard of one can meet what another still holds.
+pub(crate) fn first_uses_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| first_uses_enabled(std::env::var_os("LARP_ALIAS_INIT").as_deref()))
+}
+
+fn first_uses_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    // Unlike switch::on, a mistyped value must not enable an experiment
+    // that can overwrite another resource's contents.
+    larp_core::switch::asked_in("LARP_ALIAS_INIT", value).unwrap_or(false)
+}
+
+/// `texture` was just placed in a pool's heap in host layout `layout`: it is
+/// discarded once, ahead of the next submission. Called before anything can
+/// name the texture, so no submission that does goes ahead of that.
+pub(crate) fn first_use(texture: &ID3D12Resource, layout: u32) {
+    if first_uses_on() {
+        FIRST_USES.lock().unwrap_or_else(|e| e.into_inner()).push((texture.clone(), layout));
+    }
+}
+
+/// What [`first_use`] was told of since the last call ([`take_first_uses`]).
+#[derive(Default)]
+pub(crate) struct FirstUses {
+    /// To discard, each with the layout it is left in.
+    pub(crate) discard: Vec<(ID3D12Resource, u32)>,
+    /// Not to touch: the caller only lets go of them, as of the others, once
+    /// its submission has finished.
+    pub(crate) left: Vec<ID3D12Resource>,
+}
+
+/// Both registration and taking use the same immutable switch; with it
+/// off the queue has never been populated. Do not take its mutex on every
+/// submission merely to find it empty.
+fn take_queued_first_uses<T>(enabled: bool, queue: &Mutex<Vec<T>>) -> Vec<T> {
+    if !enabled {
+        return Vec::new();
+    }
+    std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()))
+}
+/// The textures to discard ahead of a submission counted as started, under
+/// the submission lock.
+pub(crate) fn take_first_uses() -> FirstUses {
+    let queued = take_queued_first_uses(first_uses_on(), &FIRST_USES);
+    if queued.is_empty() {
+        return FirstUses::default();
+    }
+    let resident = state().as_ref().map(State::resident).unwrap_or_default();
+    let (mut discard, mut left) = (Vec::with_capacity(queued.len()), Vec::new());
+    for (texture, layout) in queued {
+        if to_discard(crate::host::references(&texture), heap_of(&texture), &resident) {
+            discard.push((texture, layout));
+        } else {
+            left.push(texture);
+        }
+    }
+    FirstUses { discard, left }
+}
+
+/// Whether a queued texture with `references` to it, the queue's included,
+/// placed in `heap`, is discarded. Not one nobody else holds: no list can use
+/// it any more, and its memory is other members'. Nor one whose heap may be
+/// evicted by the time the card gets there.
+fn to_discard(references: u32, heap: Option<usize>, resident: &HashSet<usize>) -> bool {
+    references > 1 && heap.is_some_and(|heap| resident.contains(&heap))
 }
 
 /// A placement the host refused: the caller made the copy on its own.
@@ -950,6 +1039,53 @@ mod held_tests {
             assert_eq!(got, None);
             assert!(released.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod first_use_tests {
+    use super::{first_uses_enabled, take_queued_first_uses, to_discard};
+    use std::ffi::OsStr;
+    use std::sync::Mutex;
+    use std::collections::HashSet;
+
+    #[test]
+    fn alias_init_requires_a_recognized_on_word() {
+        for value in [None, Some(""), Some("0"), Some("off"), Some("typo")] {
+            assert!(!first_uses_enabled(value.map(OsStr::new)), "{value:?}");
+        }
+        for value in ["1", "on", "true", "yes"] {
+            assert!(first_uses_enabled(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn disabled_first_uses_do_not_lock_or_drain_the_queue() {
+        let queue = Mutex::new(vec![42]);
+        let guard = queue.lock().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let queue = &queue;
+            let reader = scope.spawn(move || sent.send(take_queued_first_uses(false, queue)).unwrap());
+            // The producer cannot release the queue until the disabled call
+            // has returned. A timeout is a failure, not a timing target.
+            let result = received.recv_timeout(std::time::Duration::from_secs(5));
+            drop(guard);
+            reader.join().unwrap();
+            result
+        });
+        assert_eq!(result.unwrap(), Vec::<i32>::new());
+        assert_eq!(take_queued_first_uses(true, &queue), [42]);
+        assert!(take_queued_first_uses(true, &queue).is_empty());
+    }
+    #[test]
+    fn only_a_texture_in_use_in_a_resident_heap_is_discarded() {
+        let resident = HashSet::from([0x1000, 0x2000]);
+        assert!(to_discard(2, Some(0x1000), &resident));
+        assert!(to_discard(3, Some(0x2000), &resident));
+        assert!(!to_discard(1, Some(0x1000), &resident), "nobody holds it but the queue");
+        assert!(!to_discard(2, Some(0x3000), &resident), "its heap was handed over for eviction");
+        assert!(!to_discard(2, None, &resident), "in no heap of the pool");
     }
 }
 

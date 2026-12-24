@@ -1547,6 +1547,11 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     };
     let one = shared();
     assert_ne!(one, 0);
+    // The isolated fixture respects the actual switch. Default verifies
+    // zero discards; the experimental ON path needs separate ownership proof.
+    let alias_init = crate::poolheap::first_uses_on();
+    let first_uses = || crate::host::POOL_FIRST_USES.load(Relaxed);
+    assert_eq!(first_uses(), 0, "nothing was submitted yet");
 
     // The live one has texels to be found after the pool is placed again.
     const NOTHING: (u32, u32, u32) = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
@@ -1566,6 +1571,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     host.execute(&[&list]);
     drop(list);
     assert_clean();
+    assert_eq!(first_uses(), 2 * u64::from(alias_init), "only ON discards both members ahead of the first submission");
 
     drop(ended);
     place_pool(base, 2);
@@ -1596,6 +1602,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
         texels.iter().all(|&t| t == white),
         "the live member's texels"
     );
+    assert_eq!(first_uses(), 4 * u64::from(alias_init), "only ON discards the new placement's members");
     assert_eq!(slots.kept_by(ENDED), None);
     let still = |slot: u32, texture: &TitleTexture| {
         assert_eq!(

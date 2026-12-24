@@ -784,6 +784,23 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
 }
 
+/// The barrier that initialises the whole of `texture`, placed in a heap and
+/// not used yet, and leaves it in host layout `layout`, the one it was made in
+/// (`crate::poolheap::first_use`). It waits for nothing: it goes in a call of
+/// its own, ahead of every list that names the texture.
+pub(crate) fn discard_whole(texture: &ID3D12Resource, layout: u32) -> Texture {
+    /// `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`.
+    const DISCARD: u32 = 1;
+    Texture {
+        sync: [SYNC_NONE, SYNC_ALL],
+        access: [ACCESS_NO_ACCESS, ACCESS_COMMON],
+        layout: [LAYOUT_UNDEFINED, layout],
+        resource: texture.as_raw(),
+        sub: WHOLE,
+        flags: DISCARD,
+    }
+}
+
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {

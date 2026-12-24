@@ -287,6 +287,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_HEAP_MAX_MB",
     // Alias-pool sharing selects resource backing memory, independent of the PSO description.
     "LARP_ALIAS_SHARE",
+    // One barrier ahead of a pooled texture's first use (`poolheap::first_use`).
+    "LARP_ALIAS_INIT",
     // How long a list's draws keep the buffers they found by address (`descriptor::stage`).
     "LARP_BUFFER_MEMO",
     // Copy-list submission strategy only; it changes no pipeline description or translation.

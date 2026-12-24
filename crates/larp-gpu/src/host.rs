@@ -3298,6 +3298,11 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
+/// Textures of the alias pool discarded ahead of their first use since the
+/// start ([`Host::pool_first_uses`]).
+#[cfg(test)]
+pub(crate) static POOL_FIRST_USES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -19711,6 +19716,62 @@ impl Host {
         crate::cardzones::behind(queue, crate::cardzones::WAIT_PRESENT);
     }
 
+    /// Ahead of submission `number`'s lists and of what was recorded to go with
+    /// them (`PreSend`), under the submission lock: the textures placed in the
+    /// alias pool's heap since the last call are discarded once, whole
+    /// (`crate::poolheap::first_use`). Called once the lists are prepared, as
+    /// preparing them may make a texture. In a call of its own: a title
+    /// barrier that waits for nothing may name the same texture, and both in
+    /// one call would break its scope. Behind every compute flight, as the
+    /// memory is other members' too.
+    fn pool_first_uses(&self, number: u64) {
+        let crate::poolheap::FirstUses { discard, left } = crate::poolheap::take_first_uses();
+        if !left.is_empty() {
+            retire(left);
+        }
+        if discard.is_empty() {
+            return;
+        }
+        let _zone = larp_tracy::zone!("pool_first_uses");
+        self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |_| true);
+        let barriers: Vec<_> =
+            discard.iter().map(|(texture, layout)| crate::barriers::discard_whole(texture, *layout)).collect();
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list to initialise the alias pool's textures"));
+        };
+        crate::cardzones::layer(&list, true, "layer: alias pool's first uses");
+        crate::barriers::record_textures(&list, &barriers);
+        crate::cardzones::layer_close(&list);
+        let sent = crate::submitzones::host(|| -> windows::core::Result<()> {
+            // SAFETY: an open list of ours; the textures it names are held by
+            // `discard` until this submission has finished.
+            unsafe { list.Close() }?;
+            let cmd: ID3D12CommandList = list.cast()?;
+            // SAFETY: a closed list and our queue.
+            self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&[Some(cmd)]) });
+            Ok(())
+        });
+        if let Err(e) = sent {
+            fail(format_args!("the alias pool's textures could not be initialised ({e})"));
+        }
+        keep_small(number, (lease, list), Vec::new());
+        static TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = discard.len() as u64;
+        let total = TOTAL.fetch_add(now, Ordering::Relaxed) + now;
+        if total == now {
+            tracing::info!(
+                textures = now,
+                "alias pool: textures that share memory are discarded once ahead of their first use \
+                 (LARP_ALIAS_INIT=1 asks for it; said once)"
+            );
+        }
+        tracing::debug!(textures = now, total, submission = number, "alias pool: textures discarded ahead of their first use");
+        #[cfg(test)]
+        POOL_FIRST_USES.fetch_add(now, Ordering::Relaxed);
+        // Until this submission has finished (it is counted started).
+        retire(discard);
+    }
+
     /// Ahead of submission `number`'s lists and of everything else of it:
     /// the pieces' bytes waiting to go up (`crate::pieces`), on the copy
     /// queue, as the title's pager puts its page mappings on a copy queue of
@@ -22599,6 +22660,10 @@ impl Host {
         crate::queues::submitted(crate::queues::GRAPHICS);
         let mut pre = PreSend::default();
         self.object_send(number, &mut pre);
+        // What was recorded may write a texture just made: its discard first.
+        if pre.list.is_some() {
+            self.pool_first_uses(number);
+        }
         self.pre_send(number, &mut pre);
         // An early heap feed may have stamped its staging with this number
         // (`feed_checked`): it is reused once this submission finishes.
@@ -23248,6 +23313,7 @@ impl Host {
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, &mut pre);
+        self.pool_first_uses(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
