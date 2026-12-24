@@ -358,12 +358,50 @@ fn wave_profile_allowed(hash: &str, stage: &str, host_wave32: bool) -> bool {
     host_wave32 || stage != "compute" || !WAVE32_ONLY_COMPUTE.contains(&hash)
 }
 
+/// `LARP_REPLACE_EXCLUDE`: the programs that run their translation although the folder has a
+/// replacement, for telling on a tester's card whether a lost device is the replacement's.
+fn excluded() -> &'static [ReplacementHash] {
+    static EXCLUDED: OnceLock<Vec<ReplacementHash>> = OnceLock::new();
+    EXCLUDED.get_or_init(|| {
+        let value = std::env::var("LARP_REPLACE_EXCLUDE").unwrap_or_default();
+        let (hashes, unknown) = read_excluded(&value);
+        if !unknown.is_empty() {
+            tracing::warn!(?unknown, "LARP_REPLACE_EXCLUDE: neither `ray-walks` nor a hash of 16 hex digits, ignored");
+        }
+        if !hashes.is_empty() {
+            let programs = hashes.iter().map(|h| format!("{:016x}", h.0)).collect::<Vec<_>>().join(",");
+            tracing::info!(programs, "shader replacements left out, their translations are used (LARP_REPLACE_EXCLUDE)");
+        }
+        hashes
+    })
+}
+
+/// The programs `value` names, and its words that name none. `ray-walks` is every program whose
+/// walks through ray tracing structures the translator turns into host ray queries itself
+/// (`larp_shader::emit::sites`).
+fn read_excluded(value: &str) -> (Vec<ReplacementHash>, Vec<&str>) {
+    let (mut hashes, mut unknown) = (Vec::new(), Vec::new());
+    for word in value.split([',', ' ']).map(str::trim).filter(|w| !w.is_empty()) {
+        if word.eq_ignore_ascii_case("ray-walks") {
+            hashes.extend((0..).map_while(larp_shader::emit::sites::program_hash).map(ReplacementHash));
+        } else if let Some(hash) = ReplacementHash::parse(&word.trim_start_matches("0x").to_ascii_lowercase()) {
+            hashes.push(hash);
+        } else {
+            unknown.push(word);
+        }
+    }
+    (hashes, unknown)
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     if !wave_profile_allowed(hash, stage, larp_shader::emit::host_uses_wave32()) {
         return None;
     }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = ReplacementHash::parse(hash)?;
+    if excluded().contains(&key) {
+        return None;
+    }
     files().get(&(key, stage)).and_then(|file| host_build(hash, file, committed_guard()))
 }
 
@@ -2617,7 +2655,10 @@ mod env_tests {
 
 #[cfg(test)]
 mod host_build_tests {
-    use super::{File, GUARDED, host_build, needs_committed_guard, pick_for_heap};
+    use super::{
+        FOLDER, File, GUARDED, ReplacementHash, entry, host_build, needs_committed_guard, needs_wide_lighting_variant, pick_for_heap,
+        read_excluded,
+    };
 
     fn file(intel: Option<File>, wide: bool) -> File {
         File {
@@ -2635,6 +2676,43 @@ mod host_build_tests {
             intel: intel.map(Box::new),
             fast: None,
         }
+    }
+
+    /// `ray-walks` names the lighting programs whose replacements walk structures, and only
+    /// programs whose walks the translator replaces: without the file none runs the console's.
+    #[test]
+    fn replacements_are_excluded_by_name() {
+        assert!(read_excluded(" ").0.is_empty());
+        let (walks, unknown) = read_excluded("Ray-Walks");
+        assert!(unknown.is_empty());
+        assert!(walks.iter().all(|h| larp_shader::emit::sites::listed(h.0)));
+        assert!(walks.contains(&ReplacementHash(0x3592_426e_3e91_42d8)));
+        for h in &walks {
+            assert!(needs_wide_lighting_variant(&format!("{:016x}", h.0)), "{h:?}");
+        }
+        let (named, unknown) = read_excluded("0xB58EB3CA6EE46427, 191ecaed66eea3b1,shadows");
+        assert_eq!(named, [ReplacementHash(0xb58e_b3ca_6ee4_6427), ReplacementHash(0x191e_caed_66ee_a3b1)]);
+        assert_eq!(unknown, ["shadows"]);
+    }
+
+    /// An excluded program has no replacement, its neighbour in the folder still has.
+    #[test]
+    fn an_excluded_program_has_no_replacement() {
+        const EXCLUDED: &str = "3592426e3e9142d8";
+        if std::env::var("LARP_REPLACE_EXCLUDE").as_deref() != Ok(EXCLUDED) {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "shader_replace::host_build_tests::an_excluded_program_has_no_replacement"])
+                .env("LARP_REPLACE_EXCLUDE", EXCLUDED)
+                .output()
+                .unwrap();
+            assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+            return;
+        }
+        let key = |h: &str| (ReplacementHash::parse(h).unwrap(), "compute");
+        let files = [EXCLUDED, "0123456789abcdef"].map(|h| (key(h), file(None, false)));
+        assert!(FOLDER.set(Ok(files.into_iter().collect())).is_ok(), "the folder was read already");
+        assert!(entry("0123456789abcdef", "compute").is_some());
+        assert!(entry(EXCLUDED, "compute").is_none());
     }
 
     #[test]
