@@ -8333,8 +8333,65 @@ pub(super) mod gpu {
         );
     }
 
+    /// Whether `host`'s card is AMD's: its Windows driver removed the device in a program whose
+    /// wave counter is branched around, so that form is not run there.
+    fn is_amd_card(host: &Host) -> bool {
+        // SAFETY: plain DXGI calls on a live device.
+        unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                .and_then(|adapter| adapter.GetDesc1())
+                .is_ok_and(|desc| desc.VendorId == 0x1002)
+        }
+    }
+
+    /// Runs `f` for both forms of the counter host waves of 32 number themselves with.
+    fn with_each_wave_counter(f: impl Fn(bool)) {
+        for plain in [false, true] {
+            crate::scope::with_cell(&lower::TEST_PLAIN_WAVE_COUNTER, Some(plain), || f(plain));
+        }
+    }
+
+    /// Lane pairs in a group of two console waves: the counter gives each host wave a console
+    /// wave of its own, so the 128 threads write 128 different places.
+    #[test]
+    fn paired_waves_of_a_group_take_every_thread_index_once() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // v5 = v0, v6 = v0 * 4, buffer[4 + v6] = v5
+        let mut body = vec![vop1(0x001, 5, vgpr(0)), 0x340c_0082];
+        let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+        store[0] |= 1 << 12;
+        body.extend(store);
+        let native = cs_native(&body, false, test_cs_io([128, 1, 1]), true, None, 0);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        with_each_wave_counter(|plain| {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let hash = super::super::by_hash::hash(&no_container());
+            let paired = super::super::lane_pairs(&no_container(), hash, &native, &p);
+            lower::TEST_HOST_WAVE32.set(was);
+            let (shader, wave) = paired.expect("lane pairs");
+            assert_eq!(wave, Some(32));
+            validate_dxil(&shader.dxil, "a paired wave counter");
+            for (adapter, host) in wave_hosts(32) {
+                if !plain && is_amd_card(&host) {
+                    continue;
+                }
+                let got = run_words(&host, &shader, [0; 4], 129).expect("paired waves");
+                let expected: Vec<u32> = (0..128).collect();
+                assert_eq!(got[1..], expected, "{adapter}, plain counter {plain}");
+            }
+        });
+    }
+
     #[test]
     fn p4_4_wave64_emulation_readfirstlane_pair_and_ballot_dedup() {
+        with_each_wave_counter(readfirstlane_pair_and_ballot_dedup);
+    }
+
+    fn readfirstlane_pair_and_ballot_dedup(plain: bool) {
         let _gpu_lock = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -8526,7 +8583,7 @@ pub(super) mod gpu {
                     .is_ok()
             } && opts1.WaveLaneCountMin <= 32
                 && opts1.WaveLaneCountMax >= 32;
-            if !supports_wave32 {
+            if !supports_wave32 || (!plain && is_amd_card(&host)) {
                 continue;
             }
             let got = run(&host, &shader, &cases, None)
@@ -8550,6 +8607,10 @@ pub(super) mod gpu {
     /// 32-lane halves, in the other half's lane only when the lower half has none.
     #[test]
     fn p4_4_wave64_readfirstlane_cached_ballot_exec_halves() {
+        with_each_wave_counter(readfirstlane_cached_ballot_exec_halves);
+    }
+
+    fn readfirstlane_cached_ballot_exec_halves(plain: bool) {
         let _gpu_lock = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -8617,7 +8678,7 @@ pub(super) mod gpu {
                 .is_ok()
         } && opts1.WaveLaneCountMin <= 32
             && opts1.WaveLaneCountMax >= 32;
-        if !supports_wave32 {
+        if !supports_wave32 || (!plain && is_amd_card(&host)) {
             return;
         }
         let got = run(&host, &ge, &ge_cases, None).expect("cached readfirstlane, s0 <= v0");

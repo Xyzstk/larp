@@ -6246,6 +6246,33 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the counter from which host waves of 32 take their console lanes
+/// ([`Lower::wave_base`], and lane pairs') is made without a branch: every thread zeroes it and
+/// every lane takes part in the add, all but the wave's first adding nothing. Otherwise thread
+/// zero alone zeroes it and the wave's first lane alone adds, each behind a branch at the top
+/// of the program. On by default for AMD cards outside Wine: AMD's Windows driver removed the
+/// device in a program with the branches. `LARP_PLAIN_WAVE_COUNTER=0|1` overrides it.
+pub fn plain_wave_counter() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PLAIN_WAVE_COUNTER.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_PLAIN_WAVE_COUNTER"));
+    plain_wave_counter_for(host_is_amd(), super::on_wine(), asked)
+}
+
+/// [`plain_wave_counter`]'s rule.
+fn plain_wave_counter_for(is_amd: bool, on_wine: bool, asked: Option<bool>) -> bool {
+    asked.unwrap_or(is_amd && !on_wine)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`plain_wave_counter`].
+    pub(crate) static TEST_PLAIN_WAVE_COUNTER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`), for the one
@@ -11328,7 +11355,7 @@ impl<'a> Lower<'a> {
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: thread zero
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
     /// found. A partial host wave owns the group's final threads and does not advance the
-    /// counter.
+    /// counter. [`plain_wave_counter`] says whether the zeroing and the add are branched around.
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves?;
         if let Some(v) = self.wave_base {
@@ -11359,8 +11386,14 @@ impl<'a> Lower<'a> {
         });
         self.s.m.store(e, ptr, zero);
         self.group_sync(e);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, k32);
-        self.reservation = Some((ptr, old, reserve));
+        let old = if plain_wave_counter() {
+            let step = self.s.m.select(e, reserve, k32, zero);
+            self.s.m.atomic(e, Rmw::Add, ptr, step)
+        } else {
+            let old = self.s.m.atomic(e, Rmw::Add, ptr, k32);
+            self.reservation = Some((ptr, old, reserve));
+            old
+        };
         let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
         // A partial wave owns the tail even when it reaches the allocator
         // first. Only full waves reserve ranges from the counter; otherwise
@@ -23858,6 +23891,56 @@ pub(in crate::emit) mod int_image_load_tests {
                 assert_eq!(text.contains("Int(64)"), threads == 80, "{text}");
                 assert_eq!(text.matches("Select(").count(), if threads == 80 { 2 } else { 0 });
             });
+        }
+    }
+
+    /// The form without branches: one block, every lane in the atomic, only a whole wave's
+    /// first lane adding 32.
+    #[test]
+    fn plain_wave_counter_keeps_the_entry_block_whole() {
+        for threads in [64, 80] {
+            crate::scope::with_cell(&super::TEST_PLAIN_WAVE_COUNTER, Some(true), || {
+                with_compute_lower(|l| {
+                    l.s.threads = Some([threads, 1, 1]);
+                    l.s.lds_dwords = 1;
+                    l.halves = Some(0);
+                    let base = l.wave_base().unwrap();
+                    assert_eq!(l.wave_base(), Some(base));
+                    assert!(l.reservation.is_none(), "nothing left to split");
+                    l.s.m.terminate(l.cur, super::Term::Ret);
+                    let m = &l.s.m;
+                    use crate::emit::bitcode::Op;
+                    assert_eq!(m.block_count(), 1);
+                    assert!(m.block_phis(0).is_empty());
+                    let body = m.block_body(0);
+                    let at = |f: &dyn Fn(u32) -> bool| body.iter().position(|&i| f(i)).expect("in the entry block");
+                    let store = at(&|i| matches!(m.inst_op(i), Op::Store(..)));
+                    let sync = at(&|i| m.dx_op_code(i) == Some(80));
+                    let add = at(&|i| matches!(m.inst_op(i), Op::AtomicRmw(..)));
+                    let read = at(&|i| m.dx_op_code(i) == Some(118));
+                    assert!(store < sync && sync < add && add < read, "{store} {sync} {add} {read}");
+                    let &Op::AtomicRmw(super::Rmw::Add, _, super::V::Inst(step)) = m.inst_op(body[add]) else {
+                        panic!("an add of a per-lane step")
+                    };
+                    let &Op::Select(_, some, none) = m.inst_op(step) else { panic!("the step is chosen") };
+                    assert_eq!((m.int_k(some), m.int_k(none)), (Some((32, 32)), Some((32, 0))));
+                    let ballot = body.iter().any(|&i| m.dx_op_code(i) == Some(116));
+                    assert_eq!(ballot, threads == 80, "a group with a partial wave asks for its lanes");
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn plain_wave_counter_is_for_amd_cards_outside_wine_unless_asked() {
+        for (is_amd, on_wine, asked, expected) in [
+            (true, false, None, true),
+            (true, true, None, false),
+            (false, false, None, false),
+            (true, false, Some(false), false),
+            (false, false, Some(true), true),
+        ] {
+            assert_eq!(super::plain_wave_counter_for(is_amd, on_wine, asked), expected, "{is_amd} {on_wine} {asked:?}");
         }
     }
 

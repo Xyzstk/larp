@@ -194,7 +194,9 @@ impl Module {
     /// orders it; none for a group of one console wave. A GPU need not give a host wave
     /// consecutive thread indices, so the waves count themselves: thread zero clears the
     /// dword, the group meets, each wave's first lane adds 64 and the wave takes what it
-    /// found. No thread reserves a range when the flat index is unused.
+    /// found. No thread reserves a range when the flat index is unused. With
+    /// [`crate::emit::plain_wave_counter`] every thread zeroes it and every lane takes part in
+    /// the add, so that the entry block stays one.
     ///
     /// With a counter the module may hold no other group memory and no barrier. Without one
     /// the group is a single host wave, and its group memory and barriers are carried (see the
@@ -468,8 +470,14 @@ impl Module {
                 let (code, mode) = (self.i32(BARRIER as u32), self.i32(mode));
                 self.make(&mut pro, void, Op::Call(f, vec![code, mode]));
                 let k64 = self.i32(64);
-                let old = self.make(&mut pro, i32t, Op::AtomicRmw(Rmw::Add, ptr, k64));
-                reservation = Some((ptr, old, first));
+                let old = if crate::emit::plain_wave_counter() {
+                    let step = self.make(&mut pro, i32t, Op::Select(first, k64, zero));
+                    self.make(&mut pro, i32t, Op::AtomicRmw(Rmw::Add, ptr, step))
+                } else {
+                    let old = self.make(&mut pro, i32t, Op::AtomicRmw(Rmw::Add, ptr, k64));
+                    reservation = Some((ptr, old, first));
+                    old
+                };
                 let f = self.dx_func("waveReadLaneFirst.i32", Attr::NoUnwind, i32t, &[i32t]);
                 let code = self.i32(WAVE_READ_FIRST as u32);
                 self.make(&mut pro, i32t, Op::Call(f, vec![code, old]))
@@ -1322,6 +1330,30 @@ mod tests {
             assert_eq!(m.blocks[join].phis.len(), 1);
             assert_eq!(m.dx_code(m.blocks[join].body[0]), Some(WAVE_READ_FIRST));
         }
+    }
+
+    #[test]
+    fn paired_plain_counter_adds_without_a_branch() {
+        use crate::emit::lower::TEST_PLAIN_WAVE_COUNTER;
+        crate::scope::with_cell(&TEST_PLAIN_WAVE_COUNTER, Some(true), || {
+            let mut s = Shader::new(false);
+            s.lds_dwords = 1;
+            let lds = s.lds();
+            let b = s.entry;
+            let id = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+            s.m.bin(b, Bin::Add, id, id);
+            s.m.terminate(b, Term::Ret);
+            s.m.pair_lanes(Some((lds, 0, BOTH))).unwrap();
+            let m = &s.m;
+            assert_eq!(m.blocks.len(), 1);
+            let steps: Vec<V> = m.blocks[b].body.iter().filter_map(|&i| match m.insts[i as usize].op {
+                Op::AtomicRmw(Rmw::Add, _, step) => Some(step),
+                _ => None,
+            }).collect();
+            let [V::Inst(step)] = steps[..] else { panic!("one add of a per-lane step: {steps:?}") };
+            let Op::Select(_, some, none) = m.insts[step as usize].op else { panic!("the step is chosen") };
+            assert_eq!((m.int_k(some), m.int_k(none)), (Some((32, 64)), Some((32, 0))));
+        });
     }
 
     /// A module of a group of several console waves, as [`Module::pair_lanes`] gets it with

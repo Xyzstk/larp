@@ -109,6 +109,9 @@ struct SettingsKeyInputs<'a> {
     loop_report: bool,
     mesh_edge_flags: bool,
     ps_keep_waterfall_enabled: bool,
+    /// Whether the counter of the host's half waves is made without branches
+    /// (`larp_shader::emit::plain_wave_counter`).
+    plain_wave_counter: bool,
     /// Whether 16-bit float code is native `half` code (`larp_shader::emit::native_f16`).
     native_f16: bool,
     /// Whether f32 values narrowed toward zero to f16 use the host's conversion
@@ -167,7 +170,7 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 /// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_SHADER_D2`, `LARP_LOOP_REPORT`,
 ///   `LARP_HOST_FLOAT`, `LARP_FAST_BUF_ADDR`,
 ///   `LARP_MESH_EDGE_FLAGS`, `LARP_HOST_NATIVE16`, `LARP_HOST_F32TOF16`,
-///   `LARP_USER_DATA_DENSE` and `LARP_USER_TABLE_WORDS` are represented by typed
+///   `LARP_PLAIN_WAVE_COUNTER`, `LARP_USER_DATA_DENSE` and `LARP_USER_TABLE_WORDS` are represented by typed
 ///   [`SettingsKeyInputs`] fields rather than raw strings.
 /// - `LARP_WIDE_JOINS_ANY_GROUP`, `LARP_HEAT_HAZE` and `LARP_LAMP_CONTACT_SHADOWS` are keyed by
 ///   [`emit::static_rules_for`] and
@@ -189,6 +192,7 @@ fn collect_extra_switches<'a>(
             | "LARP_SHADER_D2"
             | "LARP_LOOP_REPORT"
             | "LARP_MESH_EDGE_FLAGS"
+            | "LARP_PLAIN_WAVE_COUNTER"
             | "LARP_HOST_NATIVE16"
             | "LARP_HOST_F32TOF16"
             | "LARP_USER_DATA_DENSE"
@@ -247,6 +251,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
         hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
     }
     // Recorded only when on, so the keys of other hosts stay as they were.
+    if settings.plain_wave_counter {
+        hash_tagged(hash, b"opt", b"plain_wave_counter", &[1]);
+    }
     if settings.native_f16 {
         hash_tagged(hash, b"opt", b"native_f16", &[1]);
     }
@@ -333,6 +340,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
         ps_keep_waterfall_enabled: larp_shader::emit::ps_keep_waterfall_enabled(),
+        plain_wave_counter: larp_shader::emit::plain_wave_counter(),
         native_f16: larp_shader::emit::native_f16(),
         host_f32tof16: larp_shader::emit::host_f32tof16(),
         barycentrics_emulated: larp_shader::emit::barycentrics_emulated(),
