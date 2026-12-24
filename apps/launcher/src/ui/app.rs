@@ -167,6 +167,8 @@ pub struct App {
     pub env: KeyValueFile,
     /// Linux: `linux.env`, where the folder settings go.
     pub linux_env: KeyValueFile,
+    /// Loaded explicit folder overrides, converted to host spelling once.
+    folder_display: [Option<String>; 2],
     pub options: KeyValueFile,
     pub controls: KeyValueFile,
     /// controls.ini is optional; the launcher edits it only when the game has written one.
@@ -310,6 +312,7 @@ impl App {
             search_selected: 0,
             env: KeyValueFile::parse("", larp::env_dialect(os)),
             linux_env: KeyValueFile::parse("", Dialect::Shell),
+            folder_display: [None, None],
             options: KeyValueFile::parse("", Dialect::Ini),
             controls: KeyValueFile::parse("", Dialect::Ini),
             controls_exists: false,
@@ -499,6 +502,7 @@ impl App {
             ),
             None => KeyValueFile::parse("", Dialect::Shell),
         };
+        self.refresh_folder_display(at.wine_prefix.as_deref());
         self.options = load(
             Target::Options,
             root.join("options.ini"),
@@ -560,32 +564,102 @@ impl App {
         }
     }
 
-    /// Writes custom save and cache folders where LARP reads them.
-    pub fn apply_data_dirs(&mut self) {
-        // On Linux the two folders belong in linux.env, as larp.exe is given them.
-        let (target, saves, cache) = match self.os {
-            Os::Windows => (
-                Target::Env,
-                self.cfg.saves_dir.clone(),
-                self.cfg.cache_dir.clone(),
-            ),
-            Os::Linux => (
-                Target::LinuxEnv,
-                larp::host_to_wine(&self.cfg.saves_dir),
-                larp::host_to_wine(&self.cfg.cache_dir),
-            ),
+    fn data_folder_target(&self) -> Target {
+        match self.os {
+            Os::Windows => Target::Env,
+            Os::Linux => Target::LinuxEnv,
+        }
+    }
+
+    fn refresh_folder_display(&mut self, prefix: Option<&Path>) {
+        let target = self.data_folder_target();
+        self.folder_display = [larp::DataFolder::Saves, larp::DataFolder::Cache].map(|folder| {
+            self.file(target).get(folder.key()).filter(|v| !v.trim().is_empty()).map(|value| {
+                if target == Target::LinuxEnv {
+                    prefix.and_then(|prefix| larp::wine_to_host(&value, prefix))
+                        .map_or(value, |dir| dir.to_string_lossy().into_owned())
+                } else {
+                    value
+                }
+            })
+        });
+    }
+
+    /// The loaded explicit setting, not a possibly stale launcher preference.
+    /// No filesystem work in the immediate-mode UI.
+    pub fn data_folder_value(&self, folder: larp::DataFolder) -> Result<Option<String>, String> {
+        if let Some(why) = self.write_blocked(self.data_folder_target()) {
+            return Err(why);
+        }
+        let index = match folder {
+            larp::DataFolder::Saves => 0,
+            larp::DataFolder::Cache => 1,
         };
+        Ok(self.folder_display[index].clone())
+    }
+
+    /// Edit only the folder the player chose. A blank value removes only its
+    /// override. Re-read the destination at the time of the edit, since the
+    /// other path might have been configured outside the launcher.
+    pub fn apply_data_dir(&mut self, folder: larp::DataFolder, value: impl Into<String>) {
+        let target = self.data_folder_target();
         if let Some(why) = self.write_blocked(target) {
             self.notify(NoticeKind::Error, why);
             return;
         }
-        larp::set_data_dirs(
-            self.file_mut(target),
-            Some(saves.as_str()),
-            Some(cache.as_str()),
-        );
-        self.save_file(target);
-        self.save_cfg();
+        let at = self.places();
+        let (path, dialect) = match target {
+            Target::Env => (at.env_file, Dialect::Env),
+            Target::LinuxEnv => match at.linux_env {
+                Some(path) => (path, Dialect::Shell),
+                None => return,
+            },
+            _ => unreachable!("only the folder settings files"),
+        };
+        let mut file = match KeyValueFile::load(&path, dialect) {
+            Ok(file) => file,
+            Err(e) => {
+                let why = format!("{} could not be read ({e}), so the launcher will not change it.", path.display());
+                self.unreadable.push((target, why.clone()));
+                self.notify(NoticeKind::Error, why);
+                return;
+            }
+        };
+        let value = value.into();
+        let value = if value.trim().is_empty() { String::new() } else { value };
+        let stored = if target == Target::LinuxEnv { larp::host_to_wine(&value) } else { value.clone() };
+        let before = file.clone();
+        larp::set_data_dir(&mut file, folder, Some(stored.as_str()));
+        if file != before {
+            // Avoid overwriting a revision that changed while choosing the
+            // folder. The normal atomic replacement still owns the write.
+            match KeyValueFile::load(&path, dialect) {
+                Ok(current) if current == before => {}
+                Ok(_) => {
+                    self.notify(NoticeKind::Error, format!("{} changed while the folder was being edited. Re-read the settings and try again.", path.display()));
+                    return;
+                }
+                Err(e) => {
+                    let why = format!("{} could not be read ({e}), so the launcher will not change it.", path.display());
+                    self.unreadable.push((target, why.clone()));
+                    self.notify(NoticeKind::Error, why);
+                    return;
+                }
+            }
+            if let Err(e) = file.save(&path) {
+                self.notify(NoticeKind::Error, format!("Could not write {}: {e}", path.display()));
+                return;
+            }
+        }
+        // Do not change the local display or saved preference unless the
+        // actual runtime settings file was written successfully.
+        *self.file_mut(target) = file;
+        self.refresh_folder_display(at.wine_prefix.as_deref());
+        // A downgraded launcher reconstructs both keys from its settings. Keep
+        // its hints in sync, but never let them override the fresh runtime file.
+        if self.cfg.remember_previous_folders(&self.folder_display) {
+            self.save_cfg();
+        }
     }
 
     pub fn finish_onboarding(&mut self) {
@@ -1642,14 +1716,8 @@ impl App {
                     self.notify(NoticeKind::Error, e);
                 }
             }
-            Pick::Saves => {
-                self.cfg.saves_dir = dir;
-                self.apply_data_dirs();
-            }
-            Pick::Cache => {
-                self.cfg.cache_dir = dir;
-                self.apply_data_dirs();
-            }
+            Pick::Saves => self.apply_data_dir(larp::DataFolder::Saves, dir),
+            Pick::Cache => self.apply_data_dir(larp::DataFolder::Cache, dir),
             Pick::LarpRoot => self.use_larp_root(&dir),
             Pick::Banner => {
                 self.cfg.banner = dir;

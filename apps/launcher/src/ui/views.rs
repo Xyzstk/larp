@@ -17,6 +17,7 @@ use super::app::{Action, App, NoticeKind, Page, Pick};
 use super::theme::{self, Palette};
 use super::widgets::{self as w, Art};
 use crate::core::config::Theme;
+use crate::core::larp::DataFolder;
 use crate::core::timefmt;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Key, Layout, Modifiers, RichText, Sense, Stroke, Ui, Vec2,
@@ -213,28 +214,26 @@ fn named_button(ui: &mut Ui, text: &str, name: &str) -> egui::Response {
 
 /// The Saves or Cache row: opens a folder dialog; "Use the default" appears once it was changed.
 fn folder_row(ui: &mut Ui, app: &mut App, p: &Palette, label: &str, pick: Pick) {
-    let (custom, default_name) = match pick {
-        Pick::Saves => (app.cfg.saves_dir.clone(), "data"),
-        _ => (app.cfg.cache_dir.clone(), "cache"),
+    let (folder, default_name) = match pick {
+        Pick::Saves => (DataFolder::Saves, "data"),
+        Pick::Cache => (DataFolder::Cache, "cache"),
+        _ => unreachable!("only the Saves and Cache rows"),
     };
-    let value = if custom.is_empty() {
-        format!("Default · {default_name}")
-    } else {
-        custom.clone()
+    let custom = app.data_folder_value(folder);
+    let value = match &custom {
+        Ok(Some(path)) => path.clone(),
+        Ok(None) => format!("Default · {default_name}"),
+        Err(_) => "Unknown · settings unreadable".to_owned(),
     };
     let lower = label.to_lowercase();
     let action = format!("Choose another {lower} folder");
     if w::nav_row(ui, p, label, &value, &action).clicked() {
         app.pick_folder(pick);
     }
-    if !custom.is_empty()
+    if matches!(custom, Ok(Some(_)))
         && w::text_button(ui, &format!("Use the default {lower} folder")).clicked()
     {
-        match pick {
-            Pick::Saves => app.cfg.saves_dir.clear(),
-            _ => app.cfg.cache_dir.clear(),
-        }
-        app.apply_data_dirs();
+        app.apply_data_dir(folder, "");
     }
 }
 

@@ -41,10 +41,14 @@ pub struct Config {
     pub game_dir: String,
     /// The `Larp` folder in use (holds `bin`, `series-x.cmd`, `data`, ...).
     pub larp_root: String,
-    /// Empty: LARP's default (`data` in the Larp folder).
-    pub saves_dir: String,
-    /// Empty: LARP's default (`cache` in the Larp folder).
-    pub cache_dir: String,
+    /// Serialization compatibility for launchers that used config.json when
+    /// writing *both* folder keys. Never used to choose a current runtime path.
+    #[doc(hidden)]
+    #[serde(rename = "saves_dir", skip_serializing_if = "Option::is_none")]
+    pub previous_saves_dir: Option<String>,
+    #[doc(hidden)]
+    #[serde(rename = "cache_dir", skip_serializing_if = "Option::is_none")]
+    pub previous_cache_dir: Option<String>,
     pub profile: ConsoleProfile,
     pub keep_intro: bool,
     /// Release sources, tried in order. `https://` only.
@@ -80,8 +84,8 @@ impl Default for Config {
             theme: Theme::Dark,
             game_dir: String::new(),
             larp_root: String::new(),
-            saves_dir: String::new(),
-            cache_dir: String::new(),
+            previous_saves_dir: None,
+            previous_cache_dir: None,
             profile: ConsoleProfile::SeriesX,
             keep_intro: false,
             sources: vec![DEFAULT_SOURCE.to_owned()],
@@ -309,6 +313,17 @@ pub fn load_own<T: Default + for<'de> Deserialize<'de>>(path: &Path, what: &str)
 }
 
 impl Config {
+    /// Update the older launcher's host-path hints only after the actual runtime
+    /// edit succeeded. Return whether saving config.json would change them.
+    pub(crate) fn remember_previous_folders(&mut self, current: &[Option<String>; 2]) -> bool {
+        if self.previous_saves_dir == current[0] && self.previous_cache_dir == current[1] {
+            return false;
+        }
+        self.previous_saves_dir.clone_from(&current[0]);
+        self.previous_cache_dir.clone_from(&current[1]);
+        true
+    }
+
     fn checked(mut self) -> Self {
         self.text_scale = self.text_scale.clamp(0.8, 2.0);
         if self.sources.is_empty() {
@@ -380,6 +395,44 @@ mod tests {
     }
 
     #[test]
+    fn old_launcher_folder_values_survive_other_edits_and_follow_confirmed_runtime_edits() {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Previous {
+            saves_dir: String,
+            cache_dir: String,
+        }
+        let mut cfg: Config =
+            serde_json::from_str(r#"{"saves_dir":"old saves","cache_dir":"warm cache"}"#).unwrap();
+        cfg.reduced_motion = true; // An unrelated preference save during the upgrade.
+        let previous = |cfg: &Config| {
+            serde_json::from_value::<Previous>(serde_json::to_value(cfg).unwrap()).unwrap()
+        };
+        let old = previous(&cfg);
+        assert_eq!(
+            (old.saves_dir.as_str(), old.cache_dir.as_str()),
+            ("old saves", "warm cache")
+        );
+        let selected = [
+            Some("new saves".to_owned()),
+            Some("externally moved cache".to_owned()),
+        ];
+        assert!(cfg.remember_previous_folders(&selected));
+        assert!(!cfg.remember_previous_folders(&selected));
+        let old = previous(&cfg);
+        assert_eq!(
+            (old.saves_dir.as_str(), old.cache_dir.as_str()),
+            ("new saves", "externally moved cache")
+        );
+        assert!(cfg.remember_previous_folders(&[None, selected[1].clone()]));
+        let old = previous(&cfg);
+        assert!(old.saves_dir.is_empty());
+        assert_eq!(old.cache_dir, "externally moved cache");
+        let clean = serde_json::to_value(Config::default()).unwrap();
+        assert!(clean.get("cache_dir").is_none() && clean.get("saves_dir").is_none());
+    }
+
+    #[test]
     fn leading_utf8_markers_do_not_turn_valid_settings_into_defaults() {
         let dirs = AppDirs {
             root: crate::core::ziputil::temp_dir("cfg-bom"),
@@ -388,7 +441,7 @@ mod tests {
         let wanted = Config {
             onboarded: true,
             game_dir: "D:\\Games\\Title".into(),
-            cache_dir: "E:\\Cache\\\u{feff}folder".into(),
+            larp_root: "E:\\Cache\\\u{feff}folder".into(),
             ..Config::default()
         };
         let json = serde_json::to_string(&wanted).unwrap();

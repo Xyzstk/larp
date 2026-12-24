@@ -331,10 +331,26 @@ impl InputPreset {
     }
 }
 
-/// Points LARP at custom save and cache folders (`None`: back to the folders in `Larp`).
-pub fn set_data_dirs(file: &mut KeyValueFile, saves: Option<&str>, cache: Option<&str>) {
-    file.set_or_remove("LARP_DATA_DIR", saves.filter(|s| !s.trim().is_empty()));
-    file.set_or_remove("LARP_CACHE_DIR", cache.filter(|s| !s.trim().is_empty()));
+/// The two independently edited user folders. Changing one must not clear
+/// a pre-existing, manually configured value of the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataFolder {
+    Saves,
+    Cache,
+}
+
+impl DataFolder {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Saves => "LARP_DATA_DIR",
+            Self::Cache => "LARP_CACHE_DIR",
+        }
+    }
+}
+
+/// Points LARP at one selected folder (`None` or blank: back to its default).
+pub fn set_data_dir(file: &mut KeyValueFile, folder: DataFolder, value: Option<&str>) {
+    file.set_or_remove(folder.key(), value.filter(|s| !s.trim().is_empty()));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -814,14 +830,15 @@ mod tests {
         let mut f = KeyValueFile::parse("", Dialect::Env);
         // Path::join uses the host's rules even when testing the Windows layout.
         let saves = std::path::absolute(dir.join("Saves")).unwrap();
-        set_data_dirs(&mut f, Some(saves.to_str().unwrap()), Some(" "));
+        set_data_dir(&mut f, DataFolder::Saves, Some(saves.to_str().unwrap()));
+        set_data_dir(&mut f, DataFolder::Cache, Some(" "));
         assert_eq!(f.get("LARP_CACHE_DIR"), None);
         f.save(&at.env_file).unwrap();
         let moved = places(&dir, Os::Windows, &user);
         assert_eq!(moved.data, saves);
         assert_eq!(moved.cache, dir.join("cache"));
         // A relative folder is one in the Larp folder, not in the launcher's own.
-        set_data_dirs(&mut f, Some("my saves"), None);
+        set_data_dir(&mut f, DataFolder::Saves, Some("my saves"));
         f.save(&at.env_file).unwrap();
         assert_eq!(
             places(&dir, Os::Windows, &user).data,

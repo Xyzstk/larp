@@ -857,8 +857,7 @@ fn on_linux_a_setting_goes_to_the_file_the_start_script_reads() {
 
     // A folder of the player's goes to linux.env, as larp.exe is given it, and
     // the launcher then looks for the saves there.
-    app.cfg.saves_dir = "/home/alex/my saves".to_owned();
-    app.apply_data_dirs();
+    app.apply_data_dir(larp::DataFolder::Saves, "/home/alex/my saves");
     assert_eq!(
         read(&linux_env),
         "LARP_DATA_DIR='Z:\\home\\alex\\my saves'\n"
@@ -866,10 +865,116 @@ fn on_linux_a_setting_goes_to_the_file_the_start_script_reads() {
     assert!(!read(&at.env_file).contains("LARP_DATA_DIR"));
     assert_eq!(app.data_dir(), PathBuf::from("/home/alex/my saves"));
     // Back to the default: the line is taken out again.
-    app.cfg.saves_dir.clear();
-    app.apply_data_dirs();
+    app.apply_data_dir(larp::DataFolder::Saves, "");
     assert!(!read(&linux_env).contains("LARP_DATA_DIR"));
     assert!(app.data_dir().ends_with(".local/share/larp/data"));
+}
+
+/// Only the explicitly selected folder changes, even when the sibling was
+/// installed by hand or edited after the launcher loaded its settings.
+#[test]
+fn folder_edits_keep_the_other_runtime_override_and_refuse_unreadable_files() {
+    use larpcity_launcher::core::inifile::{Dialect, KeyValueFile};
+    use larp::DataFolder::{Cache, Saves};
+
+    for os in [Os::Windows, Os::Linux] {
+        let home = scratch(if os == Os::Windows { "folder-sibling-win" } else { "folder-sibling-linux" });
+        let d = demo::build(&home.join("demo"));
+        let mut app = App::new(d.dirs.clone(), Net::new(true), nvidia());
+        app.os = os;
+        app.reload_files();
+        let at = app.places();
+        let (path, dialect, old_cache_line, new_saves, new_cache, external_saves) = match os {
+            Os::Windows => (
+                at.env_file,
+                Dialect::Env,
+                format!("LARP_CACHE_DIR=\"{}\"", d.home.join("existing-cache").display()),
+                d.home.join("chosen saves").to_string_lossy().into_owned(),
+                d.home.join("chosen cache").to_string_lossy().into_owned(),
+                d.home.join("external saves").to_string_lossy().into_owned(),
+            ),
+            Os::Linux => (
+                at.linux_env.unwrap(),
+                Dialect::Shell,
+                "LARP_CACHE_DIR='Z:\\fixture-cache'".to_owned(),
+                "/fixture/chosen saves".to_owned(),
+                "/fixture/chosen cache".to_owned(),
+                "Z:\\fixture-external-saves".to_owned(),
+            ),
+        };
+        assert!(path.starts_with(&d.home), "{}", path.display());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("# keep this comment\n{old_cache_line}\nLARP_UNRELATED=1\n")).unwrap();
+        // Only the cache points away from the fixture's default data. No
+        // real save/cache directory is opened or created by any edit.
+        app.reload_files();
+        assert!(app.data_folder_value(Cache).unwrap().is_some(), "display the loaded override");
+        let read_file = || KeyValueFile::load(&path, dialect).unwrap();
+        let saved_preferences = || {
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(d.dirs.config_file()).unwrap()
+            ).unwrap()
+        };
+        let old_cache = read_file().get(Cache.key()).unwrap();
+        app.apply_data_dir(Saves, new_saves.clone());
+        assert_eq!(read_file().get(Cache.key()), Some(old_cache));
+        assert!(read(&path).contains(&old_cache_line));
+        let prefs = saved_preferences();
+        assert_eq!(
+            prefs.get("saves_dir").and_then(|v| v.as_str()),
+            app.data_folder_value(Saves).unwrap().as_deref()
+        );
+        assert_eq!(
+            prefs.get("cache_dir").and_then(|v| v.as_str()),
+            app.data_folder_value(Cache).unwrap().as_deref()
+        );
+
+        // External edit after reload: the next folder action must use the
+        // fresh settings file, not reconstruct it from cfg or cached lines.
+        let mut external = read_file();
+        larp::set_data_dir(&mut external, Saves, Some(&external_saves));
+        external.save(&path).unwrap();
+        let externally_saved = read_file().get(Saves.key()).unwrap();
+        app.apply_data_dir(Cache, new_cache.clone());
+        assert_eq!(read_file().get(Saves.key()), Some(externally_saved));
+        assert!(app.data_folder_value(Saves).unwrap().is_some());
+        assert!(app.data_folder_value(Cache).unwrap().is_some());
+
+        let cache_after_choice = read_file().get(Cache.key()).unwrap();
+        app.apply_data_dir(Saves, "  ");
+        assert_eq!(read_file().get(Saves.key()), None);
+        assert_eq!(read_file().get(Cache.key()), Some(cache_after_choice));
+        assert_eq!(app.data_folder_value(Saves).unwrap(), None);
+
+        // Resetting Cache similarly leaves an externally chosen Saves
+        // override intact, and keeps unrelated bytes.
+        let mut external = read_file();
+        larp::set_data_dir(&mut external, Saves, Some(&external_saves));
+        external.save(&path).unwrap();
+        app.apply_data_dir(Cache, "");
+        assert_eq!(read_file().get(Saves.key()).as_deref(), Some(external_saves.as_str()));
+        assert_eq!(read_file().get(Cache.key()), None);
+        assert!(read(&path).contains("# keep this comment\n"));
+        assert!(read(&path).contains("LARP_UNRELATED=1\n"));
+        assert_eq!(app.data_folder_value(Cache).unwrap(), None);
+
+        // A newly unreadable revision cannot be replaced by cached/default
+        // settings; the attempted preference must not be saved either.
+        let cfg_before = app.cfg.clone();
+        let encoded_before = saved_preferences();
+        assert!(encoded_before.get("cache_dir").is_none());
+        assert_eq!(
+            encoded_before.get("saves_dir").and_then(|v| v.as_str()),
+            app.data_folder_value(Saves).unwrap().as_deref()
+        );
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        app.apply_data_dir(Cache, "unwritten");
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, 0x00]);
+        assert_eq!(app.cfg, cfg_before);
+        assert_eq!(saved_preferences(), encoded_before);
+        assert_eq!(last_kind(&app), NoticeKind::Error);
+        assert!(app.data_folder_value(Cache).is_err());
+    }
 }
 
 #[test]
