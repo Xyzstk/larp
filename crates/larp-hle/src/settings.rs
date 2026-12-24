@@ -46,6 +46,40 @@ pub(crate) use menu::{SWALLOW_MAX, Swallow};
 /// layer's, for one of the layer's options).
 type Pick = Option<usize>;
 
+fn jitter_required(external: bool, allow_off: Option<&str>) -> bool {
+    external && !allow_off.is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(not(test))]
+use larp_gpu::dlss::external_requested;
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the upscalers count as loaded in the test of this thread.
+    static UPSCALERS_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn external_requested() -> bool {
+    larp_gpu::dlss::external_requested_if(|_| UPSCALERS_READY.get())
+}
+
+fn protect_jitter() -> bool {
+    static ALLOW_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow_off = ALLOW_OFF.get_or_init(|| larp_core::switch::exact_on("LARP_ALLOW_TAA_OFF", "1"));
+    jitter_required(external_requested(), allow_off.then_some("1"))
+}
+
+fn queue_taa_for_switch(opts: &mut [Opt]) -> bool {
+    if let Some(o) = opts.iter_mut().find(|o| o.def.key == "taa")
+        && o.queued.is_none() && o.written() == Some(0.0)
+    {
+        o.queued = Some(o.running);
+        return true;
+    }
+    false
+}
+
 struct Opt {
     def: &'static Setting,
     /// The file's value.
@@ -76,6 +110,18 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+    }
+
+    fn block_value(&self, protect: bool, title: Option<f64>) -> Option<f64> {
+        let value = self.written();
+        if protect && self.def.key == "taa" && value == Some(0.0) {
+            static NOTE: std::sync::Once = std::sync::Once::new();
+            NOTE.call_once(|| tracing::warn!(
+                "settings: ignoring taa = 0 to preserve temporal upscaler jitter (LARP_ALLOW_TAA_OFF=1 to override; said once)"
+            ));
+            return Some(title.filter(|&v| v > 0.0).unwrap_or(1.0));
+        }
+        value
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -1720,6 +1766,7 @@ fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    let protect = protect_jitter();
     let first = !s.applied;
     let draw_scale = draw_scale_value(&s.opts);
     s.applied = true;
@@ -1738,7 +1785,7 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             own.push((o.def.key, o.number(was)));
         }
-        match o.written() {
+        match o.block_value(protect, o.title.or(Some(was))) {
             None => {
                 if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
                     o.title = Some(was);
@@ -1872,6 +1919,7 @@ unsafe fn hand_over(manager: usize) {
         return;
     }
     let Some(m) = s.manager else { return };
+    let protect = protect_jitter();
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
     let busy = unsafe {
         ((manager + m.pending_flag_at) as *const u8).read() != 0
@@ -1928,7 +1976,7 @@ unsafe fn hand_over(manager: usize) {
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
         } else if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = o.block_value(protect, o.title).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1999,7 +2047,8 @@ mod tests {
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
         LodPut, env_values, env_with, file, get, hand_over, legacy_ui_size, lod_govern, lod_hold, lod_say, menu, parse, put,
-        apply_draw_scale, lod_want_value, render_scale, scaled_draw_value, state, test_globals,
+        apply_draw_scale, jitter_required, lod_want_value, queue_taa_for_switch, render_scale,
+        scaled_draw_value, state, test_globals,
     };
 
     // The strength the layer uses where none is set is one the menu offers,
@@ -2696,6 +2745,102 @@ mod tests {
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
         }
+    }
+
+    #[test]
+    fn external_upscaler_keeps_taa_jitter_and_preserves_pending_edits() {
+        assert!(!jitter_required(false, None));
+        assert!(jitter_required(true, None));
+        assert!(jitter_required(true, Some("0")));
+        assert!(!jitter_required(true, Some("1")));
+
+        let taa = SETTINGS.iter().find(|s| s.key == "taa").expect("TAA setting exists");
+        let off = taa.choices.iter().position(|c| c.value == 0.0).expect("off choice");
+        let mut opts = vec![Opt {
+            def: taa,
+            wanted: Some(off),
+            running: Some(off),
+            queued: None,
+            title: Some(2.0),
+            env: None,
+        }];
+        assert_eq!(opts[0].block_value(true, opts[0].title), Some(2.0));
+        assert_eq!(opts[0].block_value(false, opts[0].title), Some(0.0));
+        assert!(queue_taa_for_switch(&mut opts));
+        assert_eq!(opts[0].queued, Some(Some(off)));
+        opts[0].queued = Some(None);
+        assert!(!queue_taa_for_switch(&mut opts));
+        assert_eq!(opts[0].queued, Some(None));
+    }
+
+    /// The upscaler is asked for when it is changed in the menu, so the
+    /// hand-over after that already keeps the jitter, with `taa = 0` in the file.
+    #[test]
+    fn an_upscaler_switched_on_in_the_menu_keeps_the_jitter_at_the_next_hand_over() {
+        use larp_game::hooks::{Function, SettingsManager};
+        use larp_game::settings::When;
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        struct Asked;
+        impl Drop for Asked {
+            fn drop(&mut self) {
+                larp_gpu::dlss::ask_upscaler(None);
+            }
+        }
+        let _asked = Asked;
+        super::UPSCALERS_READY.set(true);
+        larp_gpu::dlss::ask_upscaler(Some(larp_gpu::dlss::OWN));
+
+        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice())
+            .as_mut_ptr() as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+
+        let taa = setting_by_key("taa");
+        let choice = |def: &Setting, text: &str| def.choices.iter().position(|c| c.text == text).unwrap();
+        // The title's frame reset is not hooked here: at once instead.
+        let mut upscaler = *setting_by_key("upscaler");
+        upscaler.when = When::Now;
+        let upscaler: &'static Setting = Box::leak(Box::new(upscaler));
+        let (own, fsr) = (choice(upscaler, "off"), choice(upscaler, "fsr"));
+        let mut switch = field_opt("upscaler", Some(own), None);
+        switch.def = upscaler;
+        install(vec![field_opt("taa", Some(choice(taa, "0")), Some(2.0)), switch], Some(m));
+        QUEUED.store(false, Ordering::Release);
+
+        let dir = std::env::temp_dir().join(format!("larp-live-upscaler-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        state().as_mut().unwrap().path = dir.join("settings.ini");
+        let change = |to: usize| menu::change(state().as_mut().unwrap(), 1, Some(to));
+        // SAFETY: the fake manager's current block, laid out as `m` says.
+        let block = || unsafe { get((at + 16) as *const u8, taa.target) };
+        // SAFETY: as above; the manager is not busy.
+        let frame = || unsafe { hand_over(at) };
+
+        assert_eq!(block(), Some(0.0));
+        assert!(!super::protect_jitter());
+        change(fsr);
+        assert!(super::protect_jitter(), "asked for by the change, not by the hand-over");
+        assert_eq!(block(), Some(0.0));
+        frame();
+        assert_eq!(block(), Some(2.0), "the title's own value");
+        // Back to the title's own upscaler, the file's value counts again.
+        change(own);
+        frame();
+        assert_eq!(block(), Some(0.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -425,6 +425,16 @@ pub fn answers() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
+/// Whether DLSS, FSR or DittoSR is requested for the title, before its next reset.
+pub fn external_requested() -> bool {
+    external_requested_if(ready)
+}
+
+/// [`external_requested`], with `ready` saying which upscalers can answer: a test has none loaded.
+pub fn external_requested_if(ready: impl Fn(u32) -> bool) -> bool {
+    wanted() && answering(ASKED_UPSCALER.load(Relaxed), ready) != OWN
+}
+
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: the scale taken of it ([`larp_core::upscale::lit_scale`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {

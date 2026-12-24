@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
@@ -1133,6 +1133,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         &mut s.menu.reset_hold_until,
         to,
     );
+    if s.opts[o].def.target == Target::Upscaler && live && super::queue_taa_for_switch(&mut s.opts) {
+        super::QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
