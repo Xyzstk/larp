@@ -3821,7 +3821,7 @@ fn at_handle(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    let (texture, rest) = match crate::mips::object_asked(handle, words, layout) {
+    let hosted = match crate::mips::object_asked(handle, words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -3829,8 +3829,11 @@ fn at_handle(
             }
             return S_OK;
         }
-        crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
-        crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+        // The title is not told of a texture the host refuses, here as anywhere else ([`hosted`]).
+        crate::mips::AtHandle::Bare => None,
+        crate::mips::AtHandle::Loaded(texture, rest) => {
+            Some((std::sync::Arc::new(HostTexture::own(texture, rest).at_handle()), None))
+        }
     };
     const COMMON: u32 = 0;
     const DEFAULT: HeapProperties = HeapProperties {
@@ -3841,10 +3844,9 @@ fn at_handle(
         visible_nodes: 1,
     };
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
-    let host = std::sync::Arc::new(HostTexture::own(texture, rest).at_handle());
-    resource.host.made = std::sync::OnceLock::from(Some((host, None)));
+    resource.host.made = std::sync::OnceLock::from(hosted);
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
-    // (Refused, the object is dropped here, and names the handle no more.)
+    // (If handing out fails, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
@@ -6755,5 +6757,62 @@ mod held_texture_tests {
             drop(held);
             assert!(held_texture(at).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod bare_handle_tests {
+    use super::*;
+
+    /// A loaded handle of no texture, and the description of the objects asked for at it.
+    fn bare_handle() -> (u64, ResourceDesc, [u32; 14]) {
+        let words = [0u32; 14];
+        let desc = ResourceDesc {
+            dimension: 0,
+            alignment: 0,
+            width: 0,
+            height: 0,
+            depth_or_array_size: 0,
+            mip_levels: 0,
+            format: 0,
+            sample_count: 0,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let handle =
+            crate::mips::hand_out_loaded(&crate::mips::Loaded { texture: 0, desc: words, memory: 0, size: 0, row_prefix_len: 0 });
+        (handle, desc, words)
+    }
+
+    /// The object made for a call that hands none out goes again, and with it its name for the
+    /// handle: an interface no resource has, and no place for the object (the call then only asks
+    /// whether it would work).
+    #[test]
+    fn a_call_that_hands_out_no_object_leaves_the_handle_as_it_was() {
+        let (handle, desc, words) = bare_handle();
+        crate::mips::field_names(handle, true);
+        let mut out: This = std::ptr::null();
+        let refused = at_handle(handle, desc, &words, 0, std::ptr::null(), &[0xA5; 16], &mut out);
+        assert!(refused < 0 && out.is_null(), "{refused:#x}");
+        let asked = at_handle(handle, desc, &words, 0, std::ptr::null(), &RESOURCE_IIDS[0], std::ptr::null_mut());
+        assert_eq!(asked, crate::object::S_FALSE);
+        assert!(crate::mips::is_loaded(handle), "the title's field names it");
+        crate::mips::field_names(handle, false);
+        assert!(!crate::mips::is_loaded(handle), "no object was left behind to name it");
+    }
+
+    #[test]
+    fn a_loaded_handle_without_a_texture_still_gets_its_object() {
+        let (handle, desc, words) = bare_handle();
+        crate::mips::field_names(handle, true);
+        let mut out: This = std::ptr::null();
+        assert_eq!(at_handle(handle, desc, &words, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out), S_OK);
+        assert!(!out.is_null());
+        assert!(host_copy(out).is_none() && !host_waits(out), "refused for good: no use tries to make it again");
+        crate::mips::field_names(handle, false);
+        assert!(crate::mips::is_loaded(handle), "the object names it");
+        assert_eq!(resource_release(out), 0);
+        assert!(!crate::mips::is_loaded(handle), "its last Release lets the handle go");
     }
 }
