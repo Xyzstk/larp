@@ -44,6 +44,7 @@ mod aftermath;
 mod affinity;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use affinity::set_preload_cores;
+pub use driverthreads::set_driver_thread_cpus;
 mod allocators;
 mod askwhy;
 mod texheap;
@@ -63,6 +64,7 @@ mod admission;
 pub mod cardmem;
 mod commit_pressure;
 mod drivercache;
+mod driverthreads;
 mod hostmem;
 mod vkqueue;
 mod poolheap;

@@ -6417,6 +6417,10 @@ pub(crate) fn host() -> Option<&'static Host> {
                     Ok(()) => {
                         host.ahead_owner = crate::ahead::claim_host_owner();
                         crate::drivercache::start();
+                        crate::driverthreads::start(background_work_off(
+                            std::env::var("LARP_D3D12_BACKGROUND").ok().as_deref(),
+                            is_intel(),
+                        ));
                         Some(host)
                     }
                     Err(text) => {
@@ -7469,6 +7473,8 @@ fn create() -> windows::core::Result<Host> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
+        // `LARP_BACKGROUND_QUIET` keeps the work and moves those threads to
+        // two processors (`crate::driverthreads`).
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();

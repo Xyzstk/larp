@@ -250,6 +250,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_THREADS",
     "LARP_THIN_CAP_16T",
     "LARP_SHADOW_HYBRID_WORKERS",
+    // Which processors the runtime's background threads run on
+    // (`crate::driverthreads`).
+    "LARP_BACKGROUND_QUIET",
     "LARP_LOG",
     "LARP_CARD_TIMES",
     // Which views of a table a draw makes with an end (`host` `hit_record_ends`): no shader or PSO.

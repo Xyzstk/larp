@@ -50,7 +50,9 @@ fn placement(large: usize, small: usize, workers: usize) -> Vec<usize> {
     plan
 }
 
-fn unrestricted_process(system_at_start: usize) -> bool {
+/// Whether the process may run on every processor of `system_at_start`, in
+/// the one processor group there is.
+pub(crate) fn unrestricted_process(system_at_start: usize) -> bool {
     let (mut process, mut system, mut sets) = (0, 0, 0);
     // SAFETY: the current-process pseudo handle needs no close. Both masks
     // and the required ID count are writable, the zero-capacity query reads no IDs.
