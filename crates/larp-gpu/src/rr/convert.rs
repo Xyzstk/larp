@@ -25,7 +25,7 @@
 //! held, so what lets them go meanwhile also refuses the ones being made
 //! ([`GuidesState`]).
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -542,9 +542,11 @@ fn hit_fits(room: Option<u64>, bytes: u64) -> bool {
 
 /// Water is optional. Only allocate while the mandatory guides are resident,
 /// leaving their creation reserve intact even if the cached sample is old.
-pub(super) fn water_fits(device: &ID3D12Device, size: [u32; 2]) -> bool {
+pub(super) fn water_fits(device: &ID3D12Device, size: [u32; 2], frame: u64) -> bool {
     let Some(room) = crate::cardmem::room().1 else { return false };
-    if !kept().ready(size) || guide_bytes(size).is_none() {
+    // (Where the frame's conversion will be recorded is not known yet: the
+    // write that more lists keep from the guides.)
+    if !kept().ready(size, frame, Use::ConvertOrClear) || guide_bytes(size).is_none() {
         return false;
     }
     let bytes = [super::water::SURFACE, super::water::DEPTH].map(|format| {
@@ -616,6 +618,10 @@ enum GuideSlot<T> {
     Ready {
         size: [u32; 2],
         textures: T,
+        /// The frame of the conversion submitted last into them
+        /// ([`GuidesState::converted`]): what they hold behind every list
+        /// submitted so far. None: nothing yet, or their defaults.
+        converted: Option<u64>,
     },
     /// Their making failed in frame `at`; `low`: the card had no room for
     /// them since.
@@ -642,6 +648,58 @@ struct GuidesState<T> {
     had: bool,
     generation: u64,
     slot: GuideSlot<T>,
+    /// No conversion noted for a frame before this one may stand in: set at a
+    /// camera cut (its frame) and at the title's frame reset (every frame so
+    /// far), so a frame after either never takes guides of a view before it,
+    /// even from a conversion of an earlier frame recorded after the cut.
+    stand_in_from: u64,
+    /// The lists recorded to write or read the guides kept, and not
+    /// submitted yet: which of them runs first is not known. Those of a set
+    /// let go are gone with it: none is recorded into it any more.
+    waiting: Vec<Waiting>,
+}
+
+/// A list's use of the guides kept, in [`GuidesState::waiting`].
+struct Waiting {
+    over: Arc<AtomicBool>,
+    frame: u64,
+    as_: Use,
+}
+
+/// What a list does with the guides kept once it runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Use {
+    /// Reads those of a frame next to its own.
+    Read,
+    /// Writes its frame's conversion, whose G-buffer the list itself has.
+    Convert,
+    /// Writes its frame's conversion, or the guides' defaults if there is no
+    /// G-buffer to read by the time it is submitted ([`ahead`]).
+    ConvertOrClear,
+}
+
+/// A list's hold on what the guides contain, from its recording to its
+/// submission ([`Claim::submitted`]) or until the recording goes (dropped).
+///
+/// The guides are one set of textures, so a read finds what the last write
+/// submitted ahead of it left, not what they held at its recording. A read
+/// and a write that both wait are therefore of frames that may stand in for
+/// each other ([`GuidesState::together`]), whichever is submitted first, and
+/// never beside a write that may turn out to be of the defaults
+/// ([`Use::ConvertOrClear`]).
+pub(super) struct Claim(Arc<AtomicBool>);
+
+impl Claim {
+    /// Its list goes to the card: the order is known from here on.
+    pub(super) fn submitted(&self) {
+        self.0.store(true, Release);
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.submitted();
+    }
 }
 
 /// What [`GuidesState::begin`] found.
@@ -659,17 +717,65 @@ impl<T: Clone> GuidesState<T> {
             had: false,
             generation: 0,
             slot: GuideSlot::Empty,
+            stand_in_from: 0,
+            waiting: Vec::new(),
         }
+    }
+
+    /// Whether the guides of either frame may stand in for the other's: near
+    /// each other, with no known cut between them.
+    fn together(&self, a: u64, b: u64) -> bool {
+        a.abs_diff(b) <= super::FRESH_FRAMES
+            && (a < self.stand_in_from) == (b < self.stand_in_from)
+    }
+
+    /// Whether a list that waits keeps one of `frame` from using the guides
+    /// `as_`: one of them reads what the other writes, and that may be the
+    /// defaults, or of a frame that may not stand in for the reader's.
+    fn blocked(&self, frame: u64, as_: Use) -> bool {
+        self.waiting.iter().any(|w| {
+            (w.as_ == Use::Read) != (as_ == Use::Read)
+                && !w.over.load(Acquire)
+                && (w.as_ == Use::ConvertOrClear
+                    || as_ == Use::ConvertOrClear
+                    || !self.together(w.frame, frame))
+        })
+    }
+
+    fn claim(&mut self, frame: u64, as_: Use) -> Claim {
+        self.waiting.retain(|w| !w.over.load(Acquire));
+        let over = Arc::new(AtomicBool::new(false));
+        self.waiting.push(Waiting { over: Arc::clone(&over), frame, as_ });
+        Claim(over)
+    }
+
+    /// The right to write `frame`'s conversion into `textures`, `as_` one of
+    /// the two writes. None if they are not those kept any more (`same`), or a
+    /// list that waits to read them could find the defaults, or a frame that
+    /// may not stand in for its own.
+    fn claim_write(&mut self, textures: &T, frame: u64, as_: Use, same: fn(&T, &T) -> bool) -> Option<Claim> {
+        let kept = matches!(&self.slot, GuideSlot::Ready { textures: kept, .. } if same(kept, textures));
+        (kept && !self.blocked(frame, as_)).then(|| self.claim(frame, as_))
+    }
+
+    /// [`Self::converted_near`] for a list to read once it runs. None too if
+    /// a conversion that waits for its submission may not stand in for
+    /// `frame`, or may write the defaults: it could be submitted first.
+    fn stand_in(&mut self, render: [u32; 2], frame: u64) -> Option<(T, Claim)> {
+        let textures = self.converted_near(render, frame)?;
+        (!self.blocked(frame, Use::Read)).then(|| (textures, self.claim(frame, Use::Read)))
     }
 
     /// Lets go of what there is and of what is being made.
     fn release(&mut self) -> GuideSlot<T> {
+        self.waiting.clear();
         self.generation = self.generation.wrapping_add(1);
         std::mem::replace(&mut self.slot, GuideSlot::Empty)
     }
 
-    fn ready(&self, render: [u32; 2]) -> bool {
-        matches!(&self.slot, GuideSlot::Ready { size, .. } if *size == render)
+    /// Whether `frame`'s conversion can go into the guides there are, `as_`.
+    fn ready(&self, render: [u32; 2], frame: u64, as_: Use) -> bool {
+        matches!(&self.slot, GuideSlot::Ready { size, .. } if *size == render) && !self.blocked(frame, as_)
     }
 
     /// Whether a pass of `frame` at `render` pixels has guides here or may
@@ -682,17 +788,33 @@ impl<T: Clone> GuidesState<T> {
     /// the next frame. A making that failed is tried again after
     /// [`RETRY_AFTER`] frames, once the card has room after it had none, or
     /// at another size. One that is under way is another caller's.
+    ///
+    /// Guides that a waiting read keeps `frame`'s conversion out of
+    /// ([`Self::claim_write`]) are left to that read and others made, or kept
+    /// where the card has no room for more. That is asked of the card whether
+    /// or not there were guides before ([`Self::had`]): the read's stay beside
+    /// the new ones until it ran, and the next frame has them again.
     fn admitted(
         &mut self,
         render: [u32; 2],
         bytes: u64,
         headroom: Option<u64>,
         frame: u64,
+        as_: Use,
     ) -> (Result<(), Fallback>, GuideSlot<T>) {
-        let room = self.had
-            || headroom.is_none_or(|room| room >= bytes.saturating_add(ROOM_TO_MAKE));
+        let spare = headroom.is_none_or(|room| room >= bytes.saturating_add(ROOM_TO_MAKE));
+        let room = self.had || spare;
+        let blocked = self.blocked(frame, as_);
         match &mut self.slot {
-            GuideSlot::Ready { size, .. } if *size == render => (Ok(()), GuideSlot::Empty),
+            GuideSlot::Ready { size, .. } if *size == render => {
+                if !blocked {
+                    (Ok(()), GuideSlot::Empty)
+                } else if spare {
+                    (Ok(()), std::mem::replace(&mut self.slot, GuideSlot::Empty))
+                } else {
+                    (Err(Fallback::Budget), GuideSlot::Empty)
+                }
+            }
             // What they take may not be off the card's free bytes yet.
             GuideSlot::Allocating { bytes, .. } => {
                 if !self.had
@@ -727,7 +849,7 @@ impl<T: Clone> GuidesState<T> {
             return Err(Fallback::Stopped);
         }
         match &self.slot {
-            GuideSlot::Ready { size, textures } if *size == render => {
+            GuideSlot::Ready { size, textures, .. } if *size == render => {
                 Ok(Begun::Kept(textures.clone()))
             }
             GuideSlot::Allocating { .. } => Err(Fallback::Conversion),
@@ -767,10 +889,12 @@ impl<T: Clone> GuidesState<T> {
         }
         match made {
             Some(textures) => {
+                self.waiting.clear();
                 self.had = true;
                 self.slot = GuideSlot::Ready {
                     size: render,
                     textures: textures.clone(),
+                    converted: None,
                 };
                 (Ok(textures), None)
             }
@@ -782,6 +906,54 @@ impl<T: Clone> GuidesState<T> {
                 };
                 (Err(Fallback::Conversion), None)
             }
+        }
+    }
+
+    /// A list that writes `textures` was submitted, with the conversion of
+    /// `frame`'s G-buffer or (`None`) the guides' defaults: noted on the
+    /// guides kept if they are those (`same`), in the order of the
+    /// submissions, as the last write is what they hold. Nothing of before a
+    /// cut ([`Self::cut`]) stands in, so its frame is not kept.
+    fn converted(&mut self, textures: &T, frame: Option<u64>, same: fn(&T, &T) -> bool) {
+        let from = self.stand_in_from;
+        if let GuideSlot::Ready {
+            textures: kept,
+            converted,
+            ..
+        } = &mut self.slot
+            && same(kept, textures)
+        {
+            *converted = frame.filter(|&at| at >= from);
+        }
+    }
+
+    /// What was converted for a frame before `from` shows a view before a
+    /// camera cut or the title's frame reset: none of it stands in from here
+    /// on ([`Self::converted_near`]), nor does a conversion noted for such a
+    /// frame later ([`Self::converted`]). Never moves back.
+    fn cut(&mut self, from: u64) {
+        self.stand_in_from = self.stand_in_from.max(from);
+        if let GuideSlot::Ready { converted, .. } = &mut self.slot
+            && converted.is_some_and(|at| at < self.stand_in_from)
+        {
+            *converted = None;
+        }
+    }
+
+    /// The guides kept at `render` pixels, where the conversion submitted
+    /// last into them was for a frame within [`super::FRESH_FRAMES`] of `frame`
+    /// and on the same side of the most recent camera cut: those of a frame next to it,
+    /// for a frame that has no conversion of its own.
+    fn converted_near(&self, render: [u32; 2], frame: u64) -> Option<T> {
+        match &self.slot {
+            GuideSlot::Ready {
+                size,
+                textures,
+                converted: Some(at),
+            } if *size == render && self.together(*at, frame) => {
+                Some(textures.clone())
+            }
+            _ => None,
         }
     }
 }
@@ -1023,10 +1195,24 @@ impl Made {
 }
 
 /// The guides for `render`: those kept if they have its size, else new ones,
-/// for a pass [`admit`] let through. The old ones are let go first; a list
+/// for a pass [`admit`] let through, with the right to write `frame`'s
+/// conversion into them. The old ones are let go first; a list
 /// that used them keeps them alive until it has run (it was given them,
 /// [`reserve`]).
 fn guides(
+    device: &ID3D12Device,
+    render: [u32; 2],
+    frame: u64,
+    as_: Use,
+) -> Result<(Arc<GuideSet>, Claim), Fallback> {
+    let guides = guides_kept_or_made(device, render, frame)?;
+    // Let go since, or a list came to wait for what they hold: this frame
+    // goes without, as when they could not be made.
+    let claim = kept().claim_write(&guides, frame, as_, Arc::ptr_eq);
+    Ok((guides, claim.ok_or(Fallback::Conversion)?))
+}
+
+fn guides_kept_or_made(
     device: &ID3D12Device,
     render: [u32; 2],
     frame: u64,
@@ -1069,19 +1255,20 @@ fn admit_guides_with<T: Clone>(
     texels: u64,
     headroom: Option<u64>,
     frame: u64,
+    as_: Use,
     guide_each: impl FnOnce() -> u64,
 ) -> (Result<Option<u64>, Fallback>, GuideSlot<T>) {
     {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.ready(render) {
-            let (verdict, old) = guard.admitted(render, 0, headroom, frame);
+        if guard.ready(render, frame, as_) {
+            let (verdict, old) = guard.admitted(render, 0, headroom, frame, as_);
             return (verdict.map(|()| headroom), old);
         }
     }
     let queried = placed_bytes(guide_each(), texels, GUIDES.len() as u64);
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let bytes = if guard.ready(render) { 0 } else { queried };
-    let (verdict, old) = guard.admitted(render, bytes, headroom, frame);
+    let bytes = if guard.ready(render, frame, as_) { 0 } else { queried };
+    let (verdict, old) = guard.admitted(render, bytes, headroom, frame, as_);
     (verdict.map(|()| headroom.map(|room| room.saturating_sub(bytes))), old)
 }
 
@@ -1091,11 +1278,11 @@ fn admit_guides_with<T: Clone>(
 /// ([`GuidesState::admitted`]). Guides of another size are let go here.
 /// Records nothing.
 /// Returns the remaining headroom for an optional hit guide.
-pub(super) fn admit(render: [u32; 2], headroom: Option<u64>, frame: u64) -> Result<Option<u64>, Fallback> {
+pub(super) fn admit(render: [u32; 2], headroom: Option<u64>, frame: u64, as_: Use) -> Result<Option<u64>, Fallback> {
     let texels = guide_bytes(render).ok_or(Fallback::Conversion)?;
     let host = crate::host::host().ok_or(Fallback::Conversion)?;
     made(&host.device)?;
-    let (verdict, old) = admit_guides_with(&GUIDES_KEPT, render, texels, headroom, frame, || {
+    let (verdict, old) = admit_guides_with(&GUIDES_KEPT, render, texels, headroom, frame, as_, || {
         // SAFETY: size query on the live device with one valid description.
         unsafe { host.device.GetResourceAllocationInfo(0, &[guide_desc(render)]) }.SizeInBytes
     });
@@ -1239,12 +1426,124 @@ fn make_guides(device: &ID3D12Device, render: [u32; 2]) -> Option<Arc<GuideSet>>
     }))
 }
 
+/// The guides that hold the conversion of a frame within
+/// [`super::FRESH_FRAMES`] of `frame` behind every list submitted so far
+/// ([`Conversion`]), at `render` pixels, for a dispatch of `frame`
+/// in `list` that has no conversion of its own: `list` keeps them until it
+/// has run. None where there are no such guides.
+///
+/// When `list` runs they hold what the last conversion ahead of it on the
+/// graphics queue wrote. That may be one submitted after this recording: the
+/// [`Claim`], which `list` holds until its submission, keeps it to a frame
+/// next to `frame`. So they hold a frame next to `frame`'s G-buffer, or the guides'
+/// defaults where a conversion left to its submission found nothing to read
+/// (`super::prelude_skipped` then starts that feature's history again). Only
+/// a list of the graphics queue may read them: only those write them.
+pub(super) fn converted_near(
+    list: &HostList,
+    render: [u32; 2],
+    frame: u64,
+) -> Option<([ID3D12Resource; 3], Claim)> {
+    let (guides, claim) = kept().stand_in(render, frame)?;
+    for guide in &guides.textures {
+        list.keep(guide);
+    }
+    Some((guides.textures.clone(), claim))
+}
+
 /// Lets the kept guides go, forgets that their making failed, and refuses
 /// the ones being made: lists that used them keep them alive until they have
 /// run.
 pub(super) fn release_targets() {
     let old = kept().release();
     drop(old);
+}
+
+/// A camera cut at frame `cut`, or the title's frame reset (`None`): no
+/// guides converted for a frame before it stand in after it
+/// ([`GuidesState::cut`]). The reset makes the G-buffer's targets again, so
+/// even the current frame's conversions show textures that are gone.
+pub(super) fn cut(cut: Option<u64>) {
+    let from = cut.unwrap_or_else(|| crate::frame::current().saturating_add(1));
+    kept().cut(from);
+}
+
+/// A conversion of `frame`'s G-buffer recorded into `guides`. It counts for
+/// the frames next to it ([`converted_near`]) only once its list is submitted
+/// ([`Conversion::submitted`]): one let go before that wrote nothing.
+///
+/// Dropping it may let textures go, which is host calls: under no lock.
+pub(super) struct Conversion {
+    guides: Arc<GuideSet>,
+    frame: u64,
+    claim: Claim,
+}
+
+impl Conversion {
+    /// Its list goes to the card behind every one noted so far. `read`: it
+    /// has a G-buffer to read; else it writes the guides' defaults.
+    pub(super) fn submitted(&self, read: bool) {
+        note_submitted(&self.guides, read.then_some(self.frame), &self.claim);
+    }
+
+    /// One of `frame` into the guides kept, for tests that need no device.
+    #[cfg(test)]
+    pub(super) fn for_test(frame: u64) -> Conversion {
+        let mut kept = kept();
+        let guides = match &kept.slot {
+            GuideSlot::Ready { textures, .. } => Arc::clone(textures),
+            _ => panic!("no guides kept"),
+        };
+        let claim = kept.claim_write(&guides, frame, Use::Convert, Arc::ptr_eq).expect("no read waits for another frame");
+        Conversion { guides, frame, claim }
+    }
+}
+
+/// The conversion that holds `claim` on `guides` goes to the card, of `frame`
+/// or (`None`) with their defaults. Under one lock, so no read is recorded
+/// between the two.
+fn note_submitted(guides: &Arc<GuideSet>, frame: Option<u64>, claim: &Claim) {
+    let mut kept = kept();
+    kept.converted(guides, frame, Arc::ptr_eq);
+    claim.submitted();
+}
+
+/// Guides of stand-in textures, for tests that need no device.
+#[cfg(test)]
+fn test_guide_set() -> Arc<GuideSet> {
+    let heap = Box::into_raw(crate::descriptor::test_view_heap());
+    crate::object::add_ref(heap.cast());
+    Arc::new(GuideSet {
+        // SAFETY: the boxed test heap owns one reference above. Only its
+        // IUnknown release runs, which takes back the box on the last drop.
+        clear_heap: unsafe { ID3D12DescriptorHeap::from_raw(heap.cast()) },
+        clear_gpu: 0,
+        textures: std::array::from_fn(|_| crate::resource::copyback_tests::resource_interface()),
+        hit_distance: Mutex::new(None),
+    })
+}
+
+/// Keeps stand-in guides at `render` pixels, the conversion of frame
+/// `converted` submitted into them (`None`: none yet): their textures.
+#[cfg(test)]
+pub(super) fn keep_converted_for_test(render: [u32; 2], converted: Option<u64>) -> [ID3D12Resource; 3] {
+    let guides = test_guide_set();
+    let textures = guides.textures.clone();
+    let mut kept = kept();
+    // A test's cut (`cut`) is not the next test's.
+    kept.stand_in_from = 0;
+    kept.waiting.clear();
+    let old = std::mem::replace(
+        &mut kept.slot,
+        GuideSlot::Ready {
+            size: render,
+            textures: guides,
+            converted,
+        },
+    );
+    drop(kept);
+    drop(old);
+    textures
 }
 
 /// How often the guides were let go.
@@ -1446,6 +1745,8 @@ struct Reserved {
     device: &'static ID3D12Device,
     made: &'static Made,
     guides: Arc<GuideSet>,
+    /// Its right to write them, until its list is submitted.
+    claim: Claim,
     hit_guide: Option<ID3D12Resource>,
     slot: Slot,
     render: [u32; 2],
@@ -1455,10 +1756,10 @@ struct Reserved {
 /// Reserves what `pass` needs for `list`, which holds the guides and our
 /// heaps from here on until it is reset, after it has run. Err: the list
 /// holds nothing new.
-fn reserve(list: &HostList, pass: &Pass<'_>, want_hit: bool) -> Result<Reserved, Fallback> {
+fn reserve(list: &HostList, pass: &Pass<'_>, want_hit: bool, as_: Use) -> Result<Reserved, Fallback> {
     let device = &crate::host::host().ok_or(Fallback::Conversion)?.device;
     let made = made(device)?;
-    let guides = guides(device, pass.render, pass.frame)?;
+    let (guides, claim) = guides(device, pass.render, pass.frame, as_)?;
     let hit_guide = if want_hit || pass.reads.hit.is_some() {
         guides.ensure_hit_distance(device, pass.render, pass.hit_room)
     } else {
@@ -1473,10 +1774,13 @@ fn reserve(list: &HostList, pass: &Pass<'_>, want_hit: bool) -> Result<Reserved,
     }
     list.keep(&guides.clear_heap);
     list.keep(&made.heap);
+    // Nothing fails from here on: the caller records the pass, which counts
+    // once its list is submitted ([`Conversion`]).
     Ok(Reserved {
         device,
         made,
         guides,
+        claim,
         hit_guide,
         slot,
         render: pass.render,
@@ -1676,14 +1980,15 @@ pub(crate) const ZONE: &str = "layer: Ray Reconstruction guides";
 /// Records `pass` into `list`: the guides from the title's targets, those of
 /// them the list has in another layout moved by `brackets`. The title's
 /// state is set again by its next draw or dispatch. Ok: the guides, in the
-/// common layout once the list has run to here. Err: nothing was recorded.
+/// common layout once the list has run to here, the hit distance guide, and
+/// the conversion, for the list's submission. Err: nothing was recorded.
 pub(super) fn record(
     list: &HostList,
     state: &mut crate::draw::State,
     pass: &Pass<'_>,
     brackets: &Brackets,
-) -> Result<([ID3D12Resource; 3], Option<ID3D12Resource>), Fallback> {
-    let reserved = reserve(list, pass, pass.reads.hit.is_some())?;
+) -> Result<([ID3D12Resource; 3], Option<ID3D12Resource>, Conversion), Fallback> {
+    let reserved = reserve(list, pass, pass.reads.hit.is_some(), Use::Convert)?;
     crate::cardzones::own(list, ZONE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "Ray Reconstruction guides (ours): the title's G-buffer converted".to_owned());
@@ -1699,15 +2004,20 @@ pub(super) fn record(
         );
     }
     state.after_foreign(list);
-    let Reserved { guides, hit_guide, slot, .. } = reserved;
+    let Reserved { guides, claim, hit_guide, slot, .. } = reserved;
     let textures = guides.textures.clone();
     let hit = if pass.reads.hit.is_some() {
         hit_guide
     } else {
         None
     };
+    let conversion = Conversion {
+        guides: Arc::clone(&guides),
+        frame: pass.frame,
+        claim,
+    };
     list.hold(Box::new((guides, slot)));
-    Ok((textures, hit))
+    Ok((textures, hit, conversion))
 }
 
 /// The first SRV of the water slot, owned by the evaluation list.
@@ -1739,6 +2049,9 @@ pub(crate) struct Prelude {
     /// Per-RR-feature history invalidation token marked when this prelude
     /// cannot read a G-buffer at submission and writes neutral defaults.
     pub(crate) history: super::HistoryToken,
+    /// Until its submission, evaluations of the feature recorded beside it
+    /// start the history again.
+    waits: super::PreludeWait,
     /// Sorted host-texture keys (`Arc::as_ptr`) that the dispatch list had
     /// already written or transitioned on subresource 0 before the RR
     /// evaluation was recorded ([`HostList::rr_interfered_before_now`]).
@@ -1816,7 +2129,7 @@ pub(super) fn ahead(
     history: super::HistoryToken,
     want_hit: bool,
 ) -> Result<Prelude, Fallback> {
-    let reserved = reserve(list, pass, want_hit)?;
+    let reserved = reserve(list, pass, want_hit, Use::ConvertOrClear)?;
     Ok(Prelude {
         reserved,
         water: OnceLock::new(),
@@ -1824,12 +2137,21 @@ pub(super) fn ahead(
         frame: pass.frame,
         picked,
         reads: pass.reads.clone(),
+        waits: history.wait(),
         history,
         interfered_before_eval: list.rr_interfered_before_now(),
     })
 }
 
 impl Prelude {
+    /// The pass goes to the card just ahead of its list's submission, with a
+    /// G-buffer to read (`read`) or writing the guides' defaults
+    /// ([`Conversion::submitted`]).
+    pub(crate) fn submitted(&self, read: bool) {
+        note_submitted(&self.reserved.guides, read.then_some(self.frame), &self.reserved.claim);
+        self.waits.submitted();
+    }
+
     /// A snapshot belongs to only the first submission, even when that one clears.
     pub(crate) fn claim_water(&self) -> bool {
         self.water.get().is_some_and(|view| view.producer.claim(&view.submitted))
@@ -2099,7 +2421,7 @@ mod tests {
         // 512 MiB for the optional 3 MiB hit guide -> no fourth allocation with or without a route.
         for want_hit in [false, true] {
             let state = Mutex::new(holding(GuideSlot::Empty));
-            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(542 * MIB), 10, || 10 * MIB);
+            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(542 * MIB), 10, Use::Convert, || 10 * MIB);
             let room = room.expect("three mandatory guides must be admitted at 542 MiB");
             let slot = Mutex::new(None);
             let mut allocs = 0;
@@ -2111,7 +2433,7 @@ mod tests {
         // allocates only when requested, and caches on reuse.
         {
             let state = Mutex::new(holding(GuideSlot::Empty));
-            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(545 * MIB), 10, || 10 * MIB);
+            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(545 * MIB), 10, Use::Convert, || 10 * MIB);
             let room = room.expect("three mandatory guides must be admitted at 545 MiB");
             let slot = Mutex::new(None);
             let mut allocs = 0;
@@ -2127,7 +2449,7 @@ mod tests {
         // hit guide fits without charging the three guides a second time.
         {
             let state = Mutex::new(ready(SIZE));
-            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(515 * MIB), 10, || {
+            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(515 * MIB), 10, Use::Convert, || {
                 panic!("size query must not run when guides are already resident")
             });
             let room = room.expect("resident guides must remain admitted at 515 MiB");
@@ -2141,7 +2463,7 @@ mod tests {
     #[test]
     fn admit_guides_drops_lock_during_size_query_and_rechecks_residency() {
         let state = Mutex::new(holding(GuideSlot::Empty));
-        let (room, _) = admit_guides_with(&state, SIZE, 1, Some(515 * MIB), 10, || {
+        let (room, _) = admit_guides_with(&state, SIZE, 1, Some(515 * MIB), 10, Use::Convert, || {
             let mut locked = state
                 .try_lock()
                 .expect("GUIDES_KEPT must not be held while querying resource allocation info");
@@ -2178,6 +2500,8 @@ mod tests {
             had: false,
             generation: 7,
             slot,
+            stand_in_from: 0,
+            waiting: Vec::new(),
         }
     }
 
@@ -2185,6 +2509,7 @@ mod tests {
         holding(GuideSlot::Ready {
             size,
             textures: "guides",
+            converted: None,
         })
     }
 
@@ -2194,7 +2519,6 @@ mod tests {
 
     fn check_skipped_frame(kind: u32, why: Fallback) {
         use crate::host::pix_test_support::mock_host_list;
-        use crate::resource::copyback_tests::resource_interface;
 
         let alone = crate::rr::Alone::new();
         alone.active();
@@ -2203,22 +2527,14 @@ mod tests {
             crate::rr::gbuffer::submit_for_test(SIZE, 5);
         }
 
-        let heap = Box::into_raw(crate::descriptor::test_view_heap());
-        crate::object::add_ref(heap.cast());
-        let guides = Arc::new(GuideSet {
-            // SAFETY: the boxed test heap owns one reference above. Only its
-            // IUnknown release runs, which takes back the box on the last drop.
-            clear_heap: unsafe { ID3D12DescriptorHeap::from_raw(heap.cast()) },
-            clear_gpu: 0,
-            textures: std::array::from_fn(|_| resource_interface()),
-            hit_distance: Mutex::new(None),
-        });
+        let guides = test_guide_set();
         let live = Arc::downgrade(&guides);
         let (prior, _prior_log) = mock_host_list();
         prior.hold(Box::new(Arc::clone(&guides)));
         kept().slot = GuideSlot::Ready {
             size: SIZE,
             textures: guides,
+            converted: None,
         };
         for (room, without, keep) in [
             (None, UNUSED_AFTER, true),
@@ -2232,7 +2548,7 @@ mod tests {
             let result = crate::rr::preflight(&list, Some(kind), SIZE, 8, room);
             assert_eq!(result.err(), Some(why), "headroom {room:?}");
             assert_eq!(
-                kept().ready(SIZE),
+                kept().ready(SIZE, 0, Use::Convert),
                 keep,
                 "{why:?}, headroom {room:?}, {without} frames without"
             );
@@ -2269,7 +2585,7 @@ mod tests {
     #[test]
     fn guides_are_made_only_with_room_to_spare_and_asked_for_again_each_frame() {
         let ask =
-            |state: &mut State, headroom, frame| state.admitted(SIZE, TAKE, headroom, frame).0;
+            |state: &mut State, headroom, frame| state.admitted(SIZE, TAKE, headroom, frame, Use::Convert).0;
         let mut state = State::new();
         assert_eq!(ask(&mut state, Some(TAKE + 512 * MIB), 1), Ok(()));
         assert_eq!(
@@ -2291,9 +2607,9 @@ mod tests {
     fn guides_in_use_stay_on_a_full_card() {
         for headroom in [None, Some(400 * MIB), Some(256 * MIB), Some(256 * MIB - 1), Some(0)] {
             let mut state = ready(SIZE);
-            let (verdict, old) = state.admitted(SIZE, TAKE, headroom, 1);
+            let (verdict, old) = state.admitted(SIZE, TAKE, headroom, 1, Use::Convert);
             assert_eq!(
-                (verdict, state.ready(SIZE), empty(&old), state.generation),
+                (verdict, state.ready(SIZE, 0, Use::Convert), empty(&old), state.generation),
                 (Ok(()), true, true, 7),
                 "{headroom:?}"
             );
@@ -2308,7 +2624,7 @@ mod tests {
     fn guides_come_back_on_a_card_that_stays_full() {
         let mut state = State::new();
         assert_eq!(
-            state.admitted(SIZE, TAKE, Some(100 * MIB), 1).0,
+            state.admitted(SIZE, TAKE, Some(100 * MIB), 1, Use::Convert).0,
             Err(Fallback::Budget),
             "the first ones of the run wait for room"
         );
@@ -2317,15 +2633,40 @@ mod tests {
         for headroom in [Some(0), Some(100 * MIB), Some(255 * MIB)] {
             state.release();
             for size in [SIZE, [1920, 1080]] {
-                assert_eq!(state.admitted(size, TAKE, headroom, 3).0, Ok(()), "{headroom:?}");
+                assert_eq!(state.admitted(size, TAKE, headroom, 3, Use::Convert).0, Ok(()), "{headroom:?}");
                 let Ok(Begun::Make { generation, .. }) = state.begin(true, size, TAKE) else {
                     panic!("not made at {size:?}, {headroom:?}");
                 };
                 // Another dispatch meanwhile waits a frame, and lets none go.
-                let (verdict, _) = state.admitted(size, TAKE, headroom, 3);
+                let (verdict, _) = state.admitted(size, TAKE, headroom, 3, Use::Convert);
                 assert_eq!(verdict, Err(Fallback::Conversion), "{headroom:?}");
                 assert_eq!(state.finish(true, generation, size, 3, Some("again")).0, Ok("again"));
-                assert_eq!(state.admitted(size, TAKE, headroom, 4).0, Ok(()), "{headroom:?}");
+                assert_eq!(state.admitted(size, TAKE, headroom, 4, Use::Convert).0, Ok(()), "{headroom:?}");
+            }
+        }
+    }
+
+    /// Guides a waiting read keeps a conversion out of: a full card is not
+    /// asked for a second set beside them, also where there were guides
+    /// before, and they stay for the next frame.
+    #[test]
+    fn a_waiting_read_gets_no_second_set_on_a_full_card() {
+        for had in [false, true] {
+            for (headroom, verdict) in [
+                (Some(TAKE + 512 * MIB), Ok(())),
+                (Some(TAKE + 512 * MIB - 1), Err(Fallback::Budget)),
+                (Some(0), Err(Fallback::Budget)),
+            ] {
+                let mut state = ready(SIZE);
+                state.had = had;
+                let read = state.claim(1, Use::Read);
+                let (said, old) = state.admitted(SIZE, TAKE, headroom, 1, Use::ConvertOrClear);
+                assert_eq!((said, empty(&old)), (verdict, verdict.is_err()), "{had}, {headroom:?}");
+                assert_eq!(empty(&state.slot), verdict.is_ok(), "{had}, {headroom:?}");
+                if verdict.is_err() {
+                    read.submitted();
+                    assert_eq!(state.admitted(SIZE, TAKE, headroom, 2, Use::ConvertOrClear).0, Ok(()));
+                }
             }
         }
     }
@@ -2337,7 +2678,7 @@ mod tests {
             (Some(256 * MIB), Err(Fallback::Budget)),
         ] {
             let mut state = ready([1920, 1080]);
-            let (said, old) = state.admitted(SIZE, TAKE, headroom, 1);
+            let (said, old) = state.admitted(SIZE, TAKE, headroom, 1, Use::Convert);
             assert_eq!(
                 (said, empty(&state.slot), empty(&old)),
                 (verdict, true, false),
@@ -2357,7 +2698,7 @@ mod tests {
             })
         };
         let ask =
-            |state: &mut State, headroom, frame| state.admitted(SIZE, TAKE, headroom, frame).0;
+            |state: &mut State, headroom, frame| state.admitted(SIZE, TAKE, headroom, frame, Use::Convert).0;
         for headroom in [enough, None] {
             let mut state = failed();
             for frame in [100, 101, 219] {
@@ -2374,7 +2715,184 @@ mod tests {
         assert_eq!(ask(&mut state, Some(0), 101), Err(Fallback::Budget));
         assert_eq!(ask(&mut state, enough, 102), Ok(()));
         // Another size: at once.
-        assert_eq!(failed().admitted([1920, 1080], TAKE, enough, 101).0, Ok(()));
+        assert_eq!(failed().admitted([1920, 1080], TAKE, enough, 101, Use::Convert).0, Ok(()));
+    }
+
+    #[test]
+    fn no_guides_converted_before_a_cut_stand_in_after_it() {
+        let same: fn(&&str, &&str) -> bool = |a, b| a == b;
+        let mut state = ready(SIZE);
+        state.converted(&"guides", Some(9), same);
+        assert_eq!(
+            state.converted_near(SIZE, 10),
+            Some("guides"),
+            "positive control"
+        );
+        // A camera cut at frame 10: frame 9's view is another one.
+        state.cut(10);
+        assert_eq!(
+            state.converted_near(SIZE, 10),
+            None,
+            "converted before the cut"
+        );
+        assert_eq!(state.converted_near(SIZE, 11), None);
+        // Recorded side by side: frame 9's conversion noted after the cut.
+        state.converted(&"guides", Some(9), same);
+        assert_eq!(
+            state.converted_near(SIZE, 10),
+            None,
+            "noted late, still before the cut"
+        );
+        // The cut's own frame and later ones stand in again.
+        state.converted(&"guides", Some(10), same);
+        assert_eq!(state.converted_near(SIZE, 11), Some("guides"));
+        // A pre-cut frame cannot borrow guides converted after the cut.
+        assert_eq!(state.converted_near(SIZE, 9), None);
+        // Written over by one of before the cut: they hold that view.
+        state.converted(&"guides", Some(9), same);
+        assert_eq!(state.converted_near(SIZE, 11), None);
+        state.converted(&"guides", Some(10), same);
+        // A cut never moves back.
+        state.cut(4);
+        assert_eq!(state.converted_near(SIZE, 11), Some("guides"));
+        state.cut(12);
+        assert_eq!(state.converted_near(SIZE, 12), None);
+    }
+
+    #[test]
+    fn guides_stand_in_only_near_the_frame_submitted_last_into_them_and_at_their_size() {
+        let same: fn(&&str, &&str) -> bool = |a, b| a == b;
+        let mut state = ready(SIZE);
+        assert_eq!(
+            state.converted_near(SIZE, 10),
+            None,
+            "nothing converted into them yet"
+        );
+        state.converted(&"other guides", Some(10), same);
+        assert_eq!(
+            state.converted_near(SIZE, 10),
+            None,
+            "a conversion into other guides"
+        );
+        state.converted(&"guides", Some(10), same);
+        for frame in [8, 9, 10, 11, 12] {
+            assert_eq!(
+                state.converted_near(SIZE, frame),
+                Some("guides"),
+                "frame {frame}"
+            );
+        }
+        for frame in [7, 13] {
+            assert_eq!(state.converted_near(SIZE, frame), None, "frame {frame}");
+        }
+        assert_eq!(state.converted_near([1920, 1080], 10), None, "another size");
+        // Submitted last, an earlier frame's is what they hold.
+        state.converted(&"guides", Some(13), same);
+        assert_eq!(state.converted_near(SIZE, 15), Some("guides"));
+        assert_eq!(state.converted_near(SIZE, 10), None);
+        state.converted(&"guides", Some(11), same);
+        assert_eq!(state.converted_near(SIZE, 15), None, "11 is the last");
+        assert_eq!(state.converted_near(SIZE, 10), Some("guides"));
+        // Their defaults are no frame's.
+        state.converted(&"other guides", None, same);
+        assert_eq!(state.converted_near(SIZE, 10), Some("guides"));
+        state.converted(&"guides", None, same);
+        assert_eq!(state.converted_near(SIZE, 11), None, "their defaults");
+        state.converted(&"guides", Some(13), same);
+
+        let _ = state.release();
+        assert_eq!(state.converted_near(SIZE, 13), None, "let go");
+        let mut state = ready(SIZE);
+        state.converted(&"guides", Some(10), same);
+        let Ok(Begun::Make { generation, old }) = state.begin(true, [1920, 1080], TAKE) else {
+            panic!("guides of another size");
+        };
+        drop(old);
+        let (made, _) = state.finish(true, generation, [1920, 1080], 11, Some("new"));
+        assert_eq!(made, Ok("new"));
+        assert_eq!(
+            state.converted_near([1920, 1080], 11),
+            None,
+            "made, nothing converted into them yet"
+        );
+    }
+
+    /// What a read finds when it runs is what the last write submitted ahead
+    /// of it left, so none it was recorded beside may be of a far frame.
+    #[test]
+    fn a_waiting_read_and_a_waiting_write_are_of_frames_that_stand_in_for_each_other() {
+        let same: fn(&&str, &&str) -> bool = |a, b| a == b;
+        let holding_8 = || {
+            let mut state = ready(SIZE);
+            state.converted(&"guides", Some(8), same);
+            state
+        };
+
+        // Frame 10 reads frame 8's; frame 14's conversion is recorded next and
+        // would be submitted first. It gets guides of its own.
+        let mut state = holding_8();
+        let (read, waits) = state.stand_in(SIZE, 10).expect("frame 8's");
+        assert!(state.claim_write(&"guides", 14, Use::Convert, same).is_none());
+        assert!(!state.ready(SIZE, 14, Use::Convert));
+        assert_eq!(state.admitted(SIZE, TAKE, Some(300 * MIB), 14, Use::Convert).0, Err(Fallback::Budget), "no room for others");
+        assert_eq!(state.converted_near(SIZE, 10), Some("guides"), "kept for the read");
+        let (admitted, old) = state.admitted(SIZE, TAKE, None, 14, Use::Convert);
+        assert_eq!(admitted, Ok(()));
+        assert!(matches!(old, GuideSlot::Ready { textures: "guides", converted: Some(8), .. }));
+        let Ok(Begun::Make { generation, .. }) = state.begin(true, SIZE, TAKE) else { panic!("the read's guides") };
+        assert_eq!(state.finish(true, generation, SIZE, 14, Some("new")).0, Ok("new"));
+        assert!(state.claim_write(&"guides", 10, Use::Convert, same).is_none(), "let go: nothing is recorded into them");
+        let write = state.claim_write(&"new", 14, Use::Convert, same).expect("no read waits for the new ones");
+        state.converted(&"new", Some(14), same);
+        write.submitted();
+        assert_eq!((read, state.converted_near(SIZE, 14)), ("guides", Some("new")));
+        drop(waits);
+
+        // The other way round: frame 14's conversion was recorded first and
+        // is not submitted yet. Frame 10 goes without.
+        let mut state = holding_8();
+        let write = state.claim_write(&"guides", 14, Use::Convert, same).expect("no read waits");
+        assert!(state.stand_in(SIZE, 10).is_none());
+        // Its recording goes and it never runs: they stay frame 8's.
+        drop(write);
+        assert!(state.stand_in(SIZE, 10).is_some());
+
+        // A read holds a write off until it is submitted, or its recording goes.
+        for submitted in [true, false] {
+            let mut state = holding_8();
+            let (_, waits) = state.stand_in(SIZE, 10).expect("frame 8's");
+            assert!(state.claim_write(&"guides", 14, Use::Convert, same).is_none());
+            if submitted { waits.submitted() } else { drop(waits) }
+            assert!(state.claim_write(&"guides", 14, Use::Convert, same).is_some(), "submitted {submitted}");
+        }
+
+        // Near frames share them, in either order.
+        let mut state = holding_8();
+        let _write = state.claim_write(&"guides", 11, Use::Convert, same).expect("no read waits");
+        let _read = state.stand_in(SIZE, 10).expect("frames 8 and 11 both stand in");
+        assert!(state.claim_write(&"guides", 12, Use::Convert, same).is_some());
+
+        // Near, but one that may write the defaults: never beside a read,
+        // whichever is recorded first. It gets guides of its own.
+        let mut state = holding_8();
+        let write = state.claim_write(&"guides", 9, Use::ConvertOrClear, same).expect("no read waits");
+        assert!(state.stand_in(SIZE, 10).is_none(), "it could write the defaults ahead of the read");
+        write.submitted();
+        let (_, waits) = state.stand_in(SIZE, 10).expect("what it wrote is known");
+        assert!(state.claim_write(&"guides", 9, Use::ConvertOrClear, same).is_none());
+        assert!(!state.ready(SIZE, 9, Use::ConvertOrClear) && state.ready(SIZE, 9, Use::Convert));
+        assert_eq!(state.admitted(SIZE, TAKE, Some(300 * MIB), 9, Use::ConvertOrClear).0, Err(Fallback::Budget));
+        let (admitted, old) = state.admitted(SIZE, TAKE, None, 9, Use::ConvertOrClear);
+        assert_eq!(admitted, Ok(()));
+        assert!(matches!(old, GuideSlot::Ready { textures: "guides", .. }), "left to the read");
+        drop(waits);
+
+        // Near, but a camera cut lies between them.
+        let mut state = ready(SIZE);
+        state.cut(10);
+        state.converted(&"guides", Some(10), same);
+        let _late = state.claim_write(&"guides", 9, Use::Convert, same).expect("no read waits");
+        assert!(state.stand_in(SIZE, 11).is_none(), "frame 9 shows the view before the cut");
     }
 
     #[test]
@@ -2451,11 +2969,11 @@ mod tests {
         let generation = told_to_make(&mut state);
         // Room for them and what is kept free besides: they go on.
         for headroom in [None, Some(TAKE + 256 * MIB)] {
-            let (verdict, _) = state.admitted(SIZE, TAKE, headroom, 6);
+            let (verdict, _) = state.admitted(SIZE, TAKE, headroom, 6, Use::Convert);
             assert_eq!(verdict, Err(Fallback::Conversion), "{headroom:?}");
         }
         assert_eq!(state.generation, generation);
-        let (verdict, _) = state.admitted(SIZE, TAKE, Some(TAKE + 256 * MIB - 1), 6);
+        let (verdict, _) = state.admitted(SIZE, TAKE, Some(TAKE + 256 * MIB - 1), 6, Use::Convert);
         assert_eq!(verdict, Err(Fallback::Budget));
         assert_eq!(
             state.finish(true, generation, SIZE, 5, Some("late")),
@@ -2473,7 +2991,7 @@ mod tests {
                 state.begin(true, render, TAKE),
                 Err(Fallback::Conversion)
             ));
-            let (verdict, _) = state.admitted(render, TAKE, None, 5);
+            let (verdict, _) = state.admitted(render, TAKE, None, 5, Use::Convert);
             assert_eq!(verdict, Err(Fallback::Conversion));
         }
         // The first one's are kept, for both from then on.

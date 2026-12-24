@@ -2494,16 +2494,29 @@ struct RrInputs {
     depth_inverted: bool,
 }
 
+/// Where a frame's guides come from, as far as known before NGX is asked.
+enum GuidesFrom {
+    /// Its own G-buffer: converted once the feature is there.
+    Own(crate::rr::Sources),
+    /// Those of a frame next to it, its own not readable for this reason
+    /// (`crate::rr::earlier_guides`).
+    Earlier(crate::rr::Guides, crate::rr::Fallback),
+}
+
 /// Upscales `pass` with ray reconstruction, fed the guides of the title's
-/// G-buffer and the dispatch's camera. A frame that goes without it is
-/// counted (`crate::rr::fell_back`) and left to [`super_resolve`].
+/// G-buffer and the dispatch's camera. A frame whose G-buffer was drawn but
+/// cannot be read is fed those of a frame next to it where there are any,
+/// so that neither feature starts its history again for it. A frame that
+/// goes without it is counted (`crate::rr::fell_back`) and left to
+/// [`super_resolve`].
 ///
-/// In this order: whether the frame can be given guides, before NGX is asked
-/// for anything (a menu without a G-buffer makes no feature); the feature,
-/// which the list holds from its making on; the guides; the evaluation. A
-/// feature NGX refused is known first of all, so it keeps no guides. The
-/// title's reactive `mask` is given as super resolution is given it: ray
-/// reconstruction takes the same bias of the current frame.
+/// In this order: whether the frame can be given guides, its own or those of
+/// a frame next to it, before NGX is asked for anything (a menu without a
+/// G-buffer makes no feature); the feature, which the list holds from its
+/// making on; the guides; the evaluation. A feature NGX refused is known
+/// first of all, so it keeps no guides. The title's reactive `mask` is given
+/// as super resolution is given it: ray reconstruction takes the same bias of
+/// the current frame.
 fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, mask: &Mask) -> Upscaled {
     let Pass { ngx, ctx, list, ref inputs, .. } = *pass;
     let without = |why, recorded| {
@@ -2514,9 +2527,16 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, m
     if refused(&ctx.rr, asked) && !refusal_over(ctx) {
         return without(crate::rr::Fallback::Refused, false);
     }
-    let sources = match crate::rr::preflight(list, rr.list_kind, inputs.render, rr.frame, rr.headroom) {
-        Ok(sources) => sources,
-        Err(why) => return without(why, false),
+    // Where the frame's G-buffer cannot be read, the guides of a frame next
+    // to it, if there are any (`crate::rr::earlier_guides`): asked for here
+    // too, before NGX is.
+    let earlier = |why| crate::rr::earlier_guides(list, rr.list_kind, why, inputs.render, rr.frame, pass.title_reset);
+    let found = match crate::rr::preflight(list, rr.list_kind, inputs.render, rr.frame, rr.headroom) {
+        Ok(sources) => GuidesFrom::Own(sources),
+        Err(why) => match earlier(why) {
+            Ok(guides) => GuidesFrom::Earlier(guides, why),
+            Err(why) => return without(why, false),
+        },
     };
     hold_ray_reconstruction(ctx, &RR_HOLDERS);
     let (feature, made_here) = ensure_feature(ngx, ctx, &ctx.rr, list, state, asked);
@@ -2529,9 +2549,24 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, m
     // record the matrices are made from, so a value not usable matches no
     // record rather than a sanitized stand-in matching one.
     let view = crate::dlssfg::dispatch_view(rr.planes, rr.fov, rr.depth_inverted);
-    let guides = match crate::rr::gather(list, state, &sources, view, &feature.rr_history) {
-        Ok(guides) => guides,
-        Err(why) => return without(why, made_here),
+    let guides = match found {
+        GuidesFrom::Own(sources) => {
+            match crate::rr::gather(list, state, &sources, view, &feature.rr_history) {
+                Ok(guides) => guides,
+                Err(why) => match earlier(why) {
+                    Ok(guides) => {
+                        crate::rr::stood_in(why);
+                        guides
+                    }
+                    Err(why) => return without(why, made_here),
+                },
+            }
+        }
+        // Counted only here: a feature NGX refused leaves the frame without them.
+        GuidesFrom::Earlier(guides, why) => {
+            crate::rr::stood_in(why);
+            guides
+        }
     };
     let water = crate::rr::water::enabled().then(|| {
         rr.depth_inverted && !pass.title_reset && crate::rr::water::apply(
@@ -2553,13 +2588,11 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, m
 /// Always queries `token.take_dirty()` even when `title_reset` is already
 /// true so a camera cut satisfies the pending reset as well.
 ///
-/// Limitation: if a title records two consecutive RR evaluations on the same
-/// feature before submitting the first and the first prelude skips at
-/// submission, the second list's `Reset` parameter is already baked into the
-/// recorded NGX command; the next newly recorded evaluation consumes the
-/// dirty token.
-fn guided_reset(token: &crate::rr::HistoryToken, title_reset: bool) -> bool {
-    token.take_dirty() || title_reset
+/// `own_prelude`: the evaluation's own conversion waits for its submission.
+/// One of another evaluation that waits resets this one too, as it may skip
+/// (`crate::rr::HistoryToken::evaluates`).
+fn guided_reset(token: &crate::rr::HistoryToken, own_prelude: bool, title_reset: bool) -> bool {
+    token.evaluates(own_prelude, title_reset)
 }
 
 /// Evaluates ray reconstruction's `feature` for `pass` with the frame's
@@ -2577,7 +2610,7 @@ fn evaluate_guided(
     // Read by NGX at the evaluation: alive on this stack until it returns.
     let matrices = view.map(|v| (v.world_to_view, v.view_to_clip));
     crate::cardzones::own(list, CARD_UPSCALING);
-    let reset = guided_reset(&feature.rr_history, title_reset);
+    let reset = guided_reset(&feature.rr_history, guides.own && list.rr.prelude().is_some(), title_reset);
     let (result, reset) = mask.around(list, |mask_given| {
         evaluate(ngx, feature, list.list.as_raw(), dispatch, reset, inputs, |map| {
             let guide = |r: &ID3D12Resource| r.as_raw();
@@ -3952,6 +3985,7 @@ mod tests {
         let guide = crate::resource::copyback_tests::resource_interface;
         let guides =
             crate::rr::Guides {
+                own: true,
                 diffuse_albedo: guide(),
                 specular_albedo: guide(),
                 normals_roughness: guide(),
@@ -3979,6 +4013,151 @@ mod tests {
         crate::rr::prelude_skipped(&feature_a.rr_history, format_args!("context A camera cut"));
         assert_eq!(reset(&ctx_a, &feature_a, 5, true), Some(true));
         assert_eq!(reset(&ctx_a, &feature_a, 6, false), Some(false));
+    }
+
+    #[test]
+    fn an_unreadable_gbuffer_frame_takes_the_guides_of_the_frame_before_and_keeps_the_history() {
+        use crate::rr::Fallback::{Queue, Stale};
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        // Ray reconstruction answered dispatch 1, of frame 9, with its own guides.
+        let asked = pass(&ngx, &ctx, &list, 1).asked(FeatureKind::RayReconstruction);
+        let feature = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked).0.expect("feature");
+        let guide = crate::resource::copyback_tests::resource_interface;
+        let own = crate::rr::Guides { own: true, diffuse_albedo: guide(), specular_albedo: guide(), normals_roughness: guide(), specular_hit_distance: None };
+        assert_eq!(
+            super::evaluate_guided(&pass(&ngx, &ctx, &list, 1), &mut state, &feature, &own, None, &NO_MASK).reset,
+            Some(true)
+        );
+        let before = crate::rr::keep_converted_guides(RENDER, 9);
+        // Dispatch 2, of frame 10 (`rr_inputs`): the latest G-buffer pass is of frame 5.
+        crate::rr::gbuffer::submit_for_test(RENDER, 5);
+        let (stale, evaluated) = (alone.fell_back(Stale), fake::evaluated());
+        let done = super::ray_reconstruct(&pass(&ngx, &ctx, &list, 2), &mut state, &rr_inputs(Some(0)), &NO_MASK);
+        assert_eq!(done, super::Upscaled { reset: Some(false), recorded: true }, "answered, its history kept");
+        assert_eq!(fake::evaluated(), evaluated + 1);
+        assert_eq!(fake::given("Reset"), Some(0));
+        assert_eq!(
+            fake::given("DLSS.Input.DiffuseAlbedo"),
+            Some(windows::core::Interface::as_raw(&before[0]) as u64),
+            "frame 9's guides"
+        );
+        assert_eq!(fake::given("GBuffer.Normals"), Some(windows::core::Interface::as_raw(&before[2]) as u64));
+        assert_eq!(alone.fell_back(Stale), stale, "not a frame without it");
+        assert!(list.rr.uses_guides(), "a conversion behind it waits for the next ExecuteCommandLists");
+        assert!(fake::created() == [RR], "super resolution is not asked for");
+
+        let nothing = super::Upscaled { reset: None, recorded: false };
+        let (other, _other_log) = crate::host::pix_test_support::mock_host_list();
+        // A compute queue's list (type 2): the guides are written on the graphics queue only.
+        let queue = alone.fell_back(Queue);
+        assert_eq!(super::ray_reconstruct(&pass(&ngx, &ctx, &other, 3), &mut state, &rr_inputs(Some(2)), &NO_MASK), nothing);
+        assert_eq!(alone.fell_back(Queue), queue + 1);
+        // Guides converted four frames before frame 10: too far.
+        drop(crate::rr::keep_converted_guides(RENDER, 6));
+        assert_eq!(super::ray_reconstruct(&pass(&ngx, &ctx, &other, 3), &mut state, &rr_inputs(Some(0)), &NO_MASK), nothing);
+        assert_eq!(alone.fell_back(Stale), stale + 1);
+        assert!(!other.rr.uses_guides());
+    }
+
+    #[test]
+    fn a_frame_whose_feature_is_refused_is_not_counted_as_given_other_guides() {
+        use crate::rr::Fallback::{Refused, Stale};
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, mut state) = (fake::ngx(), crate::draw::State::default());
+        let counts = || [alone.stood_in(Stale), alone.fell_back(Refused)];
+        let mut counted = |refuse| {
+            let ctx = context();
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            drop(crate::rr::keep_converted_guides(RENDER, 9));
+            crate::rr::gbuffer::submit_for_test(RENDER, 5);
+            let before = counts();
+            fake::refuse(refuse);
+            super::ray_reconstruct(&pass(&ngx, &ctx, &list, 1), &mut state, &rr_inputs(Some(0)), &NO_MASK);
+            fake::refuse(false);
+            let after = counts();
+            [after[0] - before[0], after[1] - before[1]]
+        };
+        assert_eq!(counted(true), [0, 1], "refused: one fallback");
+        assert_eq!(counted(false), [1, 0], "answered with frame 9's guides");
+    }
+
+    #[test]
+    fn guides_stand_in_only_once_the_list_that_converts_them_is_submitted() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let mut state = crate::draw::State::default();
+        // Ray reconstruction answered a frame before: its history goes on.
+        let (first, _log) = crate::host::pix_test_support::mock_host_list();
+        let asked = pass(&ngx, &ctx, &first, 1).asked(FeatureKind::RayReconstruction);
+        let feature = ensure_feature(&ngx, &ctx, &ctx.rr, &first, &mut state, asked).0.expect("feature");
+        let guide = crate::resource::copyback_tests::resource_interface;
+        let own = crate::rr::Guides { own: true, diffuse_albedo: guide(), specular_albedo: guide(), normals_roughness: guide(), specular_hit_distance: None };
+        let done = super::evaluate_guided(&pass(&ngx, &ctx, &first, 1), &mut state, &feature, &own, None, &NO_MASK);
+        assert_eq!(done.reset, Some(true));
+        // The next dispatch, of frame 10 (`rr_inputs`), whose latest G-buffer pass is of
+        // frame 5: asked again until it is answered, as one missed starts the history again.
+        let mut dispatch = || {
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            crate::rr::gbuffer::submit_for_test(RENDER, 5);
+            super::ray_reconstruct(&pass(&ngx, &ctx, &list, 2), &mut state, &rr_inputs(Some(0)), &NO_MASK)
+        };
+        let nothing = super::Upscaled { reset: None, recorded: false };
+        drop(crate::rr::keep_new_guides(RENDER));
+
+        // Recorded, and let go without running.
+        let (converts, _converts_log) = crate::host::pix_test_support::mock_host_list();
+        crate::rr::convert_in_for_test(&converts, 9);
+        converts.rr.clear();
+        converts.rr.guides_submitted();
+        assert_eq!(dispatch(), nothing, "let go");
+
+        // Recorded, but the reading list comes first.
+        crate::rr::convert_in_for_test(&converts, 9);
+        assert_eq!(dispatch(), nothing, "not submitted yet");
+
+        // Submitted, as the host's submission says it (`rr::hardware_test` has that).
+        converts.rr.guides_submitted();
+        let answered = super::Upscaled { reset: Some(false), recorded: true };
+        assert_eq!(dispatch(), answered, "frame 9's guides, its history kept");
+    }
+
+    #[test]
+    fn no_guides_of_before_a_reset_stand_in() {
+        use crate::rr::Fallback::Stale;
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let mut state = crate::draw::State::default();
+        let nothing = super::Upscaled { reset: None, recorded: false };
+        // Dispatch of frame 10 (`rr_inputs`) whose latest G-buffer pass is of
+        // frame 5: its own guides are stale, frame 9's could stand in.
+        let mut stood_in = |title_reset: bool| {
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            crate::rr::gbuffer::submit_for_test(RENDER, 5);
+            let pass = super::Pass { title_reset, ..pass(&ngx, &ctx, &list, 4) };
+            let done = super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0)), &NO_MASK);
+            (done != nothing, list.rr.uses_guides())
+        };
+        drop(crate::rr::keep_converted_guides(RENDER, 9));
+        assert_eq!(stood_in(false), (true, true), "positive control");
+
+        // The title asks for a reset at this dispatch: no stand-in.
+        drop(crate::rr::keep_converted_guides(RENDER, 9));
+        let stale = alone.fell_back(Stale);
+        assert_eq!(stood_in(true), (false, false), "the title's reset");
+        assert_eq!(alone.fell_back(Stale), stale + 1);
+
+        // A camera cut at frame 10, then frame 10 without its own guides.
+        drop(crate::rr::keep_converted_guides(RENDER, 9));
+        crate::rr::reset_guides(Some(10));
+        assert_eq!(stood_in(false), (false, false), "converted before the cut");
+        assert_eq!(alone.fell_back(Stale), stale + 2);
     }
 
     #[test]
@@ -4018,6 +4197,7 @@ mod tests {
         let feature = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked).0.expect("a feature");
         let guide = crate::resource::copyback_tests::resource_interface;
         let guides = crate::rr::Guides {
+            own: true,
             diffuse_albedo: guide(),
             specular_albedo: guide(),
             normals_roughness: guide(),
@@ -4388,6 +4568,56 @@ mod tests {
         assert_eq!(seen.to_string(), "pre-exposure in the title's dispatches -2..4, 2 not finite, given to DLSS 0.5..4");
     }
 
+    /// Evaluations A and B are recorded before A is submitted, and A's
+    /// conversion then skips: B's `Reset`, recorded long since, is set.
+    #[test]
+    fn an_evaluation_recorded_beside_a_waiting_conversion_starts_the_history_again() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let asked = pass(&ngx, &ctx, &list, 1).asked(FeatureKind::RayReconstruction);
+        let feature = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked).0.expect("feature");
+        let guide = crate::resource::copyback_tests::resource_interface;
+        let own = crate::rr::Guides { own: true, diffuse_albedo: guide(), specular_albedo: guide(), normals_roughness: guide(), specular_hit_distance: None };
+        let mut evaluate = |dispatch| {
+            let done = super::evaluate_guided(&pass(&ngx, &ctx, &list, dispatch), &mut state, &feature, &own, None, &NO_MASK);
+            assert_eq!(fake::given("Reset"), done.reset.map(u64::from));
+            done.reset
+        };
+        assert_eq!(evaluate(1), Some(true), "the first");
+        assert_eq!(evaluate(2), Some(false), "positive control");
+
+        // A is dispatch 2, and its conversion waits; B is dispatch 3.
+        let waits = feature.rr_history.wait();
+        assert_eq!(evaluate(3), Some(true), "A may still skip");
+        crate::rr::prelude_skipped(&feature.rr_history, format_args!("a test"));
+        waits.submitted();
+        assert_eq!(evaluate(4), Some(true), "told of the skip");
+        assert_eq!(evaluate(5), Some(false), "once");
+
+        // Submitted ahead of the next recording, or let go: the history goes on.
+        let waits = feature.rr_history.wait();
+        waits.submitted();
+        drop(waits);
+        assert_eq!(evaluate(6), Some(false), "submitted");
+        drop(feature.rr_history.wait());
+        assert_eq!(evaluate(7), Some(false), "let go");
+
+        // A successful prelude that was still pending when this evaluation
+        // was recorded requires one conservative reset, but leaves no dirty
+        // token for the following evaluation.
+        let waits = feature.rr_history.wait();
+        assert_eq!(evaluate(8), Some(true), "another prelude may still skip");
+        waits.submitted();
+        assert_eq!(
+            evaluate(9),
+            Some(false),
+            "successful submission leaves history clean"
+        );
+    }
+
     #[test]
     fn interleaved_rr_contexts_keep_history_resets_isolated() {
         let _alone = crate::rr::Alone::new();
@@ -4408,23 +4638,23 @@ mod tests {
 
         // Context B records dispatch 2 before context A records again: B must
         // neither reset nor consume A's pending invalidation.
-        let reset_b = history_b.needs_reset(2, super::guided_reset(&token_b, false));
+        let reset_b = history_b.needs_reset(2, super::guided_reset(&token_b, false, false));
         assert!(!reset_b, "context B must not inherit or consume context A's reset");
         history_b.evaluated(2, true);
 
         // Context A now records dispatch 2: A sees its pending reset once and
         // clears it for dispatch 3.
-        let reset_a2 = history_a.needs_reset(2, super::guided_reset(&token_a, false));
+        let reset_a2 = history_a.needs_reset(2, super::guided_reset(&token_a, false, false));
         assert!(reset_a2, "context A must still reset after interleaved context B");
         history_a.evaluated(2, true);
 
-        let reset_a3 = history_a.needs_reset(3, super::guided_reset(&token_a, false));
+        let reset_a3 = history_a.needs_reset(3, super::guided_reset(&token_a, false, false));
         assert!(!reset_a3, "context A's pending reset must be consumed once");
 
         // A title-requested reset (camera cut) also clears a pending dirty token.
         crate::rr::prelude_skipped(&prelude_a_token, format_args!("context A skipped again"));
-        assert!(super::guided_reset(&token_a, true));
-        assert!(!super::guided_reset(&token_a, false), "camera cut must clear pending dirty token");
+        assert!(super::guided_reset(&token_a, false, true));
+        assert!(!super::guided_reset(&token_a, false, false), "camera cut must clear pending dirty token");
     }
 }
 

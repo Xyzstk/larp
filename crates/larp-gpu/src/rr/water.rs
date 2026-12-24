@@ -396,7 +396,7 @@ fn record(list: &HostList, Tables([scene, colour, z]): Tables, frame: u64) -> Op
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             Some(pair)
         } else {
-            if full || !convert::water_fits(device, size) {
+            if full || !convert::water_fits(device, size, frame) {
                 return None;
             }
             let make = |fmt, label| hit::create_snapshot_texture(device, size, fmt, label);
@@ -492,7 +492,9 @@ pub(crate) fn apply(
     let pair = w.ready.take();
     drop(w);
     drop(retired);
-    if !valid {
+    // Guides of a frame next to this one hold that frame's water, and other
+    // lists may count on what they hold.
+    if !valid || !guides.own {
         return None;
     }
     let (

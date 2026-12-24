@@ -42,6 +42,13 @@
 //! and the report line (`report_into`) and, but for the loading screens' and
 //! menus' lack of a G-buffer, said once. The settings menu tells what runs
 //! and why ([`status`]), and the log each start and stop ([`say_running`]).
+//!
+//! Super resolution starts its history again at such a frame (it missed every
+//! frame before it), and ray reconstruction starts its own again at the next
+//! (it missed this one). So where the G-buffer pass was drawn but cannot be
+//! read at this dispatch ([`Fallback::earlier_guides_stand_in`]), the guides
+//! of a frame next to it stand in ([`earlier_guides`]), as long as one was
+//! converted within [`FRESH_FRAMES`] of it.
 
 mod convert;
 pub(crate) mod gbuffer;
@@ -53,7 +60,7 @@ pub(crate) const SCENE_DEPTH: u64 = 752;
 
 use std::fmt::Write as _;
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -131,31 +138,80 @@ const SAY_EVERY_MS: u64 = 10_000;
 /// [`prelude_skipped`] marks only that feature's token so another context's
 /// RR feature cannot consume or clear the pending reset.
 ///
-/// Limitation: NGX records its `Reset` parameter when the command list is
-/// recorded, before submission. If a title records two consecutive RR
-/// evaluations on the same feature before submitting the first and the first
-/// prelude skips at submission, the already-recorded second list has already
-/// baked its `Reset` flag; the next newly recorded evaluation on that feature
-/// consumes the dirty token and restarts history.
+/// NGX records its `Reset` parameter with the command list, before a prelude
+/// recorded ahead of it is submitted. So while one of another evaluation
+/// waits, whether that frame had guides is not known, and an evaluation
+/// recorded then starts the history again ([`HistoryToken::evaluates`]). It
+/// never reads the defaults that prelude may write either: it has guides of
+/// its own, or was given none ([`convert::Use::ConvertOrClear`]).
 #[derive(Clone, Default)]
-pub(crate) struct HistoryToken(Arc<AtomicBool>);
+pub(crate) struct HistoryToken(Arc<TokenState>);
+
+#[derive(Default)]
+struct TokenState {
+    dirty: AtomicBool,
+    /// The feature's preludes recorded and not submitted yet.
+    waiting: AtomicUsize,
+}
 
 impl HistoryToken {
     /// A fresh clean history token for one RR feature.
     pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self::default()
     }
 
     /// Marks this feature's history dirty so its next recorded evaluation
     /// restarts temporal accumulation.
     pub(crate) fn mark_dirty(&self) {
-        self.0.store(true, Relaxed);
+        self.0.dirty.store(true, Relaxed);
     }
 
     /// Returns whether this feature's history was marked dirty since the last
     /// evaluation recording, clearing the flag once read.
     pub(crate) fn take_dirty(&self) -> bool {
-        self.0.swap(false, Relaxed)
+        self.0.dirty.swap(false, Relaxed)
+    }
+
+    /// A prelude of the feature is recorded: it waits until its submission, or
+    /// until its recording goes.
+    pub(crate) fn wait(&self) -> PreludeWait {
+        self.0.waiting.fetch_add(1, Relaxed);
+        PreludeWait { token: self.clone(), over: AtomicBool::new(false) }
+    }
+
+    /// The `Reset` of an evaluation recorded now: the title's own, that of a
+    /// prelude that skipped, or because one that waits still may. `own`: the
+    /// evaluation has a prelude itself, which is not one of those.
+    pub(crate) fn evaluates(&self, own: bool, title_reset: bool) -> bool {
+        // Ahead of the flag, which a prelude sets before it stops waiting.
+        let waits = self.0.waiting.load(Acquire) > usize::from(own);
+        let reset = self.take_dirty() || title_reset;
+        if waits && !reset {
+            RESET_BESIDE_PRELUDE.fetch_add(1, Relaxed);
+        }
+        waits || reset
+    }
+}
+
+/// A prelude's wait for its submission ([`HistoryToken::wait`]).
+pub(crate) struct PreludeWait {
+    token: HistoryToken,
+    over: AtomicBool,
+}
+
+impl PreludeWait {
+    /// What the prelude does is known, and told where it skips
+    /// ([`prelude_skipped`]).
+    pub(crate) fn submitted(&self) {
+        if !self.over.swap(true, Relaxed) {
+            self.token.0.waiting.fetch_sub(1, Release);
+        }
+    }
+}
+
+impl Drop for PreludeWait {
+    fn drop(&mut self) {
+        self.submitted();
     }
 }
 
@@ -470,7 +526,8 @@ const SPECULAR: usize = 2;
 
 /// Frames a drawn G-buffer pass stays usable for: the pass and the
 /// upscaler's dispatch share a frame, and two absorb frame generation's
-/// overlap of one frame's recording with the next.
+/// overlap of one frame's recording with the next. As far apart, the guides
+/// converted for one frame stand in for another's ([`earlier_guides`]).
 const FRESH_FRAMES: u64 = 2;
 
 /// The legacy state of a read by a compute shader
@@ -576,6 +633,23 @@ impl Fallback {
     fn index(self) -> usize {
         self as usize
     }
+
+    /// Whether the guides of a frame next to this one may stand in for its
+    /// own ([`earlier_guides`]): its G-buffer pass was drawn but cannot be
+    /// read at this dispatch, which lasts a frame or two. Not for a frame
+    /// with no G-buffer (a menu), at another size, on a compute queue, with
+    /// no room on the card, or where NGX or ray reconstruction itself is
+    /// the cause.
+    fn earlier_guides_stand_in(self) -> bool {
+        matches!(
+            self,
+            Fallback::Stale
+                | Fallback::Reused
+                | Fallback::Aliased
+                | Fallback::Layout
+                | Fallback::RingFull
+        )
+    }
 }
 
 impl std::fmt::Display for Fallback {
@@ -595,6 +669,10 @@ static WATER_REFUSED: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static PRELUDES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Evaluations that started the history again only because a prelude of the
+/// feature still waited ([`HistoryToken::evaluates`]).
+static RESET_BESIDE_PRELUDE: AtomicU64 = AtomicU64::new(0);
+static STOOD_IN: [AtomicU64; Fallback::COUNT] = [const { AtomicU64::new(0) }; Fallback::COUNT];
 /// Frames whose conversion was left to their list's submission for a target
 /// given away ([`Place::PreludeGivenAway`]), counted at the recording as the
 /// frames with it are; one whose submission then reads nothing is among the
@@ -602,6 +680,9 @@ static PRELUDES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static LEFT_GIVEN_AWAY: AtomicU64 = AtomicU64::new(0);
 /// The reasons said, a bit each by [`Fallback::index`].
 static WARNED: AtomicU32 = AtomicU32::new(0);
+/// The reasons said for which a frame next to it gave a frame its guides
+/// ([`earlier_guides`]), a bit each by [`Fallback::index`].
+static SAID_STOOD_IN: AtomicU32 = AtomicU32::new(0);
 
 /// A frame went without ray reconstruction, for `why`: counted, and said
 /// once a reason but for [`Fallback::NoGbuffer`].
@@ -686,6 +767,8 @@ pub(crate) fn evaluation_failed() -> bool {
 pub(crate) fn reset_guides(keep: Option<u64>) {
     water::release();
     gbuffer::reset(keep);
+    // Nor do guides converted from them stand in ([`earlier_guides`]).
+    convert::cut(keep);
 }
 
 /// Expire idle water textures even if the title no longer dispatches DLSS.
@@ -708,9 +791,11 @@ struct Counts {
     fell_back: [u64; Fallback::COUNT],
     no_camera: u64,
     preludes_skipped: u64,
+    reset_beside_prelude: u64,
     water_applied: u64,
     water_refused: u64,
     left_given_away: u64,
+    stood_in: [u64; Fallback::COUNT],
 }
 
 impl Counts {
@@ -719,9 +804,11 @@ impl Counts {
         fell_back: [0; Fallback::COUNT],
         no_camera: 0,
         preludes_skipped: 0,
+        reset_beside_prelude: 0,
         water_applied: 0,
         water_refused: 0,
         left_given_away: 0,
+        stood_in: [0; Fallback::COUNT],
     };
 
     /// The totals since the start.
@@ -731,9 +818,11 @@ impl Counts {
             fell_back: std::array::from_fn(|i| FELL_BACK[i].load(Relaxed)),
             no_camera: NO_CAMERA.load(Relaxed),
             preludes_skipped: PRELUDES_SKIPPED.load(Relaxed),
+            reset_beside_prelude: RESET_BESIDE_PRELUDE.load(Relaxed),
             water_applied: WATER_APPLIED.load(Relaxed),
             water_refused: WATER_REFUSED.load(Relaxed),
             left_given_away: LEFT_GIVEN_AWAY.load(Relaxed),
+            stood_in: std::array::from_fn(|i| STOOD_IN[i].load(Relaxed)),
         }
     }
 
@@ -746,9 +835,13 @@ impl Counts {
             }),
             no_camera: self.no_camera.wrapping_sub(earlier.no_camera),
             preludes_skipped: self.preludes_skipped.wrapping_sub(earlier.preludes_skipped),
+            reset_beside_prelude: self.reset_beside_prelude.wrapping_sub(earlier.reset_beside_prelude),
             water_applied: self.water_applied.wrapping_sub(earlier.water_applied),
             water_refused: self.water_refused.wrapping_sub(earlier.water_refused),
             left_given_away: self.left_given_away.wrapping_sub(earlier.left_given_away),
+            stood_in: std::array::from_fn(|i| {
+                self.stood_in[i].wrapping_sub(earlier.stood_in[i])
+            }),
         }
     }
 }
@@ -823,6 +916,19 @@ fn write_counts(line: &mut String, c: &Counts) {
         first = false;
         let _ = write!(line, "{} {n} frames", why.label());
     }
+    let mut first = true;
+    for (why, &n) in Fallback::ALL.iter().zip(&c.stood_in) {
+        if n == 0 {
+            continue;
+        }
+        line.push_str(if first {
+            ", with the guides of a frame next to them: "
+        } else {
+            ", "
+        });
+        first = false;
+        let _ = write!(line, "{} {n} frames", why.label());
+    }
     if c.no_camera != 0 {
         let _ = write!(line, ", {} frames without the camera", c.no_camera);
     }
@@ -831,6 +937,13 @@ fn write_counts(line: &mut String, c: &Counts) {
             line,
             ", {} frames without guides of their own",
             c.preludes_skipped
+        );
+    }
+    if c.reset_beside_prelude != 0 {
+        let _ = write!(
+            line,
+            ", {} frames that started the history again beside a list not submitted yet",
+            c.reset_beside_prelude
         );
     }
     if c.water_applied != 0 {
@@ -851,6 +964,10 @@ fn write_counts(line: &mut String, c: &Counts) {
 /// The guides of a frame, at the render size, in the common layout once
 /// the list has run to the conversion.
 pub(crate) struct Guides {
+    /// Converted for this frame. Those of a frame next to it
+    /// ([`earlier_guides`]) are only read: no pass of this frame may write
+    /// into them.
+    pub(crate) own: bool,
     pub(crate) diffuse_albedo: ID3D12Resource,
     pub(crate) specular_albedo: ID3D12Resource,
     pub(crate) normals_roughness: ID3D12Resource,
@@ -862,6 +979,9 @@ pub(crate) struct Guides {
 const CONVERSION_NONE: u8 = 0;
 const CONVERSION_INLINE: u8 = 1;
 const CONVERSION_PRELUDE: u8 = 2;
+/// None of its own: the list reads the guides as a frame next to its own
+/// left them ([`earlier_guides`]).
+const CONVERSION_EARLIER: u8 = 3;
 
 /// (`HostList::rr`): gone with the recording, whether it ran or not.
 #[derive(Default)]
@@ -883,11 +1003,17 @@ pub(crate) struct OnList {
     hits: Mutex<Vec<hit::Route>>,
     /// Whether the list holds a conversion, and where it runs
     /// (`CONVERSION_*`): recorded in the list (`CONVERSION_INLINE`) or left to
-    /// its submission (`CONVERSION_PRELUDE`).
+    /// its submission (`CONVERSION_PRELUDE`); or reads the guides with none
+    /// of its own (`CONVERSION_EARLIER`).
     conversion: AtomicU8,
+    /// The last one recorded in the list, for its submission
+    /// ([`OnList::guides_submitted`]).
+    inline: Mutex<Option<convert::Conversion>>,
     /// The one left to its submission, which may run it more than once: it
     /// stays until the recording goes.
     prelude: Mutex<Option<Arc<Prelude>>>,
+    /// The reads of a frame's guides next to its own, until the submission.
+    earlier: Mutex<Vec<convert::Claim>>,
 }
 
 impl OnList {
@@ -969,9 +1095,10 @@ impl OnList {
         Some(std::mem::take(&mut *self.events()))
     }
 
-    /// Whether the list holds a conversion (inline or prelude) and consumes
-    /// ray reconstruction's shared guides.
-    pub(crate) fn has_conversion(&self) -> bool {
+    /// Whether the list reads ray reconstruction's shared guides: through a
+    /// conversion of its own (inline or prelude), or as a frame next to its
+    /// own left them.
+    pub(crate) fn uses_guides(&self) -> bool {
         self.conversion.load(Relaxed) != CONVERSION_NONE
     }
 
@@ -981,8 +1108,44 @@ impl OnList {
         self.conversion.load(Relaxed) == CONVERSION_INLINE || self.water_written.load(Relaxed)
     }
 
-    fn note_inline_conversion(&self) {
+    fn note_inline_conversion(&self, conversion: convert::Conversion) {
+        // Its last release is host calls: none under the lock.
+        let old = self.recorded().replace(conversion);
+        drop(old);
         self.conversion.store(CONVERSION_INLINE, Relaxed);
+    }
+
+    /// The list goes to the card, each time it does: from here on the guides
+    /// hold what it converts itself, if it does.
+    ///
+    /// What it reads of them with no conversion of its own is settled too:
+    /// the conversions submitted from here on run behind it.
+    pub(crate) fn guides_submitted(&self) {
+        if self.uses_guides() {
+            self.earlier.lock().unwrap_or_else(|e| e.into_inner()).iter().for_each(convert::Claim::submitted);
+        }
+        if self.has_inline_conversion()
+            && let Some(conversion) = &*self.recorded()
+        {
+            conversion.submitted(true);
+        }
+    }
+
+    fn recorded(&self) -> std::sync::MutexGuard<'_, Option<convert::Conversion>> {
+        self.inline.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The list holds `claim` on what it reads until it is submitted.
+    fn hold_earlier(&self, claim: convert::Claim) {
+        self.earlier.lock().unwrap_or_else(|e| e.into_inner()).push(claim);
+    }
+
+    /// The list reads the guides as they are, with no conversion of its own
+    /// behind it: a list that holds one keeps its state.
+    fn note_earlier_guides(&self) {
+        let _ =
+            self.conversion
+                .compare_exchange(CONVERSION_NONE, CONVERSION_EARLIER, Relaxed, Relaxed);
     }
 
     fn set_prelude(&self, prelude: Prelude) {
@@ -1004,7 +1167,7 @@ impl OnList {
 
     /// Whether the list must run for what it holds of ray reconstruction's.
     pub(crate) fn has_work(&self) -> bool {
-        self.noted.load(Relaxed) || self.hit_noted.load(Relaxed) || self.water_noted.load(Relaxed) || self.has_conversion()
+        self.noted.load(Relaxed) || self.hit_noted.load(Relaxed) || self.water_noted.load(Relaxed) || self.uses_guides()
     }
 
     /// Publishes water only when its recording reaches the graphics queue.
@@ -1057,6 +1220,9 @@ impl OnList {
         // Its last release is host calls: none under the lock.
         let left = self.left().take();
         drop(left);
+        let recorded = self.recorded().take();
+        drop(recorded);
+        self.earlier.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.conversion.store(CONVERSION_NONE, Relaxed);
     }
 }
@@ -1225,8 +1391,8 @@ enum Place {
 }
 
 /// Where the conversion of the targets `seen` goes, for a dispatch whose list
-/// drew the pass (`drawn_here`) or not and holds a conversion already
-/// (`converted`) or not.
+/// drew the pass (`drawn_here`) or not and reads the guides already
+/// (`read_guides`, [`OnList::uses_guides`]) or not.
 ///
 /// Inline conversion is allowed **only** when `drawn_here` is true: this list
 /// itself drew the G-buffer pass, so no sibling list submitted ahead of it
@@ -1243,7 +1409,8 @@ enum Place {
 /// The guides are one set of textures written through enhanced barriers and
 /// read by NGX through legacy implicit promotion from `COMMON`, which decays
 /// back to `COMMON` only at the end of an `ExecuteCommandLists` call. One
-/// command list therefore holds at most one conversion (inline or prelude).
+/// command list therefore holds at most one conversion (inline or prelude),
+/// and none behind a read of the guides without one ([`earlier_guides`]).
 ///
 /// For an externally sourced pass (`!drawn_here`), the submission knows every
 /// layout ahead of the list but none inside it, so [`Place::Prelude`] is used
@@ -1253,10 +1420,10 @@ enum Place {
 /// other target must still be one a compute shader's read can be had from.
 fn place(
     drawn_here: bool,
-    converted: bool,
+    read_guides: bool,
     seen: [Seen; gbuffer::READ],
 ) -> Result<Place, Fallback> {
-    if converted {
+    if read_guides {
         return Err(Fallback::Layout);
     }
     let read = |layout| classify_compute_read(layout).ok_or(Fallback::Layout);
@@ -1309,7 +1476,7 @@ fn place_in(
         return Err(Fallback::Layout);
     }
     let seen = held.each_ref().map(|h| Seen::of(list, h));
-    place(drawn_here, list.rr.has_conversion(), seen)
+    place(drawn_here, list.rr.uses_guides(), seen)
 }
 
 /// Whether the dispatch of `frame` at `render` pixels, recorded into `list`
@@ -1348,8 +1515,11 @@ pub(crate) fn preflight(
         return Err(Fallback::Stale);
     }
     let (held, reads) = readable(&bound.targets, render)?;
-    place_in(list, &held, drawn_here)?;
-    let hit_room = convert::admit(render, headroom, frame)?;
+    let as_ = match place_in(list, &held, drawn_here)? {
+        Place::Inline(_) => convert::Use::Convert,
+        Place::Prelude | Place::PreludeGivenAway => convert::Use::ConvertOrClear,
+    };
+    let hit_room = convert::admit(render, headroom, frame, as_)?;
     Ok(Sources {
         hit_room,
         bound,
@@ -1433,7 +1603,7 @@ pub(crate) fn gather(
                 reads: &reads,
                 camera,
             };
-            let (guides, hit_out) = convert::record(list, state, &pass, &brackets)?;
+            let (guides, hit_out, conversion) = convert::record(list, state, &pass, &brackets)?;
             // Taken to another layout and back: no read of another queue's may
             // run beside it, though the list writes none of them.
             for (h, from) in sources.held.iter().zip(from) {
@@ -1441,7 +1611,7 @@ pub(crate) fn gather(
                     list.note_bracket(&h.host);
                 }
             }
-            list.rr.note_inline_conversion();
+            list.rr.note_inline_conversion(conversion);
             (guides, hit_out)
         }
         Place::Prelude | Place::PreludeGivenAway => {
@@ -1474,11 +1644,61 @@ pub(crate) fn gather(
     };
     let [diffuse_albedo, specular_albedo, normals_roughness] = guides;
     Ok(Guides {
+        own: true,
         diffuse_albedo,
         specular_albedo,
         normals_roughness,
         specular_hit_distance,
     })
+}
+
+/// The guides a frame next to the dispatch's left
+/// ([`convert::converted_near`]), for a dispatch of `frame` at `render`
+/// pixels in `list` (the host's list of a title list of type `kind`) that
+/// cannot have its own for `why`, where they may stand in
+/// ([`Fallback::earlier_guides_stand_in`]). `list` keeps them until it has
+/// run, and holds no conversion behind this read ([`OnList::uses_guides`]).
+/// Err: `why`, where none stand in, for the caller to count ([`fell_back`]).
+/// Those given it counts too, once the feature is there ([`stood_in`]).
+/// None stand in for a dispatch that carries the title's own reset
+/// (`title_reset`): its history starts again anyway, and from the wrong view.
+pub(crate) fn earlier_guides(
+    list: &HostList,
+    kind: Option<u32>,
+    why: Fallback,
+    render: [u32; 2],
+    frame: u64,
+    title_reset: bool,
+) -> Result<Guides, Fallback> {
+    if title_reset || !why.earlier_guides_stand_in() || !active() || !on_graphics_queue(kind) {
+        return Err(why);
+    }
+    let ([diffuse_albedo, specular_albedo, normals_roughness], claim) =
+        convert::converted_near(list, render, frame).ok_or(why)?;
+    list.rr.hold_earlier(claim);
+    list.rr.note_earlier_guides();
+    Ok(Guides {
+        own: false,
+        diffuse_albedo,
+        specular_albedo,
+        normals_roughness,
+        // Its own reflections are not matched to another frame's guides.
+        specular_hit_distance: None,
+    })
+}
+
+/// A frame was given the guides of a frame next to it, its own G-buffer not
+/// readable for `why`: counted, and said once a reason.
+pub(crate) fn stood_in(why: Fallback) {
+    let idx = why.index();
+    STOOD_IN[idx].fetch_add(1, Relaxed);
+    if SAID_STOOD_IN.fetch_or(1 << idx, Relaxed) & (1 << idx) == 0 {
+        tracing::info!(
+            "ray reconstruction: a frame went with the guides of a frame next to it, its own G-buffer not readable: \
+             {} (said once)",
+            why.label()
+        );
+    }
 }
 
 /// The pass a conversion left to its submission reads.
@@ -1602,6 +1822,11 @@ impl Alone {
         ACTIVE.store(true, Relaxed);
     }
 
+    /// The frames counted as given another's guides, for `why`, since the start.
+    pub(crate) fn stood_in(&self, why: Fallback) -> u64 {
+        STOOD_IN[why.index()].load(Relaxed)
+    }
+
     /// The frames counted as without it, for `why`, since the start.
     pub(crate) fn fell_back(&self, why: Fallback) -> u64 {
         FELL_BACK[why.index()].load(Relaxed)
@@ -1614,6 +1839,25 @@ impl Drop for Alone {
         ask(None);
         start_again();
     }
+}
+
+/// Keeps stand-in guides at `render` pixels, the conversion of frame
+/// `converted` submitted into them: their textures. Taken back by [`Alone`].
+#[cfg(test)]
+pub(crate) fn keep_converted_guides(render: [u32; 2], converted: u64) -> [ID3D12Resource; 3] {
+    convert::keep_converted_for_test(render, Some(converted))
+}
+
+/// As [`keep_converted_guides`], with nothing converted into them yet.
+#[cfg(test)]
+pub(crate) fn keep_new_guides(render: [u32; 2]) -> [ID3D12Resource; 3] {
+    convert::keep_converted_for_test(render, None)
+}
+
+/// `list` recorded a conversion of `frame` into the guides kept.
+#[cfg(test)]
+pub(crate) fn convert_in_for_test(list: &HostList, frame: u64) {
+    list.rr.note_inline_conversion(convert::Conversion::for_test(frame));
 }
 
 #[cfg(test)]
@@ -2402,6 +2646,8 @@ mod tests {
 
     #[test]
     fn a_list_has_work_of_ray_reconstructions_until_it_is_cleared() {
+        let _alone = Alone::new();
+        drop(keep_new_guides(RENDER));
         let (list, _log) = crate::host::pix_test_support::mock_host_list();
         list.rr.records_for(0);
         assert!(!list.rr.has_work(), "every list is told whose it is");
@@ -2415,10 +2661,65 @@ mod tests {
         }
         list.rr.clear();
         assert!(!list.rr.has_work() && list.rr.gbuffer_events().is_none());
-        list.rr.note_inline_conversion();
+        list.rr.note_inline_conversion(convert::Conversion::for_test(1));
         assert!(list.rr.has_work());
         list.rr.clear();
         assert!(!list.rr.has_work());
+    }
+
+    #[test]
+    fn a_list_that_reads_earlier_guides_uses_them_and_converts_none_behind_the_read() {
+        let _alone = Alone::new();
+        drop(keep_new_guides(RENDER));
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        list.rr.records_for(0);
+        assert!(!list.rr.uses_guides(), "positive control");
+        list.rr.note_earlier_guides();
+        assert!(list.rr.uses_guides() && list.rr.has_work());
+        assert!(
+            !list.rr.has_inline_conversion(),
+            "no barrier of its own on the guides"
+        );
+        assert!(list.rr.prelude().is_none());
+        let seen = [Seen {
+            alias: false,
+            own: Some(LAYOUT_RENDER_TARGET),
+            written: true,
+            submitted: None,
+        }; gbuffer::READ];
+        assert!(place(true, false, seen).is_ok(), "positive control");
+        assert_eq!(
+            place(true, list.rr.uses_guides(), seen),
+            Err(Fallback::Layout)
+        );
+        // A conversion of its own keeps its state when the list reads them again.
+        list.rr.clear();
+        list.rr.note_inline_conversion(convert::Conversion::for_test(1));
+        list.rr.note_earlier_guides();
+        assert!(list.rr.has_inline_conversion());
+    }
+
+    /// The holds of `convert::Claim`, through the lists that have them.
+    #[test]
+    fn a_list_takes_no_guides_a_far_conversion_may_overwrite_before_it_runs() {
+        let alone = Alone::new();
+        alone.active();
+        drop(keep_converted_guides(RENDER, 8));
+        let list = || crate::host::pix_test_support::mock_host_list().0;
+        let read = |list: &HostList| earlier_guides(list, Some(0), Fallback::Stale, RENDER, 10, false).map(drop);
+        let (far, reads) = (list(), list());
+        // Frame 14's is recorded, and could be submitted first.
+        convert_in_for_test(&far, 14);
+        assert_eq!(read(&reads), Err(Fallback::Stale));
+        assert!(!reads.rr.uses_guides());
+        // Its recording goes.
+        far.rr.clear();
+        assert_eq!(read(&reads), Ok(()));
+        // Once the read is submitted, frame 14's may go into them (this panics if not).
+        reads.rr.guides_submitted();
+        convert_in_for_test(&far, 14);
+        far.rr.guides_submitted();
+        assert_eq!(read(&list()), Err(Fallback::Stale), "they hold frame 14's");
     }
 
     #[test]
@@ -2439,11 +2740,14 @@ mod tests {
         let mut fell_back = [0; Fallback::COUNT];
         fell_back[Fallback::Stale.index()] = 2;
         fell_back[Fallback::Refused.index()] = 1;
+        let mut stood_in = [0; Fallback::COUNT];
+        stood_in[Fallback::Layout.index()] = 5;
         let counts = Counts {
             used: 118,
             fell_back,
             no_camera: 3,
             preludes_skipped: 4,
+            stood_in,
             ..Counts::ZERO
         };
         let mut line = String::from("frames: 120");
@@ -2451,8 +2755,20 @@ mod tests {
         assert_eq!(
             line,
             "frames: 120; ray reconstruction: 118 frames with it, without it: G-buffer pass of another frame \
-             2 frames, NGX refused the feature 1 frames, 3 frames without the camera, 4 frames without guides \
-             of their own"
+             2 frames, NGX refused the feature 1 frames, with the guides of a frame next to them: G-buffer target \
+             in no readable layout 5 frames, 3 frames without the camera, 4 frames without guides of their own"
+        );
+
+        let mut stood_in = [0; Fallback::COUNT];
+        stood_in[Fallback::Aliased.index()] = 1;
+        let only = Counts { stood_in, ..none };
+        let mut line = String::new();
+        write_report(&mut line, false, &only);
+        assert_eq!(
+            line,
+            "ray reconstruction: 0 frames with it, with the guides of a frame next to them: G-buffer target \
+             aliased 1 frames",
+            "counted even where it is not asked for any more"
         );
     }
 
@@ -2475,6 +2791,12 @@ mod tests {
         assert_eq!(
             line,
             format!("{plain}, 3 frames left to their submission for a target given away")
+        );
+        line.clear();
+        write_report(&mut line, true, &Counts { reset_beside_prelude: 2, ..counts(100, 1, 0) });
+        assert_eq!(
+            line,
+            format!("{plain}, 2 frames that started the history again beside a list not submitted yet")
         );
         // Said when nothing else was counted and it is no longer asked for.
         line.clear();

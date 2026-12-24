@@ -1224,6 +1224,159 @@ fn sky_with_nonzero_metadata_alpha_decodes_as_neutral() {
     assert_neutral("sky with nonzero metadata alpha", &landed, RENDER);
 }
 
+/// Guides stand in for the frame behind theirs once the list that converts
+/// them went to the card, in that list or ahead of it: not while it is only
+/// recorded, not where it is let go, and not where it wrote their defaults.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+fn guides_stand_in_for_the_next_frame_only_as_submitted() {
+    let alone = Alone::new();
+    alone.active();
+    let host = crate::host::host().expect("D3D12 host with enhanced barriers");
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let layer = Callback::listen(host, &ERROR)
+        .expect("LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    let colour = [0.5, 0.25, 0.0, 1.0];
+    let stand_in = || {
+        let list = title_list(host);
+        let why = Fallback::Layout;
+        earlier_guides(&list, Some(0), why, RENDER, FRAME + 1, false).map(|guides| (list, guides))
+    };
+    for inline in [true, false] {
+        let case = if inline { "inline" } else { "left to the submission" };
+        let targets: [TitleTarget; 3] = std::array::from_fn(|_| TitleTarget::new());
+        // Guides of its own, nothing converted into them.
+        release_targets();
+        let first = title_list(host);
+        for t in &targets {
+            t.move_to(&first, 0, TARGET);
+        }
+        first.close();
+        host.execute(&[&first]);
+        // Draws the pass and asks for its guides, in one list or the next.
+        let record = || {
+            let [draws, dispatch] = std::array::from_fn(|_| title_list(host));
+            draw_gbuffer(&draws, &targets, colour, TARGET, [TARGET; 3]);
+            if inline {
+                ask(&draws).unwrap_or_else(|why| panic!("{case}: {why:?}"));
+                assert!(draws.rr.has_inline_conversion(), "{case}");
+            } else {
+                draws.close();
+                host.execute(&[&draws]);
+                ask(&dispatch).unwrap_or_else(|why| panic!("{case}: {why:?}"));
+                assert!(dispatch.rr.prelude().is_some(), "{case}");
+            }
+            if inline { draws } else { dispatch }
+        };
+
+        let let_go = record();
+        let_go.close();
+        let_go.release();
+        host.execute(&[&let_go]);
+        assert!(stand_in().is_err(), "{case}: let go");
+
+        let converts = record();
+        converts.close();
+        assert!(stand_in().is_err(), "{case}: not submitted yet");
+        host.execute(&[&converts]);
+        let (reads, guides) = stand_in().unwrap_or_else(|why| panic!("{case}: {why:?}"));
+        let landed = read_back(host, &reads, &guides);
+        reads.close();
+        host.execute(&[&reads]);
+        eprintln!("{case}");
+        layer.assert_clean();
+        assert_converted(case, landed, colour);
+
+        if !inline {
+            // The pass is gone at the submission: the guides get their defaults.
+            let converts = record();
+            let unbinds = title_list(host);
+            bind_without_textures(&unbinds);
+            for list in [&unbinds, &converts] {
+                list.close();
+            }
+            host.execute(&[&unbinds, &converts]);
+            layer.assert_clean();
+            assert!(stand_in().is_err(), "{case}: defaults");
+        }
+    }
+}
+
+/// Two evaluations recorded before the first is submitted, one with a
+/// conversion left to its submission that then finds no G-buffer and writes
+/// the defaults: the other, given the guides of the frame before, never
+/// finds those, whichever of the two is recorded first.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+fn a_skipped_conversion_never_clears_the_guides_another_list_was_given() {
+    let alone = Alone::new();
+    alone.active();
+    let host = crate::host::host().expect("D3D12 host with enhanced barriers");
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let layer = Callback::listen(host, &ERROR)
+        .expect("LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    let colour = [0.5, 0.25, 0.0, 1.0];
+    let targets: [TitleTarget; 3] = std::array::from_fn(|_| TitleTarget::new());
+    release_targets();
+    let first = title_list(host);
+    for t in &targets {
+        t.move_to(&first, 0, TARGET);
+    }
+    first.close();
+    host.execute(&[&first]);
+    // The G-buffer goes to the card, and its conversion waits in the list given back.
+    let history = HistoryToken::new();
+    let converts = || {
+        let [draws, dispatch] = std::array::from_fn(|_| title_list(host));
+        draw_gbuffer(&draws, &targets, colour, TARGET, [TARGET; 3]);
+        draws.close();
+        host.execute(&[&draws]);
+        let guides = ask_with(&dispatch, &history).unwrap_or_else(|why| panic!("{why:?}"));
+        assert!(dispatch.rr.prelude().is_some());
+        dispatch.close();
+        (dispatch, guides)
+    };
+    let stand_in = || {
+        let list = title_list(host);
+        earlier_guides(&list, Some(0), Fallback::Layout, RENDER, FRAME + 1, false).map(|guides| (list, guides))
+    };
+    // Submits `list` where its conversion finds no pass any more.
+    let skip = |list: &HostList| {
+        let unbinds = title_list(host);
+        bind_without_textures(&unbinds);
+        unbinds.close();
+        host.execute(&[&unbinds, list]);
+    };
+
+    // The guides hold a converted frame. The conversion is recorded first:
+    // the other list goes without, as it could only find what that leaves.
+    let (list, _) = converts();
+    host.execute(&[&list]);
+    assert!(!history.evaluates(false, false), "submitted, with its G-buffer");
+    let (list, _) = converts();
+    assert!(stand_in().is_err(), "a conversion waits that may write the defaults");
+    assert!(!history.evaluates(true, false), "its own evaluation goes on");
+    assert!(history.evaluates(false, false), "one recorded beside it starts again");
+    skip(&list);
+    assert!(history.evaluates(false, false), "it skipped");
+    assert!(!history.evaluates(false, false), "told once");
+    assert!(stand_in().is_err(), "they hold the defaults");
+
+    // The read is recorded first: the conversion has guides of its own.
+    let (list, _) = converts();
+    host.execute(&[&list]);
+    let (reads, given) = stand_in().unwrap_or_else(|why| panic!("{why:?}"));
+    let landed = read_back(host, &reads, &given);
+    reads.close();
+    let (list, own) = converts();
+    let shared = given.normals_roughness == own.normals_roughness;
+    skip(&list);
+    host.execute(&[&reads]);
+    layer.assert_clean();
+    assert_converted("the frame before's guides", landed, colour);
+    assert!(!shared, "the conversion took guides of its own");
+}
+
 #[test]
 #[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
 fn water_replaces_only_visible_guides_and_preserves_depth_layouts() {
@@ -1407,5 +1560,75 @@ fn submitted_water_requires_the_original_scene_and_producer() {
             assert!(landed[0].chunks_exact(4).all(|p| p[..3] == [0; 3]));
             assert!(landed[2].chunks_exact(4).all(|p| half(p[0]) > 0.99));
         }
+    }
+}
+
+/// Water goes into a frame's own guides, not into those of a frame next to
+/// it: they hold that frame's, and other lists may count on them.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+fn water_leaves_the_guides_of_a_frame_next_to_it_alone() {
+    let alone = Alone::new();
+    alone.active();
+    let Some(host) = crate::host::host() else {
+        eprintln!("borrowed water: no D3D12 device");
+        return;
+    };
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let layer = Callback::listen(host, &ERROR).expect("enable LARP_D3D12_DEBUG=1");
+    for own in [true, false] {
+        release_targets();
+        water::release();
+        let targets = std::array::from_fn(|_| TitleTarget::new());
+        let colour = [0.5, 0.25, 0.0, 1.0];
+        let surface = TitleTarget::new();
+        let [depth, scene] = std::array::from_fn(|_| TitleTarget::formatted(RENDER, water::DEPTH));
+        let setup = title_list(host);
+        draw_gbuffer(&setup, &targets, colour, 0, [READABLE; 3]);
+        surface.fill(&setup, RGBA8, [NORMAL[1], NORMAL[2], NORMAL[3], 0.125], [0, READABLE]);
+        depth.fill(&setup, water::DEPTH.0 as u32, [0.75; 4], [0, READABLE]);
+        scene.fill(&setup, water::DEPTH.0 as u32, [0.5; 4], [0, READABLE]);
+        ask(&setup).unwrap();
+        setup.close();
+        host.execute(&[&setup]);
+        water::previous_view(RENDER);
+        let mut heap = [0u64; 420];
+        let start = heap.as_mut_ptr() as u64;
+        let tables = [start, start + 380 * 8];
+        let desc = [RGBA8, 4, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, 0, 1, 0, 0, 0, 0];
+        crate::descriptor::create_srv(null(), scene.title() as _, null(), tables[0] + 752 * 4);
+        crate::descriptor::create_srv(null(), depth.title() as _, null(), tables[1] + 24 * 4);
+        crate::descriptor::create_srv(null(), surface.title() as _, &desc, tables[1] + 72 * 4);
+        // One list copies the water and evaluates.
+        let eval = title_list(host);
+        if own {
+            draw_gbuffer(&eval, &targets, colour, READABLE, [READABLE; 3]);
+        }
+        let room = crate::cardmem::room().1;
+        crate::cardmem::set_room(Some(2 << 30));
+        let captured = water::capture(&eval, water::Tables::new(tables, start, start + 420 * 8));
+        crate::cardmem::set_room(room);
+        assert!(captured);
+        let guides = if own {
+            ask(&eval).unwrap()
+        } else {
+            earlier_guides(&eval, Some(0), Fallback::Layout, RENDER, FRAME + 1, false).unwrap()
+        };
+        assert_eq!(guides.own, own);
+        let mut state = Box::<crate::draw::State>::default();
+        let applied = water::apply(
+            &eval, &mut state, &guides, None, scene.title(),
+            scene.1.texture.as_raw(), RENDER, crate::frame::current(),
+        );
+        let landed = read_back(host, &eval, &guides);
+        eval.close();
+        host.execute(&[&eval]);
+        drop(eval);
+        layer.assert_clean();
+        eprintln!("own {own}: applied {}", applied.is_some());
+        if !own {
+            assert_converted("the frame before's guides", landed, colour);
+        }
+        assert_eq!(applied.is_some(), own);
     }
 }

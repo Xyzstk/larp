@@ -23229,10 +23229,12 @@ impl Host {
                         list_start,
                         named.iter().map(|(&key, n)| (key, n.none)),
                         list.rr.has_inline_conversion(),
-                        list.rr.has_conversion(),
+                        list.rr.uses_guides(),
                     );
                 }
                 list.layouts_submitted();
+                // The guides it converts are a later frame's to stand in only from here on.
+                list.rr.guides_submitted();
                 lists.push(Some(ID3D12CommandList::clone(&list.list)));
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -24579,6 +24581,8 @@ impl HostList {
                 }
             }
         };
+        // Defaults stand in for no other frame.
+        pass.submitted(used_source.is_some());
         let selected = first_water && used_source.as_ref().is_some_and(|source| source.original);
         if selected {
             // SAFETY: same exclusive slot as above, before ExecuteCommandLists.
