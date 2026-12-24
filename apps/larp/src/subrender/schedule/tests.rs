@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn render_order_capacity_is_reused_after_frame_reset() {
+    RENDER_ORDER.with(|scratch| *scratch.borrow_mut() = Vec::new());
+    let mut state = State::default();
+    let mut first = Frame::default();
+    first.remember_order_from([1, 2, 3, 4].into_iter());
+    let capacity = first.render_order.capacity();
+    assert_eq!(first.render_order, [1, 2, 3, 4]);
+    state.reset_frame(first);
+    state.reset_frame(Frame::default());
+
+    let mut next = Frame::default();
+    next.remember_order_from([5, 6].into_iter());
+    assert_eq!(next.render_order, [5, 6]);
+    assert_eq!(next.render_order.capacity(), capacity);
+}
+
+#[test]
 fn scheduling_requires_explicit_one() {
     assert!(enabled(Some(OsStr::new(" 1 "))));
     for value in [
@@ -80,10 +97,17 @@ fn early_prefix_uses_render_order_only_among_eligible_jobs() {
     let mut state = State::default();
     let wave = |s: &State| {
         [50, 51, 52, 53].map(|task| {
-            let mut j = s.job(task, task, phase(task), BASE, TaskBudget {
-                reserved_left: u8::from(task != 51),
-                go_flag: false,
-            }, task != 52);
+            let mut j = s.job(
+                task,
+                task,
+                phase(task),
+                BASE,
+                TaskBudget {
+                    reserved_left: u8::from(task != 51),
+                    go_flag: false,
+                },
+                task != 52,
+            );
             j.us = if task == 50 { 9000 } else { 50 };
             j
         })

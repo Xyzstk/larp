@@ -3,7 +3,7 @@
 //! Only the worker ring is reordered. The render list establishes command
 //! list submission order, so only adjacent split parts are inserted there.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::mem::{offset_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -161,7 +161,11 @@ fn promote(jobs: &mut [Job], min_us: u32, lookahead: usize) -> Option<(usize, Jo
         // A ready prefix producer takes precedence even if its estimated
         // duration is short. Unranked waves keep the original longest-first key.
         .max_by_key(|(i, j)| {
-            (j.render_rank.map(std::cmp::Reverse), j.us, std::cmp::Reverse(*i))
+            (
+                j.render_rank.map(std::cmp::Reverse),
+                j.us,
+                std::cmp::Reverse(*i),
+            )
         })
     else {
         return None;
@@ -296,8 +300,17 @@ struct Frame {
 impl Frame {
     fn remember_order(&mut self, ring: &Ring<'_>) {
         if larp_gpu::queue::early_prefix_submit() {
-            self.render_order = (0..ring.count).map(|i| ring.entries[ring.slot(i)]).collect();
+            self.remember_order_from((0..ring.count).map(|i| ring.entries[ring.slot(i)]));
         }
+    }
+
+    fn remember_order_from(&mut self, order: impl Iterator<Item = usize>) {
+        RENDER_ORDER.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            scratch.clear();
+            scratch.extend(order);
+            std::mem::swap(&mut self.render_order, &mut scratch);
+        });
     }
 
     fn ready_to_hoist(&self, part: Part) -> bool {
@@ -696,6 +709,8 @@ static EXTRA_ADDRESSES: OnceLock<[usize; 4]> = OnceLock::new();
 thread_local! {
     static ACTIVE: Cell<Active> = const { Cell::new(Active { part: Part::Whole, generation: 0, dil: None }) };
     static PROMOTED: Cell<(bool, u64)> = const { Cell::new((false, 0)) };
+    // The render thread recycles this after workers finish with each frame.
+    static RENDER_ORDER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 fn state() -> MutexGuard<'static, State> {
@@ -831,8 +846,22 @@ fn skipped_unreserved(jobs: &[Job], min_us: u32) -> impl Iterator<Item = u32> + 
         .map(|(_, j)| j.us)
 }
 
+fn recycle_render_order(mut order: Vec<usize>) {
+    if order.capacity() == 0 {
+        return;
+    }
+    order.clear();
+    RENDER_ORDER.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        if order.capacity() > scratch.capacity() {
+            *scratch = order;
+        }
+    });
+}
+
 impl State {
     fn reset_frame(&mut self, frame: Frame) {
+        recycle_render_order(std::mem::take(&mut self.frame.render_order));
         self.frame = frame;
         self.pops = 0;
         self.promoted = 0;
@@ -889,7 +918,11 @@ impl State {
         let us = self.timings[est.slot];
         Job {
             task,
-            render_rank: self.frame.render_order.iter().position(|&a| a == addr)
+            render_rank: self
+                .frame
+                .render_order
+                .iter()
+                .position(|&a| a == addr)
                 .and_then(|i| u8::try_from(i).ok()),
             us: if us == 0 { est.seed } else { us },
             part,
