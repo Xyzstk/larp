@@ -36,6 +36,7 @@ use larp_gpu::mips::Destination;
 mod completion;
 mod destinations;
 mod file_io;
+mod packed_reuse;
 mod stats;
 mod store;
 
@@ -1642,7 +1643,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc, file)?;
+    let mut source = unpacked_source(request, bc, file)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
@@ -1656,6 +1657,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     if let Some(kept) = kept {
         kept.put();
     }
+    // Publish only after actual destination success. Still decode BCPack
+    // and use the exact same destination/status path on every request.
+    source.remember_packed(request, file);
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1695,8 +1699,9 @@ fn visit_scratch(mut visit: impl FnMut(&mut Vec<u8>)) {
 }
 
 fn has_large_scratch() -> bool {
-    let mut large = false;
-    visit_scratch(|buf| large |= buf.capacity() > IDLE_SCRATCH_CAP);
+    let mut large = ScratchSlot::Read.with(|buf| buf.capacity() > IDLE_SCRATCH_CAP)
+        || PACKED_SCRATCH.with_borrow(|slot| slot.capacity() > IDLE_SCRATCH_CAP);
+    store::with_reader_scratch(|buf| large |= buf.capacity() > IDLE_SCRATCH_CAP);
     large
 }
 
@@ -1706,18 +1711,29 @@ enum ScratchSlot {
     Packed,
 }
 
+thread_local! {
+    static READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PACKED_SCRATCH: std::cell::RefCell<packed_reuse::PackedScratch> =
+        const { std::cell::RefCell::new(packed_reuse::PackedScratch::new()) };
+}
+
 impl ScratchSlot {
     fn with<R>(self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-        thread_local! {
-            static READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-            static PACKED_SCRATCH: std::cell::RefCell<Vec<u8>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
         match self {
             Self::Read => READ_SCRATCH.with_borrow_mut(f),
-            Self::Packed => PACKED_SCRATCH.with_borrow_mut(f),
+            Self::Packed => PACKED_SCRATCH.with_borrow_mut(|slot| slot.with_mut(f)),
         }
+    }
+}
+
+fn packed_descriptor(request: &Request) -> packed_reuse::Descriptor {
+    packed_reuse::Descriptor {
+        offset: request.offset,
+        source: request.source_size,
+        intermediate: request.intermediate_size,
+        destination: request.destination_size,
+        options: request.options,
     }
 }
 
@@ -1726,6 +1742,7 @@ struct ScratchBuf {
     buf: Vec<u8>,
     len: usize,
     slot: ScratchSlot,
+    packed_stamp: Option<packed_reuse::Stamp>,
 }
 
 impl ScratchBuf {
@@ -1745,7 +1762,7 @@ impl ScratchBuf {
         };
         // Own the taken buffer before growing it so a failed reservation
         // returns the warm allocation through the usual Drop path.
-        let mut scratch = Self { buf, len: 0, slot };
+        let mut scratch = Self { buf, len: 0, slot, packed_stamp: None };
         if scratch.buf.len() < len {
             let extra = len - scratch.buf.len();
             reserve(&mut scratch.buf, extra)?;
@@ -1756,11 +1773,30 @@ impl ScratchBuf {
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.packed_stamp = None;
         &mut self.buf[..self.len]
     }
 
     fn truncate(&mut self, len: usize) {
+        self.packed_stamp = None;
         self.len = self.len.min(len);
+    }
+
+    fn previous_packed(request: &Request, file: &store::FileId) -> Option<Self> {
+        if store::check() { return None; }
+        let (buf, stamp) = PACKED_SCRATCH.with_borrow_mut(|slot| {
+            slot.take_hit(file.live_generation(), packed_descriptor(request))
+        })?;
+        Some(Self { buf, len: stamp.written, slot: ScratchSlot::Packed, packed_stamp: Some(stamp) })
+    }
+
+    fn remember_packed(&mut self, request: &Request, file: Option<&store::FileId>) {
+        if !matches!(self.slot, ScratchSlot::Packed)
+            || self.packed_stamp.is_some() || self.buf.capacity() > SCRATCH_RETAIN_CAP
+            || store::check()
+        { return; }
+        let Some(file) = file else { return };
+        self.packed_stamp = packed_reuse::Stamp::new(file.live_generation(), packed_descriptor(request), self.len);
     }
 }
 
@@ -1788,11 +1824,14 @@ impl Drop for ScratchBuf {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.buf);
         if buf.capacity() <= SCRATCH_RETAIN_CAP && !buf.is_empty() {
-            self.slot.with(|cached| {
-                if cached.capacity() < buf.capacity() {
-                    *cached = buf;
-                }
-            });
+            match self.slot {
+                ScratchSlot::Read => self.slot.with(|cached| {
+                    if cached.capacity() < buf.capacity() { *cached = buf; }
+                }),
+                ScratchSlot::Packed => PACKED_SCRATCH.with_borrow_mut(|slot| {
+                    slot.give(buf, self.packed_stamp.take(), SCRATCH_RETAIN_CAP);
+                }),
+            }
         }
     }
 }
@@ -1801,6 +1840,12 @@ impl Drop for ScratchBuf {
 enum SourceBytes {
     Borrowed(&'static [u8]),
     Scratch(ScratchBuf),
+}
+
+impl SourceBytes {
+    fn remember_packed(&mut self, request: &Request, file: Option<&store::FileId>) {
+        if let Self::Scratch(buf) = self { buf.remember_packed(request, file); }
+    }
 }
 
 impl std::ops::Deref for SourceBytes {
@@ -1821,9 +1866,18 @@ fn unpacked_source(
     bc: u8,
     file: Option<&store::FileId>,
 ) -> Result<SourceBytes, HRESULT> {
+    let zlib_bcpack = bc != 0 && request.options & ZLIB != 0;
+    // The title's same live read-only archive cannot be modified/replaced.
+    // The stamp belongs to its exact descriptor and the existing Packed Vec.
+    // Memory sources never reach this branch; verification always reads.
+    if zlib_bcpack && request.options & MEMORY_SOURCE == 0 {
+        if let Some(previous) = file.and_then(|file| ScratchBuf::previous_packed(request, file)) {
+            return Ok(SourceBytes::Scratch(previous));
+        }
+    }
     let source =
         read_source(request).map_err(|hr| fail(request, file, hr, "reading the source"))?;
-    if bc != 0 && request.options & ZLIB != 0 {
+    if zlib_bcpack {
         let mut packed = ScratchBuf::take(ScratchSlot::Packed, request.intermediate_size as usize)
             .map_err(|_| fail(request, file, E_OUTOFMEMORY, "allocating packed scratch"))?;
         let n = inflate_source(request, file, &source, packed.as_mut_slice())?;
@@ -4464,6 +4518,43 @@ mod failure_tests {
             tag: 0,
             name: std::ptr::null(),
         }
+    }
+
+    // Existing BC1 regression stream from larp-formats/src/bcpack.rs,
+    // compressed once with CPython's zlib for this end-to-end fixture.
+    const ZLIB_BC1: &[u8] = &[0x78, 0x9c, 0x35, 0xca, 0x31, 0x01, 0x00, 0x30, 0x08, 0x03, 0xc1, 0x26, 0x4d, 0x76, 0x70, 0x80, 0x14, 0xfc, 0xab, 0xea, 0x00, 0xbd, 0xf5, 0x3f, 0x62, 0xdc, 0x05, 0x54, 0x57, 0x75, 0x01, 0x0a, 0x29, 0x74, 0x16, 0xe9, 0xb4, 0xd3, 0xff, 0xc5, 0x9a, 0x46, 0x3e, 0x71, 0xeb, 0x02, 0x63];
+    const BC1_PACKED_LEN: u32 = 72;
+
+    #[test]
+    fn exact_live_file_reuses_only_successful_packed_intermediate() {
+        // A prior test's warm TLS allocation is not evidence for this file.
+        PACKED_SCRATCH.with_borrow_mut(|slot| slot.with_mut(|buf| *buf = Vec::new()));
+        let (file, at) = file_at(ZLIB_BC1, "g:\\data\\packed-reuse.rpf");
+        let (other, other_at) = file_at(ZLIB_BC1, "g:\\data\\packed-reuse.rpf");
+        let mut out = [0u8; 8];
+        let mut r = read_request(file.cast_const(), ZLIB | 2, 0, ZLIB_BC1.len() as u32, out.as_mut_ptr().cast(), 8);
+        r.intermediate_size = BC1_PACKED_LEN;
+        let id = file_id(&r).unwrap();
+        assert!(ScratchBuf::previous_packed(&r, id).is_none());
+        assert_eq!(execute(&r, Some(&Destination::Refused)).err(), Some(E_INVALIDARG));
+        assert!(ScratchBuf::previous_packed(&r, id).is_none(), "failed destination never publishes");
+        assert!(matches!(run(&Lines::default(), &r), Ok(Served::Decoded)));
+        assert_eq!(out, [0,0,0,0,0xaa,0xaa,0xaa,0xaa]);
+        {
+            let previous = ScratchBuf::previous_packed(&r, id).expect("successful destination publishes");
+            assert_eq!(previous.len(), BC1_PACKED_LEN as usize);
+        }
+        let other_request = Request { source: other.cast_const(), ..r };
+        assert!(ScratchBuf::previous_packed(&other_request, file_id(&other_request).unwrap()).is_none());
+        out.fill(0x55);
+        assert!(matches!(run(&Lines::default(), &r), Ok(Served::Decoded)));
+        assert_eq!(out, [0,0,0,0,0xaa,0xaa,0xaa,0xaa]);
+        PACKED_SCRATCH.with_borrow_mut(|slot| slot.with_mut(|_| ()));
+        assert!(ScratchBuf::previous_packed(&r, id).is_none(), "ordinary mutation invalidates");
+        release::<File>(file.cast());
+        release::<File>(other.cast());
+        std::fs::remove_file(at).unwrap();
+        std::fs::remove_file(other_at).unwrap();
     }
 
     /// A zlib stream of `b"hello world "` x20, from CPython's zlib (zlib-ng),

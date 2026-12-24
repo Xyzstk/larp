@@ -27,20 +27,22 @@
 //! that fails is dropped from the index and decoded again.
 //!
 //! Entries are written by one thread from a queue of at most 256 MiB of
-//! decoded bytes. One reservation per key covers the copy, the queue and
-//! the write. A result that does not fit is not stored (counted). The
+//! decoded bytes. One reservation per key covers the copy, the queue, the write
+//! and a transient reader using the same decoded allocation. Only a successful
+//! destination of the same live read-only file open can enable reuse. A result
+//! that does not fit is not stored (counted). The
 //! store stops taking entries at its in-memory index limit or
 //! `LARP_DSTORAGE_CACHE_GB` of data (256 by default), or sooner when storing more would leave its drive
 //! with less than [`KEEP_FREE`] free ([`Room`]).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
@@ -105,6 +107,10 @@ static FULL: AtomicBool = AtomicBool::new(false);
 // Counts since the last report (the last two are the store's size).
 static HITS: AtomicU64 = AtomicU64::new(0);
 static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static PENDING_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static PENDING_HIT_BYTES: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static BAD: AtomicU64 = AtomicU64::new(0);
 static MEMORY: AtomicU64 = AtomicU64::new(0);
@@ -149,7 +155,9 @@ type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 
 #[derive(Default)]
 struct Pending {
-    keys: HashSet<Key, BuildHasherDefault<KeyHasher>>,
+    // Empty weak entry reserves the key before copying; a published weak
+    // entry owns neither payload nor reservation.
+    keys: HashMap<Key, Weak<PendingPayload>, BuildHasherDefault<KeyHasher>>,
     bytes: u64,
 }
 
@@ -258,6 +266,16 @@ fn enqueue_entry_with_wake(store: &Store, writing: &AtomicBool, entry: Kept, wak
     let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
     if !writing.load(Acquire) {
         return false;
+    }
+    // The destination has succeeded before enqueue. Optional reuse cannot
+    // wait on another producer/reader. Queue authority is checked above; an
+    // explicitly zero persistent cap does not expose a pending hit.
+    if store.cap != 0
+        && let Ok(mut pending) = store.pending.try_lock()
+        && let Some(slot) = pending.keys.get_mut(&entry.entry.key)
+    {
+        *slot = Arc::downgrade(&entry.entry);
+        entry.entry.visible.store(true, Release);
     }
     // The single writer waits only while this same mutex's queue is empty.
     // Once there is work, another push cannot make it start sooner.
@@ -762,6 +780,9 @@ pub(crate) struct FileId {
     path_hash: u64,
     size: u64,
     time: u64,
+    // Transient hits are valid only for this exact open, not another file
+    // with an equal path, size and timestamp after replacement/reopen.
+    generation: Arc<()>,
 }
 
 impl FileId {
@@ -775,6 +796,12 @@ impl FileId {
         self.size
     }
 
+    /// A weak proof tied to the exact live read-only source open. Callers
+    /// must not retain an archive object or a handle for intermediate reuse.
+    pub(super) fn live_generation(&self) -> &Arc<()> {
+        &self.generation
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
@@ -783,6 +810,7 @@ impl FileId {
             path,
             size: meta.file_size(),
             time: meta.last_write_time(),
+            generation: Arc::new(()),
         })
     }
 }
@@ -916,23 +944,31 @@ pub(super) fn with_reader_scratch(f: impl FnOnce(&mut Vec<u8>)) {
     READER.with_borrow_mut(|reader| f(&mut reader.scratch));
 }
 
-/// A stored result read back: the thread-local scratch buffer returned on
-/// drop, and the slice of decoded bytes inside it.
+/// A checked persistent record, or the writer's exact immutable payload.
+/// A persistent record returns its scratch buffer on drop; a transient hit
+/// shares the writer's existing allocation and reservation.
 pub(crate) struct Stored {
-    record: Vec<u8>,
-    start: usize,
-    end: usize,
+    source: StoredSource,
+}
+
+enum StoredSource {
+    Record { bytes: Vec<u8>, start: usize, end: usize },
+    Pending(Arc<PendingPayload>),
 }
 
 impl Stored {
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.record[self.start..self.end]
+        match &self.source {
+            StoredSource::Record { bytes, start, end } => &bytes[*start..*end],
+            StoredSource::Pending(entry) => &entry.bytes,
+        }
     }
 }
 
 impl Drop for Stored {
     fn drop(&mut self) {
-        let buf = std::mem::take(&mut self.record);
+        let StoredSource::Record { bytes, .. } = &mut self.source else { return };
+        let buf = std::mem::take(bytes);
         if buf.capacity() <= SCRATCH_RETAIN_CAP && !buf.is_empty() {
             let _ = READER.try_with(|cell| {
                 if let Ok(mut reader) = cell.try_borrow_mut() {
@@ -950,12 +986,43 @@ enum Unread {
     Bad,
 }
 
-/// A pending write owns its key and byte budget until the writer finishes
-/// or the request is abandoned, including while copying the decoded bytes.
-pub(crate) struct Kept {
-    entry: Entry,
+/// The key and budget are held even if a pending reader outlives the writer.
+struct Reservation {
+    key: Key,
     pending: Arc<Mutex<Pending>>,
     reserved: u64,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.keys.remove(&self.key);
+        pending.bytes -= self.reserved;
+    }
+}
+
+struct PendingPayload {
+    entry: Entry,
+    generation: Arc<()>,
+    // Published only when the successful destination hands it to the
+    // writer. A reader's successful Acquire RMW linearizes before the
+    // writer's final false store and may use its Arc after that store.
+    visible: AtomicBool,
+    // Drop the decoded allocation before giving back the reservation.
+    _reservation: Reservation,
+}
+
+impl std::ops::Deref for PendingPayload {
+    type Target = Entry;
+
+    fn deref(&self) -> &Entry {
+        &self.entry
+    }
+}
+
+/// Ownership of a queued or in-flight write, distinct from readers' Arcs.
+pub(crate) struct Kept {
+    entry: Arc<PendingPayload>,
 }
 
 impl Kept {
@@ -968,9 +1035,10 @@ impl Kept {
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.keys.remove(&self.entry.key);
-        pending.bytes -= self.reserved;
+        // Release pairs with pending readers' Acquire RMW. This is the
+        // final false store: a new reader cannot claim an earlier true
+        // after it, even with another reader retaining the allocation.
+        self.entry.visible.store(false, Release);
     }
 }
 
@@ -982,11 +1050,24 @@ impl Wanted<'_> {
             return None;
         }
         let store = STORE.get()?;
-        self.get_from(store)
+        self.get_from(store, WRITING.load(Acquire))
     }
 
-    fn get_from(&self, store: &Store) -> Option<Stored> {
-        let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
+    fn get_from(&self, store: &Store, serve_pending: bool) -> Option<Stored> {
+        let loc = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied();
+        let Some(loc) = loc else {
+            if serve_pending
+                && let Some(stored) = self.get_pending(store)
+            {
+                HITS.fetch_add(1, Relaxed);
+                HIT_BYTES.fetch_add(stored.bytes().len() as u64, Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    PENDING_HITS.fetch_add(1, Relaxed);
+                    PENDING_HIT_BYTES.fetch_add(stored.bytes().len() as u64, Relaxed);
+                }
+                return Some(stored);
+            }
             MISSES.fetch_add(1, Relaxed);
             return None;
         };
@@ -1009,6 +1090,35 @@ impl Wanted<'_> {
                 None
             }
         }
+    }
+
+    // A key includes path hash, size, time, offset, source/intermediate/
+    // destination sizes and compression. The path and live-open token
+    // additionally reject collisions and same-metadata replacement files.
+    // The title opens its archive FILE_SHARE_READ only; it cannot be
+    // overwritten/replaced while that same File owns the read handle.
+    fn get_pending(&self, store: &Store) -> Option<Stored> {
+        let entry = {
+            let pending = store.pending.try_lock().ok()?;
+            pending.keys.get(&self.key)?.upgrade()?
+        };
+        // Do not drop a strong Arc while holding pending's lock: the last
+        // reader may give its reservation back.
+        if !Arc::ptr_eq(&entry.generation, &self.file.generation)
+            || entry.path != self.file.path
+        {
+            return None;
+        }
+        // A load alone can observe an earlier true while another reader
+        // retains the Arc. Successful compare_exchange is an RMW, which
+        // reads the preceding modification in the atomic's modification
+        // order. Once the writer stores false, no successful claim can
+        // follow it: publication cannot turn visible on again. A claim
+        // preceding the close may finish with its own charged Arc.
+        if entry.visible.compare_exchange(true, true, Acquire, Relaxed).is_err() {
+            return None;
+        }
+        Some(Stored { source: StoredSource::Pending(entry) })
     }
 
     /// Reads and checks the record at `loc`, through this thread's own
@@ -1040,7 +1150,7 @@ impl Wanted<'_> {
             && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
             && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
         if ok {
-            Ok(Stored { record, start, end: need })
+            Ok(Stored { source: StoredSource::Record { bytes: record, start, end: need } })
         } else {
             READER.with(|cell| cell.borrow_mut().return_scratch(std::mem::take(&mut record)));
             Err(Unread::Bad)
@@ -1066,17 +1176,22 @@ impl Wanted<'_> {
             DROPPED.fetch_add(1, Relaxed);
             return None;
         }
-        if !pending.keys.insert(self.key) {
-            DUPLICATES.fetch_add(1, Relaxed);
-            return None;
+        match pending.keys.entry(self.key) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                DUPLICATES.fetch_add(1, Relaxed);
+                return None;
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Weak::new());
+            }
         }
         pending.bytes += n;
         drop(pending);
 
         // Arm Drop before either allocation. No pending lock across the
         // index lookup, payload copy or enqueue.
-        let mut kept = Kept {
-            entry: Entry { key: self.key, path: Box::default(), bytes: Vec::new() },
+        let reservation = Reservation {
+            key: self.key,
             pending: Arc::clone(&store.pending),
             reserved: n,
         };
@@ -1086,9 +1201,15 @@ impl Wanted<'_> {
             DUPLICATES.fetch_add(1, Relaxed);
             return None;
         }
-        kept.entry.path = self.file.path.clone();
-        kept.entry.bytes = copy(bytes);
-        Some(kept)
+        let entry = Entry { key: self.key, path: self.file.path.clone(), bytes: copy(bytes) };
+        Some(Kept {
+            entry: Arc::new(PendingPayload {
+                entry,
+                generation: Arc::clone(&self.file.generation),
+                visible: AtomicBool::new(false),
+                _reservation: reservation,
+            }),
+        })
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -1152,6 +1273,11 @@ pub(crate) fn report() {
         take(&CHECKED),
         take(&DIFFERENT),
     );
+    let pending = take(&PENDING_HITS);
+    let bytes = take(&PENDING_HIT_BYTES);
+    if pending != 0 {
+        tracing::debug!(pending, mb = mb(bytes), "dstorage store: decoded results served from pending writer payloads");
+    }
 }
 
 #[cfg(test)]
@@ -1233,6 +1359,7 @@ mod tests {
             path: lower,
             size: 123_456,
             time: 789_012,
+            generation: Arc::new(()),
         }
     }
 
@@ -1338,8 +1465,8 @@ mod tests {
         assert_eq!(files.data_end, first_data_end);
         let first = Wanted { key: a.key, file: &file };
         let second = Wanted { key: b.key, file: &file };
-        assert_eq!(first.get_from(&reopened).expect("first remains readable").bytes(), &a.bytes);
-        assert!(second.get_from(&reopened).is_none());
+        assert_eq!(first.get_from(&reopened, false).expect("first remains readable").bytes(), &a.bytes);
+        assert!(second.get_from(&reopened, false).is_none());
     }
 
     #[test]
@@ -1369,7 +1496,7 @@ mod tests {
         assert_eq!(reopened.index.read().unwrap().len(), 2);
         for entry in [&a, &b] {
             let wanted = Wanted { key: entry.key, file: &file };
-            assert_eq!(wanted.get_from(&reopened).expect("reloaded bytes").bytes(), &entry.bytes);
+            assert_eq!(wanted.get_from(&reopened, false).expect("reloaded bytes").bytes(), &entry.bytes);
         }
     }
 
@@ -1403,8 +1530,8 @@ mod tests {
 
         let w_small = Wanted { key: e_small.key, file: &file };
         let w_large = Wanted { key: e_large.key, file: &file };
-        assert_eq!(w_small.get_from(&store).expect("hit small").bytes(), small.as_slice());
-        assert_eq!(w_large.get_from(&store).expect("hit large").bytes(), large.as_slice());
+        assert_eq!(w_small.get_from(&store, false).expect("hit small").bytes(), small.as_slice());
+        assert_eq!(w_large.get_from(&store, false).expect("hit large").bytes(), large.as_slice());
 
         // Append torn trailing bytes to both files and verify reload truncates cleanly.
         write_all_at(&files.index, &[0xAB; 13], files.index_end).expect("torn index");
@@ -1418,8 +1545,8 @@ mod tests {
         let reloaded_files = load(&reloaded, &dir.0).expect("reload store");
         assert_eq!(reloaded_files.index_end, expected_index_end);
         assert_eq!(reloaded_files.data_end, expected_data_end);
-        assert_eq!(w_small.get_from(&reloaded).expect("reloaded small").bytes(), small.as_slice());
-        assert_eq!(w_large.get_from(&reloaded).expect("reloaded large").bytes(), large.as_slice());
+        assert_eq!(w_small.get_from(&reloaded, false).expect("reloaded small").bytes(), small.as_slice());
+        assert_eq!(w_large.get_from(&reloaded, false).expect("reloaded large").bytes(), large.as_slice());
     }
 
     /// The opt-in index holds at most `max_entries`, however much room
@@ -1611,7 +1738,7 @@ mod tests {
             file: &file,
         };
         assert_eq!(
-            held.get_from(&limited).expect("a held entry").bytes(),
+            held.get_from(&limited, false).expect("a held entry").bytes(),
             &[0u8; 64][..]
         );
 
@@ -1664,22 +1791,22 @@ mod tests {
 
         let w_normal = Wanted { key: e_normal.key, file: &file };
         let first_ptr = {
-            let s = w_normal.get_from(&store).expect("first read");
+            let s = w_normal.get_from(&store, false).expect("first read");
             assert_eq!(s.bytes(), normal.as_slice());
-            s.record.as_ptr() as usize
+            s.bytes().as_ptr() as usize
         };
         let second_ptr = {
-            let s = w_normal.get_from(&store).expect("second read");
+            let s = w_normal.get_from(&store, false).expect("second read");
             assert_eq!(s.bytes(), normal.as_slice());
-            s.record.as_ptr() as usize
+            s.bytes().as_ptr() as usize
         };
         assert_eq!(first_ptr, second_ptr, "steady-state cache hits must reuse the scratch buffer");
 
         let w_outlier = Wanted { key: e_outlier.key, file: &file };
         {
-            let s = w_outlier.get_from(&store).expect("outlier read");
+            let s = w_outlier.get_from(&store, false).expect("outlier read");
             assert_eq!(s.bytes(), outlier.as_slice());
-            assert!(s.record.capacity() > SCRATCH_RETAIN_CAP);
+            assert!(matches!(&s.source, StoredSource::Record { bytes, .. } if bytes.capacity() > SCRATCH_RETAIN_CAP));
         }
         let retained_cap = READER.with(|c| c.borrow().scratch.capacity());
         assert!(
@@ -1711,7 +1838,7 @@ mod tests {
         let mut files = load(&store, &dir.0).expect("load store");
         let mut write_buf = Vec::new();
         append_entry(&store, &mut files, &entry, &mut write_buf).expect("write entry");
-        let stored = wanted.get_from(&store).expect("reader must recover and hit");
+        let stored = wanted.get_from(&store, false).expect("reader must recover and hit");
         assert_eq!(stored.bytes(), payload.as_slice());
     }
 
@@ -1737,9 +1864,9 @@ mod tests {
 
         let w_a = Wanted { key: e_a.key, file: &file };
         let w_b = Wanted { key: e_b.key, file: &file };
-        assert!(w_a.get_from(&store).is_none());
+        assert!(w_a.get_from(&store, false).is_none());
         assert!(!store.index.read().unwrap().contains_key(&e_a.key));
-        assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
+        assert_eq!(w_b.get_from(&store, false).expect("b intact").bytes(), b.as_slice());
     }
 
     #[test]
@@ -1811,7 +1938,7 @@ mod tests {
         assert_eq!(reloaded.index.read().unwrap().len(), count);
         for &idx in &[0, INDEX_CHUNK_RECORDS - 1, INDEX_CHUNK_RECORDS, count - 1] {
             let w = Wanted { key: keys[idx], file: &file };
-            let got = w.get_from(&reloaded).expect("entry present");
+            let got = w.get_from(&reloaded, false).expect("entry present");
             assert_eq!(got.bytes(), vec![(idx & 0xff) as u8; 64].as_slice());
         }
     }
@@ -1855,10 +1982,10 @@ mod tests {
         let old_read = t0.elapsed();
 
         // Optimized read (reused thread-local scratch buffer).
-        let _ = wanted.get_from(&store).expect("warmup");
+        let _ = wanted.get_from(&store, false).expect("warmup");
         let t1 = Instant::now();
         for _ in 0..iters {
-            let s = wanted.get_from(&store).expect("hit");
+            let s = wanted.get_from(&store, false).expect("hit");
             sink = sink.wrapping_add(u64::from(s.bytes()[0]));
         }
         let new_read = t1.elapsed();
@@ -1895,7 +2022,7 @@ mod tests {
                     let w = Wanted { key: entry.key, file: &file };
                     let mut local = 0u64;
                     for _ in 0..per_thread {
-                        let st = w.get_from(&store).expect("hit");
+                        let st = w.get_from(&store, false).expect("hit");
                         local = local.wrapping_add(u64::from(st.bytes()[0]));
                     }
                     std::hint::black_box(local);
@@ -2085,6 +2212,358 @@ mod tests {
     }
 
     #[test]
+    fn zero_store_cap_never_publishes_pending_reuse() {
+        let store = Store::new(Path::new(""), 0);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("stream");
+        let wanted = Wanted { key: fake_key(&file, 0, 4), file: &file };
+        // The existing writer admission/queue path is unchanged, but zero
+        // explicitly disables new storage and must not expose a pending hit.
+        assert!(enqueue_entry(&store, &writing, wanted.keep_in(&store, b"data", <[u8]>::to_vec).unwrap()));
+        assert!(wanted.get_from(&store, true).is_none());
+        assert_eq!(store.queue.lock().unwrap().len(), 1);
+        stop_writing_with(&store, &writing);
+        assert_drained(&store);
+    }
+
+    #[test]
+    fn pending_reuse_obeys_zlib_opt_in_and_writer_index_admission() {
+        let dir = TempDir::new("pending-zlib-authority");
+        let mut store = Store::new(&dir.0, 64 << 20);
+        store.zlib_only = true;
+        store.max_entries = Some(0);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("stream");
+        let request = fake_request(ZLIB, 0, 4);
+        assert!(wanted_in(READY, &request, Some(&file), false).is_none());
+        let wanted = wanted_in(READY, &request, Some(&file), true).unwrap();
+        let data = b"data";
+        assert!(enqueue_entry(&store, &writing, wanted.keep_in(&store, data, <[u8]>::to_vec).unwrap()));
+        assert!(wanted.get_from(&store, false).is_none(), "transient result is not persistent");
+        let read = wanted.get_from(&store, true).expect("same live opt-in zlib request");
+        assert_eq!(read.bytes(), data);
+        let writer = store.queue.lock().unwrap().pop_front().unwrap();
+        let mut files = load(&store, &dir.0).unwrap();
+        let out = stage_entry(&store, &mut files, &writer.entry, &mut Vec::new(), &mut IndexBatch::default()).unwrap();
+        assert!(!matches!(out, WriteOutcome::Stored), "transient hit did not change disk admission");
+        drop(writer);
+        assert!(wanted.get_from(&store, true).is_none());
+        assert_eq!(read.bytes(), data);
+        drop(read);
+        assert_drained(&store);
+    }
+
+    #[test]
+    fn pending_read_shares_one_payload_only_during_writer_ownership() {
+        let store = Store::new(Path::new(""), 64 << 20);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("stream");
+        let bytes = b"decoded";
+        let wanted = Wanted { key: fake_key(&file, 0, bytes.len() as u32), file: &file };
+        let kept = wanted.keep_in(&store, bytes, <[u8]>::to_vec).unwrap();
+        let pointer = kept.entry.bytes.as_ptr();
+        // Destination not yet known to have succeeded: a reservation alone is not a hit.
+        assert!(wanted.get_from(&store, true).is_none());
+        assert!(enqueue_entry(&store, &writing, kept));
+        let queued = wanted.get_from(&store, true).expect("queued hit");
+        assert_eq!(queued.bytes(), bytes);
+        assert_eq!(queued.bytes().as_ptr(), pointer, "no second payload allocation");
+        assert!(wanted.get_from(&store, false).is_none(), "persistent record not published");
+        let writer = store.queue.lock().unwrap().pop_front().unwrap();
+        let reading = wanted.get_from(&store, true).expect("writer-owned hit");
+        assert_eq!(reading.bytes().as_ptr(), pointer);
+        drop(writer);
+        // Existing readers may finish, but a new request must not keep an abandoned
+        // or already-published transient result alive indefinitely.
+        assert!(wanted.get_from(&store, true).is_none());
+        assert_eq!(reading.bytes(), bytes);
+        assert_eq!(store.pending.lock().unwrap().bytes, bytes.len() as u64);
+        assert!(wanted.keep_in(&store, bytes, |_| panic!("still reserved")).is_none());
+        drop(queued);
+        assert_eq!(store.pending.lock().unwrap().bytes, bytes.len() as u64);
+        drop(reading);
+        assert_drained(&store);
+    }
+
+    #[test]
+    fn pending_read_checks_live_generation_full_path_and_exact_request() {
+        let store = Store::new(Path::new(""), 64 << 20);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("stream");
+        let reopened = fake_file("stream");
+        let key = fake_key(&file, 42, 4);
+        assert_eq!(key.0, fake_key(&reopened, 42, 4).0);
+        let wanted = Wanted { key, file: &file };
+        assert!(enqueue_entry(&store, &writing, wanted.keep_in(&store, b"data", <[u8]>::to_vec).unwrap()));
+        assert_eq!(wanted.get_from(&store, true).unwrap().bytes(), b"data");
+        let wrong_generation = Wanted { key, file: &reopened };
+        assert!(wrong_generation.get_from(&store, true).is_none());
+        // Deliberate full-key hash collision, with all metadata and token equal.
+        let mut other_path = fake_file("another");
+        other_path.path_hash = file.path_hash;
+        other_path.generation = Arc::clone(&file.generation);
+        assert_eq!(key.0, fake_key(&other_path, 42, 4).0);
+        assert!(Wanted { key, file: &other_path }.get_from(&store, true).is_none());
+        for byte in [24, 32, 36, 40, 44] {
+            let mut other = key;
+            other.0[byte] ^= 1;
+            assert!(Wanted { key: other, file: &file }.get_from(&store, true).is_none());
+        }
+        stop_writing_with(&store, &writing);
+        assert_drained(&store);
+    }
+
+    #[test]
+    fn pending_read_is_tied_to_a_read_only_file_open_not_a_reopen() {
+        let dir = TempDir::new("pending-open");
+        let path = dir.0.join("archive");
+        std::fs::write(&path, b"source").unwrap();
+        let open_read = || OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+        let open_write = || OpenOptions::new().write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&path);
+        let source = open_read();
+        // This is the sharing mode of DirectStorage's open_file and ReOpenFile.
+        assert!(open_write().is_err(), "a writer must not change this open archive");
+        let file = FileId::of("archive", &source).unwrap();
+        let store = Store::new(&dir.0, 64 << 20);
+        let writing = AtomicBool::new(true);
+        let wanted = Wanted { key: fake_key(&file, 0, 4), file: &file };
+        assert!(enqueue_entry(&store, &writing, wanted.keep_in(&store, b"data", <[u8]>::to_vec).unwrap()));
+        assert_eq!(wanted.get_from(&store, true).unwrap().bytes(), b"data");
+        drop(source);
+        drop(open_write().expect("writer can open after title's handle closes"));
+        let new_source = open_read();
+        let reopened = FileId::of("archive", &new_source).unwrap();
+        let key = fake_key(&reopened, 0, 4);
+        assert_eq!(key.0, wanted.key.0, "same unchanged file metadata");
+        assert!(Wanted { key, file: &reopened }.get_from(&store, true).is_none());
+        stop_writing_with(&store, &writing);
+        assert_drained(&store);
+    }
+
+    #[test]
+    fn pending_read_does_not_wait_for_reservation_or_writer_queue() {
+        let store = Store::new(Path::new(""), 64 << 20);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("stream");
+        let wanted = Wanted { key: fake_key(&file, 1, 4), file: &file };
+        let kept = wanted.keep_in(&store, b"data", <[u8]>::to_vec).unwrap();
+        // A contended publication may be skipped. It still queues the original write.
+        let guard = store.pending.lock().unwrap();
+        assert!(enqueue_entry(&store, &writing, kept));
+        assert!(wanted.get_from(&store, true).is_none());
+        drop(guard);
+        assert!(wanted.get_from(&store, true).is_none());
+        let next = Wanted { key: fake_key(&file, 2, 4), file: &file };
+        assert!(enqueue_entry(&store, &writing, next.keep_in(&store, b"more", <[u8]>::to_vec).unwrap()));
+        let guard = store.pending.lock().unwrap();
+        assert!(next.get_from(&store, true).is_none(), "contended lookup falls back");
+        drop(guard);
+        let queue = store.queue.lock().unwrap();
+        assert_eq!(next.get_from(&store, true).unwrap().bytes(), b"more");
+        drop(queue);
+        stop_writing_with(&store, &writing);
+        assert_drained(&store);
+    }
+
+    #[test]
+    fn pending_read_keeps_budget_across_publish_and_failed_writer_drain() {
+        let dir = TempDir::new("pending-reader");
+        let store = Store::new(&dir.0, 64 << 20);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("stream");
+        let wanted = Wanted { key: fake_key(&file, 0, 4), file: &file };
+        assert!(enqueue_entry(&store, &writing, wanted.keep_in(&store, b"data", <[u8]>::to_vec).unwrap()));
+        let reader = wanted.get_from(&store, true).unwrap();
+        let writer = store.queue.lock().unwrap().pop_front().unwrap();
+        let mut files = load(&store, &dir.0).unwrap();
+        append_entry(&store, &mut files, &writer.entry, &mut Vec::new()).unwrap();
+        drop(writer);
+        // A fully published disk hit is still preferred even while a prior reader lives.
+        let disk = wanted.get_from(&store, true).unwrap();
+        assert!(matches!(&disk.source, StoredSource::Record { .. }));
+        assert_eq!(disk.bytes(), reader.bytes());
+        assert_eq!(store.pending.lock().unwrap().bytes, 4);
+        drop(reader);
+        assert_drained(&store);
+
+        let wanted = Wanted { key: fake_key(&file, 1, 4), file: &file };
+        assert!(enqueue_entry(&store, &writing, wanted.keep_in(&store, b"more", <[u8]>::to_vec).unwrap()));
+        let reader = wanted.get_from(&store, true).unwrap();
+        stop_writing_with(&store, &writing);
+        assert!(wanted.get_from(&store, true).is_none());
+        assert_eq!(reader.bytes(), b"more");
+        assert_eq!(store.pending.lock().unwrap().bytes, 4);
+        drop(reader);
+        assert_drained(&store);
+    }
+
+    #[test]
+    fn pending_reader_on_another_thread_keeps_the_byte_limit_after_writer_exit() {
+        let store = Store::new(Path::new(""), 64 << 20);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("stream");
+        let wanted = Wanted { key: fake_key(&file, 0, 4), file: &file };
+        let other = Wanted { key: fake_key(&file, 1, 4), file: &file };
+        // Represent other occupied reservations without allocating 256 MiB.
+        store.pending.lock().unwrap().bytes = QUEUE_BYTES - 4;
+        assert!(enqueue_entry(&store, &writing, wanted.keep_in(&store, b"data", <[u8]>::to_vec).unwrap()));
+        std::thread::scope(|scope| {
+            let (entered, await_reader) = std::sync::mpsc::channel();
+            let (done, await_writer) = std::sync::mpsc::channel();
+            let wanted = &wanted;
+            let store = &store;
+            let reader = scope.spawn(move || {
+                let read = wanted.get_from(store, true).expect("reader sees queued allocation");
+                entered.send(()).unwrap();
+                await_writer.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                assert_eq!(read.bytes(), b"data");
+            });
+            await_reader.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let writer = store.queue.lock().unwrap().pop_front().unwrap();
+            drop(writer);
+            assert!(wanted.get_from(&store, true).is_none());
+            assert_eq!(store.pending.lock().unwrap().bytes, QUEUE_BYTES);
+            assert!(other.keep_in(&store, b"next", |_| panic!("still charged")).is_none());
+            done.send(()).unwrap();
+            reader.join().unwrap();
+        });
+        assert_eq!(store.pending.lock().unwrap().bytes, QUEUE_BYTES - 4);
+        drop(other.keep_in(&store, b"next", <[u8]>::to_vec).expect("capacity released by last reader"));
+        store.pending.lock().unwrap().bytes = 0;
+        assert_drained(&store);
+    }
+
+    #[test]
+    fn pending_visibility_closes_when_reader_claims_race_writer_retirement() {
+        let store = Store::new(Path::new(""), 64 << 20);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("stream");
+        let wanted = Wanted { key: fake_key(&file, 0, 4), file: &file };
+        for _ in 0..64 {
+            assert!(enqueue_entry(&store, &writing, wanted.keep_in(&store, b"data", <[u8]>::to_vec).unwrap()));
+            let held = wanted.get_from(&store, true).unwrap();
+            let writer = store.queue.lock().unwrap().pop_front().unwrap();
+            std::thread::scope(|scope| {
+                let (started, wait_reader) = std::sync::mpsc::channel();
+                let (closed, wait_close) = std::sync::mpsc::channel();
+                let wanted = &wanted;
+                let store = &store;
+                let reader = scope.spawn(move || {
+                    started.send(()).unwrap();
+                    let raced = wanted.get_pending(store);
+                    // A claim concurrent with closing may succeed or miss, but
+                    // a successful claim must retain the correct immutable bytes.
+                    if let Some(read) = &raced {
+                        assert_eq!(read.bytes(), b"data");
+                    }
+                    wait_close.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    for _ in 0..16 {
+                        assert!(wanted.get_pending(store).is_none());
+                    }
+                });
+                wait_reader.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                drop(writer);
+                closed.send(()).unwrap();
+                reader.join().unwrap();
+            });
+            assert_eq!(held.bytes(), b"data");
+            assert_eq!(store.pending.lock().unwrap().bytes, 4);
+            drop(held);
+            assert_drained(&store);
+        }
+    }
+
+    /// cargo test --release -p larp-hle --lib pending_decode_reuse_cost -- --ignored --nocapture
+    ///
+    /// The actual BC1 regression stream from larp-formats, with the old
+    /// persistent-index-only miss path reading and decoding the same file
+    /// range. This measures a repeated pending request, not a title frame.
+    #[test]
+    #[ignore]
+    fn pending_decode_reuse_cost() {
+        use larp_formats::bcpack::{self, Tables};
+        use std::{hint::black_box, time::Instant};
+
+        let dir = TempDir::new("pending-bench");
+        let store = Store::new(&dir.0, 64 << 20);
+        let writing = AtomicBool::new(true);
+        let hex = "101010101010101003030303030303030101204020204020010104100404100400000000000000000202051105051105101010100303030301010101010101010000000002020202";
+        let packed: Vec<u8> = (0..hex.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect();
+        let path = dir.0.join("packed.bin");
+        std::fs::write(&path, &packed).unwrap();
+        let source = std::fs::File::open(&path).unwrap();
+        let file = FileId::of("packed.bin", &source).unwrap();
+        let tables = Tables::builtin().unwrap();
+        let mut decoded = [0; 8];
+        bcpack::decode(1, &packed, &mut decoded, &tables).unwrap();
+        assert_eq!(decoded, [0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa]);
+        let request = Request {
+            options: 1 << 1, // BC1
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 8,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: packed.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let wanted = Wanted { key: Key::of(&file, &request), file: &file };
+        assert!(enqueue_entry(&store, &writing, wanted.keep_in(&store, &decoded, <[u8]>::to_vec).unwrap()));
+
+        let run = |reuse, count: usize| {
+            let mut input = vec![0; packed.len()];
+            let mut out = [0; 8];
+            let mut read_decode = 0;
+            let start = Instant::now();
+            for _ in 0..count {
+                if let Some(hit) = wanted.get_from(&store, reuse) {
+                    out.copy_from_slice(black_box(hit.bytes()));
+                } else {
+                    read_all_at(&source, &mut input, 0).unwrap();
+                    bcpack::decode(1, &input, &mut out, &tables).unwrap();
+                    read_decode += 1;
+                }
+                black_box(&out);
+            }
+            assert_eq!(out, decoded);
+            assert_eq!(read_decode, if reuse { 0 } else { count });
+            start.elapsed().as_nanos() / count as u128
+        };
+        const N: usize = 10_000;
+        run(false, 1000);
+        run(true, 1000);
+        let mut samples = [Vec::new(), Vec::new()];
+        for i in 0..9 {
+            for mode in [i % 2, 1 - i % 2] {
+                samples[mode].push(run(mode == 1, N));
+            }
+        }
+        for sample in &mut samples { sample.sort_unstable(); }
+        eprintln!("Repeated pending BC1 ns/request (min/median/max): index-only {}/{}/{}; reuse {}/{}/{}; logical read/decode loops per {} queries: {} vs 0",
+            samples[0][0], samples[0][4], samples[0][8], samples[1][0], samples[1][4], samples[1][8], N, N);
+        let miss = Wanted { key: fake_key(&file, 1, 8), file: &file };
+        let mut overhead = [Vec::new(), Vec::new()];
+        for i in 0..9 {
+            for mode in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                for _ in 0..100_000 {
+                    assert!(black_box(miss.get_from(&store, mode == 1)).is_none());
+                }
+                overhead[mode].push(start.elapsed().as_nanos() / 100_000);
+            }
+        }
+        for sample in &mut overhead { sample.sort_unstable(); }
+        eprintln!("Unrelated index miss ns/request (min/median/max): index-only {}/{}/{}; with transient lookup {}/{}/{}",
+            overhead[0][0], overhead[0][4], overhead[0][8], overhead[1][0], overhead[1][4], overhead[1][8]);
+        stop_writing_with(&store, &writing);
+        assert_drained(&store);
+    }
+
+    #[test]
     fn pending_write_racing_producers_enqueue_once_and_writer_unwind_drains_the_queue() {
         let store = Store::new(Path::new(""), 64 << 20);
         let writing = AtomicBool::new(true);
@@ -2141,7 +2620,7 @@ mod tests {
         drop(retry);
         assert!(wanted.keep_in(&store, bytes, |_| panic!("already published")).is_none());
         assert_drained(&store);
-        assert_eq!(wanted.get_from(&store).expect("retry readable").bytes(), bytes);
+        assert_eq!(wanted.get_from(&store, false).expect("retry readable").bytes(), bytes);
     }
 
     #[test]
