@@ -728,6 +728,7 @@
         "setting.small_cull_threshold.label": "小物体剔除阈值",
         "setting.ssro_sample_count.about": "屏幕空间反射与遮蔽的采样数。",
         "setting.ssro_sample_count.label": "屏幕空间采样",
+        "setting.start_reason.global_illumination": "从极高下调时，游戏不会重新创建全部间接光照，阴影处会一直发黑",
         "setting.start_reason.hdr_output": "显示器的 HDR 状态会在启动时告知程序，并选择交换链的色彩空间",
         "setting.start_reason.hdr_peak_nits": "显示器的峰值亮度会在启动时告知程序",
         "setting.start_reason.hud_reset": "实验性 HUD 帧重置不可用",

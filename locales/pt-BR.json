@@ -724,6 +724,7 @@
         "setting.small_cull_threshold.label": "Descarte de objetos pequenos",
         "setting.ssro_sample_count.about": "Amostras do reflexo e da oclusão em espaço de tela.",
         "setting.ssro_sample_count.label": "Amostras em espaço de tela",
+        "setting.start_reason.global_illumination": "o jogo não recria toda a luz indireta ao baixar do ultra, e as áreas de sombra ficariam pretas",
         "setting.start_reason.hdr_output": "o estado HDR da tela é informado ao título e o espaço de cor da swap chain é escolhido uma vez na inicialização",
         "setting.start_reason.hdr_peak_nits": "o brilho máximo da tela é informado ao título uma vez na inicialização",
         "setting.start_reason.hud_reset": "o reinício de quadros do HUD experimental não está disponível",

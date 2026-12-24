@@ -729,6 +729,7 @@
         "setting.small_cull_threshold.label": "Dimensione minima oggetti piccoli",
         "setting.ssro_sample_count.about": "Campioni dei riflessi e dell'occlusione screen-space.",
         "setting.ssro_sample_count.label": "Campioni screen-space",
+        "setting.start_reason.global_illumination": "il gioco non ricrea tutta la luce indiretta quando si scende da ultra, e le zone in ombra resterebbero nere",
         "setting.start_reason.hdr_output": "lo stato HDR del display viene comunicato al titolo e lo spazio colore della swap chain viene scelto all’avvio",
         "setting.start_reason.hdr_peak_nits": "la luminosità di picco del display viene comunicata al titolo all’avvio",
         "setting.start_reason.hud_reset": "il reset dei frame dell'HUD sperimentale non è disponibile",

@@ -725,6 +725,7 @@
         "setting.small_cull_threshold.label": "Small object cull size",
         "setting.ssro_sample_count.about": "Samples of the screen-space reflection and occlusion.",
         "setting.ssro_sample_count.label": "Screen-space samples",
+        "setting.start_reason.global_illumination": "the title does not make all of its indirect light again when it goes down from ultra, and shade would stay black",
         "setting.start_reason.hdr_output": "the display's HDR state is told to the title and the swap chain's colour space is chosen once at start",
         "setting.start_reason.hdr_peak_nits": "the display's peak brightness is told to the title once at start",
         "setting.start_reason.hud_reset": "the experimental HUD frame reset is unavailable",

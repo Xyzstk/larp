@@ -728,6 +728,7 @@
         "setting.small_cull_threshold.label": "Seuil petits objets",
         "setting.ssro_sample_count.about": "Échantillons pour la réflexion et l'occlusion en espace écran.",
         "setting.ssro_sample_count.label": "Échantillons SSRO",
+        "setting.start_reason.global_illumination": "le jeu ne recrée pas toute sa lumière indirecte en descendant depuis ultra, et les zones d’ombre resteraient noires",
         "setting.start_reason.hdr_output": "l’état HDR de l’écran est communiqué au titre et l’espace colorimétrique de la swap chain est choisi au démarrage",
         "setting.start_reason.hdr_peak_nits": "la luminosité maximale de l’écran est communiquée au titre au démarrage",
         "setting.start_reason.hud_reset": "la réinitialisation d'image du HUD expérimental est indisponible",

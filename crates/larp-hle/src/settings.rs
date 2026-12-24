@@ -80,6 +80,15 @@ fn queue_taa_for_switch(opts: &mut [Opt]) -> bool {
     false
 }
 
+/// Why global illumination goes down from ultra at the next start only.
+///
+/// The row is one of those the title's frame reset takes up, and every other
+/// step does. Down from ultra the light in shade is gone after the reset and
+/// stays gone until ultra is chosen again or the title starts anew (#109,
+/// four of four times). What the reset leaves behind there is not known.
+const GI_DOWN: &str = "the title does not make all of its indirect light again when it goes down from ultra";
+const GI_KEY: &str = "global_illumination_quality";
+
 struct Opt {
     def: &'static Setting,
     /// The file's value.
@@ -148,8 +157,28 @@ impl Opt {
             {
                 When::Start(LOSES_THE_DEVICE)
             }
+            When::Reset if self.def.key == GI_KEY && self.at_ultra() => When::Start(GI_DOWN),
             w => w,
         }
+    }
+
+    /// Whether the title runs at the highest of the option's levels, given by
+    /// us or its own.
+    fn at_ultra(&self) -> bool {
+        let ultra = self.ultra();
+        ultra.is_some() && self.written().or(self.title) == ultra
+    }
+
+    fn ultra(&self) -> Option<f64> {
+        self.def.choices.iter().find(|c| c.text == "ultra").map(|c| c.value)
+    }
+
+    /// Whether `pick` takes global illumination down from ultra, `now` being
+    /// the value in the title's current block. The default may do so as long
+    /// as no apply has shown the title's own value.
+    fn gi_goes_down(&self, now: Option<f64>, pick: Pick) -> bool {
+        let to = pick.map(|i| self.def.choices[i].value).or(self.title);
+        self.def.key == GI_KEY && now.is_some() && now == self.ultra() && to != now
     }
 
     /// The title's value as it takes effect: its own, but for the render
@@ -1957,6 +1986,18 @@ unsafe fn hand_over(manager: usize) {
         let Some(pick) = o.queued.take() else {
             continue;
         };
+        // The menu decided by the value last seen in an apply, which may be
+        // none yet or an older one. The block says what the title runs at: a
+        // step down from ultra stays in the file for the next start.
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        let now = unsafe { get(block, o.def.target) };
+        if o.gi_goes_down(now, pick) {
+            if o.running.is_none() {
+                o.title = now;
+            }
+            println!("settings       {} waits for the next start ({GI_DOWN})", o.def.key);
+            continue;
+        }
         o.running = pick;
         if o.def.key == "scaling_mode" {
             // Also where the title takes no change (1/1 and the console
@@ -2491,17 +2532,11 @@ mod tests {
         0
     }
 
-    /// A live change of the option in the F10 menu, handed over at the
-    /// manager's condition ([`asking`]), moves the hold at once and in the
-    /// same frame, even when the title's set takes it as no change (no
-    /// apply follows): 0.75 to 0.5, then 1 to default with the title's own
-    /// value 1, which left the hold stuck at 1 before. A frame whose
-    /// hand-over waits (the manager busy) still holds the value it had.
-    #[test]
-    fn a_live_change_moves_the_lod_hold_in_its_own_frame() {
+    /// A settings manager whose set is [`fake_set`], and its address: the
+    /// vtable at +0, the flags at +8 and +9, the current block from +16.
+    /// Leaked, as the title's is never freed.
+    fn fake_manager() -> (&'static larp_game::hooks::SettingsManager, usize) {
         use larp_game::hooks::{Function, SettingsManager};
-        let _globals = test_globals();
-        let _saved = LodGlobals::save();
         const NONE: Function = Function {
             rva: 0,
             entry: &[],
@@ -2516,14 +2551,26 @@ mod tests {
             restart_flag_at: 9,
             set_slot: 0,
         }));
-        // The manager: its vtable at +0, its flags at +8 and +9, its current
-        // block from +16. Leaked, as the title's is never freed.
         type Set = extern "system" fn(usize, usize) -> u8;
         let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
         let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice()).as_mut_ptr()
             as usize;
         // SAFETY: the first word of our manager, aligned (u128s).
         unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        (m, at)
+    }
+
+    /// A live change of the option in the F10 menu, handed over at the
+    /// manager's condition ([`asking`]), moves the hold at once and in the
+    /// same frame, even when the title's set takes it as no change (no
+    /// apply follows): 0.75 to 0.5, then 1 to default with the title's own
+    /// value 1, which left the hold stuck at 1 before. A frame whose
+    /// hand-over waits (the manager busy) still holds the value it had.
+    #[test]
+    fn a_live_change_moves_the_lod_hold_in_its_own_frame() {
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let (m, at) = fake_manager();
         // SAFETY: the pending flag's byte of our manager.
         let busy = |on: bool| unsafe { ((at + 8) as *mut u8).write(u8::from(on)) };
         // The title's global, leaked: the hold may write it from any frame.
@@ -2584,35 +2631,109 @@ mod tests {
         assert_eq!(held(), 0.25);
     }
 
+    /// The menu may not know that the title runs at ultra: no apply was seen
+    /// yet, or the value it saw is an older one. The step down it queued then
+    /// is stopped where the block is at hand, and stays the wanted value.
+    #[test]
+    fn a_queued_step_down_from_ultra_is_not_given_to_the_title() {
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let (m, at) = fake_manager();
+        let pick = |key: &str, text: &str| parse(setting_by_key(key), text).unwrap();
+        let (gi, other) = (super::GI_KEY, "reflection_quality");
+        let value = |key: &str, text: &str| pick(key, text).map(|i| setting_by_key(key).choices[i].value);
+        let current = |key: &str| {
+            // SAFETY: the fake manager's current block.
+            unsafe { get((at + 16) as *const u8, setting_by_key(key).target) }
+        };
+        let [medium, high, ultra] = ["medium", "high", "ultra"].map(|v| value(gi, v));
+        // (what runs, the title's value as last seen, what is chosen, what
+        // the title has behind it)
+        for (now, seen, chosen, then) in [
+            (ultra, None, "high", ultra),
+            (ultra, high, "medium", ultra),
+            (ultra, high, "default", ultra),
+            // The default is not known yet: it may be a lower one.
+            (ultra, None, "default", ultra),
+            // Every other step is given.
+            (ultra, ultra, "default", ultra),
+            (ultra, None, "ultra", ultra),
+            (high, None, "medium", medium),
+            (high, high, "ultra", ultra),
+        ] {
+            let held = now == ultra && chosen != "ultra" && (chosen, seen) != ("default", ultra);
+            // SAFETY: as above, and writable on this thread.
+            unsafe {
+                put((at + 16) as *mut u8, setting_by_key(gi).target, now.unwrap());
+                put((at + 16) as *mut u8, setting_by_key(other).target, value(other, "ultra").unwrap());
+            }
+            // Another option changed in the same frame is not held back.
+            let mut opts = vec![field_opt(gi, None, seen), field_opt(other, None, None)];
+            for (o, text) in opts.iter_mut().zip([chosen, "high"]) {
+                o.wanted = pick(o.def.key, text);
+                o.queued = Some(o.wanted);
+            }
+            install(opts, Some(m));
+            QUEUED.store(true, Ordering::Release);
+            // SAFETY: our manager, not busy.
+            unsafe { hand_over(at) };
+
+            let case = format!("{now:?} (seen {seen:?}) to {chosen}");
+            assert_eq!(current(gi), then, "{case}");
+            assert_eq!(current(other), value(other, "high"), "{case}");
+            assert!(!QUEUED.load(Ordering::Acquire));
+            let guard = state();
+            let o = &guard.as_ref().unwrap().opts[0];
+            assert_eq!((o.wanted, o.queued), (pick(gi, chosen), None), "{case}");
+            assert_eq!(o.running, if held { None } else { o.wanted }, "{case}");
+            if held {
+                assert_eq!(o.when(true), larp_game::settings::When::Start(super::GI_DOWN), "{case}");
+            }
+        }
+
+        // Ultra is ours and no apply has shown the title's own value: ultra stays given.
+        let mut ours = field_opt(gi, pick(gi, "ultra"), None);
+        ours.wanted = pick(gi, "default");
+        ours.queued = Some(ours.wanted);
+        install(vec![ours], Some(m));
+        QUEUED.store(true, Ordering::Release);
+        // SAFETY: as above, the block set to ultra first.
+        unsafe {
+            put((at + 16) as *mut u8, setting_by_key(gi).target, ultra.unwrap());
+            hand_over(at);
+        }
+        assert_eq!(current(gi), ultra);
+        {
+            let guard = state();
+            let o = &guard.as_ref().unwrap().opts[0];
+            assert_eq!((o.wanted, o.running), (pick(gi, "default"), pick(gi, "ultra")));
+            assert_eq!(o.when(true), larp_game::settings::When::Start(super::GI_DOWN));
+        }
+
+        // Alone in its frame, nothing at all goes to the title.
+        // SAFETY: as above.
+        unsafe { put((at + 16) as *mut u8, setting_by_key(gi).target, ultra.unwrap()) };
+        let mut alone = field_opt(gi, None, None);
+        alone.wanted = pick(gi, "high");
+        alone.queued = Some(alone.wanted);
+        install(vec![alone], Some(m));
+        QUEUED.store(true, Ordering::Release);
+        let sets = SETS.load(Ordering::Relaxed);
+        // SAFETY: our manager, not busy.
+        unsafe { hand_over(at) };
+        assert_eq!(SETS.load(Ordering::Relaxed), sets);
+        assert_eq!(current(gi), ultra);
+    }
+
     /// A live draw-scale change can arrive before the first apply hook.
     /// Capture the title's baseline from the manager's current block before
     /// scaling the copy, or the manager may accept no change and never call
     /// applying to supply that baseline later.
     #[test]
     fn draw_scale_handed_over_before_first_apply_uses_title_baseline() {
-        use larp_game::hooks::{Function, SettingsManager};
         let _globals = test_globals();
         let _saved = LodGlobals::save();
-        const NONE: Function = Function {
-            rva: 0,
-            entry: &[],
-            rip_relative: &[],
-        };
-        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
-            apply: NONE,
-            update: NONE,
-            needs_update: NONE,
-            current_at: 16,
-            pending_flag_at: 8,
-            restart_flag_at: 9,
-            set_slot: 0,
-        }));
-        type Set = extern "system" fn(usize, usize) -> u8;
-        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
-        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice())
-            .as_mut_ptr() as usize;
-        // SAFETY: the first word of our manager, aligned (u128s).
-        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        let (m, at) = fake_manager();
 
         let opts = vec![
             field_opt(LOD_KEY, None, None),

@@ -728,6 +728,7 @@
         "setting.small_cull_threshold.label": "Kleinteil-Culling",
         "setting.ssro_sample_count.about": "Samples für Bildschirmraum-Reflexion und -Verdeckung.",
         "setting.ssro_sample_count.label": "SSRO-Samples",
+        "setting.start_reason.global_illumination": "der Titel erstellt sein indirektes Licht beim Herabsetzen von Ultra nicht vollständig neu, Schatten blieben schwarz",
         "setting.start_reason.hdr_output": "der HDR-Zustand des Displays wird dem Titel mitgeteilt und der Farbraum der Swapchain einmalig beim Start gewählt",
         "setting.start_reason.hdr_peak_nits": "die Spitzenhelligkeit des Displays wird dem Titel einmalig beim Start mitgeteilt",
         "setting.start_reason.hud_reset": "der experimentelle HUD-Frame-Reset ist nicht verfügbar",

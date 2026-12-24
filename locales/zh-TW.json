@@ -727,6 +727,7 @@
         "setting.small_cull_threshold.label": "小物件剔除閾值",
         "setting.ssro_sample_count.about": "螢幕空間反射與遮蔽的取樣數。",
         "setting.ssro_sample_count.label": "螢幕空間取樣",
+        "setting.start_reason.global_illumination": "從極高下調時，遊戲不會重新建立全部間接光照，陰影處會一直發黑",
         "setting.start_reason.hdr_output": "顯示器的 HDR 狀態會在啟動時告知程式，並選擇交換鏈的色彩空間",
         "setting.start_reason.hdr_peak_nits": "顯示器的峰值亮度會在啟動時告知程式",
         "setting.start_reason.hud_reset": "實驗性 HUD 幀重置無法使用",

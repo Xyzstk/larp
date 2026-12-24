@@ -725,6 +725,7 @@
         "setting.small_cull_threshold.label": "Küçük nesne eleme",
         "setting.ssro_sample_count.about": "Ekran alanı yansıma ve oklüzyon örnek sayısı.",
         "setting.ssro_sample_count.label": "SSRO örnekleri",
+        "setting.start_reason.global_illumination": "oyun ultradan aşağı inildiğinde dolaylı ışığın tamamını yeniden oluşturmaz ve gölgeler siyah kalırdı",
         "setting.start_reason.hdr_output": "ekranın HDR durumu başlığa bildirilir ve takas zincirinin renk alanı başlangıçta bir kez seçilir",
         "setting.start_reason.hdr_peak_nits": "ekranın en yüksek parlaklığı başlığa başlangıçta bir kez bildirilir",
         "setting.start_reason.hud_reset": "deneysel HUD kare sıfırlaması kullanılamıyor",

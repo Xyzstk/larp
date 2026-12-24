@@ -2053,6 +2053,48 @@ mod batch_tests {
         std::fs::remove_dir_all(&dir).expect("remove settings batch test directory");
     }
 
+    /// Down from ultra the title loses the light in shade until it starts
+    /// again (#109), so that step alone waits for the next start.
+    #[test]
+    fn global_illumination_goes_down_from_ultra_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("larp-settings-gi-{}", std::process::id()));
+        let mut s = test_state(&dir);
+        s.live = true;
+        let gi = s.opts.iter().position(|o| o.def.key == "global_illumination_quality").unwrap();
+        let [medium, high, ultra] =
+            ["medium", "high", "ultra"].map(|v| super::super::parse(s.opts[gi].def, v).unwrap());
+
+        // Any other step goes the way of the title's frame reset.
+        s.opts[gi].running = high;
+        for to in [medium, ultra] {
+            change(&mut s, gi, to);
+            assert_eq!(s.opts[gi].queued.take(), Some(to));
+            s.opts[gi].running = to;
+        }
+        // From ultra down: written to the file, not given to the title.
+        for to in [high, medium, None] {
+            change(&mut s, gi, to);
+            assert_eq!((s.opts[gi].queued, s.opts[gi].running, s.opts[gi].wanted), (None, ultra, to));
+        }
+        assert!(matches!(s.opts[gi].when(true), When::Start(_)));
+        // Back to what runs: nothing left to do.
+        change(&mut s, gi, ultra);
+        assert_eq!((s.opts[gi].queued, s.opts[gi].wanted), (None, ultra));
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("global_illumination_quality = ultra"));
+
+        // The title's own ultra counts as well, while the option is at default.
+        s.opts[gi].running = None;
+        s.opts[gi].wanted = None;
+        s.opts[gi].title = Some(3.0);
+        change_many(&mut s, [(gi, high)]).unwrap();
+        assert_eq!((s.opts[gi].queued, s.opts[gi].wanted), (None, high));
+        // No other option is held back.
+        let other = s.opts.iter().position(|o| o.def.key == "reflection_quality").unwrap();
+        s.opts[other].running = ultra;
+        assert_eq!(s.opts[other].when(true), When::Reset);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn resetting_screen_gradient_follows_legacy_vignette_in_change_and_batch() {
         let stamp = std::time::SystemTime::now()

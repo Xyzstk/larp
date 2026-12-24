@@ -724,6 +724,7 @@
         "setting.small_cull_threshold.label": "Próg pomijania małych obiektów",
         "setting.ssro_sample_count.about": "Liczba próbek odbić i okluzji w przestrzeni ekranu.",
         "setting.ssro_sample_count.label": "Próbki odbić i okluzji",
+        "setting.start_reason.global_illumination": "gra nie tworzy od nowa całego światła pośredniego przy obniżaniu z ultra, a miejsca w cieniu pozostałyby czarne",
         "setting.start_reason.hdr_output": "stan HDR wyświetlacza jest przekazywany tytułowi, a przestrzeń barw swap chain jest wybierana przy uruchomieniu",
         "setting.start_reason.hdr_peak_nits": "szczytowa jasność wyświetlacza jest przekazywana tytułowi przy uruchomieniu",
         "setting.start_reason.hud_reset": "eksperymentalny reset klatek HUD jest niedostępny",

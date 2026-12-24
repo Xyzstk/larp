@@ -722,6 +722,7 @@
     "setting.small_cull_threshold.label": "Порог скрытия мелких объектов",
     "setting.ssro_sample_count.about": "Число сэмплов экранных отражений и затенения (SSRO).",
     "setting.ssro_sample_count.label": "Сэмплы SSRO",
+    "setting.start_reason.global_illumination": "игра не создаёт заново весь непрямой свет при понижении с «ультра», и тени остались бы чёрными",
     "setting.start_reason.hdr_output": "состояние HDR дисплея передаётся приложению, а цветовое пространство swap chain выбирается один раз при запуске",
     "setting.start_reason.hdr_peak_nits": "пиковая яркость дисплея передаётся приложению один раз при запуске",
     "setting.start_reason.hud_reset": "экспериментальный сброс кадра HUD недоступен",

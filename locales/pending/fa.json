@@ -455,6 +455,7 @@
     "setting.small_cull_threshold.label": "حد حذف اشیای کوچک",
     "setting.ssro_sample_count.about": "تعداد نمونه‌های بازتاب و انسداد در فضای صفحه.",
     "setting.ssro_sample_count.label": "نمونه‌های فضای صفحه",
+    "setting.start_reason.global_illumination": "بازی هنگام پایین آمدن از اولترا همهٔ نور غیرمستقیم را دوباره نمی‌سازد و سایه‌ها سیاه می‌مانند",
     "setting.start_reason.hdr_output": "وضعیت HDR نمایشگر در شروع به بازی اعلام می‌شود و فضای رنگی زنجیرهٔ تعویض تصویر همان موقع تعیین می‌شود",
     "setting.start_reason.hdr_peak_nits": "اوج روشنایی نمایشگر فقط هنگام شروع به بازی اعلام می‌شود",
     "setting.start_reason.hud_reset": "بازنشانی آزمایشی فریم HUD در دسترس نیست",
