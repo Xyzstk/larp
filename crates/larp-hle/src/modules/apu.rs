@@ -2351,3 +2351,7 @@ mod abi {
 #[cfg(test)]
 #[path = "apu_lock_bench.rs"]
 mod lock_bench;
+
+#[cfg(test)]
+#[path = "apu_resampler_bench.rs"]
+mod resampler_bench;
