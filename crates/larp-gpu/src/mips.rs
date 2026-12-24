@@ -1325,15 +1325,15 @@ const AGAIN_TRIES: u8 = 2;
 /// is lost already or its reads left pieces out, and only where the levels
 /// it keeps are in the texture before it; else that texture stays, as
 /// [`complete`] leaves it. A texture the host refused is not counted on: the
-/// one before it stays, but not behind one of the store, which is shown
-/// whatever became of it since it was found.
+/// one before it stays if whole, including behind one of the store that
+/// was found while its memory was still pending.
 fn chain_after(r: &Record, shown: Option<u32>) -> Option<u32> {
     r.changes.iter().fold(shown, |held, c| {
         let (Some(shape), Some(hosted)) = (&c.shape, &c.hosted) else { return held };
         // A maker can settle while the change still has reads on the way.
         // And an issued change can be complete but waiting behind another.
         if hosted.unmade() {
-            return held.filter(|_| !c.found);
+            return held;
         }
         if !c.found && c.issued && c.open == 0 {
             let (levels, slices) = piece_bounds(shape.layout(), c.new);
@@ -2272,6 +2272,17 @@ fn complete(
     show: &mut impl FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
 ) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
+    // A replacement known refused cannot provide any levels. Keep a
+    // previously whole, not-known-refused chain (including a coarser one
+    // or a superset on a drop). If this was a pending Store hit, release
+    // the change's one user without releasing the old shown user's hold.
+    if hosted.unmade() && held_from(r).is_some() {
+        if c.found && let Some(name) = c.name {
+            store.release(name, &hosted);
+        }
+        store.deferred.push(hosted);
+        return;
+    }
     if c.found {
         let Some(name) = c.name else { return };
         // The texture it shows already: the change's hold is let go.

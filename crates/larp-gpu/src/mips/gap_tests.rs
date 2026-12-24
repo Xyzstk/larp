@@ -312,7 +312,8 @@ fn a_complete_partial_change_waiting_behind_an_earlier_one_is_not_counted_on() {
 
 /// A growth answered from the store waits behind one that still reads, and
 /// the host refuses the store's texture meanwhile (another handle's upload
-/// asked for it): it is shown all the same, and holds no level.
+/// asked for it): it holds no level. The preceding whole chain stays,
+/// and the next growth reads exactly what that chain lacks.
 #[test]
 fn a_texture_of_the_store_refused_while_it_waits_is_not_counted_on() {
     let mut t = Texture::handed_out(KEY, 5, Some(CONTENT), false);
@@ -325,13 +326,16 @@ fn a_texture_of_the_store_refused_while_it_waits_is_not_counted_on() {
     assert_eq!((end, again), (3, false));
     other.refuse_for_test();
     let (c, end, again) = t.levels(0, 1);
-    assert_eq!((end, again), (LEVELS, true), "no level of the refused texture is counted on");
+    assert_eq!((end, again), (3, true), "only the predicted whole chain is counted on");
     t.lands(a, pieces(3..5, 0..1));
-    assert_eq!(t.shows().map(|(first, _)| first), Some(1));
+    assert_eq!(t.shows(), Some((3, true)));
+    assert_eq!(t.r.shown_name, Some(name(3)));
+    assert_eq!(t.store.by_name[&name(3)].users, 1);
+    assert_eq!(t.store.by_name[&name(1)].users, 1, "the failed change released its hold alone");
     assert!(t.r.short);
     t.lands(c, pieces(0..end, 0..1));
     assert_eq!(t.shows(), Some((0, true)));
-    assert_eq!(t.shown.last(), Some(&(0, 0)), "no level is copied from the refused texture");
+    assert_eq!(t.shown.last(), Some(&(0, (LEVELS - 3) as usize)), "only the preserved levels are copied");
     assert_eq!(t.counted(), [1, 1, 0, 0, 0]);
 }
 
@@ -522,6 +526,49 @@ fn a_texture_the_host_refused_holds_no_level_to_count_on() {
     assert_eq!(t.shows(), Some((1, true)));
     assert_eq!((end, again), (5, true));
     assert_eq!(t.counted(), [1, 1, 0, 0, 0]);
+}
+
+#[test]
+fn a_drop_whose_new_texture_is_refused_keeps_the_whole_old_chain() {
+    let mut t = Texture::handed_out(KEY, 5, Some(CONTENT), false);
+    t.lands(0, pieces(5..LEVELS, 0..1));
+    let old = t.r.shown.as_ref().unwrap().2.clone();
+    let shown = t.shown.len();
+    t.refuse = true;
+    t.levels(6, 0);
+    assert_eq!(t.shows(), Some((5, true)), "the old superset is still valid");
+    assert_eq!(t.r.target, 6);
+    assert!(Arc::ptr_eq(&t.r.shown.as_ref().unwrap().2, &old));
+    assert_eq!(t.r.shown_name, Some(name(5)));
+    assert_eq!(t.store.by_name[&name(5)].users, 1);
+    assert!(!t.store.by_name.contains_key(&name(6)));
+    assert_eq!(t.shown.len(), shown);
+    assert!(!t.r.short);
+}
+
+#[test]
+fn a_pending_store_hit_that_fails_before_issued_releases_only_its_hold() {
+    let mut t = Texture::short_of_levels_3_and_4(KEY, Some(CONTENT));
+    let old = t.r.shown.as_ref().unwrap().2.clone();
+    let shape = crate::texevents::handle_shape(&KEY, 1).unwrap();
+    let pending = Hosted::described_for_test(&shape, false).unwrap();
+    assert!(t.store.enter(name(1), KEY, &pending, None));
+    assert_eq!(set_levels_in(&mut t.store, &mut t.r, 1, true, |_| panic!("store hit")), None);
+    assert_eq!(t.store.by_name[&name(1)].users, 2);
+    pending.refuse_for_test();
+    let shown = t.shown.len();
+    t.asked(0);
+    assert_eq!(t.shows(), Some((5, true)));
+    assert!(Arc::ptr_eq(&t.r.shown.as_ref().unwrap().2, &old));
+    assert_eq!(t.r.shown_name, Some(name(5)));
+    assert_eq!(t.store.by_name[&name(5)].users, 1);
+    assert_eq!(t.store.by_name[&name(1)].users, 1, "other user's hold remains");
+    assert!(t.store.find(name(1), &KEY, 0).is_none());
+    assert_eq!(t.shown.len(), shown);
+    assert!(t.r.short);
+    t.store.release(name(1), &pending);
+    assert!(!t.store.by_name.contains_key(&name(1)));
+    assert_eq!(t.store.kept_bytes, 0);
 }
 
 /// The control of the tests above: nothing is asked again of a handle whose
