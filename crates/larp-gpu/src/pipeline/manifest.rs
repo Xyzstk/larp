@@ -234,6 +234,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NARROW_RT_ORDER",
     "LARP_DSTORAGE_CACHE_ZLIB",
     "LARP_PRELOAD",
+    "LARP_AB",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
@@ -241,6 +242,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
+    "LARP_PIPELINE_HOT_HISTORY",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     // Host-only pipeline compile scheduling and post-warmup DXIL memory
@@ -451,6 +453,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PROMPTS",
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
+    "LARP_KEY_CACHE",
     "LARP_VEHICLE_AUTO_CENTER",
     // Title code of the camera; no pipeline.
     "LARP_TURN_LIMIT",
@@ -1216,6 +1219,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
     ("draw.rs", include_str!("../draw.rs")),
     ("draw/bound_targets.rs", include_str!("../draw/bound_targets.rs")),
+    ("draw/input_key.rs", include_str!("../draw/input_key.rs")),
     ("formatviews.rs", include_str!("../formatviews.rs")),
     ("halves.rs", include_str!("../halves.rs")),
     ("indirect.rs", include_str!("../indirect.rs")),
@@ -1227,8 +1231,10 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/catalog.rs", include_str!("catalog.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/host/user_data.rs", include_str!("host/user_data.rs")),
     ("pipeline/known.rs", include_str!("known.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
+    ("pipeline/make/history_policy.rs", include_str!("make/history_policy.rs")),
     ("pipeline/manifest.rs", include_str!("manifest.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
     ("pipeline/samplers/list.rs", include_str!("samplers/list.rs")),
@@ -1665,7 +1671,7 @@ mod tests {
         let vars = [
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
-            "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_RELEASE_SHADER_CODE",
+            "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOT_HISTORY", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_RELEASE_SHADER_CODE",
             "LARP_TITLE_COMPILE_LIMIT", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
             "LARP_SUBRENDER_WORKERS", "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_BARRIER_PRIO", "LARP_DSTORAGE_RESOURCE_RETRY", "larp_log", "PATH", "LARPX",
@@ -1827,6 +1833,9 @@ mod tests {
             ("LARP_PROMPTS", "playstation"),
             ("LARP_MOUSE_CAMERA", "direct"),
             ("LARP_KEYBOARD_DRIVING", "1"),
+            ("LARP_KEY_CACHE", "0"),
+            ("LARP_KEY_CACHE", "1"),
+            ("Larp_Key_Cache", "on"),
             ("LARP_VEHICLE_AUTO_CENTER", "0"),
         ] {
             let mut recording = base.clone();
@@ -2201,6 +2210,7 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_DIRTY_UPLOAD")));
         assert!(!affects_blobs(OsStr::new("LARP_CLEAN_EXIT")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_AB"));
         assert!(RUNTIME_ONLY.contains(&"LARP_SCOPED_RT_BARRIERS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_BARRIER_COMPILER"));
         assert!(RUNTIME_ONLY.contains(&"LARP_COMPUTE_COPY_DIRECT"));

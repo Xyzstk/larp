@@ -7714,6 +7714,9 @@ fn create() -> windows::core::Result<Host> {
             crate::slfg::init();
         }
         tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
+        // `LARP_AB` is read here, once, so a present with it unset costs one
+        // relaxed load.
+        crate::ab::init();
         let native = !on_wine();
         // Under Wine, vkd3d-proton's dxil-spirv reads the translated code: one
         // return block, as DXC writes it (a loop with a returning exit plus
@@ -38335,6 +38338,12 @@ fn handle_presenter_window_proc(
         return true;
     }
     if alt_enter(hwnd, message, wparam, lparam) {
+        // The switch is taken here, but the key is still the title's input
+        // (as `lifecycle.rs` forwards it from the title's window): pass the
+        // key on so its state stays current, and consume it either way.
+        if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
+            let _ = dispatch_presenter_message(hwnd, message, wparam, lparam);
+        }
         return true;
     }
     dispatch_presenter_message(hwnd, message, wparam, lparam)
@@ -38946,6 +38955,19 @@ mod presenter_window_proc_tests {
             LRESULT(0)
         );
         assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // The key of Alt+Enter (a repeat, so no switch is made here) is still
+        // consumed, but the handler sees it once to keep key state current.
+        let alt_repeat = (1 << 29) | (1 << 30);
+        assert_eq!(
+            window_proc(HWND(fake_hwnd), WM_SYSKEYDOWN, WPARAM(0x0D), LPARAM(alt_repeat)),
+            LRESULT(0)
+        );
+        assert_eq!(
+            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![(0x5050, WM_SYSKEYDOWN, 0x0D, alt_repeat)]
+        );
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
         assert!(!handle_presenter_window_proc(
             fake_hwnd,

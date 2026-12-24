@@ -3990,6 +3990,12 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
 }
 
 #[cfg(windows)]
+pub fn handle_keyboard_message(message: u32, wparam: usize, lparam: isize) {
+    super::host::keyboard_message(message, wparam, lparam);
+    super::keyboard_state::handle_window_message(message, wparam, lparam);
+}
+
+#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -3998,7 +4004,7 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-    super::host::keyboard_message(message, wparam, lparam);
+    handle_keyboard_message(message, wparam, lparam);
     reconcile_thread_cursor();
 
     let target = hwnd as usize;

@@ -38,6 +38,7 @@ mod destinations;
 mod file_io;
 mod packed_reuse;
 mod poll_wait;
+mod ready;
 mod stats;
 mod store;
 
@@ -233,7 +234,7 @@ extern "system" fn create_queue(
     let id = lanes.next_id;
     lanes.next_id += 1;
     let lane = Lane::new(desc.priority, desc.capacity);
-    lanes.lanes.insert(id, lane);
+    lanes.insert_lane(id, lane);
     drop(lanes);
     put(
         out,
@@ -576,6 +577,8 @@ struct Lanes {
     barrier_prio: bool,
     barrier_overrides: u8,
     lanes: HashMap<u64, Lane>,
+    // Absent for the small-lane path. Only an active index owns storage.
+    ready: Option<ready::Ready>,
     destinations: destinations::Destinations,
     next_id: u64,
     /// Submission order over all queues.
@@ -599,6 +602,7 @@ struct Lanes {
 struct Lane {
     class: usize,
     capacity: usize,
+    ready_slot: ready::Slot,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
     /// Enqueued, not yet submitted.
@@ -690,6 +694,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     barrier_prio: barrier_priority_enabled(),
                     barrier_overrides: 0,
                     lanes: HashMap::new(),
+                    ready: None,
                     destinations: Default::default(),
                     next_id: 0,
                     next_seq: 0,
@@ -934,6 +939,37 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 impl Lanes {
+    fn insert_lane(&mut self, id: u64, lane: Lane) {
+        self.lanes.insert(id, lane);
+        if self.ready.is_none() && self.lanes.len() >= ready::ENABLE_AT {
+            let mut index = ready::Ready::default();
+            for (&id, lane) in &mut self.lanes {
+                lane.ready_slot = None;
+                let head = lane.ready_head(id);
+                let moved = index.refresh(&mut lane.ready_slot, head);
+                debug_assert!(moved.is_none());
+            }
+            self.ready = Some(index);
+        }
+    }
+
+    fn remove_lane(&mut self, id: u64) {
+        // close already removed the front, before releasing the scheduler lock.
+        self.lanes.remove(&id);
+        if self.ready.is_some() && self.lanes.len() <= ready::DISABLE_AT {
+            self.ready = None;
+        }
+    }
+
+    fn refresh_ready(&mut self, id: u64) {
+        let Some(index) = &mut self.ready else { return };
+        let lane = self.lanes.get_mut(&id).expect("ready lane exists");
+        let head = lane.ready_head(id);
+        if let Some((moved, slot)) = index.refresh(&mut lane.ready_slot, head) {
+            self.lanes.get_mut(&moved).expect("moved ready lane exists").ready_slot = slot;
+        }
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
@@ -981,14 +1017,16 @@ impl Lanes {
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = self
-            .lanes
-            .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
-            })
-            .min_by_key(|&(k, _, _, _)| k)?;
+        let (_, winner_id, winner_seq, winner_staging) = if let Some(ready) = &self.ready {
+            ready.winner(&clock)
+        } else {
+            self.lanes.iter()
+                .filter_map(|(&id, l)| {
+                    let (seq, req, _, _) = l.reads.front()?;
+                    Some((key(l, *seq), id, *seq, staging_bytes(req)))
+                })
+                .min_by_key(|&(k, _, _, _)| k)
+        }?;
 
         let ordinary = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
@@ -1011,16 +1049,18 @@ impl Lanes {
                 stats::refused();
                 return None;
             }
-            let Some(bypass_id) = self
-                .lanes
-                .iter()
-                .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
-                })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
-            else {
+            let bypass_id = if let Some(ready) = &self.ready {
+                ready.bypass(&clock, fits)
+            } else {
+                self.lanes.iter()
+                    .filter_map(|(&id, l)| {
+                        let (seq, req, _, _) = l.reads.front()?;
+                        fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                    })
+                    .min_by_key(|&(k, _)| k)
+                    .map(|(_, id)| id)
+            };
+            let Some(bypass_id) = bypass_id else {
                 self.starved = true;
                 stats::refused();
                 return None;
@@ -1059,6 +1099,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = arrival_floor.unwrap_or(lane.clock);
         lane.clock += size;
+        self.refresh_ready(id);
         Some(Job {
             lane: id,
             seq,
@@ -1119,6 +1160,7 @@ impl Lanes {
             }
         }
         lane.flush();
+        self.refresh_ready(id);
         let waiting = self.lanes.values().map(|l| l.reads.len()).sum();
         stats::depth(waiting);
         waiting != 0
@@ -1126,10 +1168,19 @@ impl Lanes {
 }
 
 impl Lane {
+    fn ready_head(&self, lane: u64) -> Option<ready::Head> {
+        let (seq, request, _, _) = self.reads.front()?;
+        Some(ready::Head {
+            lane, class: self.class, clock: self.clock, seq: *seq,
+            staging: staging_bytes(request),
+        })
+    }
+
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
             class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
+            ready_slot: None,
             clock: 0,
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
@@ -1212,13 +1263,14 @@ fn close_lane(id: u64) {
         }
     }
     lane.statuses.clear(); // releases their arrays
+    lanes.refresh_ready(id);
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    lanes.lanes.remove(&id);
+    lanes.remove_lane(id);
     scheduler.finished.notify_all();
     drop(lanes);
     drop(dropped_requests);
@@ -3064,6 +3116,7 @@ mod queue_tests {
             barrier_prio: false,
             barrier_overrides: 0,
             lanes: HashMap::new(),
+            ready: None,
             destinations: Default::default(),
             next_id: 0,
             next_seq: 0,
@@ -3440,6 +3493,38 @@ mod queue_tests {
         assert_eq!(lanes.barrier_overrides, 0);
     }
 
+    /// A barrier override starts another lane than the ready index's winner.
+    /// The index has to follow that lane's new head as the map scan does.
+    #[test]
+    fn barrier_priority_starts_the_same_reads_with_the_ready_index() {
+        let run = |indexed: bool| {
+            let (mut lanes, status) = two_realtime_lanes(8, true);
+            for id in 3..=ready::ENABLE_AT as u64 {
+                let lane = Lane::new(2, 8);
+                if indexed {
+                    lanes.insert_lane(id, lane);
+                } else {
+                    lanes.lanes.insert(id, lane);
+                }
+            }
+            assert_eq!(lanes.ready.is_some(), indexed);
+            assert!(!is_complete(status.array, 0));
+            let now = status.first_poll().unwrap() + BARRIER_AGE_US;
+            let started: Vec<_> = (0..9)
+                .map(|_| {
+                    let job = lanes.start_with_clock(|| now).unwrap();
+                    lanes.finish(&job, Ok(()));
+                    (job.lane, job.seq)
+                })
+                .collect();
+            assert!(lanes.start_with_clock(|| now).is_none());
+            started
+        };
+        let indexed = run(true);
+        assert_eq!(indexed, run(false));
+        assert_eq!(indexed.iter().take(4).map(|j| j.0).collect::<Vec<_>>(), [2, 2, 2, 1]);
+    }
+
     #[test]
     fn interleaved_high_reads_do_not_reset_realtime_override_limit() {
         let (mut lanes, status) = two_realtime_lanes(8, true);
@@ -3508,6 +3593,146 @@ mod queue_tests {
             assert_eq!(lanes.barrier_overrides, 0);
             lanes.finish(&job, Ok(()));
             assert_eq!(lanes.staged, 32);
+        }
+    }
+
+    #[test]
+    fn adaptive_ready_index_matches_map_across_thresholds_and_staging_pressure() {
+        let mut indexed = test_lanes(16 << 20);
+        let mut reference = test_lanes(16 << 20);
+        let mut sequence = 0x8beef01a_u64;
+        let mut outstanding = Vec::new();
+        let blocked = |l: &Lanes| l.blocked.map(|b| (b.lane, b.seq, b.bypasses));
+        for cycle in 0..8 {
+            for id in 0..24 {
+                let priority = (id % 4) as i8 - 1;
+                indexed.insert_lane(id, Lane::new(priority, 1024));
+                reference.lanes.insert(id, Lane::new(priority, 1024));
+                if id < 8 {
+                    push_read(&mut indexed, id, 1 << 20);
+                    push_read(&mut reference, id, 1 << 20);
+                }
+                assert_eq!(indexed.ready.is_some(), id >= 15);
+            }
+            for _ in 0..2048 {
+                sequence = sequence.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let id = (sequence >> 32) % 24;
+                match sequence & 7 {
+                    0..=3 => {
+                        let size = (1 + ((sequence >> 16) % 24) as u32) << 20;
+                        push_read(&mut indexed, id, size);
+                        push_read(&mut reference, id, size);
+                    }
+                    4..=6 => {
+                        let a = indexed.start();
+                        let b = reference.start();
+                        let key = |j: &Job| (j.lane, j.seq, j.staging);
+                        assert_eq!(a.as_ref().map(key), b.as_ref().map(key));
+                        if let (Some(a), Some(b)) = (a, b) { outstanding.push((a, b)); }
+                    }
+                    _ => {
+                        if !outstanding.is_empty() {
+                            let at = (sequence >> 24) as usize % outstanding.len();
+                            let (a, b) = outstanding.swap_remove(at);
+                            indexed.finish(&a, Ok(()));
+                            reference.finish(&b, Ok(()));
+                        }
+                    }
+                }
+                assert_eq!(indexed.clock, reference.clock);
+                assert_eq!(indexed.lane_now, reference.lane_now);
+                assert_eq!(indexed.now, reference.now);
+                assert_eq!(indexed.staged, reference.staged);
+                assert_eq!(indexed.starved, reference.starved);
+                assert_eq!(blocked(&indexed), blocked(&reference));
+            }
+            for (a, b) in outstanding.drain(..) {
+                indexed.finish(&a, Ok(()));
+                reference.finish(&b, Ok(()));
+            }
+            // Close drains waiting requests and refreshes the index before
+            // releasing the lock, exactly as close_lane does.
+            for id in (0..24).rev() {
+                indexed.lanes.get_mut(&id).unwrap().reads.clear();
+                indexed.refresh_ready(id);
+                reference.lanes.get_mut(&id).unwrap().reads.clear();
+                indexed.remove_lane(id);
+                reference.remove_lane(id);
+                assert_eq!(indexed.ready.is_some(), id > 8, "cycle {cycle}");
+            }
+            assert!(indexed.start().is_none());
+            assert!(reference.start().is_none());
+        }
+    }
+
+    #[test]
+    fn adaptive_ready_index_does_not_schedule_status_only_lanes_or_retire_early() {
+        let mut lanes = test_lanes(STAGING);
+        for id in 0..ready::ENABLE_AT as u64 {
+            lanes.insert_lane(id, Lane::new(0, 8));
+        }
+        let array = status_array_for_test(2);
+        lanes.lanes.get_mut(&0).unwrap().unsubmitted.push(test_status(array, 0));
+        assert!(!lanes.submit(0));
+        assert_eq!(status_result(array, 0), S_OK);
+        assert!(lanes.start().is_none());
+        push_read(&mut lanes, 1, 16);
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 1));
+        assert!(lanes.submit(1));
+        assert_eq!(status_result(array, 1), E_PENDING);
+        let job = lanes.start().expect("ready read");
+        assert_eq!(job.lane, 1);
+        assert!(lanes.start().is_none());
+        assert_eq!(status_result(array, 1), E_PENDING);
+        lanes.finish(&job, Ok(()));
+        assert_eq!(status_result(array, 1), S_OK);
+        release(array);
+    }
+
+    /// Measures actual start/finish while an identical pre-submitted queue
+    /// feeds the two selectors. Pure component timings, not title FPS.
+    #[test]
+    #[ignore]
+    fn adaptive_ready_index_cost() {
+        let measure = |total, active, indexed| {
+            const N: usize = 20_000;
+            let mut lanes = test_lanes(STAGING);
+            for id in 0..total {
+                let lane = Lane::new((id % 4) as i8 - 1, 1024);
+                if indexed {
+                    lanes.insert_lane(id, lane);
+                } else {
+                    lanes.lanes.insert(id, lane);
+                }
+            }
+            for i in 0..N {
+                push_read(&mut lanes, i as u64 % active, (1 + i % 8) as u32);
+            }
+            let start = std::time::Instant::now();
+            let mut sum = 0u64;
+            for _ in 0..N {
+                let job = lanes.start().expect("submitted read");
+                sum = sum.wrapping_add(job.seq ^ job.lane);
+                lanes.finish(&job, Ok(()));
+            }
+            (start.elapsed().as_nanos() / N as u128, std::hint::black_box(sum))
+        };
+        for (total, active) in [(1, 1), (4, 4), (8, 4), (15, 4), (16, 2), (16, 16), (64, 4), (128, 8), (128, 128)] {
+            let (mut map, mut adaptive) = ([0; 7], [0; 7]);
+            for i in 0..7 {
+                let (a, b) = if i % 2 == 0 {
+                    (measure(total, active, false), measure(total, active, true))
+                } else {
+                    let b = measure(total, active, true);
+                    (measure(total, active, false), b)
+                };
+                assert_eq!(a.1, b.1);
+                map[i] = a.0;
+                adaptive[i] = b.0;
+            }
+            map.sort_unstable();
+            adaptive.sort_unstable();
+            eprintln!("{total}/{active}: map {}/{}/{} -> adaptive {}/{}/{} ns/start+finish", map[0], map[3], map[6], adaptive[0], adaptive[3], adaptive[6]);
         }
     }
 
@@ -4796,6 +5021,7 @@ mod failure_tests {
             barrier_prio: false,
             barrier_overrides: 0,
             lanes: HashMap::new(),
+            ready: None,
             destinations: Default::default(),
             next_id: 0,
             next_seq: 0,

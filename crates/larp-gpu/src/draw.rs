@@ -166,7 +166,7 @@ fn root_words_throughput() {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -174,7 +174,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -908,7 +908,54 @@ pub(crate) struct State {
 /// asked again), the count of changes and the frame the host copies were
 /// found at (as [`Memo`] keeps its answers), and the pipeline's vertex slots
 /// (0 for the index buffer).
-type InputKey = ((u64, u64), u64, u64, u32);
+use input_key::InputKey;
+mod input_key;
+
+#[cfg(test)]
+mod input_setter_tests {
+    use super::{IndexView, State, VertexView};
+
+    #[test]
+    fn actual_setters_preserve_only_unchanged_recorded_inputs() {
+        let mut state = State::default();
+        let vertex = VertexView { address: 0x1000, size: 64, stride: 16 };
+        let index = IndexView { address: 0x2000, size: 64, format: 57 };
+        state.set_vertex_buffers(3, &[vertex]);
+        state.set_index_buffer(Some(&index));
+        assert!(state.input_vertex.is_none());
+        assert!(state.input_index.is_none());
+
+        // Stand in for a complete input_buffers recording, not its D3D calls.
+        let vertex_key = ((9, 2), 5, 6, 1 << 3);
+        let index_key = ((9, 2), 5, 6, 0);
+        state.input_vertex = Some(vertex_key);
+        state.input_index = Some(index_key);
+        state.set_vertex_buffers(3, &[vertex]);
+        state.set_index_buffer(Some(&index));
+        assert_eq!(state.input_vertex, Some(vertex_key));
+        assert_eq!(state.input_index, Some(index_key));
+
+        state.set_vertex_buffers(4, &[vertex]);
+        assert_eq!(state.vertex[4], vertex);
+        assert_eq!(state.input_vertex, Some(vertex_key));
+        assert_ne!(state.input_vertex, Some(((9, 2), 5, 6, (1 << 3) | (1 << 4))));
+        state.clear_vertex_buffers(4, 1);
+        assert_eq!(state.vertex[4], VertexView::default());
+        assert_eq!(state.input_vertex, Some(vertex_key));
+
+        state.set_vertex_buffers(3, &[VertexView { stride: 32, ..vertex }]);
+        assert!(state.input_vertex.is_none());
+        assert_eq!(state.input_index, Some(index_key));
+        state.set_index_buffer(Some(&IndexView { format: 42, ..index }));
+        assert!(state.input_index.is_none());
+        state.input_vertex = Some(vertex_key);
+        state.clear_vertex_buffers(3, 1);
+        assert!(state.input_vertex.is_none());
+        state.set_index_buffer(None);
+        assert_eq!(state.index, IndexView::default());
+        assert!(state.input_index.is_none());
+    }
+}
 
 /// The host resource of a view made at a single slot of a list's own
 /// ([`State::held`]).
@@ -2526,6 +2573,10 @@ static INPUT_SETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 #[cfg(feature = "diagnostics")]
 static MEMO_EMPTIED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Actual IASetVertexBuffers and IASetIndexBuffer calls in input_buffers.
+#[cfg(feature = "diagnostics")]
+static INPUT_RECORD_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// The diagnostics report's line of [`INPUT_SETS`].
 #[cfg(feature = "diagnostics")]
 pub(crate) fn input_report(frames: f64) {
@@ -2535,6 +2586,11 @@ pub(crate) fn input_report(frames: f64) {
          recorded {:.0}",
         n(0),
         n(1)
+    );
+    let calls = |k: usize| INPUT_RECORD_CALLS[k].swap(0, Ordering::Relaxed) as f64 / frames;
+    tracing::debug!(
+        "input_buffers IASet calls per frame: vertex {:.0}, index {:.0}",
+        calls(0), calls(1)
     );
     let m = |k: usize| MEMO_EMPTIED[k].swap(0, Ordering::Relaxed) as f64 / frames;
     tracing::debug!(
@@ -3090,6 +3146,8 @@ pub(crate) fn should_skip_stale_taken_slot(
 mod stale_taken_slot_tests {
     use super::{Picked, Picks, should_skip_stale_taken_slot};
     use std::sync::Arc;
+
+    include!("draw/input_key_host_tests.rs");
 
     #[test]
     fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
@@ -6076,24 +6134,15 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
-        for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                *slot = *v;
-            }
-        }
+        input_key::set_vertices(&mut self.vertex, &mut self.input_vertex, start, views);
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
-        }
+        input_key::clear_vertices(&mut self.vertex, &mut self.input_vertex, start, count);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        input_key::set_index(&mut self.index, &mut self.input_index, view);
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -6799,6 +6848,8 @@ impl State {
                     );
                     l.IASetVertexBuffers(0, Some(bound));
                 }
+                #[cfg(feature = "diagnostics")]
+                INPUT_RECORD_CALLS[0].fetch_add(1, Ordering::Relaxed);
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -6835,6 +6886,8 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            #[cfg(feature = "diagnostics")]
+            INPUT_RECORD_CALLS[1].fetch_add(1, Ordering::Relaxed);
             self.input_copies
                 .push((true, shadow, v.address, u64::from(size)));
             self.input_index = Some(index_key);
@@ -7177,7 +7230,7 @@ impl State {
                 values.resize(dwords as usize, 0);
                 // The list words (`USER_TABLE_WORD`) the user data hold, from the lists of
                 // this bind's tables, each found once: a dozen in a mesh stage's.
-                if plan.words {
+                if plan.user_data.has_words() {
                     let mut word_lists: [(u8, &[u32]); 8] = [(0, &[]); 8];
                     let mut word_lists_len = 0;
                     for p in self.scratch.starts.iter().take(word_lists.len()) {
@@ -7189,40 +7242,21 @@ impl State {
                         word_lists_len += 1;
                     }
                     let word_lists = &word_lists[..word_lists_len];
-                    for u in &t.host.user_data {
-                        if u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD) {
-                            values[u.index as usize] = match list_word(word_lists, u.slot, u.dword) {
-                                Some(word) => word,
-                                None => self.table_word(compute, u.slot, u.dword),
-                            };
-                        }
-                    }
+                    plan.user_data.fill_words(&mut values, |u| match list_word(word_lists, u.slot, u.dword) {
+                        Some(word) => word,
+                        None => self.table_word(compute, u.slot, u.dword),
+                    });
                 }
-                for u in &t.host.user_data {
+                plan.user_data.fill_values(&mut values, &made, |u| {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
-                        values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
-                        });
-                        continue;
+                        view_bias(roots, &self.upload_blocks, u.slot, |a| self.memo.find(a, 1, Asker::ViewBias))
+                    } else if let RootType::Other(kind) = u.root {
+                        self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                    } else {
+                        self.user_value(compute, u.slot, u.root, u.dword)
                     }
-                    if u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD) {
-                        // Filled above.
-                        continue;
-                    }
-                    if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
-                        continue;
-                    }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match listed {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
-                    };
-                }
+                });
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
                 self.scratch.values = values;

@@ -28,6 +28,8 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+#[cfg(windows)]
+mod keyboard_state;
 mod pedals;
 pub(crate) mod actions;
 mod connection;
@@ -2888,13 +2890,20 @@ mod host {
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
         if !focused() {
+            super::keyboard_state::focus_lost_if_active();
             return Vec::new();
         }
-        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
-            // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+        if !super::keyboard_state::enabled() {
+            // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
+            let held = (0x08..=0xFE_u8)
+                .filter(|vk| !(0x10..=0x12).contains(vk))
+                // SAFETY: plain queries.
+                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+            return SHARED_KEYS.key_states(held);
+        }
+
+        let words = super::keyboard_state::snapshot();
+        let held = super::keyboard_state::held_vks(words);
         SHARED_KEYS.key_states(held)
     }
 
@@ -2974,6 +2983,12 @@ mod host {
                 _ => return,
             };
             let Ok(vk) = u8::try_from(wparam) else { return };
+            // Alt+Enter is the layer's window switch, not a held Enter
+            // key to report to the title. The separate key cache still
+            // receives the forwarded message.
+            if down && u16::from(vk) == VK_RETURN && lparam & (1 << 29) != 0 {
+                return;
+            }
             if shared_key(u16::from(vk)) {
                 let mut keys = lock(&self.0);
                 let keys = keys.get_or_insert(NO_KEYS);
@@ -3185,6 +3200,40 @@ mod host {
         }
 
         #[test]
+        fn shared_virtual_keys_do_not_report_consumed_alt_enter() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+            const ALT: isize = 1 << 29;
+            const EXTENDED: isize = 1 << 24;
+            const REPEAT: isize = 1 << 30;
+            let keyboard = SharedKeys::new();
+            let held = || keyboard.key_states(std::iter::once(VK_RETURN as u8));
+            for side in [0, EXTENDED] {
+                keyboard.message(wm::WM_SETFOCUS, 0, 0);
+                assert!(held().is_empty());
+
+                keyboard.message(wm::WM_SYSKEYDOWN, usize::from(VK_RETURN), ALT | side);
+                keyboard.message(wm::WM_SYSKEYDOWN, usize::from(VK_RETURN), ALT | side | REPEAT);
+                assert!(held().is_empty(), "the layer consumes Alt+Enter");
+                // The physical Enter may outlive Alt. Even when polling
+                // still sees that Enter, it must not confirm title input.
+                keyboard.message(wm::WM_SYSKEYUP, usize::from(VK_MENU), 0);
+                assert!(held().is_empty(), "releasing Alt must not expose the consumed Enter");
+                keyboard.message(wm::WM_KEYUP, usize::from(VK_RETURN), side);
+
+                keyboard.message(wm::WM_KEYDOWN, usize::from(VK_RETURN), side);
+                let scan = if side == 0 { 0x1C } else { 0xE01C };
+                assert_eq!(
+                    held(),
+                    [KeyState { virtual_key: VK_RETURN as u8, scan_code: scan, ..Default::default() }]
+                );
+                keyboard.message(wm::WM_KEYUP, usize::from(VK_RETURN), side);
+                assert!(held().is_empty());
+            }
+        }
+
+        #[test]
         fn shared_virtual_keys_keep_both_physical_keys_until_release() {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_UP;
             use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -3228,7 +3277,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

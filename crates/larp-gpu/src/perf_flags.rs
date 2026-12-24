@@ -5,6 +5,25 @@
 
 use std::sync::OnceLock;
 
+#[cfg(test)]
+thread_local! {
+    static OPT_RELEASE_HELD_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_opt_release_held_override<R>(on: bool, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OPT_RELEASE_HELD_OVERRIDE.with(|value| value.set(self.0));
+        }
+    }
+    let previous = OPT_RELEASE_HELD_OVERRIDE.with(|value| value.replace(Some(on)));
+    let _restore = Restore(previous);
+    run()
+}
+
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
@@ -26,6 +45,9 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
 
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
+    if let Some(on) = crate::ab::pick("LARP_FAST_HEAP_TABLES") {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
@@ -90,6 +112,13 @@ pub(crate) fn hold_freed() -> bool {
 
 #[inline]
 pub(crate) fn opt_release_held() -> bool {
+    #[cfg(test)]
+    if let Some(on) = OPT_RELEASE_HELD_OVERRIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    if let Some(on) = crate::ab::pick("LARP_OPT_RELEASE_HELD") {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
         &ON,

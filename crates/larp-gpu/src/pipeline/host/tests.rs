@@ -821,13 +821,13 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
     // without `t<SLOT_TABLES>`, still has them built.
     for (stage, _) in STAGES {
         let words = super::Plan::of(&translated(dense(stage, 8)));
-        assert!(words.words && words.lists, "{stage:?}");
+        assert!(words.user_data.has_words() && words.lists, "{stage:?}");
         let mut listed = dense(stage, 2);
         listed.root_srvs.push(SLOT_TABLES);
         let listed = super::Plan::of(&translated(listed));
-        assert!(!listed.words && listed.lists, "{stage:?}");
+        assert!(!listed.user_data.has_words() && listed.lists, "{stage:?}");
         let neither = super::Plan::of(&translated(dense(stage, 2)));
-        assert!(!neither.words && !neither.lists, "{stage:?}");
+        assert!(!neither.user_data.has_words() && !neither.lists, "{stage:?}");
     }
 }
 
@@ -967,11 +967,11 @@ fn live_pipeline_variants_share_their_translation_plan_without_pinning_it() {
 
     let fallback = prepare(true);
     assert!(!Arc::ptr_eq(&last.plan, &fallback.plan));
-    assert!(!fallback.plan.words && !fallback.plan.lists);
+    assert!(!fallback.plan.user_data.has_words() && !fallback.plan.lists);
     assert_eq!(fallback.plan.tables[0].halves, [4]);
 
     let check_normal = |plan: &super::Plan| {
-        assert!(plan.words && plan.lists);
+        assert!(plan.user_data.has_words() && plan.lists);
         assert_eq!(plan.tables.len(), 1);
         let table = &plan.tables[0];
         assert_eq!(table.slot, 1);

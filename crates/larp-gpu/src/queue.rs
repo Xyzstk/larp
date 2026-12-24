@@ -665,7 +665,9 @@ pub(crate) fn release_held(by: Releaser) {
         drain_held(None, &mut evicted);
         drop(guard);
         drop(std::mem::take(&mut evicted));
-        if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
+        // A speculative caller may have set RECHECK during this pass;
+        // honor it even if the A/B flag flipped off in the meantime.
+        if !RECHECK.load(Ordering::SeqCst) {
             break;
         }
         guard = match RELEASING.try_lock() {
@@ -683,6 +685,7 @@ fn release_held_at_present_inner(
     presenting: This,
     late: bool,
     before_drain: impl FnOnce(),
+    after_drain: impl FnOnce(),
 ) {
     if lock(&WAITING).is_empty() {
         return;
@@ -697,10 +700,12 @@ fn release_held_at_present_inner(
             drain_held(None, &mut evicted);
         }
         let blocked = drain_held(Some(presenting as usize), &mut evicted);
-        drop(guard);
         if !blocked {
+            after_drain();
+            drop(guard);
             break;
         }
+        drop(guard);
         // Present owns the queue through this call. The tail may need
         // RELEASING itself. Sleep with neither lock, then retry both passes
         // even if the prefix disappeared before we acquired held.
@@ -721,13 +726,15 @@ fn release_held_at_present_inner(
         guard = releasing(Releaser::Present);
     }
     drop(evicted);
-    if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
+    // The present may have held RELEASING while a speculative caller
+    // set RECHECK; always drain it, even after an A/B flag flip.
+    if RECHECK.load(Ordering::SeqCst) {
         release_held(Releaser::Present);
     }
 }
 
 pub(crate) fn release_held_at_present(presenting: This, late: bool) {
-    release_held_at_present_inner(presenting, late, || {});
+    release_held_at_present_inner(presenting, late, || {}, || {});
 }
 
 #[cfg(test)]
@@ -736,7 +743,7 @@ pub(crate) fn release_held_at_present_with(
     late: bool,
     before_drain: impl FnOnce(),
 ) {
-    release_held_at_present_inner(presenting, late, before_drain);
+    release_held_at_present_inner(presenting, late, before_drain, || {});
 }
 
 /// What each waiting queue holds, for the stall report (`crate::stall`):
@@ -1527,6 +1534,7 @@ extern "system" fn present(
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
+    crate::ab::presented();
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
@@ -2160,7 +2168,7 @@ mod tests {
                 assert!(hold(q, || run(Vec::new(), [0; 2])));
                 assert_eq!(signal(q, done, 7), S_OK);
                 presenter = Some(std::thread::spawn(move || {
-                    release_held_at_present_inner(addr as This, true, || entered.send(()).unwrap());
+                    release_held_at_present_inner(addr as This, true, || entered.send(()).unwrap(), || {});
                     assert!(lock(&queue(addr as This).held).is_empty());
                 }));
                 draining.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
@@ -2553,14 +2561,15 @@ mod tests {
             assert!(lock(&WAITING).contains(&(other as usize)));
             assert!(*lock(&STANDS_AT_VALUE.0));
 
-            // Publish the actual value; a synchronous release must now run the
-            // non-presenting queue and clear the global value-wait state.
-            OTHER_WORD.store(1, Ordering::Release);
-            // The watcher is speculative with LARP_OPT_RELEASE_HELD enabled:
-            // it may return while another pass owns RELEASING. Use the
-            // synchronous release path so this assertion observes a
-            // completed drain, not a race with the background watcher.
-            release_held(Releaser::Fence);
+            // Publish the other queue's value only after the present's
+            // initial drains. A speculative caller's RECHECK must still
+            // trigger a full drain after the A/B flag flips off.
+            crate::perf_flags::with_opt_release_held_override(false, || {
+                release_held_at_present_inner(presenting, true, || {}, || {
+                    OTHER_WORD.store(1, Ordering::Release);
+                    RECHECK.store(true, Ordering::SeqCst);
+                });
+            });
             // The watcher's pass may still be finishing with `RELEASING`
             // held; taking the guard here waits for it so the global word is
             // stable before it is read.

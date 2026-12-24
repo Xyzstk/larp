@@ -1,0 +1,1 @@
+A/B test: run 1 flags [LARP_FAST_HEAP_TABLES LARP_OPT_RELEASE_HELD] phase 2 bits 2 on [LARP_OPT_RELEASE_HELD]: 600 frames, mean 8.000 ms, median 8.000, p90 8.000, 1000 draws a frame, cpu 4.000 ms a frame (0.50 cores of the process); the next begins after frame 1200

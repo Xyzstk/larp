@@ -115,27 +115,38 @@ impl Generations {
     }
 }
 
-type GenerationMap = HashMap<PathBuf, Weak<Generations>>;
+type GenerationMap = HashMap<PathBuf, (Weak<Mutex<Pending>>, Weak<Generations>)>;
 
 fn generations_registry() -> &'static Mutex<GenerationMap> {
     static GENERATIONS: OnceLock<Mutex<GenerationMap>> = OnceLock::new();
     GENERATIONS.get_or_init(Mutex::default)
 }
 
-fn generations_for(root: &Path) -> Arc<Generations> {
+/// The pending writes and write generations of one canonical root, shared by
+/// all its handles. A write is then visible to every handle from the moment it
+/// is queued until its writer removes it and bumps the generation under the
+/// same lock, so no handle can look between another handle's rename and bump.
+/// A root that cannot be canonicalized keys on its spelling: two spellings then
+/// get separate state, which costs a redundant conversion, never a wrong hit.
+fn shared_for(root: &Path) -> (Arc<Mutex<Pending>>, Arc<Generations>) {
     let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut registry = generations_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    registry.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
-        return existing;
+    registry.retain(|_, (pending, gens)| pending.strong_count() > 0 && gens.strong_count() > 0);
+    if let Some((pending, gens)) = registry.get(&key)
+        && let (Some(pending), Some(gens)) = (pending.upgrade(), gens.upgrade())
+    {
+        return (pending, gens);
     }
+    let pending = Arc::default();
     let gens = Arc::new(Generations::new());
-    registry.insert(key, Arc::downgrade(&gens));
-    gens
+    registry.insert(key, (Arc::downgrade(&pending), Arc::downgrade(&gens)));
+    (pending, gens)
 }
 
+/// Writes queued by any handle on one root and not yet finished, with their
+/// payload bytes ([`PENDING_BYTES`] caps the root, not each handle).
 #[derive(Debug, Default)]
 struct Pending {
     entries: HashMap<PathBuf, Arc<[u8]>>,
@@ -175,11 +186,11 @@ struct CacheInner {
 
 impl CacheInner {
     fn new(root: PathBuf) -> Self {
-        let generations = generations_for(&root);
+        let (pending, generations) = shared_for(&root);
         Self {
             root,
             persist: false,
-            pending: Arc::default(),
+            pending,
             generations,
             writer: OnceLock::new(),
             dropped_writes: AtomicU64::new(0),
@@ -387,10 +398,10 @@ impl Cache {
             return Ok((value, true));
         }
 
-        // Keep disk hits out of the registry. A racing converter either
-        // left a pending entry on this handle or a writer for the same
-        // canonical root finished and advanced the shared generation, even
-        // if its flight already ended.
+        // Keep disk hits out of the registry. A racing converter on any
+        // handle for the same canonical root either left a pending entry or
+        // its writer finished and advanced the shared generation, even if its
+        // flight already ended.
         let flight = Flight::new(&path);
         let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
         let (pending, after) = try_pending();
@@ -1187,6 +1198,49 @@ mod tests {
             .unwrap();
         assert_eq!(b_calls.load(Ordering::Relaxed), 1);
         assert_eq!(result, ("published".to_owned(), true));
+    }
+
+    #[test]
+    fn a_renamed_write_from_another_handle_is_seen_before_its_bump() {
+        let dir = TestDir::new();
+        let root = &dir.0.inner.root;
+        let key = CacheKey::new(&KeyHelper, b"cross-handle-rename");
+        let _ = seeded(&dir, &key, b"obsolete");
+        let handle_a = Cache::open(root).unwrap();
+        let handle_b = Cache::open(root).unwrap();
+        let path = handle_b.path_for(&key);
+        let result = handle_a
+            .get_or_insert_with(
+                &key,
+                |bytes| {
+                    if bytes == b"obsolete" {
+                        // Handle B queued a write and its writer has renamed the
+                        // file into place, but not yet removed the entry and
+                        // bumped the generation.
+                        let queued: Arc<[u8]> = b"published"[..].into();
+                        handle_b.inner.pending.lock().unwrap().entries.insert(path.clone(), queued);
+                        std::fs::write(&path, framed(b"published")).unwrap();
+                        None
+                    } else {
+                        utf8(bytes)
+                    }
+                },
+                || panic!("handle B's write is already queued and on disk"),
+            )
+            .unwrap();
+        assert_eq!(result, ("published".to_owned(), true));
+    }
+
+    #[test]
+    fn handles_on_one_root_share_pending_writes_and_generations() {
+        let dir = TestDir::new();
+        let root = &dir.0.inner.root;
+        let a = Cache::open(root).unwrap();
+        let b = Cache::open(root.join(".")).unwrap();
+        assert!(Arc::ptr_eq(&a.inner.pending, &b.inner.pending));
+        assert!(Arc::ptr_eq(&a.inner.generations, &b.inner.generations));
+        let other = TestDir::new();
+        assert!(!Arc::ptr_eq(&a.inner.pending, &other.0.inner.pending));
     }
 
     #[test]

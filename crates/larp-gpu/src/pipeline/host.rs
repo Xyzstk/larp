@@ -24,6 +24,9 @@ use crate::host::host;
 #[path = "host/tests.rs"]
 mod tests;
 
+mod user_data;
+pub(crate) use user_data::UserDataPlan;
+
 /// How long one host pipeline may take before the watchdog names it. The
 /// first compile of a large shader takes seconds; a call that has not
 /// returned after this many is the one a run stops at.
@@ -784,9 +787,8 @@ pub(crate) struct Plan {
     pub(crate) heap_buffer: Option<larp_shader::resource::HeapUse>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
-    /// It reads list words from its user data (`USER_TABLE_WORD`), which a
-    /// bind fills from the lists it builds.
-    pub(crate) words: bool,
+    /// The two phases of immutable user-data reads, with list words first.
+    pub(crate) user_data: UserDataPlan,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -946,7 +948,7 @@ impl Plan {
                 }
             })
             .collect();
-        let words = host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD));
+        let user_data = UserDataPlan::of(&host.user_data);
         use larp_shader::resource::HeapUse;
         let needs_strides = host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES);
         let mut buffers = host.root_indexed_views.iter().filter_map(|v| v.heap_use())
@@ -960,8 +962,8 @@ impl Plan {
             // Lists also for a program that reads some of their words only
             // from its user data (`USER_TABLE_WORD`): building them is what
             // makes the views they name readable and what the words come from.
-            lists: host.root_srvs.contains(&SLOT_TABLES) || words,
-            words,
+            lists: host.root_srvs.contains(&SLOT_TABLES) || user_data.has_words(),
+            user_data,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,

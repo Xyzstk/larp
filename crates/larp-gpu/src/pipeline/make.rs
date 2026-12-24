@@ -44,6 +44,8 @@ use crate::affinity;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod history_policy;
+
 /// Sentinel for [`Pending::dropped_frame`] when no budgeted wait has missed yet.
 const NO_DROPPED_FRAME: u64 = u64::MAX;
 
@@ -2303,6 +2305,19 @@ fn quad_key(key: &str) -> String {
 /// the same.
 static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
+// Read history only on the listed startup path, not on draw or queue pop.
+fn historical_preference() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::exact_on("LARP_PIPELINE_HOT_HISTORY", "1")
+            && keep_drawn_pipelines_enabled();
+        if on {
+            tracing::info!("pipelines: prioritizing previously drawn graphics pipelines within the bounded startup lookahead");
+        }
+        on
+    })
+}
+
 // Never hold SHARED while acquiring QUEUE, consulting skip rules or
 // starting workers. Variants refer to the canonical base even on a race
 // with title creation.
@@ -2334,10 +2349,17 @@ fn queue_listed(batch: &mut Vec<(Arc<Pending>, bool)>, ready: &mut Vec<Arc<Pendi
         }
         return;
     }
+    // Resolve the already shared recipe's exact history key outside QUEUE:
+    // initializing the drawn set can read disk and sample commit headroom.
+    // In the default path this does not allocate or classify any entries.
+    let historical = historical_preference().then(|| {
+        ready.iter().map(|p| !p.computes() && keep_drawn_pipeline(p.key())).collect::<Vec<_>>()
+    });
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let mut changed = false;
-    for p in ready.drain(..) {
-        changed |= enqueue(&mut queue, &p, QUEUED);
+    for (i, p) in ready.drain(..).enumerate() {
+        let hot = historical.as_ref().is_some_and(|h| h[i]);
+        changed |= enqueue_classified(&mut queue, &p, QUEUED, hot);
     }
     drop(queue);
     if changed {
@@ -3904,6 +3926,16 @@ enum Claimed<'a> {
 /// for a worker to make ([`wait_for`]): made on that thread before.
 static LEFT_TO_WORKERS: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Default)]
+struct HistoricalGraphics {
+    // The existing graphics deque owns each Arc while its marker is present.
+    // The marker is advisory identity only; it retains no additional pipeline.
+    keys: HashSet<usize>,
+    // Lower bound in deque indices, not a cursor into its backing allocation.
+    // Marking at the back and removing entries are serialized by QUEUE.
+    first_possible: usize,
+}
+
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
@@ -3912,6 +3944,11 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Allocated only for opted-in listed entries with exact drawn history.
+    history: Option<Box<HistoricalGraphics>>,
+    /// Survives an empty history set: another listed batch may arrive
+    /// before the ordinary graphics work has had its turn.
+    history_streak: u8,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: HashSet<usize>,
@@ -3940,6 +3977,8 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            history: None,
+            history_streak: 0,
             started: HashSet::new(),
             compiling: HashSet::new(),
             first_by_worker: Vec::new(),
@@ -3994,6 +4033,9 @@ impl Queue {
         if prev >= priority {
             return None;
         }
+        // A requested entry must not spend any historical preference. A
+        // released recipe queued again gets only its new classification.
+        self.forget_historical(p);
         p.queue_state.store(priority, Ordering::Relaxed);
         if prev == NOT_QUEUED {
             let new_shaders = p.stage_keys().filter(|&k| self.known.insert(k)).count();
@@ -4007,6 +4049,43 @@ impl Queue {
             self.queued.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    fn mark_historical(&mut self, p: &Arc<Pending>) {
+        // Only a new QUEUED entry appended by enqueue_classified can be
+        // marked. If it was released earlier, an older stale entry may still
+        // exist in the deque: do not skip any prefix in that case.
+        debug_assert!(self.queued.back().is_some_and(|last| Arc::ptr_eq(last, p)));
+        let index = if p.warmed.load(Ordering::Relaxed) { 0 } else { self.queued.len().saturating_sub(1) };
+        let history = self.history.get_or_insert_with(|| Box::new(HistoricalGraphics {
+            first_possible: index, ..Default::default()
+        }));
+        history.first_possible = history.first_possible.min(index);
+        history.keys.insert(Arc::as_ptr(p) as usize);
+    }
+
+    fn forget_historical(&mut self, p: &Arc<Pending>) {
+        if let Some(history) = &mut self.history {
+            history.keys.remove(&(Arc::as_ptr(p) as usize));
+            if history.keys.is_empty() {
+                self.history = None;
+            }
+        }
+    }
+
+    fn removed_graphics(&mut self, index: usize, p: &Arc<Pending>) {
+        if let Some(history) = &mut self.history {
+            history.first_possible = history_policy::removed_before(history.first_possible, index);
+        }
+        self.forget_historical(p);
+    }
+
+    fn discard_stale_graphics(&mut self) {
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            if let Some(p) = self.queued.pop_front() {
+                self.removed_graphics(0, &p);
+            }
+        }
     }
 
     /// Whether at least one still-queued background pipeline (compute or
@@ -4023,13 +4102,7 @@ impl Queue {
         if !self.compute_queued.is_empty() {
             return true;
         }
-        while self
-            .queued
-            .front()
-            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED)
-        {
-            self.queued.pop_front();
-        }
+        self.discard_stale_graphics();
         !self.queued.is_empty()
     }
 
@@ -4057,7 +4130,12 @@ impl Queue {
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED);
                 let p = match compute {
                     Some(p) => p,
-                    None => self.pop_graphics()?,
+                    None => {
+                        let historical = self.history.is_some()
+                            && pressure == crate::commit_pressure::CommitPressure::Normal
+                            && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+                        self.pop_graphics(historical)?
+                    }
                 };
                 (p, Lane::Background)
             }
@@ -4092,13 +4170,29 @@ impl Queue {
     /// it again: 8,354 s of process time; 7 such starts and 7,164 s (-14 %)
     /// with this (2,000 of them: 1,151-1,177 s against 856-907 s).
     /// Only the order changes, never what is made.
-    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+    fn pop_graphics(&mut self, historical: bool) -> Option<Arc<Pending>> {
         // A queued entry can have been asked for since, and claimed.
-        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
-            self.queued.pop_front();
-        }
+        self.discard_stale_graphics();
         let compiling = &self.compiling;
-        let at = if compiling.is_empty() {
+        let at = if historical && let Some(history) = &self.history {
+            // Keep the original shader-conflict check and scan limit. Never
+            // bypass an eligible ordinary entry indefinitely for hot work.
+            let choice = history_policy::pick(
+                self.queued.len().min(GRAPHICS_SCAN),
+                history.first_possible,
+                self.history_streak,
+                |i| history.keys.contains(&(Arc::as_ptr(&self.queued[i]) as usize)),
+                |i| {
+                    let p = &self.queued[i];
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED
+                        && (compiling.is_empty() || !p.stage_keys().any(|k| compiling.contains(&k)))
+                },
+            );
+            if let Some(history) = &mut self.history {
+                history.first_possible = choice.first_possible;
+            }
+            choice.index
+        } else if compiling.is_empty() {
             0
         } else {
             self.queued
@@ -4110,7 +4204,15 @@ impl Queue {
                 })
                 .unwrap_or(0)
         };
-        self.queued.remove(at)
+        let p = self.queued.remove(at)?;
+        let hot_pick = historical && self.history.as_ref().is_some_and(|history| {
+            history.keys.contains(&(Arc::as_ptr(&p) as usize))
+        });
+        if hot_pick || self.history_streak != 0 {
+            self.history_streak = history_policy::after_pick(self.history_streak, hot_pick);
+        }
+        self.removed_graphics(at, &p);
+        Some(p)
     }
 }
 static QUEUE: std::sync::LazyLock<Mutex<Queue>> = std::sync::LazyLock::new(|| Mutex::new(Queue::new()));
@@ -4144,9 +4246,16 @@ fn account_new(added: u64) {
 }
 
 fn enqueue(queue: &mut Queue, p: &Arc<Pending>, priority: u8) -> bool {
+    enqueue_classified(queue, p, priority, false)
+}
+
+fn enqueue_classified(queue: &mut Queue, p: &Arc<Pending>, priority: u8, historical: bool) -> bool {
     let shaders_before = p.new_shaders.load(Ordering::Relaxed);
     let Some(new) = queue.push(p, priority) else { return false };
     if new {
+        if historical && priority == QUEUED && !p.computes() {
+            queue.mark_historical(p);
+        }
         account_new(p.new_shaders.load(Ordering::Relaxed).saturating_sub(shaders_before));
     }
     true
@@ -7234,6 +7343,181 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn historical_graphics_burst_is_bounded_and_marker_is_released() {
+        let mut queue = Queue::new();
+        let ordinary = pending("vertex", "ordinary");
+        assert_eq!(queue.push(&ordinary, QUEUED), Some(true));
+        let hot: Vec<_> = (0..5).map(|i| pending("pixel", &format!("hot{i}"))).collect();
+        for p in &hot {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+            queue.mark_historical(p);
+        }
+        assert_eq!(Arc::strong_count(&hot[0]), 2);
+        for p in &hot[..usize::from(history_policy::HOT_BURST)] {
+            assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), p));
+        }
+        assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), &ordinary));
+        for p in &hot[usize::from(history_policy::HOT_BURST)..] {
+            assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), p));
+        }
+        assert!(queue.history.is_none());
+        assert_eq!(Arc::strong_count(&hot[0]), 1);
+    }
+
+    #[test]
+    fn historical_fairness_survives_empty_marker_sets_between_batches() {
+        let mut queue = Queue::new();
+        let ordinary = pending("pixel", "ordinary");
+        assert_eq!(queue.push(&ordinary, QUEUED), Some(true));
+        for n in 0..history_policy::HOT_BURST {
+            let hot = pending("pixel", &format!("hot{n}"));
+            assert_eq!(queue.push(&hot, QUEUED), Some(true));
+            queue.mark_historical(&hot);
+            assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), &hot));
+            assert!(queue.history.is_none());
+        }
+        let next = pending("pixel", "later hot");
+        assert_eq!(queue.push(&next, QUEUED), Some(true));
+        queue.mark_historical(&next);
+        assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), &ordinary));
+        assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), &next));
+        assert!(queue.history.is_none());
+    }
+
+    #[test]
+    fn historical_graphics_respects_shader_conflicts_and_disabled_order() {
+        let mut queue = Queue::new();
+        let [a, b, c] = ["ordinary", "historical-conflicting", "historical-safe"].map(|n| pending("pixel", n));
+        assert_eq!(queue.push(&a, QUEUED), Some(true));
+        for p in [&b, &c] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+            queue.mark_historical(p);
+        }
+        queue.compiling.extend(b.stage_keys());
+        assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), &c));
+        assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), &a));
+        // With no non-conflicting alternative, keep the old head fallback.
+        assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), &b));
+        assert!(queue.history.is_none());
+
+        let mut queue = Queue::new();
+        let [a, b] = ["ordinary", "historical"].map(|n| pending("pixel", n));
+        for p in [&a, &b] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        queue.mark_historical(&b);
+        assert!(Arc::ptr_eq(&queue.pop_graphics(false).unwrap(), &a));
+        assert!(Arc::ptr_eq(&queue.pop_graphics(false).unwrap(), &b));
+        assert!(queue.history.is_none());
+    }
+
+    #[test]
+    fn historical_promotion_and_stale_entries_leave_no_markers() {
+        let mut queue = Queue::new();
+        let [hot, ordinary, compute] = [
+            pending("pixel", "hot"),
+            pending("pixel", "ordinary"),
+            pending("compute", "compute"),
+        ];
+        assert_eq!(queue.push(&hot, QUEUED), Some(true));
+        queue.mark_historical(&hot);
+        for p in [&ordinary, &compute] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        assert_eq!(queue.push(&hot, REQUESTED), Some(false));
+        assert!(queue.history.is_none());
+        // The real admission path preserves urgent and compute precedence.
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &hot));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &compute));
+        queue.mark_historical(&ordinary);
+        ordinary.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!queue.has_background());
+        assert!(queue.history.is_none());
+    }
+
+    #[test]
+    fn historical_admission_keeps_urgent_compute_and_pressure_order() {
+        use crate::commit_pressure::CommitPressure;
+        use super::super::blobs::WriterPace;
+        let mut queue = Queue::new();
+        let [ordinary, hot, compute, urgent] = [
+            pending("pixel", "ordinary"),
+            pending("pixel", "hot"),
+            pending("compute", "compute"),
+            pending("pixel", "urgent"),
+        ];
+        for p in [&ordinary, &hot, &compute] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        queue.mark_historical(&hot);
+        assert_eq!(queue.push(&urgent, REQUESTED), Some(true));
+        for expected in [&urgent, &compute, &ordinary, &hot] {
+            let got = queue.pop_with(0, WriterPace::Open, CommitPressure::Tight).unwrap();
+            assert!(Arc::ptr_eq(&got, expected));
+        }
+        assert!(queue.history.is_none());
+    }
+
+    #[test]
+    fn historical_lookahead_stops_at_the_graphics_scan_limit() {
+        let mut queue = Queue::new();
+        let ordinary: Vec<_> = (0..GRAPHICS_SCAN).map(|i| pending("pixel", &format!("c{i}"))).collect();
+        let hot = pending("pixel", "outside lookahead");
+        for p in ordinary.iter().chain(std::iter::once(&hot)) {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        queue.mark_historical(&hot);
+        assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), &ordinary[0]));
+        // After the oldest entry leaves, the historical one becomes visible.
+        assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), &hot));
+        assert!(queue.history.is_none());
+    }
+
+    #[test]
+    fn historical_lower_bound_survives_promotion_and_requeue() {
+        let mut queue = Queue::new();
+        let [a, b, cold] = ["old hot", "new hot", "ordinary"].map(|n| pending("pixel", n));
+        assert_eq!(queue.push(&a, QUEUED), Some(true));
+        queue.mark_historical(&a);
+        assert_eq!(queue.push(&cold, QUEUED), Some(true));
+        assert_eq!(queue.push(&b, QUEUED), Some(true));
+        queue.mark_historical(&b);
+        assert_eq!(queue.push(&a, REQUESTED), Some(false));
+        // A's old QUEUED Arc is stale and its marker is gone.
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &a));
+        queue.done(0);
+        a.warmed.store(true, Ordering::Relaxed);
+        a.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        assert_eq!(queue.push(&a, QUEUED), Some(true));
+        queue.mark_historical(&a);
+        assert_eq!(queue.history.as_ref().unwrap().first_possible, 0);
+        assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), &a));
+        // Removing the earlier revived entry clears the single marker
+        // and leaves the old duplicate to normal queue-state cleanup.
+        a.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&queue.pop_graphics(true).unwrap(), &b));
+        assert!(queue.history.is_none());
+    }
+
+    #[test]
+    fn historical_entry_classification_does_not_change_waiting_accounting() {
+        super::super::isolated_pipeline_test(&[], || {
+            let mut queue = Queue::new();
+            let hot = pending("pixel", "prior draw");
+            let compute = pending("compute", "not a graphics pipeline");
+            let initial = waiting();
+            assert!(enqueue_classified(&mut queue, &hot, QUEUED, true));
+            assert!(!enqueue_classified(&mut queue, &hot, QUEUED, true));
+            assert!(enqueue_classified(&mut queue, &compute, QUEUED, true));
+            assert_eq!(queue.history.as_ref().unwrap().keys.len(), 1);
+            assert_eq!(waiting(), initial + 2);
+            assert!(enqueue(&mut queue, &hot, REQUESTED));
+            assert_eq!(waiting(), initial + 2);
+            assert!(queue.history.is_none());
+        });
     }
 
     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {

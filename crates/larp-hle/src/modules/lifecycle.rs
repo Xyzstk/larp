@@ -381,6 +381,7 @@ extern "system" fn window_proc(
         detach_ime(hwnd);
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
+        super::gameinput::mouse::handle_keyboard_message(message, wparam, lparam);
         return 0;
     }
     // Never the title class's brush (often white) under the picture.

@@ -119,6 +119,7 @@ pub mod descriptor;
 pub mod device;
 mod dirty_upload;
 mod draw;
+mod ab;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
 pub mod dxgi;

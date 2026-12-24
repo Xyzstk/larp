@@ -4,6 +4,8 @@
 //! by `/`. [`glyph`] smooths them to ten by eighteen (Scale2x), which
 //! rounds the diagonals.
 
+use std::sync::Arc;
+
 /// Glyphs from 0x20 (space) to 0x7E (tilde).
 const GLYPHS: [&str; 95] = [
     "...../...../...../...../...../...../...../...../.....", // space
@@ -182,7 +184,7 @@ pub(super) fn rasterize_unicode(
     width_px: u32,
     height_px: u32,
     traditional_cjk: bool,
-) -> Option<Vec<u8>> {
+) -> Option<Arc<[u8]>> {
     #[cfg(windows)]
     {
         windows_gdi::rasterize(c, width_px, height_px, traditional_cjk)
@@ -198,7 +200,7 @@ pub(super) fn rasterize_unicode(
 mod windows_gdi {
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     #[repr(C)]
     struct BitmapInfoHeader {
@@ -325,11 +327,11 @@ mod windows_gdi {
         width_px: u32,
         height_px: u32,
         traditional_cjk: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Arc<[u8]>> {
         if width_px == 0 || height_px == 0 {
             return None;
         }
-        static CACHE: OnceLock<Mutex<HashMap<CacheKey, Vec<u8>>>> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<[u8]>>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let key = (c, width_px, height_px, traditional_cjk);
         if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
@@ -420,7 +422,74 @@ mod windows_gdi {
         if !ok {
             return None;
         }
-        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, alpha.clone());
-        Some(alpha)
+        let mask: Arc<[u8]> = alpha.into();
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, mask.clone());
+        Some(mask)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{rasterize, Arc};
+        use std::collections::HashMap;
+        use std::hint::black_box;
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        #[test]
+        fn unicode_mask_cache_hit_reuses_the_same_allocation() {
+            let first = rasterize('Ω', 16, 18, false)
+                .expect("Windows GDI must be available for the glyph-cache allocation test");
+            let second =
+                rasterize('Ω', 16, 18, false).expect("a cached GDI glyph should remain available");
+            assert!(Arc::ptr_eq(&first, &second));
+            assert_eq!(first.len(), 16 * 18);
+        }
+
+        /// cargo test --release -p larp-gpu --lib unicode_mask_cache_hit_throughput -- --ignored --nocapture
+        #[test]
+        #[ignore]
+        fn unicode_mask_cache_hit_throughput() {
+            const ITERATIONS: usize = 200_000;
+            for (width, height) in [(16u32, 18u32), (32, 36), (40, 36)] {
+                let key = ('Ω', width, height, false);
+                let len = (width * height) as usize;
+                let vec_cache = Mutex::new(HashMap::from([(key, vec![0x7Fu8; len])]));
+                let arc_cache =
+                    Mutex::new(HashMap::from([(key, Arc::<[u8]>::from(vec![0x7Fu8; len]))]));
+
+                let mut checksum = 0u64;
+                let start = Instant::now();
+                for i in 0..ITERATIONS {
+                    let mask = vec_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&key)
+                        .expect("benchmark Vec cache entry")
+                        .clone();
+                    checksum = checksum.wrapping_add(u64::from(black_box(mask[i % len])));
+                }
+                let vec_elapsed = start.elapsed();
+
+                let start = Instant::now();
+                for i in 0..ITERATIONS {
+                    let mask = arc_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&key)
+                        .expect("benchmark Arc cache entry")
+                        .clone();
+                    checksum = checksum.wrapping_add(u64::from(black_box(mask[i % len])));
+                }
+                let arc_elapsed = start.elapsed();
+
+                println!(
+                    "mask={width}x{height} iterations={ITERATIONS} Vec clone={vec_elapsed:?} Arc clone={arc_elapsed:?}"
+                );
+                black_box(checksum);
+            }
+        }
     }
 }
