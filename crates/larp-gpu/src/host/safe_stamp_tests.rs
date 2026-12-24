@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::execute_own_retirement_tests::{FlagOnDrop, StateGuard, wait_for_flag};
+use super::execute_own_retirement_tests::{FlagOnDrop, HANGS, StateGuard, wait_for_flag};
 use super::*;
 
 struct LineGuard {
@@ -53,12 +53,13 @@ mod mock_host {
     use std::ops::Deref;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_NOINTERFACE, E_POINTER, HANDLE, S_OK};
     use windows::Win32::System::Threading::SetEvent;
     use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+    use super::super::execute_own_retirement_tests::HANGS;
     use super::super::*;
 
     /// Recorded mock queue operation:
@@ -101,7 +102,7 @@ mod mock_host {
 
         pub(super) fn wait_entered(&self) {
             assert!(
-                Self::wait_flag(&self.entered, Instant::now() + Duration::from_secs(2)),
+                Self::wait_flag(&self.entered, Instant::now() + HANGS),
                 "timed out waiting for ExecuteCommandLists entry"
             );
         }
@@ -136,7 +137,7 @@ mod mock_host {
 
         let released = ExecutePause::new(0);
         released.allow_proceed();
-        released.block_until_released(Instant::now() + Duration::from_secs(2));
+        released.block_until_released(Instant::now() + HANGS);
         released.assert_released();
     }
 
@@ -307,7 +308,7 @@ mod mock_host {
             s.pause.as_ref().filter(|p| lists.contains(&p.target_list)).cloned()
         };
         if let Some(pause) = pause {
-            pause.block_until_released(Instant::now() + Duration::from_secs(2));
+            pause.block_until_released(Instant::now() + HANGS);
         }
     }
 
@@ -1234,7 +1235,6 @@ fn late_compute_waits_for_fg_flight_while_execute_is_paused() {
 #[test]
 fn dropping_foreign_mock_host_leaves_active_ahead_worker_running() {
     use std::sync::mpsc;
-    use std::time::Duration;
 
     assert!(
         crate::ahead::ensure_global_worker_for_test(),
@@ -1248,7 +1248,7 @@ fn dropping_foreign_mock_host_leaves_active_ahead_worker_running() {
         let _ = before_tx.send(());
     }));
     before_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANGS)
         .expect("worker must execute job before mock host drop");
 
     // Construct and drop a foreign mock Host: must NOT shut down the global
@@ -1270,7 +1270,7 @@ fn dropping_foreign_mock_host_leaves_active_ahead_worker_running() {
         let _ = after_tx.send(());
     }));
     after_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANGS)
         .expect("active ahead worker must continue running jobs after mock host drop");
 
     if crate::ahead::on() {

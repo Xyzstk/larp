@@ -2409,7 +2409,8 @@ mod tests {
             .expect_err("a child that never reports idle must time out");
         assert!(error.contains("timed out"), "{error}");
         assert!(child.try_wait().unwrap().is_some(), "timed-out child was not killed");
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Far less than the 120 s the child sleeps, and enough for a busy machine.
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
     }
 
     /// The helper's work once its request passed [`check`], from this

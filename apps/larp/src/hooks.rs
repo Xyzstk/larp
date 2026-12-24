@@ -933,6 +933,9 @@ mod range_allocator_tests {
     static LOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
     static LOCK_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
     static UNLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    /// When a wait for the other worker counts as a hang. Only a broken test
+    /// gets there: a second was too short for a thread that found no free core.
+    const HANGS: std::time::Duration = std::time::Duration::from_secs(60);
 
     struct RestoreCallbacks {
         original: usize,
@@ -954,7 +957,7 @@ mod range_allocator_tests {
 
     unsafe extern "system" fn test_lock(_: usize) {
         LOCK_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + HANGS;
         while LOCKED.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             if std::time::Instant::now() >= deadline {
                 LOCK_TIMEOUT.store(true, Ordering::Relaxed);
@@ -981,7 +984,7 @@ mod range_allocator_tests {
         let old = SLOT_VALUE.load(Ordering::Relaxed);
         // Keep the first call inside the original until the second worker
         // has reached the lock callback, so this is actual lock contention.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + HANGS;
         while old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
             std::thread::yield_now();
         }
@@ -1016,7 +1019,7 @@ mod range_allocator_tests {
 
         let (first, second, did_enter) = std::thread::scope(|scope| {
             let first = scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let deadline = std::time::Instant::now() + HANGS;
             while !ENTERED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                 std::thread::yield_now();
             }

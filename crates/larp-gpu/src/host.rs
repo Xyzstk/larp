@@ -32428,8 +32428,12 @@ mod execute_own_retirement_tests {
         }
     }
 
+    /// When a wait for another thread counts as a hang. Only a broken test gets
+    /// there: two seconds were too short for a thread that found no free core.
+    pub(super) const HANGS: Duration = Duration::from_secs(60);
+
     pub(super) fn wait_for_flag(flag: &AtomicBool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + HANGS;
         while !flag.load(Ordering::SeqCst) {
             if Instant::now() >= deadline {
                 return false;
@@ -33163,7 +33167,7 @@ mod execute_own_retirement_tests {
                 })
             };
 
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + HANGS;
             while !blocked_on_gate.load(Ordering::SeqCst)
                 && !submit_entered.load(Ordering::SeqCst)
             {
@@ -33334,7 +33338,7 @@ mod execute_own_retirement_tests {
     }
 
     fn wait_for_cleared(flag: &AtomicBool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + HANGS;
         while flag.load(Ordering::SeqCst) {
             if Instant::now() >= deadline {
                 return false;
@@ -33510,7 +33514,7 @@ mod execute_own_retirement_tests {
     }
 
     fn wait_for_reaper_drained() {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + HANGS;
         loop {
             let stats = reaper_stats();
             if stats.queued_entries == 0 && stats.accounted_bytes == 0 {

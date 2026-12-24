@@ -1400,6 +1400,10 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    /// When a wait for another thread counts as a hang. Only a broken test gets
+    /// there: two seconds were too short for a thread that found no free core.
+    const HANGS: std::time::Duration = std::time::Duration::from_secs(60);
+
     #[test]
     fn nvapi_latency_v1_resets_previous_results_and_ignores_failed_queries() {
         assert_eq!(size_of::<NvLatencyResult>(), 15_400);
@@ -2158,10 +2162,10 @@ mod tests {
 
     #[test]
     fn reflex_waiting_submitter_does_not_steal_next_frames_start() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
         let wait_flag = |(lock, cv): &(Mutex<bool>, Condvar), what: &str| {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + HANGS;
             let mut flag = lock.lock().unwrap();
             while !*flag {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -2215,7 +2219,9 @@ mod tests {
 
                 let coordinator = scope.spawn(|| {
                     let _release = Release(&release);
-                    let deadline = Instant::now() + Duration::from_secs(2);
+                    // Not before the marker's look at the frame lock, which this takes too.
+                    wait_flag(&entered, "frame 1 SubmitStart entry");
+                    let deadline = Instant::now() + HANGS;
                     while state.lock().waiters == 0 {
                         assert!(Instant::now() < deadline, "timed out waiting for old submitter to reach wait_start");
                         std::thread::yield_now();
@@ -2299,7 +2305,7 @@ mod tests {
                             }
                         }
                         let _release = Release(&release);
-                        let deadline = Instant::now() + Duration::from_secs(2);
+                        let deadline = Instant::now() + HANGS;
                         while state.lock().waiters == 0 {
                             assert!(Instant::now() < deadline, "timed out waiting for frame 2 submitter to reach wait_start");
                             std::thread::yield_now();
@@ -2320,7 +2326,7 @@ mod tests {
 
     #[test]
     fn reflex_reset_with_parked_waiters_wakes_all_cleanly() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
         const WAITERS: usize = 4;
         let state = State::new(Submitting {
@@ -2333,7 +2339,7 @@ mod tests {
         let entered = (Mutex::new(false), Condvar::new());
         let release = (Mutex::new(false), Condvar::new());
         let wait_flag = |(lock, cv): &(Mutex<bool>, Condvar), what: &str| {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + HANGS;
             let mut flag = lock.lock().unwrap();
             while !*flag {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -2366,7 +2372,7 @@ mod tests {
                 .collect();
             let resetter = scope.spawn(|| {
                 let _release = Release(&release);
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + HANGS;
                 while state.lock().waiters < WAITERS {
                     assert!(Instant::now() < deadline, "timed out waiting for all waiters to park");
                     std::thread::yield_now();

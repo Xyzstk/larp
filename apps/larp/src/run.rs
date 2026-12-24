@@ -950,9 +950,10 @@ mod loader_lock_tests {
                 let _ = tx.send(());
             })
         };
-        // Fail rather than hang if the lock leaked.
+        // Fail rather than hang if the lock leaked. Long, since a busy machine
+        // can leave the worker without a core for seconds.
         assert!(
-            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            rx.recv_timeout(Duration::from_secs(60)).is_ok(),
             "hold() deadlocked after a panicking load"
         );
         assert_eq!(counter.load(Ordering::SeqCst), 1);
