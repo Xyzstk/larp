@@ -38,7 +38,18 @@ The existing empty block release policy still applies.
 Track leaving bytes per block under the pool lock. Prefer partially occupied
 blocks with surviving pieces, then wholly retiring blocks, empty blocks and
 explicit drains. Every pass uses normal placement and alignment checks.
-Leaving bytes remain allocated until Free. No resource is relocated.
+Leaving bytes remain allocated until Free.
+
+## Live compaction of sparse streamed texture heaps
+
+`Pool::LarpSparseLive` snapshots sparse non-draining blocks as `(heap, taken, retiring)`
+triples under the pool read lock. `Pool::LarpAllocateNonDraining` calls
+`BlockVector::AllocatePage(..., skipDraining = true)` with `ALLOCATION_FLAG_NEVER_ALLOCATE`
+so relocation targets only pack into existing partially occupied blocks with surviving
+pieces (skipping draining, cold, empty, and wholly-retiring blocks, never growing the pool).
+`Pool::LarpUndrain` clears an explicit drain mark if compaction aborts before emptying
+the block, and `Pool::LarpIsDraining` reports whether a block still holds its drain mark
+(used to stop compaction when a last-resort normal placement reused the draining block).
 
 ## Keeping empty blocks is a switch
 

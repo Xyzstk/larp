@@ -5859,7 +5859,11 @@ public:
     // larp: no driver calls while reading or marking the pool.
     void LarpState(UINT64* revision, UINT64* pending, UINT64* draining, UINT64* blocks, UINT64* taken);
     bool LarpSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capacity, UINT64* count);
+    bool LarpSparseLive(UINT64 revision, UINT64 most, UINT64* triples, UINT64 capacity, UINT64* count);
     bool LarpDrain(UINT64 heap, UINT64 taken);
+    bool LarpUndrain(UINT64 heap);
+    bool LarpIsDraining(UINT64 heap);
+    HRESULT LarpAllocateNonDraining(UINT64 size, UINT64 alignment, Allocation** pAllocation);
     void LarpSetPoolIndex(UINT32 pool) { m_LarpPoolIndex = pool; }
     UINT32 LarpPoolIndex() const { return m_LarpPoolIndex; }
     bool LarpResidencyBlocks(UINT64* rows, UINT64 capacity, UINT64* count);
@@ -5932,7 +5936,8 @@ private:
         UINT64 size,
         UINT64 alignment,
         const ALLOCATION_DESC& allocDesc,
-        Allocation** pAllocation);
+        Allocation** pAllocation,
+        bool skipDraining = false);
 
     HRESULT AllocateFromBlock(
         NormalBlock* pBlock,
@@ -9060,6 +9065,34 @@ bool BlockVector::LarpSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64
     return true;
 }
 
+// larp: snapshot sparse non-draining blocks with their retiring bytes for live compaction.
+bool BlockVector::LarpSparseLive(UINT64 revision, UINT64 most, UINT64* triples, UINT64 capacity, UINT64* count)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    *count = 0;
+    if (revision != m_LarpRevision || capacity < m_Blocks.size()) return false;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        const UINT64 taken = block->GetSize() - block->m_pMetadata->GetSumFreeSize();
+        if (block->m_LarpDraining || !taken || taken * 1000 > block->GetSize() * most) continue;
+        triples[3 * *count] = reinterpret_cast<UINT64>(block->GetHeap());
+        triples[3 * *count + 1] = taken;
+        triples[3 * *count + 2] = block->m_LarpRetiring;
+        ++*count;
+    }
+    return true;
+}
+
+// larp: allocate relocation target in an existing non-draining, non-cold, non-empty, non-wholly-retiring block.
+HRESULT BlockVector::LarpAllocateNonDraining(UINT64 size, UINT64 alignment, Allocation** pAllocation)
+{
+    ALLOCATION_DESC allocDesc = {};
+    allocDesc.Flags = ALLOCATION_FLAG_NEVER_ALLOCATE;
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    return AllocatePage(size, alignment, allocDesc, pAllocation, true);
+}
+
 bool BlockVector::LarpDrain(UINT64 heap, UINT64 taken)
 {
     MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
@@ -9073,6 +9106,36 @@ bool BlockVector::LarpDrain(UINT64 heap, UINT64 taken)
         ++m_LarpDraining;
         ++m_LarpRevision;
         return true;
+    }
+    return false;
+}
+
+// larp: clear an explicit drain mark when live compaction aborts before emptying the block.
+bool BlockVector::LarpUndrain(UINT64 heap)
+{
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        if (reinterpret_cast<UINT64>(block->GetHeap()) != heap) continue;
+        if (!block->m_LarpDraining) return false;
+        block->m_LarpDraining = false;
+        if (m_LarpDraining > 0) --m_LarpDraining;
+        ++m_LarpRevision;
+        return true;
+    }
+    return false;
+}
+
+// larp: report whether `heap` still carries its explicit drain mark.
+bool BlockVector::LarpIsDraining(UINT64 heap)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        if (reinterpret_cast<UINT64>(block->GetHeap()) == heap)
+            return block->m_LarpDraining;
     }
     return false;
 }
@@ -9270,7 +9333,8 @@ HRESULT BlockVector::AllocatePage(
     UINT64 size,
     UINT64 alignment,
     const ALLOCATION_DESC& allocDesc,
-    Allocation** pAllocation)
+    Allocation** pAllocation,
+    bool skipDraining)
 {
     // Early reject: requested allocation size is larger that maximum block size for this block vector.
     if (size + D3D12MA_DEBUG_MARGIN > m_PreferredBlockSize)
@@ -9307,9 +9371,24 @@ HRESULT BlockVector::AllocatePage(
             D3D12MA_ASSERT(pCurrBlock);
             unsigned priority = 0;
             if (pCurrBlock->m_LarpDraining)
+            {
+                // larp: live compaction never places into draining, cold, empty, or wholly-retiring blocks.
+                if (skipDraining) continue;
                 priority = 4;
+            }
             else if (pCurrBlock->m_LarpCold)
+            {
+                if (skipDraining) continue;
                 priority = 3;
+            }
+            else if (skipDraining)
+            {
+                // larp: skip empty and wholly-retiring blocks so compaction only packs into surviving blocks.
+                if (pCurrBlock->m_pMetadata->IsEmpty()) continue;
+                const UINT64 retiring = pCurrBlock->m_LarpRetiring;
+                if (retiring && retiring == pCurrBlock->GetSize() - pCurrBlock->m_pMetadata->GetSumFreeSize())
+                    continue;
+            }
             else if (m_LarpPending != 0)
             {
                 const UINT64 retiring = pCurrBlock->m_LarpRetiring;
@@ -10587,9 +10666,30 @@ BOOL Pool::LarpSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capaci
     return m_Pimpl->GetBlockVector()->LarpSparse(revision, most, pairs, capacity, count);
 }
 
+// larp: live compaction wrappers on Pool.
+BOOL Pool::LarpSparseLive(UINT64 revision, UINT64 most, UINT64* triples, UINT64 capacity, UINT64* count)
+{
+    return m_Pimpl->GetBlockVector()->LarpSparseLive(revision, most, triples, capacity, count);
+}
+
 BOOL Pool::LarpDrain(UINT64 heap, UINT64 taken)
 {
     return m_Pimpl->GetBlockVector()->LarpDrain(heap, taken);
+}
+
+BOOL Pool::LarpUndrain(UINT64 heap)
+{
+    return m_Pimpl->GetBlockVector()->LarpUndrain(heap);
+}
+
+BOOL Pool::LarpIsDraining(UINT64 heap)
+{
+    return m_Pimpl->GetBlockVector()->LarpIsDraining(heap);
+}
+
+HRESULT Pool::LarpAllocateNonDraining(UINT64 size, UINT64 alignment, Allocation** pAllocation)
+{
+    return m_Pimpl->GetBlockVector()->LarpAllocateNonDraining(size, alignment, pAllocation);
 }
 
 void Pool::LarpSetPoolIndex(UINT32 pool)

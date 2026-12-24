@@ -2472,6 +2472,13 @@ fn credit_going(going: &VecDeque<(u64, u64, u64)>, asked: u64) -> u64 {
 mod again;
 mod by_need;
 mod maintenance;
+mod relocate;
+
+/// Runs one bounded live-compaction step on sparse streamed texture heaps
+/// before `take()` drains queued copy/show operations.
+pub(crate) fn relocate(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    relocate::step(device);
+}
 
 /// The operations the mip store needs from a hosted texture. Monomorphized
 /// for the production `Arc<Hosted>` and deterministic store tests.

@@ -1049,10 +1049,14 @@ public:
     block when it empties; the layer releases them with `ReleaseOldestEmptyBlock`. */
     size_t GetEmptyBlockCount();
 
-    // larp: texture maintenance. All snapshots copy numeric identities, never owned pointers.
+    // larp: texture maintenance and live compaction. All snapshots copy numeric identities, never owned pointers.
     void LarpState(UINT64* revision, UINT64* pending, UINT64* draining, UINT64* blocks, UINT64* taken);
     BOOL LarpSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capacity, UINT64* count);
+    BOOL LarpSparseLive(UINT64 revision, UINT64 most, UINT64* triples, UINT64 capacity, UINT64* count);
     BOOL LarpDrain(UINT64 heap, UINT64 taken);
+    BOOL LarpUndrain(UINT64 heap);
+    BOOL LarpIsDraining(UINT64 heap);
+    HRESULT LarpAllocateNonDraining(UINT64 size, UINT64 alignment, Allocation** pAllocation);
     void LarpSetPoolIndex(UINT32 pool);
     BOOL LarpResidencyBlocks(UINT64* rows, UINT64 capacity, UINT64* count);
     BOOL LarpMarkCold(UINT64 heap, UINT64 gen, UINT64 expectedTaken, ID3D12Heap** outHeap);

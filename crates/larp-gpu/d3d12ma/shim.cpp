@@ -423,8 +423,73 @@ extern "C" BOOL larp_d3d12ma_sparse(Heaps* heaps, UINT32 pool, UINT64 revision, 
         heaps->pools[pool]->LarpSparse(revision, most, pairs, capacity, count);
 }
 
+extern "C" BOOL larp_d3d12ma_sparse_live(Heaps* heaps, UINT32 pool, UINT64 revision, UINT64 most,
+                                        UINT64* triples, UINT64 capacity, UINT64* count) noexcept {
+    return (pool == 0 || pool == 2) && most <= 1000 &&
+        heaps->pools[pool]->LarpSparseLive(revision, most, triples, capacity, count);
+}
+
+// Relocates a non-target texture into existing free space of a non-draining, non-empty,
+// non-wholly-retiring block in the same pool (`ALLOCATION_FLAG_NEVER_ALLOCATE`).
+// Never creates a new heap.
+extern "C" HRESULT larp_d3d12ma_relocate_texture(Heaps* heaps, ID3D12Device* device,
+                                                const D3D12_RESOURCE_DESC* asked,
+                                                D3D12_RESOURCE_STATES state,
+                                                ID3D12Resource** texture, UINT64* bytes) {
+    *texture = nullptr;
+    *bytes = 0;
+    const int target = (asked->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    if (target) return E_INVALIDARG;
+    D3D12_RESOURCE_DESC desc = *asked;
+    desc.Alignment = 0;
+    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
+    if (whole.SizeInBytes == UINT64_MAX || whole.SizeInBytes > heaps->block) return E_OUTOFMEMORY;
+    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
+    bool on_small = false;
+    if (on_4k(device, &desc, &info)) {
+        on_small = true;
+    } else {
+        desc.Alignment = 0;
+        info = whole;
+    }
+    auto try_place = [&](D3D12MA::Pool* pool, const D3D12_RESOURCE_DESC& d,
+                         const D3D12_RESOURCE_ALLOCATION_INFO& ai) -> HRESULT {
+        D3D12MA::Allocation* piece = nullptr;
+        HRESULT hr = pool->LarpAllocateNonDraining(ai.SizeInBytes, ai.Alignment, &piece);
+        if (FAILED(hr)) return hr;
+        hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), &d, state, nullptr, IID_PPV_ARGS(texture));
+        if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+        piece->Release();
+        if (FAILED(hr)) {
+            if (*texture) {
+                (*texture)->Release();
+                *texture = nullptr;
+            }
+            return hr;
+        }
+        *bytes = ai.SizeInBytes;
+        return S_OK;
+    };
+    D3D12MA::Pool* pool = heaps->pools[pool_for(on_small, info.SizeInBytes, 0)];
+    HRESULT hr = try_place(pool, desc, info);
+    if (FAILED(hr) && on_small) {
+        desc.Alignment = 0;
+        info = whole;
+        hr = try_place(heaps->pools[0], desc, info);
+    }
+    return hr;
+}
+
 extern "C" BOOL larp_d3d12ma_drain(Heaps* heaps, UINT32 pool, UINT64 heap, UINT64 taken) noexcept {
     return (pool == 0 || pool == 2) && heaps->pools[pool]->LarpDrain(heap, taken);
+}
+
+extern "C" BOOL larp_d3d12ma_undrain(Heaps* heaps, UINT32 pool, UINT64 heap) noexcept {
+    return (pool == 0 || pool == 2) && heaps->pools[pool]->LarpUndrain(heap);
+}
+
+extern "C" BOOL larp_d3d12ma_is_draining(Heaps* heaps, UINT32 pool, UINT64 heap) noexcept {
+    return (pool == 0 || pool == 2) && heaps->pools[pool]->LarpIsDraining(heap);
 }
 
 // A piece no texture took.

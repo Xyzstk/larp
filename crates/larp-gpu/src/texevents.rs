@@ -785,6 +785,26 @@ impl Hosted {
         Arc::new(Hosted::described(D3D12_RESOURCE_DESC::default(), [0; 14], MIP_HANDLE))
     }
 
+    /// A ready streaming mip with synthetic heap placement metadata, for
+    /// CPU-only tests and benchmarks without a D3D12 device.
+    #[cfg(test)]
+    pub(crate) fn test_placed_mip(heap: u64, bytes: u64, pool: u32) -> Arc<Hosted> {
+        use crate::pieces::test_support::counted_resource;
+
+        let (piece, _) = counted_resource();
+        let mut hosted = Hosted::described(D3D12_RESOURCE_DESC::default(), [0; 14], MIP_HANDLE);
+        hosted.streaming = true;
+        hosted.rest = SHADER_READ | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        hosted.ready.store(true, Relaxed);
+        assert!(
+            hosted
+                .placement
+                .set(crate::texheap::Placement::test_placed(piece.into(), heap, bytes, pool))
+                .is_ok()
+        );
+        Arc::new(hosted)
+    }
+
     /// A mip handle's texture of `shape`, described as [`Hosted::for_handle`]
     /// describes it and with no host asked, for tests of what `crate::mips`
     /// copies between such textures: not made, or with `refused` settled as
@@ -849,6 +869,23 @@ impl Hosted {
         let mut hosted = Self::handle_texture(shape)?;
         hosted.streaming = true;
         Some(Arc::new(hosted))
+    }
+
+    /// Creates a fresh streaming `Hosted` backed by an already-placed relocated
+    /// texture (allocated outside locks via `texheap::relocate_texture`).
+    pub(crate) fn for_relocate(
+        &self,
+        texture: ID3D12Resource,
+        bytes: u64,
+        placement: crate::texheap::Placement,
+    ) -> Arc<Hosted> {
+        let mut hosted = Hosted::described(self.desc, self.title, self.kind);
+        hosted.streaming = true;
+        hosted.rest = self.rest;
+        hosted.count_made(bytes, None);
+        let _ = hosted.placement.set(placement);
+        let _ = hosted.made.set(Some((texture, bytes)));
+        Arc::new(hosted)
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
