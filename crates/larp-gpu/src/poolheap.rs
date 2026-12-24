@@ -1456,6 +1456,95 @@ fn page_groups(
     by_page
 }
 
+/// Bounds of what a layout by tiles would take, in pages of 64 KiB, to set beside what the
+/// packed one takes: no such layout needs less than the first figure, and none has to take
+/// more than the second. In such a layout each page of a host copy stands for one title page
+/// of its member or for none, and the copies of one heap share the page that stands for the
+/// same title page.
+///
+/// Which title pages a host copy smaller than its title memory stands on is open, so neither
+/// figure picks some, and neither depends on the order of `groups`. In each heap:
+/// - The least: the title pages of every copy that has a page for all of its own, and the most
+///   any other copy needs beside those; at least the largest copy.
+/// - The most: a page for each title page, or for each page of the copies that stands on one if
+///   those are fewer, and beside those the pages no title page stands for, not shared.
+///
+/// `ones`: each member's heap and the pages its host copy takes. `groups`: the members on each
+/// title page, a member's entries next to each other (one that names a page twice is on it once).
+fn tile_layout_bounds<'a>(ones: &[(usize, u64)], groups: impl Iterator<Item = &'a [usize]> + Clone) -> (u64, u64) {
+    fn members(group: &[usize]) -> impl Iterator<Item = usize> + '_ {
+        group.chunk_by(|a, b| a == b).map(|entries| entries[0])
+    }
+    // The title pages under each member, and those of them the least figure has.
+    let mut under = vec![0u64; ones.len()];
+    for group in groups.clone() {
+        members(group).for_each(|m| under[m] += 1);
+    }
+    let mut sure = vec![0u64; ones.len()];
+    let (mut taken, mut titles) = ([0u64; 3], [0u64; 3]);
+    for group in groups {
+        let (mut on, mut whole) = ([false; 3], [false; 3]);
+        for m in members(group) {
+            let (heap, pages) = ones[m];
+            on[heap] = true;
+            whole[heap] |= pages >= under[m];
+        }
+        for heap in 0..3 {
+            titles[heap] += u64::from(on[heap]);
+            taken[heap] += u64::from(whole[heap]);
+        }
+        members(group).filter(|&m| whole[ones[m].0]).for_each(|m| sure[m] += 1);
+    }
+    let (mut more, mut largest, mut standing, mut beside) = ([0u64; 3], [0u64; 3], [0u64; 3], [0u64; 3]);
+    for (m, &(heap, pages)) in ones.iter().enumerate() {
+        let stands = pages.min(under[m]);
+        more[heap] = more[heap].max(stands.saturating_sub(sure[m]));
+        largest[heap] = largest[heap].max(pages);
+        standing[heap] += stands;
+        beside[heap] += pages - stands;
+    }
+    let least = (0..3).map(|h| (taken[h] + more[h]).max(largest[h])).sum();
+    let most = (0..3).map(|h| titles[h].min(standing[h]) + beside[h]).sum();
+    (least, most)
+}
+
+#[test]
+fn a_tile_layout_takes_the_title_pages_and_what_the_host_copies_have_beside_them() {
+    let bounds = |ones: &[(usize, u64)], groups: &[&[usize]]| tile_layout_bounds(ones, groups.iter().copied());
+    // Two targets on the same two pages, one of them a page larger on the host.
+    assert_eq!(bounds(&[(0, 2), (0, 3)], &[&[0, 1], &[0, 1]]), (3, 3));
+    // Both a page larger: they may share that page or not.
+    assert_eq!(bounds(&[(0, 3), (0, 3)], &[&[0, 1], &[0, 1]]), (3, 4));
+    // A page under a target and a buffer in heaps of their own is there twice.
+    assert_eq!(bounds(&[(0, 1), (2, 1)], &[&[0, 1]]), (2, 2));
+    // A page named twice by one member gives it one page; the other is its own.
+    assert_eq!(bounds(&[(0, 2)], &[&[0, 0]]), (2, 2));
+    // A host copy smaller than its title memory takes no more than it needs.
+    assert_eq!(bounds(&[(1, 1)], &[&[0], &[0]]), (1, 1));
+    assert_eq!(bounds(&[], &[]), (0, 0));
+}
+
+/// Two copies of one page each, on title pages A and A + B: on A both share a page, with the
+/// second on B they do not. The bounds have both, whichever page comes first.
+#[test]
+fn the_bounds_of_a_tile_layout_do_not_depend_on_the_order_of_the_title_pages() {
+    let bounds = |ones: &[(usize, u64)], groups: &[&[usize]]| tile_layout_bounds(ones, groups.iter().copied());
+    let ones = [(0, 1), (0, 1)];
+    assert_eq!(bounds(&ones, &[&[0, 1], &[1]]), (1, 2));
+    assert_eq!(bounds(&ones, &[&[1], &[0, 1]]), (1, 2));
+    // Three copies on pages A to D, by hand: 0 has all of A and B; 1 has one page for B or C;
+    // 2 has two pages for C and D and A. The least is A, B and one more for 2; the most is all
+    // four title pages.
+    let ones = [(0, 2), (0, 1), (0, 2)];
+    let mut pages: [&[usize]; 4] = [&[0, 2], &[0, 1], &[1, 2], &[2]];
+    for _ in 0..4 {
+        pages.rotate_left(1);
+        assert_eq!(bounds(&ones, &pages), (3, 4), "{pages:?}");
+        pages.swap(0, 2);
+        assert_eq!(bounds(&ones, &pages), (3, 4), "{pages:?}");
+    }
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(
@@ -1514,6 +1603,8 @@ fn lay_out(
     // Separate allocations need no page relation. In the shared case use
     // the same snapshot and only the members that passed allocation checks.
     let by_page = page_groups(&pages, ones.iter().map(|one| one.span), HashMap::new());
+    // For the line at the end: by the kind of heap, whatever number a member's heap gets below.
+    let takes: Vec<(usize, u64)> = ones.iter().map(|o| (o.heap, o.size.div_ceil(PAGE as u64))).collect();
     let words_per_row = ones.len().div_ceil(SHARE_WORD_BITS);
     let share_bits = page_share_bits(ones.len(), by_page.values().map(Vec::as_slice));
     // Largest first, each at the lowest offset (0, or the end of one
@@ -1574,6 +1665,15 @@ fn lay_out(
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
     tracing::info!("{said}: shared in {} MiB of {} heap(s), {why}", held >> 20, heaps.len());
+    let (least, most) = tile_layout_bounds(&takes, by_page.values().map(Vec::as_slice));
+    tracing::info!(
+        "alias pool: the title's own pages under these members are {} MiB; a layout by 64 KiB tiles would take at least \
+         {} and at most {} MiB, this one takes {} MiB",
+        (by_page.len() * PAGE) >> 20,
+        (least * PAGE as u64) >> 20,
+        (most * PAGE as u64).div_ceil(1 << 20),
+        held >> 20,
+    );
     let places = ones
         .iter()
         .enumerate()
