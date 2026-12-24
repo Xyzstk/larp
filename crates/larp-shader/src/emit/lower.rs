@@ -6384,6 +6384,26 @@ pub fn group_sync_reached_only() -> bool {
     *ON.get_or_init(|| larp_core::switch::asked("LARP_GROUP_SYNC").unwrap_or(false))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`short_lane_mask`], whatever the variable says.
+    pub(super) static TEST_SHORT_LANE_MASK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_SHORT_LANE_MASK=1`: `v_mbcnt_hi` takes the mask of the lanes below as one shift and one
+/// choice where the lane is sure to be below 64: `lane >= 32 ? (1 << (lane & 31)) - 1 : 0`. The
+/// usual form chooses twice (how many of the high half are below, and all ones from 32 on). Both
+/// give the same number for every lane. For a driver whose compiler gets the usual one wrong,
+/// which is reported for one and not confirmed; so off by default.
+fn short_lane_mask() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SHORT_LANE_MASK.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SHORT_LANE_MASK").unwrap_or(false))
+}
+
 /// The blocks whose `s_barrier` a thread of the group may never reach
 /// ([`group_sync_reached_only`]): those some lanes do not run, and every one in a program with a
 /// loop closed by a plain jump (a lane still in it at the iteration limit leaves the program).
@@ -19454,6 +19474,22 @@ impl<'a> Lower<'a> {
                             &[below, k32],
                         )
                     };
+                    return Ok(self.s.m.bin(c, Bin::Add, n, b));
+                }
+                if name == "v_mbcnt_hi_u32_b32"
+                    && short_lane_mask()
+                    && (self.s.m.known_u32_max(lane, 4) < 64 || self.s.wave_size.is_some_and(|w| w <= 64))
+                {
+                    let (one, k32, z) = (k(self, 1), k(self, 32), k(self, 0));
+                    let sh = m31(self, lane);
+                    let m = self.s.m.bin(c, Bin::Shl, one, sh);
+                    let m = self.s.m.bin(c, Bin::Sub, m, one);
+                    let high = self.s.m.cmp(c, pred::IUGE, lane, k32);
+                    let m = self.s.m.select(c, high, m, z);
+                    let x = self.s.m.bin(c, Bin::And, a, m);
+                    let n = self
+                        .s
+                        .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
                     return Ok(self.s.m.bin(c, Bin::Add, n, b));
                 }
                 let below = if name == "v_mbcnt_lo_u32_b32" {

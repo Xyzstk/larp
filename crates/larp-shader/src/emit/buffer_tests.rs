@@ -6342,6 +6342,64 @@ pub(super) mod gpu {
         assert_eq!(d0, d1, "nonzero-const v_max_f32 must skip -0/+0 fixup unconditionally even at bits=0");
     }
 
+    /// `LARP_SHORT_LANE_MASK=1`: every lane of a console wave of 64 counts the same set lanes
+    /// below it as without, on each device here that runs host waves of 32 or of 64 lanes (WARP
+    /// runs neither); and only a program that counts in the high half is translated differently.
+    #[test]
+    fn the_short_lane_mask_counts_the_same_lanes_for_every_lane() {
+        let lane = |vdst: u32| {
+            [0xD765_0000 | vdst, 193 | 128 << 9, 0xD766_0000 | vdst, 193 | (256 + vdst) << 9]
+        };
+        let mut body = lane(5).to_vec(); // v_mbcnt_lo/hi_u32_b32 v5, -1, ..: the lane
+        body.push(0x3600_0000 | 6 << 17 | 5 << 9 | 131); // v_and_b32 v6, 3, v5
+        body.push(0x7C00_0000 | 0xC2 << 17 | 6 << 9 | 128); // v_cmp_eq_u32 vcc, 0, v6
+        let low = [0xD765_0007, 106 | 128 << 9]; // v_mbcnt_lo_u32_b32 v7, vcc_lo, 0
+        let high = [0xD766_0007, 107 | (256 + 7) << 9]; // v_mbcnt_hi_u32_b32 v7, vcc_hi, v7
+        let store = |body: &mut Vec<u32>| {
+            body.push(0x3400_0000 | 6 << 17 | 5 << 9 | 130); // v_lshlrev_b32 v6, 2, v5
+            let [word, rest] = mubuf(0x1C, 7, 6, 8, false, 4);
+            body.extend([word | 1 << 12, rest]); // buffer_store_dword v7 at 4 + v6 (offen)
+        };
+        let mut only_low = body.clone();
+        only_low.extend(low);
+        store(&mut only_low);
+        body.extend(low);
+        body.extend(high);
+        store(&mut body);
+        let build = |body: &[u32], short: bool, wave32: bool| {
+            let was = (
+                lower::TEST_SHORT_LANE_MASK.replace(Some(short)),
+                lower::TEST_HOST_WAVE32.replace(Some(wave32)),
+            );
+            let shader = build_cs_with(body, false, [64, 1, 1], true, true);
+            lower::TEST_SHORT_LANE_MASK.set(was.0);
+            lower::TEST_HOST_WAVE32.set(was.1);
+            shader
+        };
+        for wave32 in [true, false] {
+            assert_ne!(build(&body, true, wave32).dxil, build(&body, false, wave32).dxil, "wave32 {wave32}");
+            assert_eq!(build(&only_low, true, wave32).dxil, build(&only_low, false, wave32).dxil, "wave32 {wave32}");
+        }
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // (The lanes counted are 0, 4, 8, ..; word 0 is the harness's own store.)
+        let expected: Vec<u32> = (0..64u32).map(|lane| lane.div_ceil(4)).collect();
+        super::run_on_capable_backends(device, |label, host| {
+            for (wave32, lanes) in [(true, 32), (false, 64)] {
+                if !takes_waves_of(host, lanes) {
+                    eprintln!("{label}: no waves of {lanes} lanes; skipped");
+                    continue;
+                }
+                for short in [false, true] {
+                    let words = run_words(host, &build(&body, short, wave32), [0; 4], 65)?;
+                    assert_eq!(words[1..], expected, "{label}, waves of {lanes}, short {short}");
+                }
+                eprintln!("{label}: waves of {lanes} lanes, both forms run");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn a7_mbcnt_all_ones_fast_path_eliminates_countbits() {
         // v_mbcnt_lo_u32_b32 v0, -1, 0; v_mbcnt_hi_u32_b32 v0, -1, v0
