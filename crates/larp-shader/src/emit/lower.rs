@@ -6568,6 +6568,132 @@ pub fn bvh_fences_enabled() -> bool {
         .unwrap_or_else(|| HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+static HOST_IS_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is an RX 6000 card (RDNA 2), for the one default
+/// that follows it: [`HeapIndex`].
+pub fn set_host_rdna2(on: bool) {
+    HOST_IS_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The two compute programs that read another lane's descriptor on RX 6000 cards: projected
+/// decals (first cutscene, damage to the character or a car) and indirect lighting. A scalar
+/// joined behind a branch of single lanes holds the slot in some lanes and 0 in the others,
+/// and the driver reads one of them for the whole wave: the wave then samples a slot that
+/// holds another kind of view, a page fault that removes the device. Found by larp-amd
+/// (39da78c, the first) and MrEikka's jaxe (the second).
+const HEAP_INDEX_PER_LANE: [u64; 2] = [0x3e28_ebd6_128b_d351, 0x3e7c_51f5_a390_d0f0];
+
+/// `LARP_HEAP_NONUNIFORM`: the programs whose heap indices are all marked as different in each
+/// lane (`NonUniformResourceIndex`). A short list by design: marking the indices of every
+/// program made AMD's compiler crash on an RX 7800 XT (larp-amd).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HeapIndex {
+    /// Unset: [`HEAP_INDEX_PER_LANE`] on RX 6000 cards where [`super::WINDOWS_AMD_DEFAULTS`]
+    /// says so, not under Wine.
+    ByHost,
+    Off,
+    /// [`HEAP_INDEX_PER_LANE`] on any card.
+    On,
+    /// The programs named, in order.
+    Named(Vec<u64>),
+}
+
+impl HeapIndex {
+    fn read(value: Option<&str>) -> Self {
+        let value = value.unwrap_or("").trim();
+        match larp_core::switch::on_off(value) {
+            Some(true) => return Self::On,
+            Some(false) => return Self::Off,
+            None => {}
+        }
+        let mut named: Vec<u64> = value
+            .split(',')
+            .filter_map(|h| {
+                let h = h.trim();
+                let h = h.strip_prefix("0x").unwrap_or(h);
+                (h.len() == 16).then(|| u64::from_str_radix(h, 16).ok())?
+            })
+            .collect();
+        named.sort_unstable();
+        named.dedup();
+        if named.is_empty() { Self::ByHost } else { Self::Named(named) }
+    }
+
+    /// The programs on a host where the default is on (`host`) or not.
+    fn programs(&self, host: bool) -> &[u64] {
+        match self {
+            Self::On => &HEAP_INDEX_PER_LANE,
+            Self::ByHost if host => &HEAP_INDEX_PER_LANE,
+            Self::ByHost | Self::Off => &[],
+            Self::Named(named) => named,
+        }
+    }
+}
+
+fn heap_index_programs() -> &'static [u64] {
+    static ASKED: std::sync::OnceLock<HeapIndex> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| HeapIndex::read(std::env::var("LARP_HEAP_NONUNIFORM").ok().as_deref()));
+    let rdna2 = HOST_IS_RDNA2.load(std::sync::atomic::Ordering::Relaxed);
+    asked.programs(super::WINDOWS_AMD_DEFAULTS && host_is_amd() && rdna2 && !super::on_wine())
+}
+
+/// `LARP_HEAP_NONUNIFORM` as it comes out on this host, for the translation cache's key and
+/// the log: the hashes, or nothing.
+pub fn heap_nonuniform_key() -> Option<String> {
+    let programs = heap_index_programs();
+    (!programs.is_empty()).then(|| programs.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
+}
+
+/// Whether every heap index of the program being emitted is marked as different in each lane
+/// (`LARP_HEAP_NONUNIFORM`).
+pub(super) fn heap_index_per_lane_here() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HEAP_INDEX_FOR_TEST.get() {
+        return on;
+    }
+    let programs = heap_index_programs();
+    !programs.is_empty() && programs.contains(&super::by_hash::current_hash())
+}
+
+/// The mark of a heap handle at `index` that the lowering wants marked or not (`nonuniform`).
+pub(super) fn heap_index_differs(index: V, nonuniform: bool) -> bool {
+    nonuniform || (!matches!(index, V::Const(_)) && heap_index_per_lane_here())
+}
+
+#[cfg(test)]
+thread_local! {
+    static HEAP_INDEX_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_heap_index_per_lane<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let old = HEAP_INDEX_FOR_TEST.replace(Some(on));
+    let r = f();
+    HEAP_INDEX_FOR_TEST.set(old);
+    r
+}
+
+#[cfg(test)]
+mod heap_index_tests {
+    use super::{HEAP_INDEX_PER_LANE, HeapIndex};
+
+    #[test]
+    fn heap_indices_are_marked_as_asked() {
+        let [decal, lighting] = HEAP_INDEX_PER_LANE;
+        for unset in [None, Some(""), Some("sometimes"), Some("3e28ebd6")] {
+            let read = HeapIndex::read(unset);
+            assert_eq!(read, HeapIndex::ByHost, "{unset:?}");
+            assert_eq!(read.programs(true), HEAP_INDEX_PER_LANE);
+            assert!(read.programs(false).is_empty());
+        }
+        assert!(HeapIndex::read(Some("0")).programs(true).is_empty());
+        assert_eq!(HeapIndex::read(Some("1")).programs(false), HEAP_INDEX_PER_LANE);
+        let named = HeapIndex::read(Some("0x3e7c51f5a390d0f0, 3e28ebd6128bd351"));
+        assert_eq!(named.programs(false), [decal, lighting]);
+    }
+}
+
 /// Whether pixel-shader `heap_handle` calls without `NonUniformResourceIndex`
 /// scalarize non-constant indices with `dx.op.waveReadLaneFirst.i32` before
 /// the view/sampler heap clamp: on by default on Windows AMD GPUs where
@@ -15603,6 +15729,7 @@ impl<'a> Lower<'a> {
         if sampler || !bounded {
             return self.s.heap_handle(block, index, sampler, nonuniform, props);
         }
+        let nonuniform = heap_index_differs(index, nonuniform);
         self.s.flags |= flags::RESOURCE_HEAP;
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().push((false, nonuniform)));

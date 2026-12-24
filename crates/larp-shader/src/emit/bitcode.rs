@@ -328,6 +328,12 @@ pub(crate) struct Module {
     /// Only explicitly opted-in translations may relax arithmetic and comparisons.
     /// Device probes and other generated shaders always start strict.
     pub(super) allow_fast_math: bool,
+    /// The clean-up leaves every heap handle's non-uniform mark, also on an index it finds
+    /// the same in every lane (`lower::heap_index_per_lane_here`).
+    pub(super) keep_non_uniform: bool,
+    /// The clean-up leaves the first lane's read of a value it finds the same in every lane:
+    /// ahead of a heap handle it is there for AMD's driver (`lower::heap_first_lane_enabled`).
+    pub(super) keep_first_lane: bool,
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,
     /// Cached primitive type ids, populated on first insertion so `types` order
@@ -349,6 +355,13 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// The first-lane workaround is pixel-only. An explicitly selected program, including
+    /// compute, keeps its non-uniform marks independently of that switch.
+    pub(super) fn heap_cleanup(&mut self, pixel: bool, first_lane: bool, selected: bool) {
+        self.keep_first_lane = first_lane && pixel;
+        self.keep_non_uniform = self.keep_first_lane || selected;
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

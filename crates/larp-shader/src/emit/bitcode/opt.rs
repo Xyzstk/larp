@@ -5575,7 +5575,8 @@ impl Module {
                 let Op::Call(f, args) = &self.insts[i].op else {
                     continue;
                 };
-                if let Some(x) = self.first_lane_of(V::Inst(i as u32))
+                if !self.keep_first_lane
+                    && let Some(x) = self.first_lane_of(V::Inst(i as u32))
                     && u.is_u(x, b)
                 {
                     repl[i] = Some(x);
@@ -5584,6 +5585,7 @@ impl Module {
                     && !matches!(self.int_k(per_lane), Some((_, 0)))
                 {
                     if self.int_k(per_lane) == Some((1, 1))
+                        && !self.keep_non_uniform
                         && !sized[i]
                         && u.is_u(index, b)
                         && !handle_escapes(i, index)
@@ -7368,6 +7370,53 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+
+    /// The mark of a heap handle whose index is one value for the group, after the clean-up.
+    fn mark_of_a_uniform_index(pixel: bool, first_lane: bool, selected: bool) -> bool {
+        let mut m = Module::default();
+        m.heap_cleanup(pixel, first_lane, selected);
+        let (i32t, void) = (m.int(32), m.void());
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let group_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(group_ty);
+        let group = m.function("dx.op.groupId.i32", group_ty, Some(Attr::ReadNone), false);
+        let bool_t = m.int(1);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, bool_t, bool_t]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let b = m.new_block();
+        let (k94, k0, k218) = (m.i32(94), m.i32(0), m.i32(218));
+        let (no, yes) = (m.bool(false), m.bool(true));
+        let index = m.call(b, group, vec![k94, k0]);
+        let handle = m.call(b, heap, vec![k218, index, no, yes]);
+        m.call(b, sink, vec![k0, handle]);
+        m.terminate(b, Term::Ret);
+        m.optimise(ALL);
+        let mark = m.blocks[b].body.iter().find_map(|&i| match &m.insts[i as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name.ends_with("createHandleFromHeap") => m.int_k(args[3]),
+            _ => None,
+        });
+        mark.expect("the handle stays").1 != 0
+    }
+
+    #[test]
+    fn the_clean_up_leaves_the_marks_of_a_program_that_needs_them() {
+        // An unrelated compute program still folds a provably uniform heap handle,
+        // even on a host using the first-lane workaround for its pixel shaders.
+        for first_lane in [false, true] {
+            assert!(!mark_of_a_uniform_index(false, first_lane, false));
+            assert!(mark_of_a_uniform_index(false, first_lane, true));
+        }
+        // The global pixel workaround and program-specific policy remain independent.
+        assert!(!mark_of_a_uniform_index(true, false, false));
+        assert!(mark_of_a_uniform_index(true, true, false));
+        assert!(mark_of_a_uniform_index(true, false, true));
     }
 
     /// Two equal indices, one for a handle marked non-uniform and one for a handle that is
@@ -15139,6 +15188,34 @@ impl WaveUniform<'_> {
 mod wave_uniform_fold_tests {
     use super::*;
     use crate::emit::shader::Shader;
+
+    /// Where first-lane reads are there for AMD's driver, the clean-up leaves them.
+    #[test]
+    fn a_first_lane_read_ahead_of_a_heap_handle_stays_where_the_driver_needs_it() {
+        let reads = |keep: bool| {
+            let mut s = Shader::new(true);
+            s.m.keep_first_lane = keep;
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let group = s.op(b, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[zero]);
+            let first = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[group]);
+            let handle = s.heap_handle(b, first, false, false, (4107, 0));
+            let (mask, align, undef) = (s.m.i8(1), s.m.i32(4), s.m.undef(s.t.i32));
+            let store = [handle, zero, undef, zero, undef, undef, undef, mask, align];
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &store);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(ALL);
+            let calls = s.m.blocks.iter().flat_map(|blk| &blk.body);
+            calls
+                .filter(|&&i| {
+                    matches!(&s.m.insts[i as usize].op, Op::Call(f, _)
+                        if s.m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
+                })
+                .count()
+        };
+        assert_eq!(reads(false), 0);
+        assert_eq!(reads(true), 1);
+    }
 
     #[test]
     fn folds_wave_read_lane_first_of_uniform_group_id_and_keeps_varying_thread_id() {

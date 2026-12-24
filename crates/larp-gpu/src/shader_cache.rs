@@ -101,6 +101,9 @@ struct SettingsKeyInputs<'a> {
     defer_pixel_discards: bool,
     single_return: bool,
     no_live_quads: Option<&'a str>,
+    /// The programs whose heap indices are all marked non-uniform (`LARP_HEAP_NONUNIFORM`): the
+    /// default follows the card.
+    heap_nonuniform_key: Option<&'a str>,
     /// The pixel programs whose killed lanes run on to the export (`LARP_KILLS_GO_ON`).
     kills_go_on: Option<&'a str>,
     host_float_bits: u32,
@@ -242,6 +245,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if let Some(key) = settings.no_live_quads {
         hash_tagged(hash, b"opt", b"no_live_quads", key.as_bytes());
     }
+    if let Some(key) = settings.heap_nonuniform_key {
+        hash_tagged(hash, b"opt", b"heap_nonuniform", key.as_bytes());
+    }
     if let Some(key) = settings.kills_go_on {
         hash_tagged(hash, b"opt", b"kills_go_on", key.as_bytes());
     }
@@ -332,6 +338,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
     let extra_switches =
         collect_extra_switches(larp_shader::SWITCHES, |name| std::env::var_os(name));
     let quads = larp_shader::emit::no_live_quads_key();
+    let heap_nonuniform = larp_shader::emit::heap_nonuniform_key();
     let kills = larp_shader::emit::kills_go_on_key();
     // The process's answer, not `user_data_dense()`: that one is off while a
     // console-layout translation runs (`host_shader_console_layout`), and a key
@@ -347,6 +354,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         defer_pixel_discards: larp_shader::emit::defer_pixel_discards(),
         single_return: larp_shader::emit::single_return(),
         no_live_quads: quads.as_deref(),
+        heap_nonuniform_key: heap_nonuniform.as_deref(),
         kills_go_on: kills.as_deref(),
         loop_limit,
         view_heap_limit: larp_shader::emit::view_heap_limit(),

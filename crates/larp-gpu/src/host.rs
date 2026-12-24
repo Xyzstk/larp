@@ -7570,10 +7570,12 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(ok = set.is_ok(), "host device: the runtime's background shader work is off (LARP_D3D12_BACKGROUND)");
         }
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_rdna2(is_amd && desc.is_some_and(|d| is_rx_6000(d.DeviceId)));
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                heap_nonuniform = larp_shader::emit::heap_nonuniform_key(),
                 committed_guard = larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_COMMITTED_GUARD != 0,
                 "host device: AMD GPU; the shader translator's AMD workarounds apply as listed"
             );
@@ -40019,6 +40021,23 @@ mod swap_buffer_tests {
         );
         assert_eq!(Count(3).count(), Some(3));
         assert_eq!(Unset.count(), None);
+    }
+}
+
+/// Whether the PCI device id of an AMD card is one of the discrete RX 6000 cards' (RDNA 2):
+/// Navi 21, 22 and 23, and Navi 24.
+fn is_rx_6000(device_id: u32) -> bool {
+    matches!(device_id, 0x73a0..=0x73ff | 0x7420..=0x743f)
+}
+
+#[cfg(test)]
+mod rx_6000_tests {
+    #[test]
+    fn rx_6000_cards_are_told_by_their_device_id() {
+        // RX 6800/6900 XT, 6700 XT, 6600 XT, 6500 XT.
+        assert!([0x73bf, 0x73df, 0x73ff, 0x743f].into_iter().all(super::is_rx_6000));
+        // RX 5700 XT, 7900 XTX, 7600, 9070 XT, 9060 XT, Radeon 780M.
+        assert!(![0x731f, 0x744c, 0x7480, 0x7550, 0x7590, 0x15bf].into_iter().any(super::is_rx_6000));
     }
 }
 
