@@ -116,6 +116,8 @@ struct Order {
     method: Method,
     /// The samplers in the places every run gives them ([`every_run`]).
     every_run: Vec<Words>,
+    /// The canonical name tag for this method, shared by both lookup paths.
+    tag: Vec<u8>,
     /// The order as read at the start, the title's samplers and refused
     /// ones included: a sampler in it is never listed again.
     read: Vec<Words>,
@@ -191,10 +193,63 @@ pub(crate) fn prime(device: &ID3D12Device) {
 }
 
 impl Order {
+    /// Lock only at the first sampler outside the accepted prefix. Keep
+    /// the guard until the caller has made and listed new samplers.
+    fn name_lazy<'a>(
+        &'a self,
+        stages: &[&[StaticSampler]],
+        run: u128,
+        lock: &mut Option<std::sync::MutexGuard<'a, Made>>,
+    ) -> Named {
+        let mut met = Vec::new();
+        let named = name_stages(
+            &self.tag,
+            stages.iter().map(|stage| stage.iter().map(words)),
+            run,
+            |w| {
+                let start = if lock.is_none() {
+                    if let Some(place) = self.every_run.iter().position(|m| *m == w) {
+                        return Ok::<_, std::convert::Infallible>((place, true));
+                    }
+                    self.every_run.len()
+                } else {
+                    0
+                };
+                let made = lock.get_or_insert_with(|| self.made.lock().unwrap_or_else(|e| e.into_inner()));
+                let place = made.samplers[start..]
+                    .iter()
+                    .position(|m| *m == w)
+                    .map(|p| start + p)
+                    .unwrap_or_else(|| {
+                        made.samplers.push(w);
+                        met.push(w);
+                        made.samplers.len() - 1
+                    });
+                Ok((place, self.every_run.get(place) == Some(&w)))
+            },
+        );
+        let named = match named {
+            Ok(named) => named,
+            Err(never) => match never {},
+        };
+        Named { met, ..named }
+    }
+
     /// [`name_places`] for `stages` by this run's order, with `made` the
     /// samplers made, by place.
+    #[cfg(test)]
     fn name(&self, made: &mut Vec<Words>, stages: &[Vec<Words>], run: u128) -> Named {
-        name_places(&tag(self.method), &self.every_run, made, stages, run)
+        name_places(&self.tag, &self.every_run, made, stages, run)
+    }
+
+    /// The kept order is an immutable prefix of `made.samplers`: initialized
+    /// after the driver's priming calls, and thereafter only the suffix grows.
+    /// A pipeline using only that prefix cannot give the driver new samplers,
+    /// needs no list update and has no run-specific name bytes. On any miss
+    /// leave the whole pipeline to the existing serialized path.
+    #[cfg(test)]
+    fn known(&self, stages: &[&[StaticSampler]]) -> Option<Vec<u8>> {
+        known_places(&self.tag, &self.every_run, stages)
     }
 }
 
@@ -243,6 +298,7 @@ fn order(method: Method, keep: Kept, read: Vec<Words>, mut made: Made) -> Order 
     Order {
         method,
         identity: identity_of(&keep.every_run),
+        tag: tag(method),
         every_run: keep.every_run,
         read,
         listing: keep.listing,
@@ -374,15 +430,13 @@ pub(crate) fn places(device: &ID3D12Device, stages: &[&[StaticSampler]]) -> Plac
     let Some(order) = ORDER.get().filter(|_| stages.iter().any(|s| !s.is_empty())) else {
         return Places(Vec::new());
     };
-    let stages: Vec<Vec<Words>> = stages
-        .iter()
-        .map(|s| s.iter().map(words).collect())
-        .collect();
-    // Held while the met ones are made and listed: a sampler's index in
-    // `made` is the place the driver gives it, and the list has one writer
-    // in this process.
-    let mut made = order.made.lock().unwrap_or_else(|e| e.into_inner());
-    let named = order.name(&mut made.samplers, &stages, run());
+    // Name known samplers without the mutable suffix; on the first miss
+    // acquire its lock and continue, without encoding the prefix again.
+    let mut locked = None;
+    let named = order.name_lazy(stages, run(), &mut locked);
+    let Some(mut made) = locked else {
+        return Places(named.bytes);
+    };
     let mut accepted = Vec::new();
     for w in &named.met {
         match made.make(device, w, order.method) {
@@ -436,7 +490,7 @@ fn unlisted(accepted: &[Words], read: &[Words]) -> Vec<Words> {
 /// under names no longer asked for.
 const GENERATION: u32 = 1;
 
-/// The tag before each stage's places ([`name_places`]). On native Windows
+/// The tag before each stage's places ([`name_stages`]). On native Windows
 /// it holds the [`GENERATION`], so blobs written before it are passed over
 /// once; under Wine the places are new with the order, so there is nothing
 /// to pass over.
@@ -448,7 +502,7 @@ fn tag(method: Method) -> Vec<u8> {
     tag
 }
 
-/// What [`name_places`] gives.
+/// What [`name_stages`] gives.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Named {
     /// The name's bytes.
@@ -463,6 +517,7 @@ struct Named {
 /// [`places`]' name for `stages`: per stage with samplers `tag` ([`tag`]),
 /// then each sampler's place in `made` (the samplers made, by place), and
 /// `run` after a place [`every_run`]'s order does not give it.
+#[cfg(test)]
 fn name_places(
     tag: &[u8],
     every_run: &[Words],
@@ -470,23 +525,79 @@ fn name_places(
     stages: &[Vec<Words>],
     run: u128,
 ) -> Named {
-    let mut named = Named::default();
-    for stage in stages.iter().filter(|s| !s.is_empty()) {
-        named.bytes.extend(tag);
-        for w in stage {
-            let place = made.iter().position(|m| m == w).unwrap_or_else(|| {
-                made.push(*w);
-                named.met.push(*w);
+    let mut met = Vec::new();
+    let result = name_stages(
+        tag,
+        stages.iter().map(|stage| stage.iter().copied()),
+        run,
+        |w| {
+            let place = made.iter().position(|m| *m == w).unwrap_or_else(|| {
+                made.push(w);
+                met.push(w);
                 made.len() - 1
             });
+            Ok::<_, std::convert::Infallible>((place, every_run.get(place) == Some(&w)))
+        },
+    );
+    let named = match result {
+        Ok(named) => named,
+        Err(never) => match never {},
+    };
+    Named { met, ..named }
+}
+
+/// Resolve only places the driver was already given successfully. The
+/// complete mutable naming operation is still required on the first miss;
+/// no new sampler or run-specific marker has been published by then.
+#[cfg(test)]
+fn known_places(tag: &[u8], every_run: &[Words], stages: &[&[StaticSampler]]) -> Option<Vec<u8>> {
+    let named = name_stages(
+        tag,
+        stages.iter().map(|stage| stage.iter().map(words)),
+        0,
+        |w| {
+            every_run
+                .iter()
+                .position(|m| *m == w)
+                .map(|place| (place, true))
+                .ok_or(())
+        },
+    )
+    .ok()?;
+    Some(named.bytes)
+}
+
+/// One encoding for both paths: the tag before each nonempty stage, then
+/// positions in stage order, followed by the run token for unstable
+/// positions. The resolver returns the index and whether it is stable.
+/// A failed resolver discards the partial name.
+fn name_stages<S, I, E>(
+    tag: &[u8],
+    stages: S,
+    run: u128,
+    mut resolve: impl FnMut(Words) -> Result<(usize, bool), E>,
+) -> Result<Named, E>
+where
+    S: IntoIterator<Item = I>,
+    I: IntoIterator<Item = Words>,
+{
+    let mut named = Named::default();
+    for stage in stages {
+        let mut first = true;
+        for w in stage {
+            let (place, stable) = resolve(w)?;
+            if first {
+                named.bytes.extend(tag);
+                first = false;
+            }
             named.bytes.extend((place as u32).to_le_bytes());
-            if every_run.get(place) != Some(w) {
+            if !stable {
                 named.bytes.extend(run.to_le_bytes());
                 named.run_own = true;
             }
         }
     }
-    named
+    Ok(named)
 }
 
 thread_local! {
@@ -848,6 +959,275 @@ mod tests {
             }
         }
         name
+    }
+
+    #[test]
+    fn known_prefix_preserves_stage_bytes_and_rejects_all_unkept_places() {
+        let read = every_run(&[other(1), other(2)]);
+        for method in [Method::RootSignature, Method::Pipeline] {
+            let tag = tag(method);
+            for kept in 0..=read.len() {
+                let prefix = &read[..kept];
+                for at in 0..read.len() {
+                    let stage = [sampler(&read[at]), sampler(&read[0]), sampler(&read[at])];
+                    let stages: [&[StaticSampler]; 3] = [&[], &stage, &stage[..1]];
+                    let known = known_places(&tag, prefix, &stages);
+                    let words: Vec<Vec<Words>> = stages
+                        .iter()
+                        .map(|stage| stage.iter().map(super::words).collect())
+                        .collect();
+                    // A dynamic suffix may contain a formerly refused or new
+                    // sampler. It still cannot enter the immutable fast path.
+                    let mut made = read.clone();
+                    let before = made.clone();
+                    let old = name_places(&tag, prefix, &mut made, &words, RUN);
+                    if at < kept {
+                        assert_eq!(
+                            known,
+                            Some(
+                                [
+                                    tagged(
+                                        &tag,
+                                        &[(at as u32, false), (0, false), (at as u32, false)]
+                                    ),
+                                    tagged(&tag, &[(at as u32, false)]),
+                                ]
+                                .concat()
+                            )
+                        );
+                        assert_eq!(known, Some(old.bytes));
+                        assert!(!old.run_own && old.met.is_empty());
+                    } else {
+                        assert!(known.is_none());
+                        assert!(old.run_own);
+                        assert!(
+                            old.met.is_empty(),
+                            "already-made suffix still owns its name"
+                        );
+                    }
+                    assert_eq!(made, before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_naming_matches_serialized_reference() {
+        let mut negative_zero = other(1);
+        negative_zero[4] = 0x8000_0000;
+        let mut nan = other(2);
+        nan[9] = 0x7fc0_1234;
+        let read = every_run(&[negative_zero, nan]);
+        for method in [Method::RootSignature, Method::Pipeline] {
+            for kept in 0..=read.len() {
+                let order = order(method, whole(method, &read[..kept]), read.clone(), Made {
+                    samplers: Vec::new(), _roots: Vec::new(), _pipelines: Vec::new(),
+                });
+                let mut reference = read[..kept].to_vec();
+                for at in 0..read.len() {
+                    let stage = [sampler(&read[at]), sampler(&read[0]), sampler(&negative_zero), sampler(&nan), sampler(&read[at])];
+                    let refs: [&[StaticSampler]; 3] = [&[], &stage, &stage[..1]];
+                    let words: Vec<Vec<Words>> = refs.iter().map(|s| s.iter().map(super::words).collect()).collect();
+                    let expected = name_places(&order.tag, &order.every_run, &mut reference, &words, RUN);
+                    let mut guard = None;
+                    let actual = order.name_lazy(&refs, RUN, &mut guard);
+                    assert_eq!(actual, expected);
+                    assert_eq!(guard.is_some(), expected.run_own);
+                    drop(guard);
+                    assert_eq!(order.made.lock().unwrap().samplers, reference);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn known_places_compare_exact_sampler_float_bits() {
+        let mut negative_zero = other(1);
+        negative_zero[4] = 0x8000_0000;
+        let mut positive_zero = negative_zero;
+        positive_zero[4] = 0;
+        let mut nan = other(2);
+        nan[9] = 0x7fc0_1234;
+        let mut other_nan = nan;
+        other_nan[9] ^= 1;
+        let prefix = [negative_zero, nan];
+        let good = [sampler(&negative_zero), sampler(&nan)];
+        assert_eq!(
+            known_places(TAG, &prefix, &[&good]),
+            Some(expected(&[(0, false), (1, false)]))
+        );
+        let other_zero = [sampler(&positive_zero)];
+        let other_nan = [sampler(&other_nan)];
+        assert!(known_places(TAG, &prefix, &[&other_zero]).is_none());
+        assert!(known_places(TAG, &prefix, &[&good, &other_nan]).is_none());
+    }
+
+    #[test]
+    fn known_places_do_not_wait_for_mutable_suffix_or_clear_run_own() {
+        use std::{sync::mpsc, time::Duration};
+        let read = every_run(&[]);
+        let order = order(
+            Method::RootSignature,
+            whole(Method::RootSignature, &read),
+            read.clone(),
+            Made {
+                samplers: Vec::new(),
+                _roots: Vec::new(),
+                _pipelines: Vec::new(),
+            },
+        );
+        let stage = [sampler(&read[2]), sampler(&read[0])];
+        let stages: [&[StaticSampler]; 1] = [&stage];
+        let order_ref = &order;
+        let result = std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let _made = order.made.lock().unwrap();
+            scope.spawn(move || {
+                RUN_OWN.set(true);
+                let mut guard = None;
+                let named = order_ref.name_lazy(&stages, RUN, &mut guard);
+                assert!(guard.is_none());
+                let _ = tx.send((Some(named.bytes), take_run_own()));
+            });
+            // A broken implementation that takes the made mutex cannot
+            // signal while the guard is held. Release before scope joins.
+            rx.recv_timeout(Duration::from_secs(10))
+        })
+        .expect("known places must not wait for mutable sampler suffix");
+        assert_eq!(
+            result,
+            (
+                Some(tagged(
+                    &tag(Method::RootSignature),
+                    &[(2, false), (0, false)]
+                )),
+                true
+            )
+        );
+    }
+
+    /// Run on an idle Windows device with:
+    /// `cargo test -p larp-gpu --release known_places_metadata_benchmark -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "component timing; run separately on an idle device"]
+    fn known_places_metadata_benchmark() {
+        use std::{hint::black_box, sync::Barrier, time::Instant};
+        const CALLS: usize = 1024;
+        let read = every_run(&[]);
+        for count in [1, 8, 24] {
+            for (miss, early_miss) in [(0, false), (25, false), (50, false), (100, false), (25, true), (50, true), (100, true)] {
+                let order = order(
+                    Method::RootSignature,
+                    whole(Method::RootSignature, &read),
+                    read.clone(),
+                    Made {
+                        samplers: Vec::new(),
+                        _roots: Vec::new(),
+                        _pipelines: Vec::new(),
+                    },
+                );
+                let unknown = other(99);
+                // Model an already-made, run-local suffix. No driver call.
+                order.made.lock().unwrap().samplers.push(unknown);
+                let mut stage: Vec<_> = (0..count).map(|i| sampler(&read[i])).collect();
+                let known = stage.clone();
+                stage.push(sampler(&unknown));
+                let mut early = known.clone();
+                early.insert(0, sampler(&unknown));
+                let hit_refs: [&[StaticSampler]; 2] = [&known, &known[..1]];
+                let miss_refs: [&[StaticSampler]; 2] = [&stage, &stage[..1]];
+                let early_refs: [&[StaticSampler]; 2] = [&early, &early[..1]];
+                let old = |refs: &[&[StaticSampler]]| {
+                    let stages: Vec<Vec<Words>> = refs
+                        .iter()
+                        .map(|s| s.iter().map(super::words).collect())
+                        .collect();
+                    let mut made = order.made.lock().unwrap();
+                    name_places(
+                        &tag(order.method),
+                        &order.every_run,
+                        &mut made.samplers,
+                        &stages,
+                        RUN,
+                    )
+                    .bytes
+                };
+                let new = |refs: &[&[StaticSampler]]| {
+                    order.known(refs).unwrap_or_else(|| {
+                        let stages: Vec<Vec<Words>> = refs
+                            .iter()
+                            .map(|s| s.iter().map(super::words).collect())
+                            .collect();
+                        let mut made = order.made.lock().unwrap();
+                        order.name(&mut made.samplers, &stages, RUN).bytes
+                    })
+                };
+                let lazy = |refs: &[&[StaticSampler]]| {
+                    let mut lock = None;
+                    order.name_lazy(refs, RUN, &mut lock).bytes
+                };
+                for refs in [&hit_refs, &miss_refs, &early_refs] {
+                    assert_eq!(old(refs), new(refs));
+                    assert_eq!(old(refs), lazy(refs));
+                }
+                for workers in [1, 4] {
+                    let measure = |candidate: u8| {
+                        let old = &old;
+                        let new = &new;
+                        let lazy = &lazy;
+                        // Outside the scope: its threads borrow them until they are joined.
+                        let ready = Barrier::new(workers + 1);
+                        let start = Barrier::new(workers + 1);
+                        let done = Barrier::new(workers + 1);
+                        std::thread::scope(|scope| {
+                            for worker in 0..workers {
+                                let (ready, start, done) = (&ready, &start, &done);
+                                scope.spawn(move || {
+                                    ready.wait();
+                                    start.wait();
+                                    for i in 0..CALLS {
+                                        let refs = if (i * 73 + worker * 17) % 100 < miss {
+                                            if early_miss { &early_refs } else { &miss_refs }
+                                        } else { &hit_refs };
+                                        black_box(match candidate { 0 => old(refs), 1 => new(refs), _ => lazy(refs) });
+                                    }
+                                    done.wait();
+                                });
+                            }
+                            ready.wait();
+                            let before = Instant::now();
+                            start.wait();
+                            done.wait();
+                            before.elapsed().as_nanos() / (workers * CALLS) as u128
+                        })
+                    };
+                    let _ = measure(0);
+                    let _ = measure(1);
+                    let _ = measure(2);
+                    let mut a = [0; 7];
+                    let mut b = [0; 7];
+                    let mut c = [0; 7];
+                    for pair in 0..7 {
+                        if pair % 2 == 0 {
+                            a[pair] = measure(0);
+                            b[pair] = measure(1);
+                            c[pair] = measure(2);
+                        } else {
+                            c[pair] = measure(2);
+                            b[pair] = measure(1);
+                            a[pair] = measure(0);
+                        }
+                    }
+                    a.sort_unstable();
+                    b.sort_unstable();
+                    c.sort_unstable();
+                    println!(
+                        "samplers={count}, miss_pct={miss}, early_miss={early_miss}, workers={workers}, calls={CALLS}, old={} ns/call, new={} ns/call, lazy={} ns/call",
+                        a[3], b[3], c[3]
+                    );
+                }
+            }
+        }
     }
 
     /// Only native Windows names take the [`GENERATION`]; under Wine the
