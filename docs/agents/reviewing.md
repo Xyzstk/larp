@@ -15,7 +15,7 @@ A PR can be useful without being ready. Keep that distinction explicit.
 Every finding must identify the changed code, the triggering input/state, the actual or credible consequence, and a concrete repair where possible.
 
 - **blocker:** a reachable path causes data loss/corruption, a crash, a security problem, a broken hard invariant, or another serious regression. Must be fixed before merge.
-- **should:** a reachable, material correctness, compatibility, reliability or performance defect, or a required risk-specific check that the author can reasonably complete. Fix before merge.
+- **should:** a reachable, material correctness, compatibility, reliability or performance defect, or a missing risk-specific check. Add the fix or the check to the PR yourself where you can; otherwise describe it once. It does not hold the PR, except where the missing check is what shows that a reachable path is safe; then it is a blocker.
 - **nit:** harmless style, wording or optional improvement. Non-blocking.
 - **follow-up:** useful but non-essential improvement, latent issue, or work outside this PR. Never hold the PR.
 
@@ -23,11 +23,24 @@ Cosmetic documentation nits (typos, grammar, formatting, style or minor wording 
 
 A rule citation without a concrete reason is not enough. Do not speculate about code you did not inspect. Findings must concern this PR's changes; pre-existing problems belong in a separate, clearly labelled note.
 
-## 3. Choose the right outcome
+## 3. Work on the PR together
+A review that only lists demands costs the author a round for each of them. Whoever finds a problem and can repair it, repairs it in the PR.
+
+- **Add the fix to the PR's branch** as a commit of your own on top of the author's. Fast-forward only: never force-push, rebase, squash or rewrite someone else's commits, and re-fetch the head just before you push.
+- **Test what you add** as you would in your own PR, and say in one short comment what you added, why, and what you ran.
+- **Keep to the PR's purpose.** A different design, or a larger change than the PR itself, is a question to the author or a PR of its own.
+- **The author has the last word.** They may change or revert your commit. If they ask you not to push to their branch, offer the commit on a branch of yours.
+- **Where this applies:** a branch in this repository is open to such commits unless its author says otherwise in the PR. On a fork, only if the author allows edits by maintainers.
+- **If you cannot push there** (a fork without maintainer edits, no write access, or the author does not want it), put the commit on a branch and link it, or use a GitHub suggestion.
+- **Say everything in one round.** After that, look only at what is new. Do not come back with further demands about code you have already read, except for a blocker.
+- **Approval:** the ruleset does not count the approval of whoever pushed last, so ask another Code Owner once you have pushed.
+- **Credit:** both are authors. Keep the author's commits, and keep `Co-authored-by` lines of people in the squash message.
+
+### Choose the right outcome
 - **`APPROVE`:** the change is useful, safe, and fully reviewed for its risk; do not wait for pending CI to finish before approving. Nits and follow-ups may remain.
 - **CI is an independent merge gate:** every required CI check must pass before merge. Pending or failing CI blocks merge even when the PR is approved; request changes only when a failure reveals an actionable code defect or missing author work.
 - **`Windows Build & Tests` is skipped on a pull request to `main`:** GitHub shows a skipped check as passed, but it means "not tested on Windows yet". The merge queue runs it on the exact commit that `main` moves to, and a failure there keeps the PR out. A skipped check is no reason to request changes. If a change can behave differently on Windows than under Wine (window and input code, file locks and paths, drivers, `cfg(windows)` code, build scripts), add the label `test on Windows`: it runs the same tests on the PR as `Windows Tests (on request)`, and again after each push while the label is there. Apply it only to trusted PRs because it executes PR code on the self-hosted Windows runner.
-- **`REQUEST-CHANGES`:** the change is useful or potentially useful, but contains fixable defects or author-actionable missing evidence. Give a short, ordered repair list. Keep the PR open.
+- **`REQUEST-CHANGES`:** only for a **blocker** that you cannot repair in the PR yourself. Name the reachable failure and the repair. Missing measurements, hardware runs or optional tests are no reason for it. Withdraw it as soon as the blocker is gone. Keep the PR open.
 - **`COMMENT`:** no code change is currently required from the author, but a non-blocking concern or an external validation/maintainer decision remains. State exactly what remains unverified. Do not use this to disguise a blocking defect.
 - **`PARK` (label `parked`):** use only when progress is temporarily blocked by an external dependency, unavailable hardware, an upstream decision, or a superseding stack. Keep the PR open; record the reason, owner if known, and the condition for resuming. Do not close a useful PR just to park it.
 - **`DECLINE`:** reserve for a demonstrably harmful or malicious change, or a hard-invariant violation that cannot reasonably be repaired in the proposed PR. Explain the concrete harm and close it. Do not use for missing polish, incomplete but repairable work, absent optional tests, or lack of an issue link.
@@ -101,7 +114,7 @@ A new `COMMENT` review does **not** clear an earlier `CHANGES_REQUESTED` review 
 - **Someone with triage access or higher:** synchronize labels. Other contributors should request the label transition rather than attempt it or claim it occurred.
 
 ### Distinguish the remaining gate
-Use `REQUEST-CHANGES` (`CHANGES_REQUESTED` on GitHub) for unresolved author-actionable findings, including evidence the author must supply. Use `COMMENT`, not `APPROVE`, for maintainer-policy or external hardware/soak holds with no outstanding author action. Name that remaining gate explicitly.
+Use `REQUEST-CHANGES` (`CHANGES_REQUESTED` on GitHub) only for an unresolved blocker, as in section 3. Use `COMMENT`, not `APPROVE`, for maintainer-policy or external hardware/soak holds with no outstanding author action. Name that remaining gate explicitly.
 
 ### Hand off a pending re-review
 

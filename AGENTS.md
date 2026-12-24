@@ -35,10 +35,11 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - A linked issue is useful context, not a universal admission requirement. Do not reject a clear, reproducible fix only because no issue exists.
 - State the purpose, user/project benefit, risk, relevant evidence and anything not verified.
 - Apply verification requirements according to the change's risk and claims; do not require unrelated checks or boilerplate.
+- Ship an improvement switched on, with an off switch where it is risky; players do not know our variables (`docs/agents/pull-requests.md`).
 
 ## 4. Reviewing Pull Requests (Humans & Review Agents)
 - The review's primary purpose is to prevent harmful, unsafe, incompatible or demonstrably incorrect changes from entering `main`; it is not a search for reasons to reject imperfect work.
-- A useful, in-scope PR with fixable defects gets `REQUEST-CHANGES`, a concrete repair plan and remains open. Do not close it merely because it needs work.
+- **Fix it, do not ask for it:** when you find a defect you can repair, add the repair to the PR as a co-author (`docs/agents/reviewing.md` section 3). `REQUEST-CHANGES` is only for a blocker you cannot repair yourself. Do not close a useful PR merely because it needs work.
 - Missing optional evidence or an external dependency is not grounds for `DECLINE`. Use `COMMENT` or the `parked` label as appropriate; keep the PR available for completion.
 - Reserve `DECLINE` for demonstrably harmful or malicious changes, or hard-invariant violations that cannot reasonably be repaired in the proposed PR. Close exact duplicates as duplicates and harmless out-of-scope submissions as `not planned`, not as harmful work.
 - Optional improvements and harmless style preferences are non-blocking. Re-review the delta after fixes.
