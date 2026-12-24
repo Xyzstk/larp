@@ -217,10 +217,20 @@ jobs:
   # a PR on Windows before that, give it the label `test on Windows`
   # (windows-on-request.yml). Other base branches have no merge queue: their
   # pull requests are still tested here.
-  windows-build-test:
-    name: Windows Build & Tests
+  #
+  # Two parts on two runners at a time, about as long as each other: the merge
+  # queue waits for the longer one and not for both. `windows-build-test`
+  # below is the required check, and it is green only when both parts are.
+  windows-parts:
+    name: "Windows part: ${{ matrix.part }}"
     needs: hygiene
     if: github.event_name != 'pull_request' || github.base_ref != 'main'
+    strategy:
+      # A part that fails stops the other one, which frees its runner.
+      fail-fast: true
+      matrix:
+        # A push to main has no tests (see below).
+        part: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["diagnostics and release"]' || '["tests", "diagnostics and release"]') }}
     runs-on: [self-hosted, "${{ github.event_name == 'merge_group' && 'larp-win-mq' || 'larp-win' }}"]
     # A cold build on a busy runner has taken 45 minutes; 60 leaves room and
     # still stops a hung job well inside the merge queue's own timeout.
@@ -312,31 +322,48 @@ jobs:
           echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
 
       - name: Run workspace unit tests (includes PSO blob scoping regression)
-        if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
+        if: matrix.part == 'tests' && steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
         run: cargo test --locked --workspace
 
       - name: Check diagnostics feature build
-        if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
+        if: matrix.part == 'diagnostics and release' && steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
         run: cargo check --locked --workspace --features diagnostics --tests
 
       - name: Run shader tests with diagnostics
-        if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
+        if: matrix.part == 'diagnostics and release' && steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
         run: cargo test --locked -p larp-shader --features diagnostics
 
       - name: Build release binary
-        if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.release == 'true'
+        if: matrix.part == 'diagnostics and release' && steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.release == 'true'
         run: cargo build --locked --release -p larp
 
       # Pushes and runs started by hand only: both need write access to the
       # repository, so no pull request from outside gets a binary built here.
       - name: Upload the release binary (7-day artifact)
-        if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.upload == 'true'
+        if: matrix.part == 'diagnostics and release' && steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.upload == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.filter.outputs.artifact }}
           path: ${{ env.CARGO_TARGET_DIR }}/release/larp.exe
           retention-days: 7
           if-no-files-found: error
+
+  # The required check: it stands for both parts above. `always()`, because a
+  # job that is skipped counts as passed: when a part failed, was cancelled or
+  # never ran, this one has to run and fail.
+  windows-build-test:
+    name: Windows Build & Tests
+    needs: windows-parts
+    if: always() && (github.event_name != 'pull_request' || github.base_ref != 'main')
+    runs-on: [self-hosted, larp-linux-fast]
+    timeout-minutes: 5
+    steps:
+      - name: Both parts passed
+        env:
+          RESULT: ${{ needs.windows-parts.result }}
+        run: |
+          echo "Windows parts: $RESULT"
+          [ "$RESULT" = success ]
 
   # The launcher (apps/launcher) is a package of its own, outside the workspace,
   # so the jobs above never build it, and a change only under apps/launcher/
