@@ -23,6 +23,8 @@ pub(super) enum Store {
     InvertY,
     WheelInvert,
     VehicleAutoCenter,
+    /// The analog trigger keys (F11), for this run only.
+    AnalogTriggers,
 }
 
 /// A row backed by the menu file or the live controls store.
@@ -55,6 +57,7 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "invert_y", store: Store::InvertY, values: OFF_ON, first: None },
     Start { key: "wheel_invert", store: Store::WheelInvert, values: OFF_ON, first: None },
+    Start { key: "analog_triggers", store: Store::AnalogTriggers, values: OFF_ON, first: None },
     Start {
         key: "controls",
         store: Store::Menu,
@@ -247,7 +250,7 @@ pub(super) fn name(text: &'static str) -> &'static str {
 pub(super) fn live_now(o: &Start) -> bool {
     match o.store {
         Store::VehicleAutoCenter => crate::vehicle::auto_center_hook_active(),
-        Store::Sensitivity | Store::InvertY | Store::WheelInvert => true,
+        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::AnalogTriggers => true,
         Store::Menu => matches!(
             o.key,
             "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
@@ -326,6 +329,7 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         }
         Store::InvertY => usize::from(mouse::look_invert_y()),
         Store::WheelInvert => usize::from(mouse::wheel_invert()),
+        Store::AnalogTriggers => usize::from(mouse::analog_triggers()),
         Store::VehicleAutoCenter => {
             let value = mouse::vehicle_auto_center_mode().ini_value();
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
@@ -490,6 +494,12 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
         return;
     }
+    if o.store == Store::AnalogTriggers {
+        // At once and not kept: they are off at every start.
+        mouse::set_analog_triggers(value == "1");
+        println!("settings       menu: analog_triggers -> {}", name(o.values[to].1));
+        return;
+    }
     let saved = match o.store {
         Store::Sensitivity => Some(mouse::set_sensitivity(value.parse().expect("numeric sensitivity choice"))),
         Store::InvertY => Some(mouse::set_invert_y(value == "1")),
@@ -497,7 +507,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::VehicleAutoCenter => Some(mouse::set_vehicle_auto_center_mode(
             mouse::AutoCenterMode::parse(value).expect("vehicle auto-center choice"),
         )),
-        Store::Menu => None,
+        Store::AnalogTriggers | Store::Menu => None,
     };
     if let Some(result) = saved {
         match result {

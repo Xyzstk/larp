@@ -93,7 +93,7 @@ When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the 
 Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. With both held, the mouse moves only the stick whose key was pressed last and the other stays where it was left, so two-stick puzzles such as hotwiring are set one stick at a time. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
 
 ### Analog Trigger Keys (`F11`)
-A key presses a trigger all the way, but some minigames want a trigger held part of the way: the safe drill wants both triggers held at different pressures. **`F11`** turns the analog trigger keys on (a system sound plays, and a different one when they are turned off). While they are on:
+A key presses a trigger all the way, but some minigames want a trigger held part of the way: the safe drill wants both triggers held at different pressures. **`F11`** turns the analog trigger keys on; a note on the screen and a system sound say whether they are on or off. **F10 → Controls → Analog trigger keys (F11)** does the same. While they are on:
 - the **move right / move left** keys (`D` / `A` by default) raise and lower the **left trigger**, and the **D-pad up / down** keys (`Up` / `Down`, also `1` / `2`) raise and lower the **right trigger**;
 - a trigger stays where it is when no key is held;
 - those keys no longer move the left stick or press the D-pad, and the mouse buttons press no trigger.

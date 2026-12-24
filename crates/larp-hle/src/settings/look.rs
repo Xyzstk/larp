@@ -100,7 +100,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.controls",
         &[
-            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert", "+analog_triggers"]),
             ("look.section.camera",
                 &["first_person_on_foot", "first_person_vehicle", "+vehicle_auto_center"],
             ),

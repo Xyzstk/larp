@@ -459,7 +459,22 @@ fn apply_analog_trigger_override(
     *right_trigger = right;
 }
 
-/// `F11`: the analog trigger keys on or off; both levels start again from zero.
+/// Whether the analog trigger keys are on.
+pub(crate) fn analog_triggers() -> bool {
+    ANALOG_TRIGGERS.load(Ordering::Relaxed)
+}
+
+/// The analog trigger keys turned on or off from F10, for this run. Both
+/// levels start again from zero, as with `F11`.
+pub(crate) fn set_analog_triggers(on: bool) {
+    let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    if analog_triggers() != on {
+        toggle_analog_trigger_state(&mut s, &ANALOG_TRIGGERS);
+    }
+}
+
+/// `F11`: the analog trigger keys on or off; both levels start again from
+/// zero. A note on the screen and a sound say which.
 fn toggle_analog_triggers() -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
@@ -467,7 +482,12 @@ fn toggle_analog_triggers() -> bool {
         let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
         toggle_analog_trigger_state(&mut s, &ANALOG_TRIGGERS)
     };
-    // A sound tells on from off: nothing on screen does.
+    use larp_core::i18n::text;
+    larp_gpu::overlay::note(
+        text("look.start.analog_triggers.label"),
+        text(if on { "menu.choice.on" } else { "menu.choice.off" }),
+        on.then(|| text("overlay.analog_triggers.keys")),
+    );
     // SAFETY: plays a system sound asynchronously; no pointers.
     unsafe {
         MessageBeep(if on { MB_ICONASTERISK } else { MB_OK });
@@ -6801,6 +6821,29 @@ mod tests {
         seed_levels();
         assert!(!handle_window_message(owner, wm::WM_DESTROY, 0, 0));
         assert_released();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f10_sets_the_analog_trigger_keys_and_starts_their_levels_again() {
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = CaptureStateReset::save_and_reset(false);
+        set_analog_triggers(false);
+        for on in [true, false] {
+            TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).left = 0.5;
+            set_analog_triggers(on);
+            assert_eq!(analog_triggers(), on);
+            assert_eq!(TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).left, 0.0);
+        }
+        // Choosing the value it has already must not let a held trigger go.
+        set_analog_triggers(true);
+        TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).left = 0.5;
+        set_analog_triggers(true);
+        assert!(analog_triggers());
+        assert_eq!(TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).left, 0.5);
+        set_analog_triggers(false);
     }
 
     #[test]

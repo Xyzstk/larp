@@ -2,7 +2,7 @@
 //! menu (`larp_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! its own, and a short note below that ([`note`]) that goes by itself.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -19,8 +19,9 @@ pub mod perf;
 mod painted;
 pub mod panels;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,15 +145,17 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and, below
+/// that, a note that goes by itself ([`note`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Note = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Note];
 
 /// A place's panel: its active visibility epoch (`0` when hidden) and the
 /// panel with its number (one more at each show, over all places).
@@ -187,7 +190,7 @@ enum Content {
     Small(painted::Small),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot::empty() }; 3];
+static SLOTS: [Slot; PLACES.len()] = [const { Slot::empty() }; PLACES.len()];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -264,6 +267,56 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// How long a note stays on the screen.
+const NOTE_FOR: Duration = Duration::from_secs(4);
+/// When the note shown goes. Taken before [`CHANGING`], and held while a note
+/// is put up or taken away, so that an old note's end never takes a new one.
+static NOTE_ENDS: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Shows for a few seconds, from the next present on, what a key just
+/// changed: its `name` and new `value`, and a line of `help` below them when
+/// there is one. A later note replaces it.
+pub fn note(name: &str, value: &str, help: Option<&str>) {
+    note_until(note_panel(name, value, help), Instant::now() + NOTE_FOR);
+}
+
+fn note_until(panel: Panel, ends: Instant) {
+    let mut at = NOTE_ENDS.lock().unwrap_or_else(|e| e.into_inner());
+    put(Place::Note, panel);
+    *at = Some(ends);
+}
+
+/// Takes the note away once its time is over at `now`. A presenter calls
+/// this, so it does not wait for a note being put up.
+fn end_note(now: Instant) {
+    let mut at = match NOTE_ENDS.try_lock() {
+        Ok(at) => at,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    if at.is_some_and(|ends| now >= ends) {
+        *at = None;
+        take_away(Place::Note);
+    }
+}
+
+fn note_panel(name: &str, value: &str, help: Option<&str>) -> Panel {
+    use larp_core::i18n::display_width;
+    let value_w = display_width(value) as u16;
+    let columns = display_width(name) as u16 + FIT_GAP + value_w;
+    let mut rows = vec![Row {
+        band: Band::Plain,
+        spans: vec![
+            Span { column: 0, text: name.into(), tone: Tone::Text },
+            Span { column: columns - value_w, text: value.into(), tone: Tone::Value },
+        ],
+    }];
+    if let Some(help) = help {
+        rows.push(Row { band: Band::Plain, spans: vec![Span { column: 0, text: help.into(), tone: Tone::Dim }] });
+    }
+    Panel { columns, rows }.fit(columns)
 }
 
 /// Whether a panel is to be drawn.
@@ -2267,6 +2320,104 @@ mod copy {
         })
     }
 
+    /// The actual rectangle recorded into this output, including a cached
+    /// panel that the worker has not replaced yet.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Rect {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    }
+
+    impl Rect {
+        fn right(self) -> u32 { self.x.saturating_add(self.width) }
+        fn bottom(self) -> u32 { self.y.saturating_add(self.height) }
+
+        fn overlaps(self, other: Self) -> bool {
+            self.x < other.right() && other.x < self.right()
+                && self.y < other.bottom() && other.y < self.bottom()
+        }
+    }
+
+    /// Keep a note centered, below the top panel that was actually drawn.
+    /// Prefer its usual height; if another panel is there, try the nearest
+    /// free vertical space. If none fits, leave the other panels intact.
+    fn note_rect(
+        (w, h): (u32, u32),
+        (width, height): (u32, u32),
+        inset: u32,
+        drawn: &[Option<Rect>; PLACES.len()],
+    ) -> Option<Rect> {
+        if w == 0 || h == 0 { return None }
+        let x = width.checked_sub(w)? / 2;
+        if x < inset { return None }
+        let max_y = height.checked_sub(h)?.checked_sub(inset)?;
+        let min_y = drawn[Place::Top as usize].map_or(inset, |r| r.bottom().saturating_add(inset));
+        if min_y > max_y { return None }
+        let preferred = (height / 8).clamp(min_y, max_y);
+        let at = |y| Rect { x, y, width: w, height: h };
+        let clear = |y: u32| {
+            y >= min_y && y <= max_y && drawn.iter().flatten().all(|&r| !at(y).overlaps(r))
+        };
+        // A free interval starts or ends at an edge of a drawn rectangle
+        // (or the output's margins). At most three panels precede the note.
+        [Some(preferred), Some(min_y), Some(max_y)].into_iter()
+            .chain(drawn.iter().flatten().flat_map(|r| [Some(r.bottom()), r.y.checked_sub(h)]))
+            .flatten()
+            .filter(|&y| clear(y))
+            .min_by_key(|&y| (y.abs_diff(preferred), y))
+            .map(at)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn note_clears_the_drawn_progress_at_normal_and_high_dpi() {
+        // Progress: min 40 columns, 2 plain rows + meter (504 x 75
+        // unscaled). Enabled English note: 64 columns, 2 rows (792 x 68).
+        // The normal and high-DPI scales are 0.75 and 1.5.
+        let cases = [
+            ((1920, 1080), 12, (378, 56), (594, 51), 135),
+            ((1280, 720), 24, (756, 113), (1188, 102), 161),
+        ];
+        for (output, inset, top, note, expected_y) in cases {
+            let mut drawn = [None; PLACES.len()];
+            let top = Rect { x: (output.0 - top.0) / 2, y: inset, width: top.0, height: top.1 };
+            drawn[Place::Top as usize] = Some(top);
+            let got = note_rect(note, output, inset, &drawn).expect("note fits");
+            assert_eq!(got.y, expected_y);
+            assert!(!got.overlaps(top));
+            assert!(got.bottom() <= output.1 - inset);
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn note_uses_the_actual_other_panels_or_stays_hidden_if_there_is_no_room() {
+        let output = (1280, 720);
+        let inset = 24;
+        let note = (1188, 102);
+        let mut drawn = [None; PLACES.len()];
+        assert_eq!(note_rect(note, output, inset, &drawn).unwrap().y, 90);
+        let top = Rect { x: 262, y: 24, width: 756, height: 113 };
+        drawn[Place::Top as usize] = Some(top);
+        // F9 covers the preferred location. There is room immediately after it.
+        let corner = Rect { x: 24, y: 130, width: 350, height: 200 };
+        drawn[Place::Corner as usize] = Some(corner);
+        let got = note_rect(note, output, inset, &drawn).unwrap();
+        assert_eq!(got.y, corner.bottom());
+        assert!(!got.overlaps(corner));
+        assert!(!got.overlaps(top));
+        // A large F10 menu leaves no clear interval. Do not cover it or the
+        // progress; the note's independent timer/slot is left alone.
+        drawn[Place::Middle as usize] = Some(Rect { x: 100, y: 200, width: 1080, height: 400 });
+        assert_eq!(note_rect(note, output, inset, &drawn), None);
+        // The real top footprint can also be taller in a short window.
+        drawn = [None; PLACES.len()];
+        drawn[Place::Top as usize] = Some(Rect { x: 262, y: 24, width: 756, height: 200 });
+        assert_eq!(note_rect(note, (1280, 300), inset, &drawn), None);
+    }
+
     /// Records into `list` the copies of the panels shown into `back` (in
     /// the copy-destination state, `width` x `height` of `format`), drawing
     /// a panel first if it changed. Returns the buffers copied from, which
@@ -2281,11 +2432,20 @@ mod copy {
         height: u32,
     ) -> Option<Vec<Held>> {
         texel(format)?;
-        let buffers: Vec<Held> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].epoch.load(std::sync::atomic::Ordering::Acquire) != 0)
-            .filter_map(|&place| record_one(host, list, back, format, width, height, place))
-            .collect();
+        super::end_note(std::time::Instant::now());
+        let mut drawn = [None; PLACES.len()];
+        let mut buffers = Vec::new();
+        // Keep the actual recorded rectangles in this same list. A panel
+        // that is hidden, unready or too large has no rectangle to avoid.
+        for place in PLACES {
+            if SLOTS[place as usize].epoch.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                continue;
+            }
+            if let Some((held, rect)) = record_one(host, list, back, format, width, height, place, &drawn) {
+                drawn[place as usize] = Some(rect);
+                buffers.push(held);
+            }
+        }
         (!buffers.is_empty()).then_some(buffers)
     }
 
@@ -2303,7 +2463,7 @@ mod copy {
                 (s > 0).then_some(())?;
                 Some((raster(panel, Look::menu(s), system_font), 0))
             }
-            Place::Corner | Place::Top => {
+            Place::Corner | Place::Top | Place::Note => {
                 let look = Look::corner(corner);
                 let (w, h) = size(panel, &look);
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -2461,7 +2621,8 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<Held> {
+        drawn: &[Option<Rect>; PLACES.len()],
+    ) -> Option<(Held, Rect)> {
         let target = Target {
             width,
             height,
@@ -2503,7 +2664,7 @@ mod copy {
                 }
                 Some(())
             },
-            |snapshot| record_drawn(host, list, back, snapshot, place),
+            |snapshot| record_drawn(host, list, back, snapshot, place, drawn),
         )
     }
 
@@ -2513,7 +2674,8 @@ mod copy {
         back: &ID3D12Resource,
         snap: Snapshot,
         place: Place,
-    ) -> Option<Held> {
+        drawn: &[Option<Rect>; PLACES.len()],
+    ) -> Option<(Held, Rect)> {
         let Output { width, height, .. } = snap.output;
         if snap.blend {
             return blended(host, list, back, snap, place);
@@ -2528,6 +2690,10 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Note => {
+                let at = note_rect((f.Width, f.Height), (width, height), inset, drawn)?;
+                (at.x, at.y)
+            },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -2545,7 +2711,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(Held(snap.slot))
+        Some((Held(snap.slot), Rect { x, y, width: f.Width, height: f.Height }))
     }
 
     /// Blends a painted picture over the middle or the selected corner.
@@ -2555,7 +2721,7 @@ mod copy {
         back: &ID3D12Resource,
         snap: Snapshot,
         place: Place,
-    ) -> Option<Held> {
+    ) -> Option<(Held, Rect)> {
         let Output { width, height, format, .. } = snap.output;
         let f = snap.footprint.Footprint;
         if f.Width > width || f.Height > height {
@@ -2568,7 +2734,7 @@ mod copy {
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), &snap.slot.resource, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| Held(snap.slot))
+            .then(|| (Held(snap.slot), Rect { x: at.0, y: at.1, width: f.Width, height: f.Height }))
     }
 
 }
@@ -2586,6 +2752,37 @@ mod tests {
 
     fn columns(row: &Row) -> Vec<u16> {
         row.spans.iter().map(|s| s.column).collect()
+    }
+
+    #[test]
+    fn a_note_goes_when_its_time_is_over_and_a_new_one_starts_again() {
+        use super::{Place, SLOTS, end_note, note_panel, note_until};
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        let showing = || SLOTS[Place::Note as usize].epoch.load(Ordering::Acquire) != 0;
+        let start = Instant::now();
+        let after = |s: u64| start + Duration::from_secs(s);
+        note_until(note_panel("Keys", "On", None), after(4));
+        end_note(after(3));
+        assert!(showing(), "still its time");
+        // A second key press at 3 s: the first note's end no longer counts.
+        note_until(note_panel("Keys", "Off", None), after(7));
+        end_note(after(4));
+        assert!(showing(), "the new note has its own time");
+        end_note(after(7));
+        assert!(!showing());
+        // Nothing is left to end, and hiding again is harmless.
+        end_note(after(8));
+        assert!(!showing());
+    }
+
+    #[test]
+    fn a_note_keeps_its_value_at_the_edge_when_the_help_is_longer() {
+        let short = super::note_panel("Keys", "On", None);
+        assert_eq!((short.columns, columns(&short.rows[0])), (8, vec![0, 6]));
+        let long = super::note_panel("Keys", "On", Some("twenty columns wide."));
+        assert_eq!((long.columns, columns(&long.rows[0])), (20, vec![0, 18]));
+        assert_eq!(columns(&long.rows[1]), vec![0]);
     }
 
     #[test]
@@ -3013,7 +3210,7 @@ mod tests {
         };
         let mut corner_pic = None;
         let mut top_pic = None;
-        for place in [super::Place::Middle, super::Place::Corner, super::Place::Top] {
+        for place in super::PLACES {
             let (ru_pic, ru_inset) = super::copy::draw_place(place, &panel, (1920, 1080), 0.75, true).expect("fits");
             let (bitmap_pic, bitmap_inset) = super::copy::draw_place(place, &panel, (1920, 1080), 0.75, false).expect("fits");
             assert_eq!(ru_inset, bitmap_inset);
