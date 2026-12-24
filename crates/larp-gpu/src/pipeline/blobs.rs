@@ -1,11 +1,23 @@
 //! Compiled host pipelines kept on disk, one cached blob each.
 //!
-//! Each host pipeline's own cache, `GetCachedBlob`, is kept in a file of
-//! its own, named by a hash of all that its host description holds
-//! ([`name`]: kind, root signature, the translated shaders' code, which
-//! changes when a translation does, and the graphics state), and handed
-//! back at creation as `D3D12_CACHED_PIPELINE_STATE`. A pipeline is
-//! written once, when it is made, and nothing written is written again.
+//! Each host pipeline's own cache, `GetCachedBlob`, is kept under a name
+//! that is a hash of all that its host description holds ([`name`]: kind,
+//! root signature, the translated shaders' code, which changes when a
+//! translation does, and the graphics state), and handed back at creation as
+//! `D3D12_CACHED_PIPELINE_STATE`. A pipeline is written when it is made, and
+//! again only when the host refuses or a check finds the stored blob damaged.
+//!
+//! By default blobs keep the ordinary loose-file format. Opt-in
+//! `LARP_PIPELINE_PACKS=1` uses append-only packs in the scoped folder
+//! ([`pack`]): data segments and index records committed in batches. Closed
+//! segments are mapped read-only; each payload is checked against its hash.
+//! Only the process holding `pack.lock` appends. A peer can write ordinary
+//! loose files for new entries. Both owner and peer repair an existing packed
+//! key using a separate atomic checksummed override, with its predecessor
+//! digest, under a bounded repair directory ([`repair`]). Readers check that
+//! override before the packed entry, including after a reopen. No production
+//! replacement appends dead records; older packs with mostly dead records may
+//! still be reset at open ([`pack::DEAD_RESET_BYTES`]).
 //!
 //! The host's pipeline library, which this replaced, is written whole at
 //! every save: 5.35 GB with the pipelines of earlier translations in it,
@@ -13,7 +25,9 @@
 //! it had compiled (two runs compiled the same 2,500 one after
 //! the other).
 //!
-//! - An entry's name is split into its first two hex digits and the rest.
+//! - Loose files, read as before and written when another process holds the
+//!   lock or a name is not 32 hex digits: an entry's name is split into its
+//!   first two hex digits and the rest.
 //!   Native Windows uses a directory for the adapter, driver and PIX mode,
 //!   or keeps blobs in process if that identity is unavailable.
 //!   Each file has a header of ours (a tag, the blob's length and a hash
@@ -34,9 +48,12 @@
 //!   worker remains available for urgent work across membership changes and
 //!   bounded background progress resumes after [`WRITER_STALL_TIMEOUT`] if disk
 //!   writes stall completely. The locks shared with creation are the map of
-//!   blobs still queued and the queue's own, each held for a lookup, an insert
-//!   or a removal and never over a disk call. What the queue holds when the
-//!   process is killed is lost and compiled again by the next run.
+//!   blobs still queued, the queue's own and the pack index's. The first two
+//!   are held for a lookup, an insert or a removal and never over a disk call;
+//!   a read through a mapped pack may page in data, which is done after the
+//!   pack index's lock is released. What the queue holds when the process is
+//!   killed, and a pack batch not yet committed, is lost and compiled again by
+//!   the next run.
 //! - The writer caches the two-digit prefix directories (at most 256 per
 //!   store root) and invalidates a cached path if file creation reports
 //!   `NotFound`. Small and medium blobs use a reusable per-writer buffer;
@@ -78,6 +95,10 @@ use larp_core::config::parse_saturating_u128;
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
+#[path = "blobs/pack.rs"]
+mod pack;
+#[path = "blobs/repair.rs"]
+mod repair;
 #[cfg(test)]
 #[path = "blobs/tests.rs"]
 pub(super) mod tests;
@@ -126,6 +147,7 @@ struct Store {
     verified: OnceLock<Mutex<Verified>>,
     // Lock order: save_lock, then verified. Only savers take save_lock.
     save_lock: Mutex<()>,
+    pack: Option<Arc<pack::PackStore>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -168,8 +190,6 @@ fn retained_cap(value: Option<&str>) -> u64 {
     mb.saturating_mul(1 << 20).min(u128::from(u64::MAX)) as u64
 }
 
-
-
 fn retained_cap_now() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
     *CAP.get_or_init(|| retained_cap(std::env::var("LARP_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
@@ -203,6 +223,23 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
 
 impl Store {
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
+        static PACKS: OnceLock<bool> = OnceLock::new();
+        let packs = *PACKS.get_or_init(|| larp_core::switch::exact_on("LARP_PIPELINE_PACKS", "1"));
+        Self::new_with_pack(root, scope, retained_cap, pack::SEGMENT_MAX_BYTES, packs)
+    }
+
+    #[cfg(test)]
+    fn new_with_segment_limit(root: &Path, scope: Scope<'_>, retained_cap: u64, segment_max_bytes: u64) -> Self {
+        Self::new_with_pack(root, scope, retained_cap, segment_max_bytes, true)
+    }
+
+    fn new_with_pack(
+        root: &Path,
+        scope: Scope<'_>,
+        retained_cap: u64,
+        segment_max_bytes: u64,
+        packs: bool,
+    ) -> Self {
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
@@ -214,10 +251,13 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
+        let pack = entries.as_ref().filter(|_| packs)
+            .map(|dir| Arc::new(pack::PackStore::open(dir.clone(), segment_max_bytes)));
         Self {
             entries,
             verified: OnceLock::new(),
             save_lock: Mutex::new(()),
+            pack,
             pending: Arc::default(),
             retained: Mutex::default(),
             retained_cap,
@@ -229,6 +269,24 @@ impl Store {
             return true;
         }
         let Some(dir) = &self.entries else { return false };
+        if let Some(pack) = &self.pack
+            && let Some(key) = pack::hex16(name)
+        {
+            // Like the ordinary verified-file gate, a damaged record must
+            // not cause warmup to skip a needed compilation. A valid scoped
+            // repair supersedes only its exact predecessor.
+            if repair::read(dir, &key, pack.record_hash(&key)).is_some() {
+                return true;
+            }
+            match pack.get(&key) {
+                pack::PackRead::Hit(_) => return true,
+                pack::PackRead::Damaged => return false,
+                pack::PackRead::Miss => {}
+            }
+            if !pack.may_have_loose(&key) {
+                return false;
+            }
+        }
         let path = path_of(dir, name);
         let Ok(meta) = path.metadata() else { return false };
         if !meta.is_file() || meta.len() <= HEADER as u64 {
@@ -811,7 +869,7 @@ fn note_created(from_blob: bool, driver: Duration) {
 #[derive(Debug)]
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(pack::BlobData),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -820,19 +878,57 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
+    if let Some(blob) = store
+        .pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+    {
+        return Found::Blob(pack::BlobData::shared(blob.clone()));
     }
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
+    if let Some(pack) = &store.pack {
+        if let Some(key) = pack::hex16(name) {
+            // The repair file is scoped and checksummed with its full key and
+            // predecessor. A peer can publish it after this process opened.
+            if let Some(repair) = repair::read(dir, &key, pack.record_hash(&key)) {
+                COUNTS.read.add(began.elapsed());
+                COUNTS.repair_hits.fetch_add(1, Relaxed);
+                return Found::Blob(pack::BlobData::owned(repair.bytes));
+            }
+            match pack.get(&key) {
+                pack::PackRead::Hit(blob) => {
+                    COUNTS.read.add(began.elapsed());
+                    return Found::Blob(blob);
+                }
+                pack::PackRead::Miss if !pack.may_have_loose(&key) => {
+                    COUNTS.read.add(began.elapsed());
+                    return Found::Absent;
+                }
+                pack::PackRead::Miss => {}
+                pack::PackRead::Damaged => {
+                    COUNTS.read.add(began.elapsed());
+                    return Found::Damaged;
+                }
+            }
+        }
+    }
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
             let whole = bytes.len() > HEADER && bytes[..HEADER] == header(&bytes[HEADER..]);
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                let mut bytes = bytes;
+                bytes.copy_within(HEADER.., 0);
+                bytes.truncate(bytes.len() - HEADER);
+                Found::Blob(pack::BlobData::owned(bytes))
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -883,6 +979,11 @@ struct Counts {
     write_failed: AtomicU64,
     write_skipped_full: AtomicU64,
     write_skipped_oversized: AtomicU64,
+    repair_hits: AtomicU64,
+    repair_written: AtomicU64,
+    repair_budget: AtomicU64,
+    repair_conflicts: AtomicU64,
+    repair_busy: AtomicU64,
     blob_failed: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
@@ -914,6 +1015,11 @@ static COUNTS: Counts = Counts {
     write_failed: AtomicU64::new(0),
     write_skipped_full: AtomicU64::new(0),
     write_skipped_oversized: AtomicU64::new(0),
+    repair_hits: AtomicU64::new(0),
+    repair_written: AtomicU64::new(0),
+    repair_budget: AtomicU64::new(0),
+    repair_conflicts: AtomicU64::new(0),
+    repair_busy: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
@@ -1134,7 +1240,14 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pack: Option<Arc<pack::PackStore>>,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -1420,6 +1533,12 @@ impl WriterQueue {
                 .compare_exchange(0, encoded, Release, Relaxed);
             return Admitted::Full;
         }
+        // Count only an admitted pack entry, before publishing it under
+        // this queue lock. A rejected producer must never end a batch:
+        // the last actual writer owns the 1 -> 0 transition and its syncs.
+        if let Job::Entry { pack: Some(pack), .. } = &job {
+            pack.note_queued();
+        }
         s.bytes = s.bytes.saturating_add(len);
         COUNTS.pending_bytes_peak.fetch_max(s.bytes, Relaxed);
         s.jobs.push_back(job);
@@ -1636,6 +1755,7 @@ impl WriterQueue {
     pub(super) fn push_mock_entry(&self, name: &str, len: usize, cap: u64) -> bool {
         let job = Job::Entry {
             dir: PathBuf::new(),
+            pack: None,
             pending: Arc::default(),
             name: name.to_owned(),
             blob: Arc::from(vec![0u8; len]),
@@ -1690,7 +1810,15 @@ impl TestBlobStore {
             .join(format!("larp-blobs-{label}-{}-{}", std::process::id(), SEQ.fetch_add(1, Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::new(&dir, Scope::Wine { pix: false, vkd3d: None }, 0);
+        let store = Store::new_with_segment_limit(
+            &dir,
+            Scope::Wine {
+                pix: false,
+                vkd3d: None,
+            },
+            0,
+            pack::SEGMENT_MAX_BYTES,
+        );
         Self { dir, store }
     }
 
@@ -1752,10 +1880,22 @@ fn run_writer(queue: &WriterQueue, run: impl FnMut(&Job)) {
 /// What a writer thread does with a job.
 fn run_job(job: &Job) {
     match job {
-        Job::Entry { dir, pending, name, blob, replace } => {
+        Job::Entry {
+            dir,
+            pack,
+            pending,
+            name,
+            blob,
+            replace,
+        } => {
             let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                write(dir, name, blob, *replace);
+                write_with_pack(dir, pack.as_deref(), name, blob, *replace);
             }));
+            // The last queued entry of the store commits the pack's batch,
+            // before `forget` lets a reader of `pending` fall back to disk.
+            if let Some(pack) = pack {
+                pack.finish_queued();
+            }
             // Always drop the entry from `pending` and decrement `COUNTS.queue`
             // even if `write` panics, so `end()` does not stall waiting for it.
             forget(pending, name, blob);
@@ -1834,11 +1974,14 @@ fn keep_in(
         let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         let job = Job::Entry {
             dir: dir.clone(),
+            pack: store.pack.clone(),
             pending: store.pending.clone(),
             name: name.to_owned(),
             blob: blob.clone(),
             replace,
         };
+        // Admission owns pack batch accounting. Rejection does not touch
+        // the pack writer or perform a commit while pending is held.
         let outcome = queue.try_push_entry(job, cap);
         if outcome == Admitted::Queued {
             pending.insert(name.to_owned(), blob);
@@ -1987,9 +2130,82 @@ fn write_entry(dir: &Path, name: &str, blob: &[u8], replace: bool) -> std::io::R
     written.map(|()| true)
 }
 
+/// Writes a pipeline blob to the packfile when possible, preserving the legacy
+/// loose-file format for non-hash names and when another process owns pack.lock.
+fn write_with_pack(
+    dir: &Path,
+    pack: Option<&pack::PackStore>,
+    name: &str,
+    blob: &[u8],
+    replace: bool,
+) {
+    let (Some(pack), Some(key)) = (pack, pack::hex16(name)) else {
+        write(dir, name, blob, replace);
+        return;
+    };
+    let _zone = larp_tracy::zone!("pipeline blob: write");
+    let began = Instant::now();
+    if replace {
+        // Once a key has a packed record, never append another full record
+        // in production for this key. A repair replaces one bounded file,
+        // preserving the old pack bytes for existing mapped readers.
+        let prior = pack.record_hash(&key).or_else(|| repair::read(dir, &key, None).map(|r| r.predecessor));
+        if let Some(prior) = prior {
+            let result = repair::write(dir, &key, &prior, blob);
+            COUNTS.write.add(began.elapsed());
+            match result {
+                Ok(repair::Written::Published(bytes)) => {
+                    COUNTS.repair_written.fetch_add(1, Relaxed);
+                    COUNTS.written.fetch_add(1, Relaxed);
+                    COUNTS.written_bytes.fetch_add(bytes, Relaxed);
+                }
+                Ok(reason) => {
+                    match reason {
+                        repair::Written::Budget => COUNTS.repair_budget.fetch_add(1, Relaxed),
+                        repair::Written::Conflict => COUNTS.repair_conflicts.fetch_add(1, Relaxed),
+                        repair::Written::Busy => COUNTS.repair_busy.fetch_add(1, Relaxed),
+                        repair::Written::Published(_) => 0,
+                    };
+                    if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                        tracing::warn!(?reason, "pipeline blobs: a replacement repair was not saved; keeping the previous repair (said once)");
+                    }
+                }
+                Err(error) => {
+                    if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                        tracing::warn!(%error, "pipeline blobs: a replacement repair could not be published (said once)");
+                    }
+                }
+            }
+            return;
+        }
+    }
+    // Never append a replacement if another writer raced an index insertion.
+    match pack.write(key, blob, false) {
+        pack::PackWrite::Written(bytes) => {
+            COUNTS.write.add(began.elapsed());
+            COUNTS.written.fetch_add(1, Relaxed);
+            COUNTS.written_bytes.fetch_add(bytes, Relaxed);
+        }
+        pack::PackWrite::Skipped => {
+            COUNTS.write.add(began.elapsed());
+        }
+        pack::PackWrite::LockedFallback => {
+            pack.note_loose_shard(&key);
+            // Without a packed predecessor this is an ordinary loose entry.
+            write(dir, name, blob, replace);
+        }
+        pack::PackWrite::Failed(e) => {
+            COUNTS.write.add(began.elapsed());
+            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(error = %e, dir = %dir.display(), "pipeline blobs: an entry was not written");
+            }
+        }
+    }
+}
+
 /// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+/// name beside it, renamed over it when whole. Whether it was written.
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let began = Instant::now();
     let written = write_entry(dir, name, blob, replace);
@@ -1997,9 +2213,12 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         Ok(true) => {
             COUNTS.write.add(began.elapsed());
             COUNTS.written.fetch_add(1, Relaxed);
-            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            COUNTS
+                .written_bytes
+                .fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            true
         }
-        Ok(false) => {}
+        Ok(false) => false,
         Err(e) => {
             COUNTS.write.add(began.elapsed());
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
@@ -2009,6 +2228,7 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
                     "pipeline blobs: an entry was not written"
                 );
             }
+            false
         }
     }
 }
@@ -2130,6 +2350,11 @@ fn say(at: &str) {
         write_failed = COUNTS.write_failed.load(Relaxed),
         write_skipped_full = COUNTS.write_skipped_full.load(Relaxed),
         write_skipped_oversized = COUNTS.write_skipped_oversized.load(Relaxed),
+    repair_hits = COUNTS.repair_hits.load(Relaxed),
+    repair_written = COUNTS.repair_written.load(Relaxed),
+    repair_budget = COUNTS.repair_budget.load(Relaxed),
+    repair_conflicts = COUNTS.repair_conflicts.load(Relaxed),
+    repair_busy = COUNTS.repair_busy.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
@@ -2176,6 +2401,7 @@ mod writer_tests {
     fn entry(name: &str, len: usize) -> Job {
         Job::Entry {
             dir: PathBuf::new(),
+            pack: None,
             pending: Arc::default(),
             name: name.to_owned(),
             blob: Arc::from(vec![0u8; len]),
@@ -2279,7 +2505,15 @@ mod writer_tests {
             }
         }
         let _cleanup = Cleanup(dir.clone());
-        let store = Store::new(&dir, Scope::Wine { pix: false, vkd3d: None }, 0);
+        let store = Store::new_with_segment_limit(
+            &dir,
+            Scope::Wine {
+                pix: false,
+                vkd3d: None,
+            },
+            0,
+            pack::SEGMENT_MAX_BYTES,
+        );
         let queue = WriterQueue::new();
 
         // Oversized entry on an empty queue: explicitly rejected, bytes stay 0,
@@ -2372,7 +2606,15 @@ mod writer_tests {
         }
         let _cleanup = Cleanup(dir.clone());
 
-        let store = Store::new(&dir, Scope::Wine { pix: false, vkd3d: None }, 0);
+        let store = Store::new_with_segment_limit(
+            &dir,
+            Scope::Wine {
+                pix: false,
+                vkd3d: None,
+            },
+            0,
+            pack::SEGMENT_MAX_BYTES,
+        );
         let queue = WriterQueue::with_pacing(TEST_PACE, Duration::from_secs(60));
         let skipped_full_before = COUNTS.write_skipped_full.load(Relaxed);
         let skipped_oversized_before = COUNTS.write_skipped_oversized.load(Relaxed);
@@ -2428,25 +2670,30 @@ mod writer_tests {
                         || {
                             room_wakes.fetch_add(1, Release);
                         },
-                        |job| {
-                            match job {
-                                Job::Entry { dir, pending, name, blob, replace } => {
-                                    in_flight.fetch_add(1, Relaxed);
-                                    let mut hold = stalled.lock().unwrap();
-                                    while *hold {
-                                        hold = resume.wait(hold).unwrap();
-                                    }
-                                    drop(hold);
-                                    if let Err(err) = write_entry(dir, name, blob, *replace) {
-                                        write_errors
-                                            .lock()
-                                            .unwrap()
-                                            .push((name.clone(), format!("{err} (kind={:?})", err.kind())));
-                                    }
-                                    forget(pending, name, blob);
+                        |job| match job {
+                            Job::Entry {
+                                dir,
+                                pending,
+                                name,
+                                blob,
+                                replace,
+                                ..
+                            } => {
+                                in_flight.fetch_add(1, Relaxed);
+                                let mut hold = stalled.lock().unwrap();
+                                while *hold {
+                                    hold = resume.wait(hold).unwrap();
                                 }
-                                Job::Created => run_job(job),
+                                drop(hold);
+                                if let Err(err) = write_entry(dir, name, blob, *replace) {
+                                    write_errors.lock().unwrap().push((
+                                        name.clone(),
+                                        format!("{err} (kind={:?})", err.kind()),
+                                    ));
+                                }
+                                forget(pending, name, blob);
                             }
+                            Job::Created => run_job(job),
                         },
                     );
                 });

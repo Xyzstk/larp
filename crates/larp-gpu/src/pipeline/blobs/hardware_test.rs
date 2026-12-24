@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 
-use super::{RETAINED_MB_DEFAULT, Scope, Store, cached_blob, end, name, path_of, pipeline_in};
+use super::{RETAINED_MB_DEFAULT, Scope, Store, cached_blob, name, pipeline_in};
 use crate::host;
 
 const WORDS: usize = 64;
@@ -297,6 +297,12 @@ fn packed_scratch_words_read_through_the_raw_srv() {
 #[test]
 #[ignore = "requires a native Windows D3D12 hardware adapter with persistent identity"]
 fn native_windows_compute_blob_dispatch() {
+    for packs in [false, true] {
+        native_windows_compute_blob_dispatch_with(packs);
+    }
+}
+
+fn native_windows_compute_blob_dispatch_with(packs: bool) {
     assert!(!host::on_wine(), "this test requires native Windows");
     // SAFETY: the default adapter selection matches the host, and the DXGI
     // lookup uses the LUID of that device.
@@ -326,10 +332,12 @@ fn native_windows_compute_blob_dispatch() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
         .join(format!("pso-dispatch-{}-{stamp}", std::process::id()));
-    let store = Store::new(
+    let store = Store::new_with_pack(
         &dir,
         Scope::NativeWindows(Some(identity)),
         RETAINED_MB_DEFAULT << 20,
+        super::pack::SEGMENT_MAX_BYTES,
+        packs,
     );
     let root = host::root_signature_from_params(
         &device,
@@ -371,19 +379,28 @@ fn native_windows_compute_blob_dispatch() {
         "cold readback"
     );
     drop(cold);
-    end();
-    let entry = path_of(store.entries.as_ref().unwrap(), &name);
-    assert!(
-        entry.is_file(),
-        "the driver's cached blob was published on disk"
-    );
+    super::tests::await_pending_drain(&store);
+    let entries = store.entries.as_ref().unwrap();
+    if packs {
+        assert!(entries.join("pack-0000.idx").is_file() && entries.join("pack-0000.bin").is_file());
+    } else {
+        assert!(super::path_of(entries, &name).is_file(), "expected a loose driver blob");
+        assert!(!entries.join("pack-0000.idx").exists());
+    }
     drop(store);
 
-    let store = Store::new(
+    let store = Store::new_with_pack(
         &dir,
         Scope::NativeWindows(Some(identity)),
         RETAINED_MB_DEFAULT << 20,
+        super::pack::SEGMENT_MAX_BYTES,
+        packs,
     );
+    if packs {
+        assert!(!store.pack.as_ref().unwrap().is_locked_fallback(), "reopened store must own pack.lock");
+    } else {
+        assert!(store.pack.is_none());
+    }
     let (warm, warm_attempts) = compute_pipeline(&device, &root, &code, Some(&store), &name);
     assert_eq!(
         warm_attempts,
@@ -399,8 +416,6 @@ fn native_windows_compute_blob_dispatch() {
         "Cold and warm readbacks: all {WORDS} words matched (1, 4, …, 190); warm PSO accepted the disk blob"
     );
 
-    std::fs::remove_file(&entry).unwrap();
-    std::fs::remove_dir(entry.parent().unwrap()).unwrap();
-    std::fs::remove_dir(store.entries.as_ref().unwrap()).unwrap();
-    std::fs::remove_dir(dir).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

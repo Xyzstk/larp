@@ -1222,6 +1222,8 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("nullviews.rs", include_str!("../nullviews.rs")),
     ("pipeline.rs", include_str!("../pipeline.rs")),
     ("pipeline/blobs.rs", include_str!("blobs.rs")),
+    ("pipeline/blobs/pack.rs", include_str!("blobs/pack.rs")),
+    ("pipeline/blobs/repair.rs", include_str!("blobs/repair.rs")),
     ("pipeline/catalog.rs", include_str!("catalog.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
@@ -2182,6 +2184,8 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
+        // Storage switch stays part of conservative warm-manifest identity.
+        assert!(affects_blobs(OsStr::new("LARP_PIPELINE_PACKS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_FRAME_WAITABLE_TIMER"));
         assert!(!affects_blobs(OsStr::new("LARP_FRAME_WAITABLE_TIMER")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
