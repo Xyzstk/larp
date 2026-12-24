@@ -8,6 +8,7 @@
 //! read or change a real player's settings, saves or mods.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,14 +59,51 @@ impl UserEnv {
         .filter(|v| !v.is_empty())
     }
 
+    /// A filesystem path from `name`, preserving non-Unicode OS strings.
+    /// Empty values are treated as unset.
     pub fn path(&self, name: &str) -> Option<PathBuf> {
-        self.get(name).map(PathBuf::from)
+        match &self.vars {
+            Some(vars) => vars
+                .get(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| PathBuf::from(value.as_str())),
+            None => path_from_os(std::env::var_os(name)),
+        }
     }
+}
+
+fn path_from_os(value: Option<OsString>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_os_path_is_unset() {
+        assert_eq!(path_from_os(Some(OsString::new())), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_os_path_is_preserved() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let value = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xFF]);
+        let expected = PathBuf::from(value.clone());
+        assert_eq!(path_from_os(Some(value)), Some(expected));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_unicode_os_path_is_preserved() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let value = OsString::from_wide(&[0xD800]);
+        let expected = PathBuf::from(value.clone());
+        assert_eq!(path_from_os(Some(value)), Some(expected));
+    }
 
     #[test]
     fn a_made_up_player_knows_only_its_own_folder() {
