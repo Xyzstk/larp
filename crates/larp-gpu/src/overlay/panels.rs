@@ -127,6 +127,17 @@ pub fn opacity() -> f32 {
     f32::from(p) / 100.0
 }
 
+/// [`opacity`] for a panel of small text (the medium one).
+pub(super) fn text_opacity() -> f32 {
+    text_opacity_of(opacity())
+}
+
+/// Stronger than chosen between the ends: at a plain 50 % its grey letters are lost on a
+/// bright sky. 0, 25, 50, 75 and 100 % give 0, 58, 88, 98 and 100 %.
+fn text_opacity_of(chosen: f32) -> f32 {
+    1.0 - (1.0 - chosen).powi(3)
+}
+
 /// The panels' size and their letters' size, in percent (`u8::MAX` unread).
 static SCALE: AtomicU8 = AtomicU8::new(u8::MAX);
 
@@ -208,6 +219,14 @@ mod tests {
                 "{value:?} should show the part"
             );
         }
+    }
+
+    #[test]
+    fn every_opacity_step_changes_the_text_panel() {
+        let steps = [0.0, 0.25, 0.5, 0.75, 1.0].map(text_opacity_of);
+        assert_eq!((steps[0], steps[4]), (0.0, 1.0));
+        assert!(steps.is_sorted_by(|a, b| a < b), "{steps:?}");
+        assert!(steps[2] > 0.85, "readable as it comes");
     }
 
     #[test]

@@ -421,7 +421,7 @@
         "look.start.panel_color.label": "Anzeigefarbe",
         "look.start.panel_corner.about": "Wo die kleine und die mittlere Anzeige erscheinen. Wird sofort angewendet.",
         "look.start.panel_corner.label": "Position der Anzeige",
-        "look.start.panel_opacity.about": "Wie deckend der Hintergrund hinter der mittleren und der großen Anzeige ist. Wird sofort angewendet.",
+        "look.start.panel_opacity.about": "Wie deckend der Hintergrund hinter den Anzeigen ist. Wird sofort angewendet.",
         "look.start.panel_opacity.label": "Anzeigehintergrund",
         "look.start.panel_scale.about": "Wie groß die Anzeigen und ihre Schrift sind. Die mittlere Anzeige ist bei 100 % so hoch, wie der Bildschirm erlaubt; weniger macht sie kleiner. Wird sofort angewendet.",
         "look.start.panel_scale.label": "Größe der Anzeigen",

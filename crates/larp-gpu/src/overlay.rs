@@ -387,17 +387,39 @@ fn use_system_font(language: &str) -> bool {
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
 fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
+    let (width, height, pixels) = raster_over(panel, look, system_font, BACKGROUND);
+    Picture { width, height, pixels, rgba: None }
+}
+
+/// [`raster`] over the background chosen in the menu, `strength` (0 to 1) solid.
+fn raster_shaded(panel: &Panel, look: Look, system_font: bool, strength: f32) -> Picture {
+    // Over nothing, the pixels come out premultiplied by how much is drawn on each.
+    let (width, height, drawn) = raster_over(panel, look, system_font, [0; 4]);
+    let mut px = drawn.into_flattened();
+    painted::shade(&mut px, width, |_| strength);
+    Picture { width, height, pixels: Vec::new(), rgba: Some(painted::straight(&px)) }
+}
+
+/// [`raster`]'s drawing over `background`. A fourth channel, if there is one, is how solid
+/// each pixel is: what is drawn is wholly so.
+fn raster_over<const N: usize>(
+    panel: &Panel,
+    look: Look,
+    system_font: bool,
+    background: [u8; N],
+) -> (u32, u32, Vec<[u8; N]>) {
+    let solid = |colour: [u8; 3]| -> [u8; N] { std::array::from_fn(|n| colour.get(n).copied().unwrap_or(255)) };
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
-    let mut pixels = vec![BACKGROUND; (width * height) as usize];
+    let mut pixels = vec![background; (width * height) as usize];
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
             let row = (y * width) as usize;
             if x0 < x1 {
-                pixels[row + x0 as usize..row + x1 as usize].fill(colour);
+                pixels[row + x0 as usize..row + x1 as usize].fill(solid(colour));
             }
         }
     };
@@ -475,7 +497,7 @@ fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
     }
 
     // Both the bitmap and the system font give the fraction of the pixel covered.
-    fn ink(pixel: &mut [u8; 3], colour: [u8; 3], cover: f32) {
+    fn ink<const N: usize>(pixel: &mut [u8; N], colour: [u8; N], cover: f32) {
         if cover == 1.0 {
             *pixel = colour;
         } else if cover > 0.0 {
@@ -489,6 +511,7 @@ fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
     let system_font = cfg!(windows) && system_font;
     for (column, top, big, text, colour) in texts {
+        let colour = solid(colour);
         let mut col = column;
         for c in text.chars() {
             let cw = larp_core::i18n::char_width(c) as u32 * big;
@@ -557,12 +580,7 @@ fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
             col += cw;
         }
     }
-    Picture {
-        width,
-        height,
-        pixels,
-        rgba: None,
-    }
+    (width, height, pixels)
 }
 
 /// How a back buffer's texel is laid out.
@@ -1073,7 +1091,7 @@ mod copy {
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     use super::{
-        Content, Look, PLACES, Panel, Picture, Place, SLOTS, Slot, Texel, encode, raster, scale, size, squeeze,
+        Content, Look, PLACES, Panel, Picture, Place, SLOTS, Slot, Texel, encode, raster, raster_shaded, scale, size, squeeze,
         squeeze_of, use_system_font,
     };
 
@@ -1157,6 +1175,10 @@ mod copy {
             Some((Picture { width, height, pixels: Vec::new(), rgba: Some(pixels) }, 0))
         };
         let (picture, inset) = match &*job.content {
+            Content::Panel(panel) if o.mode != Mode::Text => {
+                let strength = if o.mode == Mode::Blend { super::panels::text_opacity() } else { 1.0 };
+                draw_shaded(panel, (o.width, o.height), scale, use_system_font(o.language), strength)?
+            }
             Content::Panel(panel) => {
                 draw_place(job.place, panel, (o.width, o.height), scale, use_system_font(o.language))?
             }
@@ -1711,6 +1733,45 @@ mod copy {
             assert_eq!(solid.pitch, 256);
         }
 
+        /// The medium panel has the menu's colour, solid where the frame cannot be blended,
+        /// and what is written on it stays solid whatever the background's strength.
+        #[test]
+        fn the_statistics_panel_has_the_chosen_background() {
+            let panel = Panel {
+                columns: 8,
+                rows: vec![crate::overlay::Row {
+                    band: crate::overlay::Band::Plain,
+                    spans: vec![crate::overlay::Span { column: 0, text: "W8".into(), tone: crate::overlay::Tone::Text }],
+                }],
+            };
+            let draw = |strength| draw_shaded(&panel, (1920, 1080), 1.0, false, strength).unwrap();
+            let (plain, inset) = draw_place(Place::Corner, &panel, (1920, 1080), 1.0, false).unwrap();
+            let text = plain.pixels.iter().map(|&p| p != super::super::BACKGROUND);
+            for (strength, alpha) in [(0.0, 0), (0.5, 128), (1.0, 255)] {
+                let (shaded, at) = draw(strength);
+                assert_eq!((shaded.width, shaded.height, at), (plain.width, plain.height, inset));
+                let rgba = shaded.rgba.unwrap();
+                assert_eq!(rgba.len(), plain.pixels.len());
+                for ((p, plain), written) in rgba.iter().zip(&plain.pixels).zip(text.clone()) {
+                    if written {
+                        assert_eq!(*p, [plain[0], plain[1], plain[2], 255]);
+                    } else {
+                        assert_eq!(p[3], alpha, "strength {strength}");
+                    }
+                }
+            }
+            // Through the worker: solid where there is no blending, else with its alpha.
+            let mut j = job();
+            j.content = Arc::new(Content::Panel(panel));
+            j.output.mode = Mode::Solid;
+            assert_eq!(render(&j).unwrap().bytes[3], 255);
+            j.output.mode = Mode::Blend;
+            let blended = render(&j).unwrap();
+            assert_eq!(blended.pitch, 4 * blended.width);
+            assert_eq!(blended.inset, inset);
+            assert_eq!(blended.bytes[3], (super::super::panels::text_opacity() * 255.0).round() as u8);
+        }
+
         /// cargo test -p larp-gpu --lib solid_panel_cost -- --ignored --nocapture
         #[test]
         #[ignore = "CPU microbenchmark"]
@@ -2251,6 +2312,20 @@ mod copy {
         }
     }
 
+    /// The corner's panel over the background chosen in the menu, `strength` (0 to 1) solid.
+    pub(super) fn draw_shaded(
+        panel: &Panel,
+        (width, height): (u32, u32),
+        corner: f32,
+        system_font: bool,
+        strength: f32,
+    ) -> Option<(Picture, u32)> {
+        let look = Look::corner(corner);
+        let (w, h) = size(panel, &look);
+        (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+        Some((raster_shaded(panel, look, system_font, strength), look.px(CORNER_INSET)))
+    }
+
     enum Checkout<S> {
         Owned(Option<Drawn<S>>),
         Busy(Option<Snapshot<S>>),
@@ -2402,7 +2477,9 @@ mod copy {
             target,
             |content| {
                 let mode = match content {
-                    Content::Panel(_) => Mode::Text,
+                    // Messages and the menu keep their own solid background; the
+                    // statistics in the corner have the one chosen in the menu.
+                    Content::Panel(_) if place != Place::Corner => Mode::Text,
                     _ if super::blend::ready(host, format) => Mode::Blend,
                     _ => Mode::Solid,
                 };
@@ -2484,8 +2561,10 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
+        // The small panel has no inset of its own; the medium one keeps the one it was drawn with.
+        let margin = if snap.inset > 0 { snap.inset } else { (14 * height).div_ceil(941) };
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), margin),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), &snap.slot.resource, f.RowPitch, at, (f.Width, f.Height))

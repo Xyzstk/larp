@@ -123,6 +123,14 @@ pub const SHARED: &[Shared] = &[
     ),
     shared("LARP_REFLEX", Store::Settings, "reflex", &[("1", "on")]),
     shared("LARP_MFG_UNLOCKER", Store::Menu, "mfg_unlocker", SWITCH),
+    shared(
+        "LARP_PERF_OVERLAY",
+        Store::Menu,
+        "perf_overlay",
+        &[("small", "mini"), ("medium", "1"), ("off", "0")],
+    ),
+    shared("LARP_PANEL_OPACITY", Store::Menu, "panel_opacity", &[]),
+    shared("LARP_PANEL_COLOR", Store::Menu, "panel_color", &[]),
 ];
 
 /// What LARP's Linux start script gives a value of its own when nothing else names

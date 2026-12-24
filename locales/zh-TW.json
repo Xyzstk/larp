@@ -420,7 +420,7 @@
         "look.start.panel_color.label": "面板顏色",
         "look.start.panel_corner.about": "小面板和中面板的顯示位置。立即生效。",
         "look.start.panel_corner.label": "面板位置",
-        "look.start.panel_opacity.about": "中面板和大面板背景的不透明度。立即生效。",
+        "look.start.panel_opacity.about": "面板背景的不透明度。立即生效。",
         "look.start.panel_opacity.label": "面板背景",
         "look.start.panel_scale.about": "面板及其文字的大小。中面板在 100% 時佔滿可用高度，更小的值會縮小它。立即生效。",
         "look.start.panel_scale.label": "面板大小",

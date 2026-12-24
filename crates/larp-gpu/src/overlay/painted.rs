@@ -126,7 +126,7 @@ impl Small {
 
 /// The background's colour gradient under a premultiplied picture `w` wide, `strength(row)` (0 to
 /// 1) at each row.
-fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
+pub(super) fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
     // The colour chosen in the menu, at the picture's corners (top left, top right, bottom left,
     // bottom right).
     let colour = super::panels::background();
@@ -153,7 +153,7 @@ fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
 }
 
 /// Premultiplied RGBA bytes as straight-alpha pixels.
-fn straight(px: &[u8]) -> Vec<[u8; 4]> {
+pub(super) fn straight(px: &[u8]) -> Vec<[u8; 4]> {
     px.chunks_exact(4)
         .map(|p| {
             let a = p[3];

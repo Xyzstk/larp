@@ -418,7 +418,7 @@
         "look.start.panel_color.label": "Colore del pannello",
         "look.start.panel_corner.about": "Dove appaiono il pannello piccolo e quello medio. La modifica ha effetto subito.",
         "look.start.panel_corner.label": "Posizione del pannello",
-        "look.start.panel_opacity.about": "Quanto è pieno lo sfondo dietro ai pannelli medio e grande. Applicato subito.",
+        "look.start.panel_opacity.about": "Quanto è pieno lo sfondo dietro ai pannelli. Applicato subito.",
         "look.start.panel_opacity.label": "Sfondo del pannello",
         "look.start.panel_scale.about": "Quanto sono grandi i pannelli e le loro lettere. Il pannello medio al 100 % è alto quanto lo schermo permette; con meno diventa più piccolo. Applicato subito.",
         "look.start.panel_scale.label": "Dimensione dei pannelli",

@@ -418,7 +418,7 @@
         "look.start.panel_color.label": "Panel colour",
         "look.start.panel_corner.about": "Where the small and medium panels appear. Applies immediately.",
         "look.start.panel_corner.label": "Panel position",
-        "look.start.panel_opacity.about": "How solid the background behind the medium and large panels is. Applied at once.",
+        "look.start.panel_opacity.about": "How solid the background behind the panels is. Applied at once.",
         "look.start.panel_opacity.label": "Panel background",
         "look.start.panel_scale.about": "How large the panels and their letters are. The medium panel at 100 % is as tall as the screen takes; less makes it smaller. Applied at once.",
         "look.start.panel_scale.label": "Panels size",

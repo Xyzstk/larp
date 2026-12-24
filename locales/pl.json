@@ -417,7 +417,7 @@
         "look.start.panel_color.label": "Kolor panelu",
         "look.start.panel_corner.about": "Miejsce wyświetlania małego i średniego panelu. Zmiana działa od razu.",
         "look.start.panel_corner.label": "Położenie panelu",
-        "look.start.panel_opacity.about": "Krycie tła za średnim i dużym panelem. Stosowane od razu.",
+        "look.start.panel_opacity.about": "Krycie tła za panelami. Stosowane od razu.",
         "look.start.panel_opacity.label": "Tło panelu",
         "look.start.panel_scale.about": "Rozmiar paneli i ich tekstu. Średni panel przy 100% zajmuje całą dostępną wysokość ekranu; mniejsza wartość go zmniejsza. Stosowane od razu.",
         "look.start.panel_scale.label": "Rozmiar paneli",

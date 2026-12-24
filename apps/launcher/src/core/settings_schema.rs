@@ -275,6 +275,50 @@ pub const SETTINGS: &[Setting] = &[
         "Brightness of the HUD and menus when HDR10 is on.",
     ),
     s(
+        "LARP_PERF_OVERLAY",
+        "Performance panel",
+        GROUP_DISPLAY,
+        Target::Env,
+        Kind::Choice(&[("mini", "Small"), ("1", "Medium"), ("0", "Off")]),
+        "off",
+        "Frame rate and frame times in a corner of the picture. F9 changes it while playing.",
+    ),
+    s(
+        "LARP_PANEL_OPACITY",
+        "Performance panel: background",
+        GROUP_DISPLAY,
+        Target::Env,
+        Kind::Choice(&[
+            ("0", "0% (none)"),
+            ("25", "25%"),
+            ("50", "50%"),
+            ("75", "75%"),
+            ("100", "100% (solid)"),
+        ]),
+        "50%",
+        "How solid the background behind the performance panel is.",
+    ),
+    s(
+        "LARP_PANEL_COLOR",
+        "Performance panel: colour",
+        GROUP_DISPLAY,
+        Target::Env,
+        Kind::Choice(&[
+            ("black", "Black"),
+            ("plum", "Plum"),
+            ("graphite", "Graphite"),
+            ("navy", "Navy"),
+            ("petrol", "Petrol"),
+            ("forest", "Forest"),
+            ("wine", "Wine"),
+            ("violet", "Violet"),
+            ("brown", "Brown"),
+            ("midnight", "Midnight"),
+        ]),
+        "black",
+        "The colour of the background behind the performance panel.",
+    ),
+    s(
         "LARP_UPSCALER",
         "Upscaler",
         GROUP_UPSCALING,
@@ -736,7 +780,7 @@ mod tests {
             }
         }
         assert_eq!(groups().len(), 7);
-        assert_eq!(SETTINGS.len(), 37);
+        assert_eq!(SETTINGS.len(), 40);
         for key in [
             "LARP_UPSCALER",
             "LARP_FRAME_GENERATION",
@@ -776,6 +820,8 @@ mod tests {
             [
                 "LARP_HDR_MAX_NITS",
                 "LARP_HDR_PAPER_WHITE",
+                "LARP_PANEL_OPACITY",
+                "LARP_PANEL_COLOR",
                 "LARP_FG_BACKEND",
                 "LARP_MFG_UNLOCKER",
                 "LARP_VRAM_RESERVE",

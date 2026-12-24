@@ -157,7 +157,7 @@
     "look.start.panel_color.label": "رنگ پنل",
     "look.start.panel_corner.about": "گوشه‌ای که پنل‌های کوچک و متوسط در آن قرار می‌گیرند. فوراً اعمال می‌شود.",
     "look.start.panel_corner.label": "گوشهٔ پنل",
-    "look.start.panel_opacity.about": "میزان کدری پس‌زمینهٔ پشت پنل‌های متوسط و بزرگ. فوراً اعمال می‌شود.",
+    "look.start.panel_opacity.about": "میزان کدری پس‌زمینهٔ پشت پنل‌ها. فوراً اعمال می‌شود.",
     "look.start.panel_opacity.label": "پس‌زمینهٔ پنل",
     "look.start.panel_scale.about": "اندازهٔ پنل‌ها و نوشته‌هایشان. پنل متوسط در ۱۰۰٪ به اندازهٔ ارتفاع صفحه است؛ مقدار کمتر آن را کوچک‌تر می‌کند. فوراً اعمال می‌شود.",
     "look.start.panel_scale.label": "اندازهٔ پنل‌ها",

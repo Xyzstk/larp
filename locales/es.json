@@ -419,7 +419,7 @@
         "look.start.panel_color.label": "Color del panel",
         "look.start.panel_corner.about": "Dónde aparecen los paneles pequeño y mediano. Se aplica al momento.",
         "look.start.panel_corner.label": "Posición del panel",
-        "look.start.panel_opacity.about": "Lo opaco que es el fondo de los paneles mediano y grande. Se aplica al momento.",
+        "look.start.panel_opacity.about": "Lo opaco que es el fondo de los paneles. Se aplica al momento.",
         "look.start.panel_opacity.label": "Fondo del panel",
         "look.start.panel_scale.about": "El tamaño de los paneles y de sus letras. El mediano al 100 % ocupa todo el alto que cabe; menos lo hace más pequeño. Se aplica al momento.",
         "look.start.panel_scale.label": "Tamaño de los paneles",

@@ -417,7 +417,7 @@
         "look.start.panel_color.label": "Cor do painel",
         "look.start.panel_corner.about": "Onde aparecem os painéis pequeno e médio. A mudança tem efeito imediato.",
         "look.start.panel_corner.label": "Posição do painel",
-        "look.start.panel_opacity.about": "O quão opaco é o fundo atrás dos painéis médio e grande. Aplicado na hora.",
+        "look.start.panel_opacity.about": "O quão opaco é o fundo atrás dos painéis. Aplicado na hora.",
         "look.start.panel_opacity.label": "Fundo do painel",
         "look.start.panel_scale.about": "O tamanho dos painéis e do seu texto. O painel médio a 100 % ocupa toda a altura possível; menos o deixa menor. Aplicado na hora.",
         "look.start.panel_scale.label": "Tamanho dos painéis",

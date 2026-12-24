@@ -415,7 +415,7 @@
     "look.start.panel_color.label": "Цвет панели",
     "look.start.panel_corner.about": "Где отображаются компактная и средняя панели. Применяется сразу.",
     "look.start.panel_corner.label": "Положение панели",
-    "look.start.panel_opacity.about": "Непрозрачность фона средней и большой панелей. Применяется сразу.",
+    "look.start.panel_opacity.about": "Непрозрачность фона панелей. Применяется сразу.",
     "look.start.panel_opacity.label": "Фон панели",
     "look.start.panel_scale.about": "Размер панелей и шрифта. При 100 % средняя панель занимает высоту экрана; меньшее значение уменьшает её. Применяется сразу.",
     "look.start.panel_scale.label": "Размер панелей",
