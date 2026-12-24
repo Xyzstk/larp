@@ -15,9 +15,9 @@
 //! leaves out all of them, so that the shaders are ruled out as well.
 //!
 //! Not in the set, though ExzoTikStyle's list has them:
-//! - `LARP_HOST_FLOAT` above the card's default. Bit 4 leaves out the
-//!   correction of a reciprocal that a rounding reads, which is what stopped
-//!   reflections from resolving in 4x4 squares on NVIDIA cards, and bit 3 puts
+//! - `LARP_HOST_FLOAT` above the card's default. Bit 4 relaxes
+//!   medians, fractions and the zeros of sine and cosine, which has not been
+//!   compared in the game, and bit 3 puts
 //!   back the plain product where the title reads the console's zero.
 //! - `LARP_DIRTY_UPLOAD`: with it a closed lock is not uploaded while another
 //!   lock on the same buffer is open, so work sent in between reads old bytes.

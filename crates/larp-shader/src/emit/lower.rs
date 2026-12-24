@@ -6784,8 +6784,9 @@ pub(super) fn with_host_float_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
 }
 
 // Opt in to host NaN selection (including signaling NaNs), fractions that
-// may reach one, residuals at exact trig zeros, and uncorrected reciprocals
-// at quantization boundaries. Keep these out of the default mask.
+// may reach one, and residuals at exact trig zeros. Keep these out of the
+// default mask. A reciprocal that a rounding reads stays corrected: one ULP
+// there is a whole step, and reflections resolve in 4x4 squares.
 fn relaxed_f32() -> bool {
     host_float_bits() & 16 != 0
 }
@@ -7078,7 +7079,7 @@ pub fn user_words_cap(stage: HwStage) -> u32 {
 
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
 /// bit 2: med3 clamp, bit 3: relaxed legacy products, bit 4: relaxed f32 MED3, fraction,
-/// trig and reciprocal, bit 5: allow host half NaN payloads, bit 6: relax runtime IEEE MED3,
+/// and trig, bit 5: allow host half NaN payloads, bit 6: relax runtime IEEE MED3,
 /// half overflow and rounding, bit 7: DXIL fast math). Defaults to `7` (`0b111`) on NVIDIA and `0` elsewhere
 /// ([`resolve_host_float_bits`]); a valid `LARP_HOST_FLOAT` acts on every host: `0` (off), `2..=255`,
 /// or `1` and `on` for `7`; with `nvidia:` in front it acts on NVIDIA's only.
@@ -18440,7 +18441,8 @@ impl<'a> Lower<'a> {
                 // `rcp -> mul -> cvt_u32` would match the walk and pay for nothing).
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let correct = inst.name() == "v_rcp_f32" && !relaxed_f32() && self.rcp_quantized(inst);
+                // Every `LARP_HOST_FLOAT` mask keeps the correction.
+                let correct = inst.name() == "v_rcp_f32" && self.rcp_quantized(inst);
                 let op = if correct { Bin::ExactDiv } else { Bin::SDiv };
                 let r = self.s.m.bin(c, op, one, a);
                 let r = if correct {
@@ -26450,12 +26452,26 @@ pub(in crate::emit) mod int_image_load_tests {
         let product = [vop2(8, 0, 2, 257)];
         let half = [vop1(0x00a, 0, 257)];
         let quantized = [vop1(0x02a, 0, 257), vop1(7, 0, 256)];
-        // Toggle only fast math. Bit 4 would bypass reciprocal correction.
+        // Toggle only fast math.
         let fast = 7 | 128;
         assert_ne!(emit(7, &product), emit(fast, &product));
         assert_eq!(emit(7, &half), emit(fast, &half));
         assert_eq!(emit(7, &quantized), emit(fast, &quantized));
-        assert_ne!(emit(7, &quantized), emit(31, &quantized));
+    }
+
+    /// The title's `ceil(w * rcp(w / 2))` is 3 instead of 2 with a reciprocal one
+    /// ULP high, and its reflections then resolve in 4x4 squares.
+    #[test]
+    fn no_float_mask_drops_the_correction_of_a_rounded_reciprocal() {
+        let emit = emit_with_float_bits;
+        let quantized = [vop1(0x02a, 0, 257), vop1(7, 0, 256)];
+        let plain = [vop1(0x02b, 0, 257), vop1(7, 0, 256)];
+        let corrected = emit(0, &quantized);
+        // The integer divide's estimate is not corrected: the two differ by the correction.
+        assert_ne!(emit(0, &plain), corrected);
+        for bits in [7, 15, 16, 31, 63, 127, 255] {
+            assert_eq!(emit(bits, &quantized), corrected, "{bits}");
+        }
     }
 
     #[test]
