@@ -359,8 +359,17 @@ const WAVE32_ONLY_COMPUTE: &[&str] = &[
     "f0c91b4d2578f5bf",
 ];
 
+// Fall back to the translated pixel shader when `LARP_HEAP_FIRST_LANE` is active
+// (Windows AMD default or explicit override), because these pixel replacements
+// index table-backed handles without `WaveReadLaneFirst` scalarization.
+const HEAP_FIRST_LANE_FALLBACK_PIXEL: &[&str] = &["19acd330dacc8f32", "6539386abadf88c7"];
+
 fn wave_profile_allowed(hash: &str, stage: &str, host_wave32: bool) -> bool {
     host_wave32 || stage != "compute" || !WAVE32_ONLY_COMPUTE.contains(&hash)
+}
+
+fn heap_first_lane_allowed(hash: &str, stage: &str, heap_first_lane: bool) -> bool {
+    !heap_first_lane || stage != "pixel" || !HEAP_FIRST_LANE_FALLBACK_PIXEL.contains(&hash)
 }
 
 /// `LARP_REPLACE_EXCLUDE`: the programs that run their translation although the folder has a
@@ -400,6 +409,9 @@ fn read_excluded(value: &str) -> (Vec<ReplacementHash>, Vec<&str>) {
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     if !wave_profile_allowed(hash, stage, larp_shader::emit::host_uses_wave32()) {
+        return None;
+    }
+    if !heap_first_lane_allowed(hash, stage, larp_shader::emit::heap_first_lane_enabled()) {
         return None;
     }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
@@ -2003,6 +2015,16 @@ mod tests {
             assert!(super::wave_profile_allowed("e535cfd7baac93b8", "pixel", wave32));
             assert!(super::wave_profile_allowed("f0c91b4d2578f5bf", "pixel", wave32));
         }
+    }
+
+    #[test]
+    fn pixel_replacements_fall_back_under_heap_first_lane() {
+        for hash in ["6539386abadf88c7", "19acd330dacc8f32"] {
+            assert!(super::heap_first_lane_allowed(hash, "pixel", false));
+            assert!(!super::heap_first_lane_allowed(hash, "pixel", true));
+            assert!(super::heap_first_lane_allowed(hash, "compute", true));
+        }
+        assert!(super::heap_first_lane_allowed("4f4ec7b16673362f", "pixel", true));
     }
 
     fn plain_file(path: PathBuf) -> File {

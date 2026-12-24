@@ -701,6 +701,30 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
                     );
                 }
             }
+            for hash in ["6539386abadf88c7", "19acd330dacc8f32"] {
+                let mut host = HostShader {
+                    stage: HwStage::Ps,
+                    static_samplers: vec![],
+                    root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+                    ..interface.clone()
+                };
+                let path = shader_replace::apply(hash, "pixel", &mut host, true);
+                if emit::heap_first_lane_enabled() {
+                    assert!(path.is_none(), "{hash} must fall back under LARP_HEAP_FIRST_LANE");
+                    continue;
+                }
+                let root = if asked_fast { dir.join("fast") } else { dir.clone() };
+                let expected = root.join(folder).join(format!("{hash}.pixel.dxil"));
+                assert_eq!(path, Some(expected.as_path()));
+                assert!(host.dxil == std::fs::read(expected).unwrap(), "{hash} profile {lanes}");
+                if asked_fast {
+                    let exact = dir.join(folder).join(format!("{hash}.pixel.dxil"));
+                    assert!(
+                        host.dxil != std::fs::read(exact).unwrap(),
+                        "{hash} fast and exact DXIL match for heap limit {limit}"
+                    );
+                }
+            }
             for (hash, source, _) in SHADOWS {
                 assert!(
                     normalized(source).contains("[WaveSize(32)] [numthreads(32, 1, 1)] void main(")

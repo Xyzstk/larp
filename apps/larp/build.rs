@@ -230,7 +230,13 @@ fn compile(
     // Match these translations' PSV0 layout, before entry names were added.
     if matches!(
         from.file_name().and_then(|name| name.to_str()),
-        Some("68029c67dca01425.compute.hlsl" | "e535cfd7baac93b8.compute.hlsl" | "4f4ec7b16673362f.pixel.hlsl")
+        Some(
+            "68029c67dca01425.compute.hlsl"
+                | "e535cfd7baac93b8.compute.hlsl"
+                | "4f4ec7b16673362f.pixel.hlsl"
+                | "6539386abadf88c7.pixel.hlsl"
+                | "19acd330dacc8f32.pixel.hlsl"
+        )
     ) && dxc_supports_validator_1_7(dxc)
     {
         command.args(["-validator-version", "1.7"]);
