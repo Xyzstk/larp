@@ -994,6 +994,7 @@ struct PreSend {
 struct SendKeys {
     opaque: bool,
     streamed: bool,
+    fed_heap: bool,
     textures: Vec<usize>,
     buffers: Vec<usize>,
 }
@@ -1016,8 +1017,15 @@ impl SendKeys {
                 keys.textures.push(key);
             }
         }
+        keys.fed_heap = pre.held.iter().any(|s| s.fed());
         keys.extend_buffers(pre.held.iter().map(|s| std::sync::Arc::as_ptr(s) as usize));
         keys
+    }
+
+    /// An opaque send can include a fed-heap write (e.g. inline UMA uploads).
+    /// Only known non-fed sends may fill a hole in the graphics fence proof.
+    fn may_touch_fed_heap(&self) -> bool {
+        self.opaque || self.fed_heap
     }
 
     fn extend_buffers(&mut self, keys: impl Iterator<Item = usize>) {
@@ -6007,7 +6015,23 @@ fn take_early_skips() -> [u64; 6] {
 
 type LiveRanges = smallvec::SmallVec<[(u64, u64); 16]>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+// SendKeys includes pre-held and opaque sends that are not represented in Touch or
+// FeedSummary. Their fed-heap ranges are unproven, so range-aware feed must reject them.
+fn touch_unknown_for_feed(
+    range_aware: bool,
+    joined: bool,
+    own: bool,
+    sends_fed: bool,
+    feed_candidate: bool,
+) -> bool {
+    if range_aware {
+        joined || own || sends_fed
+    } else {
+        !feed_candidate
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FeedState {
     started: u64,
     finished: u64,
@@ -6079,15 +6103,37 @@ impl FeedState {
             if f.number != through + 1 {
                 return uncovered(Uncovered::Gap);
             }
+            // Account for a flight's own non-fed graphics sends signal (e.g.
+            // texture uploads, sparse mappings, or non-fed card copies) even if
+            // the flight itself is on compute or already completed on its queue.
+            if feed_ranges() && f.sends_fence > 0 && f.sends_fence == graphics + 1 {
+                graphics = f.sends_fence;
+            }
             // Account for graphics signals outside the line (e.g. preludes).
             if f.fence > done[f.queue] {
-                if f.card.is_some() || !f.back.is_empty() {
+                let card_blocks = if feed_ranges() {
+                    f.card.as_ref().is_some_and(|c| c.ranges.iter().any(|r| r.shadow.fed()))
+                } else {
+                    f.card.is_some()
+                };
+                let back_blocks = if feed_ranges() {
+                    f.back.iter().any(|(s, _)| s.fed())
+                } else {
+                    !f.back.is_empty()
+                };
+                if card_blocks || back_blocks {
                     return uncovered(Uncovered::CardOrBack);
                 }
-                let t = match &f.touch {
-                    Some(FlightTouch::Ready(t)) => FeedSummary::ready(t),
-                    Some(FlightTouch::Pending { feed, feed_candidate: true, .. }) if feed_ranges() => *feed,
-                    _ => return uncovered(Uncovered::NotReady),
+                let t = if feed_ranges()
+                    && let Some(feed) = f.feed_summary
+                {
+                    feed
+                } else {
+                    match &f.touch {
+                        Some(FlightTouch::Ready(t)) => FeedSummary::ready(t),
+                        Some(FlightTouch::Pending { feed, feed_candidate: true, .. }) if feed_ranges() => *feed,
+                        _ => return uncovered(Uncovered::NotReady),
+                    }
                 };
                 if !t.buffers_known {
                     return uncovered(Uncovered::BuffersUnknown);
@@ -6119,14 +6165,97 @@ impl FeedState {
         graphics >= graphics_sent || uncovered(Uncovered::GraphicsSequence)
     }
 
+    #[cfg(test)]
     fn retry(self, previous: Self, queued: u64, rejected: u64) -> bool {
-        self != previous || queued < rejected || queued - rejected >= crate::heapfeed::EARLY_BYTES
+        self.retry_after(previous, queued, rejected, crate::heapfeed::early_bytes())
     }
+
+    fn retry_after(self, previous: Self, queued: u64, rejected: u64, step: u64) -> bool {
+        self != previous || queued < rejected || queued - rejected >= step
+    }
+}
+
+/// Outcome of a speculative [`Host::feed_checked`] attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeedOutcome {
+    /// Sent copies or found nothing staged: clear any thread-local retry gate.
+    Done,
+    /// Blocked by live readers or a registered submitter at `FeedState`.
+    Live(FeedState),
+    /// `Host::submitted` was held by another thread (`EARLY_FEED_SKIPS.busy`).
+    Busy(FeedState),
+}
+
+/// Thread-local backoff gate recorded after a rejected or busy `heap_early`
+/// attempt so subsequent writes do not spin while `FeedState` is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FeedBackoff {
+    state: FeedState,
+    at: u64,
+    step: u64,
+}
+
+impl FeedBackoff {
+    fn from_outcome_with(
+        outcome: FeedOutcome,
+        bytes: u64,
+        early_bytes: u64,
+        coalesce: bool,
+        range_aware: bool,
+    ) -> Option<Self> {
+        match outcome {
+            FeedOutcome::Done => None,
+            FeedOutcome::Live(state) => Some(Self {
+                state,
+                at: bytes,
+                // With range-aware early feeds + 2 MiB coalescing, retry every
+                // quarter batch so transient LINE contention or GPU fence
+                // progress before FINISHED advances does not starve disjoint feeds.
+                step: if coalesce && range_aware { (early_bytes / 4).max(1) } else { early_bytes },
+            }),
+            FeedOutcome::Busy(state) => coalesce.then_some(Self {
+                state,
+                at: bytes,
+                step: (early_bytes / 4).max(1),
+            }),
+        }
+    }
+
+    fn should_retry(self, current: FeedState, queued: u64) -> bool {
+        current.retry_after(self.state, queued, self.at, self.step)
+    }
+}
+
+#[cfg(test)]
+fn heap_early_step(
+    live: Option<FeedBackoff>,
+    current: FeedState,
+    bytes: u64,
+    early_bytes: u64,
+    coalesce: bool,
+    attempt: impl FnOnce() -> FeedOutcome,
+) -> Option<FeedBackoff> {
+    heap_early_step_with(live, current, bytes, early_bytes, coalesce, false, attempt)
+}
+
+fn heap_early_step_with(
+    live: Option<FeedBackoff>,
+    current: FeedState,
+    bytes: u64,
+    early_bytes: u64,
+    coalesce: bool,
+    range_aware: bool,
+    attempt: impl FnOnce() -> FeedOutcome,
+) -> Option<FeedBackoff> {
+    if live.is_some_and(|gate| !gate.should_retry(current, bytes)) {
+        return live;
+    }
+    FeedBackoff::from_outcome_with(attempt(), bytes, early_bytes, coalesce, range_aware)
 }
 
 #[test]
 fn live_feed_retries_on_progress_or_another_batch() {
-    let n = crate::heapfeed::EARLY_BYTES;
+    let n = crate::heapfeed::early_bytes();
     let live = FeedState { started: 7, finished: 6, registering: 0 };
     assert!(live.live());
     assert!(!live.retry(live, n * 2 - 1, n));
@@ -6138,26 +6267,94 @@ fn live_feed_retries_on_progress_or_another_batch() {
     assert!(FeedState { started: 8, ..live }.retry(live, n, n));
 }
 
+#[test]
+fn heap_early_busy_backs_off_instead_of_clearing_live() {
+    let early = crate::heapfeed::COALESCE_EARLY_BYTES;
+    let step = early / 4;
+    let state = FeedState { started: 10, finished: 9, registering: 0 };
+    let mut attempts = 0usize;
+
+    // Coalesce enabled: Busy records a backoff gate instead of clearing LIVE.
+    let gate = heap_early_step(None, state, early, early, true, || {
+        attempts += 1;
+        FeedOutcome::Busy(state)
+    });
+    assert_eq!(attempts, 1);
+    assert_eq!(gate, Some(FeedBackoff { state, at: early, step }));
+
+    // Subsequent writes within `step` bytes do not hammer try_lock().
+    let still_gated = heap_early_step(gate, state, early + step - 1, early, true, || {
+        attempts += 1;
+        FeedOutcome::Busy(state)
+    });
+    assert_eq!(attempts, 1);
+    assert_eq!(still_gated, gate);
+
+    // Reaching `early + step` retries and advances the gate if still busy.
+    let advanced = heap_early_step(still_gated, state, early + step, early, true, || {
+        attempts += 1;
+        FeedOutcome::Busy(state)
+    });
+    assert_eq!(attempts, 2);
+    assert_eq!(advanced, Some(FeedBackoff { state, at: early + step, step }));
+
+    // A FeedState change retries immediately and clears LIVE on Done.
+    let next_state = FeedState { finished: 10, ..state };
+    let cleared = heap_early_step(advanced, next_state, early + step + 64, early, true, || {
+        attempts += 1;
+        FeedOutcome::Done
+    });
+    assert_eq!(attempts, 3);
+    assert_eq!(cleared, None);
+
+    // Coalesce disabled: preserves original behavior (Busy clears LIVE).
+    let uncoalesced = heap_early_step(None, state, crate::heapfeed::EARLY_BYTES, crate::heapfeed::EARLY_BYTES, false, || {
+        attempts += 1;
+        FeedOutcome::Busy(state)
+    });
+    assert_eq!(attempts, 4);
+    assert_eq!(uncoalesced, None);
+}
+
 /// A rejection only delays speculative sends on this thread. Normal
 /// submission drains unconditionally, and every retry checks twice.
 pub(crate) fn heap_early(bytes: u64) {
     thread_local! {
-        static LIVE: std::cell::Cell<Option<(FeedState, u64)>> = const { std::cell::Cell::new(None) };
+        static LIVE: std::cell::Cell<Option<FeedBackoff>> = const { std::cell::Cell::new(None) };
     }
-    if LIVE.get().is_some_and(|(state, at)| !FeedState::current().retry(state, bytes, at)) {
+    let current = FeedState::current();
+    let gate = LIVE.get();
+    if gate.is_some_and(|g| !g.should_retry(current, bytes)) {
         return;
     }
     if let Some(host) = host_if_initialized() {
-        LIVE.set(host.feed_checked(crate::heapfeed::take_disjoint).map(|state| (state, bytes)));
+        let next = heap_early_step_with(
+            gate,
+            current,
+            bytes,
+            crate::heapfeed::early_bytes(),
+            crate::heapfeed::coalesce_copy_submit(),
+            feed_ranges(),
+            || host.feed_checked(crate::heapfeed::take_disjoint),
+        );
+        LIVE.set(next);
     }
 }
 
 impl Host {
+    /// Try disjoint staged DMA before waiting for deferred translation.
+    /// `feed_checked` keeps the normal reader proof and staging retirement.
+    pub(crate) fn flush_copy_queue(&self) {
+        if crate::heapfeed::queued() {
+            self.feed_checked(crate::heapfeed::take_disjoint);
+        }
+    }
+
     #[cfg(test)]
     fn try_feed_early(
         &self,
         take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
-    ) -> Option<FeedState> {
+    ) -> FeedOutcome {
         self.feed_checked(|number, live| {
             assert!(live.is_empty());
             take(number)
@@ -6167,7 +6364,7 @@ impl Host {
     fn feed_checked(
         &self,
         take: impl FnOnce(u64, &[(u64, u64)]) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
-    ) -> Option<FeedState> {
+    ) -> FeedOutcome {
         // A live flight or a registered synchronous submitter can still read
         // title memory. The latter has not advanced STARTED yet.
         let state = FeedState::current();
@@ -6177,11 +6374,11 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 c.rejected[0].fetch_add(1, Ordering::Relaxed);
             });
-            return Some(state);
+            return FeedOutcome::Live(state);
         }
         let Ok(lock) = self.submitted.try_lock() else {
             EARLY_FEED_SKIPS.with(|c| c.busy.fetch_add(1, Ordering::Relaxed));
-            return None;
+            return FeedOutcome::Busy(state);
         };
         let _lock = TextureLock::new(lock);
         // Recheck after taking the lock: a synchronous submitter may have
@@ -6195,8 +6392,12 @@ impl Host {
             let done = self.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
             let g = crate::queues::GRAPHICS;
             let graphics_sent = self.signalled[g].load(Ordering::Acquire);
+            let written_ok = |l: &Line| {
+                l.written.is_empty()
+                    || (feed_ranges() && !l.written.iter().any(|&(a, b)| crate::heapfeed::overlaps_heap(a, b)))
+            };
             let covered = match LINE.try_lock() {
-                Ok(l) if !l.settling && l.written.is_empty() =>
+                Ok(l) if !l.settling && written_ok(&l) =>
                     state.covered_ranges(&l.line, done, graphics_sent, &mut live),
                 _ => uncovered(Uncovered::NotReady),
             };
@@ -6206,16 +6407,16 @@ impl Host {
                     #[cfg(feature = "diagnostics")]
                     c.rejected[usize::from(reg_count(state.registering) == 0)].fetch_add(1, Ordering::Relaxed);
                 });
-                return Some(state);
+                return FeedOutcome::Live(state);
             }
         }
         let number = state.started + 1;
         let Some((queued, buffer)) = take(number, &live) else {
             if !live.is_empty() {
                 EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
-                return Some(state);
+                return FeedOutcome::Live(state);
             }
-            return None;
+            return FeedOutcome::Done;
         };
         #[cfg(feature = "diagnostics")]
         if !live.is_empty() {
@@ -6245,7 +6446,7 @@ impl Host {
         EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push((value, held));
         drop(_lock);
         release_early(self);
-        None
+        FeedOutcome::Done
     }
 }
 
@@ -14249,6 +14450,7 @@ fn relay_completions(host: &Host) -> [Option<u64>; 2] {
 struct RetirementWait {
     submission: u64,
     queue: usize,
+    copy_fence: bool,
     target: u64,
     completed_at_check: Option<u64>,
 }
@@ -14266,43 +14468,94 @@ impl std::fmt::Display for FenceCompletion {
 
 impl std::fmt::Display for RetirementWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "submission={} queue={} target_fence={} completed_at_check={}",
-            self.submission,
-            crate::queues::name(self.queue),
-            self.target,
-            FenceCompletion(self.completed_at_check),
-        )
+        if self.copy_fence {
+            write!(
+                f,
+                "submission={} queue={} fence=copy target_fence={} completed_at_check={}",
+                self.submission,
+                crate::queues::name(self.queue),
+                self.target,
+                FenceCompletion(self.completed_at_check),
+            )
+        } else {
+            write!(
+                f,
+                "submission={} queue={} target_fence={} completed_at_check={}",
+                self.submission,
+                crate::queues::name(self.queue),
+                self.target,
+                FenceCompletion(self.completed_at_check),
+            )
+        }
     }
 }
 
 /// Keep only the first unconfirmed flight's values, so reporting needs no line lock.
+#[cfg(test)]
 fn first_blocked(line: &[Late], completed: [Option<u64>; 2]) -> Option<(usize, RetirementWait)> {
+    first_blocked_with_copies(line, completed, Some(u64::MAX)).map(|(i, wait, _)| (i, wait))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockedTargets {
+    queue: u64,
+    copy: u64,
+}
+
+/// Like [`first_blocked`], also holding retirement of any flight whose deferred
+/// copy-queue uploads (`flight.copies`) have not yet completed on `copy_fence`.
+fn first_blocked_with_copies(
+    line: &[Late],
+    completed: [Option<u64>; 2],
+    copy_completed: Option<u64>,
+) -> Option<(usize, RetirementWait, BlockedTargets)> {
+    let any_removed = completed.contains(&None) || copy_completed.is_none();
     line.iter().enumerate().find_map(|(index, item)| {
         let Late::Run(flight) = item else { return None };
         let value = completed[flight.queue];
-        if value.is_some_and(|v| v >= flight.fence) {
+        let queue_done = value.is_some_and(|v| v >= flight.fence);
+        let copies_done = flight.copies == 0 || copy_completed.is_some_and(|c| c >= flight.copies);
+        if queue_done && copies_done {
             return None;
         }
+        let (copy_fence, target, completed_at_check, targets) = if !queue_done {
+            (
+                false,
+                flight.fence,
+                if any_removed { None } else { value },
+                BlockedTargets { queue: flight.fence, copy: if copies_done { 0 } else { flight.copies } },
+            )
+        } else {
+            (
+                true,
+                flight.copies,
+                if any_removed { None } else { copy_completed },
+                BlockedTargets { queue: 0, copy: flight.copies },
+            )
+        };
         let wait = RetirementWait {
             submission: flight.number,
             queue: flight.queue,
-            target: flight.fence,
-            // The other queue's sample can predate removal.
-            completed_at_check: if completed.contains(&None) { None } else { value },
+            copy_fence,
+            target,
+            completed_at_check,
         };
-        Some((index, wait))
+        Some((index, wait, targets))
     })
 }
 
 /// Land in order, including writes and signals behind each completed flight.
 /// Removal on either queue invalidates the whole check, even a ready prefix.
+#[cfg(test)]
 fn landable(line: &[Late], completed: [Option<u64>; 2]) -> Option<usize> {
-    if completed.contains(&None) {
+    landable_with_copies(line, completed, Some(u64::MAX))
+}
+
+fn landable_with_copies(line: &[Late], completed: [Option<u64>; 2], copy_completed: Option<u64>) -> Option<usize> {
+    if completed.contains(&None) || copy_completed.is_none() {
         return None;
     }
-    Some(first_blocked(line, completed).map_or(line.len(), |(index, _)| index))
+    Some(first_blocked_with_copies(line, completed, copy_completed).map_or(line.len(), |(index, _, _)| index))
 }
 
 fn flights_in_items(items: &[Late]) -> Vec<&Flight> {
@@ -14326,6 +14579,9 @@ mod retirement_tests {
             number,
             queue,
             fence,
+            sends_fence: 0,
+            copies: 0,
+            feed_summary: None,
             lists: Vec::new(),
             order: Vec::new(),
             card: None,
@@ -14801,7 +15057,299 @@ mod retirement_tests {
             pending_summary_requires_complete_submission_coverage();
             live_fed_ranges_preserve_holes_and_cover_overflow();
             live_fed_ranges_reject_overlap_wrap_and_bare_holds();
+            early_feed_range_covers_non_fed_sends_fence_and_rejects_unaccounted();
+            early_feed_range_uses_feed_summary_and_rejects_unknown_or_overlap();
+            early_feed_range_rejects_opaque_graphics_sends();
+            early_feed_range_rejects_fed_compute_submission_touches();
+            early_feed_range_rejects_joined_unknown_touch();
         });
+    }
+
+    fn early_feed_range_covers_non_fed_sends_fence_and_rejects_unaccounted() {
+        let mut g1 = flight(1, GRAPHICS, 2);
+        let Late::Run(f) = &mut g1 else { unreachable!() };
+        f.sends_fence = 1;
+        f.feed_summary = Some(FeedSummary {
+            from: 1,
+            buffers_known: true,
+            fed_heap: true,
+            fed_bounds: Some((0x100, 0x200)),
+            unknown_fed: false,
+        });
+        let mut c2 = flight(2, COMPUTE, 5);
+        let Late::Run(f) = &mut c2 else { unreachable!() };
+        f.sends_fence = 3;
+        f.feed_summary = Some(FeedSummary {
+            from: 4,
+            buffers_known: true,
+            fed_heap: false,
+            fed_bounds: None,
+            unknown_fed: false,
+        });
+        let mut g3 = flight(3, GRAPHICS, 4);
+        let Late::Run(f) = &mut g3 else { unreachable!() };
+        f.feed_summary = Some(FeedSummary {
+            from: 3,
+            buffers_known: true,
+            fed_heap: true,
+            fed_bounds: Some((0x400, 0x500)),
+            unknown_fed: false,
+        });
+
+        let state = FeedState { started: 3, finished: 0, registering: 0 };
+        let mut live = LiveRanges::new();
+        assert!(state.covered_ranges(&[g1, c2, g3], [0, 0], 4, &mut live));
+        assert_eq!(live.as_slice(), &[(0x100, 0x200), (0x400, 0x500)]);
+        assert!(live.iter().all(|&r| crate::heapfeed::disjoint(r, 0x200, 0x200)));
+        assert!(!live.iter().all(|&r| crate::heapfeed::disjoint(r, 0x180, 0x100)));
+
+        // Unaccounted graphics signal (sends_fence = 0) must still fail GraphicsSequence.
+        let mut bad = flight(1, GRAPHICS, 2);
+        let Late::Run(f) = &mut bad else { unreachable!() };
+        f.feed_summary = Some(FeedSummary {
+            from: 1,
+            buffers_known: true,
+            fed_heap: false,
+            fed_bounds: None,
+            unknown_fed: false,
+        });
+        live.clear();
+        assert!(!FeedState { started: 1, finished: 0, registering: 0 }.covered_ranges(&[bad], [0, 0], 2, &mut live));
+    }
+
+    fn early_feed_range_rejects_opaque_graphics_sends() {
+        let nonfed = SendKeys::of(&PreSend::default(), false);
+        let opaque = SendKeys::of(&PreSend::default(), true);
+        let fed = SendKeys { fed_heap: true, ..Default::default() };
+        for (keys, accepted) in [(nonfed, true), (opaque, false), (fed, false)] {
+            let mut item = flight(1, GRAPHICS, 2);
+            let Late::Run(f) = &mut item else { unreachable!() };
+            // The first outstanding signal belongs to a submission-side
+            // graphics send. Flight lists themselves have no fed accesses.
+            f.sends_fence = if keys.may_touch_fed_heap() { 0 } else { 1 };
+            f.feed_summary = Some(FeedSummary {
+                from: 1,
+                buffers_known: true,
+                fed_heap: false,
+                fed_bounds: None,
+                unknown_fed: false,
+            });
+            let state = FeedState { started: 1, finished: 0, registering: 0 };
+            let mut live = LiveRanges::new();
+            assert_eq!(state.covered_ranges(&[item], [0, 0], 2, &mut live), accepted,
+                "opaque={}, fed={}", keys.opaque, keys.fed_heap);
+        }
+    }
+
+    fn early_feed_range_rejects_fed_compute_submission_touches() {
+        let opaque = SendKeys::of(&PreSend::default(), true);
+        let fed = SendKeys { fed_heap: true, ..Default::default() };
+        for keys in [opaque, fed] {
+            let touch_unknown = touch_unknown_for_feed(
+                true, false, false, keys.may_touch_fed_heap(), false,
+            );
+            assert!(touch_unknown, "opaque={}, fed={}", keys.opaque, keys.fed_heap);
+
+            // A COMPUTE flight has no GRAPHICS-sequence guard. Without marking the
+            // submission-side send unknown, its list-only Touch would look non-fed.
+            let mut ready = flight(1, COMPUTE, 1);
+            let Late::Run(f) = &mut ready else { unreachable!() };
+            f.sends_fence = 0;
+            f.feed_summary = None;
+            f.touch = Some(FlightTouch::Ready(Box::new(Touch {
+                binding_only: true,
+                unknown_buffers: touch_unknown,
+                ..Default::default()
+            })));
+            let state = FeedState { started: 1, finished: 0, registering: 0 };
+            let mut live = LiveRanges::new();
+            assert!(!state.covered_ranges(&[ready], [0, 0], 1, &mut live));
+
+            let mut pending = flight(1, COMPUTE, 1);
+            let Late::Run(f) = &mut pending else { unreachable!() };
+            f.sends_fence = 0;
+            f.feed_summary = None;
+            f.touch = Some(FlightTouch::Pending {
+                noted: Default::default(),
+                feed: FeedSummary {
+                    from: 1,
+                    buffers_known: true,
+                    fed_heap: false,
+                    fed_bounds: None,
+                    unknown_fed: false,
+                },
+                feed_candidate: !touch_unknown,
+                built: std::sync::OnceLock::new(),
+            });
+            live.clear();
+            assert!(!state.covered_ranges(&[pending], [0, 0], 1, &mut live));
+        }
+    }
+
+    fn early_feed_range_rejects_joined_unknown_touch() {
+        let mut item = flight(1, GRAPHICS, 1);
+        let Late::Run(f) = &mut item else { unreachable!() };
+        f.feed_summary = None;
+        f.touch = Some(FlightTouch::Pending {
+            noted: Default::default(),
+            feed: FeedSummary {
+                from: 1,
+                buffers_known: true,
+                fed_heap: false,
+                fed_bounds: None,
+                unknown_fed: false,
+            },
+            feed_candidate: false,
+            built: std::sync::OnceLock::new(),
+        });
+        let state = FeedState { started: 1, finished: 0, registering: 0 };
+        let mut live = LiveRanges::new();
+        assert!(!state.covered_ranges(&[item], [0, 0], 1, &mut live));
+    }
+
+    fn early_feed_range_uses_feed_summary_and_rejects_unknown_or_overlap() {
+        let state = FeedState { started: 1, finished: 0, registering: 0 };
+        let mut item = flight(1, GRAPHICS, 1);
+        let Late::Run(f) = &mut item else { unreachable!() };
+        // Even when Ready Touch has unknown_buffers=true (e.g. joined non-fed pre.list),
+        // an exact feed_summary covers fed-heap bounds while still rejecting unknown_fed.
+        f.touch = Some(FlightTouch::Ready(Box::new(Touch {
+            from: 0,
+            unknown_buffers: true,
+            ..Default::default()
+        })));
+        f.feed_summary = Some(FeedSummary {
+            from: 0,
+            buffers_known: true,
+            fed_heap: true,
+            fed_bounds: Some((64, 128)),
+            unknown_fed: false,
+        });
+        let mut live = LiveRanges::new();
+        assert!(state.covered_ranges(&[item], [0, 0], 1, &mut live));
+        assert_eq!(live.as_slice(), &[(64, 128)]);
+
+        let mut unknown = flight(1, GRAPHICS, 1);
+        let Late::Run(f) = &mut unknown else { unreachable!() };
+        f.feed_summary = Some(FeedSummary {
+            from: 0,
+            buffers_known: true,
+            fed_heap: true,
+            fed_bounds: Some((64, 128)),
+            unknown_fed: true,
+        });
+        live.clear();
+        assert!(!state.covered_ranges(&[unknown], [0, 0], 1, &mut live));
+    }
+
+    #[test]
+    fn deferred_copy_retirement_holds_landable_until_copy_fence_completes() {
+        let mut c1 = flight(1, COMPUTE, 5);
+        let Late::Run(f) = &mut c1 else { unreachable!() };
+        f.copies = 10;
+        let items = [c1];
+        // Compute queue finished (5 >= 5), but copy_fence is only at 9 < 10.
+        assert_eq!(landable_with_copies(&items, [Some(0), Some(5)], Some(9)), Some(0));
+        let (idx, wait, targets) = first_blocked_with_copies(&items, [Some(0), Some(5)], Some(9)).unwrap();
+        assert_eq!(
+            (idx, wait.submission, wait.copy_fence, wait.target, targets),
+            (0, 1, true, 10, BlockedTargets { queue: 0, copy: 10 })
+        );
+        assert!(wait.to_string().contains("fence=copy target_fence=10 completed_at_check=9"));
+        // Once copy_fence reaches 10, the flight is landable.
+        assert_eq!(landable_with_copies(&items, [Some(0), Some(5)], Some(10)), Some(1));
+        assert!(first_blocked_with_copies(&items, [Some(0), Some(5)], Some(10)).is_none());
+        // Device removal on copy_fence invalidates landable.
+        assert_eq!(landable_with_copies(&items, [Some(0), Some(5)], None), None);
+    }
+
+    #[test]
+    fn relay_targets_never_poison_queue_fence_with_copy_fence_value() {
+        let mut f1 = flight(29734, COMPUTE, 4895);
+        let Late::Run(r1) = &mut f1 else { unreachable!() };
+        r1.copies = 20000;
+        let line1 = [f1];
+        let completed1 = [Some(29000), Some(4895)];
+        let copy_completed1 = Some(19999);
+        let (idx1, wait1, blocked1) =
+            first_blocked_with_copies(&line1, completed1, copy_completed1).unwrap();
+        assert_eq!(idx1, 0);
+        assert_eq!(wait1.queue, COMPUTE);
+        assert_eq!(blocked1, BlockedTargets { queue: 0, copy: 20000 });
+
+        let mut armed = [0u64; 2];
+        let mut armed_copy = 0u64;
+        let mut targets1 = [0u64; 2];
+        if blocked1.queue > 0 {
+            targets1[wait1.queue] = blocked1.queue;
+        }
+        let plan1 = relay_arm_targets(
+            &mut armed,
+            &mut armed_copy,
+            targets1,
+            blocked1.copy,
+            completed1,
+            copy_completed1,
+        );
+        assert_eq!(plan1, RelayArmPlan { queues: [0, 0], copy: 20000 });
+        armed_copy = plan1.copy;
+
+        // Flight 1 landed after copy_fence reached 20000; flight 2 waits on COMPUTE 4896.
+        let line2 = [flight(29735, COMPUTE, 4896)];
+        let completed2 = [Some(29000), Some(4895)];
+        let copy_completed2 = Some(20000);
+        let (idx2, wait2, blocked2) =
+            first_blocked_with_copies(&line2, completed2, copy_completed2).unwrap();
+        assert_eq!(idx2, 0);
+        assert_eq!(wait2.queue, COMPUTE);
+        assert_eq!(blocked2, BlockedTargets { queue: 4896, copy: 0 });
+
+        let mut targets2 = [0u64; 2];
+        if blocked2.queue > 0 {
+            targets2[wait2.queue] = blocked2.queue;
+        }
+        let plan2 = relay_arm_targets(
+            &mut armed,
+            &mut armed_copy,
+            targets2,
+            blocked2.copy,
+            completed2,
+            copy_completed2,
+        );
+        assert_eq!(armed_copy, 0);
+        assert_eq!(plan2, RelayArmPlan { queues: [0, 4896], copy: 0 });
+    }
+
+    #[test]
+    fn independent_compute_rejects_flight_with_deferred_copies() {
+        let mut items = vec![flight(1, GRAPHICS, 9), flight(2, COMPUTE, 4)];
+        let (list, _log) = pix_test_support::mock_host_list();
+        for item in &mut items {
+            let Late::Run(f) = item else { unreachable!() };
+            f.touch = Some(FlightTouch::Ready(Box::default()));
+        }
+        let Late::Run(f) = &mut items[1] else { unreachable!() };
+        f.lists.push(crate::list::Detached::for_test(list));
+        f.order.push(0);
+        assert_eq!(independent_compute(&items), Some(1));
+        let Late::Run(f) = &mut items[1] else { unreachable!() };
+        f.copies = 42;
+        assert_eq!(independent_compute(&items), None);
+    }
+
+    #[test]
+    fn early_feed_range_live_backoff_uses_quarter_step_under_coalesce() {
+        let early = crate::heapfeed::COALESCE_EARLY_BYTES;
+        let state = FeedState { started: 10, finished: 9, registering: 0 };
+        let gate_on = FeedBackoff::from_outcome_with(FeedOutcome::Live(state), early, early, true, true).unwrap();
+        assert_eq!(gate_on.step, early / 4);
+        assert!(!gate_on.should_retry(state, early + early / 4 - 1));
+        assert!(gate_on.should_retry(state, early + early / 4));
+
+        // Default OFF (range_aware = false) preserves full early_bytes step.
+        let gate_off = FeedBackoff::from_outcome_with(FeedOutcome::Live(state), early, early, true, false).unwrap();
+        assert_eq!(gate_off.step, early);
+        assert!(!gate_off.should_retry(state, early + early / 4));
     }
 
     #[test]
@@ -15039,6 +15587,7 @@ mod retirement_tests {
         let expected = RetirementWait {
             submission: 9,
             queue: COMPUTE,
+            copy_fence: false,
             target: 17,
             completed_at_check: Some(16),
         };
@@ -15309,6 +15858,14 @@ struct Sent {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
+    /// Non-fed graphics `sends_signal` fence emitted ahead of this submission
+    /// (0 if none or if any copy touched the fed heap).
+    sends_fence: u64,
+    /// Copy-queue fence value that must complete before this flight may land
+    /// when this submission deferred waiting on `copy_fence` (0 if none).
+    copies: u64,
+    /// Fed-heap coverage summary for early-feed checks when `touch` is `Ready`.
+    feed_summary: Option<FeedSummary>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// Ranges its card copies wrote from other copies ([`Closed`]).
@@ -15339,6 +15896,9 @@ struct Flight {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
+    sends_fence: u64,
+    copies: u64,
+    feed_summary: Option<FeedSummary>,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -15426,7 +15986,9 @@ impl FeedSummary {
     }
 
     fn include(&mut self, list: &HostList, recording: &Recording, steps: FeedSteps) {
-        self.buffers_known &= (recording.enumerated() || steps.enumerated)
+        let access = &list.fed_access;
+        let bounded_fed = access.bounds().is_some();
+        self.buffers_known &= (recording.enumerated() || steps.enumerated || (feed_ranges() && bounded_fed))
             && !recording.heap_buffers && recording.card_reads.is_empty() && !steps.card
             && !list.rt_read.load(Ordering::Relaxed) && !list.rt_write.load(Ordering::Relaxed);
         // Only hold_copy adds held shadows. Every fed hold increments unmatched
@@ -15435,7 +15997,6 @@ impl FeedSummary {
             self.fed_heap = true;
             widen_fed(&mut self.fed_bounds, bounds);
         }
-        let access = &list.fed_access;
         if steps.fed || access.unmatched.load(Ordering::Relaxed) != 0 {
             self.fed_heap = true;
             self.unknown_fed = true;
@@ -17991,7 +18552,8 @@ fn independent_compute(items: &[Late]) -> Option<usize> {
     // Deliberately exhaustive. A second fence must
     // disqualify this path until its completion is independently proven.
     let Late::Run(Flight {
-        number: _, queue: _, fence: _, readback: None, lists, order, card: None, back, closed, backs,
+        number: _, queue: _, fence: _, sends_fence: _, copies: 0, feed_summary: _,
+        readback: None, lists, order, card: None, back, closed, backs,
         touch: Some(FlightTouch::Ready(t)), layers: _, sent_at: _,
     }) = &items[i] else { return None };
     if !back.is_empty() || !closed.is_empty() || !backs.is_empty() {
@@ -18040,6 +18602,40 @@ fn land_lists(
     crate::cardzones::layers_landed(layers, usize::MAX, sent_at);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RelayArmPlan {
+    queues: [u64; 2],
+    copy: u64,
+}
+
+/// Clear completed armed values and return targets that need `SetEventOnCompletion`.
+fn relay_arm_targets(
+    armed: &mut [u64; 2],
+    armed_copy: &mut u64,
+    targets: [u64; 2],
+    copy_target: u64,
+    completed: [Option<u64>; 2],
+    copy_completed: Option<u64>,
+) -> RelayArmPlan {
+    let mut plan = RelayArmPlan { queues: [0; 2], copy: 0 };
+    for queue in 0..2 {
+        if completed[queue].is_some_and(|v| v >= armed[queue]) {
+            armed[queue] = 0;
+        }
+        let target = targets[queue];
+        if target > 0 && target != armed[queue] {
+            plan.queues[queue] = target;
+        }
+    }
+    if copy_completed.is_some_and(|v| v >= *armed_copy) {
+        *armed_copy = 0;
+    }
+    if copy_target > 0 && copy_target != *armed_copy {
+        plan.copy = copy_target;
+    }
+    plan
+}
+
 /// The thread that lands flights ([`late`]): as soon as the card has run
 /// the first flights of the line it takes them, with what follows them,
 /// and does what they left to do ([`Host::relay_land`]); else it waits for
@@ -18063,6 +18659,7 @@ fn relay_worker() {
     };
     let _ = RELAY_EVENT.set(event.0 as usize);
     let mut armed = [0; 2];
+    let mut armed_copy = 0u64;
     let mut fetch: Option<RelayFetch> = None;
     loop {
         let next = {
@@ -18077,9 +18674,12 @@ fn relay_worker() {
                 // make the sample conservative, never confirm a newer mark.
                 drop(line);
                 let completed = relay_completions(host);
+                // SAFETY: a plain query on a fence owned by the host.
+                let copy_completed = completed_fence(unsafe { host.copy_fence.GetCompletedValue() });
                 line = self::line();
-                let Some(n) = landable(&line.line, completed) else {
-                    let blocked = first_blocked(&line.line, completed).map(|(_, wait)| wait);
+                let Some(n) = landable_with_copies(&line.line, completed, copy_completed) else {
+                    let blocked = first_blocked_with_copies(&line.line, completed, copy_completed)
+                        .map(|(_, wait, _)| wait);
                     // Keep the entire batch alive for diagnostics, outside the line lock.
                     // Mark it settling first so concurrent late signals stay queued.
                     let items = line.take_for_device_removal();
@@ -18090,9 +18690,10 @@ fn relay_worker() {
                         None => &"first_unconfirmed=unknown",
                     };
                     tracing::error!(
-                        "submission retirement: fence returned UINT64_MAX; graphics={} compute={}; {first}",
+                        "submission retirement: fence returned UINT64_MAX; graphics={} compute={} copy={}; {first}",
                         FenceCompletion(completed[crate::queues::GRAPHICS]),
                         FenceCompletion(completed[crate::queues::COMPUTE]),
+                        FenceCompletion(copy_completed),
                     );
                     let flights = flights_in_items(&items);
                     // SAFETY: host owns the live device reference for this query.
@@ -18106,10 +18707,13 @@ fn relay_worker() {
                     ));
                 };
                 if n == 0 {
-                    let (_, wait) = first_blocked(&line.line, completed)
+                    let (_, wait, blocked) = first_blocked_with_copies(&line.line, completed, copy_completed)
                         .expect("only an unconfirmed flight can block a nonempty line");
                     let mut targets = [0; 2];
-                    targets[wait.queue] = wait.target;
+                    if blocked.queue > 0 {
+                        targets[wait.queue] = blocked.queue;
+                    }
+                    let copy_target = blocked.copy;
                     if wait.queue == crate::queues::GRAPHICS
                         && let Some(i) = independent_compute(&line.line)
                         && let Late::Run(f) = &mut line.line[i]
@@ -18132,7 +18736,7 @@ fn relay_worker() {
                         }
                         targets[f.queue] = f.fence;
                     }
-                    break Err((wait, targets));
+                    break Err((wait, targets, copy_target, completed, copy_completed));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -18148,11 +18752,19 @@ fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
-            Err((wait, targets)) => {
+            Err((wait, targets, copy_target, completed, copy_completed)) => {
                 let waiting = std::time::Instant::now();
+                let plan = relay_arm_targets(
+                    &mut armed,
+                    &mut armed_copy,
+                    targets,
+                    copy_target,
+                    completed,
+                    copy_completed,
+                );
                 let mut failed = false;
-                for (queue, target) in targets.into_iter().enumerate() {
-                    if target > armed[queue] {
+                for (queue, target) in plan.queues.into_iter().enumerate() {
+                    if target > 0 {
                         // SAFETY: both host fences and the auto-reset event
                         // outlive every registration. Wakes are hints only.
                         if unsafe { host.fences[queue].SetEventOnCompletion(target, event) }.is_ok() {
@@ -18160,6 +18772,15 @@ fn relay_worker() {
                         } else {
                             failed = true;
                         }
+                    }
+                }
+                if plan.copy > 0 {
+                    // SAFETY: copy_fence and the auto-reset event outlive every
+                    // registration; wakes are hints only.
+                    if unsafe { host.copy_fence.SetEventOnCompletion(plan.copy, event) }.is_ok() {
+                        armed_copy = plan.copy;
+                    } else {
+                        failed = true;
                     }
                 }
                 if failed {
@@ -19668,31 +20289,37 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
-        self.behind_copies_for(queue, None);
+        let _ = self.behind_copies_for(queue, None);
     }
 
-    fn behind_copies_for(&self, queue: usize, touch: Option<&Touch>) {
+    fn behind_copies_for(&self, queue: usize, touch: Option<&Touch>) -> u64 {
         self.signal_copies();
-        let value = self.copy_sent.load(Ordering::Acquire);
+        let sent = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
-        if waited[queue] >= value {
-            return;
+        if waited[queue] >= sent {
+            return 0;
         }
-        // The first consumer still owns retirement of this submission's
-        // uploads (including arena cuts). Only a later queue can defer.
-        let (value, _reason) = if waited[crate::queues::other(queue)] < value {
-            (value, CopyReason::FirstConsumer)
+        let range_aware = feed_ranges();
+        // Without range-aware copy retirement, the first consumer owns staging
+        // retirement via FINISHED and must wait unconditionally. With
+        // feed_ranges(), a disjoint submission may defer the GPU wait while
+        // Flight::copies holds relay_worker retirement until copy_fence >= sent.
+        let (value, _reason) = if !range_aware && waited[crate::queues::other(queue)] < sent {
+            (sent, CopyReason::FirstConsumer)
         } else if let Some(t) = touch {
-            COPY_LOG.lock().unwrap_or_else(|e| e.into_inner()).needed(waited[queue], value, t)
+            COPY_LOG.lock().unwrap_or_else(|e| e.into_inner()).needed(waited[queue], sent, t)
+        } else if waited[crate::queues::other(queue)] < sent {
+            (sent, CopyReason::FirstConsumer)
         } else {
-            (value, CopyReason::Unknown)
+            (sent, CopyReason::Unknown)
         };
+        let deferred_copies = if range_aware && value < sent { sent } else { 0 };
         // A partial advance counts as an overlap wait. Only a complete
         // deferral leaves this queue's fence unchanged.
         #[cfg(feature = "diagnostics")]
         COPY_REASONS[_reason as usize].fetch_add(1, Ordering::Relaxed);
         if !advance_copy_wait(&mut waited, queue, value) {
-            return;
+            return deferred_copies;
         }
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         let reached = self.copied();
@@ -19702,7 +20329,7 @@ impl Host {
             0
         };
         if reached >= value {
-            return;
+            return deferred_copies;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
@@ -19711,6 +20338,7 @@ impl Host {
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind_copies(queue, not_run);
+        deferred_copies
     }
 
     /// Host queue `queue`, about to run `runs`, waits first for frame
@@ -20612,6 +21240,9 @@ impl Host {
             keys.extend_buffers(dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).chain(
                 copies.iter().flat_map(|c| [Arc::as_ptr(&c.src) as usize, Arc::as_ptr(&c.dst) as usize])
             ));
+            if dirty.iter().any(|(s, _)| s.fed()) || copies.iter().any(|c| c.src.fed() || c.dst.fed()) {
+                keys.fed_heap = true;
+            }
             self.sends_made.store(true, Ordering::Relaxed);
         }
         if let Some((latest, named, consumers)) = &air
@@ -22437,6 +23068,9 @@ impl Host {
                 number: sent.number,
                 queue: sent.queue,
                 fence: sent.fence,
+                sends_fence: sent.sends_fence,
+                copies: sent.copies,
+                feed_summary: sent.feed_summary,
                 lists,
                 order,
                 card: sent.card,
@@ -22701,6 +23335,9 @@ impl Host {
         for key in textures {
             touch.textures.insert(key, TexUse { write: false, bracket: true });
         }
+        if feed_ranges() && touch.textures.is_empty() {
+            touch.binding_only = true;
+        }
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
             self.graphics_lists(&touch, 0);
         }
@@ -22753,6 +23390,9 @@ impl Host {
                 number,
                 queue: crate::queues::GRAPHICS,
                 fence,
+                sends_fence: 0,
+                copies: 0,
+                feed_summary: None,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: None,
@@ -23234,7 +23874,7 @@ impl Host {
                 && list.skippable_after_steps()
             {
                 // No title work or deferred steps can consume a fed range.
-                feed.buffers_known &= crate::heapfeed::async_unblock_s0();
+                feed.buffers_known &= feed_ranges();
                 // Only skip empty title-owned command lists (never internal layer
                 // lists such as present(), rt, capture, or passrec, which record
                 // directly onto the host list without touching `deferred`). Kept
@@ -23422,7 +24062,9 @@ impl Host {
         let private_mips = pre.unseen_mip && !other_sends;
         let joined = pre.list.is_some()
             && joins_lists(late, queue, card.is_some(), !private_mips && self.has_flights(crate::queues::COMPUTE, 0));
+        let sends_fed = send_keys.may_touch_fed_heap();
         let mut sent = false;
+        let mut sends_fence = 0u64;
         if joined {
             if let Some((_, list)) = &pre.list {
                 crate::cardzones::layer_joined(list);
@@ -23434,6 +24076,9 @@ impl Host {
         } else {
             self.pre_send(this_submission, &mut pre);
             sent = self.sends_signal(&mut submitted, late, std::mem::take(&mut send_keys));
+            if sent && !sends_fed {
+                sends_fence = submitted[crate::queues::GRAPHICS];
+            }
         }
         // The first place of `lists` that is sent.
         let first = usize::from(!joined);
@@ -23441,14 +24086,28 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let feed_candidate = !joined && !sent && !setup && !own && back.is_empty();
+        let range_aware = feed_ranges();
+        let back_fed = back.iter().any(|(s, _)| s.fed());
+        let card_fed = card.as_ref().is_some_and(|c| c.ranges.iter().any(|r| r.shadow.fed()));
+        let feed_candidate = if range_aware {
+            !own && !sends_fed && !back_fed && !card_fed
+        } else {
+            !joined && !sent && !setup && !own && back.is_empty()
+        };
+        let touch_unknown = touch_unknown_for_feed(range_aware, joined, own, sends_fed, feed_candidate);
+        let pending_candidate = if range_aware { !touch_unknown } else { feed_candidate };
         let mut touch = if late {
             let from = submitted[queue];
             feed.from = from;
-            feed.buffers_known &= noted.read.is_empty() && card.is_none();
+            feed.buffers_known &= noted.read.is_empty() && if range_aware { !card_fed } else { card.is_none() };
+            let copy_sent = self.copy_sent.load(Ordering::Acquire);
+            let copy_waited = *self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
             let copies_pending = !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
-                && copy_touch_needed(queue, self.copy_sent.load(Ordering::Acquire),
-                    *self.copy_waited.lock().unwrap_or_else(|e| e.into_inner()));
+                && if range_aware {
+                    copy_waited[queue] < copy_sent
+                } else {
+                    copy_touch_needed(queue, copy_sent, copy_waited)
+                };
             if own || copies_pending
                 || (queue == crate::queues::COMPUTE && (sent || self.sends_at.load(Ordering::Acquire) > floor)) {
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
@@ -23467,7 +24126,7 @@ impl Host {
                     Some(FlightTouch::Pending {
                         noted,
                         feed,
-                        feed_candidate,
+                        feed_candidate: pending_candidate,
                         built: std::sync::OnceLock::new(),
                     })
                 }
@@ -23480,20 +24139,22 @@ impl Host {
                 Some(FlightTouch::Pending {
                     noted,
                     feed,
-                    feed_candidate,
+                    feed_candidate: pending_candidate,
                     built: std::sync::OnceLock::new(),
                 })
             }
         } else {
             None
         };
-        if !feed_candidate && let Some(FlightTouch::Ready(t)) = &mut touch {
+        if touch_unknown && let Some(FlightTouch::Ready(t)) = &mut touch {
             t.unknown_buffers = true;
         }
+        let feed_summary = (range_aware && feed_candidate && !touch_unknown && late).then_some(feed);
         let prepared = std::time::Instant::now();
         SUBMISSION_US[0].fetch_add(prep.preparing_us(prepared), Ordering::Relaxed);
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            let mut deferred_copies = 0u64;
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -23507,10 +24168,11 @@ impl Host {
                 ends.retain(|&end| end < lists.len());
                 // Unknown or deferred touches include bindless readers.
                 let consumer = match &touch {
+                    Some(FlightTouch::Ready(t)) if range_aware && !joined && !own => Some(t.as_ref()),
                     Some(FlightTouch::Ready(t)) if !joined && !sent && !setup && !own && back.is_empty() => Some(t.as_ref()),
                     _ => None,
                 };
-                self.behind_copies_for(queue, consumer);
+                deferred_copies = self.behind_copies_for(queue, consumer);
                 self.behind_frame_generation(queue, runs);
                 self.send_groups(&mut submitted, queue, &lists, first, &ends, &scopes)
             });
@@ -23584,6 +24246,9 @@ impl Host {
                 number: this_submission,
                 queue,
                 fence,
+                sends_fence,
+                copies: deferred_copies,
+                feed_summary,
                 card,
                 back,
                 closed,
@@ -29917,6 +30582,7 @@ pub(crate) mod alone_in_process {
             .env(MARKER, of)
             // Isolated submission tests opt in explicitly, regardless of the parent environment.
             .env_remove("LARP_ASYNC_UNBLOCK_S0")
+            .env_remove("LARP_COALESCE_COPY_SUBMIT")
             .env_remove("LARP_EARLY_FEED_RANGE")
             .env_remove("LARP_EXACT_UNTOLD")
             .env_remove("LARP_EARLY_PREFIX_SUBMIT")
@@ -38604,6 +39270,32 @@ mod lazy_touch_and_submit_tests {
         assert!(!advance_copy_wait(&mut waited, COMPUTE, 7));
         assert!(advance_copy_wait(&mut waited, COMPUTE, 9));
         assert_eq!(waited, [7, 9]);
+    }
+
+    #[test]
+    fn disjoint_compute_skips_fed_heap_copy_batch_while_overlapping_waits() {
+        let mut log = CopyLog::default();
+        let b = log.batch(5);
+        b.fed_heap = true;
+
+        // Compute submission that does not touch the fed heap skips wait.
+        let non_fed = Touch { texture_tables: true, ..Default::default() };
+        assert_eq!(log.needed(4, 5, &non_fed), (4, CopyReason::Disjoint));
+
+        // Compute submission touching the fed heap must still wait on fence 5.
+        let fed = Touch {
+            fed_heap: true,
+            ..Default::default()
+        };
+        assert_eq!(log.needed(4, 5, &fed), (5, CopyReason::Overlap));
+
+        // Unknown fed-heap bounds must still wait on fence 5.
+        let unknown_fed = Touch {
+            fed_heap: true,
+            unknown_fed: true,
+            ..Default::default()
+        };
+        assert_eq!(log.needed(4, 5, &unknown_fed), (5, CopyReason::Overlap));
     }
 
     #[test]

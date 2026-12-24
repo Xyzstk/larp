@@ -5502,6 +5502,11 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
     thin::frame(now);
 }
 
+/// Whether any list in `lists` has an unfinished deferred translation worker.
+pub(crate) fn thin_has_pending_work(lists: &[This]) -> bool {
+    thin::has_pending_work(lists)
+}
+
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
 pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {

@@ -730,9 +730,19 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// The bytes of the copies queued since they last went to the copy queue.
 static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
 pub(crate) fn queued_bytes() -> u64 {
     QUEUED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Copy-queue submission coalescing (`LARP_COALESCE_COPY_SUBMIT`, default on;
+/// set `LARP_COALESCE_COPY_SUBMIT=0` to disable): raises the speculative
+/// early-feed threshold from `512 KiB` to `2 MiB`, gates pre-translation
+/// `flush_copy_queue()` on that threshold and pending deferred-translation
+/// worker waits, and backs off speculative `heap_early` retries when
+/// `Host::submitted` is busy.
+pub(crate) fn coalesce_copy_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_COALESCE_COPY_SUBMIT").unwrap_or(true))
 }
 
 /// Queued bytes from which an announcement sends them to the copy queue
@@ -745,9 +755,27 @@ pub(crate) fn queued_bytes() -> u64 {
 /// still runs the frame before.
 pub(crate) const EARLY_BYTES: u64 = 512 << 10;
 
-/// Whether the queued copies are [`EARLY_BYTES`] or more.
+/// Raised speculative early-feed threshold when `LARP_COALESCE_COPY_SUBMIT`
+/// is enabled (default on) so `ASYNC_GAP=1024` bridging does not trigger
+/// mid-frame copy submits too early.
+pub(crate) const COALESCE_EARLY_BYTES: u64 = 2 << 20;
+
+/// Returns the speculative early-feed byte threshold for `coalesce`.
+#[inline]
+pub(crate) const fn early_bytes_for(coalesce: bool) -> u64 {
+    if coalesce { COALESCE_EARLY_BYTES } else { EARLY_BYTES }
+}
+
+/// Active speculative early-feed byte threshold (`2 MiB` when
+/// `LARP_COALESCE_COPY_SUBMIT` is enabled (default on), `512 KiB` when set to `0`).
+#[inline]
+pub(crate) fn early_bytes() -> u64 {
+    early_bytes_for(coalesce_copy_submit())
+}
+
+/// Whether the queued copies have reached the active early-feed threshold.
 fn early_due(queued: u64) -> bool {
-    queued >= EARLY_BYTES
+    queued >= early_bytes()
 }
 
 pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
@@ -1318,6 +1346,15 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn holds(at: u64, len: u64) -> bool {
     let (start, end) = watch_range();
     end != 0 && at >= start && at.saturating_add(len) <= end
+}
+
+/// Whether title memory `[from, to)` intersects the fed graphics heap's range.
+pub(crate) fn overlaps_heap(from: usize, to: usize) -> bool {
+    if from >= to {
+        return false;
+    }
+    let (start, end) = watch_range();
+    end != 0 && (from as u64) < end && (to as u64) > start
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is
@@ -3176,6 +3213,19 @@ mod coalesce_tests {
     use super::*;
 
     #[test]
+    fn overlaps_heap_checks_half_open_intersection() {
+        let _guard = test_watch_range(0x1000, 0x2000);
+        assert!(!overlaps_heap(0x0000, 0x1000));
+        assert!(!overlaps_heap(0x2000, 0x3000));
+        assert!(!overlaps_heap(0x1500, 0x1500));
+        assert!(!overlaps_heap(0x1600, 0x1500));
+        assert!(overlaps_heap(0x0f00, 0x1001));
+        assert!(overlaps_heap(0x1fff, 0x2100));
+        assert!(overlaps_heap(0x1200, 0x1400));
+        assert!(overlaps_heap(0x0800, 0x3000));
+    }
+
+    #[test]
     fn bridge_limits_bound_both_budgets_and_preserve_zero() {
         assert_eq!(BridgeLimits::bounded(None, None), BridgeLimits { gap: 1024, cap: 1 << 20 });
         assert_eq!(BridgeLimits::bounded(Some(0), Some(0)), BridgeLimits { gap: 0, cap: 0 });
@@ -3896,11 +3946,50 @@ mod tests {
     fn queued_copies_go_early_from_the_threshold_on_and_not_before() {
         // Small batches wait for the next submission; a frame's 22-25 MB
         // goes in many early sends.
+        let threshold = early_bytes();
         assert!(!early_due(0));
-        assert!(!early_due(EARLY_BYTES - 1));
-        assert!(early_due(EARLY_BYTES));
-        assert!(EARLY_BYTES >= 64 << 10 && EARLY_BYTES <= 4 << 20);
-        assert!(25_000_000 / EARLY_BYTES >= 8);
+        assert!(!early_due(threshold - 1));
+        assert!(early_due(threshold));
+        assert!(threshold >= 64 << 10 && threshold <= 4 << 20);
+        assert!(25_000_000 / threshold >= 8);
+    }
+
+    #[test]
+    fn early_bytes_threshold_follows_coalesce_copy_submit() {
+        assert_eq!(early_bytes_for(false), 512 << 10);
+        assert_eq!(early_bytes_for(true), 2 << 20);
+        assert_eq!(early_bytes_for(false), EARLY_BYTES);
+        assert_eq!(early_bytes_for(true), COALESCE_EARLY_BYTES);
+    }
+
+    #[test]
+    fn coalesce_copy_submit_defaults_to_2_mib_threshold() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "coalesce_copy_submit_defaults_to_2_mib_threshold",
+            &[],
+            || {
+                assert!(coalesce_copy_submit());
+                assert_eq!(early_bytes(), 2 << 20);
+                assert!(!early_due((2 << 20) - 1));
+                assert!(early_due(2 << 20));
+            },
+        );
+    }
+
+    #[test]
+    fn coalesce_copy_submit_off_selects_512_kib_threshold() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "coalesce_copy_submit_off_selects_512_kib_threshold",
+            &[("LARP_COALESCE_COPY_SUBMIT", "0")],
+            || {
+                assert!(!coalesce_copy_submit());
+                assert_eq!(early_bytes(), 512 << 10);
+                assert!(!early_due((512 << 10) - 1));
+                assert!(early_due(512 << 10));
+            },
+        );
     }
 
     #[test]

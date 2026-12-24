@@ -1156,6 +1156,14 @@ impl crate::queue::EarlyPrefix for [This] {
     }
 }
 
+/// Whether any list in `lists` is a deferred front whose translation worker
+/// has not finished yet (so `submitted(lists)` will wait on workers).
+pub(crate) fn has_pending_work(lists: &[This]) -> bool {
+    lists.iter().any(|&l| {
+        is_front(l) && front(l).recording.as_ref().is_some_and(|r| !r.done())
+    })
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {

@@ -950,6 +950,22 @@ fn with_prefix(this: This, send: impl FnOnce()) -> bool {
     true
 }
 
+/// Whether `execute` should speculatively flush the copy queue before waiting
+/// for deferred translation. When `coalesce` is false (`LARP_COALESCE_COPY_SUBMIT=0`),
+/// preserves `origin/main` behavior (no pre-translation flush). When `coalesce` is
+/// true, flushes only when queued bytes have reached `threshold` (`2 MiB`) and
+/// deferred workers actually need to be waited on; otherwise `Host::submit`
+/// drains all copies in one Copy Queue submission + one `signal_copies()`.
+#[inline]
+const fn should_flush_copy_before_submit(
+    coalesce: bool,
+    queued_bytes: u64,
+    threshold: u64,
+    needs_worker_wait: bool,
+) -> bool {
+    coalesce && queued_bytes >= threshold && needs_worker_wait
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
@@ -958,6 +974,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
+        let coalesce = crate::heapfeed::coalesce_copy_submit();
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         if early_prefix_submit() && lists.len() > 1 && !this.is_null()
@@ -977,6 +994,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             || (crate::queues::compute_type() == crate::queues::COMPUTE_TYPE
                 && lists.iter().any(|&l| crate::list::kind_of(l) == Some(2)))
         {
+            if coalesce {
+                let queued = crate::heapfeed::queued_bytes();
+                let threshold = crate::heapfeed::early_bytes();
+                let needs_wait = queued >= threshold && crate::list::thin_has_pending_work(lists);
+                if should_flush_copy_before_submit(true, queued, threshold, needs_wait) {
+                    host.flush_copy_queue();
+                }
+            }
             made = crate::list::thin_submitted(lists);
             &made[..]
         } else {
@@ -2105,6 +2130,22 @@ mod tests {
     fn early_prefix_respects_opt_out() {
         crate::host::alone_in_process::alone(module_path!(), "early_prefix_respects_opt_out",
             &[("LARP_EARLY_PREFIX_SUBMIT", "0")], || assert!(!early_prefix_submit()));
+    }
+
+    #[test]
+    fn coalesce_copy_submit_gates_pre_translation_flush() {
+        let threshold = crate::heapfeed::COALESCE_EARLY_BYTES;
+        // Off (coalesce = false): preserves origin/main behavior (no pre-translation flush).
+        assert!(!should_flush_copy_before_submit(false, 0, crate::heapfeed::EARLY_BYTES, false));
+        assert!(!should_flush_copy_before_submit(false, 0, crate::heapfeed::EARLY_BYTES, true));
+        assert!(!should_flush_copy_before_submit(false, threshold, threshold, true));
+        // Coalesced (coalesce = true): requires both queued >= 2 MiB and a pending worker wait.
+        assert!(!should_flush_copy_before_submit(true, 0, threshold, false));
+        assert!(!should_flush_copy_before_submit(true, 0, threshold, true));
+        assert!(!should_flush_copy_before_submit(true, threshold - 1, threshold, true));
+        assert!(!should_flush_copy_before_submit(true, threshold, threshold, false));
+        assert!(should_flush_copy_before_submit(true, threshold, threshold, true));
+        assert!(should_flush_copy_before_submit(true, threshold + 4096, threshold, true));
     }
 
     #[test]

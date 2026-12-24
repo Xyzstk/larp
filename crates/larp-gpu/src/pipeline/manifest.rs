@@ -426,6 +426,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ASYNC_UNBLOCK_S0",
     "LARP_EARLY_FEED_RANGE",
     "LARP_EARLY_PREFIX_SUBMIT",
+    "LARP_COALESCE_COPY_SUBMIT",
     "LARP_MERGE_TITLE_LISTS",
     "LARP_EXACT_UNTOLD",
     "LARP_DYNAMIC_TEX_ORDER",
@@ -2105,6 +2106,7 @@ mod tests {
             "LARP_ASYNC_UNBLOCK_S0",
             "LARP_EARLY_FEED_RANGE",
             "LARP_EARLY_PREFIX_SUBMIT",
+            "LARP_COALESCE_COPY_SUBMIT",
             "LARP_EXACT_UNTOLD",
             "LARP_DYNAMIC_TEX_ORDER",
         ] {
@@ -2197,6 +2199,8 @@ mod tests {
             assert!(!affects_blobs(OsStr::new(knob)));
             assert!(affects_blobs(OsStr::new(&format!("{knob}_EXTRA"))));
         }
+        assert!(RUNTIME_ONLY.contains(&"LARP_COALESCE_COPY_SUBMIT"));
+        assert!(!affects_blobs(OsStr::new("LARP_COALESCE_COPY_SUBMIT")));
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
