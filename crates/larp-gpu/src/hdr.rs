@@ -1,4 +1,5 @@
-//! HDR10 presentation (`LARP_HDR=1`): queries the host display's HDR luminance
+//! HDR10 presentation (`LARP_HDR=1`): queries the HDR luminance of the
+//! monitor the game window is on
 //! via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and configures
 //! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 //!
@@ -22,6 +23,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+};
+use windows::Win32::Graphics::Gdi::{
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::core::Interface;
 
@@ -129,9 +133,44 @@ pub fn hdr_enabled() -> bool {
 mod tests {
     use super::{
         HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, env_max_nits, env_paper_white,
-        hdr_wanted, nits_wanted,
+        hdr_wanted, nits_wanted, pick_output,
     };
     use std::sync::atomic::Ordering;
+    use windows::Win32::Graphics::Gdi::HMONITOR;
+
+    #[test]
+    fn the_output_is_the_one_the_window_is_on() {
+        let monitor = |i: usize| HMONITOR(i as *mut _);
+        // The second monitor, wherever it hangs, and the first.
+        let two = [(monitor(1), true), (monitor(2), true)];
+        assert_eq!(pick_output(&two, monitor(1)), Some(0));
+        assert_eq!(pick_output(&two, monitor(2)), Some(1));
+        // An output that is no part of the desktop is not taken.
+        let off = [(monitor(3), false), (monitor(2), true)];
+        assert_eq!(pick_output(&off, monitor(3)), None);
+        assert_eq!(pick_output(&off, monitor(2)), Some(1));
+        assert_eq!(pick_output(&[], monitor(1)), None);
+    }
+
+    /// The window's monitor is known, but its output could not be asked: the
+    /// other monitors are not asked in its place, or the HDR of one would be
+    /// taken for a screen without it.
+    #[test]
+    fn a_known_monitor_with_no_output_takes_no_other() {
+        let monitor = |i: usize| HMONITOR(i as *mut _);
+        let two = [(monitor(1), true), (monitor(2), true)];
+        assert_eq!(pick_output(&two, monitor(9)), None);
+        assert_eq!(pick_output(&two[1..], monitor(1)), None);
+        assert_eq!(pick_output(&two, monitor(2)), Some(1), "one that is there is found");
+    }
+
+    #[test]
+    fn with_no_monitor_known_the_first_output_on_the_desktop_counts() {
+        let monitor = |i: usize| HMONITOR(i as *mut _);
+        let off = [(monitor(3), false), (monitor(2), true)];
+        assert_eq!(pick_output(&off, HMONITOR::default()), Some(1));
+        assert_eq!(pick_output(&[(HMONITOR::default(), false)], HMONITOR::default()), None);
+    }
 
     #[test]
     fn the_settings_row_has_the_last_word_on_hdr_and_nothing_asked_leaves_the_variable() {
@@ -249,18 +288,54 @@ pub fn paper_white() -> f32 {
     asked_nits(PAPER_WHITE_ASKED.load(Ordering::Relaxed)).unwrap_or_else(env)
 }
 
+/// Every output of every adapter, in DXGI's order. A laptop's panel often
+/// hangs on the second adapter, and a second monitor is the first adapter's
+/// second output.
+fn outputs() -> Vec<DXGI_OUTPUT_DESC1> {
+    // SAFETY: plain queries of objects made here.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return Vec::new();
+    };
+    // (Each enumeration ends at its first error, `DXGI_ERROR_NOT_FOUND` past
+    // the last.)
+    // SAFETY: as above.
+    let adapters = (0..).map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok());
+    adapters
+        // SAFETY: as above.
+        .flat_map(|adapter| (0..).map_while(move |i| unsafe { adapter.EnumOutputs(i) }.ok()))
+        // SAFETY: as above.
+        .filter_map(|output| unsafe { output.cast::<IDXGIOutput6>().ok()?.GetDesc1() }.ok())
+        .collect()
+}
+
+/// The place in `outputs` (each its monitor, and whether it is part of the
+/// desktop) of the one on `monitor`. `None` if `monitor` is known and none of
+/// them is on it: another monitor's HDR never counts for it. The first on
+/// the desktop if Windows named no monitor.
+fn pick_output(outputs: &[(HMONITOR, bool)], monitor: HMONITOR) -> Option<usize> {
+    outputs.iter().position(|&(m, desktop)| desktop && (monitor.is_invalid() || m == monitor))
+}
+
+/// The output the game window is on; before there is a window, the primary
+/// monitor's.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let output = adapter.EnumOutputs(0).ok()?;
-        let output6: IDXGIOutput6 = output.cast().ok()?;
-        output6.GetDesc1().ok()
-    }
+    // SAFETY: both take any window or point and only ask.
+    let monitor = unsafe {
+        match crate::host::shown_window() {
+            Some(window) => MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY),
+        }
+    };
+    let outputs = outputs();
+    let places: Vec<_> = outputs.iter().map(|d| (d.Monitor, d.AttachedToDesktop.as_bool())).collect();
+    pick_output(&places, monitor).map(|i| outputs[i])
 }
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// `LARP_HDR=1` and the Windows display is in HDR mode.
+/// `LARP_HDR=1` and the monitor the game window is on is in HDR mode.
+///
+/// Asked once: the title's answer and the swap chain's colour space must
+/// agree, so a window moved to another monitor later changes nothing.
 pub fn display_info() -> Option<[f32; 3]> {
     static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
     *INFO.get_or_init(|| {
@@ -273,6 +348,7 @@ pub fn display_info() -> Option<[f32; 3]> {
         };
         tracing::info!(
             asked_by = if HDR_ASKED.load(Ordering::Relaxed) == 2 { "the settings (the hdr row, or LARP_HDR through it)" } else { "the variable" },
+            output = String::from_utf16_lossy(&d.DeviceName).trim_end_matches('\0'),
             color_space = d.ColorSpace.0,
             min_nits = d.MinLuminance,
             max_nits = d.MaxLuminance,
@@ -282,7 +358,7 @@ pub fn display_info() -> Option<[f32; 3]> {
         if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
             tracing::warn!(
                 color_space = d.ColorSpace.0,
-                "HDR: Windows display is not in HDR mode; falling back to SDR"
+                "HDR: the monitor the game window is on is not in HDR mode; falling back to SDR"
             );
             return None;
         }

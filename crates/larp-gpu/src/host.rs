@@ -35540,6 +35540,13 @@ pub fn presentation_hwnd() -> *mut std::ffi::c_void {
     SHOWN_IN.load(Ordering::Acquire) as *mut _
 }
 
+/// The window the picture is shown in; before there is a swap chain, the one
+/// the presenter would pick.
+pub(crate) fn shown_window() -> Option<HWND> {
+    let shown = HWND(presentation_hwnd());
+    if window_alive(shown) { Some(shown) } else { title_window() }
+}
+
 /// Retire a presentation window on `WM_NCDESTROY`, before the next Present.
 /// A helper's destruction or a late notification for the previous window
 /// must leave the current presentation window alone.
