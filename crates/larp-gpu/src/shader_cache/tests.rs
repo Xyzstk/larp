@@ -108,6 +108,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         coherent_views_enabled: false,
         loop_exit: false,
         join_edges: false,
+        loop_fold: larp_shader::emit::LoopFold::Off,
         defer_pixel_discards: false,
         single_return: false,
         no_live_quads: None,
@@ -1714,6 +1715,8 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { loop_exit: true, ..base.settings });
     check(SettingsKeyInputs { join_edges: true, ..base.settings });
     check(SettingsKeyInputs { kills_go_on: Some("all"), ..base.settings });
+    check(SettingsKeyInputs { loop_fold: larp_shader::emit::LoopFold::Barriers, ..base.settings });
+    check(SettingsKeyInputs { loop_fold: larp_shader::emit::LoopFold::All, ..base.settings });
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
     check(SettingsKeyInputs { fast_buf_addr: true, ..base.settings });

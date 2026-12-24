@@ -2002,6 +2002,10 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
+    /// `LARP_LOOP_FOLD` ([`super::loop_fold`]): loops closed by jumps that meet the limit where
+    /// they leave by themselves ([`Self::ways_out`]): by the IR block that leaves, the loop's
+    /// header and the block it leaves to.
+    fold_ways: HashMap<usize, (usize, usize)>,
     /// `LARP_LOOP_EXIT`: the thread's own variable (i32, 0 at the start) that says a folded
     /// loop with a loop around it stopped it at the iteration limit. The folded loops around
     /// then leave at their next latch, so a stuck inner loop no longer starts over, to its
@@ -7992,6 +7996,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             latch_next: HashMap::new(),
+            fold_ways: HashMap::new(),
             stuck: None,
             folded: None,
             abort: None,
@@ -8814,6 +8819,10 @@ impl<'a> Lower<'a> {
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
+        }
+        // Not while lowered as lane pairs: the stuck flag is a store, which makes the pairing refuse the program.
+        if !LANE_PAIRS.get() && super::loop_fold().takes(self.s.pixel, p) {
+            self.fold_ways = self.ways_out(&order);
         }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
@@ -22350,6 +22359,13 @@ impl<'a> Lower<'a> {
                 self.counters.get_mut(&t).expect("header").1.push((next, c));
                 Term::Br(self.block[t].expect("reachable"))
             }
+            LaneExit::Jump(t) if self.rpo[t] <= self.rpo[b] && self.is_folded(t) => {
+                // (`LARP_LOOP_FOLD`: counted here, limited where the loop leaves)
+                let (_, next) = self.count_ahead(t, pred::IUGE);
+                let c = self.cur;
+                self.counters.get_mut(&t).expect("header").1.push((next, c));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -22453,7 +22469,29 @@ impl<'a> Lower<'a> {
                 // (`LARP_LOOP_EXIT`: a latch of its own behind this branch is counted here,
                 // and the limit leaves through the branch's other side, the loop's exit)
                 let folded = self.folded_loop(b);
-                let cond = if let Some(l) = folded.filter(|l| l.latch == taken) {
+                let cond = if let Some(&(h, out)) = self.fold_ways.get(&b) {
+                    // (`LARP_LOOP_FOLD`: the passes made so far, before this way out)
+                    let count = self.counters[&h].0;
+                    let over = self.over_limit(count);
+                    let no = self.s.m.bool(false);
+                    let leaves = out == taken;
+                    let goes_on = |l: &mut Self, stop: V| {
+                        let (yes, else_) = if leaves { (no, stop) } else { (stop, no) };
+                        l.s.m.select(l.cur, cond, yes, else_)
+                    };
+                    if super::loop_report() {
+                        let stopped = goes_on(self, over);
+                        self.report_limit(h, stopped);
+                    }
+                    let halt = self.halt_folded(over);
+                    let stopped = goes_on(self, halt);
+                    self.mark_stuck(stopped);
+                    if leaves {
+                        self.s.m.bin(self.cur, Bin::Or, cond, halt)
+                    } else {
+                        self.s.m.select(self.cur, halt, no, cond)
+                    }
+                } else if let Some(l) = folded.filter(|l| l.latch == taken) {
                     // (`cond` stays in the loop)
                     let h = l.header;
                     let (over, next) = self.count_ahead(h, pred::IUGE);
@@ -22578,6 +22616,10 @@ impl<'a> Lower<'a> {
             return None;
         }
         let LaneExit::Jump(h) = self.x.st.exits[latch] else { return None };
+        // (One limit a loop: this one has it at its own way out.)
+        if self.is_folded(h) {
+            return None;
+        }
         if !self.counters.contains_key(&h) || self.rpo[h] > self.rpo[latch] || h == latch {
             return None;
         }
@@ -22643,7 +22685,8 @@ impl<'a> Lower<'a> {
         if found.is_empty() {
             return HashMap::new();
         }
-        // The loops that are not folded cannot leave by the flag.
+        // The loops that are not folded cannot leave by the flag. (Those of `LARP_LOOP_FOLD`
+        // can; counted here, they only make a loop in them use it.)
         let mut unfolded = Vec::new();
         for (h, block) in self.x.p.blocks.iter().enumerate() {
             for &q in &block.preds {
@@ -22656,7 +22699,9 @@ impl<'a> Lower<'a> {
         found
             .iter()
             .map(|(b, latch, header, inside)| {
-                let holds_folded = found.iter().any(|(o, ..)| o != b && inside.contains(o));
+                // (a loop that `LARP_LOOP_FOLD` limits at its way out sets the flag as well)
+                let holds_folded = found.iter().any(|(o, ..)| o != b && inside.contains(o))
+                    || self.fold_ways.keys().any(|o| inside.contains(o));
                 let in_folded = found.iter().any(|(o, _, _, around)| o != b && around.contains(b));
                 let in_unfolded = unfolded.iter().any(|around| around.contains(b));
                 let l = FoldedLoop {
@@ -22668,6 +22713,74 @@ impl<'a> Lower<'a> {
                 (*b, l)
             })
             .collect()
+    }
+
+    /// Whether the loop of header `h` is one of [`Self::fold_ways`].
+    fn is_folded(&self, h: usize) -> bool {
+        self.fold_ways.values().any(|&(header, _)| header == h)
+    }
+
+    /// `LARP_LOOP_FOLD`: for each counted loop whose every back edge is a jump, the last block
+    /// in it that all its passes go through and whose branch leaves it on one side (see
+    /// [`Self::fold_ways`]). Met there, the limit sends a lane on behind the loop with the lanes
+    /// that ended it themselves; met at the jump, it ends the program for the lane, and a
+    /// group barrier behind the loop then waits for a thread that never comes. As
+    /// [`Self::folded_latch`], with any number of jumps back. A loop without such a block (or
+    /// entered beside its header) keeps the limit at the jump.
+    fn ways_out(&self, order: &[usize]) -> HashMap<usize, (usize, usize)> {
+        let (blocks, exits) = (&self.x.p.blocks, &self.x.st.exits);
+        let idom = crate::ir::idoms(blocks, order, &self.rpo);
+        let preds = |n: usize| blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some());
+        let back = |to: usize, from: usize| self.counters.contains_key(&to) && self.rpo[to] <= self.rpo[from];
+        let mut found = HashMap::new();
+        for h in order.iter().copied().filter(|h| self.counters.contains_key(h)) {
+            let latches: Vec<usize> = preds(h).filter(|&q| self.rpo[h] <= self.rpo[q]).collect();
+            if !latches.iter().all(|&q| q != h && exits[q] == LaneExit::Jump(h)) {
+                continue;
+            }
+            // The natural loop of the jumps back.
+            let mut inside: HashSet<usize> = latches.iter().copied().chain([h]).collect();
+            let mut work = latches.clone();
+            while let Some(n) = work.pop() {
+                work.extend(preds(n).filter(|&q| inside.insert(q)));
+            }
+            if inside.iter().any(|&n| n != h && preds(n).any(|q| !inside.contains(&q))) {
+                continue;
+            }
+            // Blocks every pass goes through: those over all the latches, up to the header.
+            let mut every: Option<HashSet<usize>> = None;
+            for &latch in &latches {
+                let mut over = HashSet::from([latch]);
+                let mut n = latch;
+                while n != h && idom[n] != usize::MAX && idom[n] != n {
+                    n = idom[n];
+                    over.insert(n);
+                }
+                every = Some(match every {
+                    Some(e) => e.intersection(&over).copied().collect(),
+                    None => over,
+                });
+            }
+            let way = every
+                .into_iter()
+                .flatten()
+                .filter(|b| !found.contains_key(b) && !self.x.st.wide.contains(b))
+                .filter_map(|b| match exits[b] {
+                    LaneExit::Branch { taken, not_taken, .. } if !back(taken, b) && !back(not_taken, b) => {
+                        match (inside.contains(&taken), inside.contains(&not_taken)) {
+                            (true, false) => Some((b, not_taken)),
+                            (false, true) => Some((b, taken)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .max_by_key(|&(b, _)| self.rpo[b]);
+            if let Some((b, out)) = way {
+                found.insert(b, (h, out));
+            }
+        }
+        found
     }
 
     /// `LARP_LOOP_EXIT`: whether a folded loop ([`Self::folded_latch`]) leaves now, in the
@@ -22850,6 +22963,8 @@ impl<'a> Lower<'a> {
                     // the loop at the limit, whatever its condition says)
                     && !self.latch_next.contains_key(&taken)
                     && !self.latch_next.contains_key(&not_taken)
+                    // (`LARP_LOOP_FOLD`: so does the way out of a loop limited there)
+                    && !self.fold_ways.contains_key(&q)
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));

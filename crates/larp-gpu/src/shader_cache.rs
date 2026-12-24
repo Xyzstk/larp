@@ -96,6 +96,8 @@ struct SettingsKeyInputs<'a> {
     coherent_views_enabled: bool,
     loop_exit: bool,
     join_edges: bool,
+    /// Where a loop closed by jumps meets its limit (`LARP_LOOP_FOLD`).
+    loop_fold: larp_shader::emit::LoopFold,
     defer_pixel_discards: bool,
     single_return: bool,
     no_live_quads: Option<&'a str>,
@@ -225,6 +227,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
         u8::from(settings.defer_pixel_discards),
         u8::from(settings.single_return),
     ]);
+    if let Some(key) = settings.loop_fold.key() {
+        hash_tagged(hash, b"opt", b"loop_fold", key);
+    }
     if let Some(key) = settings.no_live_quads {
         hash_tagged(hash, b"opt", b"no_live_quads", key.as_bytes());
     }
@@ -323,6 +328,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         coherent_views_enabled: larp_shader::emit::coherent_views_enabled(),
         loop_exit: larp_shader::emit::loop_exit(),
         join_edges: larp_shader::emit::join_edges(),
+        loop_fold: larp_shader::emit::loop_fold(),
         defer_pixel_discards: larp_shader::emit::defer_pixel_discards(),
         single_return: larp_shader::emit::single_return(),
         no_live_quads: quads.as_deref(),

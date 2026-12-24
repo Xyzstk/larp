@@ -269,6 +269,67 @@ pub fn loop_exit() -> bool {
     *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
 }
 
+/// `LARP_LOOP_FOLD`: in which programs a loop closed by jumps back meets its iteration limit
+/// ([`loop_limit`]) at its own way out (`lower.rs` `ways_out`). At the jump the limit ends the
+/// program for the lane. Where the program has an `s_barrier` the rest of the thread group then
+/// waits for that lane, until Windows resets the card (`0x887A0006`). The lane goes on behind
+/// the loop instead, stuck as under [`loop_exit`], so its other folded loops leave at once.
+/// Off unless asked for: no log of ours shows the hang, and it changes the programs. From MrEikka's jaxe v2026.12.18.5 by way of skuza-oss/vodka #4602.
+pub fn loop_fold() -> LoopFold {
+    #[cfg(test)]
+    if let Some(fold) = LOOP_FOLD_FOR_TEST.get() {
+        return fold;
+    }
+    static ASKED: std::sync::OnceLock<LoopFold> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| LoopFold::read(std::env::var("LARP_LOOP_FOLD").ok().as_deref()))
+}
+
+/// [`loop_fold`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopFold {
+    Off,
+    /// Mesh and compute programs with an `s_barrier`.
+    Barriers,
+    All,
+}
+
+impl LoopFold {
+    fn read(value: Option<&str>) -> Self {
+        let v = value.map(str::trim).unwrap_or_default();
+        match larp_core::switch::on_off(v) {
+            _ if v.eq_ignore_ascii_case("all") => LoopFold::All,
+            Some(true) => LoopFold::Barriers,
+            _ if v.eq_ignore_ascii_case("barriers") => LoopFold::Barriers,
+            _ => LoopFold::Off,
+        }
+    }
+
+    fn takes(self, pixel: bool, p: &ir::Program) -> bool {
+        match self {
+            LoopFold::Off => false,
+            LoopFold::Barriers => {
+                !pixel && p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+            }
+            LoopFold::All => true,
+        }
+    }
+
+    /// For the shader cache's key: nothing while it is off.
+    pub fn key(self) -> Option<&'static [u8]> {
+        match self {
+            LoopFold::Off => None,
+            LoopFold::Barriers => Some(b"barriers"),
+            LoopFold::All => Some(b"all"),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: [`loop_fold`] on this thread, in place of the environment's word.
+    static LOOP_FOLD_FOR_TEST: std::cell::Cell<Option<LoopFold>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests: [`loop_exit`] on this thread, in place of the environment's word.

@@ -564,6 +564,133 @@ fn run_nested(words: Vec<u32>, inner_of_stuck: std::ops::RangeInclusive<u32>, ou
     }
 }
 
+/// `LARP_LOOP_FOLD` as `fold` and `LARP_LOOP_EXIT` off on this thread for `f`.
+fn folding<T>(fold: super::LoopFold, f: impl FnOnce() -> T) -> T {
+    let _exit = LoopExit::set(false);
+    crate::scope::with_cell(&super::LOOP_FOLD_FOR_TEST, Some(fold), f)
+}
+
+const S_BARRIER: u32 = 0xBF8A_0000;
+
+/// Lanes with `(tid & 3) | group == 0` never leave the loop by their own test, the others leave
+/// after `tid & 7` passes. A pass goes back by one of two jumps, by turns. All meet at a
+/// barrier behind the loop (`barrier`), and store their passes.
+fn two_ways_back(barrier: bool) -> Vec<u32> {
+    let mut w = vec![
+        s_mov_b32(21, 5), // s21 = group id
+        s_mov_b32(5, inline(0)),
+    ];
+    // s_load_dwordx4 s[8:11], s[4:5], 0
+    w.extend([0x3D << 26 | 0x02 << 18 | 8 << 6 | 4 >> 1, 125 << 25]);
+    w.extend([
+        vop1_mov(1, inline(0)),           // v1 = passes
+        vop2(V_AND_B32, 2, inline(3), V), // v2 = tid & 3
+        vop2(V_OR_B32, 2, 21, V + 2),     // v2 |= group
+        vop2(V_AND_B32, 6, inline(7), V), // v6 = tid & 7
+        s_mov_b32(20, EXEC_LO),           // s20 = exec
+        s_mov_b32(23, inline(0)),         // s23 = 0, the turn
+        // header
+        vopc(V_CMP_EQ_U32, inline(0), V + 2),     // vcc = never leaves
+        s_mov_b32(22, VCC_LO),
+        vopc(V_CMP_GT_U32, V + 6, V + 1),         // vcc = v6 > v1
+        0x8000_0000 | 0x10 << 23 | VCC_LO << 16 | 22 << 8 | VCC_LO, // vcc |= s22
+        s_and_b32(EXEC_LO, EXEC_LO, VCC_LO),
+        sopp(S_CBRANCH_EXECZ, 8),                 // -> the exit
+        0x8000_0000 | 0x12 << 23 | 23 << 16 | inline(1) << 8 | 23, // s23 ^= 1
+        0xBF00_0000 | 0x06 << 16 | inline(0) << 8 | 23,            // s_cmp_eq_u32 s23, 0
+        sopp(0x04, 2),                            // s_cbranch_scc0 -> the other jump
+        vop2(V_ADD_NC_U32, 1, inline(1), V + 1),
+        sopp(S_BRANCH, -11),
+        vop2(V_ADD_NC_U32, 1, inline(1), V + 1),
+        sopp(S_BRANCH, -13),
+        sopp(0x00, 0), // s_nop, not reached
+        // the exit
+        s_mov_b32(EXEC_LO, 20),
+    ]);
+    w.extend(barrier.then_some(S_BARRIER));
+    w.extend([
+        vop1_mov(4, V + 1),
+        vop1_mov(5, 21),                          // v5 = group
+        vop2(V_LSHLREV_B32, 5, inline(6), V + 5), // v5 = group * 64
+        vop2(V_ADD_NC_U32, 5, V + 5, V),          // v5 += tid
+        vop2(V_LSHLREV_B32, 5, inline(2), V + 5), // v5 *= 4
+    ]);
+    // buffer_store_dword v4, v5, s[8:11], 0 offen
+    w.extend([
+        0xE000_0000 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | (8 >> 2) << 16 | 4 << 8 | 5,
+    ]);
+    w.push(sopp(0x01, 0)); // s_endpgm
+    w
+}
+
+/// Conditional branches of a DXIL function.
+fn conditional_branches(dxil: &[u8]) -> usize {
+    let mut n = 0;
+    lower::int_image_load_tests::dxil_records(dxil, |block, code, ops| {
+        n += usize::from(block == Some(12) && code == 11 && ops.len() == 3);
+    });
+    n
+}
+
+/// With the limit at the loop's way out, neither jump back has a branch out of the program.
+#[test]
+fn a_loop_before_a_barrier_meets_its_limit_where_it_leaves() {
+    use super::LoopFold::{All, Barriers, Off};
+    let lower = |fold, barrier| folding(fold, || lower_words(two_ways_back(barrier)));
+    let (off, on) = (lower(Off, true), lower(Barriers, true));
+    assert_eq!(conditional_branches(&on.dxil) + 2, conditional_branches(&off.dxil));
+    assert!(off.private_globals.is_empty());
+    assert_eq!(on.private_globals, [(2, 1)], "a lane it stopped is known as stuck");
+    // Only programs with a barrier, unless all are asked for.
+    let off = conditional_branches(&lower(Off, false).dxil);
+    assert_eq!(conditional_branches(&lower(Barriers, false).dxil), off);
+    assert_eq!(conditional_branches(&lower(All, false).dxil) + 2, off);
+    // Loops one in another share the flag, as under `LARP_LOOP_EXIT`.
+    assert_eq!(folding(All, || lower_words(nested_program())).private_globals, [(4, 2)]);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = on.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+#[test]
+fn loops_are_folded_as_asked() {
+    use super::LoopFold::{self, All, Barriers, Off};
+    for v in [None, Some(""), Some("junk"), Some(" 0 ")] {
+        assert_eq!(LoopFold::read(v), Off, "{v:?}");
+    }
+    assert_eq!(LoopFold::read(Some("Barriers")), Barriers);
+    assert_eq!(LoopFold::read(Some("1")), Barriers);
+    assert_eq!(LoopFold::read(Some("ALL")), All);
+}
+
+/// Every lane passes the barrier and stores: those the limit stopped too. `cargo test -p
+/// larp-shader --lib every_lane_passes_the_barrier -- --ignored`.
+#[test]
+#[ignore = "runs on the host GPU and WARP"]
+fn every_lane_passes_the_barrier_behind_a_folded_loop() {
+    if larp_core::agility::tests_lack_shader_model_6_6() {
+        eprintln!("SM 6.6 runtime unavailable; skipped");
+        return;
+    }
+    let shader = folding(super::LoopFold::Barriers, || translate_words(two_ways_back(true)));
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = device(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let got = dispatch(&host, &shader).unwrap_or_else(|e| panic!("{label}: {e}"));
+        for (i, &passes) in got.iter().enumerate() {
+            let (tid, group) = (i as u32 % THREADS, i as u32 / THREADS);
+            let want = if tid & 3 == 0 && group == 0 { 4096 } else { tid & 7 };
+            assert_eq!(passes, want, "{label}: group {group} lane {tid}");
+        }
+        eprintln!("{label}: {} lanes", got.len());
+    }
+}
+
 /// `LARP_LOOP_EXIT` set for this thread's translations ([`super::loop_exit`]) while it lives.
 struct LoopExit;
 
