@@ -36,7 +36,7 @@
 //! ([`drain`]): the rewrite puts a null entry there for a moment.
 //!
 //! A method not written down here still works: its function reaches the
-//! list through `with_state` / `host_list`, which wait until the stream so
+//! list through `with_state_for_upscaler` / `host_list`, which wait until the stream so
 //! far is translated and give it the list of ours ([`for_external`]).
 //!
 //! Translating threads: the logical processors less two, at most 8 (the
@@ -2456,12 +2456,12 @@ fn translate_with(list: This, stream: &[u64], abandoned: &AtomicBool, consume_up
                 TABLE => {
                     let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
                     let (handle, layout) = (w[1], noted.then_some(w[2]));
-                    with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
+                    with_work(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
                 }
                 ROOT_VIEW => {
                     let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
                     let (address, size) = (w[1], w[2]);
-                    with_state(list, |_, s| s.set_view(compute, slot, address, size));
+                    with_work(list, |_, s| s.set_view(compute, slot, address, size));
                 }
                 INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
                 VERTEX_BUFFERS => {

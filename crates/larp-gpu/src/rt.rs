@@ -2570,6 +2570,8 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// Where its entries in [`COPIES`] end; they start where the job's before it end.
+    copies_end: usize,
     /// A rehydrate's: built with `ALLOW_COMPACTION`, which the title did not ask for, for the
     /// layer to compact ([`compact`]).
     compacts: bool,
@@ -2761,6 +2763,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             job.span = span;
             job.placed_bytes = need;
             job.scratch = Some(scratch);
+            job.copies_end = copies_asked();
             job.scratch_resource = scratch_resource;
             jobs.push(job);
         } else {
@@ -2951,6 +2954,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
+            job.copies_end = copies_asked();
             jobs.push(job);
         } else {
             refuse_build(&mut jobs, dest, clear_destination);
@@ -3010,7 +3014,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     let block = placement.resource;
-    let done = crate::list::with_recording(list as crate::object::This, |l| {
+    let done = crate::list::with_recording(list as crate::object::This, 4, |l| {
         let mut guard = map();
         let m = guard.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
@@ -3255,6 +3259,10 @@ thread_local! {
     /// list the jobs are recorded on.
     static COPIES: std::cell::RefCell<Vec<(Arc<crate::shadow::Shadow>, u64, u64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn copies_asked() -> usize {
+    COPIES.with(|c| c.borrow().len())
 }
 
 /// The component bytes of a vertex format the host builds from (tier 1.1), `None` for
@@ -4650,39 +4658,107 @@ fn build_runs(jobs: &mut [Job]) -> impl Iterator<Item = &mut [Job]> {
     jobs.chunk_by_mut(|a, b| a.top == b.top)
 }
 
+/// The dispatches [`record_jobs`] makes for `job`, at most: its decodes and the copy of its
+/// positions, one a geometry ([`write_copies`]), or its instance pass.
+fn dispatches_of(job: &Job) -> usize {
+    if job.top {
+        usize::from(job.instances.is_some())
+    } else {
+        job.decodes.len() + job.positions.len() + job.geometries.len()
+    }
+}
+
+/// The compacted sizes [`record_jobs`] asks of the card for `job`, at most: the title's, and the
+/// layer's own ([`compact`]).
+fn sizes_of(job: &Job) -> usize {
+    job.posts.len() + usize::from(job.compacts)
+}
+
+/// The first of `jobs` to record at once, of `most` units together (`crate::list::build_units`)
+/// or one job of more, and their units.
+fn build_part(jobs: &[Job], most: u32) -> (usize, u32) {
+    let mut units = 0u32;
+    for (i, job) in jobs.iter().enumerate() {
+        let mut more = if job.refused { 0 } else { crate::list::build_units(dispatches_of(job), sizes_of(job)) };
+        if i == 0 || jobs[i - 1].top != job.top {
+            more = more.saturating_add(crate::list::BUILD_RUN_UNITS);
+        }
+        let next = units.saturating_add(more);
+        if i > 0 && next > most {
+            return (i, units);
+        }
+        units = next;
+    }
+    (jobs.len(), units)
+}
+
+/// Where the entries of `part`'s jobs end in the batch's `all` copies, those before it ending at
+/// `from`. (The entries of a refused job go with the next one's, or with the last part's.)
+fn part_copies(part: &[Job], last: bool, from: usize, all: usize) -> usize {
+    if last { all } else { part.iter().map(|j| j.copies_end).max().unwrap_or(0).max(from) }
+}
+
 /// Records each run on the host list of the title's list `list`: the decodes and
 /// instance passes, then the builds and the compacted sizes.
+///
+/// Where the title's lists are cut (`LARP_LIST_CUT`), a batch of more than a list should take at
+/// once is recorded in parts ([`build_part`]), as if the title had made a call for each. That
+/// keeps the batch's order. [`record_jobs`] starts its builds with a barrier for the unordered
+/// access writes before them and ends with one for its own (or leaves it pending on the list,
+/// whose close records it), so a part's builds find the structures of the parts before finished,
+/// and may use their scratch again. A part publishes its structures before the next is planned,
+/// as a run does. No barrier is begun in one part and ended in another. Each part's list asks
+/// for, and holds, the copies its own jobs read. A single build is never divided.
 fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
     let copies = COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if jobs.is_empty() {
         return;
     }
     let Some(ready) = made() else { return };
-    let done = crate::list::with_recording(list as crate::object::This, |l| {
-        for (copy, at, len) in &copies {
-            copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+    let most = crate::list::builds_most();
+    let mut rebuild_budget = 0u64;
+    let mut batch_scratch = 0u64;
+    let mut copies_from = 0;
+    let mut rest = jobs.as_mut_slice();
+    while !rest.is_empty() {
+        let (n, units) = build_part(rest, most);
+        let (part, later) = std::mem::take(&mut rest).split_at_mut(n);
+        let copies_to = part_copies(part, later.is_empty(), copies_from, copies.len());
+        let done = crate::list::with_recording(list as crate::object::This, units, |l| {
+            for (copy, at, len) in &copies[copies_from..copies_to] {
+                copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+            }
+            let mut passes = false;
+            for run in build_runs(part) {
+                passes |= record_jobs(
+                    ready,
+                    l,
+                    run,
+                    rehydrate,
+                    &mut rebuild_budget,
+                    &mut batch_scratch,
+                );
+            }
+            passes
+        });
+        if done.is_none() {
+            C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+            clear_refusals(part);
+            clear_refusals(later);
+            return;
         }
-        let mut passes = false;
-        let mut rebuild_budget = 0u64;
-        let mut batch_scratch = 0u64;
-        for run in build_runs(&mut jobs) {
-            passes |= record_jobs(
-                ready,
-                l,
-                run,
-                rehydrate,
-                &mut rebuild_budget,
-                &mut batch_scratch,
-            );
-        }
-        compact::step(l);
-        SCRATCH_MOST.fetch_max(batch_scratch, Ordering::Relaxed);
-        passes
-    });
-    if done.is_none() {
-        C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
-        clear_refusals(&jobs);
+        copies_from = copies_to;
+        rest = later;
     }
+    // (A recording of its own, after every part: it may go on on a fresh host list too.)
+    if compact::due() {
+        let (copies, units) = compact::share(most);
+        crate::list::with_recording(list as crate::object::This, units, |l| {
+            compact::step(l, copies);
+            false
+        });
+    }
+    SCRATCH_MOST.fetch_max(batch_scratch, Ordering::Relaxed);
 }
 
 /// No list to record the preceding builds on. The refused destinations still end.
@@ -9614,6 +9690,68 @@ mod live_parts_tests {
         let (sources, tables) = mixed_batch([compacted_job(), refused(), top_job(), compacted_job(), top_job()]);
         assert_eq!(sources, [0x10000, 0]);
         assert_eq!(tables, [vec![0x20000, 0x90000], vec![0x10000, 0x10000, 0x20000, 0x90000]]);
+    }
+
+    /// `jobs` as [`super::record`] divides them: each part's jobs, units and copies.
+    fn parts_of(jobs: &[super::Job], most: u32, copies: usize) -> Vec<(std::ops::Range<usize>, u32, std::ops::Range<usize>)> {
+        let (mut at, mut from, mut parts) = (0, 0, Vec::new());
+        while at < jobs.len() {
+            let (n, units) = super::build_part(&jobs[at..], most);
+            let to = super::part_copies(&jobs[at..at + n], at + n == jobs.len(), from, copies);
+            parts.push((at..at + n, units, from..to));
+            (at, from) = (at + n, to);
+        }
+        parts
+    }
+
+    /// The most builds a title call is read for (`built`, `rehydrated`).
+    #[test]
+    fn a_batch_of_the_most_builds_is_recorded_in_parts_that_each_fit_a_list() {
+        const BUILDS: usize = 4096;
+        let (limit, _, most) = crate::list::TEST_LIMITS;
+        // Two copies a job: its input's and its scratch's.
+        let packed = |i: usize| super::Job { copies_end: 2 * (i + 1), ..packed_job(&[1]) };
+        let top = |i: usize| super::Job { copies_end: 2 * (i + 1), ..top_job() };
+        let bottoms: Vec<_> = (0..BUILDS).map(packed).collect();
+        let mixed: Vec<_> = (0..BUILDS).map(|i| if i % 2 == 0 { packed(i) } else { top(i) }).collect();
+        for jobs in [bottoms, mixed] {
+            let parts = parts_of(&jobs, most, 2 * BUILDS);
+            // Every job once, in order, with the copies it reads.
+            assert!(parts.iter().zip(&parts[1..]).all(|(a, b)| a.0.end == b.0.start && a.2.end == b.2.start));
+            assert_eq!((parts[0].0.start, parts.last().unwrap().0.end), (0, BUILDS));
+            for (range, units, copies) in &parts {
+                assert_eq!(*copies, 2 * range.start..2 * range.end);
+                // The work itself: 4 a build and a dispatch, 16 a run.
+                let part = &jobs[range.clone()];
+                let runs = 1 + part.windows(2).filter(|w| w[0].top != w[1].top).count();
+                let work: usize = part.iter().map(|j| 4 + 4 * super::dispatches_of(j)).sum();
+                assert_eq!(*units as usize, 16 * runs + work);
+                assert!(*units <= most);
+            }
+            // Also behind a list that has room for no more.
+            let lists = crate::list::lists_of(limit - 1, parts.iter().map(|p| p.1));
+            assert!(lists.iter().all(|&units| units < limit), "{lists:?}");
+            // Where lists are not cut: one part, as before.
+            let whole = parts_of(&jobs, u32::MAX, 2 * BUILDS);
+            assert_eq!(whole.len(), 1);
+            assert_eq!((whole[0].0.clone(), whole[0].2.clone()), (0..BUILDS, 0..2 * BUILDS));
+        }
+    }
+
+    #[test]
+    fn a_build_over_a_parts_units_is_alone_and_charged_in_full() {
+        let (_, _, most) = crate::list::TEST_LIMITS;
+        let large = packed_job(&[1; 100]);
+        let units = 16 + 4 + 4 * 200;
+        let jobs = [packed_job(&[1]), large, super::Job::refusal(0x10000), packed_job(&[1])];
+        let parts = parts_of(&jobs, most, 5);
+        assert_eq!(parts.iter().map(|p| (p.0.clone(), p.1)).collect::<Vec<_>>(), [(0..1, 28), (1..2, units), (2..4, 28)]);
+        // The copies a refused job had asked for are still brought up to date.
+        assert_eq!(parts.last().unwrap().2.end, 5);
+        // The size the layer asks for, to compact a prebuilt structure, counts as the title's does.
+        let compacts = super::Job { compacts: true, ..packed_job(&[1]) };
+        let asks = super::Job { posts: vec![0x50000], ..packed_job(&[1]) };
+        assert_eq!([compacts, asks].map(|j| super::build_part(&[j], most)), [(1, 29); 2]);
     }
 
     pub(super) fn packed_job(counts: &[u32]) -> super::Job {

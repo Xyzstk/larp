@@ -489,8 +489,13 @@ fn with_state_raw<R>(
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU, draining any pending RT ordering first.
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+/// is a host GPU, draining any pending RT ordering first. For an upscaler's dispatch alone:
+/// [`list_cut`] counts it as [`UPSCALER_UNITS`]. (A title's state calls go through [`set_state`]
+/// and [`with_work`], which count nothing.)
+pub(crate) fn with_state_for_upscaler(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    if list_cut() > 0 {
+        maybe_cut(thin::for_external(this), UPSCALER_UNITS);
+    }
     with_work(this, f);
 }
 
@@ -589,7 +594,9 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
 /// Record RT work on a title list. The one recording thread owns the open
 /// command stream. The callback reports whether it replaced the compute
 /// bindings, so the state lock is only needed after the host calls.
-pub(crate) fn with_recording(this: This, f: impl FnOnce(&crate::host::HostList) -> bool) -> Option<()> {
+/// `units`: what [`list_cut`] counts the work as ([`build_units`]). A large batch is recorded in
+/// several calls of this, each of which may go on on a fresh host list.
+pub(crate) fn with_recording(this: This, units: u32, f: impl FnOnce(&crate::host::HostList) -> bool) -> Option<()> {
     let this = if this.is_null() { this } else { thin::for_rt(this) };
     if this.is_null() {
         return None;
@@ -600,6 +607,7 @@ pub(crate) fn with_recording(this: This, f: impl FnOnce(&crate::host::HostList) 
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
     }
+    maybe_cut(this, units);
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = host_list(this)?;
@@ -712,19 +720,14 @@ pub(crate) fn keep_command_memory() -> bool {
     })
 }
 
-/// Work-unit cap per host list (`LARP_LIST_CUT`, default `256` on an Intel card under
-/// Windows, `crate::host::is_intel`, `0` = no cut on every other host) so no host list /
-/// allocator runs past the first 64 KiB piece of its command memory (the fork's
-/// `ed0a635e`, as [`keep_command_memory`]). With 0, [`maybe_cut`] returns at once: a
-/// title's list is recorded into the host lists it was before.
-/// [`list_cut`]'s units from `LARP_LIST_CUT` and the host: a set value wins; else 256 on a
-/// native-Windows Intel card that is not Alchemist, 0 otherwise. On an A750 (driver 9175) the
+/// [`list_cut`]'s units from `LARP_LIST_CUT` and the host: a set value wins; else [`CUT_UNITS`]
+/// on a native-Windows Intel card that is not Alchemist, 0 otherwise. On an A750 (driver 9175) the
 /// cut made ~514 host lists a frame and their closing and submission left the card idle ~80 ms
 /// of 223; uncut, 180 lists, 121 ms (Arc VI's larp-on-arc `2d8404f`, no device loss).
 fn list_cut_for(env: Option<&str>, intel: bool, xe_hpg: bool) -> u32 {
     match env.map(str::trim) {
         Some(v) => v.parse::<u32>().unwrap_or(0),
-        None if intel && !xe_hpg => 256,
+        None if intel && !xe_hpg => CUT_UNITS,
         None => 0,
     }
 }
@@ -733,12 +736,149 @@ fn list_cut_for(env: Option<&str>, intel: bool, xe_hpg: bool) -> u32 {
 #[test]
 fn alchemist_is_not_cut_battlemage_is_and_the_switch_wins() {
     assert_eq!(list_cut_for(None, true, true), 0, "Alchemist: no cut");
-    assert_eq!(list_cut_for(None, true, false), 256, "other Intel (Battlemage): cut");
+    assert_eq!(list_cut_for(None, true, false), CUT_UNITS, "other Intel (Battlemage): cut");
     assert_eq!(list_cut_for(None, false, false), 0, "not Intel: no cut");
     assert_eq!(list_cut_for(Some("256"), true, true), 256, "set value on Alchemist");
     assert_eq!(list_cut_for(Some("x"), true, false), 0, "unreadable: no cut");
 }
 
+/// The default of [`list_cut`] on the cards that need one. A unit stands for up to about 340
+/// bytes of the driver's command memory, so this is 57 KiB of a list's first 64 KiB piece, the
+/// rest being left for what a list records on its own at its close. From Fuad's battlemage fork
+/// (`67cdf0d7`: 192 units less an eighth). It was 256, with 8 a mesh dispatch and nothing for state,
+/// barriers past the first of a call and ray tracing: 31 mesh dispatches in a row fitted one
+/// list, and in the crash logs of B580 cards the card stopped after about the 24th.
+const CUT_UNITS: u32 = 168;
+
+/// Units of what a cut records into the fresh host list before the title's next call: heaps,
+/// targets, viewports and the rest of the state ([`crate::draw::State::replay`]).
+const CUT_REPLAY: u32 = 8;
+
+/// The most barriers of one title call recorded at once where lists are cut. A call of more is
+/// recorded in parts, each charged for what it holds, with a cut between two where they need one.
+const CUT_CALL_MOST: u32 = 64;
+
+/// As [`CUT_CALL_MOST`], the most units of ray tracing builds recorded at once
+/// ([`build_units`], `crate::rt::build_part`).
+const CUT_BUILDS_MOST: u32 = 96;
+
+/// The most units recorded at once under a [`list_cut`] of `limit`: `most`, or less where a fresh
+/// list would not hold that many. No bound where lists are not cut.
+fn part_most(limit: u32, most: u32) -> u32 {
+    if limit == 0 { u32::MAX } else { limit.saturating_sub(CUT_REPLAY + 1).clamp(1, most) }
+}
+
+/// [`CUT_BUILDS_MOST`] under this run's [`list_cut`].
+pub(crate) fn builds_most() -> u32 {
+    part_most(list_cut(), CUT_BUILDS_MOST)
+}
+
+/// The units of a host list that holds `held` once `units` more are recorded, or none where they
+/// would reach `limit` and the list is to be cut first.
+fn units_with(held: u32, units: u32, limit: u32) -> Option<u32> {
+    Some(held.saturating_add(units)).filter(|&next| next < limit)
+}
+
+/// Units of what a run of ray tracing builds records once: its passes' pipelines and the barriers
+/// before, between and after them.
+pub(crate) const BUILD_RUN_UNITS: u32 = 16;
+
+/// Units of one ray tracing build with `dispatches` of the layer's passes for it (as a title's
+/// dispatch, 4 each) and `sizes` copies of its compacted size. The copies of title memory it
+/// reads count nothing: they are made at the submission, outside the list
+/// (`crate::host::HostList::defer_refresh`).
+pub(crate) fn build_units(dispatches: usize, sizes: usize) -> u32 {
+    let units = dispatches.saturating_add(1).saturating_mul(4).saturating_add(sizes);
+    u32::try_from(units).unwrap_or(u32::MAX)
+}
+
+/// Units of an upscaler's dispatch: several programs, each with bindings and barriers.
+const UPSCALER_UNITS: u32 = 16;
+
+#[cfg(test)]
+#[test]
+fn a_cut_list_holds_few_mesh_dispatches_and_counts_what_the_cut_replays() {
+    let fits = |start: u32, units: u32| {
+        let (mut held, mut calls) = (start, 0);
+        while let Some(next) = units_with(held, units, CUT_UNITS) {
+            held = next;
+            calls += 1;
+        }
+        calls
+    };
+    let mesh = list_cut_mesh_for(None);
+    assert_eq!(fits(0, mesh), 10, "mesh dispatches in a title's own list");
+    assert_eq!(fits(CUT_REPLAY, mesh), 9, "and after a cut");
+    assert_eq!(fits(CUT_REPLAY, 4), 39, "draws after a cut");
+    // Whatever one call is charged, a fresh list takes it: no list is cut twice for it.
+    for limit in [CUT_UNITS, 256, 64, 10] {
+        for units in [part_most(limit, CUT_CALL_MOST), part_most(limit, CUT_BUILDS_MOST)] {
+            assert!(units_with(CUT_REPLAY, units, limit).is_some(), "{units} of {limit}");
+        }
+    }
+    assert!(units_with(CUT_REPLAY, UPSCALER_UNITS, CUT_UNITS).is_some());
+    assert_eq!((part_most(CUT_UNITS, CUT_CALL_MOST), part_most(CUT_UNITS, CUT_BUILDS_MOST)), (64, 96));
+    assert_eq!((part_most(1, CUT_CALL_MOST), part_most(0, CUT_CALL_MOST)), (1, u32::MAX), "0: never in parts");
+    // A build alone, with two passes, with the title's asks for its size; and no cap.
+    assert_eq!((build_units(0, 0), build_units(2, 0), build_units(2, 3)), (4, 12, 15));
+    assert_eq!((build_units(1000, 0), build_units(usize::MAX, usize::MAX)), (4004, u32::MAX));
+}
+
+/// The units of each host list that `parts`, recorded one after another as [`maybe_cut`] does,
+/// make of a title list that holds `held`.
+#[cfg(test)]
+pub(crate) fn lists_of(held: u32, parts: impl IntoIterator<Item = u32>) -> Vec<u32> {
+    let mut lists = vec![held];
+    for units in parts {
+        let last = lists.last_mut().unwrap();
+        match units_with(*last, units, CUT_UNITS) {
+            Some(next) => *last = next,
+            None => lists.push(CUT_REPLAY + units),
+        }
+    }
+    lists
+}
+
+/// A list's units, a barrier part's and a build part's, for the tests of what is recorded in parts.
+#[cfg(test)]
+pub(crate) const TEST_LIMITS: (u32, u32, u32) = (CUT_UNITS, CUT_CALL_MOST, CUT_BUILDS_MOST);
+
+/// The older barrier call has no most of its own: whatever its count, its parts fit.
+#[cfg(test)]
+#[test]
+fn an_older_barrier_call_of_any_count_is_cut_into_parts_that_fit() {
+    let most = part_most(CUT_UNITS, CUT_CALL_MOST);
+    for count in [1usize, 64, 65, 1024, 4096] {
+        let records = vec![0u8; count];
+        let parts: Vec<u32> = records.chunks(part_len(most)).map(|part| part.len() as u32).collect();
+        assert_eq!(parts.iter().sum::<u32>() as usize, count, "each barrier charged");
+        assert!(lists_of(CUT_UNITS - 1, parts).iter().all(|&units| units < CUT_UNITS), "{count}");
+    }
+}
+
+/// A state call recorded ahead and played later must not be charged as an upscaler's dispatch.
+#[cfg(test)]
+#[test]
+fn only_the_upscalers_are_charged_as_one() {
+    let calls = |source: &str| source.matches("with_state_for_upscaler(").count();
+    assert_eq!(calls(include_str!("dlss.rs")), 1);
+    assert_eq!(calls(include_str!("fsr.rs")), 1);
+    assert_eq!(calls(include_str!("list/thin.rs")), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn a_mesh_dispatch_is_charged_sixteen_units_unless_set() {
+    assert_eq!(list_cut_mesh_for(None), 16);
+    assert_eq!(list_cut_mesh_for(Some(" 8 ")), 8);
+    assert_eq!(list_cut_mesh_for(Some("0")), 16);
+    assert_eq!(list_cut_mesh_for(Some("x")), 16);
+}
+
+/// Work-unit cap per host list (`LARP_LIST_CUT`, [`list_cut_for`]; `0` = no cut) so no host list /
+/// allocator runs past the first 64 KiB piece of its command memory (MaxiMaster3557's
+/// cnf-larp-arc-b580 `ed0a635e`, as [`keep_command_memory`]). With 0, [`maybe_cut`] returns at
+/// once: a title's list is recorded into the host lists it was before.
 fn list_cut() -> u32 {
     static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
@@ -751,7 +891,7 @@ fn list_cut() -> u32 {
             tracing::warn!(
                 units,
                 mesh = list_cut_mesh(),
-                "title lists are cut into host lists of this many units (4 a draw, `mesh` a mesh dispatch, 1 a title call), so that none runs past the first piece of its command memory (LARP_LIST_CUT=0: not; LARP_LIST_CUT_MESH: a mesh dispatch's units)"
+                "title lists are cut into host lists of this many units (4 a draw, `mesh` a mesh dispatch, 1 or more another call), so that none runs past the first piece of its command memory (LARP_LIST_CUT=0: not; LARP_LIST_CUT_MESH: a mesh dispatch's units)"
             );
         }
         units
@@ -759,16 +899,27 @@ fn list_cut() -> u32 {
 }
 
 /// Units charged for a mesh dispatch / indirect mesh draw under [`list_cut`]
-/// (`LARP_LIST_CUT_MESH`, default `8`).
+/// (`LARP_LIST_CUT_MESH`, default `16`).
 fn list_cut_mesh() -> u32 {
     static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
-        std::env::var("LARP_LIST_CUT_MESH")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(8)
+        list_cut_mesh_for(std::env::var("LARP_LIST_CUT_MESH").ok().as_deref())
     })
+}
+
+fn list_cut_mesh_for(asked: Option<&str>) -> u32 {
+    asked.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(16)
+}
+
+/// Charges title list `this` for `units` of small commands about to be recorded (state, waits)
+/// without cutting there: the next draw, dispatch, copy or barrier cuts if they filled the list.
+fn charge(this: This, units: u32) {
+    if list_cut() == 0 || this.is_null() {
+        return;
+    }
+    // SAFETY: as in [`maybe_cut`].
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.cut_units = list.cut_units.saturating_add(units);
 }
 
 static LONG_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -782,11 +933,20 @@ fn maybe_cut(this: This, units: u32) {
     if limit == 0 || this.is_null() {
         return;
     }
+    if units_with(CUT_REPLAY, units, limit).is_none() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                units,
+                limit,
+                "command lists: one piece of work that is not divided is over the units of a list (said once)"
+            );
+        });
+    }
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let next = list.cut_units.saturating_add(units);
-    if next < limit {
+    if let Some(next) = units_with(list.cut_units, units, limit) {
         list.cut_units = next;
         return;
     }
@@ -818,7 +978,7 @@ fn maybe_cut(this: This, units: u32) {
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
     }
-    list.cut_units = units;
+    list.cut_units = CUT_REPLAY.saturating_add(units);
     if let Some(host) = list.host.as_ref() {
         host.rr.records_for(list.kind);
         list.state.get_mut().replay(host);
@@ -1169,7 +1329,7 @@ fn cut_with(
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
     }
-    list.cut_units = 0;
+    list.cut_units = CUT_REPLAY;
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         host.rr.records_for(list.kind);
@@ -1291,7 +1451,7 @@ fn end_at_write_with(
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
     }
-    list.cut_units = 0;
+    list.cut_units = CUT_REPLAY;
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         host.rr.records_for(list.kind);
@@ -2275,10 +2435,31 @@ fn legacy_barrier_records(
     barriers.iter().filter_map(translate).collect()
 }
 
+/// A part's most units as the length of a slice's chunks.
+fn part_len(most: u32) -> usize {
+    usize::try_from(most).unwrap_or(usize::MAX).max(1)
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
-    maybe_cut(this, 1);
+    let most = part_most(list_cut(), CUT_CALL_MOST);
+    if barriers.is_null() || count <= most {
+        maybe_cut(this, if barriers.is_null() { 1 } else { count.max(1) });
+        barrier_part(this, count, barriers);
+        return 0;
+    }
+    // In parts, in the title's order: as if the title had made a call for each.
+    // SAFETY: the title passes `count` barriers.
+    for part in unsafe { std::slice::from_raw_parts(barriers, count as usize) }.chunks(part_len(most)) {
+        maybe_cut(this, part.len() as u32);
+        barrier_part(this, part.len() as u32, part.as_ptr());
+    }
+    0
+}
+
+/// [`barrier`], on the host list as it is.
+fn barrier_part(this: This, count: u32, barriers: *const Barrier) {
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -2325,7 +2506,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             unsafe { list.list.ResourceBarrier(host) };
         }
     }
-    0
 }
 
 /// A command of the title's about to be recorded into the list uses
@@ -2537,7 +2717,8 @@ fn unlike(dst: This, src: This) -> bool {
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     use windows::core::Interface;
-    maybe_cut(this, 1);
+    // With the barriers before and after it.
+    maybe_cut(this, 3);
     let Some(list) = host_for_state(this) else {
         return;
     };
@@ -3273,7 +3454,8 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
-    maybe_cut(this, 1);
+    // With the barriers before and after it.
+    maybe_cut(this, 3);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -3881,7 +4063,8 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
-    maybe_cut(this, 1);
+    // With the barriers before and after it.
+    maybe_cut(this, 3);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_copy(dst),
@@ -4075,6 +4258,7 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
+    maybe_cut(this, 2);
     if let Some(list) = host_for_state(this)
         && dst != 0
         && src != 0
@@ -4283,6 +4467,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    charge(this, 1);
     if let Some(list) = host_list(this) {
         list.leave_mesh();
         #[cfg(feature = "diagnostics")]
@@ -4355,6 +4540,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        super::charge(this, 1);
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -4362,23 +4548,28 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        super::charge(this, 1);
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        super::charge(this, 1);
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        super::charge(this, 1);
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        super::charge(this, 1);
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        super::charge(this, 1);
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
@@ -4545,6 +4736,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        super::charge(this, 2);
         with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
@@ -4913,8 +5105,24 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
-    if count > 0 {
-        maybe_cut(this, 1);
+    if count > 0 && list_cut() > 0 {
+        let records = crate::barriers::records_in(count, groups);
+        let most = part_most(list_cut(), CUT_CALL_MOST);
+        if records > most {
+            crate::barriers::title_groups_in_parts(count, groups, most, |units| {
+                maybe_cut(this, units);
+                let list = host_for_barriers(this)?;
+                list.leave_mesh();
+                Some(list)
+            });
+            // (The full barrier it starts with orders execute-indirect too.)
+            #[cfg(feature = "diagnostics")]
+            if let Some(list) = host_for_barriers(this) {
+                crate::barriers::title_ordered_indirect(list);
+            }
+            return;
+        }
+        maybe_cut(this, records);
     }
     if count > 0
         && let Some(list) = host_for_barriers(this)
@@ -5498,7 +5706,7 @@ mod pix_table_tests {
         assert!(!covered());
         sync_wait(this, 0, 0, 0, 0);
         assert!(covered());
-        with_recording(this, |_| { assert!(!covered()); false }).unwrap();
+        with_recording(this, 1, |_| { assert!(!covered()); false }).unwrap();
         log.assert_no_failures();
     }
 

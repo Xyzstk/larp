@@ -158,10 +158,12 @@ impl<L, W: Word> Work<L, W> {
         replaced + self.copying.iter().map(|c| c.bytes).sum::<u64>()
     }
 
-    /// The structures to copy now, given the length of a range and whether the map still names it.
+    /// The structures to copy now, `most` at most, given the length of a range and whether the map
+    /// still names it.
     /// `let_go` as for [`Self::ran`].
     fn pick(
         &mut self,
+        most: usize,
         len: impl Fn(&L) -> u64,
         stands: impl Fn(u64, &Arc<L>) -> bool,
         let_go: &mut Vec<Arc<L>>,
@@ -188,7 +190,7 @@ impl<L, W: Word> Work<L, W> {
                 let_go.push(from);
                 continue;
             }
-            if picks.len() == COPIES_MOST || (bytes > 0 && bytes + full > COPY_BYTES) || bytes + full > room {
+            if picks.len() == most || (bytes > 0 && bytes + full > COPY_BYTES) || bytes + full > room {
                 let_go.push(from);
                 self.built.push_front(b);
                 break;
@@ -225,32 +227,43 @@ pub(super) fn built(l: &HostList, structures: Vec<(u64, Arc<Lease>, (Arc<PostBui
     }));
 }
 
-/// Names the copies that have run in the map, and records some more on `l`, a list the title's
-/// builds were just recorded on. Once a frame.
-pub(super) fn step(l: &HostList) {
+/// Whether [`step`] is to be made now: once a frame.
+pub(super) fn due() -> bool {
     static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    if !on() {
+        return false;
+    }
+    let frame = crate::queue::presented();
+    FRAME.swap(frame, Ordering::Relaxed) != frame
+}
+
+/// The copies one step records at most where `most` units are recorded at once
+/// (`crate::list::builds_most`), and the units they are charged as: each as a build whose size is
+/// asked for, and the barriers around them as a run's.
+pub(super) fn share(most: u32) -> (usize, u32) {
+    let each = crate::list::build_units(0, 1);
+    let copies = (most.saturating_sub(crate::list::BUILD_RUN_UNITS) / each).clamp(1, COPIES_MOST as u32);
+    (copies as usize, crate::list::BUILD_RUN_UNITS + copies * each)
+}
+
+/// Names the copies that have run in the map, and records some more, `most` at most, on `l`, a list
+/// the title's builds were just recorded on. When it is [`due`].
+pub(super) fn step(l: &HostList, most: usize) {
     /// One step at a time: what one has picked and not yet recorded counts for no other. Only
     /// tried, so no thread waits for it.
     static STEP: Mutex<()> = Mutex::new(());
-    if !on() {
-        return;
-    }
-    let frame = crate::queue::presented();
-    if FRAME.swap(frame, Ordering::Relaxed) == frame {
-        return;
-    }
     let _step = match STEP.try_lock() {
         Ok(step) => step,
         Err(std::sync::TryLockError::Poisoned(step)) => step.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
     let mut let_go = Vec::new();
-    let (ran, most) = {
+    let (ran, stood) = {
         let mut work = work();
         (work.ran(&mut let_go), work.most)
     };
     if !ran.is_empty() {
-        name_copies(ran, most);
+        name_copies(ran, stood);
     }
     let picks = {
         let m = map_read();
@@ -261,7 +274,7 @@ pub(super) fn step(l: &HostList) {
                 .is_some_and(|l| Arc::ptr_eq(l, range))
         };
         // (the map's lock is taken before this one, never after it)
-        work().pick(|l| l.len, stands, &mut let_go)
+        work().pick(most, |l| l.len, stands, &mut let_go)
     };
     drop(let_go);
     if picks.is_empty() {
@@ -416,7 +429,7 @@ mod tests {
     }
 
     fn pick(work: &mut Work<u64, W>) -> Vec<Pick<u64, W>> {
-        work.pick(|l| *l, |_, _| true, &mut Vec::new())
+        work.pick(COPIES_MOST, |l| *l, |_, _| true, &mut Vec::new())
     }
 
     /// Records `p` on `list`: the qword its run will write.
@@ -470,7 +483,7 @@ mod tests {
         let mut work = Work::new();
         let range = Arc::new(1000);
         full(&mut work, 7, &range, &Arc::new(()), 400);
-        assert!(work.pick(|l| *l, |_, _| false, &mut Vec::new()).is_empty(), "the map names another range");
+        assert!(work.pick(COPIES_MOST, |l| *l, |_, _| false, &mut Vec::new()).is_empty(), "the map names another range");
         assert!(work.built.is_empty());
         full(&mut work, 7, &range, &Arc::new(()), 400);
         drop(range);
@@ -535,6 +548,27 @@ mod tests {
         assert!(pick(&mut work).is_empty() && work.built.is_empty());
     }
 
+    /// Where the title's lists are cut (`LARP_LIST_CUT`), a step is charged like the builds and
+    /// copies no more than a list has room for after a cut; elsewhere [`COPIES_MOST`].
+    #[test]
+    fn a_step_copies_no_more_than_a_cut_list_takes() {
+        assert_eq!(share(u32::MAX).0, COPIES_MOST, "not cut");
+        let (limit, _, most) = crate::list::TEST_LIMITS;
+        let (copies, units) = share(most);
+        assert!(copies > 1 && units <= most, "{copies} copies, {units} units");
+        assert_eq!(units, crate::list::BUILD_RUN_UNITS + 5 * copies as u32, "each copy, and the ask for its size");
+        // Behind a list with no room left, it goes on a fresh one and fits there.
+        assert!(crate::list::lists_of(limit - 1, [units]).iter().all(|&held| held < limit));
+        assert_eq!(share(1).0, 1, "never none");
+        let mut work = Work::new();
+        let small = Arc::new(1000);
+        for name in 0..200 {
+            full(&mut work, name, &small, &Arc::new(()), 400);
+        }
+        assert_eq!(work.pick(copies, |l| *l, |_, _| true, &mut Vec::new()).len(), copies);
+        assert_eq!(work.built.len(), 200 - copies, "the others wait for the next step");
+    }
+
     #[test]
     fn a_full_range_counts_until_its_last_holder_is_gone() {
         let mut work = Work::new();
@@ -562,7 +596,7 @@ mod tests {
         full(&mut work, 1, &Arc::new(1000), &Arc::new(()), 400);
         let gone = Arc::new(1000);
         full(&mut work, 2, &gone, &Arc::new(()), 400);
-        assert!(work.pick(|l| *l, |_, _| false, &mut let_go).is_empty());
+        assert!(work.pick(COPIES_MOST, |l| *l, |_, _| false, &mut let_go).is_empty());
         assert!(let_go.iter().any(|r| Arc::ptr_eq(r, &gone)) && let_go.len() == 1);
         // The place taken for a copy that never ran.
         let range = Arc::new(1000);
