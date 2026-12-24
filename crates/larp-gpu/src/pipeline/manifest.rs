@@ -324,6 +324,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // single graphics queue. Present timing only; no pipeline's description
     // or translation follows from it.
     "LARP_FG_MIDFRAME",
+    // Whether two passes of AMD's FSR frame generation are swapped for ours
+    // (`fgcar`): pipelines of the runtime's own context, none of the title's.
+    "LARP_FG_CAR_FIX",
+    "LARP_FG_EDGE_FIX",
     // Whether MVFG is given the picture without the interface (`dlssfg`
     // `mvfg_interface_on`): which picture an internal pass reads. No title
     // pipeline's description or translation follows from it.

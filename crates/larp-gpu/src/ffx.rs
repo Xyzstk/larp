@@ -785,6 +785,11 @@ fn library_path(library: Library) -> Result<String, String> {
     library_path_in(library, |var| larp_core::config::env_path(var).and_then(|p| p.to_str().map(str::to_owned)))
 }
 
+/// Whether the DLL of `library` is where [`prepare`] looks for it.
+pub(crate) fn there(library: Library) -> bool {
+    library_path(library).is_ok_and(|dll| std::path::Path::new(&dll).is_file())
+}
+
 /// [`library_path`] with the folder variables read by `named` (none for
 /// unset), without the spaces and quotes cmd keeps.
 fn library_path_in(library: Library, named: impl Fn(&str) -> Option<String>) -> Result<String, String> {

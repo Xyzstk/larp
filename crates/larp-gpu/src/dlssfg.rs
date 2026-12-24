@@ -2561,6 +2561,8 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// MVFG's descriptor tables still named by lists of ours not yet run.
     mvfg_tables: crate::mvfg::Ledger,
+    /// The player's car's marks for FSR's generation ([`crate::fgcar`]).
+    car: Option<crate::fgcar::mask::Mask>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
@@ -3433,6 +3435,7 @@ impl Presenting {
             refused: None,
             retiring: Vec::new(),
             mvfg_tables: Default::default(),
+            car: None,
             waiting: VecDeque::new(),
             last: None,
             #[cfg(feature = "diagnostics")]
@@ -4774,6 +4777,43 @@ fn ditto_fsr_only_receives_hudless_when_the_interface_pass_can_restore_it() {
     assert_eq!(fsr_hudless_input(false, Some(&hudless), None), Some(&hudless));
 }
 
+/// Records the car's marks into `list` ([`crate::fgcar`]) and returns the
+/// distortion field that carries them. A mask of another render size moves to
+/// `old`, to be kept until the lists that name it have run.
+fn car_field<'a>(
+    car: &'a mut Option<crate::fgcar::mask::Mask>,
+    old: &mut Option<crate::fgcar::mask::Mask>,
+    list: &ID3D12GraphicsCommandList,
+    inputs: &Inputs,
+    reset: bool,
+    shadow: bool,
+) -> Option<&'a ID3D12Resource> {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let said = |why: &String| {
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("FSR frame generation car fix: no car mask ({why}; said once)");
+        }
+    };
+    if car.as_ref().is_some_and(|c| c.size() != inputs.render) {
+        *old = car.take();
+    }
+    if car.is_none() {
+        *car = crate::fgcar::mask::Mask::new(inputs.render).inspect_err(said).ok();
+    }
+    let from = crate::fgcar::mask::Inputs {
+        depth: &inputs.copies.depth,
+        vectors: &inputs.copies.vectors,
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        depth_inverted: inputs.depth_inverted,
+        reset,
+        shadow,
+        fov: inputs.fov,
+    };
+    car.as_mut()?.record(list, &from).inspect_err(said).ok()
+}
+
 /// How a generator gets the picture without the interface (`crate::hudless`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum WithoutInterface {
@@ -5195,6 +5235,9 @@ pub(crate) fn present(
     let tables_in_use = p.mvfg_tables.in_use(unsafe { p.fence.GetCompletedValue() });
     let mut tables_taken = 0u32;
     let mut tables_full = false;
+    // Taken out while the list is recorded, which borrows `p`.
+    let mut car = p.car.take();
+    let mut car_old = None;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -5228,7 +5271,7 @@ pub(crate) fn present(
                     swap_chain, depth: &inputs.copies.depth, vectors: &inputs.copies.vectors,
                     picture: &pictures.kept, output: None, size, format, render: inputs.render,
                     jitter: inputs.jitter, vectors_scale: inputs.vectors_scale, planes: inputs.planes,
-                    fov: inputs.fov, frame_ms, reset, position, up, right, forward, hudless: None,
+                    fov: inputs.fov, frame_ms, reset, position, up, right, forward, hudless: None, distortion: None,
                 };
                 without_interface = Some(WithoutInterface::No);
                 failure = proxy.prepare(list, &frame, wanted.flags).err();
@@ -5296,6 +5339,12 @@ pub(crate) fn present(
                             FSR_INTERFACE_SKIPPED.fetch_add(1, Relaxed);
                         }
                         tables_taken = u32::from(bare.is_some());
+                        let distortion = if context.patched.disocclusion {
+                            // AMD's own interpolation pass would misread the shadow's mark.
+                            car_field(&mut car, &mut car_old, list, &inputs, reset, context.patched.interpolation)
+                        } else {
+                            None
+                        };
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -5317,6 +5366,7 @@ pub(crate) fn present(
                             right,
                             forward,
                             hudless: fsr_hudless_input(ditto, hudless.as_ref(), bare),
+                            distortion,
                         };
                         without_interface = Some(WithoutInterface::of(frame.hudless.is_some(), bare.is_some()));
                         failure = bare_failure(context.generate(list, &frame), bare, |bare| {
@@ -5405,6 +5455,10 @@ pub(crate) fn present(
                 },
             );
         }
+    }
+    p.car = car;
+    if let Some(old) = car_old {
+        p.retire(Box::new(old));
     }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));

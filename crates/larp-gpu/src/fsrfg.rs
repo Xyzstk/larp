@@ -160,6 +160,14 @@ struct Configure {
     frame: u64,
 }
 
+/// `ffxConfigureDescFrameGenerationRegisterDistortionFieldResource`.
+#[repr(C)]
+struct RegisterDistortion {
+    header: Header,
+    resource: Resource,
+}
+const REGISTER_DISTORTION: u64 = 0x0002_0008;
+
 /// `ffxDispatchDescFrameGenerationPrepareV2`.
 #[repr(C)]
 struct Prepare {
@@ -311,6 +319,8 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    /// Its passes that are ours ([`crate::fgcar`]).
+    pub(crate) patched: crate::fgcar::swap::Passes,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -382,6 +392,9 @@ pub(crate) struct Frame<'a> {
     /// The colour without the interface (`crate::hudless`), read by the
     /// configuration; none: the input stays empty.
     pub hudless: Option<&'a ID3D12Resource>,
+    /// The car's marks ([`crate::fgcar`]), in the state of a shader's read
+    /// outside the pixel stage.
+    pub distortion: Option<&'a ID3D12Resource>,
 }
 
 impl Context {
@@ -398,6 +411,18 @@ impl Context {
         format: DXGI_FORMAT,
         render: [u32; 2],
         flags: u32,
+    ) -> Result<Context, String> {
+        Context::make_fixed(library, size, format, render, flags, crate::fgcar::wanted())
+    }
+
+    /// [`Context::make`] with the `fixes` named ([`crate::fgcar`]).
+    pub(crate) fn make_fixed(
+        library: ffx::Library,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        render: [u32; 2],
+        flags: u32,
+        fixes: crate::fgcar::swap::Wanted,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
@@ -417,7 +442,7 @@ impl Context {
         };
         let requested = std::env::var(VERSION_VAR).ok();
         let pinned = ffx::resolve_version_override(LABEL, VERSION_VAR, library, requested.as_deref(), &offered);
-        let mut handle = ffx::create_context_with_fallback(LABEL, VERSION_VAR, library, pinned.as_ref(), &offered, |override_id| {
+        let mut make = || ffx::create_context_with_fallback(LABEL, VERSION_VAR, library, pinned.as_ref(), &offered, |override_id| {
             let mut ov = override_id.map(|id| ffx::OverrideVersion {
                 header: Header::new(ffx::OVERRIDE_VERSION),
                 version: id,
@@ -433,7 +458,14 @@ impl Context {
             } else {
                 Ok(h)
             }
-        })?;
+        });
+        // The runtime makes its pipelines in this call ([`crate::fgcar`]).
+        let host = crate::host::host().filter(|_| library == ffx::Library::Amd && fixes.any());
+        let (made, patched) = match host {
+            Some(host) => crate::fgcar::swap::creating(&host.device, flags & DEPTH_INVERTED != 0, fixes, make),
+            None => (make(), None),
+        };
+        let mut handle = made?;
         // (DittoSR's own context answers no version query.)
         let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
             ffx::Library::Amd => "?".to_owned(),
@@ -443,7 +475,14 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
+        if let Some(patched) = patched {
+            if patched.interpolation && (patched.disocclusion || !fixes.car) {
+                tracing::info!(provider, ?fixes, "FSR frame generation fixes: AMD's passes swapped for ours");
+            } else {
+                tracing::warn!(provider, ?fixes, ?patched, "FSR frame generation fixes: AMD's passes not found; those stay as they are");
+            }
+        }
+        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, patched: patched.unwrap_or_default() })
     }
 
     fn prepare(&self, list: &ID3D12GraphicsCommandList, f: &Frame, proxy: bool) -> Result<u64, String> {
@@ -462,13 +501,22 @@ impl Context {
         } else {
             f.hudless.map_or(Resource::NONE, |t| picture(t, ffx::STATE_COMPUTE_READ, f.format))
         };
-        let configure = Configure {
+        // Named at every frame, empty without a field: the runtime could keep
+        // the one of an earlier frame, which is let go once its lists have run.
+        let mut distortion = self.patched.disocclusion.then(|| RegisterDistortion {
+            header: Header::new(REGISTER_DISTORTION),
+            resource: f.distortion.map_or(Resource::NONE, |field| ffx::resource(field, ffx::STATE_COMPUTE_READ)),
+        });
+        let mut configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION), swap_chain: f.swap_chain,
             present_callback: std::ptr::null(), present_callback_context: std::ptr::null_mut(),
             generation_callback: if proxy { proxy_generate as *const c_void } else { std::ptr::null() },
             generation_callback_context: if proxy { self.handle } else { std::ptr::null_mut() },
             enabled: true, allow_async: false, hudless, flags, only_generated: false, rect, frame,
         };
+        if let Some(d) = &mut distortion {
+            configure.header.next = &mut d.header;
+        }
         // SAFETY: a context the runtime made and a description that lives
         // until the call returns.
         let result = unsafe { (api.configure)(&mut handle, &configure.header) };

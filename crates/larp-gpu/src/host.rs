@@ -7513,6 +7513,8 @@ fn create() -> windows::core::Result<Host> {
             crate::pix::mark_attached();
         }
         let device = create_host_device()?;
+        // Before anything else has the device: it may give it a method table of its own.
+        crate::fgcar::device_made(&device);
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();

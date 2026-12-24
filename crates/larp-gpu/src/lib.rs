@@ -96,8 +96,11 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+mod fgcar;
 mod fsrfg;
 mod mvfg;
+#[cfg(test)]
+mod fg_scene;
 pub mod capture;
 pub mod console;
 pub mod antilag;
