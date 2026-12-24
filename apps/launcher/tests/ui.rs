@@ -490,6 +490,91 @@ fn home_advises_series_s_on_a_small_card() {
     assert!(!has(&h, ADVICE), "nothing to say about a larger card");
 }
 
+/// A demo with a card of `mib` MiB and LARP `version`.
+fn app_with_card(tag: &str, mib: u64, version: &str) -> App {
+    let mut app = demo_app(tag);
+    app.gpu = GpuInfo::from_adapters(vec![Adapter {
+        name: "Test card".into(),
+        vendor: Vendor::Nvidia,
+        vram: mib << 20,
+        driver: String::new(),
+    }]);
+    std::fs::write(
+        app.larp_root().join("BUILD.txt"),
+        format!("LarpCity {version} - Windows\r\n"),
+    )
+    .unwrap();
+    app.reload_files();
+    app
+}
+
+const PROFILE_OFFER: &str = "The small graphics card profile helps";
+
+#[test]
+fn a_card_with_6_gb_is_offered_the_small_card_profile_and_one_click_uses_it() {
+    let app = app_with_card("ui-small-card-use", 5_994, "v1.4-rc.4");
+    let own = app.saves_folder().join("settings.ini");
+    let before = std::fs::read_to_string(&own).unwrap_or_default();
+    let mut h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, PROFILE_OFFER) && has(&h, "has 6 GB of memory"));
+    h.set_size(egui::vec2(760.0, 560.0));
+    h.run_steps(3);
+    assert!(has(&h, PROFILE_OFFER));
+    assert_eq!(
+        std::fs::read_to_string(&own).unwrap_or_default(),
+        before,
+        "an offer changes nothing"
+    );
+    assert_eq!(h.state().app.console_profile(), ConsoleProfile::SeriesX);
+
+    click_in_view(&mut h, "Use the profile");
+    h.run_steps(3);
+    assert!(std::fs::read_to_string(&own).unwrap().contains("small_card = on"));
+    assert!(!has(&h, PROFILE_OFFER));
+    let app = &h.state().app;
+    assert_eq!(app.console_profile(), ConsoleProfile::SeriesS);
+    assert_eq!(app.cfg.profile, ConsoleProfile::SeriesX, "the player's own choice stays");
+
+    // Off again: the console is the player's, and the offer does not come back.
+    let small_card =
+        larpcity_launcher::core::settings_schema::Setting::by_key("LARP_SMALL_CARD").unwrap();
+    h.state_mut().app.set_setting(small_card, Some("0"));
+    h.run_steps(3);
+    assert_eq!(h.state().app.console_profile(), ConsoleProfile::SeriesX);
+    assert!(!has(&h, PROFILE_OFFER));
+}
+
+#[test]
+fn no_thanks_puts_the_small_card_profile_away_for_good() {
+    let app = app_with_card("ui-small-card-no", 4_096, "v1.4");
+    let own = app.saves_folder().join("settings.ini");
+    let dirs = app.dirs.clone();
+    let before = std::fs::read_to_string(&own).unwrap_or_default();
+    let mut h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, PROFILE_OFFER) && has(&h, "has 4 GB of memory"));
+    click_in_view(&mut h, "No thanks");
+    h.run_steps(3);
+    assert!(!has(&h, PROFILE_OFFER));
+    assert!(Config::load(&dirs).small_card_declined, "remembered");
+    assert_eq!(std::fs::read_to_string(&own).unwrap_or_default(), before);
+    assert!(has(&h, "Series S is recommended"), "the plain advice is back");
+}
+
+#[test]
+fn the_small_card_profile_is_offered_only_where_it_helps_and_exists() {
+    for (tag, mib, version, offered) in [
+        ("ui-small-card-8", 7_956, "v1.4", false),
+        ("ui-small-card-unknown", 0, "v1.4", false),
+        ("ui-small-card-old", 5_994, "v1.4-rc.3", false),
+        ("ui-small-card-new", 5_994, "v1.4-rc.5", true),
+    ] {
+        let mut app = app_with_card(tag, mib, version);
+        assert_eq!(app.small_card_offer().is_some(), offered, "{tag}");
+        app.gpu = GpuInfo::default();
+        assert_eq!(app.small_card_offer(), None, "{tag}: no card known");
+    }
+}
+
 #[test]
 fn only_a_new_player_with_a_small_card_starts_as_series_s() {
     let finish = |tag: &str, gb: u64, there: &[&str]| {

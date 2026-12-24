@@ -51,6 +51,25 @@ Rows that are the same for every class:
 | Frame generator | none (the default picks DLSS where the card has it, else FSR) | — |
 | RTX 20 / 30 | no frame generation proposed | no DLSS frame generation of their own; reports of the built-in 2x at a base under 25 are poor |
 
+### One switch for cards with 6 GB or less
+
+**Small graphics card profile** (`small_card` in `settings.ini`, first row of the Memory tab in F10; the launcher offers it on Home when the card has 6 GB or less) goes further than the row above. While it is on, the game runs with these values:
+
+| Setting | Value |
+|---|---|
+| Console | Series S |
+| Output size | 1280x720 |
+| Upscaler mode | performance |
+| Texture detail | 2 levels down |
+| Draw distance | 80% |
+| Cars | about half |
+| Frame generation, Ray Reconstruction | off |
+| Stream budget, VRAM limit | larp's own, sized to the card (one set in F10 or `options.ini` is left out) |
+
+It is off until you switch it on, and it takes effect at the next start. Your own settings are not overwritten: F10 shows these rows as set by the profile, and when you switch it off everything is as you left it. A variable you set yourself, for example `LARP_RESOLUTION`, still goes first.
+
+Cars a mission creates itself are not touched, but an ordinary parked car that a mission counts on may be missing. If that happens, switch the profile off for that mission, or set `LARP_TRAFFIC_DENSITY=1`.
+
 ### Never proposed
 
 - **A stream budget above the layer's own.** On 8 GB cards the community's values run from 2000 to 4500 MB and contradict each other; larp's own findings are that a budget above the card's share ends in eviction and a frame-rate collapse, and one under the title's pool starves streaming (stuck menus, a "TileHeap full" crash below about 2500). Left at default, larp takes the card's memory less 4096 MB, never below 2400 MB.

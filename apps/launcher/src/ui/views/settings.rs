@@ -121,7 +121,11 @@ fn setting_row(ui: &mut Ui, app: &mut App, p: &Palette, setting: &'static Settin
         p,
         setting.label,
         tag,
-        overruled.as_deref().or(unused).unwrap_or(setting.help),
+        overruled
+            .as_deref()
+            .or_else(|| app.setting_held(setting))
+            .or(unused)
+            .unwrap_or(setting.help),
         &tip,
         |ui, label| {
             if unused.is_some() {

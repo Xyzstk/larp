@@ -12,7 +12,11 @@
 //! applied. Ambient people and parked cars do pass them, and a mission may
 //! count on one of those; nothing here knows whether a mission runs.
 //!
-//! With neither variable set no code of the title is changed.
+//! The profile for small graphics cards (`crate::settings::small_card`) asks
+//! for half the cars unless `LARP_TRAFFIC_DENSITY` says otherwise.
+//!
+//! With neither variable set and that profile off no code of the title is
+//! changed.
 //!
 //! The hooks are plain functions and may change every volatile register, which
 //! the title's getters mostly leave alone. No caller relies on that: in build
@@ -117,16 +121,17 @@ fn share(name: &str, asked: Option<f32>) -> Option<f32> {
     (share < 1.0).then_some(share)
 }
 
-/// Reads the two variables and, for one that asks for less than the title's
-/// own density, hooks the getters of the image at `base`, if it is a build
-/// we have them for.
+/// Reads the two variables, the small-card profile's share standing in for an
+/// unset [`CARS`], and, for one that asks for less than the title's own
+/// density, hooks the getters of the image at `base`, if it is a build we have
+/// them for.
 ///
 /// # Safety
 /// `base` is the mapped title image with this BLAKE3 hash, and no title
 /// thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let people = share(PEOPLE, larp_core::switch::number(PEOPLE));
-    let cars = share(CARS, larp_core::switch::number(CARS));
+    let cars = share(CARS, larp_core::switch::number(CARS).or_else(crate::settings::small_card::cars));
     // SAFETY: forwarded from `install`'s contract.
     unsafe { place(people, cars, blake3_hex, base) };
 }

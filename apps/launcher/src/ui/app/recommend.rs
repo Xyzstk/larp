@@ -62,8 +62,12 @@ impl App {
         // As in the first setup: the two consoles do not share all they keep, so with
         // saves the player ticks the other console, not the launcher.
         let saves = saves::any(&self.places().data);
+        // What the small graphics card profile sets while it is on needs no choice of
+        // the player's.
+        let profile = self.small_card_on();
         let items = larp_recommend::changes(&proposal, &|_, key| self.value_now(key))
             .into_iter()
+            .filter(|c| !profile || larp_recommend::small_card(c.line.key).is_none())
             .map(|change| {
                 let ask = saves && change.line.key == "console";
                 Item {
@@ -596,6 +600,29 @@ mod tests {
         assert_eq!(texts(&f.demo.larp_root), originals());
         assert_eq!(app.cfg.profile, ConsoleProfile::SeriesX);
         assert!(!app.undo_offered());
+    }
+
+    /// The profile sets these lines itself, and the player's own values are kept for
+    /// when it is off.
+    #[test]
+    fn nothing_the_small_card_profile_holds_is_recommended() {
+        let mut f = fixture("rec-small-card");
+        fs::write(f.demo.larp_root.join("BUILD.txt"), "LarpCity v1.4-rc.4 - Windows\r\n").unwrap();
+        let mut app = start(&f.demo);
+        app.gpu = card("4050 Laptop GPU", 6);
+        let switch = settings_schema::Setting::by_key("LARP_SMALL_CARD").unwrap();
+        app.set_setting(switch, Some("1"));
+        assert!(app.small_card_on());
+        let before = texts(&f.demo.larp_root);
+        app.review_recommended();
+        assert!(app.recommended.is_none());
+        assert_eq!(said(&app), recommend::text("recommend.none"));
+        assert_eq!(texts(&f.demo.larp_root), before);
+
+        app.set_setting(switch, None);
+        f.app = app;
+        let keys: Vec<_> = reviewed(&mut f.app).items.iter().map(|i| i.change.line.key).collect();
+        assert_eq!(keys, ["console", "resolution", "texture_detail", "stream_budget"]);
     }
 
     #[test]

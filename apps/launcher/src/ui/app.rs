@@ -966,6 +966,60 @@ impl App {
             setting.key
         ))
     }
+    /// The switch of the small graphics card profile in the table.
+    fn small_card() -> &'static Setting {
+        Setting::by_key(gamesettings::SMALL_CARD).expect("a row of the table")
+    }
+    /// Whether the small graphics card profile is on. A LARP from before it had one
+    /// makes nothing of the switch.
+    pub fn small_card_on(&self) -> bool {
+        let setting = Self::small_card();
+        self.in_game_file(setting).is_some() && self.setting_value(setting).as_deref() == Some("1")
+    }
+    /// The console the game is started as. The profile is Series S; the player's own
+    /// choice is kept for when it is off.
+    pub fn console_profile(&self) -> ConsoleProfile {
+        if self.small_card_on() {
+            ConsoleProfile::SeriesS
+        } else {
+            self.cfg.profile
+        }
+    }
+    /// The card's memory in GB when Home offers the small graphics card profile: the
+    /// card is for it, the LARP in use has it, and the player has not decided yet.
+    pub fn small_card_offer(&self) -> Option<u64> {
+        let setting = Self::small_card();
+        if self.cfg.small_card_declined
+            || self.running.is_some()
+            || !self.larp_installed()
+            || self.in_game_file(setting).is_none()
+            || self.setting_value(setting).is_some()
+        {
+            return None;
+        }
+        self.gpu.small_card_profile_gb()
+    }
+    pub fn use_small_card(&mut self) {
+        self.set_setting(Self::small_card(), Some("1"));
+        if self.small_card_on() {
+            self.notify(
+                NoticeKind::Success,
+                "The small graphics card profile is on from the next start. You can switch it off in Settings under Performance, or in the F10 menu under Memory.",
+            );
+        }
+    }
+    pub fn decline_small_card(&mut self) {
+        self.cfg.small_card_declined = true;
+        self.save_cfg();
+    }
+    /// Why a choice for `setting` waits, while the small graphics card profile holds it.
+    /// A variable goes before the profile.
+    pub fn setting_held(&self, setting: &Setting) -> Option<&'static str> {
+        (gamesettings::HELD_BY_SMALL_CARD.contains(&setting.key)
+            && self.variable(setting).is_none()
+            && self.small_card_on())
+        .then_some("The small graphics card profile sets this while it is on. A choice here counts once it is off.")
+    }
     /// The settings that a line among the variables fixes and that could be in F10's
     /// file instead, with the value they have.
     pub fn fixed_by_variables(&self) -> Vec<(&'static Setting, &'static str)> {
@@ -1226,14 +1280,14 @@ impl App {
             let plan = larp::launch_plan(
                 &root,
                 self.os,
-                self.cfg.profile,
+                self.console_profile(),
                 self.cfg.keep_intro,
                 &game.exe,
             )?;
             self.console.push(format!(
                 "[launcher] starting {} as {}",
                 self.larp_version().unwrap_or_else(|| "LARP".into()),
-                self.cfg.profile.label()
+                self.console_profile().label()
             ));
             Running::start(&plan, &self.console, self.wake.clone())
         })();
@@ -1248,8 +1302,9 @@ impl App {
                     "Playing with LARP".to_owned()
                 };
                 self.presence = discord::Presence::connect(&self.cfg.discord_client_id).ok();
+                let console = self.console_profile().label();
                 if let Some(p) = &mut self.presence {
-                    let _ = p.set(&title, self.cfg.profile.label(), run.started_unix);
+                    let _ = p.set(&title, console, run.started_unix);
                 }
             }
             self.running = Some(run);
@@ -1289,7 +1344,7 @@ impl App {
             seconds,
             average_fps: log.average_fps,
             lowest_fps: log.lowest_fps,
-            profile: self.cfg.profile.label().to_owned(),
+            profile: self.console_profile().label().to_owned(),
             build: self.larp_version().unwrap_or_default(),
             exit_code: code,
         };
@@ -1586,7 +1641,7 @@ impl App {
             &self.sys,
             &self.gpu,
             &self.build_line(),
-            self.cfg.profile.label(),
+            self.console_profile().label(),
         );
         let console = self.console.snapshot();
         let redactor = logs::Redactor::for_this_pc(&self.cfg.game_dir);

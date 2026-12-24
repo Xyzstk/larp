@@ -26,6 +26,7 @@ mod menu;
 pub mod pause;
 pub mod recommend;
 mod share;
+pub mod small_card;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -103,9 +104,52 @@ struct Opt {
     /// The title's own value as its blocks carry it where ours is not in
     /// them (read at its first apply for every option).
     title: Option<f64>,
+    /// The choice the profile for small cards holds for this run
+    /// ([`small_card`]); the player's own stays in `wanted`.
+    held: Pick,
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+}
+
+/// What fixes an option for this run: the menu shows it and changes nothing.
+struct Fixed {
+    /// The value as the menu shows it.
+    text: String,
+    value: f64,
+    /// The variable that sets it; none for the profile for small cards.
+    var: Option<&'static str>,
+}
+
+impl Fixed {
+    /// Its name, for a line of the log or of the review.
+    fn by(&self) -> String {
+        match self.var {
+            Some(var) => var.to_owned(),
+            None => larp_core::i18n::text("setting.small_card.label").to_owned(),
+        }
+    }
+
+    /// The one word in the row's last column.
+    fn tag(&self) -> &'static str {
+        larp_core::i18n::text(if self.var.is_some() { "menu.when.env" } else { "menu.when.small_card" })
+    }
+
+    /// The help line: what it is fixed to, and what becomes of the file's value.
+    fn effect(&self) -> String {
+        match self.var {
+            Some(var) => larp_core::i18n::format("menu.effect.env", &[&var, &self.text]),
+            None => larp_core::i18n::format("menu.effect.small_card", &[&self.text]),
+        }
+    }
+
+    /// Where to change it.
+    fn note(&self) -> String {
+        match self.var {
+            Some(var) => fixed_note(var),
+            None => larp_core::i18n::text("menu.note.fixed_by_small_card").to_owned(),
+        }
+    }
 }
 
 /// Why an upscaler change waits for the next start on AMD cards
@@ -118,7 +162,15 @@ impl Opt {
         self.env
             .as_ref()
             .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or_else(|| self.held.or(self.running).map(|i| self.def.choices[i].value))
+    }
+
+    /// What fixes the option for this run, if anything does.
+    fn fixed(&self) -> Option<Fixed> {
+        if let Some((text, value)) = &self.env {
+            return Some(Fixed { text: text.clone(), value: *value, var: Some(self.def.env.unwrap_or_default()) });
+        }
+        self.held.map(|i| Fixed { text: self.display_text(Some(i)), value: self.def.choices[i].value, var: None })
     }
 
     fn block_value(&self, protect: bool, title: Option<f64>) -> Option<f64> {
@@ -503,6 +555,7 @@ fn env_with(
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::NvapiCvv
+        | Target::SmallCard
         | Target::HdrOutput
         | Target::Vignette
         | Target::ScreenGradient
@@ -588,6 +641,7 @@ fn env_values(s: &Setting) -> String {
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPersonOnFoot | Target::FirstPersonVehicle => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv
+        | Target::SmallCard
         | Target::HdrOutput
         | Target::Vignette
         | Target::ScreenGradient
@@ -648,6 +702,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::SmallCard => small_card::set(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPersonOnFoot => crate::firstperson::set_on_foot(first_person_allowed(value)),
         Target::FirstPersonVehicle => crate::firstperson::set_vehicle(first_person_allowed(value)),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
@@ -721,6 +776,7 @@ fn ours_status(target: Target) -> String {
         Target::WeatherFix => crate::weather::status(),
         Target::WeatherRainSky => crate::weather::rain_sky_status(),
         Target::Language
+        | Target::SmallCard
         | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
         | Target::Vignette
         | Target::ScreenGradient
@@ -751,7 +807,7 @@ pub fn set_by_safe_mode(vars: Vec<&'static str>) {
 }
 
 /// Whether this run is in Safe Mode.
-fn safe_mode() -> bool {
+pub fn safe_mode() -> bool {
     SAFE_MODE.get().is_some()
 }
 
@@ -1083,12 +1139,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     let s = guard.as_ref()?;
     for o in &s.opts {
         if matches!(o.def.target, Target::OutputSize { .. }) {
-            let val = o
-                .env
-                .as_ref()
-                .map(|(_, v)| *v)
-                .or_else(|| o.running.map(|i| o.def.choices[i].value));
-            if let Some(v) = val {
+            if let Some(v) = o.written() {
                 return Some(size_of(v));
             }
         }
@@ -1212,6 +1263,7 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
+            held: None,
             env: env(def, &mut rejected),
         })
         .collect();
@@ -1266,6 +1318,11 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+    }
+    if opts.iter().any(|o| o.def.target == Target::SmallCard && o.written() == Some(1.0)) {
+        small_card::hold(&mut opts);
+    }
+    for o in &opts {
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -1302,6 +1359,13 @@ pub fn load(path: PathBuf) {
             format!("; fixed by the environment: {}", fixed.join(", "))
         }
     );
+    let held: Vec<String> = opts
+        .iter()
+        .filter_map(|o| o.held.filter(|_| o.env.is_none()).map(|i| format!("{}={}", o.def.key, o.def.choices[i].text)))
+        .collect();
+    if !held.is_empty() {
+        println!("settings       small_card = on holds {}; the file's own values are kept", held.join(", "));
+    }
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         // What a message may tell a player to pick (`larp_gpu`'s frame
         // generation size warning).
@@ -1311,8 +1375,8 @@ pub fn load(path: PathBuf) {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
         }
-        let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+        let given = match (o.fixed(), o.running) {
+            (Some(fixed), _) => format!("{} from {}", o.number(fixed.value), fixed.var.unwrap_or("small_card")),
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
@@ -1685,6 +1749,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::WeatherFix
             | Target::WeatherRainSky
             | Target::NvapiCvv
+            | Target::SmallCard
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
             | Target::ScreenGradient
@@ -1742,6 +1807,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::WeatherFix
             | Target::WeatherRainSky
             | Target::NvapiCvv
+            | Target::SmallCard
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
             | Target::ScreenGradient
@@ -2198,11 +2264,11 @@ mod tests {
         let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
         // The title's block holds 1/1, but its own upscaler renders at 2/3,
         // and on Series X resolves at 2/3 too: not the same as picking 2/3.
-        let opt = Opt { def: scale, wanted: None, running: None, queued: None, title: Some(0.0), env: None };
+        let opt = Opt { def: scale, wanted: None, running: None, queued: None, title: Some(0.0), held: None, env: None };
         assert_eq!(opt.text(None), "title (console default)");
         assert_eq!(opt.title_in_effect(), scale.choices.iter().find(|c| c.text == "2/3").map(|c| c.value));
         let other = SETTINGS.iter().find(|s| s.key == "taa").expect("taa setting exists");
-        let opt = Opt { def: other, wanted: None, running: None, queued: None, title: Some(2.0), env: None };
+        let opt = Opt { def: other, wanted: None, running: None, queued: None, title: Some(2.0), held: None, env: None };
         assert_eq!(opt.text(None), "title (2)");
     }
 
@@ -2348,6 +2414,7 @@ mod tests {
             running: pick,
             queued: None,
             title: None,
+            held: None,
             env: None,
         }
     }
@@ -2363,6 +2430,7 @@ mod tests {
             running: pick,
             queued: None,
             title,
+            held: None,
             env: None,
         }
     }
@@ -2382,6 +2450,7 @@ mod tests {
             running: pick,
             queued: None,
             title: None,
+            held: None,
             env: None,
         }
     }
@@ -2786,7 +2855,7 @@ mod tests {
             .expect("resolution setting exists");
         let requested = |text: &str| {
             let running = parse(def, text).expect("a value of the row");
-            install(vec![Opt { def, wanted: running, running, queued: None, title: None, env: None }], None);
+            install(vec![Opt { def, wanted: running, running, queued: None, title: None, held: None, env: None }], None);
             let size = super::requested_resolution();
             state().take();
             size
@@ -2844,6 +2913,7 @@ mod tests {
                     running: pick,
                     queued: None,
                     title: None,
+                    held: None,
                     env: None,
                 }],
                 menu: menu::Menu::default(),
@@ -2883,6 +2953,7 @@ mod tests {
             running: Some(off),
             queued: None,
             title: Some(2.0),
+            held: None,
             env: None,
         }];
         assert_eq!(opts[0].block_value(true, opts[0].title), Some(2.0));
@@ -3281,7 +3352,7 @@ mod tests {
 
     fn opt_with_title(key: &str, title: f64) -> Opt {
         let def = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
-        Opt { def, wanted: None, running: None, queued: None, title: Some(title), env: None }
+        Opt { def, wanted: None, running: None, queued: None, title: Some(title), held: None, env: None }
     }
 
     #[test]
@@ -3561,6 +3632,7 @@ mod screen_gradient_legacy_tests {
                 running: None,
                 queued: None,
                 title: None,
+                held: None,
                 env: None,
             })
             .collect()

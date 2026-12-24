@@ -409,6 +409,15 @@ pub const SETTINGS: &[Setting] = &[
         "LARP's built-in unlocker for 2x to 6x on supported NVIDIA cards.",
     ),
     s(
+        super::gamesettings::SMALL_CARD,
+        "Small graphics card profile",
+        GROUP_PERFORMANCE,
+        Target::Env,
+        Kind::Choice(ON_OFF),
+        "off",
+        "For cards with 6 GB of memory or less: Series S at 1280x720 with lower textures, a shorter draw distance and half the cars. Your own settings are kept and come back when it is off. Needs LARP v1.4-rc.4 or newer.",
+    ),
+    s(
         "stream_budget",
         "Streaming budget (MB)",
         GROUP_PERFORMANCE,
@@ -780,7 +789,7 @@ mod tests {
             }
         }
         assert_eq!(groups().len(), 7);
-        assert_eq!(SETTINGS.len(), 40);
+        assert_eq!(SETTINGS.len(), 41);
         for key in [
             "LARP_UPSCALER",
             "LARP_FRAME_GENERATION",
@@ -824,6 +833,7 @@ mod tests {
                 "LARP_PANEL_COLOR",
                 "LARP_FG_BACKEND",
                 "LARP_MFG_UNLOCKER",
+                "LARP_SMALL_CARD",
                 "LARP_VRAM_RESERVE",
                 "LARP_CONTROLS",
                 "LARP_MOUSE_SENS",

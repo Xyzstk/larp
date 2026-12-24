@@ -74,6 +74,9 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// The profile for cards with 4 to 6 GB of memory
+    /// (`larp_hle::settings` `small_card`): 0 off, 1 on.
+    SmallCard,
     /// Whether first-person view is available on foot.
     FirstPersonOnFoot,
     /// Whether first-person view is available in vehicles.
@@ -134,7 +137,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::NvapiCvv => Some("off"),
+            Target::NvapiCvv | Target::SmallCard => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPersonOnFoot | Target::FirstPersonVehicle => Some("on"),
             Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares => Some("on"),
@@ -168,6 +171,7 @@ impl Target {
             | Target::WeatherFix
             | Target::WeatherRainSky
             | Target::NvapiCvv
+            | Target::SmallCard
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
             | Target::ScreenGradient
@@ -693,6 +697,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: DRAW_SCALE,
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "small_card",
+        page: Page::Picture,
+        label: "Small graphics card profile",
+        about: "For cards with 6 GB of memory or less, one switch: Series S, 1280x720 with the upscaler on performance, textures 2 levels down, 80% draw distance, half the cars, no frame generation or Ray Reconstruction, and memory budgets sized to the card. Your own settings are kept and come back when it is off.",
+        target: Target::SmallCard,
+        choices: SWITCH,
+        when: When::Start("the console and the output size are set before the title starts"),
+        env: Some("LARP_SMALL_CARD"),
     },
     Setting {
         key: "nvapi_cvv",

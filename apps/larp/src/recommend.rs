@@ -77,9 +77,11 @@ pub fn run(exe: Option<&Path>, apply: bool, heap: Option<HeapRead>) -> Result<()
             println!("      (the series-s.cmd and series-x.cmd launchers name the console themselves: start {}.cmd)", c.line.value);
         }
     }
-    if !proposal.advice.is_empty() {
+    let small_card = settings.as_ref().is_ok_and(|path| larp_hle::settings::small_card::asked(path));
+    let advice: Vec<&Advice> = proposal.advice.iter().filter(|a| **a != Advice::SmallCard || !small_card).collect();
+    if !advice.is_empty() {
         println!("\n{}", larp_core::i18n::text("recommend.advice"));
-        for a in &proposal.advice {
+        for a in advice {
             println!("  - {}", recommend::advice_text(a));
             // The command for this executable, as the advisor gives it at the start.
             if let (Advice::Heap(mb), Some(read)) = (a, &heap) {

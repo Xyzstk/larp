@@ -455,8 +455,32 @@ fn default_of(o: &Start) -> usize {
     if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
 }
 
-/// Whether what goes first (the environment, the command line) fixes the option.
+/// Whether what goes first (the environment, the command line, the profile for
+/// small cards) fixes the option.
 pub(super) fn fixed(i: usize) -> bool {
+    first_fixes(i) || super::small_card::leaves_out(STARTS[i].key)
+}
+
+/// What fixes the option [`fixed`] says is, by name.
+pub(super) fn fixed_by(i: usize) -> &'static str {
+    if super::small_card::leaves_out(STARTS[i].key) {
+        larp_core::i18n::text("setting.small_card.label")
+    } else {
+        STARTS[i].first.unwrap_or_default()
+    }
+}
+
+/// Where to change what fixes it.
+pub(super) fn fixed_note(i: usize) -> String {
+    if super::small_card::leaves_out(STARTS[i].key) {
+        larp_core::i18n::text("menu.note.fixed_by_small_card").to_owned()
+    } else {
+        super::fixed_note(fixed_by(i))
+    }
+}
+
+/// Whether the environment or the command line fixes the option.
+fn first_fixes(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
         Some(var) => env_chooses(std::env::var_os(var).as_deref()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
@@ -632,7 +656,7 @@ pub(super) fn apply_performance_preset(s: &mut State) {
         .filter_map(|&(key, value)| {
             let index = s.opts.iter().position(|o| o.def.key == key)?;
             let opt = &s.opts[index];
-            if opt.env.is_some() {
+            if opt.fixed().is_some() {
                 return None;
             }
             Some((index, key, super::parse(opt.def, value)?))
@@ -640,7 +664,11 @@ pub(super) fn apply_performance_preset(s: &mut State) {
         .collect();
 
     if targets.is_empty() {
-        s.menu.note = Some(larp_core::i18n::text("look.preset.performance.fixed").to_owned());
+        let held = s.opts.iter().any(|o| o.held.is_some());
+        s.menu.note = Some(
+            larp_core::i18n::text(if held { "menu.note.fixed_by_small_card" } else { "look.preset.performance.fixed" })
+                .to_owned(),
+        );
         return;
     }
 
@@ -1585,6 +1613,7 @@ mod tests {
                     running: None,
                     queued: None,
                     title: None,
+                    held: None,
                     env: None,
                 }
             })
@@ -1689,6 +1718,43 @@ mod tests {
         assert!(!cleared.contains(PERFORMANCE_RESTORE_PENDING));
         assert_eq!(s.menu.note.as_deref(), Some(success));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The profile for small cards holds both of the preset's rows: applying
+    /// it saves nothing, and undoing an earlier one brings the player's own
+    /// values back into the file without touching what runs.
+    #[test]
+    fn the_preset_does_not_reach_past_the_small_card_profile() {
+        let dir = std::env::temp_dir().join(format!("larp-performance-small-card-{}", std::process::id()));
+        let mut s = batch_test_state(&dir);
+        apply_performance_preset(&mut s);
+        assert!(performance_backup_available(&s));
+        for o in &mut s.opts {
+            // As at the next start, with rows that would take a change at once.
+            o.running = o.wanted;
+            o.def = larp_game::settings::SETTINGS.iter().find(|d| d.key == o.def.key).unwrap();
+        }
+        super::super::small_card::hold(&mut s.opts);
+        let values = |s: &State| -> Vec<_> {
+            PERFORMANCE_SETTINGS
+                .iter()
+                .map(|&(key, _)| s.opts.iter().find(|o| o.def.key == key).unwrap())
+                .map(|o| (o.wanted, o.running, o.written()))
+                .collect()
+        };
+        let before = values(&s);
+        restore_performance_preset(&mut s);
+        let restored = values(&s);
+        apply_performance_preset(&mut s);
+        let applied = values(&s);
+        let note = s.menu.note.clone();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for (before, after) in before.iter().zip(&restored) {
+            assert_ne!(before.0, after.0, "the file has the player's own again");
+            assert_eq!((before.1, before.2), (after.1, after.2), "this run goes on as it was");
+        }
+        assert_eq!(applied, restored);
+        assert_eq!(note.as_deref(), Some(larp_core::i18n::text("menu.note.fixed_by_small_card")));
     }
 
     #[test]

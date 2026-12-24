@@ -50,6 +50,8 @@ pub struct Config {
     #[serde(rename = "cache_dir", skip_serializing_if = "Option::is_none")]
     pub previous_cache_dir: Option<String>,
     pub profile: ConsoleProfile,
+    /// The player said no to the small graphics card profile, so Home offers it no more.
+    pub small_card_declined: bool,
     pub keep_intro: bool,
     /// Release sources, tried in order. `https://` only.
     pub sources: Vec<String>,
@@ -91,6 +93,7 @@ impl Default for Config {
             previous_saves_dir: None,
             previous_cache_dir: None,
             profile: ConsoleProfile::SeriesX,
+            small_card_declined: false,
             keep_intro: false,
             sources: vec![DEFAULT_SOURCE.to_owned()],
             show_prereleases: true,

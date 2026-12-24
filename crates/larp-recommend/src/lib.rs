@@ -235,6 +235,8 @@ pub enum Advice {
     FewThreads,
     /// No reports from a Steam Deck.
     SteamDeck,
+    /// 6 GB of card memory or less: one switch sets all of it ([`small_card`]).
+    SmallCard,
     /// The launcher fixes the console: start the other launcher.
     Launcher(&'static str),
 }
@@ -340,6 +342,9 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
         if family == Family::Rdna4 {
             lines.push(line(Settings, "global_illumination_quality", "high", Is("ultra"), "recommend.why.gi_high", "v1.3.0 release notes: triangle artifacts on cars at ultra on the RX 9070 XT"));
         }
+        if hw.vram_mb > 0 && tier <= Tier::Gb6 {
+            advice.push(Advice::SmallCard);
+        }
         // Advice: what the layer does not set.
         if hw.vendor == Vendor::Nvidia && heap.is_some_and(|h| h.is_none_or(|mb| mb < 1024)) {
             advice.push(Advice::Heap(if hw.vram_mb < 11000 { 1024 } else { 2048 }));
@@ -361,6 +366,27 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
         advice.push(Advice::FewThreads);
     }
     Proposal { family, tier, lines, advice }
+}
+
+/// The options of `settings.ini` the profile for cards with 6 GB or less holds
+/// while it is on (`larp_hle::settings::small_card`), as the file has them.
+pub const SMALL_CARD: &[(&str, &str)] = &[
+    ("resolution", "1280x720"),
+    ("upscaler_mode", "performance"),
+    ("texture_detail", "2 levels down"),
+    ("draw_scale", "80%"),
+    ("frame_generation", "off"),
+    ("ray_reconstruction", "off"),
+];
+
+/// What that profile has for a line's key: the console, the budgets the layer
+/// sizes, or one of [`SMALL_CARD`]. Such a line needs no change while it is on.
+pub fn small_card(key: &str) -> Option<&'static str> {
+    match key {
+        "console" => Some("series-s"),
+        "stream_budget" | "card_budget" => Some("default"),
+        _ => SMALL_CARD.iter().find(|(held, _)| *held == key).map(|(_, value)| *value),
+    }
 }
 
 /// A line that differs from what is set now.
@@ -484,6 +510,26 @@ mod tests {
         // The layer's default mode is performance already.
         assert_eq!(value(&p, "upscaler_mode"), None);
         assert_eq!(value(&p, "frame_generation"), None);
+    }
+
+    /// One switch does it all for such a card: it is named there and for no
+    /// other, and with it on nothing is left to recommend.
+    #[test]
+    fn a_card_with_6_gb_or_less_is_told_of_the_profile() {
+        for (name, vendor, mb, told) in [
+            ("NVIDIA GeForce RTX 3050 Laptop GPU", Vendor::Nvidia, 3962, true),
+            ("NVIDIA GeForce RTX 4050 Laptop GPU", Vendor::Nvidia, 5994, true),
+            ("AMD Radeon RX 6500 XT", Vendor::Amd, 4080, true),
+            ("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 8188, false),
+            ("NVIDIA GeForce RTX 2060", Vendor::Nvidia, 0, false),
+        ] {
+            let p = propose(&pc(name, vendor, mb), None);
+            assert_eq!(p.advice.contains(&Advice::SmallCard), told, "{name} {mb}");
+            if told {
+                let on = |_: Place, key: &str| small_card(key).unwrap_or_default().to_owned();
+                assert_eq!(changes(&p, &on), [], "{name} {mb}");
+            }
+        }
     }
 
     #[test]

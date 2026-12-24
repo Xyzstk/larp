@@ -19,7 +19,9 @@ pub fn home(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
         ui.add_space(8.0);
         super::own_folder::offer(ui, app);
         play_row(ui, app, p, wide);
-        if let Some(advice) = app.gpu.console_advice(app.cfg.profile) {
+        if let Some(gb) = app.small_card_offer() {
+            small_card_offer(ui, app, p, gb);
+        } else if let Some(advice) = app.gpu.console_advice(app.console_profile()) {
             ui.label(RichText::new(advice).color(p.text_muted));
         }
         if app.game.is_none() {
@@ -166,8 +168,51 @@ fn title_row(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette, wide: bool)
     }
 }
 
+/// The small graphics card profile, for a card it is made for: nothing changes before the
+/// player says so, and one click puts the offer away for good.
+fn small_card_offer(ui: &mut Ui, app: &mut App, p: &Palette, gb: u64) {
+    ui.add_space(8.0);
+    w::card(ui, p, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::strong(format!(
+            "This graphics card has {gb} GB of memory"
+        )));
+        ui.label(
+            RichText::new(
+                "The small graphics card profile helps the game fit into it: 1280x720, lower textures, a shorter draw distance and fewer cars. The game then runs as Series S; Series X and Series S do not share all they keep. Your own settings are kept and come back when you switch the profile off.",
+            )
+            .color(p.text_muted),
+        );
+        ui.horizontal(|ui| {
+            if w::primary(ui, p, "Use the profile").clicked() {
+                app.use_small_card();
+            }
+            if w::text_button(ui, "No thanks")
+                .on_hover_text("The profile stays in Settings, under Performance")
+                .clicked()
+            {
+                app.decline_small_card();
+            }
+        });
+    });
+}
+
 /// The console the game is told it runs on. Its label is tied to it by the caller.
 fn console_choice(ui: &mut Ui, app: &mut App) -> egui::Response {
+    if app.small_card_on() {
+        return ui
+            .add_enabled_ui(false, |ui| {
+                egui::ComboBox::from_id_salt("profile")
+                    .width(128.0)
+                    .selected_text(app.console_profile().label())
+                    .show_ui(ui, |_| {})
+                    .response
+            })
+            .inner
+            .on_disabled_hover_text(
+                "Set by the small graphics card profile. Switch it off in Settings, under Performance, to choose here.",
+            );
+    }
     egui::ComboBox::from_id_salt("profile")
         .width(128.0)
         .selected_text(app.cfg.profile.label())

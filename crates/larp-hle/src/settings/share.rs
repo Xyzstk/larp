@@ -410,7 +410,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
             MenuSet::Console { series_s } => {
                 if menu::console_fixed() {
-                    plan.skipped.push((format!("{MENU_SECTION}.console"), "fixed on the command line".to_owned()));
+                    plan.skipped.push((format!("{MENU_SECTION}.console"), format!("fixed by {}", if super::small_card::on() { "small_card" } else { "--console" })));
                     continue;
                 }
                 if menu::series_s(s) != series_s {
@@ -424,7 +424,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     for (i, v) in std::mem::take(&mut plan.starts) {
         let key = STARTS[i].key;
         if extra::fixed(i) {
-            plan.skipped.push((format!("{MENU_SECTION}.{key}"), "fixed by the environment or command line".to_owned()));
+            plan.skipped.push((format!("{MENU_SECTION}.{key}"), "fixed by the environment, the command line or small_card".to_owned()));
             continue;
         }
         if extra::current(s, i) != v {
@@ -1085,7 +1085,7 @@ mod tests {
             file: super::super::file::File::parse(&super::super::file::default_text()),
             opts: SETTINGS
                 .iter()
-                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, held: None, env: None })
                 .collect(),
             menu: Default::default(),
             manager: None,

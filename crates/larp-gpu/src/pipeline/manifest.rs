@@ -461,6 +461,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // hooks on its CPU code, which leave PSOs unchanged.
     "LARP_CROWD_DENSITY",
     "LARP_TRAFFIC_DENSITY",
+    // The profile for small graphics cards: values for options the menu sets
+    // as well, which have no part in the identity either.
+    "LARP_SMALL_CARD",
     // Barriers between dispatches.
     "LARP_COMPUTE_RUN",
     // The view-age switch (`texevents`): whether a streamed texture's view

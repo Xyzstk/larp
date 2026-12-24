@@ -1504,6 +1504,32 @@ fn lines_in_user_env_move_to_f10s_file_only_when_asked() {
     assert!(!read(&own).contains("paper"));
 }
 
+/// While the small graphics card profile is on, Settings says why a choice there waits,
+/// except for one that a variable makes: that goes before the profile.
+#[test]
+fn settings_the_small_card_profile_holds_say_so() {
+    let (d, mut app) = windows_app("small-card-held");
+    std::fs::write(d.larp_root.join("BUILD.txt"), "LarpCity v1.4-rc.4 - Windows\r\n").unwrap();
+    app.reload_files();
+    let held = |app: &TestApp| -> Vec<&str> {
+        larpcity_launcher::core::settings_schema::SETTINGS
+            .iter()
+            .filter(|s| app.setting_held(s).is_some())
+            .map(|s| s.key)
+            .collect()
+    };
+    app.set_setting(setting("LARP_RESOLUTION"), Some("2560x1440"));
+    assert!(held(&app).is_empty());
+    app.set_setting(setting("LARP_SMALL_CARD"), Some("1"));
+    let own = app.saves_folder().join("settings.ini");
+    assert!(read(&own).contains("small_card = on\n"), "{}", read(&own));
+    assert!(read(&own).contains("resolution = 2560x1440\n"), "the player's own is kept");
+    // Frame generation has a line in this player's user.env.
+    assert_eq!(held(&app), ["LARP_RESOLUTION", "LARP_UPSCALER_SCALE", "stream_budget"]);
+    app.set_setting(setting("LARP_SMALL_CARD"), None);
+    assert!(held(&app).is_empty());
+}
+
 /// The game holds F10's files in memory and writes them whole.
 #[test]
 fn f10s_files_are_not_written_while_the_game_is_open() {

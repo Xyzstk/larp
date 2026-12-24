@@ -88,11 +88,7 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    // The command line's console, else the one chosen in the settings menu
-    // (kept beside the settings file), else Series X.
-    let chosen = larp_hle::settings::chosen_console(&larp_hle::runtime::title().settings_file());
-    larp_hle::settings::console_from_command_line(console.is_some());
-    let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
+    let console = console_of_run(console, &larp_hle::runtime::title().settings_file());
     larp_hle::console::set(match console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
@@ -1177,6 +1173,28 @@ fn auto_leaves_lamp_shadows_out(choice: Option<&str>, upscaler: Option<&str>) ->
     choice == Some("auto") && !title_upscales(upscaler)
 }
 
+/// The console of this run, by what the command line asked for and the files
+/// beside `settings`; the menu is told whether the command line chose.
+pub(crate) fn console_of_run(asked: Option<Console>, settings: &Path) -> Console {
+    larp_hle::settings::console_from_command_line(asked.is_some());
+    let small_card = larp_hle::settings::small_card::asked(settings);
+    if small_card && asked == Some(Console::SeriesX) {
+        println!("settings       small_card = on: Series S in place of --console series-x");
+    }
+    pick_console(small_card, asked, || larp_hle::settings::chosen_console(settings))
+}
+
+/// Series S for the profile for small cards, else the command line's console,
+/// else the one chosen in the settings menu (true: Series S), else Series X.
+fn pick_console(small_card: bool, asked: Option<Console>, chosen: impl FnOnce() -> Option<bool>) -> Console {
+    match asked {
+        _ if small_card => Console::SeriesS,
+        Some(console) => console,
+        None if chosen() == Some(true) => Console::SeriesS,
+        None => Console::SeriesX,
+    }
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
@@ -1349,6 +1367,20 @@ pub(crate) fn menu_choices_from_settings(
             println!("settings       auto: {LAMP_CONTACT_SHADOWS}=0 (not the title's own upscaler)");
         }
     }
+    // The profile for small cards leaves the budgets to the layer, which sizes them to the card.
+    // The start scripts pass `options.ini`'s on the command line, so that one is left out too;
+    // Safe Mode's own come the same way and stand.
+    if larp_hle::settings::small_card::asked(settings) {
+        if larp_hle::settings::safe_mode() {
+            return (stream, card);
+        }
+        for (option, given) in [("--stream-budget", stream), ("--card-budget", card)] {
+            if let Some(mb) = given {
+                println!("settings       small_card = on: {option} {mb} is left out, larp sizes it to the card");
+            }
+        }
+        return (None, None);
+    }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
 }
@@ -1509,6 +1541,43 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod console_choice_tests {
+    use super::{Console, pick_console};
+
+    /// The profile for small cards is Series S whatever the launcher's
+    /// `--console` or the menu says; without it nothing changes.
+    #[test]
+    fn the_small_card_profile_goes_before_the_command_line_and_the_menu() {
+        use Console::{SeriesS, SeriesX};
+        for asked in [None, Some(SeriesX), Some(SeriesS)] {
+            for chosen in [None, Some(false), Some(true)] {
+                assert_eq!(pick_console(true, asked, || chosen), SeriesS, "{asked:?} {chosen:?}");
+                let menu = if chosen == Some(true) { SeriesS } else { SeriesX };
+                assert_eq!(pick_console(false, asked, || chosen), asked.unwrap_or(menu), "{asked:?} {chosen:?}");
+            }
+        }
+    }
+
+    /// A budget of the player's own, too large or too small for such a card,
+    /// is what the profile is there to avoid: the menu's, and the one of
+    /// `options.ini`, which the start scripts pass on the command line.
+    #[test]
+    fn the_small_card_profile_leaves_the_players_budgets_out() {
+        let dir = std::env::temp_dir().join(format!("larp-small-card-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        std::fs::write(dir.join("menu_style.ini"), "stream_budget = 3100\ncard_budget = 5000\n").unwrap();
+        let mut got = Vec::new();
+        for (profile, stream) in [("off", None), ("on", None), ("on", Some(2800))] {
+            std::fs::write(&settings, format!("small_card = {profile}\n")).unwrap();
+            got.push(super::menu_choices_from_settings(&settings, stream, None));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [(Some(3100), Some(5000)), (None, None), (None, None)]);
     }
 }
 

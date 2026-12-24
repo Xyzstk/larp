@@ -46,6 +46,11 @@ impl Vendor {
 /// little less. The guide's advice for 12 GB cards is less certain, so nothing is said there.
 const SERIES_S_UNDER: u64 = 10 << 30;
 
+/// Dedicated memory under which Home offers the small graphics card profile: a card sold
+/// with 6 GB or less, by the line `larp recommend` draws for it (`tier` in
+/// `crates/larp-recommend/src/lib.rs`).
+const SMALL_CARD_PROFILE_UNDER: u64 = 7_000 << 20;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Adapter {
     pub name: String,
@@ -108,6 +113,12 @@ impl GpuInfo {
     /// Whether a new player should start with Series S.
     pub fn needs_series_s(&self) -> bool {
         self.small_card().is_some()
+    }
+    /// The memory in GB of a card the small graphics card profile is for.
+    pub fn small_card_profile_gb(&self) -> Option<u64> {
+        self.small_card()
+            .filter(|a| a.vram < SMALL_CARD_PROFILE_UNDER)
+            .map(|a| gigabytes(a.vram))
     }
     /// What Home says under PLAY while Series X is chosen on a card with too little
     /// memory for it, or nothing.
@@ -413,6 +424,13 @@ mod tests {
         let built_in = with(Vendor::Amd, "AMD Radeon(TM) Graphics", 512 << 20);
         assert_eq!(built_in.console_advice(x), None);
         assert_eq!(GpuInfo::default().console_advice(x), None);
+        // The profile is for 6 GB and less, and never for a card that is not known.
+        for (mib, gb) in [(3_962, 4), (5_980, 6), (6_144, 6)] {
+            assert_eq!(card(mib).small_card_profile_gb(), Some(gb), "{mib} MiB");
+        }
+        for info in [card(7_956), card(24_142), card(0), built_in, GpuInfo::default()] {
+            assert_eq!(info.small_card_profile_gb(), None, "{info:?}");
+        }
     }
 
     #[test]

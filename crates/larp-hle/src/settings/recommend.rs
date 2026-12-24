@@ -36,6 +36,7 @@ pub fn advice_text(advice: &Advice) -> String {
         Advice::LowMemory => t("recommend.advice.ram16").to_owned(),
         Advice::FewThreads => t("recommend.advice.cpu").to_owned(),
         Advice::SteamDeck => t("recommend.advice.deck").to_owned(),
+        Advice::SmallCard => t("recommend.advice.small_card").to_owned(),
         Advice::Launcher(cmd) => larp_core::i18n::format("recommend.advice.launcher", &[cmd]),
     }
 }
@@ -84,7 +85,9 @@ pub fn current_in_files(settings: &Path) -> impl Fn(Place, &str) -> String {
     let file = file::File::parse(&text);
     let kept: std::collections::BTreeMap<String, String> = file.entries().map(|e| (e.key.to_owned(), e.value.to_owned())).collect();
     let menu = super::menu_values(settings);
+    let small_card = super::small_card::asked(settings);
     move |place, key| match place {
+        _ if small_card && let Some(value) = super::small_card::value(key) => value.to_owned(),
         Place::Settings => kept.get(key).cloned().unwrap_or_default(),
         // Without a choice in the menu the start takes Series X.
         Place::Menu if key == "console" => menu.get(key).cloned().unwrap_or_else(|| "series-x".to_owned()),
@@ -191,6 +194,7 @@ fn shown(place: Place, key: &str, value: &str) -> String {
 /// What the running menu has for a key now.
 fn current_in(s: &State, place: Place, key: &str) -> String {
     match place {
+        _ if super::small_card::on() && let Some(value) = super::small_card::value(key) => value.to_owned(),
         Place::Settings => s
             .opts
             .iter()
@@ -207,12 +211,12 @@ fn fixed_by(s: &State, c: &Change) -> Option<String> {
     match (c.line.place, c.line.key) {
         (Place::Settings, key) => {
             let o = s.opts.iter().find(|o| o.def.key == key)?;
-            o.env.as_ref().and(o.def.env).map(str::to_owned)
+            o.fixed().map(|fixed| fixed.by())
         }
         (Place::Menu, "console") => menu::console_fixed().then(|| "--console".to_owned()),
         (Place::Menu, key) => {
             let i = extra::start(key)?;
-            extra::fixed(i).then(|| extra::STARTS[i].first.unwrap_or_default().to_owned())
+            extra::fixed(i).then(|| extra::fixed_by(i).to_owned())
         }
     }
 }
@@ -221,6 +225,7 @@ fn fixed_by(s: &State, c: &Change) -> Option<String> {
 fn review(s: &State, hw: &Hardware, p: &Proposal, first: bool) -> Review {
     let mut list = changes(p, &|place: Place, key: &str| current_in(s, place, key));
     let mut advice = p.advice.clone();
+    advice.retain(|a| *a != Advice::SmallCard || !super::small_card::on());
     for c in &mut list {
         c.fixed = fixed_by(s, c);
         // The launchers name the console on the command line: the other launcher is the way.
@@ -464,6 +469,24 @@ mod tests {
         }
     }
 
+    /// With the small graphics card profile on, the files' own values do not
+    /// count and nothing is left to recommend.
+    #[test]
+    fn a_card_with_6_gb_or_less_needs_nothing_with_the_profile_on() {
+        let dir = std::env::temp_dir().join(format!("larp-recommend-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let settings = dir.join("settings.ini");
+        let p = propose(&pc("NVIDIA GeForce RTX 4050 Laptop GPU", Vendor::Nvidia, 5994), None);
+        let mut left = Vec::new();
+        for profile in ["off", "on"] {
+            std::fs::write(&settings, format!("resolution = 3840x2160\nsmall_card = {profile}\n")).expect("written");
+            std::fs::write(dir.join("menu_style.ini"), "console = series-x\nstream_budget = 3100\n").expect("written");
+            left.push(changes(&p, &current_in_files(&settings)).iter().map(|c| c.line.key).collect::<Vec<_>>());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, [vec!["console", "resolution", "texture_detail", "stream_budget"], vec![]]);
+    }
+
     /// `larp recommend --apply`: the changes reach the two files, the other
     /// lines stay, a second run has nothing left to change, and the first
     /// start does not ask again.
@@ -497,7 +520,7 @@ mod tests {
             file: file::File::parse(""),
             opts: SETTINGS
                 .iter()
-                .map(|def| crate::settings::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .map(|def| crate::settings::Opt { def, wanted: None, running: None, queued: None, title: None, held: None, env: None })
                 .collect(),
             menu: menu::Menu::default(),
             manager: None,

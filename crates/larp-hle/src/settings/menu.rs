@@ -257,6 +257,9 @@ pub(super) fn classic(s: &State) -> bool {
 
 /// The console chosen for the next start (true: Series S).
 pub(super) fn series_s(s: &State) -> bool {
+    if super::small_card::on() {
+        return true;
+    }
     match value(s, "console").as_deref() {
         Some("series-s") => true,
         Some("series-x") => false,
@@ -264,9 +267,14 @@ pub(super) fn series_s(s: &State) -> bool {
     }
 }
 
-/// Whether the command line fixed the console.
+/// Whether the command line or the profile for small cards fixed the console.
 pub(super) fn console_fixed() -> bool {
-    super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
+    super::small_card::on() || super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What fixed it, for a player who tries to change it.
+pub(super) fn console_note() -> &'static str {
+    larp_core::i18n::text(if super::small_card::on() { "menu.note.fixed_by_small_card" } else { "look.console.cli" })
 }
 
 /// The see-through choices of the new look's background, in percent.
@@ -724,9 +732,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 && !special(o) {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-            Some(var) => {
-                s.menu.note = Some(super::fixed_note(var));
+        match s.opts[o].fixed() {
+            Some(fixed) => {
+                s.menu.note = Some(fixed.note());
             }
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
@@ -1012,6 +1020,9 @@ fn stage_opt_change(
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     file.set(def.key, text, def.page);
+    if opt.held.is_some() {
+        return "once the profile for small cards is off".to_owned();
+    }
     match opt.when(live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
@@ -1603,14 +1614,11 @@ fn show_classic(s: &State) {
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(
-                    WHEN_AT,
-                    larp_core::i18n::text("menu.when.env"),
-                    Tone::Fixed,
-                ));
+        match (opt.fixed(), s.menu.edit.filter(|_| selected)) {
+            (Some(fixed), _) => {
+                let tag = fixed.tag();
+                spans.push(span(VALUE_AT, fixed.text, Tone::Fixed));
+                spans.push(span(WHEN_AT, tag, Tone::Fixed));
             }
             (None, Some(e)) => {
                 spans.push(span(
@@ -1656,13 +1664,9 @@ fn show_classic(s: &State) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                larp_core::i18n::format("menu.effect.env", &[&var, text]),
-                Tone::Fixed,
-                super::fixed_note(var),
-            ),
-            _ => {
+        Some(o) => match o.fixed() {
+            Some(fixed) => (fixed.effect(), Tone::Fixed, fixed.note()),
+            None => {
                 let when = o.when(s.live);
                 let tone = if matches!(when, When::Now | When::Reset) {
                     Tone::Now
@@ -1984,6 +1988,7 @@ mod batch_tests {
                 running: None,
                 queued: None,
                 title: None,
+                held: None,
                 env: None,
             })
             .collect();

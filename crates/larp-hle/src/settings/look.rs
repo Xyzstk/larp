@@ -121,7 +121,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+        &[("look.section.memory", &["small_card", "+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
     ),
     (
         "look.tab.upscaling",
@@ -304,7 +304,7 @@ fn binding_button(current: usize, changed: bool, slot_mode: bool, alternate_enab
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].fixed().is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -413,7 +413,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         if act & CONFIRM != 0 {
             for item in &list {
                 if let Item::Opt(o) = *item
-                    && s.opts[o].env.is_none()
+                    && s.opts[o].fixed().is_none()
                 {
                     menu::change(s, o, None);
                 }
@@ -535,7 +535,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
-                s.menu.note = Some(super::fixed_note(super::extra::STARTS[i].first.unwrap_or_default()));
+                s.menu.note = Some(super::extra::fixed_note(i));
             }
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
@@ -554,7 +554,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 menu::set_see(s, to);
             }
             Some(Item::Console) if menu::console_fixed() => {
-                s.menu.note = Some(t("look.console.cli").to_owned());
+                s.menu.note = Some(menu::console_note().to_owned());
             }
             Some(Item::Console) => {
                 if act & RESET == 0 || menu::series_s(s) {
@@ -568,8 +568,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
-            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-                Some(var) => s.menu.note = Some(super::fixed_note(var)),
+            Some(&Item::Opt(o)) => match s.opts[o].fixed() {
+                Some(fixed) => s.menu.note = Some(fixed.note()),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
@@ -914,11 +914,11 @@ fn view(s: &mut State) -> View {
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
-                    match &opt.env {
-                        Some((text, _)) => Line::Row {
+                    match opt.fixed() {
+                        Some(fixed) => Line::Row {
                             label,
-                            value: text.clone(),
-                            values: vec![text.clone()],
+                            value: fixed.text.clone(),
+                            values: vec![fixed.text],
                             control: Control::Choice,
                             dim: true,
                             pending: false,
@@ -1047,8 +1047,11 @@ fn view(s: &mut State) -> View {
                 vec![t("look.console.next").to_owned()]
             };
             if super::extra::fixed(i) {
-                let first = o.first.unwrap_or("");
-                notes.push(format!("{}\t{}", larp_core::i18n::format("look.start.fixed_by", &[&first]), super::fixed_note(first)));
+                notes.push(format!(
+                    "{}\t{}",
+                    larp_core::i18n::format("look.start.fixed_by", &[&super::extra::fixed_by(i)]),
+                    super::extra::fixed_note(i)
+                ));
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
@@ -1068,7 +1071,7 @@ fn view(s: &mut State) -> View {
             let running = crate::console::current() == crate::console::Console::SeriesS;
             let mut notes = vec![t("look.console.next").to_owned()];
             if menu::console_fixed() {
-                notes.push(t("look.console.cli").to_owned());
+                notes.push(menu::console_note().to_owned());
             }
             notes.push(format!("\t{}", larp_core::i18n::format("menu.status.this_run", &[&console_name(running)])));
             (
@@ -1091,8 +1094,9 @@ fn view(s: &mut State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            let chosen = opt.held.or(opt.wanted);
+            let mut options = vec![(with_size(s, opt, None, default_text), chosen.is_none())];
+            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), chosen == Some(i))));
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
@@ -1101,9 +1105,9 @@ fn view(s: &mut State) -> View {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
             }
-            match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(format!("{}\t{}", larp_core::i18n::format("menu.effect.env", &[&var, text]), super::fixed_note(var))),
-                _ => {
+            match opt.fixed() {
+                Some(fixed) => notes.push(format!("{}\t{}", fixed.effect(), fixed.note())),
+                None => {
                     let when = opt.when(s.live);
                     let soon = matches!(when, When::Now | When::Reset);
                     let running = if opt.wanted != opt.running && !soon {
@@ -1115,7 +1119,7 @@ fn view(s: &mut State) -> View {
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
                 }
             }
-            if opt.env.is_none() {
+            if opt.fixed().is_none() {
                 // What the first value, the default, is.
                 let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
                 notes.push(format!("	{}", t(key)));
@@ -1182,8 +1186,8 @@ fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {
 
 /// The value an option has in the file (the environment's first), if any.
 fn value_of(opt: &super::Opt) -> Option<f64> {
-    match &opt.env {
-        Some((_, v)) => Some(*v),
+    match opt.fixed() {
+        Some(fixed) => Some(fixed.value),
         None => opt.wanted.map(|i| opt.def.choices[i].value),
     }
 }
@@ -2789,7 +2793,7 @@ pub(super) mod tests {
             path: Default::default(),
             file: file::File::parse(""),
             opts: SETTINGS.iter().map(|def| Opt {
-                def, wanted: None, running: None, queued: None, title: None, env: None,
+                def, wanted: None, running: None, queued: None, title: None, held: None, env: None,
             }).collect(),
             menu: Default::default(),
             manager: None,
@@ -2811,6 +2815,45 @@ pub(super) mod tests {
         act_on(&mut state, PREV_PAGE);
         let back = view(&mut state);
         assert_eq!((back.picked, back.layout.scroll), (up.picked, up.layout.scroll));
+    }
+
+    /// A row the small-card profile holds shows the profile's value, not the
+    /// player's, and no press changes it: the note says what to switch off.
+    #[test]
+    fn a_row_the_small_card_profile_holds_shows_its_value_and_does_not_change() {
+        use crate::settings::{Opt, SETTINGS, file, small_card};
+        let mut state = State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: SETTINGS.iter().map(|def| {
+                let own = (def.key == "texture_detail").then_some(0);
+                Opt { def, wanted: own, running: own, queued: None, title: None, held: None, env: None }
+            }).collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        small_card::hold(&mut state.opts);
+        let o = state.opts.iter().position(|o| o.def.key == "texture_detail").unwrap();
+        let all = tabs(&state);
+        let (tab, row) = all.iter().enumerate()
+            .find_map(|(i, tab)| Some((i, rows(tab).iter().position(|item| *item == Item::Opt(o))?)))
+            .expect("the row has a place");
+        state.menu.look.tab = tab;
+        state.menu.look.row = vec![0; all.len()];
+        state.menu.look.row[tab] = row;
+        for press in [CONFIRM, RIGHT, LEFT, RESET] {
+            act_on(&mut state, press);
+            assert_eq!(state.menu.note.as_deref(), Some(t("menu.note.fixed_by_small_card")), "{press}");
+            assert_eq!((state.opts[o].wanted, state.menu.look.choosing), (Some(0), None), "{press}");
+        }
+        let v = view(&mut state);
+        let two_down = state.opts[o].display_text(Some(2));
+        let shown = matches!(&v.lines[v.picked], Line::Row { value, dim: true, .. } if *value == two_down);
+        assert!(shown, "the profile's value, greyed");
+        assert!(v.options.iter().any(|(text, chosen)| *chosen && *text == two_down));
+        assert!(v.notes.iter().any(|n| n.contains(t("menu.note.fixed_by_small_card"))), "{:?}", v.notes);
     }
 
     /// The test starts itself again, as a confirmed quit ends the process: only the hooks

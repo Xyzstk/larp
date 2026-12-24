@@ -234,6 +234,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         super::GI_DOWN => "setting.start_reason.global_illumination",
         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
         "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
+        "the console and the output size are set before the title starts" => "setting.start_reason.small_card",
         _ => return None,
     };
     Some(key)

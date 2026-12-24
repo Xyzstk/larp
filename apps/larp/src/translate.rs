@@ -42,13 +42,7 @@ pub(crate) fn prepare_shaders(
         storage: title_data.join("storage"),
         ..title
     });
-    let chosen = larp_hle::settings::chosen_console(&settings);
-    larp_hle::settings::console_from_command_line(console.is_some());
-    let console = console.unwrap_or(if chosen == Some(true) {
-        crate::Console::SeriesS
-    } else {
-        crate::Console::SeriesX
-    });
+    let console = crate::run::console_of_run(console, &settings);
     larp_hle::console::set(match console {
         crate::Console::SeriesX => larp_hle::console::Console::SeriesX,
         crate::Console::SeriesS => larp_hle::console::Console::SeriesS,
