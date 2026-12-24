@@ -6486,20 +6486,35 @@ fn written_triggers_early_feed_at_512_kib() {
     alone_in_process::alone(
         module_path!(),
         "written_triggers_early_feed_at_512_kib",
+        &[("LARP_COALESCE_COPY_SUBMIT", "0")],
+        || written_triggers_early_feed_body(512 << 10),
+    );
+}
+
+/// As above with `LARP_COALESCE_COPY_SUBMIT` left at its default: nothing is
+/// sent ahead below 2 MiB.
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 adapter and a fresh process for the global fed heap"]
+fn written_triggers_early_feed_at_2_mib() {
+    alone_in_process::alone(
+        module_path!(),
+        "written_triggers_early_feed_at_2_mib",
         &[],
-        written_triggers_early_feed_at_512_kib_body,
+        || written_triggers_early_feed_body(2 << 20),
     );
 }
 
 #[cfg(test)]
-fn written_triggers_early_feed_at_512_kib_body() {
+fn written_triggers_early_feed_body(threshold: usize) {
     use crate::heapfeed::{self, Event};
     let Some(h) = host() else {
         eprintln!("skipped: no host GPU here");
         return;
     };
+    assert_eq!(heapfeed::early_bytes(), threshold as u64);
     // The global fed heap retains the address for the rest of the process.
-    let bytes = vec![0x5a; 512 << 10].leak();
+    let bytes = vec![0x5a; threshold].leak();
     let start = bytes.as_ptr() as usize;
     heapfeed::hooked();
     assert!(heapfeed::fill(&crate::shadow::Shadow::test_fed(bytes)));
@@ -6547,7 +6562,7 @@ fn early_feed_versions_survive_a_delayed_graphics_read_body() {
         return;
     };
     let queue = crate::queues::GRAPHICS;
-    let size = crate::heapfeed::EARLY_BYTES;
+    let size = crate::heapfeed::early_bytes();
     let dst = h.uav_buffer(Pool::FedHeap, size).unwrap();
     let gate: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
     let done: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
@@ -6618,7 +6633,7 @@ fn early_feed_versions_survive_a_delayed_graphics_read_body() {
 fn early_feed_skips_without_host() {
     alone_in_process::alone(module_path!(), "early_feed_skips_without_host", &[], || {
         assert!(HOST.set(None).is_ok());
-        written_triggers_early_feed_at_512_kib_body();
+        written_triggers_early_feed_body(512 << 10);
         early_feed_versions_survive_a_delayed_graphics_read_body();
     });
 }
@@ -14812,6 +14827,106 @@ mod retirement_tests {
         });
     }
 
+    /// With the switches a start sets (`LARP_FAST_DEFAULTS`): the first
+    /// submission behind a copy leaves out the wait if it shares nothing with
+    /// it, and runs while the copy stands still. It does not land before the
+    /// copy has run, and the next submission on the queue, which reads what
+    /// is copied, waits and finds the new bytes.
+    #[test]
+    #[ignore = "requires a D3D12 adapter and isolated submission state"]
+    fn a_copy_wait_left_out_still_holds_the_next_reader() {
+        alone_in_process::alone(module_path!(), "a_copy_wait_left_out_still_holds_the_next_reader",
+            &[("LARP_ASYNC_UNBLOCK_S0", "1")], || {
+            let Some(h) = host() else {
+                eprintln!("skipped: no host GPU here");
+                return;
+            };
+            assert!(feed_ranges());
+            let size = crate::heapfeed::early_bytes();
+            let dst = h.uav_buffer(Pool::FedHeap, size).unwrap();
+            let (upload, new) = h.upload_buffer(Pool::FedHeap, size).unwrap();
+            let (other, old) = h.upload_buffer(Pool::FedHeap, size).unwrap();
+            // SAFETY: both uploads are mapped for `size` bytes.
+            unsafe {
+                new.write_bytes(0x5a, size as usize);
+                old.write_bytes(0x21, size as usize);
+            }
+            let reads = [(); 2].map(|()| h.read_back_buffer(Pool::FedHeap, size).unwrap());
+            let lists = [(&other, &reads[0]), (&dst, &reads[1])].map(|(from, to)| {
+                let (lease, list) = h.small_list().unwrap();
+                // SAFETY: an open list; the buffers live through the last wait below.
+                unsafe {
+                    list.CopyBufferRegion(to, 0, from, 0, size);
+                    list.Close().unwrap();
+                }
+                (lease, list)
+            });
+            let run = |i: usize| {
+                let list = Some(lists[i].1.cast().unwrap());
+                // SAFETY: a closed list whose resources live through the last wait below.
+                h.with_queue(GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&[list]) });
+            };
+            let reached = |value: u64| {
+                let start = std::time::Instant::now();
+                // SAFETY: a plain query of the host's fence.
+                while unsafe { h.fences[GRAPHICS].GetCompletedValue() } < value {
+                    assert!(start.elapsed().as_secs() < 10, "graphics fence did not reach {value}");
+                    std::thread::yield_now();
+                }
+            };
+            // SAFETY: a live device; the copy queue stands at the gate until it is signalled below.
+            let gate: ID3D12Fence = unsafe {
+                let gate: ID3D12Fence = h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                h.copy_queue.Wait(&gate, 1).unwrap();
+                gate
+            };
+            let sent = h.copy_sent.load(Ordering::Acquire) + 1;
+            h.try_feed_early(|_| Some((vec![crate::heapfeed::test_upload(upload, size)], dst.clone())));
+            assert_eq!(h.copy_sent.load(Ordering::Acquire), sent);
+            let mut submitted = h.submitted.lock().unwrap();
+            let waited = *h.copy_waited.lock().unwrap();
+            assert!(waited.iter().all(|&w| w < sent), "no queue is behind the copy yet");
+
+            let mut apart = Touch::default();
+            apart.buffers.insert(other.as_raw() as usize);
+            let copies = h.behind_copies_for(GRAPHICS, Some(&apart));
+            assert_eq!(copies, sent);
+            assert_eq!(*h.copy_waited.lock().unwrap(), waited);
+            run(0);
+            let first = h.signal(&mut submitted, GRAPHICS).unwrap();
+            reached(first);
+            assert!(h.copied() < sent, "it ran while the copy stood still");
+            let mut item = flight(1, GRAPHICS, first);
+            let Late::Run(f) = &mut item else { unreachable!() };
+            f.copies = copies;
+            let line = [item];
+            assert_eq!(landable_with_copies(&line, [Some(first), Some(0)], Some(h.copied())), Some(0));
+
+            let reader = Touch { fed_heap: true, ..Default::default() };
+            assert_eq!(h.behind_copies_for(GRAPHICS, Some(&reader)), 0);
+            assert_eq!(h.copy_waited.lock().unwrap()[GRAPHICS], sent);
+            run(1);
+            let second = h.signal(&mut submitted, GRAPHICS).unwrap();
+            drop(submitted);
+            // SAFETY: releases the copy queue.
+            unsafe { gate.Signal(1).unwrap() };
+            reached(second);
+            assert!(h.copied() >= sent);
+            assert_eq!(landable_with_copies(&line, [Some(second), Some(0)], Some(h.copied())), Some(1));
+            for (read, byte) in reads.iter().zip([0x21u8, 0x5a]) {
+                let mut ptr = std::ptr::null_mut();
+                // SAFETY: the copies into it have run, and the mapping spans `size` bytes.
+                unsafe {
+                    read.Map(0, None, Some(&mut ptr)).unwrap();
+                    assert!(std::slice::from_raw_parts(ptr.cast::<u8>(), size as usize).iter().all(|&b| b == byte));
+                    read.Unmap(0, None);
+                }
+            }
+            release_early(h);
+            check_feed_debug_layer(h);
+        });
+    }
+
     fn selective_copy_body(same: bool, between: bool) {
         let Some(h) = host() else {
             eprintln!("skipped: no host GPU here");
@@ -14834,7 +14949,7 @@ mod retirement_tests {
         assert!(touch().fed_heap);
         // SAFETY: this test owns the unsubmitted list and closes it once.
         unsafe { bindings.list.Close().expect("close binding list") };
-        let size = crate::heapfeed::EARLY_BYTES;
+        let size = crate::heapfeed::early_bytes();
         let bytes = size * if between { 3 } else { 2 };
         let data = vec![0x5a; bytes as usize].leak();
         let fed = crate::shadow::Shadow::test_fed(data);
@@ -15101,6 +15216,7 @@ mod retirement_tests {
             early_feed_range_uses_feed_summary_and_rejects_unknown_or_overlap();
             early_feed_range_rejects_opaque_graphics_sends();
             early_feed_range_rejects_fed_compute_submission_touches();
+            early_feed_range_waits_for_a_compute_flight_with_a_fed_send();
             early_feed_range_rejects_joined_unknown_touch();
         });
     }
@@ -15224,6 +15340,62 @@ mod retirement_tests {
             live.clear();
             assert!(!state.covered_ranges(&[pending], [0, 0], 1, &mut live));
         }
+    }
+
+    /// A compute flight whose own graphics send may write the fed heap, from
+    /// the send to the end of its lists. Its touch is marked unknown
+    /// ([`touch_unknown_for_feed`]), so no early copy goes out before both
+    /// have run. While the send runs the proof fails without the mark too:
+    /// the send's signal (1 here) is among those sent and no flight accounts
+    /// for it, whichever queue the flight is on.
+    fn early_feed_range_waits_for_a_compute_flight_with_a_fed_send() {
+        let known = |from: u64| FeedSummary {
+            from,
+            buffers_known: true,
+            fed_heap: false,
+            fed_bounds: None,
+            unknown_fed: false,
+        };
+        let with = |mut item: Late, sends_fence: u64, touch: Option<FlightTouch>, summary: Option<FeedSummary>| {
+            let Late::Run(f) = &mut item else { unreachable!() };
+            f.sends_fence = sends_fence;
+            f.touch = touch;
+            f.feed_summary = summary;
+            item
+        };
+        let touch = |ready: bool, unknown: bool| {
+            Some(if ready {
+                FlightTouch::Ready(Box::new(Touch { binding_only: true, unknown_buffers: unknown, ..Default::default() }))
+            } else {
+                FlightTouch::Pending {
+                    noted: Default::default(),
+                    feed: known(0),
+                    feed_candidate: !unknown,
+                    built: std::sync::OnceLock::new(),
+                }
+            })
+        };
+        let covered = |items: &[Late], done: [u64; 2], sent: u64| {
+            FeedState { started: items.len() as u64, finished: 0, registering: 0 }
+                .covered_ranges(items, done, sent, &mut LiveRanges::new())
+        };
+        for keys in [SendKeys::of(&PreSend::default(), true), SendKeys { fed_heap: true, ..Default::default() }] {
+            let unknown = touch_unknown_for_feed(true, false, false, keys.may_touch_fed_heap(), false);
+            for ready in [true, false] {
+                let marked = || with(flight(1, COMPUTE, 1), 0, touch(ready, unknown), None);
+                assert!(!covered(&[marked()], [0, 0], 1), "the send runs, ready: {ready}");
+                assert!(!covered(&[marked()], [1, 0], 1), "the lists run, ready: {ready}");
+                assert!(covered(&[marked()], [1, 1], 1), "both have run, ready: {ready}");
+                // The send's signal by itself: neither a graphics flight
+                // behind it nor a later send's signal stands in for it.
+                let bare = || with(flight(1, COMPUTE, 1), 0, touch(ready, false), None);
+                assert!(!covered(&[bare()], [0, 0], 1));
+                assert!(!covered(&[bare(), with(flight(2, GRAPHICS, 2), 0, None, Some(known(1)))], [0, 0], 2));
+                assert!(!covered(&[bare(), with(flight(2, COMPUTE, 2), 2, None, Some(known(0)))], [0, 0], 2));
+            }
+        }
+        // A send known not to write the fed heap has its account.
+        assert!(covered(&[with(flight(1, COMPUTE, 1), 1, touch(true, false), None)], [0, 0], 1));
     }
 
     fn early_feed_range_rejects_joined_unknown_touch() {
