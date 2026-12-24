@@ -734,28 +734,50 @@ impl Converter {
             self.compact_input();
             return used;
         }
-        while (self.pos as usize) + 1 < frames {
-            let i = self.pos as usize;
-            let t = (self.pos - i as f64) as f32;
-            for c in 0..channels {
-                let (a, b) = (active[i * channels + c], active[(i + 1) * channels + c]);
-                self.output.push_back(a + (b - a) * t);
-            }
-            self.pos += f64::from(self.pitch);
-            // No ramp: straight to the target.
-            self.pitch = if ramp == 0.0 {
-                target
-            } else if self.pitch < target {
-                (self.pitch + ramp).min(target)
-            } else {
-                (self.pitch - ramp).max(target)
-            };
+        match channels {
+            1 => Self::append_pitched::<1>(
+                &mut self.output, active, frames, &mut self.pos, &mut self.pitch, target, ramp,
+            ),
+            2 => Self::append_pitched::<2>(
+                &mut self.output, active, frames, &mut self.pos, &mut self.pitch, target, ramp,
+            ),
+            _ => unreachable!("a converter has one or two channels"),
         }
         let used = (self.pos as usize).min(frames);
         self.input_head += used * channels;
         self.pos -= used as f64;
         self.compact_input();
         used
+    }
+
+    // After selecting the channel count once, the interpolation loop has
+    // a fixed stride and no per-frame channel-count branch. The operation
+    // order, including pitch updates after each output, is unchanged.
+    fn append_pitched<const CHANNELS: usize>(
+        output: &mut VecDeque<f32>,
+        active: &[f32],
+        frames: usize,
+        pos: &mut f64,
+        pitch: &mut f32,
+        target: f32,
+        ramp: f32,
+    ) {
+        while (*pos as usize) + 1 < frames {
+            let i = *pos as usize;
+            let t = (*pos - i as f64) as f32;
+            for c in 0..CHANNELS {
+                let (a, b) = (active[i * CHANNELS + c], active[(i + 1) * CHANNELS + c]);
+                output.push_back(a + (b - a) * t);
+            }
+            *pos += f64::from(*pitch);
+            *pitch = if ramp == 0.0 {
+                target
+            } else if *pitch < target {
+                (*pitch + ramp).min(target)
+            } else {
+                (*pitch - ramp).max(target)
+            };
+        }
     }
 
     /// Retain the original interpolation expression, including its NaN and
@@ -1025,6 +1047,109 @@ mod tests {
                             expected.reset();
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Non-unity mono and stereo runs preserve the exact sample operation
+    /// order, phase and retained frames even when the pitch changes.
+    #[test]
+    fn pitched_spans_match_reference_across_short_inputs_and_ramps() {
+        let values = [
+            0.0, -0.0, f32::from_bits(1), -f32::from_bits(1), 0.25, -0.75,
+            f32::MAX, -f32::MAX, f32::INFINITY, f32::NEG_INFINITY,
+            f32::from_bits(0x7fc01234), f32::from_bits(0x7f801234),
+        ];
+        for channels in [1, 2] {
+            for start in [0.125, 0.5, 0.75, 1.25, 2.0, 8.0] {
+                for phase in [0.25, 0.999_999_94, 1.25, 7.0] {
+                    let mut got = Converter::new(channels, start);
+                    let mut reference = Converter::new(channels, start);
+                    got.pos = phase;
+                    reference.pos = phase;
+                    for step in 0..36 {
+                        let frames = [0, 1, 2, 256, 960, 1024, 3, 0, 15][step % 9];
+                        let input = (0..frames * channels).map(|i| values[(i + step) % values.len()]);
+                        got.input.extend(input.clone());
+                        reference.input.extend(input);
+                        let (target, ramp) = match step % 9 {
+                            0..=2 => (0.75, 0.0),
+                            3 => (1.25, 0.0),
+                            4 => (0.125, 0.0),
+                            5 => (8.0, -0.125),
+                            6 => (f32::NAN, 0.0),
+                            7 => (1.0, f32::NAN),
+                            _ => (2.0, f32::INFINITY),
+                        };
+                        assert_eq!(got.run(target, ramp), reference_run(&mut reference, target, ramp));
+                        assert_eq!(got.pos.to_bits(), reference.pos.to_bits());
+                        assert_eq!(got.pitch.to_bits(), reference.pitch.to_bits());
+                        assert_eq!(got.input_head, reference.input_head);
+                        assert_eq!(got.input_frames(), reference.input_frames());
+                        assert!(got.input[got.input_head..].iter().zip(&reference.input[reference.input_head..])
+                            .all(|(a, b)| a.to_bits() == b.to_bits()));
+                        assert_eq!(got.output.len(), reference.output.len());
+                        assert!(got.output.iter().zip(&reference.output).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "channels={channels} start={start} phase={phase} step={step}");
+                        let take = if step % 3 == 0 { got.output.len() / 2 } else { got.output.len() };
+                        got.output.drain(..take);
+                        reference.output.drain(..take);
+                        if step % 13 == 12 {
+                            got.reset();
+                            reference.reset();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compare the general resampler with the old dynamic channel loop.
+    /// `cargo test --release -p larp-hle --lib pitched_converter_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn pitched_converter_throughput() {
+        use std::{hint::black_box, time::Instant};
+        const COMMANDS: usize = 256;
+        const ROUNDS: usize = 9;
+        for channels in [1, 2] {
+            for frames in [256, 960] {
+                let data: Vec<f32> = (0..frames * channels)
+                    .map(|i| (i as f32 * 0.043).sin() * 0.7)
+                    .collect();
+                for (start, target, ramp) in [
+                    (0.75, 0.75, 0.0), (1.25, 1.25, 0.0), (0.5, 1.75, 0.0005),
+                    (0.125, 0.125, 0.0), (2.0, 2.0, 0.0),
+                ] {
+                    let mut converters = [Converter::new(channels, start), Converter::new(channels, start)];
+                    let mut times = Vec::new();
+                    for pass in 0..ROUNDS {
+                        let mut elapsed = [0; 2];
+                        let mut used = [0; 2];
+                        for variant in [pass % 2, 1 - pass % 2] {
+                            let converter = &mut converters[variant];
+                            converter.reset();
+                            let began = Instant::now();
+                            for command in 0..COMMANDS {
+                                let target = if ramp > 0.0 && command % 4 == 0 { start } else { target };
+                                converter.input.extend_from_slice(black_box(&data));
+                                used[variant] += if variant == 0 {
+                                    reference_run(converter, black_box(target), black_box(ramp))
+                                } else {
+                                    converter.run(black_box(target), black_box(ramp))
+                                };
+                                black_box(&converter.output);
+                                converter.output.clear();
+                            }
+                            elapsed[variant] = began.elapsed().as_nanos() / COMMANDS as u128;
+                        }
+                        assert_eq!(used[0], used[1], "the same input frames must be consumed");
+                        if pass > 0 {
+                            times.push(elapsed);
+                        }
+                    }
+                    println!("channels={channels} frames={frames} start={start} target={target} ramp={ramp} ns/command {times:?}");
                 }
             }
         }

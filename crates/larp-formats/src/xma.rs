@@ -29,6 +29,8 @@ pub const FRAME_SAMPLES: usize = 512;
 /// Samples per channel in one subframe, the unit of skips and loop ends.
 pub const SUBFRAME_SAMPLES: usize = 128;
 const LENGTH_BITS: u32 = 15;
+/// Largest encoded frame in bytes, including its length field; all-ones is a sentinel.
+pub const MAX_FRAME_BYTES: usize = ((1usize << LENGTH_BITS) - 2).div_ceil(8);
 /// 512 >> 2: the smallest subframe.
 const MIN_SUBFRAME: usize = SUBFRAME_SAMPLES;
 const BLOCK_SIZES: usize = 3;
