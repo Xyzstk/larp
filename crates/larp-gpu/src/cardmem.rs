@@ -897,19 +897,22 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, local use
 /// under its target and no combined segment pressure; the title keeps its pool
 /// full as a cache, so a full pool that takes what it asks is calm), the calm
-/// asked for doubling each time a lowering is undone soon after
-/// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
-/// stays at level 0. A full quiet interval there clears residual backoff.
+/// asked for doubling when a lowering is undone before its full hold,
+/// up to MOST_BOUNCES doublings. A full hold decays one bounce even
+/// above level 0; a quiet interval at level 0 clears residual backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
     pub(crate) level: u32,
     /// Frames in a row under pressure, and calm.
     hot: u32,
     calm: u32,
-    /// Lowerings undone soon after, which lengthen the calm asked for.
+    /// Lowerings undone before their full hold, which lengthen the next hold.
     bounces: u32,
-    /// Frames since the last lowering (saturating).
+    /// Frames since the last lowering (saturating), or MAX after a raise
+    /// or before the first lowering.
     since_lower: u32,
+    /// Consecutive calm frames used to decay a nonzero backoff.
+    backoff_calm: u32,
 }
 
 /// One frame's figures for [`Pressure::step`].
@@ -927,7 +930,6 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 pub(crate) const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
-const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
 
 impl Default for Pressure {
@@ -938,7 +940,14 @@ impl Default for Pressure {
 
 impl Pressure {
     /// At level 0, with no lowering behind it.
-    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+    const NEW: Pressure = Pressure {
+        level: 0,
+        hot: 0,
+        calm: 0,
+        bounces: 0,
+        since_lower: u32::MAX,
+        backoff_calm: 0,
+    };
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
@@ -951,18 +960,40 @@ impl Pressure {
         let pressed = s.refused > 0 || card_pressed;
         if pressed {
             self.calm = 0;
+            self.backoff_calm = 0;
             self.hot += 1;
             if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
                 self.hot = 0;
-                if self.since_lower <= BOUNCE_FRAMES {
+                let bounce_window = if self.level == 0 {
+                    LOWER_FRAMES
+                } else {
+                    LOWER_FRAMES << self.bounces
+                };
+                if self.since_lower <= bounce_window {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
+                // Only the first raise undoes this lowering. Even a late
+                // raise ends the hold; do not decay thereafter.
+                self.since_lower = u32::MAX;
                 self.level += 1;
                 return Some(self.level);
             }
             return None;
         }
         self.hot = 0;
+        // A small card may stay above zero. Decay only after a full hold
+        // at the current backoff, even when the card-over floor prevents
+        // another lowering. A shorter interval is not proof of recovery.
+        if self.level != 0
+            && self.since_lower != u32::MAX
+            && self.bounces != 0
+        {
+            self.backoff_calm = self.backoff_calm.saturating_add(1);
+            if self.backoff_calm >= (LOWER_FRAMES << self.bounces) {
+                self.bounces = self.bounces.saturating_sub(1);
+                self.backoff_calm = 0;
+            }
+        }
         if s.card_over && self.level <= CARD_OVER_MOST {
             // The card past its target holds what it raised to.
             self.calm = 0;
@@ -985,9 +1016,7 @@ impl Pressure {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
-            if self.level == 0 {
-                self.bounces = self.bounces.saturating_sub(1);
-            }
+            self.backoff_calm = 0;
             return Some(self.level);
         }
         None
@@ -3471,7 +3500,7 @@ mod tests {
     fn old_bounces_expire_only_after_a_full_quiet_interval_at_zero() {
         let mut p = Pressure { level: 1, bounces: MOST_BOUNCES, ..Pressure::NEW };
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES), [0]);
-        assert_eq!(p.bounces, MOST_BOUNCES - 1);
+        assert_eq!(p.bounces, MOST_BOUNCES);
         assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
         assert!(p.bounces > 0);
         assert_eq!(p.step(PRESSED), None);
@@ -3481,6 +3510,33 @@ mod tests {
         assert_eq!(p.bounces, 0);
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [0]);
+    }
+
+    #[test]
+    fn repeated_relapses_between_zero_and_one_extend_backoff() {
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [0]);
+
+        for expected_bounces in 1..=MOST_BOUNCES {
+            assert!(run(&mut p, CALM, 100).is_empty());
+            assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+            assert_eq!(p.bounces, expected_bounces);
+
+            let hold = LOWER_FRAMES << expected_bounces;
+            assert!(run(&mut p, CALM, hold - 1).is_empty());
+            assert_eq!(p.bounces, expected_bounces);
+            assert_eq!(run(&mut p, CALM, 1), [0]);
+            assert_eq!(p.bounces, expected_bounces);
+        }
+
+        // A further relapse at the cap must keep the longest hold.
+        assert!(run(&mut p, CALM, 100).is_empty());
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        assert_eq!(p.bounces, MOST_BOUNCES);
+        assert!(run(&mut p, CALM, (LOWER_FRAMES << MOST_BOUNCES) - 1).is_empty());
+        assert_eq!(run(&mut p, CALM, 1), [0]);
+        assert_eq!(p.bounces, MOST_BOUNCES);
     }
 
     #[test]
@@ -3500,6 +3556,45 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn one_lowering_earns_at_most_one_bounce() {
+        let mut p = Pressure { level: 2, ..Pressure::NEW };
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * 3), [2, 3, 4]);
+        assert_eq!(p.bounces, 1);
+        assert_eq!(p.since_lower, u32::MAX);
+        assert!(run(&mut p, PRESSED, LOWER_FRAMES * 3).is_empty());
+        assert_eq!(p.bounces, 1);
+    }
+
+    #[test]
+    fn a_held_nonzero_floor_decays_backoff_only_after_full_holds() {
+        const OVER: Sample = Sample { refused: 0, card_over: true };
+        let mut p = Pressure { level: CARD_OVER_MOST + 1, bounces: MOST_BOUNCES, ..Pressure::NEW };
+        assert_eq!(run(&mut p, OVER, LOWER_FRAMES << MOST_BOUNCES), [CARD_OVER_MOST]);
+        for current in (1..=MOST_BOUNCES).rev() {
+            let hold = LOWER_FRAMES << current;
+            assert!(run(&mut p, OVER, hold - 1).is_empty());
+            assert_eq!(p.bounces, current);
+            assert!(run(&mut p, OVER, 1).is_empty());
+            assert_eq!(p.bounces, current - 1);
+            assert_eq!(p.level, CARD_OVER_MOST);
+        }
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [CARD_OVER_MOST - 1]);
+    }
+
+    #[test]
+    fn relapse_before_full_hold_extends_backoff_after_the_old_300_frame_window() {
+        let mut p = Pressure { level: 2, bounces: 2, ..Pressure::NEW };
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES << 2), [1]);
+        // The old 300-frame decay window expired, but the 1800-frame hold has not.
+        assert!(run(&mut p, CALM, 300).is_empty());
+        assert_eq!(p.bounces, 2);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [2]);
+        assert_eq!(p.bounces, 3);
+        assert_eq!(p.since_lower, u32::MAX);
     }
 
     #[test]
