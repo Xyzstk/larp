@@ -91,7 +91,7 @@ const CARRY_LOCK_FILE: &str = ".larp-own-folder.lock";
 /// Serializes migrations into one destination across launcher processes.
 /// Keep the lock file in place: unlinking it can split locks across two inodes.
 struct CarryLock {
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl CarryLock {
@@ -112,7 +112,15 @@ impl CarryLock {
                 format!("Could not lock {}: {error}", path.display())
             }
         })?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
+    }
+}
+
+impl Drop for CarryLock {
+    fn drop(&mut self) {
+        // On Linux a program being started has a copy of the open file until it runs, and
+        // the lock would last as long as that copy.
+        let _ = self.file.unlock();
     }
 }
 
@@ -770,6 +778,20 @@ mod tests {
             assert_eq!(left, 1, "the lock is gone");
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// A copy of the open file, as a program that is just being started has one on Linux,
+    /// does not keep the folder locked.
+    #[test]
+    fn a_copy_of_the_lock_file_does_not_keep_the_lock() {
+        let dir = temp_dir("own-lock-copy");
+        let lock = CarryLock::acquire(&dir).unwrap();
+        let copy = lock.file.try_clone().unwrap();
+        assert!(CarryLock::acquire(&dir).is_err(), "held");
+        drop(lock);
+        assert!(CarryLock::acquire(&dir).is_ok(), "given back");
+        drop(copy);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Even a switch that has no settings to copy must not adopt a provisional
