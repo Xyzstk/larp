@@ -2125,6 +2125,33 @@ impl Module {
             .collect()
     }
 
+    /// For tests: the returns that can be reached from the entry with no call of
+    /// `dx.op.<name>` on the way.
+    #[cfg(test)]
+    pub(crate) fn returns_without(&self, name: &str) -> usize {
+        let calls = |b: usize| {
+            self.blocks[b].body.iter().any(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, _) => self.funcs[*f as usize].name.strip_prefix("dx.op.") == Some(name),
+                _ => false,
+            })
+        };
+        let mut seen = vec![false; self.blocks.len()];
+        let mut stack = vec![0];
+        let mut returns = 0;
+        while let Some(b) = stack.pop() {
+            if std::mem::replace(&mut seen[b], true) || calls(b) {
+                continue;
+            }
+            match self.blocks[b].term {
+                Some(Term::Ret) => returns += 1,
+                Some(Term::Br(t)) => stack.push(t),
+                Some(Term::CondBr(_, t, f)) => stack.extend([t, f]),
+                _ => {}
+            }
+        }
+        returns
+    }
+
     /// Split the completed entry prologue only after all entry values have
     /// been emitted. The original atomic's users now see the reconverged phi.
     pub fn guard_wave_counter(&mut self, ptr: V, old: V, reserve: V) -> Result<(), &'static str> {

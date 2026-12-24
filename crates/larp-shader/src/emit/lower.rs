@@ -86,6 +86,10 @@ pub(crate) struct Lowered {
     /// before clean-up, as (loads, stores) that name it.
     #[cfg(test)]
     pub(super) private_globals: Vec<(usize, usize)>,
+    /// For tests: the returns of the lowered IR, before clean-up, that a lane can reach without
+    /// calling `setMeshOutputCounts`.
+    #[cfg(test)]
+    pub(super) returns_without_counts: usize,
     /// For tests: barrier modes emitted by `s_barrier` calls before clean-up.
     #[cfg(test)]
     pub(super) barrier_modes: Vec<u32>,
@@ -2014,7 +2018,8 @@ struct Lower<'a> {
     /// ([`FoldedLoop`]): it costs instructions on each pass.
     stuck: Option<V>,
     /// `LARP_LOOP_EXIT`: the folded loops by the IR block whose branch leads to the latch,
-    /// once the first of them is lowered ([`Self::folded_loop`]).
+    /// once the program's first branch is lowered ([`Self::folded_loop`]). Empty where the
+    /// program does not fold.
     folded: Option<HashMap<usize, FoldedLoop>>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
@@ -9312,6 +9317,8 @@ impl<'a> Lower<'a> {
         let blocks_and_phis = self.s.m.blocks_and_phis();
         #[cfg(test)]
         let private_globals = self.s.m.private_global_uses();
+        #[cfg(test)]
+        let returns_without_counts = self.s.m.returns_without("setMeshOutputCounts");
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             if self.x.native.stage == HwStage::Ps {
@@ -9334,6 +9341,8 @@ impl<'a> Lower<'a> {
             barrier_modes,
             #[cfg(test)]
             private_globals,
+            #[cfg(test)]
+            returns_without_counts,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -22865,10 +22874,12 @@ impl<'a> Lower<'a> {
     /// loops, brings the VGPRs back: CS_Gather_Classified_3 213 -> 144 with the fold, 239 with
     /// that return, and nested loops hold nearly all of the gain. Over 33 compute shaders the
     /// flag itself moved the mean from 123.9 to 123.8 VGPRs.)
+    ///
+    /// Whether a program folds at all is decided once, in [`Self::folded_loop`].
     fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<(usize, HashSet<usize>)> {
         // (Not where the other side is itself a back edge, "continue" of an outer loop: that
         // edge must keep its own count, `count_iteration`, which the fold would skip.)
-        if !super::loop_exit() || latch == from || self.rpo[other] <= self.rpo[from] {
+        if latch == from || self.rpo[other] <= self.rpo[from] {
             return None;
         }
         let LaneExit::Jump(h) = self.x.st.exits[latch] else { return None };
@@ -22911,14 +22922,25 @@ impl<'a> Lower<'a> {
     }
 
     /// The folded loop ([`Self::folded_latch`]) whose latch IR block `from` branches to.
+    ///
+    /// A program folds its loops with `LARP_LOOP_EXIT`, and a mesh program whose
+    /// `SetMeshOutputCounts` is still to come ([`Self::mesh_alloc`]) folds them with the switch
+    /// off too: a lane that returned at the limit would never make the call, which D3D12 asks
+    /// of every thread of the group alike, and an RTX 4090 under Proton hung on such draws
+    /// (fire and explosions, Xid 109). Found and fixed this way by Bungeetaco (vodka #4534).
+    ///
+    /// That is decided once for the whole program, at its first branch, because the loops of a
+    /// nest tell each other of a stopped lane ([`FoldedLoop`]) and so must all fold or none.
+    /// Blocks are lowered in reverse postorder, so the blocks ahead of the first branch are one
+    /// chain from the entry: counts set there are set on every way to every loop, and the
+    /// program keeps its returns. Otherwise all its loops fold, those behind the counts too.
     fn folded_loop(&mut self, from: usize) -> Option<FoldedLoop> {
-        if !super::loop_exit() {
-            return None;
-        }
         if self.folded.is_none() {
-            self.folded = Some(self.folded_loops());
+            let counts_to_come = self.mesh_alloc.is_some() && self.mesh_counts.is_none();
+            let fold = super::loop_exit() || counts_to_come;
+            self.folded = Some(if fold { self.folded_loops() } else { HashMap::new() });
         }
-        self.folded.as_ref().and_then(|f| f.get(&from).copied())
+        self.folded.as_ref()?.get(&from).copied()
     }
 
     /// Every folded loop of the program, by the block that branches to its latch, with what

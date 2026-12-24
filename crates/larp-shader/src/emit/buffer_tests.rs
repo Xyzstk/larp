@@ -6781,6 +6781,165 @@ pub(super) mod gpu {
         );
     }
 
+    /// The words lowered as a mesh program of 128 threads with `LARP_LOOP_EXIT` as given, and
+    /// the `dx.op` calls in the order they were made.
+    fn lower_mesh_loop(words: &[u32], loop_exit: bool) -> (lower::Lowered, Vec<String>) {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+        let stage_io = io::raise(&p, &native).expect("io");
+        let pos = super::super::container::SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        super::super::LOOP_EXIT_FOR_TEST.set(Some(loop_exit));
+        let (lowered, ops) = super::super::shader::recording(|| {
+            lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: vec![pos],
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+        });
+        super::super::LOOP_EXIT_FOR_TEST.set(None);
+        (lowered.expect("lower mesh"), ops)
+    }
+
+    /// Wave 0 alone asks for the vertices in s`verts` and the primitives in s9, then every
+    /// thread exports and ends.
+    fn mesh_alloc_and_exports(verts: u32) -> [u32; 13] {
+        [
+            0x900C_9803, // s_lshr_b32 s12, s3 (MergedWaveInfo), 24
+            0xBF06_800C, // s_cmp_eq_u32 s12, 0
+            0xBF84_0003, // s_cbranch_scc0 +3 (wave 0 alone asks)
+            0x8F0B_8C09, // s_lshl_b32 s11, s9, 12
+            0x887C_0B00 | verts, // s_or_b32 m0, s<verts>, s11
+            0xBF90_0009, // s_sendmsg GS_ALLOC_REQ
+            vop1(0x001, 0, 128),
+            vop1(0x001, 1, 242),
+            0xF800_0141, // exp prim v0
+            0x0000_0000,
+            0xF800_08CF, // exp pos0 v1, v1, v1, v1 done
+            0x0101_0101,
+            S_ENDPGM,
+        ]
+    }
+
+    /// A mesh program that counts its vertices in a loop, and asks for them after it: no lane
+    /// may return before `SetMeshOutputCounts`, the one stopped at the iteration limit
+    /// included, whatever `LARP_LOOP_EXIT` says. (vodka #4534)
+    #[test]
+    fn a_mesh_loop_stopped_at_the_limit_still_sets_the_output_counts() {
+        let mut words = vec![
+            s_mov_b32(10, 128), // s10 = 0
+            // loop:
+            0x800A_810A, // s_add_u32 s10, s10, 1
+            0xBF06_080A, // s_cmp_eq_u32 s10, s8
+            0xBF85_0001, // s_cbranch_scc1 after
+            0xBF82_FFFC, // s_branch loop (a latch of its own)
+        ];
+        words.extend(mesh_alloc_and_exports(10));
+        let (off, _) = lower_mesh_loop(&words, false);
+        let (on, _) = lower_mesh_loop(&words, true);
+        for (lowered, loop_exit) in [(&off, false), (&on, true)] {
+            assert_eq!(lowered.returns_without_counts, 0, "LARP_LOOP_EXIT {loop_exit}");
+            // (a loop by itself takes no flag of a stopped lane)
+            assert!(lowered.private_globals.is_empty(), "LARP_LOOP_EXIT {loop_exit}");
+            validate_dxil(&lowered.dxil, "a mesh loop folded ahead of its counts");
+        }
+        // (Were the counts set ahead of the loop, there would be nothing to fold.)
+        assert!(off.dxil == on.dxil, "the loop is folded as the switch folds it");
+    }
+
+    /// Two mesh loops in a nest ahead of the counts, with the switch off: both leave through
+    /// their exits at the limit, and the inner one tells the outer one of a stopped lane as it
+    /// does with `LARP_LOOP_EXIT`, so the limits add up and do not multiply.
+    #[test]
+    fn mesh_loops_in_a_nest_ahead_of_the_counts_fold_as_the_switch_folds_them() {
+        let mut words = vec![
+            s_mov_b32(10, 128), // s10 = 0
+            s_mov_b32(13, 128), // s13 = 0
+            // outer:
+            0x800D_810D, // s_add_u32 s13, s13, 1
+            // inner:
+            0x800A_810A, // s_add_u32 s10, s10, 1
+            0xBF06_080A, // s_cmp_eq_u32 s10, s8
+            0xBF85_0001, // s_cbranch_scc1 inner's exit
+            0xBF82_FFFC, // s_branch inner (a latch of its own)
+            0xBF06_090D, // s_cmp_eq_u32 s13, s9
+            0xBF85_0001, // s_cbranch_scc1 after
+            0xBF82_FFF8, // s_branch outer (a latch of its own)
+        ];
+        words.extend(mesh_alloc_and_exports(10));
+        let (off, _) = lower_mesh_loop(&words, false);
+        let (on, _) = lower_mesh_loop(&words, true);
+        assert_eq!(off.returns_without_counts, 0);
+        assert_eq!(off.private_globals, [(2, 1)], "the inner loop loads and stores the flag, the outer one loads it");
+        assert!(off.dxil == on.dxil, "both loops are folded as the switch folds them");
+        validate_dxil(&off.dxil, "mesh loops in a nest folded ahead of their counts");
+    }
+
+    /// Counts that are set ahead of the program's first branch are set on every way to every
+    /// loop: such a mesh program keeps main's form with the switch off, a return at the limit.
+    #[test]
+    fn a_mesh_loop_behind_counts_set_ahead_of_every_branch_keeps_its_return() {
+        let alloc = mesh_alloc_and_exports(8);
+        let mut words = vec![s_mov_b32(10, 128)]; // s10 = 0
+        words.extend(&alloc[..6]);
+        words.extend([
+            // loop:
+            0x800A_810A, // s_add_u32 s10, s10, 1
+            0xBF06_080A, // s_cmp_eq_u32 s10, s8
+            0xBF85_0001, // s_cbranch_scc1 after
+            0xBF82_FFFC, // s_branch loop (a latch of its own)
+        ]);
+        words.extend(&alloc[6..]);
+        let (off, ops) = lower_mesh_loop(&words, false);
+        let (on, _) = lower_mesh_loop(&words, true);
+        let at = |name: &str| ops.iter().position(|o| o == name).unwrap_or_else(|| panic!("{name}: {ops:?}"));
+        assert!(at("setMeshOutputCounts") > at("cbufferLoadLegacy.i32"), "the counts are not the prologue's: {ops:?}");
+        assert_eq!(off.returns_without_counts, 0);
+        assert!(off.dxil != on.dxil, "the loop is folded by the switch alone");
+        validate_dxil(&off.dxil, "a mesh loop behind its counts");
+    }
+
     #[test]
     fn m1_dynamic_deferred_mesh_alloc_and_fallback() {
         let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
