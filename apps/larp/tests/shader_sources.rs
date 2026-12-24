@@ -713,12 +713,16 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         assert_eq!(emit::host_uses_wave32(), lanes == 32);
         for (limit, folder) in [(999_999, ""), (2_097_151, "heap-2097152")] {
             emit::set_view_heap_limit(limit);
-            for hash in ["8bbcbda6008eaa37", "2dc364df5d3278b8"] {
+            for (hash, wave32_only) in [
+                ("8bbcbda6008eaa37", false),
+                ("2dc364df5d3278b8", true),
+                ("940c2635dc1312f4", true),
+            ] {
                 let mut host = interface.clone();
                 host.static_samplers.resize(8, StaticSampler::from_words([0; 4]));
                 let path = shader_replace::apply(hash, "compute", &mut host, true);
-                if hash == "2dc364df5d3278b8" && lanes != 32 {
-                    assert!(path.is_none(), "first-segment gather requires wave32");
+                if wave32_only && lanes != 32 {
+                    assert!(path.is_none(), "{hash} requires wave32");
                     continue;
                 }
                 let root = if asked_fast { dir.join("fast") } else { dir.clone() };
@@ -1493,6 +1497,90 @@ fn output_publisher_serializes_concurrent_publishers() {
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"shared-sentinel");
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+// CPU-side algebra model only; this does not execute HLSL. Shader compilation and
+// replacement selection are covered separately by the source/variant tests above.
+#[test]
+fn fast_replace_cpu_model_preserves_finiteness_and_tolerance() {
+    let legacy_mul = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+    let exact_pow = |base: f32, exp: f32| legacy_mul(exp, base.log2()).exp2();
+    let fast_pow = |base: f32, exp: f32| if exp == 0.0 { 1.0 } else { (exp * base.log2()).exp2() };
+
+    // Zero-base, zero-exponent must stay finite (1.0) instead of producing NaN from 0 * -inf.
+    assert_eq!(exact_pow(0.0, 0.0), 1.0);
+    assert_eq!(fast_pow(0.0, 0.0), 1.0);
+    for (base, exp) in [(0.0_f32, 2.0_f32), (0.25, 0.0), (0.5, 1.5), (0.85, 3.0), (1.0, 4.0)] {
+        let e = exact_pow(base, exp);
+        let f = fast_pow(base, exp);
+        assert!(f.is_finite() == e.is_finite(), "base={base} exp={exp}");
+        assert!((f - e).abs() <= 1e-6, "base={base} exp={exp}: exact={e} fast={f}");
+    }
+
+    // Zero-length bent-normal mean must return zero vector and magnitude instead of NaN.
+    let exact_bent = |mean: [f32; 3], sum_w: f32, inv: f32| -> [f32; 4] {
+        let m2 = mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2];
+        let r = 1.0 / m2.sqrt();
+        let s = legacy_mul(sum_w, inv);
+        let b = [
+            legacy_mul(legacy_mul(s, mean[0]), r),
+            legacy_mul(legacy_mul(s, mean[1]), r),
+            legacy_mul(legacy_mul(s, mean[2]), r),
+        ];
+        [b[0], b[1], b[2], (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt()]
+    };
+    let fast_bent = |mean: [f32; 3], sum_w: f32, inv: f32| -> [f32; 4] {
+        let m2 = mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2];
+        let b = if m2 > 0.0 {
+            let scale = (sum_w * inv) * (1.0 / m2.sqrt());
+            [mean[0] * scale, mean[1] * scale, mean[2] * scale]
+        } else {
+            [0.0; 3]
+        };
+        [b[0], b[1], b[2], (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt()]
+    };
+    let zero_e = exact_bent([0.0, 0.0, 0.0], 0.5, 0.25);
+    let zero_f = fast_bent([0.0, 0.0, 0.0], 0.5, 0.25);
+    assert_eq!(zero_e, [0.0; 4]);
+    assert_eq!(zero_f, [0.0; 4]);
+    for mean in [[0.3_f32, -0.4, 0.5], [1e-4, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        let e = exact_bent(mean, 2.2, 0.25);
+        let f = fast_bent(mean, 2.2, 0.25);
+        for c in 0..4 {
+            assert!(f[c].is_finite() && (f[c] - e[c]).abs() <= 1e-6);
+        }
+    }
+
+    // Cone axis with zero bent normal, positive exponent, and strengthScale = 0.5 must stay finite (n).
+    let n = [0.0_f32, 0.0, 1.0];
+    let bent_zero = [0.0_f32; 4];
+    let vis = fast_pow(bent_zero[3], 2.0);
+    assert_eq!(vis, 0.0);
+    let strength = 0.5_f32.mul_add(vis - 1.0, 1.0);
+    assert_eq!(strength, 0.5);
+    let mut axis = n;
+    if strength > 0.0 && vis > 0.0 {
+        let inv = 1.0 / vis;
+        axis = [
+            (inv * -bent_zero[0] + n[0]) * strength + bent_zero[0] * inv,
+            (inv * -bent_zero[1] + n[1]) * strength + bent_zero[1] * inv,
+            (inv * -bent_zero[2] + n[2]) * strength + bent_zero[2] * inv,
+        ];
+    }
+    let aperture = (1.0 - strength).clamp(0.0, 1.0);
+    assert_eq!(axis, n);
+    assert_eq!(aperture, 0.5);
+
+    // Normalized tanh attenuation identity for nonnegative depths.
+    for z in [0.0_f32, 0.5, 10.0, 100.0, 500.0, 1000.0] {
+        let d = (0.02 * z).min(10.0);
+        let a = (1.4426950216_f32 * d).exp2();
+        let b = (-1.4426950216_f32 * d).exp2();
+        let exact_t = ((a - b) * (1.0 / (a + b))).clamp(0.0, 1.0);
+        let b2 = (-2.8853900432_f32 * d).exp2();
+        let fast_t = ((1.0 - b2) / (1.0 + b2)).clamp(0.0, 1.0);
+        assert!(fast_t.is_finite() && (fast_t - exact_t).abs() <= 1e-6, "z={z}");
+    }
 }
 
 #[test]
