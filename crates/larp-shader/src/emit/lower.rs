@@ -26916,6 +26916,31 @@ mod scalar_scc_tests {
         super::super::shader::LISTING.with(|l| l.take())
     }
 
+    /// A store or an atomic on title memory by address counts as a buffer write: the group's
+    /// barrier behind it (`s_barrier`) fences buffers too (mode 11), and one with no access before
+    /// it does not (mode 9). (`Fixed::uav_regions`.)
+    #[test]
+    fn a_barrier_behind_a_global_store_or_atomic_fences_buffers() {
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        // v_mov_b32 v0, s2; v1, s3; v2, s4, then `global_* v[0:1], v2, off`
+        let access = |op: u32| [0x7E00_0202, 0x7E02_0203, 0x7E04_0204, 0xDC00_8000 | op << 18, 125 << 16 | 2 << 8];
+        let mode = |make: &[u32]| {
+            let listing = listing(make);
+            let at = listing.find("[Int(80), Int(").expect("a barrier") + "[Int(80), Int(".len();
+            listing[at..].split(')').next().and_then(|n| n.parse::<u32>().ok())
+        };
+        let value = [S_MOV_B32 | 4 << 16 | ONE, S_MOV_B32 | 5 << 16 | ONE];
+        for (op, name) in [(0x1C, "global_store_dword"), (0x32, "global_atomic_add")] {
+            let mut make = value.to_vec();
+            make.extend(access(op));
+            make.push(S_BARRIER);
+            assert_eq!(mode(&make), Some(1 | 2 | 8), "{name}");
+        }
+        let mut make = value.to_vec();
+        make.push(S_BARRIER);
+        assert_eq!(mode(&make), Some(1 | 8), "nothing written yet (`listing` stores behind it)");
+    }
+
     /// `op s4, a, b` (a and b put in s6 and s7 first), then `s_cselect_b32 s5, 1, 0`.
     fn picked(op: u32, a: i32, b: i32) -> String {
         listing(&[
