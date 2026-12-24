@@ -277,6 +277,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PIECES_IN_PLACE",
     // Alias-pool sharing selects resource backing memory, independent of the PSO description.
     "LARP_ALIAS_SHARE",
+    // How long a list's draws keep the buffers they found by address (`descriptor::stage`).
+    "LARP_BUFFER_MEMO",
     // Copy-list submission strategy only; it changes no pipeline description or translation.
     "LARP_COPY_ARENA_RETIRE",
     // Which lock is held while a buffer's bytes are read for their upload (`shadow`).

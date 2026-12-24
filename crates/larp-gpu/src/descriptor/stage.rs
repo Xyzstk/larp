@@ -604,7 +604,40 @@ impl Drop for Live {
 /// Changes of the host copies buffer views find by address: a count, and
 /// the last [`LOG`] runs, including which changed the gaps between taken buffers.
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static CHANGES: Mutex<VecDeque<Change>> = Mutex::new(VecDeque::new());
+static CHANGES: Mutex<ChangeLog> = Mutex::new(ChangeLog {
+    runs: VecDeque::new(),
+    #[cfg(feature = "diagnostics")]
+    last_non_texture: 0,
+});
+
+/// With LARP_BUFFER_MEMO enabled, the changes that can give a shadow
+/// find another answer. Moved ahead of SEQ under the same lock. When
+/// disabled, the memo reads SEQ itself and this counter is untouched.
+static FINDS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a change of a texture leaves the host copies found by address standing
+/// (`LARP_BUFFER_MEMO`).
+fn finds_apart() -> bool {
+    static APART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *APART.get_or_init(|| {
+        let apart = larp_core::switch::on("LARP_BUFFER_MEMO");
+        if apart {
+            tracing::info!("draws keep the buffers they found by address over changes of textures (LARP_BUFFER_MEMO)");
+        }
+        apart
+    })
+}
+
+/// What a change is of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// The copy of a buffer or of loose memory.
+    Copy,
+    /// A buffer the write-combined heap took or released.
+    Taken,
+    /// The texture that stands at an address.
+    Texture,
+}
 
 struct Change {
     // Both ends are inclusive: a reader can sample either count mid-run.
@@ -612,6 +645,15 @@ struct Change {
     last: u64,
     range: (u64, u64),
     taken: bool,
+}
+
+#[derive(Default)]
+struct ChangeLog {
+    runs: VecDeque<Change>,
+    // The global sequence of the latest buffer/loose/taken change. Read
+    // and written under CHANGES, so a diagnostic snapshot cannot mix events.
+    #[cfg(feature = "diagnostics")]
+    last_non_texture: u64,
 }
 
 /// The heap pass watches exact ranges for every event. Only changes to taken
@@ -629,15 +671,23 @@ pub(crate) struct Changes {
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
-    record_change(start, end, false);
+    record_change(start, end, Of::Copy);
 }
 
 /// As [`changed`], when the write-combined heap took or released a buffer.
 pub(crate) fn taken_changed(start: u64, end: u64) {
-    record_change(start, end, true);
+    record_change(start, end, Of::Taken);
 }
 
-fn record_change(start: u64, end: u64, taken: bool) {
+/// As [`changed`], when the texture that answers for the address `at` is another or none from now
+/// on, and no copy is: `find` looks at the buffers, the pieces, the taken memory and the windows of
+/// loose memory, and at no texture object. A texture whose end or making changes one of those tells
+/// that by itself.
+pub(crate) fn texture_changed(at: u64) {
+    record_change(at, at + 1, Of::Texture);
+}
+
+fn record_change(start: u64, end: u64, of: Of) {
     if end <= start {
         return;
     }
@@ -645,7 +695,7 @@ fn record_change(start: u64, end: u64, taken: bool) {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
-        append_change(&mut log, &SEQ, (start, end), taken);
+        count_change(&mut log, &FINDS, &SEQ, (start, end), of, finds_apart());
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -740,24 +790,70 @@ pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
 
-fn append_change(log: &mut VecDeque<Change>, count: &AtomicU64, range: (u64, u64), taken: bool) {
+fn count_change(
+    log: &mut ChangeLog,
+    finds: &AtomicU64,
+    all: &AtomicU64,
+    range: (u64, u64),
+    of: Of,
+    finds_apart: bool,
+) {
+    // Ahead of the other count: who reads that one moved finds this one moved as well.
+    if finds_apart && of != Of::Texture {
+        finds.fetch_add(1, SeqCst);
+    }
+    let _seq = append_change(&mut log.runs, all, range, of == Of::Taken);
+    #[cfg(feature = "diagnostics")]
+    if of != Of::Texture {
+        log.last_non_texture = _seq;
+    }
+}
+
+fn append_change(log: &mut VecDeque<Change>, count: &AtomicU64, range: (u64, u64), taken: bool) -> u64 {
     // Even a repeat invalidates answers made since the previous event.
     let seq = count.fetch_add(1, SeqCst) + 1;
     if let Some(tail) = log.back_mut().filter(|c| c.range == range && c.taken == taken) {
         tail.last = seq;
-        return;
+        return seq;
     }
     if log.len() == LOG {
         log.pop_front();
     }
     log.push_back(Change { first: seq, last: seq, range, taken });
+    seq
 }
 
-/// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
-/// `find` taken while it was this count is what `find` gives while it still
-/// is.
+/// The count of changes told ([`changed`]).
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// The count of the changes that touch `crate::shadow`'s `find`: an answer of it taken while it was
+/// this count is what `find` gives while it still is.
+pub(crate) fn finds() -> u64 {
+    memo_epoch(&FINDS, &SEQ, finds_apart())
+}
+
+fn memo_epoch(finds: &AtomicU64, all: &AtomicU64, apart: bool) -> u64 {
+    if apart { finds.load(SeqCst) } else { all.load(SeqCst) }
+}
+
+/// The epoch and reason of an invalidation, sampled together under the
+/// change-log lock in OFF mode. In ON mode a memo can never be invalidated
+/// by a texture-only interval. The caller adopts this epoch before lookup.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn memo_invalidation(after: u64) -> (u64, bool) {
+    if finds_apart() {
+        return (FINDS.load(SeqCst), false);
+    }
+    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    memo_change(&log, &FINDS, &SEQ, false, after)
+}
+
+#[cfg(feature = "diagnostics")]
+fn memo_change(log: &ChangeLog, finds: &AtomicU64, all: &AtomicU64, apart: bool, after: u64) -> (u64, bool) {
+    let upto = memo_epoch(finds, all, apart);
+    (upto, !apart && after < upto && log.last_non_texture <= after)
 }
 
 /// One range per run intersecting `(after, upto]` as (start, end); `None`
@@ -769,7 +865,7 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Changes> {
         return Some(Changes::default());
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    logged_changes(&log, after, upto)
+    logged_changes(&log.runs, after, upto)
 }
 
 fn logged_changes(log: &VecDeque<Change>, after: u64, upto: u64) -> Option<Changes> {
@@ -800,7 +896,7 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    met_in(&log, stamp, range)
+    met_in(&log.runs, stamp, range)
 }
 
 fn met_in(log: &VecDeque<Change>, stamp: u64, (start, end): (u64, u64)) -> bool {
@@ -2814,6 +2910,84 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_texture_change_leaves_the_finds_count_only_where_asked() {
+        for apart in [false, true] {
+            let (finds, all) = (AtomicU64::new(0), AtomicU64::new(0));
+            let mut log = ChangeLog::default();
+            let mut told = |of| {
+                count_change(&mut log, &finds, &all, (10, 20), of, apart);
+                (memo_epoch(&finds, &all, apart), all.load(SeqCst))
+            };
+            assert_eq!(told(Of::Copy), (1, 1));
+            assert_eq!(told(Of::Taken), (2, 2));
+            assert_eq!(told(Of::Texture), (if apart { 2 } else { 3 }, 3));
+            assert_eq!(told(Of::Copy), (if apart { 3 } else { 4 }, 4));
+            assert_eq!(finds.load(SeqCst), if apart { 3 } else { 0 });
+            // Every event still reaches the staging log, including a texture.
+            assert_eq!(logged_changes(&log.runs, 2, 4).expect("kept").ranges, [(10, 20)]);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn skipped_texture_then_buffer_is_not_a_texture_only_invalidation() {
+        for apart in [false, true] {
+            let (finds, all) = (AtomicU64::new(0), AtomicU64::new(0));
+            let mut log = ChangeLog::default();
+            count_change(&mut log, &finds, &all, (10, 20), Of::Texture, apart);
+            assert_eq!(memo_change(&log, &finds, &all, apart, 0), if apart { (0, false) } else { (1, true) });
+            count_change(&mut log, &finds, &all, (10, 20), Of::Copy, apart);
+            assert_eq!(memo_change(&log, &finds, &all, apart, 0), if apart { (1, false) } else { (2, false) });
+            let baseline = memo_epoch(&finds, &all, apart);
+            count_change(&mut log, &finds, &all, (10, 20), Of::Texture, apart);
+            assert_eq!(memo_change(&log, &finds, &all, apart, baseline),
+                if apart { (baseline, false) } else { (baseline + 1, true) });
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn invalidation_snapshot_includes_a_change_after_the_initial_epoch_sample() {
+        let (finds, all) = (AtomicU64::new(0), AtomicU64::new(0));
+        let log = Mutex::new(ChangeLog::default());
+        let (started, ready) = std::sync::mpsc::channel();
+        let (sampled, proceed) = std::sync::mpsc::channel();
+        let (written, done) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let log = &log;
+            let finds = &finds;
+            let all = &all;
+            scope.spawn(move || {
+                let mut guard = log.lock().unwrap();
+                count_change(&mut guard, finds, all, (10, 20), Of::Texture, false);
+                drop(guard);
+                started.send(()).unwrap();
+                proceed.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                let mut log = log.lock().unwrap();
+                count_change(&mut log, finds, all, (10, 20), Of::Taken, false);
+                written.send(()).unwrap();
+            });
+            ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert_eq!(memo_epoch(finds, all, false), 1);
+            // The producer may change again before diagnostics takes the lock.
+            sampled.send(()).unwrap();
+            done.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let log = log.lock().unwrap();
+            assert_eq!(memo_change(&log, finds, all, false, 0), (2, false));
+        });
+    }
+
+    #[test]
+    fn every_live_change_moves_the_count_of_all() {
+        let (finds, all) = (super::finds(), seq());
+        changed(0x9_0000, 0x9_0010);
+        assert!(super::finds() > finds && seq() > all);
+        let all = seq();
+        texture_changed(0x9_0000);
+        assert!(seq() > all);
+    }
 
     #[test]
     fn met_since_handles_coalesced_runs_and_eviction() {

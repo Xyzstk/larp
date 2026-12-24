@@ -764,7 +764,7 @@ type MemoSlot = Option<MemoEntry>;
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
-/// (`crate::descriptor::stage::seq`: every change of what `find` answers
+/// (`crate::descriptor::stage::finds`: every change of what `find` answers
 /// for an address is told, `crate::shadow`), in the frame it was given in.
 /// Emptied when the count moves or the frame changes (at the next ask), and
 /// when the list's tables are done or its state cleared: it holds copies no
@@ -815,7 +815,7 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
+                let stamp = crate::descriptor::stage::finds();
                 let fresh = crate::shadow::find(address, len);
                 resolved_check::compare(
                     asker.words(),
@@ -831,9 +831,17 @@ impl Memo {
             return Some(fed.clone());
         }
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::finds();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
+            #[cfg(feature = "diagnostics")]
+            let seq = if self.filled > 0 && frame == self.frame {
+                let (latest, only) = crate::descriptor::stage::memo_invalidation(self.seq);
+                MEMO_EMPTIED[usize::from(only)].fetch_add(1, Ordering::Relaxed);
+                latest
+            } else {
+                seq
+            };
             self.clear();
             self.seq = seq;
             self.frame = frame;
@@ -913,8 +921,8 @@ mod resolved_check {
 
     /// A kept answer (`kept`: copy, address, bytes) against the one found
     /// now (`fresh`), for `asker`, kept by `cache` with the count of
-    /// changes at `stamp`: a memo's (`range` none: any change since empties
-    /// it), or a staged view's, the count up to which no change told met
+    /// changes at `stamp`: a memo's (`range` none, the count of `finds`: any change of it since
+    /// empties the memo), or a staged view's, the count up to which no change told met
     /// its `range`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compare(
@@ -940,7 +948,7 @@ mod resolved_check {
         // kept answer may be one a change on another thread replaced
         // meanwhile. None: a change of the answer was not told (the
         // premise of the kept answers).
-        let now = crate::descriptor::stage::seq();
+        let now = if range.is_some() { crate::descriptor::stage::seq() } else { crate::descriptor::stage::finds() };
         let told = match range {
             Some(range) => crate::descriptor::stage::met_since(stamp, range),
             None => now != stamp,
@@ -2278,6 +2286,10 @@ pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// list, and draws that found both as recorded ([`State::input_buffers`]).
 #[cfg(feature = "diagnostics")]
 static INPUT_SETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Memos ([`Memo`]) emptied within a frame by a change of a buffer or of loose memory, and by
+/// changes of textures alone (none with `LARP_BUFFER_MEMO=1`).
+#[cfg(feature = "diagnostics")]
+static MEMO_EMPTIED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The diagnostics report's line of [`INPUT_SETS`].
 #[cfg(feature = "diagnostics")]
@@ -2288,6 +2300,13 @@ pub(crate) fn input_report(frames: f64) {
          recorded {:.0}",
         n(0),
         n(1)
+    );
+    let m = |k: usize| MEMO_EMPTIED[k].swap(0, Ordering::Relaxed) as f64 / frames;
+    tracing::debug!(
+        "buffers found by address, kept by a list's draws: emptied within a frame by a change of a buffer {:.1} a \
+         frame, by changes of textures alone {:.1}",
+        m(0),
+        m(1)
     );
 }
 #[cfg(feature = "diagnostics")]
@@ -6372,7 +6391,7 @@ impl State {
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::finds(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
@@ -11593,7 +11612,7 @@ fn readable_lookup_bench() {
     let usage = SrvUse::Texture { id: 9, resource: 77, state: 0x40 };
     let copy = crate::shadow::readback_source(BASE);
     let mut memo = Memo {
-        seq: crate::descriptor::stage::seq(),
+        seq: crate::descriptor::stage::finds(),
         frame: crate::frame::current(),
         filled: 1,
         ..Default::default()
