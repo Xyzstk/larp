@@ -1894,6 +1894,15 @@ fn detile(
         Vec::new()
     };
     let mut total = 0u64;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let try_cached = whole && image.is_none() && !layout.thick && !three_d
+        && layout.desc.samples == 1 && crate::texevents::reuse_mip_footprints();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let primed = try_cached && shape.prime_mip_footprints(hosted.desc());
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let cached = try_cached.then(|| shape.cached_mip_footprint_rows(hosted.desc())).flatten();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let (mut reused_parts, mut queried_parts) = (0, 0);
     for slice in slices {
         for level in levels.clone() {
             if !whole {
@@ -1907,7 +1916,24 @@ fn detile(
                 d.misplaced = true;
                 continue;
             };
-            let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+            #[cfg(all(windows, feature = "diagnostics"))]
+            let planned = cached.as_ref().and_then(|cached| {
+                let (f, rows, row_bytes) = cached(sub)?;
+                // In the allowlisted ordinary 2D single-plane formats the
+                // driver tail fits the full padded slice. Re-place below
+                // relative to this mip subset, not the shape's packed offsets.
+                let n = crate::texture::part_slice_bytes(&f, rows)?;
+                reused_parts += 1;
+                Some((f, rows, row_bytes, n))
+            }).or_else(|| {
+                if try_cached {
+                    queried_parts += 1;
+                }
+                footprint(hosted.desc(), sub)
+            });
+            #[cfg(not(all(windows, feature = "diagnostics")))]
+            let planned = footprint(hosted.desc(), sub);
+            let Some((mut f, rows, row_bytes, n)) = planned else {
                 d.misplaced = true;
                 continue;
             };
@@ -1917,6 +1943,14 @@ fn detile(
             };
             total = next_total;
             parts.push((level, slice, sub, f, rows, row_bytes));
+        }
+    }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if try_cached {
+        for (counter, value) in FOOTPRINT_REUSE.iter().zip([u64::from(primed), reused_parts, queried_parts]) {
+            if value != 0 {
+                counter.fetch_add(value, Relaxed);
+            }
         }
     }
     if parts.is_empty() {
@@ -5465,6 +5499,123 @@ mod upload_image_tests {
         assert!(part.cpu == expected[1..2]);
     }
 
+    /// Exercise the actual detile/upload planning path, not just
+    /// GetCopyableFootprints metadata. The baseline uses the same full
+    /// layout and zero shift as an explicit image: this disables reuse
+    /// without changing the layout, selected levels or tiling.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    #[ignore = "requires native Windows D3D12 host and a fresh process"]
+    fn reused_mip_footprints_preserve_detiled_bytes_hashes_and_upload_order() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "reused_mip_footprints_preserve_detiled_bytes_hashes_and_upload_order",
+            &[("LARP_MIP_REUSE_FOOTPRINTS", "1")],
+            reused_mip_footprints_parity_body,
+        );
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    fn reused_mip_footprints_parity_body() {
+        assert!(crate::host::host().is_some(), "native D3D12 host required");
+        assert!(crate::texevents::reuse_mip_footprints(), "native Windows reuse path required");
+        let counters = || super::FOOTPRINT_REUSE.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+        let _ = counters();
+        // One array of each allowlisted GPU format. BC top dimensions are
+        // multiples of four, with edge blocks in the smaller mip; RGBA has
+        // an odd width. All shapes fit the cap and are cold in this child.
+        for (format, width, height) in [(28, 53, 32), (71, 52, 36), (98, 52, 36)] {
+            let desc = [3,0,0,0,width,0,height,3 | (2 << 16),format,1,0,0,0,0];
+            let shape = crate::texevents::handle_shape(&desc, 0).expect("synthetic shape");
+            let hosted = Hosted::for_handle(&shape).expect("host texture for synthetic shape");
+            let layout = shape.layout();
+            assert!(!layout.thick);
+            assert_eq!(layout.slices, 3);
+            assert_eq!(layout.desc.mips, 2);
+            assert_eq!(layout.desc.samples, 1);
+            assert!(shape.cached_mip_footprint_rows(hosted.desc()).is_none(), "test shape must start cold");
+            let mut tiled = vec![0u8; usize::try_from(layout.size).unwrap()];
+            let mut expected = Vec::new();
+            for slice in 0..layout.slices {
+                for level in 0..layout.desc.mips {
+                    let mip = &layout.mips[level as usize];
+                    let row = mip.width.checked_mul(layout.desc.element_bytes).unwrap();
+                    let len = row.checked_mul(mip.height).unwrap();
+                    let pixels: Vec<_> = (0..len).map(|i| {
+                        (i.wrapping_mul(17).wrapping_add(i / 11)
+                           .wrapping_add(slice * 53 + level * 29 + format)) as u8
+                    }).collect();
+                    layout.tile(&mut tiled, level, slice, &pixels, usize::try_from(row).unwrap(), pixels.len())
+                        .expect("synthetic tile");
+                    expected.push(((level, slice), pixels));
+                }
+            }
+
+            // A whole image with the same layout/zero shift yields the old
+            // individual-query path, including every production placement,
+            // upload and piece-hash calculation.
+            let baseline_image = (layout.clone(), 0);
+            let inspect = |out: &super::Detiled, levels: (u32,u32)| {
+                assert!(!out.misplaced);
+                let wanted: Vec<_> = expected.iter()
+                    .filter(|((level, _), _)| *level >= levels.0 && *level < levels.1).collect();
+                assert_eq!(out.done, wanted.iter().copied().map(|(pos, _)| *pos).collect::<Vec<_>>());
+                let Some(super::Op::Upload { copies, .. }) = &out.upload else { panic!("no upload for valid synthetic image"); };
+                assert_eq!(copies.len(), wanted.len());
+                assert_eq!(out.hashes.len(), wanted.len());
+                let base_offset = copies.first().unwrap().1.Offset;
+                let mut recipe = Vec::new();
+                for (i, ((sub, f), ((level, slice), pixels))) in copies.iter().zip(wanted.iter().copied()).enumerate() {
+                    let expected_sub = *slice * layout.desc.mips + *level;
+                    assert_eq!(*sub, expected_sub, "subresource order");
+                    let (_, rows, row_bytes, _) = super::footprint(hosted.desc(), *sub).expect("driver reference footprint");
+                    let row_bytes = u32::try_from(row_bytes).unwrap();
+                    // SAFETY: Detiled's live Upload owns the mapping and
+                    // arena pin, copies are the just-written footprints,
+                    // and no GPU submission or other writer uses this cut.
+                    let tight = unsafe { super::tight_upload(out.base, &[(*sub,*f)], rows, row_bytes) };
+                    assert_eq!(&tight, pixels, "format {format}, level {level}, slice {slice}");
+                    let hash = u64::from_le_bytes(blake3::hash(pixels).as_bytes()[..8].try_into().unwrap());
+                    assert_eq!(out.hashes[i], ((*level,*slice), hash));
+                    recipe.push((*sub,f.Offset.checked_sub(base_offset).unwrap(), f.Footprint.Format.0,
+                        f.Footprint.Width,f.Footprint.Height,f.Footprint.Depth,f.Footprint.RowPitch,rows,row_bytes));
+                }
+                let cpu: Vec<_> = wanted.iter().copied().filter(|((level,_),_)| *level == 0)
+                    .map(|((_,slice), pixels)| (*slice, pixels.clone())).collect();
+                assert_eq!(out.cpu, cpu);
+                recipe
+            };
+
+            let baseline = detile(&shape,&hosted,(0,2),0,&tiled,true,Some(&baseline_image),DETILED_BYTES,true);
+            let old_recipe = inspect(&baseline,(0,2));
+            assert_eq!(counters(), [0,0,0], "explicit image is never reused");
+            assert!(shape.cached_mip_footprint_rows(hosted.desc()).is_none());
+            drop(baseline);
+
+            let cold = detile(&shape,&hosted,(0,2),0,&tiled,true,None,DETILED_BYTES,true);
+            assert_eq!(inspect(&cold,(0,2)), old_recipe);
+            assert_eq!(counters(), [1,6,0], "actual cold batch and cached part path");
+            assert!(shape.cached_mip_footprint_rows(hosted.desc()).is_some());
+            drop(cold);
+
+            let warm = detile(&shape,&hosted,(0,2),0,&tiled,true,None,DETILED_BYTES,true);
+            assert_eq!(inspect(&warm,(0,2)), old_recipe);
+            assert_eq!(counters(), [0,6,0], "warm path reused every part");
+            drop(warm);
+
+            // Nonzero first mip must re-place the subset relative to its
+            // first copy, not replay shape-wide offsets.
+            let baseline = detile(&shape,&hosted,(1,2),0,&tiled,true,Some(&baseline_image),DETILED_BYTES,true);
+            let subset_recipe = inspect(&baseline,(1,2));
+            drop(baseline);
+            assert_eq!(counters(), [0,0,0]);
+            let subset = detile(&shape,&hosted,(1,2),0,&tiled,true,None,DETILED_BYTES,true);
+            assert_eq!(inspect(&subset,(1,2)), subset_recipe);
+            assert_eq!(counters(), [0,3,0], "warm subset reuses exactly the selected parts");
+            drop(subset);
+        }
+    }
+
     #[test]
     fn late_storage_enqueue_still_pins_the_buffer_after_issue_and_release() {
         let handle = hand_out(&Range {
@@ -6280,6 +6431,8 @@ const COARSER_RETIRED: usize = 44;
 const COUNTS: usize = 45;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+#[cfg(all(windows, feature = "diagnostics"))]
+static FOOTPRINT_REUSE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 #[inline]
 fn add(i: usize, n: u64) {
@@ -6322,6 +6475,16 @@ pub(crate) fn line(frames: f64) {
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
         let mb = |i: usize| c[i] / 1e6;
+        #[cfg(windows)]
+        if crate::texevents::reuse_mip_footprints() {
+            let [builds, parts, fallback] = FOOTPRINT_REUSE.each_ref().map(|n| n.swap(0, Relaxed));
+            if builds != 0 || parts != 0 || fallback != 0 {
+                tracing::debug!(
+                    "mip footprint reuse per frame: {:.2} cold batch builds, {:.2} parts without individual queries, {:.2} fallback individual queries",
+                    builds as f64 / frames, parts as f64 / frames, fallback as f64 / frames,
+                );
+            }
+        }
         if c.iter().any(|&n| n > 0.0) {
             let (live, buffers) = with_mips(|m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()));
             tracing::debug!(

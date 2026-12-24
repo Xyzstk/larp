@@ -153,6 +153,8 @@ pub(crate) struct Shape {
     /// The host texture's description (the title's from `base` on).
     desc: [u32; 14],
     footprints: OnceLock<Option<Footprints>>,
+    #[cfg(all(windows, feature = "diagnostics"))]
+    mip_footprint_fill: Mutex<()>,
 }
 
 /// The uploaded subresources as the host lays them out for a copy (offsets
@@ -161,6 +163,30 @@ struct Footprints {
     parts: Vec<crate::texture::Part>,
     subresources: Vec<u32>,
     total: u64,
+    #[cfg(all(windows, feature = "diagnostics"))]
+    mip_rows: Option<Box<(D3D12_RESOURCE_DESC, Vec<u64>)>>,
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn reuse_mip_footprints() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::host::on_wine() && larp_core::switch::asked("LARP_MIP_REUSE_FOOTPRINTS") == Some(true)
+    })
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn ordinary_mip_rows(d: &D3D12_RESOURCE_DESC, n: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+    (1..=64).contains(&n)
+        && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.SampleDesc.Count == 1
+        && d.SampleDesc.Quality == 0
+        && d.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+        && d.Flags == D3D12_RESOURCE_FLAG_NONE
+        && matches!(d.Format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC7_UNORM)
 }
 
 impl Shape {
@@ -181,6 +207,66 @@ impl Shape {
         self.footprints.get_or_init(|| footprints(host, self.held - self.base, self.base)).as_ref()
     }
 
+    /// Prime on first eligible use of a mip-handle shape. The placed/late
+    /// path uses its own shape namespace, so this is the only initializer
+    /// for the handle shape. A second cold requester (including reentry)
+    /// never waits for this first build and keeps the individual query path.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn prime_mip_footprints(&self, d: &D3D12_RESOURCE_DESC) -> bool {
+        // The global shape map already retains these shapes. A cumulative
+        // process cap also bounds the additional recipe metadata it can keep.
+        static FILLS: AtomicU64 = AtomicU64::new(0);
+        self.prime_mip_footprints_by(d, &FILLS, || {
+            footprint_set(d, self.held - self.base, self.base, true)
+        })
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    fn prime_mip_footprints_by(
+        &self,
+        d: &D3D12_RESOURCE_DESC,
+        fills: &AtomicU64,
+        build: impl FnOnce() -> Option<Footprints>,
+    ) -> bool {
+        if self.footprints.get().is_some()
+            || !ordinary_mip_rows(d, u32::from(d.MipLevels) * u32::from(d.DepthOrArraySize))
+        {
+            return false;
+        }
+        let Ok(_fill) = self.mip_footprint_fill.try_lock() else {
+            return false;
+        };
+        if self.footprints.get().is_some()
+            || fills.fetch_update(Relaxed, Relaxed, |n| (n < 64).then_some(n + 1)).is_err()
+        {
+            return false;
+        }
+        let _ = self.footprints.set(build());
+        true
+    }
+
+    /// Reuse only a footprint set this shape already owns on the process host.
+    /// No lazy initialization or waiting on this path. The exact native descriptor
+    /// gates reuse because other callers of the shape's store may have used theirs.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn cached_mip_footprint_rows(
+        &self,
+        desc: &D3D12_RESOURCE_DESC,
+    ) -> Option<impl Fn(u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> + '_> {
+        let f = self.footprints.get()?.as_ref()?;
+        let (stored, row_bytes) = f.mip_rows.as_deref()?;
+        if stored != desc {
+            return None;
+        }
+        Some(move |sub| {
+            let at = f.subresources.binary_search(&sub).ok()?;
+            let part = f.parts.get(at)?;
+            let row_bytes = *row_bytes.get(at)?;
+            (part.rows > 0 && row_bytes > 0 && row_bytes <= u64::from(part.footprint.Footprint.RowPitch))
+                .then_some((part.footprint, part.rows, row_bytes))
+        })
+    }
+
     /// Whether the levels it shows, at `start`, meet `[from, to)`.
     fn meets(&self, start: u64, from: u64, to: u64) -> bool {
         if self.runs.len() > 1 {
@@ -196,6 +282,12 @@ impl Shape {
 /// (or a 3D texture) every subresource from `first`; of several slices the
 /// levels from `first` of each slice.
 fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprints> {
+    footprint_set(d, first, base, false)
+}
+
+fn footprint_set(d: &D3D12_RESOURCE_DESC, first: u32, base: u32, capture_mip_rows: bool) -> Option<Footprints> {
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = capture_mip_rows;
     let host = crate::host::host()?;
     let mips = u32::from(d.MipLevels).max(1);
     let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
@@ -212,13 +304,25 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     let mut parts = Vec::with_capacity(subresources as usize);
     let mut subs = Vec::with_capacity(subresources as usize);
     let mut total = 0u64;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let mut mip_rows = (capture_mip_rows && ordinary_mip_rows(d, subresources))
+        .then(|| Vec::with_capacity(subresources as usize));
     for (start, count) in ranges {
         // (A next range starts on the placement alignment; the first at 0.)
         total = total.checked_next_multiple_of(PLACEMENT)?;
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
         let mut bytes = 0;
-        // SAFETY: outputs for `count` subresources.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let row_sizes = mip_rows.as_mut().map(|sizes| {
+            let start = sizes.len();
+            sizes.resize(start + count as usize, 0);
+            sizes[start..].as_mut_ptr()
+        });
+        #[cfg(not(all(windows, feature = "diagnostics")))]
+        let row_sizes = None;
+        // SAFETY: footprints and rows have count slots, and if requested
+        // row_sizes points to the newly reserved count slots in mip_rows.
         unsafe {
             host.device.GetCopyableFootprints(
                 d,
@@ -227,7 +331,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
                 0,
                 Some(footprints.as_mut_ptr()),
                 Some(rows.as_mut_ptr()),
-                None,
+                row_sizes,
                 Some(&mut bytes),
             );
         }
@@ -245,7 +349,13 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
         // total already includes the padded ends of all previous ranges.
         total = crate::texture::detile_upload_bytes(total.checked_add(bytes)?, &parts[added..])?;
     }
-    Some(Footprints { parts, subresources: subs, total })
+    Some(Footprints {
+        parts,
+        subresources: subs,
+        total,
+        #[cfg(all(windows, feature = "diagnostics"))]
+        mip_rows: mip_rows.map(|rows| Box::new((*d, rows))),
+    })
 }
 
 /// The pieces of a texture's memory laid out as `layout` that hold its
@@ -405,6 +515,8 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
         len,
         desc: crate::resource::placed_desc_from(key, base, mips),
         footprints: OnceLock::new(),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        mip_footprint_fill: Mutex::new(()),
         layout,
     })
 }
@@ -3987,14 +4099,16 @@ pub(crate) fn handle_sent_batch(entries: &[(u64, &Arc<Hosted>)]) {
 fn sent_is_entry(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
     let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
     let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-    let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-    if waiting.is_empty() {
-        r.waiting.remove(&handle);
-    }
-    let Some(entry) = ahead.pop() else { return false };
+    // Take the selected entry from the back and release its predecessors
+    // in order, without allocating a temporary prefix under REGISTRY.
+    let mut ahead = waiting.drain(..=at);
+    let Some(entry) = ahead.next_back() else { return false };
     add(HANDLE_PASSED, ahead.len() as u64);
     for e in ahead {
         e.hosted.leave();
+    }
+    if waiting.is_empty() {
+        r.waiting.remove(&handle);
     }
     // (The handle's entry leaves only at its release, which takes
     // those waiting with it.)
@@ -4013,14 +4127,36 @@ fn collect_slots_showing<T>(
     addresses: &[u64],
     by_address: &BTreeMap<u64, Vec<(u64, T)>>,
 ) -> Vec<u64> {
+    if by_address.is_empty() {
+        return Vec::new();
+    }
+    // Under the registry lock, use the existing slices for short batches.
+    // Bound both scans even when one handle fans out to many title slots.
+    const LINEAR: usize = 8;
     let mut seen_addrs = crate::host::FastSet::default();
     let mut seen_slots = crate::host::FastSet::default();
     let mut out = Vec::new();
-    for &address in addresses {
-        if !seen_addrs.insert(address) {
+    for (i, &address) in addresses.iter().enumerate() {
+        let duplicate = if addresses.len() <= LINEAR {
+            addresses[..i].contains(&address)
+        } else {
+            !seen_addrs.insert(address)
+        };
+        if duplicate {
             continue;
         }
         if let Some(entries) = by_address.get(&address) {
+            if seen_slots.is_empty() && out.len() + entries.len() <= LINEAR {
+                for &(slot, _) in entries {
+                    if !out.contains(&slot) {
+                        out.push(slot);
+                    }
+                }
+                continue;
+            }
+            if seen_slots.is_empty() {
+                seen_slots.extend(out.iter().copied());
+            }
             for &(slot, _) in entries {
                 if seen_slots.insert(slot) {
                     out.push(slot);
@@ -6770,6 +6906,8 @@ pub(crate) fn test_register_entry(address: u64, len: u64) -> TestEntryGuard {
         len,
         desc: [0; 14],
         footprints: OnceLock::new(),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        mip_footprint_fill: Mutex::new(()),
     });
     let hosted = Arc::new(Hosted::described(Default::default(), [0; 14], NEW));
     let serial = SERIAL.fetch_add(1, Relaxed);
@@ -6905,6 +7043,117 @@ mod tests {
         late
     }
 
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn cached_mip_rows_requires_matching_descriptor_and_valid_ordered_parts() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        if cfg!(target_pointer_width = "64") {
+            // Keep diagnostics-only cache metadata out of every Shape's inline layout.
+            assert!(std::mem::size_of::<super::Footprints>() <= 64);
+            assert!(std::mem::size_of::<super::Shape>() <= 320);
+        }
+
+        let key = [3, 0, 0, 0, 16, 0, 16, 0x2_0003, 28, 1, 0, 0, 0, 0];
+        let shape = super::make_shape(&key, 0, false).expect("a plain 2D array has a layout");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 2,
+            MipLevels: 3,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        assert!(super::ordinary_mip_rows(&desc, 6));
+        assert!(!super::ordinary_mip_rows(&desc, 65));
+        assert!(!super::ordinary_mip_rows(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_NV12, ..desc }, 6));
+        assert!(shape.cached_mip_footprint_rows(&desc).is_none());
+        let part = |mip, slice, offset, rows| crate::texture::Part {
+            mip,
+            slice,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    RowPitch: 256,
+                    ..Default::default()
+                },
+            },
+            rows,
+        };
+        assert!(shape.footprints.set(Some(super::Footprints {
+            parts: vec![part(1, 0, 0, 8), part(2, 0, 2048, 4), part(1, 1, 3072, 0), part(2, 1, 4096, 4)],
+            subresources: vec![1, 2, 4, 5],
+            total: 5120,
+            mip_rows: Some(Box::new((desc, vec![32, 16, 32, 257]))),
+        })).is_ok());
+        assert!(shape.cached_mip_footprint_rows(&D3D12_RESOURCE_DESC { Width: 32, ..desc }).is_none());
+        let lookup = shape.cached_mip_footprint_rows(&desc).unwrap();
+        let ordered = [1, 2].map(|sub| {
+            let (f, rows, row_bytes) = lookup(sub).unwrap();
+            (f.Offset, rows, row_bytes)
+        });
+        assert_eq!(ordered, [(0, 8, 32), (2048, 4, 16)]);
+        assert!(lookup(0).is_none());
+        assert!(lookup(4).is_none());
+        assert!(lookup(5).is_none());
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn cold_mip_handle_primes_once_and_reentrant_request_does_not_wait() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        // Isolated instance of the same handle-shape constructor used by
+        // handle_shape(), avoiding a mutation of the global test cache.
+        let key = [3, 0, 0, 0, 21, 0, 17, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let shape = super::make_shape(&key, 0, true).expect("a plain 2D handle has a layout");
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 21,
+            Height: 17,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        assert!(shape.cached_mip_footprint_rows(&d).is_none());
+        let fills = std::sync::atomic::AtomicU64::new(0);
+        let full = std::sync::atomic::AtomicU64::new(64);
+        assert!(!shape.prime_mip_footprints_by(&d, &full, || panic!("cap exceeded")));
+        let unsupported = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_NV12, ..d };
+        assert!(!shape.prime_mip_footprints_by(&unsupported, &fills, || panic!("unsupported descriptor built")));
+        assert!(shape.prime_mip_footprints_by(&d, &fills, || {
+            assert!(!shape.prime_mip_footprints_by(&d, &fills, || panic!("reentrant build")));
+            assert!(shape.cached_mip_footprint_rows(&d).is_none());
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: d.Format, Width: 21, Height: 17, Depth: 1, RowPitch: 256,
+                },
+            };
+            Some(super::Footprints {
+                parts: vec![crate::texture::Part { mip: 0, slice: 0, footprint, rows: 17 }],
+                subresources: vec![0],
+                total: 17 * 256,
+                mip_rows: Some(Box::new((d, vec![84]))),
+            })
+        }));
+        let (f, rows, row_bytes) = shape.cached_mip_footprint_rows(&d).unwrap()(0).unwrap();
+        assert_eq!((f.Offset, f.Footprint.RowPitch, rows, row_bytes), (0, 256, 17, 84));
+        assert!(!shape.prime_mip_footprints_by(&d, &fills, || panic!("warm descriptor rebuilt")));
+        assert_eq!(fills.load(Relaxed), 1);
+    }
+
     #[test]
     fn full_detile_pool_leaves_upload_for_take() {
         use crate::pieces::test_support::counted_resource;
@@ -6945,6 +7194,8 @@ mod tests {
         let part = crate::texture::Part { mip: 0, slice: 0, footprint, rows: 256 };
         assert!(shape.footprints.set(Some(super::Footprints {
             parts: vec![part], subresources: vec![0], total: source.len() as u64,
+            #[cfg(all(windows, feature = "diagnostics"))]
+            mip_rows: None,
         })).is_ok());
         let hosted = Hosted::with_test_texture(counted_resource().0, source.len() as u64);
         let late = Late::new(hosted.clone(), shape, template.address);
@@ -7639,6 +7890,55 @@ pub(crate) mod landing_tests {
         found
     }
 
+    #[test]
+    fn sending_a_repeated_texture_only_consumes_its_first_waiting_entry() {
+        let h = handle(0x61);
+        let original = Hosted::never_made();
+        let repeated = Hosted::never_made();
+        let middle = Hosted::never_made();
+        for texture in [&original, &repeated, &middle, &repeated] {
+            shows(h, texture);
+        }
+        handle_sent_batch(&[(h, &repeated)]);
+        assert!(original.left.load(Relaxed));
+        assert_eq!(repeated.entries.load(Relaxed), 2);
+        with_registry(|r| {
+            let tail = &r.waiting[&h];
+            assert_eq!(tail.len(), 2);
+            assert!(Arc::ptr_eq(&tail[0].hosted, &middle));
+            assert!(Arc::ptr_eq(&tail[1].hosted, &repeated));
+        });
+        handle_sent_batch(&[(h, &repeated)]);
+        assert!(middle.left.load(Relaxed));
+        assert_eq!(repeated.entries.load(Relaxed), 1);
+        assert!(!repeated.left.load(Relaxed));
+        with_registry(|r| assert!(!r.waiting.contains_key(&h)));
+        handle_released(h);
+        assert!(repeated.left.load(Relaxed));
+    }
+
+    /// cargo test -p larp-gpu --lib sent_prefix_cost -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "CPU microbenchmark"]
+    fn sent_prefix_cost() {
+        let h = handle(0x62);
+        let next = Hosted::never_made();
+        for depth in [1, 8, 64] {
+            let mut elapsed = std::time::Duration::ZERO;
+            for _ in 0..512 {
+                for _ in 0..depth {
+                    shows(h, &Hosted::never_made());
+                }
+                shows(h, &next);
+                let start = std::time::Instant::now();
+                handle_sent_batch(&[(h, &next)]);
+                elapsed += start.elapsed();
+                handle_released(h);
+            }
+            eprintln!("512 sends at depth {depth}: {elapsed:?}");
+        }
+    }
+
     /// A drain's handles told as one batch leave the registry as told one by
     /// one.
     #[test]
@@ -7833,6 +8133,45 @@ mod slots_showing_batch_tests {
     use std::collections::BTreeMap;
 
     use super::collect_slots_showing;
+
+    #[test]
+    fn crossing_the_scan_limit_keeps_earlier_slots_and_first_seen_order() {
+        let mut map = BTreeMap::new();
+        map.insert(1, (0..8).rev().map(|x| (x, ())).collect::<Vec<_>>());
+        map.insert(2, vec![(3, ()), (9, ()), (9, ()), (7, ())]);
+        map.insert(3, vec![(9, ()), (0, ()), (8, ())]);
+        for addresses in [&[1, 2, 1, 3][..], &[1, 2, 1, 4, 5, 6, 7, 8, 3]] {
+            assert_eq!(collect_slots_showing(addresses, &map), [7, 6, 5, 4, 3, 2, 1, 0, 9, 8]);
+        }
+        assert!(collect_slots_showing(&[1], &BTreeMap::<_, Vec<(_, ())>>::new()).is_empty());
+    }
+
+    /// cargo test --release -p larp-gpu --lib slots_showing_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn slots_showing_cost() {
+        use std::hint::black_box;
+
+        for (handles, fanout) in [(1, 1), (4, 2), (8, 1), (16, 2), (512, 2), (1, 1024)] {
+            let addresses = (0..handles).collect::<Vec<_>>();
+            let map = addresses
+                .iter()
+                .map(|&a| (a, (0..fanout).map(|i| (a * fanout + i, ())).collect()))
+                .collect();
+            let reps = 100_000 / (handles * fanout);
+            let mut samples = Vec::new();
+            for _ in 0..16 {
+                let start = std::time::Instant::now();
+                for _ in 0..reps {
+                    black_box(collect_slots_showing(black_box(&addresses), black_box(&map)));
+                }
+                samples.push(start.elapsed().as_nanos() / u128::from(reps));
+            }
+            samples.remove(0);
+            samples.sort_unstable();
+            eprintln!("{handles} x {fanout} ns min/median/max {} {} {}", samples[0], samples[7], samples[14]);
+        }
+    }
 
     #[test]
     fn collects_distinct_slots_across_addresses_and_skips_duplicates() {

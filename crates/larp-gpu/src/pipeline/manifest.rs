@@ -259,6 +259,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Diagnostics-only invariant checks, allocation tracking, and capture
     // output controls never alter PSO descriptions or shader translation.
     "LARP_DIAG_CHECKS",
+    "LARP_MIP_REUSE_FOOTPRINTS",
     "LARP_DUMP_TARGETS",
     "LARP_CAPTURE_FRAMES",
     "LARP_CAPTURE_FULL",
@@ -2022,6 +2023,7 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_FRAME_WAITABLE_TIMER"));
         assert!(!affects_blobs(OsStr::new("LARP_FRAME_WAITABLE_TIMER")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
+        assert!(!affects_blobs(OsStr::new("LARP_MIP_REUSE_FOOTPRINTS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DUMP_TARGETS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FRAMES"));
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FULL"));
