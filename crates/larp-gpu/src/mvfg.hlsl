@@ -10,6 +10,8 @@
 // 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
 // 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
 // 7 the title's interface put back over a frame generated from pictures without it (crate::mvfg::interface).
+// With LARP_MVFG_FEWER_PASSES, 9 in place of 4 (three levels a dispatch) and 10 in place of 5 and 6 (the resolve looks
+// for a hole's motion in the levels itself). 8 is not in this file (crate::mvfg::SCALE_DEPTH_SOURCE).
 
 cbuffer Constants : register(b0)
 {
@@ -19,7 +21,7 @@ cbuffer Constants : register(b0)
     float2 vscale;  // B's motion vectors to render pixels
     float2 vscaleA; // A's motion vectors in B's render-pixel grid
     float t;        // this generated frame's time, 0 (A) to 1 (B)
-    uint level;     // passes 4 and 5: the finer level of the two
+    uint level;     // passes 4 and 5: the finer level of the two; 9: the level it reads
     uint flags;
     float nearp;    // the near and far plane distances
     float farp;
@@ -179,6 +181,13 @@ void splat(float2 pos, uint key, float4 v)
     uint sw, sh, dw, dh;
     lvl[level].GetDimensions(sw, sh);
     lvl[level + 1].GetDimensions(dw, dh);
+    // Of level 0 only the part in use is this frame's: clear and scatter write no other, and a larger frame before
+    // may have left its motion there.
+    if (level == 0u)
+    {
+        sw = min(sw, rsz.x);
+        sh = min(sh, rsz.y);
+    }
     const int2 o = int2(id.xy);
     if (o.x >= int(dw) || o.y >= int(dh))
         return;
@@ -213,7 +222,59 @@ void splat(float2 pos, uint key, float4 v)
     if (p.w > 0.5)
         lvl[level][o] = float4(p.xyz, 1.0);
 }
-#elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
+#elif PASS == 9 // ---------------- pyramid down, three levels in one dispatch ----------------
+// One thread a cell of level + 3, which reads the 8x8 texels of `level` under it and writes the 16, 4 and 1 cells
+// above them. Each cell is chosen from its children as pass 4 chooses it, in the same order.
+void take(float4 v, inout float4 best, inout float bd)
+{
+    if (v.w > 0.5 && v.z < bd)
+    {
+        bd = v.z;
+        best = v;
+    }
+}
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    uint2 s0, s1, s2, s3;
+    lvl[level].GetDimensions(s0.x, s0.y);
+    lvl[level + 1].GetDimensions(s1.x, s1.y);
+    lvl[level + 2].GetDimensions(s2.x, s2.y);
+    lvl[level + 3].GetDimensions(s3.x, s3.y);
+    if (level == 0u) // the part in use, as in pass 4
+        s0 = min(s0, rsz);
+    if (any(id.xy >= s3))
+        return;
+    float4 best3 = float4(0.0, 0.0, 0.0, 0.0);
+    float bd3 = 1e30;
+    for (uint a = 0; a < 4; ++a)
+    {
+        const uint2 c2 = id.xy * 2 + uint2(a & 1, a >> 1);
+        if (any(c2 >= s2))
+            continue;
+        float4 best2 = float4(0.0, 0.0, 0.0, 0.0);
+        float bd2 = 1e30;
+        for (uint b = 0; b < 4; ++b)
+        {
+            const uint2 c1 = c2 * 2 + uint2(b & 1, b >> 1);
+            if (any(c1 >= s1))
+                continue;
+            float4 best1 = float4(0.0, 0.0, 0.0, 0.0);
+            float bd1 = 1e30;
+            for (uint j = 0; j < 4; ++j)
+            {
+                const uint2 c0 = c1 * 2 + uint2(j & 1, j >> 1);
+                if (all(c0 < s0))
+                    take(lvl[level][c0], best1, bd1);
+            }
+            lvl[level + 1][c1] = best1;
+            take(best1, best2, bd2);
+        }
+        lvl[level + 2][c2] = best2;
+        take(best2, best3, bd3);
+    }
+    lvl[level + 3][id.xy] = best3;
+}
+#elif PASS == 6 || PASS == 10 // ---------------- resolve: the generated frame at time t ----------------
 // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
 // for a linear HDR one), so every threshold means what it meant on the PS5.
 float3 pq_encode(float3 lin)
@@ -272,6 +333,12 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float2 scA = float2(osz) / float2(rszA);
     const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
     float4 v = lvl[0][r];
+#if PASS == 10
+    // the pyramid's fill: the finest level above that has motion here, which is what pass 5 copies down to level 0
+    [unroll] for (int l = 1; l <= 6; ++l)
+        if (v.w < 0.5)
+            v = lvl[l][r >> l];
+#endif
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
     // turning): B's own motion here
     if (v.w < 0.5)

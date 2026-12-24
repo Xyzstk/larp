@@ -46,6 +46,10 @@ pub(crate) const MOST: u32 = 5;
 /// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
 
+/// The levels one dispatch of [`DOWN3`] writes.
+const DOWN_STEP: usize = 3;
+const _: () = assert!(LEVELS.is_multiple_of(DOWN_STEP));
+
 /// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
 /// u9 (the output).
 const TABLE: u32 = 16;
@@ -270,7 +274,30 @@ const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
 const SCALE_DEPTH: usize = 8;
-const PASSES: usize = 9;
+const DOWN3: usize = 9;
+const RESOLVE_FILL: usize = 10;
+const PASSES: usize = 11;
+
+/// Whether a generated frame takes 6 dispatches instead of 16
+/// (`LARP_MVFG_FEWER_PASSES`): [`DOWN3`] builds three levels of the pyramid at
+/// once, and [`RESOLVE_FILL`] looks a hole's motion up in the levels, so the
+/// six passes that carry it down to the finest one are not needed. Off by
+/// default until its cost is measured on more than one card: the resolve then
+/// reads up to six more texels where nothing landed. Read once.
+fn fewer_passes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_MVFG_FEWER_PASSES"))
+}
+
+/// The passes of one generated frame, in order, each with its `level`.
+fn frame_passes(fewer: bool) -> impl Iterator<Item = (usize, usize)> {
+    let first = [(CLEAR, 0), (KEYS, 0), (SCATTER, 0)];
+    let step = if fewer { DOWN_STEP } else { 1 };
+    let down = (0..LEVELS).step_by(step).map(move |l| (if fewer { DOWN3 } else { DOWN }, l));
+    let up = (0..if fewer { 0 } else { LEVELS }).rev().map(|l| (UP, l));
+    let resolve = (if fewer { RESOLVE_FILL } else { RESOLVE }, 0);
+    first.into_iter().chain(down).chain(up).chain([resolve])
+}
 
 // DISPLAY_RESOLUTION_MV changes only the motion grid. MVFG loads depth and motion at the same
 // integer coordinates, so map depth to that grid once, before both generation and the history copy.
@@ -501,7 +528,9 @@ impl Shared {
         };
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
-        for pass in 0..PASSES {
+        // The last two are compiled only where they are used (the tests compare both ways).
+        let passes = if fewer_passes_on() || cfg!(test) { PASSES } else { DOWN3 };
+        for pass in 0..passes {
             let (source, signature) = if pass == SCALE_DEPTH {
                 (SCALE_DEPTH_SOURCE.to_owned(), &depth_root)
             } else {
@@ -520,7 +549,7 @@ impl Shared {
             .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
             pipelines.push(pso);
         }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {passes} passes compiled");
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -897,6 +926,8 @@ pub(crate) struct Context {
     level_size: Vec<[u32; 2]>,
     history: Mutex<History>,
     base_memory: u64,
+    /// [`fewer_passes_on`].
+    fewer: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the history is behind its lock.
@@ -1016,6 +1047,7 @@ impl Context {
                 bare: false,
             }),
             base_memory: memory,
+            fewer: fewer_passes_on(),
         })
     }
 
@@ -1207,20 +1239,21 @@ impl Context {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
-                    for l in 0..LEVELS {
+                    for (pass, l) in frame_passes(self.fewer) {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
+                        // A thread to each cell of the (coarsest) level written.
+                        let size = match pass {
+                            DOWN => self.level_size[l + 1],
+                            DOWN3 => self.level_size[l + DOWN_STEP],
+                            UP => self.level_size[l],
+                            RESOLVE | RESOLVE_FILL => f.size,
+                            _ => f.render,
+                        };
+                        dispatch(pass, table, &c, size);
                     }
-                    for l in (0..LEVELS).rev() {
-                        c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
-                    }
-                    c.level = 0;
+                } else {
+                    dispatch(RESOLVE, table, &c, f.size);
                 }
-                dispatch(RESOLVE, table, &c, f.size);
             }
             // This frame becomes the frame before.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
@@ -1364,4 +1397,403 @@ fn previous_motion_scale_is_converted_to_current_render_grid() {
         motion_scale_to_render_grid([1.25, 0.5], [1920, 1080], [1920, 1080]),
         [1.25, 0.5]
     );
+}
+
+#[cfg(test)]
+mod fewer_passes_tests {
+    use super::*;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::Interface;
+
+    #[test]
+    fn six_passes_build_every_level_the_sixteen_do() {
+        let old: Vec<_> = frame_passes(false).collect();
+        assert_eq!(old.len(), 16);
+        assert_eq!(old[3..9], [0, 1, 2, 3, 4, 5].map(|l| (DOWN, l)));
+        assert_eq!(old[9..15], [5, 4, 3, 2, 1, 0].map(|l| (UP, l)));
+        assert_eq!(old[15], (RESOLVE, 0));
+        let new: Vec<_> = frame_passes(true).collect();
+        assert_eq!(new, [(CLEAR, 0), (KEYS, 0), (SCATTER, 0), (DOWN3, 0), (DOWN3, 3), (RESOLVE_FILL, 0)]);
+    }
+
+    /// Whether the compiler knows arrays of textures, which every pass declares (`lvl`). Wine's own
+    /// (vkd3d-shader) answers E_NOTIMPL to the declaration, whatever else the source says.
+    fn compiler_knows_texture_arrays() -> bool {
+        use windows::Win32::Foundation::E_NOTIMPL;
+        const ARRAY: &str = "RWTexture2D<float4> l[2] : register(u0); cbuffer C : register(b0) { uint n; };
+            [numthreads(1, 1, 1)] void main() { l[n][uint2(0, 0)] = 0.0; }";
+        match crate::host::compile(ARRAY, windows::core::s!("main"), windows::core::s!("cs_5_1")) {
+            Ok(_) => true,
+            Err(e) if crate::host::on_wine() && e.code() == E_NOTIMPL => false,
+            Err(e) => panic!("an array of textures: {e}"),
+        }
+    }
+
+    #[test]
+    fn the_changed_passes_compile() {
+        if !compiler_knows_texture_arrays() {
+            eprintln!("not compiled: Wine's compiler has no arrays of textures");
+            return;
+        }
+        for pass in [DOWN, RESOLVE, DOWN3, RESOLVE_FILL] {
+            let source = format!("#define PASS {pass}\n{SOURCE}");
+            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("pass {pass}: {e}"));
+            assert!(!code.is_empty());
+        }
+    }
+
+    /// Runs what `record` puts on a direct list and waits for it.
+    fn run(device: &ID3D12Device, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+        let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        // SAFETY: the queue, list and allocator live until the fence is reached; `record`'s resources outlive the call.
+        unsafe {
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
+            record(&list);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, 30_000);
+            windows::Win32::Foundation::CloseHandle(event).unwrap();
+            assert_eq!(fence.GetCompletedValue(), 1, "the card finished the list");
+            device.GetDeviceRemovedReason().unwrap();
+        }
+    }
+
+    /// A buffer the processor reads or writes, and the place of a texture in it.
+    fn staging(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: [u32; 2], format: DXGI_FORMAT, bytes: u32) -> (ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+        let row = (size[0] * bytes).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(row) * u64::from(size[1]),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let state = if kind == D3D12_HEAP_TYPE_UPLOAD { D3D12_RESOURCE_STATE_GENERIC_READ } else { D3D12_RESOURCE_STATE_COPY_DEST };
+        let mut made: Option<ID3D12Resource> = None;
+        let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+        // SAFETY: plain creation of a buffer.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.unwrap();
+        let place = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: size[0], Height: size[1], Depth: 1, RowPitch: row },
+        };
+        (made.unwrap(), place)
+    }
+
+    /// Copies between a texture's only level and its place in a buffer.
+    fn copy(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, buffer: &ID3D12Resource, place: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, up: bool) {
+        let mut in_texture = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let mut in_buffer = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: place },
+        };
+        let (to, from) = if up { (&in_texture, &in_buffer) } else { (&in_buffer, &in_texture) };
+        // SAFETY: an open list and live resources, kept by the caller until it has run; our references are dropped once.
+        unsafe {
+            list.CopyTextureRegion(to, 0, 0, 0, from, None);
+            std::mem::ManuallyDrop::drop(&mut in_texture.pResource);
+            std::mem::ManuallyDrop::drop(&mut in_buffer.pResource);
+        }
+    }
+
+    fn texture<const N: usize>(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, texel: impl Fn(u32, u32) -> [u8; N]) -> ID3D12Resource {
+        assert!(matches!(N, 4 | 8));
+        let made = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST, "a test input").unwrap();
+        let (buffer, place) = staging(device, D3D12_HEAP_TYPE_UPLOAD, size, format, N as u32);
+        let mut at = std::ptr::null_mut();
+        // SAFETY: the mapping covers every row written.
+        unsafe {
+            buffer.Map(0, None, Some(&mut at)).unwrap();
+            for y in 0..size[1] {
+                for x in 0..size[0] {
+                    let offset = (y * place.Footprint.RowPitch + x * N as u32) as usize;
+                    at.cast::<u8>().add(offset).cast::<[u8; N]>().write(texel(x, y));
+                }
+            }
+            buffer.Unmap(0, None);
+        }
+        run(device, |list| {
+            copy(list, &made, &buffer, place, true);
+            // SAFETY: an open list and a live texture.
+            unsafe { list.ResourceBarrier(&[transition(&made, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST)]) };
+        });
+        made
+    }
+
+    fn read_texels<const N: usize>(device: &ID3D12Device, from: &ID3D12Resource, rest: D3D12_RESOURCE_STATES, size: [u32; 2], format: DXGI_FORMAT) -> Vec<[u8; N]> {
+        assert!(matches!(N, 4 | 8));
+        let (buffer, place) = staging(device, D3D12_HEAP_TYPE_READBACK, size, format, N as u32);
+        run(device, |list| {
+            // SAFETY: an open list and a live texture, left as it was.
+            unsafe { list.ResourceBarrier(&[transition(from, rest, D3D12_RESOURCE_STATE_COPY_SOURCE)]) };
+            copy(list, from, &buffer, place, false);
+            // SAFETY: as above.
+            unsafe { list.ResourceBarrier(&[transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, rest)]) };
+        });
+        let mut at = std::ptr::null_mut();
+        // SAFETY: the copy has finished, and the mapping covers every row read.
+        unsafe {
+            buffer.Map(0, None, Some(&mut at)).unwrap();
+            let texel = |x, y| at.cast::<u8>().add((y * place.Footprint.RowPitch + x * N as u32) as usize).cast::<[u8; N]>().read();
+            let texels = (0..size[1]).flat_map(|y| (0..size[0]).map(move |x| (x, y))).map(|(x, y)| texel(x, y)).collect();
+            buffer.Unmap(0, None);
+            texels
+        }
+    }
+
+    fn read(device: &ID3D12Device, from: &ID3D12Resource, rest: D3D12_RESOURCE_STATES, size: [u32; 2]) -> Vec<[u8; 4]> {
+        read_texels(device, from, rest, size, DXGI_FORMAT_R8G8B8A8_UNORM)
+    }
+
+    /// The ordinary sixteen-pass path must not use motion outside the
+    /// active render rectangle after a shrink, regardless of its history.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_shrunk_render_ignores_poisoned_level_zero_tail() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("SKIPPED: no D3D12 host");
+            return;
+        };
+        let device = &host.device;
+        const LARGEST: [u32; 2] = [203, 137];
+        const SMALL: [u32; 2] = [119, 89];
+        const SIZE: [u32; 2] = [301, 203];
+        const COLOR: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+        const MOTION: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const UAV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let depth = texture(device, LARGEST, DXGI_FORMAT_R32_FLOAT, |_, _| 0.02f32.to_le_bytes());
+        // All vectors move left by 16 render pixels (taking the host's
+        // optional flip into account). At t=1/2, the right-hand gap of SMALL
+        // contains (118,40), sharing a level-1 cell with inactive (119,40).
+        // The interior at (32,40) has valid motion.
+        let snorm = if switches() & 256 == 0 { -8192i16 } else { 8192i16 };
+        let [lo, hi] = snorm.to_le_bytes();
+        let vectors = texture(device, LARGEST, DXGI_FORMAT_R16G16_SNORM, |_, _| [lo, hi, 0, 0]);
+        let picture_a = texture(device, SIZE, COLOR, |x, y| [x as u8, y as u8, 41, 255]);
+        let picture_b = texture(device, SIZE, COLOR, |x, y| [(x + 23) as u8, y as u8, 97, 255]);
+        // Valid, very far motion pointing the other way (half: 32,16,0,1).
+        // The unbounded PASS 4 would prefer it to active motion of depth 0.02.
+        let poison = [0x00, 0x50, 0x00, 0x4c, 0x00, 0x00, 0x00, 0x3c];
+        let pictures = [[0; 8], poison].map(|tail| {
+            let mut context = Context::make(SIZE, COLOR, LARGEST).unwrap();
+            context.fewer = false;
+            let outputs = [make_resource(
+                &texture_desc(SIZE, COLOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                UAV,
+                "a test output",
+            ).unwrap()];
+            let generate = |render, picture: &ID3D12Resource| {
+                let frame = Frame {
+                    depth: &depth,
+                    vectors: &vectors,
+                    picture,
+                    outputs: &outputs,
+                    size: SIZE,
+                    format: COLOR,
+                    render,
+                    depth_size: render,
+                    vectors_scale: [64.0, 64.0],
+                    planes: [0.1, 10_000.0],
+                    depth_inverted: true,
+                    reset: false,
+                    bare: false,
+                };
+                run(device, |list| assert!(context.generate(list, &frame).unwrap().is_none()));
+            };
+            generate(LARGEST, &picture_a);
+            let seed = texture(device, LARGEST, MOTION, |x, y| {
+                if x < SMALL[0] && y < SMALL[1] { [0; 8] } else { tail }
+            });
+            run(device, |list| {
+                let level = &context.levels[0];
+                // SAFETY: matching whole texture descriptors; seed and level
+                // are held until run waits for the recorded copy to finish.
+                unsafe {
+                    list.ResourceBarrier(&[
+                        transition(&seed, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(level, UAV, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    list.CopyResource(level, &seed);
+                    list.ResourceBarrier(&[
+                        transition(level, D3D12_RESOURCE_STATE_COPY_DEST, UAV),
+                        transition(&seed, D3D12_RESOURCE_STATE_COPY_SOURCE, HISTORY_REST),
+                    ]);
+                }
+            });
+            generate(SMALL, &picture_b);
+            let filled = read_texels::<8>(device, &context.levels[0], UAV, LARGEST, MOTION);
+            let sample = |x: u32, y: u32| filled[(y * LARGEST[0] + x) as usize];
+            let interior = sample(32, 40);
+            assert_eq!(interior[..2], [0, 0xcc], "active motion is -16 in half precision");
+            assert_eq!(interior[6..], [0, 0x3c], "active motion is valid");
+            assert_eq!(sample(118, 40), interior, "the rightmost hole must take active motion; tail={tail:x?}");
+            read(device, &outputs[0], UAV, SIZE)
+        });
+        assert_eq!(pictures[0], pictures[1], "inactive tail must not change generated pixels");
+        eprintln!("MVFG_POISONED_TAIL_VALIDATED");
+    }
+
+    /// A box near the camera moves over a far ground that moves the other way, so gaps open on every side: both ways
+    /// give the same bytes, also after the render size went down.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn six_passes_give_the_picture_of_the_sixteen() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("SKIPPED: no D3D12 host");
+            return;
+        };
+        let device = &host.device;
+        const SIZE: [u32; 2] = [301, 203];
+        const LARGEST: [u32; 2] = [203, 137];
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let output = || {
+            let desc = texture_desc(SIZE, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            make_resource(&desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "a test output").unwrap()
+        };
+        let ways = [false, true].map(|fewer| {
+            let mut context = Context::make(SIZE, format, LARGEST).unwrap();
+            context.fewer = fewer;
+            (context, [output(), output(), output()])
+        });
+        let mut mixed = 0;
+        // (the render size, where the box is)
+        for (n, (render, left)) in [(LARGEST, 20u32), (LARGEST, 48), ([120, 90], 40), ([120, 90], 62)].into_iter().enumerate() {
+            let inside = |x: u32, y: u32| (left..left + 40).contains(&x) && (25..70).contains(&y);
+            let depth = texture(device, LARGEST, DXGI_FORMAT_R32_FLOAT, |x, y| {
+                (if inside(x, y) { 0.02f32 } else { 0.0005 + 0.00001 * (y % 7) as f32 }).to_le_bytes()
+            });
+            let vectors = texture(device, LARGEST, DXGI_FORMAT_R16G16_SNORM, |x, y| {
+                // Scaled by 64 below.
+                let m: [f32; 2] = if inside(x, y) { [-28.0, 3.0] } else { [17.0, -9.0] };
+                let [a, b] = m.map(|m| ((m / 64.0 * 32767.0) as i16).to_le_bytes());
+                [a[0], a[1], b[0], b[1]]
+            });
+            let picture = texture(device, SIZE, format, |x, y| {
+                let k = (x / 5 * 37 + y / 4 * 91 + n as u32 * 53) as u8;
+                [k, k.wrapping_mul(3), (x + y) as u8, 255]
+            });
+            let shown = ways.each_ref().map(|(context, outputs)| {
+                let frame = Frame {
+                    depth: &depth,
+                    vectors: &vectors,
+                    picture: &picture,
+                    outputs,
+                    size: SIZE,
+                    format,
+                    render,
+                    depth_size: render,
+                    vectors_scale: [64.0, 64.0],
+                    planes: [0.1, 10_000.0],
+                    depth_inverted: true,
+                    reset: false,
+                    bare: false,
+                };
+                run(device, |list| assert!(context.generate(list, &frame).unwrap().is_none() || n == 0));
+                outputs.each_ref().map(|o| read(device, o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, SIZE))
+            });
+            for (k, (old, new)) in shown[0].iter().zip(&shown[1]).enumerate() {
+                let differ = old.iter().zip(new).filter(|(a, b)| a != b).count();
+                assert_eq!(differ, 0, "frame {n}, generated {k}: {differ} of {} pixels differ", old.len());
+            }
+            // Not only the title's own picture shown twice.
+            let own = read(device, &picture, HISTORY_REST, SIZE);
+            mixed += usize::from(n > 0 && shown[0][1] != own);
+        }
+        assert_eq!(mixed, 3, "the later frames were generated");
+    }
+
+    /// A larger frame leaves its motion in level 0 past the part a smaller one uses. Two runs that differ only in
+    /// that larger frame's motion give the same bytes once the frame before is the same again. Everything moves up,
+    /// so the lowest rows are a gap whose coarser cells reach into what was left there. The coarser levels are
+    /// compared too: in a gap the resolve can put the title's own motion over the pyramid's, and the picture then
+    /// does not tell what the pyramid took.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_larger_frames_motion_does_not_show_in_a_smaller_one() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("SKIPPED: no D3D12 host");
+            return;
+        };
+        let device = &host.device;
+        const SIZE: [u32; 2] = [301, 203];
+        const LARGEST: [u32; 2] = [203, 137];
+        const SMALLER: [u32; 2] = [120, 90];
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let depth = texture(device, LARGEST, DXGI_FORMAT_R32_FLOAT, |_, _| 0.0005f32.to_le_bytes());
+        // Scaled by 64 below.
+        let moving = |m: [f32; 2]| {
+            let [a, b] = m.map(|m| ((m / 64.0 * 32767.0) as i16).to_le_bytes());
+            texture(device, LARGEST, DXGI_FORMAT_R16G16_SNORM, |_, _| [a[0], a[1], b[0], b[1]])
+        };
+        let up = moving([0.0, -20.0]);
+        let pictures = [0u32, 1, 2].map(|n| {
+            texture(device, SIZE, format, |x, y| {
+                let k = (x / 5 * 37 + y / 4 * 91 + n * 53) as u8;
+                [k, k.wrapping_mul(3), (x + y) as u8, 255]
+            })
+        });
+        let own = read(device, &pictures[2], HISTORY_REST, SIZE);
+        for fewer in [false, true] {
+            let shown = [[24.0, 10.0], [-24.0, -10.0]].map(|left_behind| {
+                let mut context = Context::make(SIZE, format, LARGEST).unwrap();
+                context.fewer = fewer;
+                let output = {
+                    let desc = texture_desc(SIZE, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                    [make_resource(&desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "a test output").unwrap()]
+                };
+                let larger = moving(left_behind);
+                // Generation begins with the second frame, so the larger size goes twice.
+                for (vectors, picture, render) in
+                    [(&larger, 0, LARGEST), (&larger, 1, LARGEST), (&up, 0, SMALLER), (&up, 1, SMALLER), (&up, 2, SMALLER)]
+                {
+                    let frame = Frame {
+                        depth: &depth,
+                        vectors,
+                        picture: &pictures[picture],
+                        outputs: &output,
+                        size: SIZE,
+                        format,
+                        render,
+                        depth_size: render,
+                        vectors_scale: [64.0, 64.0],
+                        planes: [0.1, 10_000.0],
+                        depth_inverted: true,
+                        reset: false,
+                        bare: false,
+                    };
+                    run(device, |list| drop(context.generate(list, &frame).unwrap()));
+                }
+                let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                let motion = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                let coarser: Vec<Vec<[u8; 8]>> = (1..=LEVELS)
+                    .map(|l| read_texels(device, &context.levels[l], uav, context.level_size[l], motion))
+                    .collect();
+                (read(device, &output[0], uav, SIZE), coarser)
+            });
+            let [(shown_a, coarser_a), (shown_b, coarser_b)] = &shown;
+            for (l, (a, b)) in (1..).zip(coarser_a.iter().zip(coarser_b)) {
+                let differ = a.iter().zip(b).filter(|(a, b)| a != b).count();
+                assert_eq!(differ, 0, "fewer passes {fewer}, level {l}: {differ} of {} cells differ", a.len());
+            }
+            let differ = shown_a.iter().zip(shown_b).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "fewer passes {fewer}: {differ} of {} pixels differ", own.len());
+            assert_ne!(*shown_a, own, "the frame was generated");
+        }
+    }
 }
