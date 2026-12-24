@@ -805,12 +805,57 @@ pub fn texture_drop() -> u32 {
 /// stepped by the frame ([`pressure_tick`]), not here: the title chooses
 /// bands only when it looks at a texture again, which may be seldom.
 pub fn band_drop(band: u32) -> u32 {
-    BAND_CALLS.fetch_add(1, Relaxed);
+    count_band();
     texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
 }
 
-/// Bands chosen since the start, for the pressure's periodic line.
+/// Bands chosen since the start, for the pressure's periodic line: less
+/// those the threads that chose them have yet to add ([`BAND_BATCH`]).
 static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// How many bands a thread counts by itself before it adds them to
+/// [`BAND_CALLS`]. A band is chosen for every streamed texture the title
+/// looks at, on whichever of its threads does the looking, and only the
+/// periodic line reads the count: written at every choice, its cache line
+/// went from core to core for a number nobody waited for.
+const BAND_BATCH: u32 = 64;
+
+/// A thread's bands not yet in [`BAND_CALLS`], fewer than [`BAND_BATCH`]:
+/// added when the thread ends.
+struct OwnBands(std::cell::Cell<u32>);
+
+impl Drop for OwnBands {
+    fn drop(&mut self) {
+        BAND_CALLS.fetch_add(u64::from(self.0.get()), Relaxed);
+    }
+}
+
+thread_local! {
+    static OWN_BANDS: OwnBands = const { OwnBands(std::cell::Cell::new(0)) };
+}
+
+/// One more band chosen on a thread that has `own` not yet added, added by
+/// the `batch`: what the thread keeps, and what it adds to the shared count
+/// now.
+fn band_counted(own: u32, batch: u32) -> (u32, u32) {
+    let own = own.saturating_add(1);
+    if own >= batch { (0, own) } else { (own, 0) }
+}
+
+/// Counts a band chosen on this thread.
+fn count_band() {
+    let add = OWN_BANDS.try_with(|bands| {
+        let (own, add) = band_counted(bands.0.get(), BAND_BATCH);
+        bands.0.set(own);
+        add
+    });
+    // (A thread that is ending has added its own already: this one goes
+    // straight to the shared count.)
+    let add = add.unwrap_or(1);
+    if add > 0 {
+        BAND_CALLS.fetch_add(u64::from(add), Relaxed);
+    }
+}
 
 /// The levels the streaming pressure `level` takes off a texture in `band`:
 /// the farthest bands first, the nearest last, so what is in front of the
@@ -3318,6 +3363,33 @@ mod tests {
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
+    }
+
+    /// 200 bands chosen on one thread, added by 64: none is counted twice
+    /// or lost, and the shared count is written three times, not 200.
+    #[test]
+    fn a_threads_bands_reach_the_shared_count_a_batch_at_a_time() {
+        let (mut own, mut shared, mut writes) = (0, 0u64, 0);
+        for chosen in 1..=200u64 {
+            let (kept, add) = band_counted(own, 64);
+            own = kept;
+            shared += u64::from(add);
+            writes += u32::from(add > 0);
+            assert_eq!(shared + u64::from(own), chosen);
+        }
+        assert_eq!((shared, own, writes), (192, 8, 3));
+    }
+
+    /// The bands a thread kept to itself are in the count once it has
+    /// ended. (The count only rises, and other tests may choose bands
+    /// meanwhile: at least this thread's five.)
+    #[test]
+    fn the_bands_a_thread_kept_are_counted_when_it_ends() {
+        let before = BAND_CALLS.load(Relaxed);
+        let chosen = std::thread::spawn(|| (0..5).map(|_| band_drop(3)).count()).join().expect("the thread ends");
+        assert_eq!(chosen, 5);
+        let counted = BAND_CALLS.load(Relaxed) - before;
+        assert!(counted >= 5, "{counted} of the thread's 5 bands were counted");
     }
 
     #[test]
