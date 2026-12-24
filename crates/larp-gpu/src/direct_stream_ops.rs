@@ -508,6 +508,10 @@ impl ComputeCopyEngine {
 }
 
 #[cfg(test)]
+#[path = "direct_stream_ops_bench.rs"]
+mod bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

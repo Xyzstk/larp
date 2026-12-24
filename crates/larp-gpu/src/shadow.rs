@@ -4072,6 +4072,30 @@ impl Shadow {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_owned_uav_buffer(
+        host: &crate::host::Host,
+        start: u64,
+        len: u64,
+    ) -> Option<Arc<Shadow>> {
+        if len == 0 || len % (1 << 16) != 0 || start.checked_add(len).is_none() {
+            return None;
+        }
+        let size = len;
+        let buffer = host.uav_buffer(crate::hostmem::Pool::Bind, size)?;
+        // SAFETY: the live committed buffer remains owned by the shadow.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        if gpu == 0 || gpu.checked_add(len).is_none() {
+            return None;
+        }
+        let mut shadow = Self::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.owned = true;
+        OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        Some(Arc::new(shadow))
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_fed(bytes: &'static [u8]) -> Arc<Shadow> {
         Arc::new(Self::fed_copy(bytes.as_ptr() as u64, bytes.len() as u64).unwrap())
     }
