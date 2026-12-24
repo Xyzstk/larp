@@ -13,7 +13,7 @@ pub(crate) const FIGURES: f32 = 1.18;
 pub(crate) struct Canvas {
     pub w: u32,
     pub h: u32,
-    pub px: Vec<u8>,
+    pub px: Vec<[u8; 4]>,
     /// The face of the texts from here on.
     pub face: Face,
     /// The layout's scale (pixels a reference unit): figures up to 21 units are drawn larger.
@@ -39,6 +39,13 @@ impl Face {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TextStyle {
+    face: Face,
+    size: u32,
+    weight: i32,
+}
+
 /// Horizontal placement of a text.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Align {
@@ -50,9 +57,38 @@ impl Canvas {
         Canvas {
             w,
             h,
-            px: vec![0; (w * h * 4) as usize],
+            px: vec![[0; 4]; (w as usize) * (h as usize)],
             face: Face::Plain,
             k: 1.0,
+        }
+    }
+
+    /// Keep the leftmost `width` pixels of every row, compacting the picture in place.
+    pub fn crop_width(&mut self, width: u32) {
+        let width = width.min(self.w);
+        if width == self.w {
+            return;
+        }
+        let old_width = self.w as usize;
+        let new_width = width as usize;
+        for row in 0..self.h as usize {
+            let from = row * old_width;
+            let to = row * new_width;
+            self.px.copy_within(from..from + new_width, to);
+        }
+        self.px.truncate(new_width * self.h as usize);
+        self.w = width;
+    }
+
+    /// Hand off the cropped pixels without carrying an oversized scratch
+    /// allocation into the encoded/pending overlay picture. Most modest
+    /// crops retain their buffer; unusually wide scratch images give back
+    /// excess capacity (which may require a reallocation).
+    pub(super) fn into_pixels(self) -> Vec<[u8; 4]> {
+        if self.px.capacity() > self.px.len().saturating_mul(2) {
+            self.px.into_boxed_slice().into_vec()
+        } else {
+            self.px
         }
     }
 
@@ -62,9 +98,9 @@ impl Canvas {
             return;
         }
         let a = alpha.min(1.0);
-        let i = ((y as u32 * self.w + x as u32) * 4) as usize;
+        let i = y as usize * self.w as usize + x as usize;
         let keep = 1.0 - a;
-        let p = &mut self.px[i..i + 4];
+        let p = &mut self.px[i];
         p[0] = (f32::from(r) * a + f32::from(p[0]) * keep).round() as u8;
         p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
         p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
@@ -187,7 +223,11 @@ struct Gdi {
     face: Face,
     found: std::collections::HashMap<Face, bool>,
     /// Texts drawn before (labels repeat every picture; numbers often do).
-    cache: std::collections::HashMap<(Face, u32, i32, String), std::rc::Rc<(u32, u32, Vec<u8>)>>,
+    cache: std::collections::HashMap<
+        TextStyle,
+        std::collections::HashMap<String, std::rc::Rc<(u32, u32, Vec<u8>)>>,
+    >,
+    cache_len: usize,
 }
 
 impl Drop for Gdi {
@@ -235,6 +275,7 @@ impl Gdi {
                 face: Face::Plain,
                 found: std::collections::HashMap::new(),
                 cache: std::collections::HashMap::new(),
+                cache_len: 0,
             }
         }
     }
@@ -334,20 +375,25 @@ impl Gdi {
         weight: i32,
         text: &str,
     ) -> Option<std::rc::Rc<(u32, u32, Vec<u8>)>> {
-        let key = (
-            self.face,
-            (size * 4.0).round() as u32,
+        let style = TextStyle {
+            face: self.face,
+            size: (size * 4.0).round() as u32,
             weight,
-            text.to_owned(),
-        );
-        if let Some(found) = self.cache.get(&key) {
+        };
+        // Borrow str from String keys so repeated labels do not allocate on cache hits.
+        if let Some(found) = self.cache.get(&style).and_then(|texts| texts.get(text)) {
             return Some(found.clone());
         }
-        if self.cache.len() > 2000 {
+        if self.cache_len > 2000 {
             self.cache.clear();
+            self.cache_len = 0;
         }
         let made = std::rc::Rc::new(self.draw(size, weight, text)?);
-        self.cache.insert(key, made.clone());
+        self.cache
+            .entry(style)
+            .or_default()
+            .insert(text.to_owned(), made.clone());
+        self.cache_len += 1;
         Some(made)
     }
 
@@ -407,5 +453,68 @@ impl Gdi {
                 .collect();
             Some((w, h, mask))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_width_compacts_rows_without_changing_pixels() {
+        let mut canvas = Canvas::new(4, 3);
+        for (i, pixel) in canvas.px.iter_mut().enumerate() {
+            *pixel = [i as u8; 4];
+        }
+
+        canvas.crop_width(2);
+
+        assert_eq!(canvas.w, 2);
+        assert_eq!(canvas.h, 3);
+        assert_eq!(
+            canvas.px,
+            vec![[0; 4], [1; 4], [4; 4], [5; 4], [8; 4], [9; 4]]
+        );
+    }
+
+    #[test]
+    fn exporting_a_narrow_crop_does_not_retain_the_wide_scratch_capacity() {
+        let mut canvas = Canvas::new(128, 3);
+        for (i, pixel) in canvas.px.iter_mut().enumerate() {
+            *pixel = [i as u8; 4];
+        }
+        let expected = (0..3)
+            .flat_map(|row| (0..4).map(move |x| [(row * 128 + x) as u8; 4]))
+            .collect::<Vec<_>>();
+        canvas.crop_width(4);
+        assert!(canvas.px.capacity() > 2 * canvas.px.len());
+        let exported = canvas.into_pixels();
+        assert_eq!(exported, expected);
+        assert!(exported.capacity() <= exported.len() * 2);
+    }
+
+    #[test]
+    fn exporting_a_modest_crop_keeps_the_allocation() {
+        let mut canvas = Canvas::new(4, 3);
+        canvas.crop_width(3);
+        let before = canvas.px.as_ptr();
+        let exported = canvas.into_pixels();
+        assert_eq!(exported.len(), 9);
+        assert_eq!(exported.as_ptr(), before);
+    }
+
+    #[test]
+    fn cached_text_hit_reuses_the_glyph_without_growing_cache() {
+        let mut gdi = Gdi::new();
+        let first = gdi
+            .cached(18.0, 400, "FPS")
+            .expect("GDI should rasterize the label");
+        let entries = gdi.cache_len;
+        let second = gdi
+            .cached(18.0, 400, "FPS")
+            .expect("cached label should remain available");
+
+        assert_eq!(gdi.cache_len, entries);
+        assert!(std::rc::Rc::ptr_eq(&first, &second));
     }
 }
