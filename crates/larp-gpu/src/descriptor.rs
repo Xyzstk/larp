@@ -1946,8 +1946,10 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
-/// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+/// the asker is told that it does not have them all, and looks at every slot
+/// of the heap (`crate::draw`: 0.1 s at best). 16 bytes an entry, so 4 MiB
+/// when full; it grows only as far as releases come.
+const ENDED_LOG: usize = 1 << 18;
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -1961,11 +1963,26 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|e| e.0 > after + 1) {
-        return None;
+    ended_from(&ENDED.lock().unwrap_or_else(|e| e.into_inner()), after, upto)
+}
+
+/// [`ended_in`] of `log`, the last ended entry first. The log's counts follow
+/// one another without a gap, so the asked ones are found by their place: a
+/// release waits for this lock, and the log may be long.
+fn ended_from(log: &std::collections::VecDeque<(u64, u32)>, after: u64, upto: u64) -> Option<Vec<u32>> {
+    let first = log.front()?.0;
+    let start = usize::try_from((after + 1).checked_sub(first)?).ok()?.min(log.len());
+    let end = usize::try_from(upto + 1 - first).ok()?.clamp(start, log.len());
+    Some(log.range(start..end).rev().map(|e| e.1).collect())
+}
+
+/// Notes in `log` that the view of entry `i` was the `count`th to end; past
+/// `keep` entries the oldest goes.
+fn log_ended(log: &mut std::collections::VecDeque<(u64, u32)>, keep: usize, count: u64, i: u32) {
+    if log.len() == keep {
+        log.pop_front();
     }
-    Some(log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect())
+    log.push_back((count, i));
 }
 
 /// The table entry named by the same record snapshot as the view. A view
@@ -2001,11 +2018,9 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
         // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        let count = ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        log_ended(&mut ended, ENDED_LOG, count, i);
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         if stage::forgot(i, generation) {
@@ -2740,7 +2755,37 @@ mod upkeep_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{SHAPES, View, Views, due, fill_text, normalize_placed_desc, shape_of};
+    use super::{
+        ENDED_LOG, SHAPES, View, Views, due, ended_from, fill_text, log_ended, normalize_placed_desc, shape_of,
+    };
+
+    /// The releases of one heavy frame are all in the log (it kept 16,384,
+    /// and more meant a pass over every slot), each asked window gives exactly
+    /// its own, and one the log lost a part of gives none.
+    #[test]
+    fn the_log_of_ended_views_keeps_a_heavy_frame_and_says_when_it_does_not() {
+        let mut log = std::collections::VecDeque::new();
+        assert_eq!(ended_from(&log, 0, 1), None, "nothing kept");
+        let burst = 3 * 16_384u64;
+        assert!(burst as usize <= ENDED_LOG);
+        for count in 1..=burst {
+            log_ended(&mut log, ENDED_LOG, count, count as u32 * 2);
+        }
+        let all = ended_from(&log, 0, burst).expect("all of them");
+        assert_eq!((all.len() as u64, all[0], all[all.len() - 1]), (burst, burst as u32 * 2, 2));
+        assert_eq!(ended_from(&log, 10, 13), Some(vec![26, 24, 22]));
+        assert_eq!(ended_from(&log, burst - 1, burst + 5), Some(vec![burst as u32 * 2]));
+        assert_eq!(ended_from(&log, burst, burst + 5), Some(vec![]));
+
+        let mut short = std::collections::VecDeque::new();
+        for count in 1..=10 {
+            log_ended(&mut short, 4, count, count as u32);
+        }
+        assert_eq!(short.len(), 4);
+        assert_eq!(ended_from(&short, 6, 10), Some(vec![10, 9, 8, 7]));
+        assert_eq!(ended_from(&short, 5, 10), None, "the sixth is gone");
+        assert_eq!(ended_from(&short, 2, 4), None, "all of them are");
+    }
 
     fn views() -> Views {
         Views {
