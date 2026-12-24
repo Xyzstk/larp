@@ -405,6 +405,8 @@
     "look.start.fg_backend.label": "Вывод кадров DLSS FG",
     "look.start.fixed": "Задано при запуске: измените в Settings лаунчера или в options.ini.",
     "look.start.fixed_by": "Задано через {0}: выбор в меню не используется.",
+    "look.start.game_language.about": "Язык текстов и субтитров самой игры. «Авто» берёт региональный формат из Windows. Применяется при следующем запуске.",
+    "look.start.game_language.label": "Язык игры",
     "look.start.graphics_preset.about": "Включает режим «Ультрапроизводительность» и снижает детализацию текстур на два уровня. Разрешение, генерация кадров и лимиты памяти сохраняются. Настройки можно вернуть.",
     "look.start.graphics_preset.label": "Режим производительности",
     "look.start.haptics_gain.about": "Уровень тактильной отдачи DualSense по USB в децибелах. По умолчанию +8 дБ. Применяется сразу.",

@@ -411,6 +411,8 @@
         "look.start.fg_backend.label": "Takt der Bildgenerierung",
         "look.start.fixed": "Beim Start gesetzt: im Launcher unter Settings oder in options.ini ändern.",
         "look.start.fixed_by": "Durch {0} festgelegt: die Wahl im Menü wird nicht verwendet.",
+        "look.start.game_language.about": "Sprache der Texte und Untertitel des Spiels. Auto folgt dem regionalen Format in Windows. Gilt ab dem nächsten Start.",
+        "look.start.game_language.label": "Spielsprache",
         "look.start.graphics_preset.about": "Wendet ein umkehrbares Grafikprofil an: Upscaling-Modus Ultra Performance und Texturdetails zwei Stufen niedriger. Auflösung, Frame Generation, Speicherbudgets und andere Einstellungen bleiben unverändert. A wendet an oder stellt die vorherigen Werte wieder her.",
         "look.start.graphics_preset.label": "Leistungsprofil",
         "look.start.haptics_gain.about": "Sofortige Verstärkung (in dB) für USB-DualSense-PadHaptics. Standard ist +8 dB.",

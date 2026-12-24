@@ -91,7 +91,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
             ("look.section.effects", &["vignette", "screen_gradient", "film_grain", "lens_flares", "+heat_haze"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
-            ("look.section.language", &["language"]),
+            ("look.section.language", &["language", "+game_language"]),
             ("look.section.weather", &["weather_fix", "weather_rain_sky"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart", "*quit"]),
@@ -2897,6 +2897,33 @@ pub(super) mod tests {
         assert_eq!(up.bounds[9].0 - up.scroll, LIST_TOP);
         let short = ListLayout::new(&lines[..3], 2, up.scroll);
         assert_eq!(short.scroll, 0.0);
+    }
+
+    #[test]
+    fn the_game_language_row_is_kept_for_the_next_start() {
+        use super::super::extra::{STARTS, fixed, live_now, start};
+        let i = start("game_language").expect("a start option");
+        if fixed(i) {
+            return; // LARP_GAME_LANGUAGE set where the tests run: the row is fixed
+        }
+        let dir = std::env::temp_dir().join(format!("larp-look-game-language-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = State {
+            path: dir.join("settings.ini"), file: super::super::file::File::parse(""),
+            opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
+        };
+        let tab = tabs(&s).into_iter().find(|tab| tab.name == "look.tab.display").expect("display tab");
+        let shown = rows(&tab).contains(&Item::Start(i));
+        let mexican = STARTS[i].values.iter().position(|v| v.0 == "es-MX").expect("es-MX");
+        let mut kept = Vec::new();
+        for to in [mexican, 0] {
+            set_to(&mut s, Item::Start(i), to);
+            kept.push(menu::value(&s, "game_language"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(shown, "the row is in the Display tab");
+        assert!(!live_now(&STARTS[i]), "the title asks for its language once, at its start");
+        assert_eq!(kept, [Some("es-MX".to_owned()), None]);
     }
 
     #[test]

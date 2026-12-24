@@ -191,6 +191,27 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
     Start {
+        key: "game_language",
+        store: Store::Menu,
+        // Only languages the title's own package declares, each under its own name.
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("en-US", "English"),
+            ("de-DE", "Deutsch"),
+            ("fr-FR", "Français"),
+            ("it-IT", "Italiano"),
+            ("es-ES", "Español (España)"),
+            ("es-MX", "Español (Latinoamérica)"),
+            ("pt-BR", "Português (Brasil)"),
+            ("pl-PL", "Polski"),
+            ("ru-RU", "Русский"),
+            ("ko-KR", "한국어"),
+            ("zh-CN", "简体中文"),
+            ("zh-TW", "繁體中文"),
+        ],
+        first: Some("LARP_GAME_LANGUAGE"),
+    },
+    Start {
         key: "stream_budget",
         store: Store::Menu,
         values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
@@ -409,7 +430,7 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
             _ => None,
         },
         "panel_scale" | "panel_opacity" => find(lower.trim_end_matches('%').trim()),
-        "panel_corner" => find(&lower.replace('_', "-")),
+        "panel_corner" | "game_language" => find(&lower.replace('_', "-")),
         "sensitivity" => {
             let parsed = lower.parse::<f32>().ok()?;
             o.values
@@ -1479,6 +1500,10 @@ mod tests {
         assert_eq!(val("panel_corner", "top_right"), Some("top-right"));
         assert_eq!(val("sensitivity", "1.0"), Some("1"));
         assert_eq!(val("stream_budget", "4000"), Some("4000"));
+        for (raw, shown) in [("es-MX", "es-MX"), (" zh_cn ", "zh-CN"), ("Auto", "auto")] {
+            assert_eq!(val("game_language", raw), Some(shown), "{raw}");
+        }
+        assert_eq!(val("game_language", "nl-NL"), None);
 
         let args = |s: &[&str]| s.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
         assert_eq!(

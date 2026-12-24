@@ -409,6 +409,8 @@
         "look.start.fg_backend.label": "Reparto de la generación de fotogramas",
         "look.start.fixed": "Fijado al iniciar: cámbielo en Settings del lanzador o en options.ini.",
         "look.start.fixed_by": "Fijado por {0}: no se usa la elección del menú.",
+        "look.start.game_language.about": "Idioma de los textos y subtítulos del propio juego. Auto sigue el formato regional de Windows. Se aplica en el próximo inicio.",
+        "look.start.game_language.label": "Idioma del juego",
         "look.start.graphics_preset.about": "Aplica un perfil gráfico reversible: escalado Ultra Performance y texturas dos niveles más bajas. No cambia la resolución, la generación de fotogramas, los presupuestos de memoria ni otros ajustes. Pulsa A para aplicar o restaurar los valores anteriores.",
         "look.start.graphics_preset.label": "Perfil de rendimiento",
         "look.start.haptics_gain.about": "Ganancia en vivo (en dB) para la háptica USB PadHaptics del DualSense. Por defecto +8 dB.",

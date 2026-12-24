@@ -408,6 +408,8 @@
         "look.start.fg_backend.label": "Kare üretimi ritmi",
         "look.start.fixed": "Başlangıçta ayarlandı: başlatıcıda Settings'ten veya options.ini'den.",
         "look.start.fixed_by": "{0} ile sabitlendi: menü seçimi kullanılmaz.",
+        "look.start.game_language.about": "Oyunun kendi metinlerinin ve altyazılarının dili. Otomatik, Windows’taki bölgesel biçimi izler. Bir sonraki başlatmada uygulanır.",
+        "look.start.game_language.label": "Oyun dili",
         "look.start.graphics_preset.about": "Geri alınabilir bir grafik profili uygular: ultra performans ölçekleme ve 2 seviye düşük doku ayrıntısı. Çözünürlük, kare üretimi, bellek bütçeleri ve diğer ayarlar değişmez. Uygulamak veya önceki değerleri geri yüklemek için A tuşuna basın.",
         "look.start.graphics_preset.label": "Performans profili",
         "look.start.haptics_gain.about": "USB DualSense PadHaptics aktüatörleri için canlı ses kazancı (dB). Varsayılan +8 dB’dir.",

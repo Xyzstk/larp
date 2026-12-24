@@ -408,6 +408,8 @@
         "look.start.fg_backend.label": "Frame generation pacing",
         "look.start.fixed": "Set at the start: change it in the launcher's Settings or options.ini.",
         "look.start.fixed_by": "Fixed by {0}: the menu’s choice is not used.",
+        "look.start.game_language.about": "Language of the game's own texts and subtitles. Auto follows the regional format set in Windows. Takes effect at the next start.",
+        "look.start.game_language.label": "Game language",
         "look.start.graphics_preset.about": "Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.",
         "look.start.graphics_preset.label": "Performance preset",
         "look.start.haptics_gain.about": "Live actuator gain (in dB) for USB DualSense PadHaptics. Default is +8 dB.",

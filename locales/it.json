@@ -408,6 +408,8 @@
         "look.start.fg_backend.label": "Cadenza della generazione di frame",
         "look.start.fixed": "Fissato all'avvio: si cambia in Settings del launcher o in options.ini.",
         "look.start.fixed_by": "Fissato da {0}: la scelta del menu non viene usata.",
+        "look.start.game_language.about": "Lingua dei testi e dei sottotitoli del gioco. Auto segue il formato regionale di Windows. Ha effetto al prossimo avvio.",
+        "look.start.game_language.label": "Lingua del gioco",
         "look.start.graphics_preset.about": "Applica un preset grafico reversibile: upscaling in ultra prestazioni e texture due livelli più in basso. Non modifica risoluzione, generazione di frame, budget di memoria e altre impostazioni. Premi A per applicare o ripristinare i valori precedenti.",
         "look.start.graphics_preset.label": "Preset prestazioni",
         "look.start.haptics_gain.about": "Guadagno degli attuatori in tempo reale (in dB) per il feedback aptico PadHaptics del DualSense via USB. Il valore predefinito è +8 dB.",

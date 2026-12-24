@@ -411,6 +411,8 @@
         "look.start.fg_backend.label": "Rythme de la génération d’images",
         "look.start.fixed": "Fixé au démarrage : à changer dans Settings du lanceur ou options.ini.",
         "look.start.fixed_by": "Fixé par {0} : le choix du menu n’est pas utilisé.",
+        "look.start.game_language.about": "Langue des textes et des sous-titres du jeu. Auto suit le format régional de Windows. Pris en compte au prochain démarrage.",
+        "look.start.game_language.label": "Langue du jeu",
         "look.start.graphics_preset.about": "Applique un préréglage graphique réversible : mise à l’échelle Ultra Performance et textures deux niveaux plus bas. La résolution, la génération d’images, les budgets mémoire et les autres réglages restent inchangés. Appuyez sur A pour appliquer ou restaurer les valeurs précédentes.",
         "look.start.graphics_preset.label": "Préréglage de performances",
         "look.start.haptics_gain.about": "Gain en direct (en dB) pour l’haptique USB PadHaptics de la DualSense. Par défaut +8 dB.",

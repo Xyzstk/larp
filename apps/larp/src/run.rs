@@ -1264,6 +1264,21 @@ pub(crate) fn menu_choices_from_settings(
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
+        ("game_language", "LARP_GAME_LANGUAGE", |v| match v {
+            "en-US" => Some("en-US"),
+            "de-DE" => Some("de-DE"),
+            "fr-FR" => Some("fr-FR"),
+            "it-IT" => Some("it-IT"),
+            "es-ES" => Some("es-ES"),
+            "es-MX" => Some("es-MX"),
+            "pt-BR" => Some("pt-BR"),
+            "pl-PL" => Some("pl-PL"),
+            "ru-RU" => Some("ru-RU"),
+            "ko-KR" => Some("ko-KR"),
+            "zh-CN" => Some("zh-CN"),
+            "zh-TW" => Some("zh-TW"),
+            _ => None,
+        }),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
         ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
@@ -1489,6 +1504,36 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod game_language_row_tests {
+    const VAR: &str = "LARP_GAME_LANGUAGE";
+
+    /// The menu's file gives the variable, except where the player has set it.
+    #[test]
+    fn the_row_s_choice_reaches_the_variable_unless_the_player_set_it() {
+        let dir = std::env::temp_dir().join(format!("larp-game-language-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let before = std::env::var_os(VAR);
+        let mut after = Vec::new();
+        for (own, kept) in [("", "es-MX"), ("", "auto"), ("", "no language"), ("fr-FR", "es-MX")] {
+            std::fs::write(dir.join("menu_style.ini"), format!("game_language = {kept}\n")).expect("the menu's file");
+            // SAFETY: no other test of this program reads or sets this variable.
+            unsafe { std::env::set_var(VAR, own) };
+            let _ = super::menu_choices_from_settings(&dir.join("settings.ini"), None, None);
+            after.push(std::env::var(VAR).unwrap_or_default());
+        }
+        // SAFETY: as above.
+        unsafe {
+            match before {
+                Some(value) => std::env::set_var(VAR, value),
+                None => std::env::remove_var(VAR),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, ["es-MX", "", "", "fr-FR"]);
     }
 }
 

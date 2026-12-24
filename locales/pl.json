@@ -407,6 +407,8 @@
         "look.start.fg_backend.label": "Wyświetlanie generowanych klatek",
         "look.start.fixed": "Ustawione przy starcie: zmień w Settings launchera lub w options.ini.",
         "look.start.fixed_by": "Ustawione przez {0}: wybór z menu nie jest używany.",
+        "look.start.game_language.about": "Język tekstów i napisów samej gry. Auto używa formatu regionalnego ustawionego w Windows. Działa od następnego uruchomienia.",
+        "look.start.game_language.label": "Język gry",
         "look.start.graphics_preset.about": "Włącza odwracalny profil grafiki: skalowanie w trybie ultra wydajności i tekstury o dwa poziomy niżej. Nie zmienia rozdzielczości, generowania klatek, budżetów pamięci ani innych ustawień. Naciśnij A, aby zastosować profil lub przywrócić poprzednie wartości.",
         "look.start.graphics_preset.label": "Profil wydajności",
         "look.start.haptics_gain.about": "Wzmocnienie na żywo (w dB) dla haptyki USB PadHaptics w DualSense. Domyślnie +8 dB.",

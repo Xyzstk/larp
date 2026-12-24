@@ -411,6 +411,8 @@
         "look.start.fg_backend.label": "帧生成节奏",
         "look.start.fixed": "启动时已设定：请在启动器的 Settings 或 options.ini 中更改。",
         "look.start.fixed_by": "已由 {0} 固定：不使用菜单中的选择。",
+        "look.start.game_language.about": "游戏自身文本和字幕的语言。自动会跟随 Windows 中设置的区域格式。下次启动时生效。",
+        "look.start.game_language.label": "游戏语言",
         "look.start.graphics_preset.about": "应用可撤销的图形性能预设：超高性能缩放，并将纹理细节降低两级。不会更改分辨率、帧生成、显存预算或其他设置。按 A 应用预设或恢复之前的数值。",
         "look.start.graphics_preset.label": "性能预设",
         "look.start.haptics_gain.about": "DualSense USB PadHaptics 致动器的实时增益（dB）。默认 +8 dB。",
