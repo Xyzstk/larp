@@ -311,19 +311,39 @@ impl<T> Drop for Worker<'_, T> {
     }
 }
 
-/// Logical CPU threshold at or below which streaming worker pools are capped
-/// to avoid oversubscribing `<= 8C/16T` hosts.
-const LOW_CPU_THRESHOLD: usize = 16;
-/// Maximum workers per streaming pool on `<= LOW_CPU_THRESHOLD` logical CPUs.
+/// Logical CPUs at or below which the low-CPU guard is on by default
+/// ([`low_cpu_guard`]).
+const LOW_CPU_THRESHOLD: usize = 8;
+/// Maximum workers per streaming pool under the low-CPU guard.
 const LOW_CPU_MAX_WORKERS: usize = 2;
 
-/// Scales pool worker count conservatively by logical CPUs (`parallelism / 4`),
-/// capped at `2` on `<= 16` logical CPUs to avoid oversubscribing `<= 8C/16T`
-/// hosts and preserving `(parallelism / 4).clamp(1, max_workers.max(1))` on
-/// `> 16` logical CPUs (`1` for `< 8` CPUs, `2` for `8..=16`, and up to
-/// `max_workers` for `> 16`).
-pub(crate) fn pool_workers(parallelism: usize, max_workers: usize) -> usize {
-    let cap = if parallelism <= LOW_CPU_THRESHOLD {
+/// Whether the low-CPU guard is on for `logical_cpus`, with
+/// `LARP_LOW_CPU_GUARD` as `asked`. Under it a submission is split only from a
+/// higher weight (`host::sendprep`) and a streaming pool has at most
+/// [`LOW_CPU_MAX_WORKERS`] workers.
+///
+/// Both trade the card's time for the CPU's. The first part of a submission
+/// kept back leaves a card that has run dry waiting for the whole of it, and an
+/// upload no pool worker has reached is read by the submitting thread
+/// (`texevents::take`). That is worth it only where the title's threads
+/// already fill every core, so 6- and 8-core processors are left out.
+pub(crate) fn low_cpu_guard_for(asked: Option<bool>, logical_cpus: usize) -> bool {
+    asked.unwrap_or(logical_cpus <= LOW_CPU_THRESHOLD)
+}
+
+/// [`low_cpu_guard_for`] this run's `LARP_LOW_CPU_GUARD`, read once.
+pub(crate) fn low_cpu_guard(logical_cpus: usize) -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_LOW_CPU_GUARD"));
+    low_cpu_guard_for(asked, logical_cpus)
+}
+
+/// Scales pool worker count conservatively by logical CPUs:
+/// `(parallelism / 4).clamp(1, max_workers.max(1))` (`1` for `< 8` CPUs, `2`
+/// for `8..12`, `3` for `12..16`, `4` from `16`), at most
+/// [`LOW_CPU_MAX_WORKERS`] under the low-CPU guard ([`low_cpu_guard`]).
+pub(crate) fn pool_workers_for(guard: bool, parallelism: usize, max_workers: usize) -> usize {
+    let cap = if guard {
         max_workers.min(LOW_CPU_MAX_WORKERS)
     } else {
         max_workers
@@ -426,10 +446,10 @@ mod tests {
             (8, 4, 2),
             (8, 3, 2),
             (11, 4, 2),
-            (12, 4, 2),
-            (15, 4, 2),
-            (16, 4, 2),
-            (16, 3, 2),
+            (12, 4, 3),
+            (15, 4, 3),
+            (16, 4, 4),
+            (16, 3, 3),
             (16, 1, 1),
             (16, 0, 1),
             (17, 4, 4),
@@ -439,7 +459,20 @@ mod tests {
             (32, 4, 4),
             (32, 3, 3),
         ] {
-            assert_eq!(pool_workers(cpus, cap), want, "cpus={cpus} cap={cap}");
+            let guard = low_cpu_guard_for(None, cpus);
+            assert_eq!(pool_workers_for(guard, cpus, cap), want, "cpus={cpus} cap={cap}");
+        }
+        assert_eq!(pool_workers_for(true, 16, 4), 2, "the guard asked for on a wider processor");
+    }
+
+    /// The guard is for processors the title's threads fill by themselves: on
+    /// 12 and 16 threads it can keep work from a card that has none.
+    #[test]
+    fn low_cpu_guard_leaves_twelve_and_sixteen_thread_processors_alone() {
+        for (cpus, on) in [(1, true), (8, true), (12, false), (16, false), (24, false)] {
+            assert_eq!(low_cpu_guard_for(None, cpus), on, "cpus={cpus}");
+            assert!(low_cpu_guard_for(Some(true), cpus), "asked for, cpus={cpus}");
+            assert!(!low_cpu_guard_for(Some(false), cpus), "asked off, cpus={cpus}");
         }
     }
 

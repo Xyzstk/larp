@@ -24,27 +24,35 @@ use crate::object::This;
 /// Number of target groups for a large submission (2 groups -> single cut at 50%
 /// weight, balancing CPU/GPU overlap against per-group pre-submission overhead).
 const PARTS: usize = 2;
-/// Minimum total submission weight before splitting is worthwhile on `> 16T` CPUs.
+/// Minimum total submission weight before splitting is worthwhile.
 const MIN_WEIGHT: u64 = 96;
-/// Minimum total submission weight on `<= 16T` CPUs to avoid over-splitting
-/// submissions while CPU-bound.
+/// Minimum total submission weight under the low-CPU guard
+/// (`crate::work_queue::low_cpu_guard`), to avoid over-splitting submissions
+/// on processors the title's threads fill by themselves.
 const MIN_WEIGHT_LOW_CPU: u64 = 512;
-/// Logical CPU threshold at or below which [`MIN_WEIGHT_LOW_CPU`] applies.
-const LOW_CPU_THRESHOLD: usize = 16;
 
-/// Returns the minimum submission weight required before splitting for a host
-/// with `logical_cpus` logical CPUs (`512` for `<= 16`, `96` for `> 16`).
-pub(crate) const fn min_weight_for_cpus(logical_cpus: usize) -> u64 {
-    if logical_cpus <= LOW_CPU_THRESHOLD {
-        MIN_WEIGHT_LOW_CPU
-    } else {
-        MIN_WEIGHT
-    }
+/// Returns the minimum submission weight required before splitting, with the
+/// low-CPU guard on or off. A card with enough to run is not a reason for the
+/// higher one: [`worth_planning`] already sends such a submission whole.
+const fn min_weight_for(guard: bool) -> u64 {
+    if guard { MIN_WEIGHT_LOW_CPU } else { MIN_WEIGHT }
 }
 
 fn min_weight() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| min_weight_for_cpus(crate::work_queue::available_parallelism()))
+    *MIN.get_or_init(|| {
+        let logical_cpus = crate::work_queue::available_parallelism();
+        let low_cpu_guard = crate::work_queue::low_cpu_guard(logical_cpus);
+        let min_weight = min_weight_for(low_cpu_guard);
+        tracing::info!(
+            min_weight,
+            low_cpu_guard,
+            logical_cpus,
+            "submissions: split for a card with little to run from this weight on \
+             (LARP_LOW_CPU_GUARD=1 or 0 sets the guard)"
+        );
+        min_weight
+    })
 }
 
 /// Host lists in flight from which a submission is sent whole: the card has
@@ -597,7 +605,7 @@ mod preparing_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        K_COPY, K_REFRESH, MIN_WEIGHT, SPLIT_IN_FLIGHT_MAX, Summary, min_weight_for_cpus,
+        K_COPY, K_REFRESH, MIN_WEIGHT, SPLIT_IN_FLIGHT_MAX, Summary, min_weight_for,
         page_align, plan_bounds, worth_planning,
     };
 
@@ -745,25 +753,27 @@ mod tests {
     }
 
     #[test]
-    fn min_weight_for_cpus_raises_threshold_on_sixteen_or_fewer_threads() {
-        for cpus in [0, 1, 4, 8, 12, 16] {
-            assert_eq!(min_weight_for_cpus(cpus), 512, "cpus={cpus}");
+    fn only_eight_or_fewer_threads_raise_the_weight_a_split_starts_at() {
+        let on = |cpus| min_weight_for(crate::work_queue::low_cpu_guard_for(None, cpus));
+        for cpus in [0, 1, 4, 8] {
+            assert_eq!(on(cpus), 512, "cpus={cpus}");
         }
-        for cpus in [17, 24, 32, 64] {
-            assert_eq!(min_weight_for_cpus(cpus), 96, "cpus={cpus}");
+        for cpus in [9, 12, 16, 17, 24, 32, 64] {
+            assert_eq!(on(cpus), 96, "cpus={cpus}");
         }
 
-        // A 160-weight submission splits on >16T CPUs (threshold 96) but stays
-        // unsplit on <=16T CPUs (threshold 512); a 512-weight submission splits on both.
+        // A 160-weight submission reaches a card without work in two parts on
+        // 12 and 16 threads and whole on 8; a 512-weight one is split on all.
         let medium: Vec<Summary> = (0..8)
             .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
-        assert_eq!(plan_bounds(&medium, min_weight_for_cpus(16)), vec![0, 8]);
-        assert_eq!(plan_bounds(&medium, min_weight_for_cpus(24)), vec![0, 4, 8]);
+        assert_eq!(plan_bounds(&medium, on(8)), vec![0, 8]);
+        assert_eq!(plan_bounds(&medium, on(12)), vec![0, 4, 8]);
+        assert_eq!(plan_bounds(&medium, on(16)), vec![0, 4, 8]);
 
         let heavy: Vec<Summary> = (0..8)
             .map(|_| Summary { weight: 64, ..Default::default() })
             .collect();
-        assert_eq!(plan_bounds(&heavy, min_weight_for_cpus(16)), vec![0, 4, 8]);
+        assert_eq!(plan_bounds(&heavy, on(8)), vec![0, 4, 8]);
     }
 }

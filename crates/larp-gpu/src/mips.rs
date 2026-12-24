@@ -978,8 +978,8 @@ fn ahead(hosted: &Arc<Hosted>, pressure: crate::commit_pressure::CommitPressure)
 
 type AheadQueue = std::sync::Arc<crate::work_queue::WorkQueue<Weak<Hosted>>>;
 
-fn ahead_pool_workers(logical_cpus: usize) -> usize {
-    crate::work_queue::pool_workers(logical_cpus, AHEAD_MAX_WORKERS)
+fn ahead_pool_workers(logical_cpus: usize, guard: bool) -> usize {
+    crate::work_queue::pool_workers_for(guard, logical_cpus, AHEAD_MAX_WORKERS)
 }
 
 /// The hand-over to the `larp-mips-ahead` worker pool ([`ahead`]), which the
@@ -990,7 +990,8 @@ fn ahead_pool_workers(logical_cpus: usize) -> usize {
 fn ahead_thread() -> Option<&'static AheadQueue> {
     static POOL: OnceLock<Option<AheadQueue>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let workers = ahead_pool_workers(crate::work_queue::available_parallelism());
+        let cpus = crate::work_queue::available_parallelism();
+        let workers = ahead_pool_workers(cpus, crate::work_queue::low_cpu_guard(cpus));
         crate::work_queue::spawn_pool(
             "larp-mips-ahead",
             workers,
@@ -6881,9 +6882,12 @@ mod make_ahead_tests {
     }
 
     #[test]
-    fn ahead_pool_workers_caps_at_two_on_sixteen_or_fewer_cpus() {
-        for (cpus, want) in [(4, 1), (8, 2), (12, 2), (16, 2), (24, 4), (32, 4)] {
-            assert_eq!(super::ahead_pool_workers(cpus), want, "cpus={cpus}");
+    fn ahead_pool_workers_grow_with_the_processor() {
+        for (cpus, want) in [(4, 1), (8, 2), (12, 3), (16, 4), (24, 4), (32, 4)] {
+            let default_guard = crate::work_queue::low_cpu_guard_for(None, cpus);
+            assert_eq!(super::ahead_pool_workers(cpus, default_guard), want, "default, cpus={cpus}");
+            assert_eq!(super::ahead_pool_workers(cpus, true), want.min(2), "guard on, cpus={cpus}");
+            assert_eq!(super::ahead_pool_workers(cpus, false), want, "guard off, cpus={cpus}");
         }
     }
 }

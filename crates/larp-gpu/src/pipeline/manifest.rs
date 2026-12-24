@@ -510,6 +510,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // `host_sizes`): the same sizes either way, asked of the device once or at every ask; no
     // pipeline's description or translation follows from it, so an A/B keeps the manifest.
     "LARP_RT_SIZES_CACHE",
+    // Which submissions are sent in two parts and how many workers the
+    // streaming pools have (`work_queue` `low_cpu_guard`): when work is done
+    // and on which thread, never a pipeline's description.
+    "LARP_LOW_CPU_GUARD",
     // The title's clzero loops run as stores of ours (`larp_loader::zeroloops`):
     // CPU code only, never a pipeline's description or shader code.
     "LARP_ZERO_LOOPS",
@@ -1956,6 +1960,27 @@ mod tests {
             );
         }
         assert_ne!(with(Some(("LARP_SOUND_THREADS_2", "0"))), base);
+    }
+
+    /// The low-CPU guard only moves work between threads, so a run with it and
+    /// one without it start from the same warm manifest.
+    #[test]
+    fn low_cpu_guard_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0"] {
+            assert_eq!(
+                with(Some(("LARP_LOW_CPU_GUARD", value))),
+                base,
+                "LARP_LOW_CPU_GUARD={value} changed the identity"
+            );
+        }
+        assert_ne!(with(Some(("LARP_LOW_CPU_GUARD_2", "1"))), base);
     }
 
     /// Enabling or disabling `LARP_STAGING_HOST` keeps the warm manifest:

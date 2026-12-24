@@ -1791,15 +1791,16 @@ const LATE_BACKLOG: usize = 0;
 /// ordered pending queue owns the jobs and the drain handles overflow.
 const LATE_QUEUE_CAP: usize = 1024;
 
-fn late_pool_workers(logical_cpus: usize) -> usize {
-    crate::work_queue::pool_workers(logical_cpus, LATE_MAX_WORKERS)
+fn late_pool_workers(logical_cpus: usize, guard: bool) -> usize {
+    crate::work_queue::pool_workers_for(guard, logical_cpus, LATE_MAX_WORKERS)
 }
 
 /// Ensures the `larp-textures` detiling pool is initialized outside locks.
 fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<std::sync::Weak<Late>>>> {
     static POOL: OnceLock<Option<Arc<crate::work_queue::WorkQueue<std::sync::Weak<Late>>>>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let workers = late_pool_workers(crate::work_queue::available_parallelism());
+        let cpus = crate::work_queue::available_parallelism();
+        let workers = late_pool_workers(cpus, crate::work_queue::low_cpu_guard(cpus));
         crate::work_queue::spawn_pool(
             "larp-textures",
             workers,
@@ -8336,9 +8337,12 @@ mod make_ahead_tests {
     }
 
     #[test]
-    fn late_detile_pool_workers_caps_at_two_on_sixteen_or_fewer_cpus() {
-        for (cpus, want) in [(4, 1), (8, 2), (12, 2), (16, 2), (24, 3), (32, 3)] {
-            assert_eq!(super::late_pool_workers(cpus), want, "cpus={cpus}");
+    fn late_detile_pool_workers_grow_with_the_processor() {
+        for (cpus, want) in [(4, 1), (8, 2), (12, 3), (16, 3), (24, 3), (32, 3)] {
+            let default_guard = crate::work_queue::low_cpu_guard_for(None, cpus);
+            assert_eq!(super::late_pool_workers(cpus, default_guard), want, "default, cpus={cpus}");
+            assert_eq!(super::late_pool_workers(cpus, true), want.min(2), "guard on, cpus={cpus}");
+            assert_eq!(super::late_pool_workers(cpus, false), want, "guard off, cpus={cpus}");
         }
     }
 }
