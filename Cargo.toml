@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 larp-core = { path = "crates/larp-core" }
+larp-archives = { path = "crates/larp-archives" }
 larp-pe = { path = "crates/larp-pe" }
 larp-loader = { path = "crates/larp-loader" }
 larp-hle = { path = "crates/larp-hle" }

@@ -83,6 +83,7 @@ pub enum Msg {
     Releases(Result<(ReleaseCache, Freshness), String>),
     Installed(Result<String, String>),
     Report(Result<logs::Bundle, String>),
+    Files(verify::Done),
     Update(Result<Option<update::UpdateInfo>, String>),
     Folder(Pick, Option<String>),
     /// Something started in the background went wrong: a link or folder that was
@@ -97,6 +98,8 @@ pub struct Task {
     pub total: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
 }
+
+pub mod verify;
 
 /// The two halves of the Mods page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -129,6 +132,7 @@ pub enum Action {
     OpenMods,
     BrowseMods,
     OpenLarp,
+    CheckFiles,
     CheckUpdates,
     RefreshReleases,
     ToggleTheme,
@@ -136,6 +140,8 @@ pub enum Action {
     Setting(&'static str),
 }
 
+/// The heading of the Settings section with the folders.
+pub const FOLDERS_SECTION: &str = "Game and folders";
 /// The heading of the Settings section with the saves.
 pub const SAVES_SECTION: &str = "Save backups";
 
@@ -158,6 +164,8 @@ pub struct App {
     pub releases_note: String,
     pub task: Option<Task>,
     pub running: Option<Running>,
+    /// What the last "Check game files" found.
+    pub checked: Option<verify::Checked>,
     pub console: ConsoleBuffer,
     pub notices: Vec<Notice>,
     pub confirm: Option<Confirm>,
@@ -304,6 +312,7 @@ impl App {
             releases_note: String::new(),
             task: None,
             running: None,
+            checked: None,
             console: ConsoleBuffer::default(),
             notices: Vec::new(),
             confirm: None,
@@ -1166,7 +1175,7 @@ impl App {
             return Err("The game is already running.".into());
         }
         if self.task.is_some() {
-            return Err("Wait for the current download or install to finish.".into());
+            return Err("Wait for the current job to finish.".into());
         }
         if self.game.is_none() {
             return Err("Choose your game folder first (Settings).".into());
@@ -1421,7 +1430,7 @@ impl App {
         if self.task.is_some() {
             self.notify(
                 NoticeKind::Error,
-                "Wait for the current download or install to finish.",
+                "Wait for the current job to finish.",
             );
             return;
         }
@@ -1672,6 +1681,7 @@ impl App {
                         }
                     }
                 }
+                Msg::Files(done) => self.files_checked(done),
                 Msg::Update(result) => {
                     if let Some(info) = self.report(result, |u| match u {
                         Some(u) => format!("Launcher {} is available. Open About to see where to get it.", u.version),
@@ -1826,6 +1836,12 @@ impl App {
                 Action::OpenLarp,
             ),
             e(
+                "Check game files",
+                "verify damaged corrupt missing broken rpf crash repair",
+                "Action",
+                Action::CheckFiles,
+            ),
+            e(
                 "Check for new LARP versions",
                 "update release refresh",
                 "Action",
@@ -1901,6 +1917,13 @@ impl App {
                 self.mods_tab = ModsTab::Browse;
             }
             Action::OpenLarp => self.open_folder(&self.larp_root()),
+            Action::CheckFiles => {
+                self.page = Page::Settings;
+                self.jump_to = Some(FOLDERS_SECTION);
+                self.jump_asked = std::time::Instant::now();
+                self.section_pick = Some(FOLDERS_SECTION);
+                self.check_files(larp_archives::Mode::Quick);
+            }
             Action::CheckUpdates => self.check_update(),
             Action::RefreshReleases => {
                 self.page = Page::Versions;

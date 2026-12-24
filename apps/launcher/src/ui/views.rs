@@ -12,6 +12,7 @@ mod onboarding;
 mod overlays;
 mod pages;
 mod settings;
+mod verify;
 
 use super::app::{Action, App, NoticeKind, Page, Pick};
 use super::theme::{self, Palette};

@@ -367,8 +367,8 @@ jobs:
 
   # The launcher (apps/launcher) is a package of its own, outside the workspace,
   # so the jobs above never build it, and a change only under apps/launcher/
-  # skips their Rust steps. These two jobs test it instead, and only when it or
-  # this file changes: the check runs on a small Linux runner so that other
+  # skips their Rust steps. These two jobs test it instead, and only when it, the
+  # crate it shares with larp.exe (crates/larp-archives) or this file changes: the check runs on a small Linux runner so that other
   # pull requests do not take a Windows runner for it.
   launcher-changes:
     name: Launcher change check
@@ -398,8 +398,8 @@ jobs:
           if [ -n "$BASE" ]; then
             if ! CHANGED=$(git diff --name-only "$BASE" "$HEAD"); then
               echo "Could not list the changed files: testing the launcher."
-            elif ! grep -qE '^(apps/launcher/|\.github/workflows/ci\.yml$)' <<< "$CHANGED"; then
-              echo "No change under apps/launcher/ or to this workflow: skipping."
+            elif ! grep -qE '^(apps/launcher/|crates/larp-archives/|\.github/workflows/ci\.yml$)' <<< "$CHANGED"; then
+              echo "No change under apps/launcher/ or crates/larp-archives/ or to this workflow: skipping."
               run=false
             fi
           fi

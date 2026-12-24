@@ -85,12 +85,12 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     KnownEnd {
         rvas: &[0x2237178, 0x2237320],
         cause: "the title could not mount its packages: appdata0.rpf is missing, damaged or renamed, or game_scarlett_master.exe is not in the folder of the .rpf files",
-        what_helps: "keep game_scarlett_master.exe in the same folder as appdata0.rpf and the other .rpf files, then run configure.cmd again",
+        what_helps: "run `bin\\larp.exe check-files` (or Check game files in the launcher's Settings), which names missing and damaged .rpf files; keep game_scarlett_master.exe in the same folder as appdata0.rpf and the other .rpf files, then run configure.cmd again",
     },
     KnownEnd {
         rvas: &[0x1ce6e13, 0x29defb1],
         cause: "an extracted .rpf file may be smaller than expected or contain zeros at its expected size after an interrupted copy or extraction",
-        what_helps: "compare the .rpf files with a fresh extraction from your verified original archive for the same build; compare size first, then SHA-256 if sizes match",
+        what_helps: "run `bin\\larp.exe check-files` (or Check game files in the launcher's Settings), which names damaged .rpf files, and copy those again from your own backup; if it finds nothing, compare the .rpf files with a fresh extraction from your verified original archive for the same build; compare size first, then SHA-256 if sizes match",
     },
     KnownEnd {
         rvas: &[0x4dcbc9d],

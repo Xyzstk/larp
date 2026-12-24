@@ -26,6 +26,7 @@ macro_rules! eprintln {
 mod advisor;
 mod agility;
 mod census;
+mod check_files;
 mod copyback;
 mod doctor;
 mod fgtools;
@@ -381,6 +382,17 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Look for damaged .rpf files in the game folder: missing, cut off or
+    /// partly zeros after an interrupted copy. Changes nothing and does not
+    /// start the game. Exits 1 when a file has a problem, 2 when the folder
+    /// could not be checked.
+    CheckFiles {
+        /// The game folder (default: `LARP_GAME_DIR`, else game-dir.txt).
+        folder: Option<PathBuf>,
+        /// Read every byte instead of samples; takes minutes.
+        #[arg(long)]
+        full: bool,
+    },
     /// Check that larp.exe can resolve its replacement shader folder.
     /// Supports packaged bin/ and Cargo target/ layouts; prints PASS/WARN/FAIL with fixes.
     Doctor {
@@ -531,6 +543,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Command::PrepareShaders { paths, dry_run: true, .. } = &cli.command {
         return translate::discover_preparable_shaders(paths);
+    }
+    // Only reads files: no log, no Direct3D 12 choice.
+    if let Command::CheckFiles { folder, full } = cli.command {
+        std::process::exit(check_files::run(folder, full));
     }
     // The crash dump's helper loads nothing else: no log, no Direct3D 12
     // choice, no profiler wait. The crashed process waits for its exit code.
@@ -757,6 +773,8 @@ fn main() -> Result<()> {
             let heap = None;
             recommend::run(exe.as_deref(), apply, heap)
         }
+        // Ended above, before the log is set up.
+        Command::CheckFiles { .. } => Ok(()),
         Command::Doctor { json } => {
             let code = doctor::run(json)?;
             if code != 0 {

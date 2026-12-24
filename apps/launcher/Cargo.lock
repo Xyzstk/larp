@@ -1575,12 +1575,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-archives"
+version = "0.1.0"
+
+[[package]]
 name = "larpcity-launcher"
 version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_kittest",
  "image",
+ "larp-archives",
  "libc",
  "rfd",
  "roxmltree",

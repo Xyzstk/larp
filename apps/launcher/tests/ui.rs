@@ -1098,6 +1098,57 @@ fn home_fits_its_row_at_every_size() {
 }
 
 #[test]
+fn damaged_game_files_are_named_with_what_to_do() {
+    let mut app = demo_app("ui-check-files");
+    let game = app.game.as_ref().unwrap().dir.clone();
+    // The open part of a header (see the larp-archives crate) and a filling.
+    let mut good = vec![0x5a_u8; 0x2000];
+    good[..4].copy_from_slice(b"9FPR");
+    good[4..8].copy_from_slice(&0x1000_u32.to_le_bytes());
+    good[8..12].copy_from_slice(&0x800_u32.to_le_bytes());
+    good[0x24..0x28].copy_from_slice(&1_u32.to_le_bytes());
+    good[0x2c] = 1;
+    for name in larp_archives::REQUIRED {
+        let path = game.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, &good).unwrap();
+    }
+    let cut_off = larp_archives::REQUIRED[1];
+    std::fs::write(game.join(cut_off), &good[..0x1801]).unwrap();
+    app.page = Page::Settings;
+    let mut h = harness(app, [1400.0, 800.0]);
+
+    let check = |h: &mut H| {
+        click_in_view(h, "Check game files");
+        let until = Instant::now() + Duration::from_secs(60);
+        while h.state().app.checked.is_none() {
+            assert!(Instant::now() < until, "the check did not end");
+            std::thread::sleep(Duration::from_millis(10));
+            h.run_steps(1);
+        }
+        h.run_steps(3);
+        assert!(h.state().app.task.is_none());
+    };
+    check(&mut h);
+    assert!(has(&h, &format!("Problem: {cut_off}: ")));
+    assert!(has(&h, larp_archives::ADVICE));
+    assert!(!has(&h, &format!("Problem: {}: ", larp_archives::REQUIRED[0])));
+    let notice = h.state().app.notices.last().unwrap().clone();
+    assert_eq!(notice.kind, NoticeKind::Error);
+
+    // Copied again: the next check is clean, and says what it cannot see.
+    std::fs::write(game.join(cut_off), &good).unwrap();
+    check(&mut h);
+    assert!(has(&h, "no damage found") && has(&h, larp_archives::LIMITS));
+    assert!(!has(&h, larp_archives::ADVICE));
+
+    // A result belongs to its folder.
+    h.state_mut().app.game.as_mut().unwrap().dir = game.join("elsewhere");
+    h.run_steps(3);
+    assert!(!has(&h, larp_archives::LIMITS));
+}
+
+#[test]
 fn settings_links_mark_the_section_in_view() {
     use egui::accesskit::{Role, Toggled};
     let mut h = harness(demo_app("ui-sections"), [1400.0, 800.0]);

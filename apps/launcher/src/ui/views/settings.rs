@@ -22,7 +22,7 @@ const FIND_MARK: std::time::Duration = std::time::Duration::from_secs(4);
 const JUMP_TIME: std::time::Duration = std::time::Duration::from_millis(700);
 
 const LOOK: &str = "Look and accessibility";
-const GAME: &str = "Game and folders";
+const GAME: &str = crate::ui::app::FOLDERS_SECTION;
 const SAVES: &str = SAVES_SECTION;
 const SOURCES: &str = "Release sources";
 const DISCORD: &str = "Discord rich presence";
@@ -368,6 +368,7 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             });
         },
     );
+    super::verify::settings_row(ui, app, p);
     folder_rows(ui, app, p);
     ui.add_space(8.0);
     w::field(

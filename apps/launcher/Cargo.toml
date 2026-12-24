@@ -28,6 +28,8 @@ name = "larpcity-launcher"
 path = "src/main.rs"
 
 [dependencies]
+# The check of the game files; it has no dependencies of its own.
+larp-archives = { path = "../../crates/larp-archives" }
 eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

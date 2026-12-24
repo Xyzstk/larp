@@ -219,6 +219,7 @@ dependencies = [
  "blake3",
  "clap",
  "iced-x86",
+ "larp-archives",
  "larp-core",
  "larp-game",
  "larp-gpu",
@@ -233,6 +234,10 @@ dependencies = [
  "walkdir",
  "windows-sys",
 ]
+
+[[package]]
+name = "larp-archives"
+version = "0.1.0"
 
 [[package]]
 name = "larp-core"

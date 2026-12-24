@@ -72,6 +72,12 @@ When a run did not end cleanly, LARP starts the next one in safe mode: no mods, 
 
 Also in Settings: the look, text size (80 % to 200 %), reduce motion, the system title bar, the game folder, save and cache folders, save backups, release sources, Discord rich presence (off unless you turn it on) and the address for update notices (empty means the launcher never checks).
 
+### Check game files
+
+An interrupted copy or extraction can leave `.rpf` files that are missing, cut off or partly zeros, and the game crashes on those. **Check game files**, under **Game and folders**, looks at every `.rpf` file in the game folder and names each one with a problem, with what to do: copy that file again from your own backup. It reads samples and takes seconds on an SSD. Links in the game folder are followed, also to another drive or a network folder, because the game reads through them too. **Check every byte (slow)** reads the files completely; it shows its progress and can be cancelled. The files are only read, nothing is decrypted and nothing is sent anywhere. `larp.exe check-files` does the same without the launcher.
+
+A check without findings is not proof that every file is whole: a file cut off at a multiple of 16 bytes, or with wrong data that is not zeros, is not noticed. The quick check can also miss a block of zeros that lies between two of its samples (in a file of 8 GB they are about 8 MB apart); **Check every byte (slow)** finds every block of zeros of 1 MiB or more. See [Troubleshooting](troubleshooting-and-crashes.md).
+
 ## Saves
 
 **Back up saves now** writes a zip of every profile's `saves` and `storage` folders to the launcher's `save-backups` folder. **Restore** first backs up what is there now, then puts the chosen backup in place; the two folders always move together. If either cannot be replaced (the game is still open, for example), both are put back as they were. Should that fail as well, the message gives the full path of the backup made just before, and of the folder your saves were kept in.
