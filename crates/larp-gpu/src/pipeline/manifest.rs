@@ -402,6 +402,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // reaches no pipeline's description, and its off and on runs must start
     // from the same warm manifest to be compared at all.
     "LARP_WATER_DISTURBER_ORDER",
+    // How many people and cars the title places (`larp_hle::population`):
+    // hooks on its CPU code, which leave PSOs unchanged.
+    "LARP_CROWD_DENSITY",
+    "LARP_TRAFFIC_DENSITY",
     // Barriers between dispatches.
     "LARP_COMPUTE_RUN",
     // The view-age switch (`texevents`): whether a streamed texture's view
@@ -1842,6 +1846,22 @@ mod tests {
             assert_eq!(with(Some(("LARP_WATER_DISTURBER_ORDER", value))), base, "LARP_WATER_DISTURBER_ORDER={value}");
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// How many people and cars the title places is no input of a pipeline.
+    #[test]
+    fn population_switches_keep_the_warm_manifest() {
+        let identity = |key: &str| {
+            let mut p = parts();
+            p.env = blob_env(std::iter::once((OsString::from(key), OsString::from("0.75"))));
+            p.identity()
+        };
+        let mut unset = parts();
+        unset.env = blob_env(std::iter::empty());
+        let unset = unset.identity();
+        assert_eq!(identity("LARP_CROWD_DENSITY"), unset);
+        assert_eq!(identity("LARP_TRAFFIC_DENSITY"), unset);
+        assert_ne!(identity("LARP_RESOLUTION"), unset, "control: a description input");
     }
 
     #[test]

@@ -1558,6 +1558,7 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    pub population: Option<Population>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2485,6 +2486,38 @@ const HOOKS: &[Hooks] = &[Hooks {
         breaks: 0x8F_67E7,
         empty_rsi: 0xFFFF_FFFF_0000_0000,
     }),
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_budget: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [title+6DD5880h].
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [title+6DD5884h].
+        placed_ped_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [title+0A4A7D14h].
+        road_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [title+0A4A7D20h].
+        parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
 }];
 
 /// Byte offsets of fields inside the title's view-state object.
@@ -2594,6 +2627,31 @@ pub struct FrameBatchTake {
     /// a context was taken) has `rsi` 0, and is left alone.
     pub breaks: usize,
     pub empty_rsi: u64,
+}
+
+/// The title's getters of how full the city is (`larp_hle::population`).
+/// Each takes nothing and returns a float: a product of the title's own
+/// settings and what its scripts set for the frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// The share of the ambient people's budget to fill. Its two callers
+    /// multiply it with the budget less the people scripts have reserved.
+    pub ped_budget: Function,
+    /// The density of people out in the streets, with the factor of
+    /// `SET_PED_DENSITY_MULTIPLIER_THIS_FRAME`; also multiplied with the
+    /// head count of a group, and the group is made anew when it changes.
+    pub ped_density: Function,
+    /// The density multiplied with a placed group's head count when the
+    /// group is made. No script function of this build writes its factor.
+    pub placed_ped_density: Function,
+    /// The density of cars on the road, with the factor of
+    /// `SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME`. 0 is read as no
+    /// traffic at all, and the room between cars goes with 1 over it.
+    pub road_density: Function,
+    /// The density of parked cars, with the factor of
+    /// `SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME`: below 1, a place
+    /// without a flag of its own gets its car by a random draw against it.
+    pub parked_density: Function,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2718,6 +2776,23 @@ mod tests {
             let st = PREFERRED + c.store.rva as i64 + 22;
             assert_eq!(st + 8 + disp(c.store.bytes, 26), PREFERRED + c.block as i64 + 0x82C);
         }
+    }
+
+    /// The getters' loads read the globals that the title's script functions
+    /// store their densities in (the placed groups' is the one after the
+    /// streets'), and every entry can be moved by a detour.
+    #[test]
+    fn the_population_getters_read_the_scripts_densities() {
+        let p = hooks(crate::KNOWN_BUILDS[0].blake3).and_then(|h| h.population).expect("the build's entry");
+        let reads = [p.ped_density, p.placed_ped_density, p.road_density, p.parked_density].map(|f| {
+            assert_eq!((f.entry.len(), f.rip_relative), (8, &[4][..]));
+            assert_eq!(f.entry[..4], [0xC5, 0xFA, 0x10, 0x05], "vmovss xmm0, [rip+disp32]");
+            let disp = i32::from_le_bytes(f.entry[4..].try_into().unwrap());
+            (f.rva + 8).checked_add_signed(disp as isize).unwrap()
+        });
+        assert_eq!(reads, [0x6DD_5880, 0x6DD_5884, 0xA4A_7D14, 0xA4A_7D20]);
+        assert!(p.ped_budget.rip_relative.is_empty());
+        assert!((5..=19).contains(&p.ped_budget.entry.len()));
     }
 
     #[test]

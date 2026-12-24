@@ -332,6 +332,9 @@ pub fn run(
     // The gameplay camera's field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
+    // Fewer people and cars (LARP_CROWD_DENSITY, LARP_TRAFFIC_DENSITY), before the title runs.
+    // SAFETY: the mapped title image of this hash; no title thread runs yet.
+    unsafe { larp_hle::population::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only) and the opt-in rain switches
     // (`weather_rain_sky` or `LARP_WEATHER_RAIN_SKY`, `LARP_WEATHER_RAIN_LINEAR`), before the title runs.
