@@ -3979,6 +3979,48 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
 static WRITEBACK: AtomicUsize = AtomicUsize::new(0);
 static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 
+/// The current retail layout has five planes. Keep headroom for future layouts
+/// without allocating on each plane-set writeback.
+const INLINE_VIDEO_PLANES: usize = 8;
+
+struct PresentVideoPlanes {
+    inline: [(u32, usize); INLINE_VIDEO_PLANES],
+    len: usize,
+    overflow: Option<Vec<(u32, usize)>>,
+}
+
+impl Default for PresentVideoPlanes {
+    fn default() -> Self {
+        Self {
+            inline: [(0, 0); INLINE_VIDEO_PLANES],
+            len: 0,
+            overflow: None,
+        }
+    }
+}
+
+impl PresentVideoPlanes {
+    fn push(&mut self, plane: (u32, usize)) {
+        if let Some(overflow) = self.overflow.as_mut() {
+            overflow.push(plane);
+            return;
+        }
+        if self.len < INLINE_VIDEO_PLANES {
+            self.inline[self.len] = plane;
+            self.len += 1;
+            return;
+        }
+        let mut overflow = Vec::with_capacity(INLINE_VIDEO_PLANES * 2);
+        overflow.extend_from_slice(&self.inline[..self.len]);
+        overflow.push(plane);
+        self.overflow = Some(overflow);
+    }
+
+    fn as_slice(&self) -> &[(u32, usize)] {
+        self.overflow.as_deref().unwrap_or(&self.inline[..self.len])
+    }
+}
+
 /// In place of `tex_bink_writeback_frame_planes(player)`: the function
 /// itself (it only writes cache lines back), then, as it decides, the
 /// present planes of the set just decoded are told to the texture events
@@ -3986,6 +4028,7 @@ static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// or why it did nothing. Wrapped: one argument in rcx, nothing read above
 /// its return address; the other argument registers are passed on as they
 /// come and `rax` is passed back.
+
 extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
     use larp_hle::texevents::VideoSkip;
     // SAFETY: the function as it was.
@@ -4016,7 +4059,7 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         larp_hle::texevents::video_skipped(VideoSkip::SetIndex);
         return result;
     }
-    let mut present = Vec::with_capacity(planes);
+    let mut present = PresentVideoPlanes::default();
     for plane in 0..planes {
         // SAFETY: as above: the set's planes, 16 bytes each.
         let (buffer, allocate) = unsafe {
@@ -4027,7 +4070,7 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
             present.push((plane as u32, buffer as usize));
         }
     }
-    larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
+    larp_hle::texevents::video_written(pager_windows(), player as usize, set, present.as_slice());
     result
 }
 
@@ -4204,7 +4247,13 @@ pub fn speech(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FENCE_WAIT_TIMEOUT_MS, fence_reached, first_other_code, map_upscaler_mode,
+        FENCE_WAIT_TIMEOUT_MS,
+        INLINE_VIDEO_PLANES,
+        PresentVideoPlanes,
+        RETAIL_BUILD,
+        fence_reached,
+        first_other_code,
+        map_upscaler_mode,
         should_report_audio_change,
     };
     use std::sync::atomic::AtomicBool;
@@ -4276,6 +4325,37 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
+    }
+
+    #[test]
+    fn current_video_layout_stays_on_stack() {
+        let planes = larp_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|hooks| hooks.video_planes)
+            .expect("retail video plane metadata")
+            .planes as usize;
+        assert!(planes <= INLINE_VIDEO_PLANES);
+        let mut present = PresentVideoPlanes::default();
+        for plane in 0..planes {
+            present.push((plane as u32, 0x1000 + plane * 0x100));
+        }
+        let expected: Vec<_> = (0..planes)
+            .map(|plane| (plane as u32, 0x1000 + plane * 0x100))
+            .collect();
+        assert!(present.overflow.is_none());
+        assert_eq!(present.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn overflow_preserves_video_plane_order() {
+        let mut present = PresentVideoPlanes::default();
+        let expected: Vec<_> = (0..=INLINE_VIDEO_PLANES)
+            .map(|plane| (plane as u32, 0x1000 + plane))
+            .collect();
+        for plane in expected.iter().copied() {
+            present.push(plane);
+        }
+        assert!(present.overflow.is_some());
+        assert_eq!(present.as_slice(), expected.as_slice());
     }
 }
 
