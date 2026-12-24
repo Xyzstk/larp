@@ -2226,7 +2226,11 @@ const DRIVER_REFUSED: usize = 12;
 /// Texture-heap growth requests refused by the card budget, and their bytes.
 const TEXHEAP_GROWTH_REFUSED: usize = 13;
 const TEXHEAP_GROWTH_REFUSED_BYTES: usize = 14;
-const COUNTS: usize = 15;
+/// Textures asked for again within a minute of their drop for the target, and
+/// for the ceiling.
+const KEPT_DROPPED_AGAIN: usize = 15;
+const KEPT_CEILING_AGAIN: usize = 16;
+const COUNTS: usize = 17;
 
 /// A failed attempt, separate from a skipped candidate or a cache hit.
 #[derive(Clone, Copy)]
@@ -2303,6 +2307,15 @@ impl KeptDrop {
             KeptDrop::Ceiling => [KEPT_CEILING, KEPT_CEILING_BYTES],
         }
     }
+}
+
+/// Counts a texture asked for again within a minute of its drop for `why`.
+pub(crate) fn kept_asked_again(why: KeptDrop) {
+    let count = match why {
+        KeptDrop::Target => KEPT_DROPPED_AGAIN,
+        KeptDrop::Ceiling => KEPT_CEILING_AGAIN,
+    };
+    add(count, 1);
 }
 
 /// Counts a kept texture of `bytes` dropped for `why`.
@@ -2399,7 +2412,7 @@ fn since_line(c: &[u64; COUNTS]) -> String {
     let mb = |b: u64| b >> 20;
     format!(
         "since the last line: {} of {} looks over the target, {} kept textures dropped for it ({} MB) and {} for the \
-         kept side's ceiling ({} MB), {} textures placed in a heap made past the target, {} given a heap of their own; \
+         kept side's ceiling ({} MB), at least {} and {} asked for again within a minute of such a drop, {} textures placed in a heap made past the target, {} given a heap of their own; \
          of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB; {} heap drains rejected, \
          {} host texture requests refused; {} texture-heap growth requests refused ({} MB requested)",
         c[LOOKS_OVER],
@@ -2408,6 +2421,8 @@ fn since_line(c: &[u64; COUNTS]) -> String {
         mb(c[KEPT_DROPPED_BYTES]),
         c[KEPT_CEILING],
         mb(c[KEPT_CEILING_BYTES]),
+        c[KEPT_DROPPED_AGAIN],
+        c[KEPT_CEILING_AGAIN],
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
@@ -2528,13 +2543,14 @@ mod tests {
         assert_eq!((s.local.system, s.local.budget, s.local.used), (12 * GB, 8 * GB, 6 * GB));
         assert_eq!((s.non_local_budget, s.non_local_used), (10 * GB, 9 * GB));
         assert_eq!(s.local.target(), 7936 * MB);
-        let counts = [17, 4, 5, 6 * MB, 7, 8, 19, 10, 11 * MB, 12, 13 * MB, 14, 15, 16, 17 * MB];
+        let counts = [17, 4, 5, 6 * MB, 7, 8, 19, 10, 11 * MB, 12, 13 * MB, 14, 15, 16, 17 * MB, 20, 21];
         assert_eq!(
             format_budget_line(s, "cache 0", "; heaps", counts, [3, 1, 2, 0, 0]),
             "; the card's budget: target 7936 of a budget of 8192 (--card-budget), the use under it by 1792; \
              by class: cache 0 (what no pool names is with the required); heaps; since the last line: \
              4 of 17 looks over the target, 5 kept textures dropped for it (6 MB) and 12 for the kept side's \
-             ceiling (13 MB), 7 textures placed in a heap made past the target, 8 given a heap of their own; \
+             ceiling (13 MB), at least 20 and 21 asked for again within a minute of such a drop, 7 textures placed in a heap made \
+             past the target, 8 given a heap of their own; \
              of 19 streamed textures placed 10 on 4 KiB, 11 MB less than at 64 KiB; 14 heap drains rejected, \
              15 host texture requests refused; 16 texture-heap growth requests refused (17 MB requested); staging placed: 3 card-mapped, \
              1 upload fallback, 2 upload over-budget; non-local memory: 9216 MB in use of 10240 MB"
@@ -2892,6 +2908,7 @@ mod tests {
         c[KEPT_DROPPED_BYTES] = 11 << 20;
         c[KEPT_CEILING] = 7;
         c[KEPT_CEILING_BYTES] = 13 << 20;
+        (c[KEPT_DROPPED_AGAIN], c[KEPT_CEILING_AGAIN]) = (1, 5);
         c[TEXHEAP_GROWTH_REFUSED] = 17;
         c[TEXHEAP_GROWTH_REFUSED_BYTES] = 19 << 20;
         let text = since_line(&c);
@@ -2899,6 +2916,7 @@ mod tests {
             text.contains("2 kept textures dropped for it (11 MB) and 7 for the kept side's ceiling (13 MB), "),
             "{text}"
         );
+        assert!(text.contains("(13 MB), at least 1 and 5 asked for again within a minute of such a drop, "), "{text}");
         assert!(text.contains("17 texture-heap growth requests refused (19 MB requested)"), "{text}");
         assert!(text.starts_with("since the last line: 101 of 100 looks over the target, "), "{text}");
     }

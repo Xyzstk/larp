@@ -171,7 +171,9 @@
 //! kept after). The store checks the budget once a frame when a texture is
 //! kept or a submission is sent, and when [`submission`] sees a newer card
 //! reading or resamples host memory. The bytes dropped count as free until
-//! their textures can have gone. Nothing a user holds is dropped. The title's
+//! their textures can have gone. With `LARP_KEPT_BY_NEED` the ceiling is what
+//! the target leaves and the reserve is what new textures took lately, until
+//! the use is past the budget ([`by_need`]). Nothing a user holds is dropped. The title's
 //! pool count never holds a kept texture: the release counts as before.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
@@ -2230,6 +2232,8 @@ fn credit_going(going: &VecDeque<(u64, u64, u64)>, asked: u64) -> u64 {
     going.iter().fold(asked, |left, g| left.saturating_sub(g.2))
 }
 
+mod again;
+mod by_need;
 mod maintenance;
 
 /// The operations the mip store needs from a hosted texture. Monomorphized
@@ -2273,9 +2277,16 @@ struct Stored<T = Arc<Hosted>> {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The look ([`Store::looks`]) by which its memory was there: the later ones
+    /// count its bytes. Zero once they came off the ceiling ([`Store::take_off`]);
+    /// [`UNSEEN`] until a look finds the memory made.
+    seen: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
+
+/// [`Stored::seen`] of a texture that entered the store before its memory was made.
+const UNSEEN: u64 = u64::MAX;
 
 /// The first few variants of one source fit in its index entry without
 /// allocating under MIPS. Larger sets spill to the existing vector path.
@@ -2350,12 +2361,28 @@ struct Store<T = Arc<Hosted>> {
     /// of the pressure before the next look holds the kept side to
     /// ([`Store::trim_for_commit_pressure`]).
     ceiling: u64,
+    /// The commit pressure `limit` was last set at.
+    pressure: crate::commit_pressure::CommitPressure,
     /// Bytes still needed from later releases to satisfy that look's reserve.
     pressure_need: u64,
     /// Whether the higher automatic ceiling is still active.
     high_tier: bool,
     /// Last system reading from a submission, shared with releases under MIPS.
     headroom: Option<MemoryHeadroom>,
+    /// With [`by_need::on`]: what the ceiling by need goes by.
+    need: Option<by_need::Need>,
+    /// Whether `ceiling` is one by need, and the last look asked for no reserve.
+    by_need: bool,
+    /// With `by_need`: the bytes the textures shown still are past the room that
+    /// leaves the kept side anything. While it is not zero, `ceiling` is.
+    short: u64,
+    /// The looks at the card so far.
+    looks: u64,
+    /// With [`by_need::on`], from the first look on: the names in the store whose
+    /// memory no look has found made yet ([`Store::see_made`]).
+    unseen: Option<Vec<Name>>,
+    /// The names dropped last, to count those asked for again.
+    dropped: again::Dropped,
 }
 
 impl<T> Default for Store<T> {
@@ -2375,9 +2402,16 @@ impl<T> Default for Store<T> {
             card_look: 0,
             limit: 0,
             ceiling: 0,
+            pressure: crate::commit_pressure::CommitPressure::Normal,
             pressure_need: 0,
             high_tier: false,
             headroom: None,
+            need: None,
+            by_need: false,
+            short: 0,
+            looks: 0,
+            unseen: None,
+            dropped: again::Dropped::default(),
         }
     }
 }
@@ -2405,6 +2439,47 @@ impl<T: StoreTexture> Store<T> {
                 .get(&Name { first, ..name })
                 .is_some_and(|s| s.key == *key && !s.hosted.unmade())
         })
+    }
+
+    /// With a ceiling by need: `bytes` of the kept side are shown again. What the
+    /// shown textures take comes off what the last look left the kept side, and
+    /// what that does not hold they are short of.
+    fn take_off(&mut self, bytes: u64) {
+        let held = bytes.min(self.ceiling);
+        self.ceiling -= held;
+        self.short = self.short.saturating_add(bytes - held);
+        self.limit = kept_limit_under(self.ceiling, self.pressure);
+    }
+
+    /// With a ceiling by need: `bytes` counted among the shown textures, by the
+    /// last look or by [`Store::take_off`], are the kept side's now, past what the
+    /// shown ones are short of.
+    fn give_back(&mut self, bytes: u64) {
+        let paid = bytes.min(self.short);
+        self.short -= paid;
+        self.ceiling = self.ceiling.saturating_add(bytes - paid);
+        self.limit = kept_limit_under(self.ceiling, self.pressure);
+    }
+
+    /// Notes the textures whose memory was made since they entered. This look
+    /// may have read the heaps before that; the next one counts them. The first
+    /// look by need goes through the store for those that entered before it.
+    fn see_made(&mut self) {
+        if self.need.is_none() {
+            return;
+        }
+        let (by_name, look) = (&mut self.by_name, self.looks);
+        let unseen = self.unseen.get_or_insert_with(|| {
+            by_name.iter().filter(|(_, s)| s.seen == UNSEEN).map(|(name, _)| *name).collect()
+        });
+        unseen.retain(|name| {
+            let Some(s) = by_name.get_mut(name).filter(|s| s.seen == UNSEEN) else { return false };
+            if s.hosted.bytes().is_some() {
+                s.seen = look;
+            }
+            // (One the host had no memory for never has bytes.)
+            s.seen == UNSEEN && !s.hosted.unmade()
+        });
     }
 
     /// Whether the kept side is at its ceiling with `adding` more bytes, or
@@ -2467,6 +2542,11 @@ impl<T: StoreTexture> Store<T> {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(T, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            if !self.dropped.is_empty()
+                && let Some(why) = self.dropped.asked(name, crate::host::now_ms())
+            {
+                crate::cardmem::kept_asked_again(why);
+            }
             return None;
         };
         if s.key != *key {
@@ -2481,9 +2561,14 @@ impl<T: StoreTexture> Store<T> {
             add(NOT_FOUND, 1);
             return None;
         }
+        let mut shown_again = 0;
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if self.by_need {
+                s.seen = 0;
+                shown_again = s.bytes;
+            }
             if let Some(p) = s.hosted.placement() {
                 let (pool, heap, generation) = (p.pool(), p.heap(), p.generation());
                 if !self.cold_residency.cold_heaps.is_empty()
@@ -2498,7 +2583,11 @@ impl<T: StoreTexture> Store<T> {
             add(FROM_SHOWN, 1);
         }
         s.users += 1;
-        Some((s.hosted.clone(), s.hashes.clone()))
+        let found = (s.hosted.clone(), s.hashes.clone());
+        if shown_again > 0 {
+            self.take_off(shown_again);
+        }
+        Some(found)
     }
 
     /// `hosted`, a complete texture of `name` that a handle shows from now
@@ -2527,7 +2616,12 @@ impl<T: StoreTexture> Store<T> {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        // (Not [`StoreTexture::unmade`]: that one is false while the memory is yet to be made.)
+        let seen = if hosted.bytes().is_none() { UNSEEN } else { self.looks };
+        if seen == UNSEEN && let Some(unseen) = &mut self.unseen {
+            unseen.push(name);
+        }
+        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, seen, hashes });
         self.drop_coarser_kept(name, frame);
         true
     }
@@ -2548,13 +2642,13 @@ impl<T: StoreTexture> Store<T> {
         frame: u64,
         trim: impl FnOnce(&mut Self),
     ) {
-        let (bytes, key) = {
+        let (bytes, key, seen) = {
             let Some(s) = self.by_name.get_mut(&name).filter(|s| s.hosted.same(hosted)) else { return };
             s.users = s.users.saturating_sub(1);
             if s.users > 0 {
                 return;
             }
-            (s.hosted.bytes(), s.key)
+            (s.hosted.bytes(), s.key, s.seen)
         };
         let Some(bytes) = bytes else {
             if let Some(removed) = self.remove_entry(name) {
@@ -2562,6 +2656,9 @@ impl<T: StoreTexture> Store<T> {
             }
             return;
         };
+        if self.by_need && seen < self.looks {
+            self.give_back(bytes);
+        }
         if self.short_of_room(bytes) && self.has_usable_finer(name, &key) {
             if let Some(removed) = self.remove_entry(name) {
                 if !removed.hosted.leaving() {
@@ -2598,6 +2695,9 @@ impl<T: StoreTexture> Store<T> {
     /// texture is kept because a frame can release tens of textures.
     fn trim(&mut self) {
         let frame = crate::frame::current();
+        if by_need::on() && self.looked != Some(frame) {
+            self.need.get_or_insert_default().reading = by_need::Reading::now();
+        }
         let budget = || {
             let _zone = larp_tracy::zone_fine!("mips: check card memory budget");
             let (figures, look) = crate::cardmem::figures_with_room_look();
@@ -2662,12 +2762,29 @@ impl<T: StoreTexture> Store<T> {
         (self.ceiling, self.high_tier) =
             kept_limit(figures.map(|f| f.target()), self.headroom, self.high_tier, cap);
         self.limit = kept_limit_under(self.ceiling, pressure);
+        self.pressure = pressure;
         self.looked = Some(frame);
+        self.looks += 1;
+        self.see_made();
         self.pressure_need = 0;
         // With a zero ceiling every release adds a drop and leaves kept empty.
         if !self.going.is_empty() {
             let finished = finished();
             expire_going(&mut self.going, finished, frame);
+        }
+        // An explicit cap wins.
+        let by_need = match (&mut self.need, figures, cap) {
+            (Some(need), Some(f), None) => {
+                let going = self.going.iter().fold(0u64, |sum, g| sum.saturating_add(g.2));
+                need.ceiling(frame, f, self.kept_bytes, going)
+            }
+            _ => None,
+        };
+        self.by_need = by_need.is_some();
+        self.short = 0;
+        if let Some((ceiling, short)) = by_need {
+            (self.ceiling, self.short) = (ceiling, short);
+            self.limit = kept_limit_under(ceiling, pressure);
         }
         let had_kept = !self.kept.is_empty();
         if had_kept {
@@ -2683,6 +2800,10 @@ impl<T: StoreTexture> Store<T> {
             }
             return;
         };
+        if self.by_need {
+            // The ceiling left the next textures their room.
+            return;
+        }
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
@@ -2705,6 +2826,7 @@ impl<T: StoreTexture> Store<T> {
     /// ([`Store::drop_oldest`]), reducing any cached card-pressure deficit too.
     fn trim_for_commit_pressure(&mut self, pressure: crate::commit_pressure::CommitPressure, frame: u64) {
         self.limit = self.limit.min(kept_limit_under(self.ceiling, pressure));
+        self.pressure = self.pressure.max(pressure);
         if !self.kept.is_empty() {
             self.trim_to_limit(|store, why| store.drop_oldest(frame, why));
         }
@@ -2712,6 +2834,8 @@ impl<T: StoreTexture> Store<T> {
 
     fn trim_to_limit(&mut self, mut drop_oldest: impl FnMut(&mut Self, crate::cardmem::KeptDrop) -> Option<u64>) {
         while let Some(why) = drop_reason(self.limit, self.kept_bytes, None) {
+            // A ceiling by need is what the target leaves; lowered from that, it is commit pressure's.
+            let why = if self.by_need && self.pressure == crate::commit_pressure::CommitPressure::Normal { crate::cardmem::KeptDrop::Target } else { why };
             let Some(bytes) = drop_oldest(self, why) else { break };
             // A fresh look counts pending drops in the pools or going. Between looks
             // they reduce the cached deficit directly.
@@ -2749,6 +2873,7 @@ impl<T: StoreTexture> Store<T> {
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::kept_dropped(why, s.bytes);
+        self.dropped.note(name, why, crate::host::now_ms());
         self.deferred.push(s.hosted);
         Some(s.bytes)
     }
@@ -3628,7 +3753,7 @@ mod kept_drop_tests {
             let name = Name { path: 0, index: 1, first: 0 };
             store.kept.insert(1, name);
             store.kept_bytes = MB;
-            let entry = Stored { hosted, key: [0; 14], users: 0, since: 1, bytes: MB, hashes: None };
+            let entry = Stored { hosted, key: [0; 14], users: 0, since: 1, bytes: MB, seen: 0, hashes: None };
             store.insert_entry(name, entry);
             assert_eq!(store.drop_oldest(0, KeptDrop::Target), Some(MB));
         });
@@ -3652,7 +3777,7 @@ mod kept_drop_tests {
             let name = Name { path: 0, index: 2, first: 0 };
             store.kept.insert(1, name);
             store.kept_bytes = MB;
-            let entry = Stored { hosted, key: [0; 14], users: 0, since: 1, bytes: MB, hashes: None };
+            let entry = Stored { hosted, key: [0; 14], users: 0, since: 1, bytes: MB, seen: 0, hashes: None };
             store.insert_entry(name, entry);
         }
         super::trim_kept_in(&mips, crate::commit_pressure::CommitPressure::Critical, 1);
@@ -3730,7 +3855,7 @@ pub(crate) fn test_seed_kept(ceiling: u64, textures: Vec<(u32, Arc<Hosted>, u64)
         let name = Name { path: id, index: id, first: 0 };
         store.insert_entry(
             name,
-            Stored { hosted, key: [0; 14], users: 0, since: store.tick, bytes, hashes: None },
+            Stored { hosted, key: [0; 14], users: 0, since: store.tick, bytes, seen: 0, hashes: None },
         );
         store.kept.insert(store.tick, name);
         store.kept_bytes += bytes;
@@ -3879,7 +4004,7 @@ mod kept_pressure_tests {
     use std::sync::Mutex;
 
     use super::{MemoryHeadroom, Mips, Name, Store, Stored, kept_limit, trim_kept_in};
-    use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+    use crate::commit_pressure::CommitPressure::{self, Critical, Normal, Tight};
     use crate::texevents::Hosted;
 
     const GIB: u64 = 1 << 30;
@@ -3907,6 +4032,7 @@ mod kept_pressure_tests {
             users,
             since,
             bytes,
+            seen: 0,
             hashes: None,
         };
         for n in 0..kept {
@@ -3990,6 +4116,76 @@ mod kept_pressure_tests {
         assert!(none.lock().unwrap().is_none());
     }
 
+    /// A store that keeps `kept` textures of 1 MiB each.
+    fn small_ones(kept: u32) -> Store {
+        let mut s = Store::default();
+        for n in 0..kept {
+            s.tick += 1;
+            let hosted = Hosted::never_made();
+            s.insert_entry(name(n), Stored { hosted, key: [0; 14], users: 0, since: s.tick, bytes: MIB, seen: 0, hashes: None });
+            s.kept.insert(s.tick, name(n));
+            s.kept_bytes += MIB;
+        }
+        s
+    }
+
+    /// A look by need in `frame`, at a card with a budget of 7000 MiB and `used` MiB in use, of
+    /// them 1500 in the heaps, `taken` MiB of these by textures shown and kept.
+    fn look_by_need(s: &mut Store, frame: u64, used: u64, taken: u64, cap: Option<u64>, pressure: CommitPressure) {
+        let card = crate::cardmem::Figures { budget: 7000 * MIB, system: 7000 * MIB, used: used * MIB };
+        // Blocks of 32 MiB, and nothing placed since the start.
+        let reading = super::by_need::Reading { held: [1500 * MIB, taken * MIB], placed: 0, block: 32 * MIB };
+        s.need.get_or_insert_default().reading = Some(reading);
+        s.trim_with_pressure(
+            frame,
+            pressure,
+            || (Some(card), cap, 1),
+            || 0,
+            || Some([1500 * MIB, taken * MIB]),
+            |store, why| {
+                assert_eq!(why, if pressure == Normal && cap.is_none() { crate::cardmem::KeptDrop::Target } else { crate::cardmem::KeptDrop::Ceiling });
+                store.drop_oldest(frame, why)
+            },
+        );
+    }
+
+    #[test]
+    fn by_need_keeps_past_the_fixed_ceiling_and_drops_only_what_does_not_fit() {
+        // The others hold 5000 of a target of 6781.25: 1781.25 for the heaps, an eighth of it free.
+        const SHARE: u64 = (7000 * MIB - 7000 * MIB / 32) - 5000 * MIB;
+        const FITS: u64 = SHARE - SHARE / 8;
+        let mut s = small_ones(800);
+        look_by_need(&mut s, FRAME + 1, 6500, 1400, None, Normal);
+        assert_eq!(s.kept.len(), 800, "the fixed ceiling is 282 MiB and its reserve 437");
+        assert_eq!(s.limit, FITS - 600 * MIB);
+
+        // 300 MiB more are shown: only what is too much goes.
+        look_by_need(&mut s, FRAME + 2, 6500, 1700, None, Normal);
+        assert_eq!(s.limit, FITS - 900 * MIB);
+        assert_eq!(s.kept.len() as u64, (FITS - 900 * MIB) / MIB);
+        assert_eq!(s.pressure_need, 0);
+    }
+
+    #[test]
+    fn by_need_yields_to_commit_pressure_to_a_cap_and_past_the_budget() {
+        let mut s = small_ones(800);
+        look_by_need(&mut s, FRAME + 1, 6500, 1400, None, Tight);
+        assert_eq!((s.limit, s.kept_bytes), (s.ceiling / 2, s.ceiling / 2 / MIB * MIB), "half when tight");
+        look_by_need(&mut s, FRAME + 2, 6500, 1400, None, Critical);
+        assert_eq!((s.limit, s.kept.len()), (0, 0), "none when critical");
+
+        let mut s = small_ones(300);
+        look_by_need(&mut s, FRAME + 1, 6500, 1400, Some(200 * MIB), Normal);
+        assert_eq!((s.by_need, s.limit), (false, 200 * MIB), "LARP_KEPT_MIPS_MB wins");
+
+        // Past the budget the fixed rule holds: its ceiling is a twenty-fourth of the target.
+        let mut s = small_ones(0);
+        look_by_need(&mut s, FRAME + 1, 7001, 1400, None, Normal);
+        assert!(!s.by_need);
+        assert_eq!(s.limit, (7000 * MIB - 7000 * MIB / 32) / 24);
+        assert_ne!(s.pressure_need, 0);
+    }
+
     #[test]
     fn commit_pressure_composes_with_high_tier_ceiling_and_card_pressure_deficit() {
         let large_card = crate::cardmem::Figures { budget: 24 * GIB, system: 24 * GIB, used: 0 };
@@ -4005,6 +4201,7 @@ mod kept_pressure_tests {
             users: 0,
             since,
             bytes,
+            seen: 0,
             hashes: None,
         };
         for n in 0..4 {
@@ -6898,7 +7095,8 @@ mod store_content_tests {
     use std::sync::Arc;
 
     struct FakeState {
-        bytes: Option<u64>,
+        /// As `Hosted` has it: unset until its memory is asked for, then none if the host had none for it.
+        bytes: std::sync::OnceLock<Option<u64>>,
         leaving: bool,
     }
 
@@ -6907,15 +7105,23 @@ mod store_content_tests {
 
     impl FakeTexture {
         fn made(bytes: u64) -> Self {
-            Self(Arc::new(FakeState { bytes: Some(bytes), leaving: false }))
+            Self(Arc::new(FakeState { bytes: Some(bytes).into(), leaving: false }))
         }
 
         fn leaving(bytes: u64) -> Self {
-            Self(Arc::new(FakeState { bytes: Some(bytes), leaving: true }))
+            Self(Arc::new(FakeState { bytes: Some(bytes).into(), leaving: true }))
         }
 
         fn unmade() -> Self {
-            Self(Arc::new(FakeState { bytes: None, leaving: false }))
+            Self(Arc::new(FakeState { bytes: None::<u64>.into(), leaving: false }))
+        }
+
+        fn pending() -> Self {
+            Self(Arc::new(FakeState { bytes: Default::default(), leaving: false }))
+        }
+
+        fn make(&self, bytes: u64) {
+            self.0.bytes.set(Some(bytes)).expect("pending until now");
         }
     }
 
@@ -6925,11 +7131,11 @@ mod store_content_tests {
         }
 
         fn unmade(&self) -> bool {
-            self.0.bytes.is_none()
+            matches!(self.0.bytes.get(), Some(None))
         }
 
         fn bytes(&self) -> Option<u64> {
-            self.0.bytes
+            self.0.bytes.get().copied().flatten()
         }
 
         fn placement(&self) -> Option<&crate::texheap::Placement> {
@@ -7409,6 +7615,212 @@ mod store_content_tests {
     }
 
     #[test]
+    fn by_need_a_texture_released_after_the_look_takes_no_other_ones_place() {
+        let trim = |store: &mut Store<FakeTexture>| store.trim_to_limit(|store, why| store.drop_oldest(1, why));
+        for (by_need, left) in [(true, 2), (false, 1)] {
+            let mut store = roomy();
+            let (old, new) = (FakeTexture::made(64), FakeTexture::made(64));
+            keep(&mut store, name(1, 0, 0), &old, 1);
+            enter(&mut store, name(2, 0, 0), &new, 1);
+            // The look left room for what was kept then, with the other one shown.
+            (store.limit, store.ceiling, store.by_need, store.looks) = (64, 64, by_need, 1);
+            store.release_at(name(2, 0, 0), &new, 1, trim);
+            assert_eq!(store.kept.len(), left, "by need: {by_need}");
+        }
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    /// A look by need in `frame` at a card whose streamed textures' heaps hold `taken` bytes in use,
+    /// or, with a look made in `frame` already, a trim to its limit.
+    fn look(store: &mut Store<FakeTexture>, frame: u64, pressure: crate::commit_pressure::CommitPressure, taken: u64) {
+        let card = crate::cardmem::Figures { budget: 7000 * MIB, system: 7000 * MIB, used: 6500 * MIB };
+        store.need.get_or_insert_default().reading =
+            Some(super::by_need::Reading { held: [1500 * MIB, taken], placed: 0, block: 32 * MIB });
+        let budget = || (Some(card), None, 1);
+        store.trim_with_pressure(frame, pressure, budget, || 0, || None, |store, why| store.drop_oldest(frame, why));
+        assert!(store.by_need);
+    }
+
+    /// What the last look left the kept side, below zero where the shown textures are short.
+    fn left(store: &Store<FakeTexture>) -> i64 {
+        assert!(store.ceiling == 0 || store.short == 0);
+        assert_eq!(store.limit, kept_limit_under(store.ceiling, store.pressure));
+        store.ceiling as i64 - store.short as i64
+    }
+
+    fn find(store: &mut Store<FakeTexture>, name: Name) -> FakeTexture {
+        let (texture, _) = store.find(name, &[0; 14], 0).expect("in the store");
+        assert_consistent(store);
+        texture
+    }
+
+    #[test]
+    fn by_need_a_release_after_the_look_pays_what_the_shown_textures_are_short_of_first() {
+        use crate::commit_pressure::CommitPressure::{self, Critical, Normal, Tight};
+        const TAKEN: u64 = 1700 * MIB;
+        let mut probe = Store::<FakeTexture>::default();
+        look(&mut probe, 1, Normal, TAKEN);
+        let short = probe.short;
+        assert!((probe.limit, probe.ceiling) == (0, 0) && short > 100, "past their room by {short}");
+        // Textures shown at a look that leaves the kept side no room, then released in its frame: the limit
+        // and the bytes kept after each.
+        let releases = |pressure: CommitPressure, sizes_past_short: [i64; 3]| {
+            let mut store = Store::<FakeTexture>::default();
+            let mut path = 0;
+            let shown = sizes_past_short.map(|size| {
+                path += 1;
+                let bytes = if path == 1 { short.checked_add_signed(size).unwrap() } else { size as u64 };
+                let texture = FakeTexture::made(bytes);
+                enter(&mut store, name(path, 0, 0), &texture, 1);
+                (name(path, 0, 0), texture)
+            });
+            look(&mut store, 1, pressure, TAKEN);
+            shown.map(|(name, texture)| {
+                store.release_at(name, &texture, 1, |store| look(store, 1, pressure, TAKEN));
+                (store.limit, store.kept_bytes)
+            })
+        };
+        // The first one leaves the shown textures 10 bytes short; 40 of the second one's 50 are room.
+        assert_eq!(releases(Normal, [-10, 50, 30]), [(0, 0), (40, 0), (70, 30)]);
+        assert_eq!(releases(Tight, [-10, 50, 30]), [(0, 0), (20, 0), (35, 30)]);
+        assert_eq!(releases(Critical, [-10, 50, 30]), [(0, 0); 3]);
+        assert_eq!(releases(Critical, [10, 50, 30]), [(0, 0); 3]);
+    }
+
+    /// A texture found and released again and again in one frame leaves the ceiling where it was, at every
+    /// commit pressure, also where its bytes are more than the ceiling holds.
+    #[test]
+    fn by_need_finding_and_releasing_one_texture_never_raises_the_ceiling() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        for pressure in [Normal, Tight, Critical] {
+            for ceiling in [None, Some(10)] {
+                let mut store = Store::<FakeTexture>::default();
+                let one = name(1, 0, 0);
+                keep(&mut store, one, &FakeTexture::made(32), 1);
+                // (Critical pressure would drop it at the look, and does so at the end.)
+                look(&mut store, 1, Normal, 1000 * MIB);
+                store.pressure = pressure;
+                if let Some(ceiling) = ceiling {
+                    store.ceiling = ceiling;
+                }
+                store.limit = kept_limit_under(store.ceiling, pressure);
+                let before = left(&store);
+                for _ in 0..5 {
+                    let texture = find(&mut store, one);
+                    assert_eq!((left(&store), store.kept_bytes), (before - 32, 0), "{pressure:?}");
+                    release(&mut store, one, &texture, 1);
+                    assert_eq!((left(&store), store.kept_bytes), (before, 32), "{pressure:?}");
+                }
+                look(&mut store, 1, pressure, 1000 * MIB);
+                assert_eq!(store.kept.len(), usize::from(pressure != Critical && ceiling.is_none()), "{pressure:?}");
+            }
+        }
+    }
+
+    /// No look has counted a texture that came after the last one: its release makes no room, and neither do
+    /// finding and releasing it. From the next look on it counts as any other.
+    #[test]
+    fn by_need_a_texture_no_look_has_counted_makes_no_room() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        for pressure in [Normal, Tight, Critical] {
+            let mut store = Store::<FakeTexture>::default();
+            look(&mut store, 1, pressure, 1000 * MIB);
+            let before = left(&store);
+            let (new, late, later) = (name(1, 0, 0), name(2, 0, 0), name(3, 0, 0));
+            enter(&mut store, new, &FakeTexture::made(32), 1);
+            let texture = store.by_name[&new].hosted.clone();
+            for _ in 0..3 {
+                release(&mut store, new, &texture, 1);
+                assert_eq!(left(&store), before, "{pressure:?}");
+                find(&mut store, new);
+                assert_eq!(left(&store), before - 32, "{pressure:?}");
+            }
+
+            // Made only after it entered: the look that finds it made may have read the heaps before that.
+            let made_late = [late, later].map(|name| {
+                let texture = FakeTexture::pending();
+                enter(&mut store, name, &texture, 1);
+                texture
+            });
+            look(&mut store, 2, pressure, 1000 * MIB);
+            assert_eq!(store.unseen, Some(vec![late, later]));
+            made_late.iter().for_each(|texture| texture.make(64));
+            look(&mut store, 3, pressure, 1000 * MIB);
+            assert_eq!(store.unseen, Some(vec![]));
+            let before = left(&store);
+            release(&mut store, late, &made_late[0], 3);
+            assert_eq!(left(&store), before, "{pressure:?}");
+            release(&mut store, new, &texture, 3);
+            assert_eq!(left(&store), before + 32, "{pressure:?}: counted by the looks since");
+
+            look(&mut store, 4, pressure, 1000 * MIB);
+            let before = left(&store);
+            release(&mut store, later, &made_late[1], 4);
+            assert_eq!(left(&store), before + 64, "{pressure:?}: counted by the last look");
+        }
+    }
+
+    /// A texture can enter long before its memory is made. One made only after a look, and released before the
+    /// next one, was in no look's reading: it makes no room. One the host has no memory for never does.
+    #[test]
+    fn by_need_a_texture_still_pending_at_a_look_makes_no_room() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        for pressure in [Normal, Tight, Critical] {
+            let mut store = Store::<FakeTexture>::default();
+            look(&mut store, 1, pressure, 1000 * MIB);
+            let (pending, failed) = (name(1, 0, 0), name(2, 0, 0));
+            let textures = (FakeTexture::pending(), FakeTexture::unmade());
+            enter(&mut store, pending, &textures.0, 1);
+            enter(&mut store, failed, &textures.1, 1);
+            look(&mut store, 2, pressure, 1000 * MIB);
+            assert_eq!(store.unseen, Some(vec![pending]), "the other one is not waited for");
+            let before = left(&store);
+            textures.0.make(32);
+            release(&mut store, pending, &textures.0, 2);
+            assert_eq!((left(&store), store.kept_bytes), (before, 32), "{pressure:?}");
+            release(&mut store, failed, &textures.1, 2);
+            assert_eq!((left(&store), store.kept_bytes), (before, 32), "{pressure:?}");
+        }
+    }
+
+    /// Textures that entered pending before the first look by need are followed from that look on.
+    #[test]
+    fn by_need_a_texture_from_before_the_first_look_counts_once_looks_have_seen_it() {
+        let mut store = Store::<FakeTexture>::default();
+        let textures = [name(1, 0, 0), name(2, 0, 0)].map(|name| (name, FakeTexture::pending()));
+        for (name, texture) in &textures {
+            enter(&mut store, *name, texture, 1);
+        }
+        assert_eq!(store.unseen, None, "nothing is listed before it");
+        let look = |store: &mut Store<FakeTexture>, frame| {
+            look(store, frame, crate::commit_pressure::CommitPressure::Normal, 1000 * MIB);
+            left(store)
+        };
+        look(&mut store, 1);
+        textures.iter().for_each(|(_, texture)| texture.make(32));
+        let [(uncounted, first), (counted, second)] = &textures;
+        let before = look(&mut store, 2);
+        release(&mut store, *uncounted, first, 2);
+        assert_eq!(left(&store), before, "the look may have read the heaps before it was made");
+        let before = look(&mut store, 3);
+        release(&mut store, *counted, second, 3);
+        assert_eq!(left(&store), before + 32);
+    }
+
+    #[test]
+    fn a_dropped_name_asked_for_again_is_told_once() {
+        let mut store = roomy();
+        let (one, other) = (name(1, 0, 0), name(2, 0, 0));
+        keep(&mut store, one, &FakeTexture::made(64), 1);
+        assert_eq!(store.drop_oldest(1, crate::cardmem::KeptDrop::Ceiling), Some(64));
+        assert!(store.find(other, &[0; 14], 0).is_none());
+        assert!(!store.dropped.is_empty(), "another name was asked for");
+        assert!(store.find(one, &[0; 14], 0).is_none());
+        assert!(store.dropped.is_empty());
+    }
+
+    #[test]
     fn superseding_leaving_coarser_does_not_double_count_retirement() {
         let mut store = Store::<FakeTexture>::default();
         let coarse = name(3, 7, 6);
@@ -7663,7 +8075,7 @@ mod store_content_tests {
             let texture_name = name(path, 0, 0);
             store.insert_entry(
                 texture_name,
-                Stored { hosted: FakeTexture::made(1), key: [0; 14], users: 0, since, bytes: 1, hashes: None },
+                Stored { hosted: FakeTexture::made(1), key: [0; 14], users: 0, since, bytes: 1, seen: 0, hashes: None },
             );
             store.kept.insert(since, texture_name);
             store.kept_bytes += 1;
@@ -7673,7 +8085,7 @@ mod store_content_tests {
             let texture_name = name(1, 0, first);
             store.insert_entry(
                 texture_name,
-                Stored { hosted: FakeTexture::made(1), key: [0; 14], users: 0, since, bytes: 1, hashes: None },
+                Stored { hosted: FakeTexture::made(1), key: [0; 14], users: 0, since, bytes: 1, seen: 0, hashes: None },
             );
             store.kept.insert(since, texture_name);
             store.kept_bytes += 1;

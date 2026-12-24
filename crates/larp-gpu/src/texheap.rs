@@ -313,6 +313,24 @@ pub(crate) fn sweep_bytes() -> Option<[u64; 2]> {
     Some(totals)
 }
 
+/// The bytes of every heap on the card, those of one texture included, and of
+/// them those taken by pieces that are not on their way out ([`sweep_bytes`]).
+/// `None` before the first texture.
+pub(crate) fn held_bytes() -> Option<[u64; 2]> {
+    let [pools, taken] = sweep_bytes()?;
+    let [heaps, _] = bytes()?;
+    Some([heaps, taken + heaps.saturating_sub(pools)])
+}
+
+/// The bytes of the textures placed since the start ([`placed_bytes`]).
+static PLACED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The bytes of all textures placed in a heap since the start, whether they are
+/// still there or not.
+pub(crate) fn placed_bytes() -> u64 {
+    PLACED_BYTES.load(Ordering::Relaxed)
+}
+
 /// Use still owed by a pool after the pieces waiting for retirement return.
 pub(crate) fn sweep_taken(taken: u64, pending: u64) -> u64 {
     taken.saturating_sub(pending)
@@ -807,6 +825,7 @@ pub(crate) fn texture(
         _ => {}
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
+    PLACED_BYTES.fetch_add(bytes, Ordering::Relaxed);
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         // Only pieces of 128 KiB or less go to the pool of small textures (`shim.cpp`
@@ -1115,6 +1134,7 @@ fn piece_for(
         _ => {}
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
+    PLACED_BYTES.fetch_add(size, Ordering::Relaxed);
     crate::made::at("title texture placed in a heap", size);
     Some(Piece { piece, heap, offset })
 }
