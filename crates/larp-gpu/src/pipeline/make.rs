@@ -1709,11 +1709,21 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let can_retry = || limited && inline() && matches!(p.queue_state.load(Ordering::Relaxed), QUEUED | REQUESTED);
         let (lock, done) = &p.done;
         let mut said = Duration::from_secs(60);
+        let mut title_demand = None;
         loop {
+            // Avoid a global priority boost if the pipeline has already been made.
+            // The completion check under the lock below remains authoritative.
+            if p.made.get().is_some() {
+                break;
+            }
+            if title_demand.is_none() {
+                title_demand = Some(TitleDemand::enter(boost_busy_workers_enabled()));
+            }
             // A worker that took it ([`Queue::pop`] sets its maker under the
             // queue's lock) runs below normal, this thread does not, so it is
             // raised for as long as it makes it; outside the completion lock.
             boost_maker(p);
+            boost_busy_workers();
             {
                 let held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if p.made.get().is_some() {
@@ -2025,6 +2035,11 @@ fn claim_unbounded_in(queue: &Mutex<Queue>, p: &Pending) -> bool {
 /// [`super::blobs::in_play`]).
 fn make_here(p: &Pending, permit: Option<CompilePermit<'_>>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
+    let _title_demand = TitleDemand::enter(boost_busy_workers_enabled());
+    // Raise any below-normal background workers currently inside driver
+    // pipeline creation so they cannot hold a driver-global shader-cache lock
+    // at lower priority while this normal-priority title thread compiles.
+    boost_busy_workers();
     waits().making(true);
     let began = Instant::now();
     p.make(None);
@@ -2158,18 +2173,32 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
+fn wait_needs_busy_worker_boost(made: bool, remaining: Duration) -> bool {
+    !made && !remaining.is_zero()
+}
+
 /// Waits until `p` is made or `left` has passed. At each wake the worker
 /// making it, once one has taken it, is raised to normal priority
-/// ([`boost_maker`]), outside the completion lock; `made` is looked at under the
-/// lock before each wait, and set before the lock is taken to notify, so no
-/// notification is missed. A pipeline still queued when the wait begins has
-/// no maker to raise, and the next wake may be its own completion: the
-/// worker that takes it raises itself then, the ask being made before
-/// ([`boost_on_pop`]).
+/// ([`boost_maker`]), along with any other busy workers that may hold a
+/// shared driver lock ([`boost_busy_workers`]), outside the completion lock;
+/// `made` is looked at under the lock before each wait, and set before the
+/// lock is taken to notify, so no notification is missed. A pipeline still
+/// queued when the wait begins has no maker to raise, and the next wake may
+/// be its own completion: the worker that takes it raises itself then, the
+/// ask being made before ([`boost_on_pop`]).
 fn until_made(p: &Pending, started: Instant, left: Duration) {
     let (lock, done) = &p.done;
+    let mut title_demand = None;
     loop {
+        let rest = left.saturating_sub(started.elapsed());
+        if !wait_needs_busy_worker_boost(p.made.get().is_some(), rest) {
+            break;
+        }
+        if title_demand.is_none() {
+            title_demand = Some(TitleDemand::enter(boost_busy_workers_enabled()));
+        }
         boost_maker(p);
+        boost_busy_workers();
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
         if p.made.get().is_some() {
             break;
@@ -3146,7 +3175,9 @@ fn progress() {
                         blob_writer_skipped_full = super::blobs::skipped_full(),
                         shader_cache_hits,
                         shader_cache_misses,
+                        // Counts `boost_maker`, `boost_on_pop`, and (when `LARP_BOOST_BUSY_WORKERS=1`) `boost_busy_workers` together.
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
+                        worker_priority_boosts_scope = "maker+pop+busy",
                         new_shader_weight = progress_shader_weight(measured),
                         new_shader_weight_measured = measured.is_some(),
                         "pipelines: every queued one is made, {}",
@@ -4487,10 +4518,16 @@ const BOOST_CHECKING: u8 = 1;
 const BOOST_RAISED: u8 = 2;
 
 /// Workers raised to normal priority by a thread waiting for the pipeline
-/// they make ([`boost_maker`]), until they set themselves back
-/// ([`after_made`]). Set and cleared only under the worker's lock
-/// ([`PRIORITY_LOCKS`]); read without it only to skip taking it.
+/// they make ([`boost_maker`]) or compiling on a title thread
+/// ([`boost_busy_workers`]), until they set themselves back ([`after_made`]).
+/// Set and cleared only under the worker's lock ([`PRIORITY_LOCKS`]); read
+/// without it only to skip taking it.
 static BOOSTED: [Aligned<AtomicU8>; BOOSTABLE] = [const { Aligned(AtomicU8::new(BOOST_NONE)) }; BOOSTABLE];
+
+/// Whether worker `i` is currently inside `Pending::make` (set before entering
+/// `make` and cleared on exit before [`after_made`], sequentially consistent,
+/// matching [`BOOST_CHECKING`] in [`raise_marked`]).
+static WORKER_BUSY: [Aligned<AtomicBool>; BOOSTABLE] = [const { Aligned(AtomicBool::new(false)) }; BOOSTABLE];
 
 /// Taken around each change of worker `i`'s priority and of its mark in
 /// [`BOOSTED`], by the worker and by the threads that raise it: every
@@ -4653,27 +4690,158 @@ fn boost_maker_in(p: &Pending, locks: &[Aligned<Mutex<()>>], marks: &[Aligned<At
     raise_marked(lock, mark, || target() == Some(i), || raise(i))
 }
 
+fn raise_worker_priority(i: usize) -> bool {
+    let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
+    // SAFETY: a handle of ours with the right to set the priority, never closed.
+    handle != 0
+        && unsafe {
+            use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+            SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
+        }
+}
+
 /// Raises the worker making `p` to normal priority, for a thread that waits
 /// for it: a below-normal worker is otherwise preempted by the title's own
 /// threads while the title's render thread waits on it (priority
 /// inversion). Once per worker until it sets itself back ([`after_made`]);
 /// never one that is done with `p` ([`boost_maker_in`]).
 fn boost_maker(p: &Pending) {
-    let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
-        let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
-        // SAFETY: a handle of ours with the right to set the priority, never closed.
-        handle != 0
-            && unsafe {
-                use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
-                SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
-            }
-    });
+    let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, raise_worker_priority);
     if raised {
         BOOSTS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Workers raised by a waiting thread ([`boost_maker`]), since the start.
+/// Raises every busy boostable worker in `busy[..count]` through `locks` and
+/// `marks` ([`raise_marked`]): returns how many workers were raised.
+fn boost_busy_workers_in(
+    count: usize,
+    busy: &[Aligned<AtomicBool>],
+    locks: &[Aligned<Mutex<()>>],
+    marks: &[Aligned<AtomicU8>],
+    mut can_raise: impl FnMut(usize) -> bool,
+    mut raise: impl FnMut(usize) -> bool,
+) -> usize {
+    let n = count.min(busy.len()).min(locks.len()).min(marks.len());
+    let mut raised = 0usize;
+    for i in 0..n {
+        if !busy[i].0.load(Ordering::SeqCst) || !can_raise(i) {
+            continue;
+        }
+        if raise_marked(&locks[i].0, &marks[i].0, || busy[i].0.load(Ordering::SeqCst), || raise(i)) {
+            raised += 1;
+        }
+    }
+    raised
+}
+
+/// Clears worker `slot`'s busy flag when a crashed worker is abandoned in
+/// [`compiler_crashed`] / [`lost`].
+fn clear_worker_busy(slot: usize) {
+    if let Some(flag) = WORKER_BUSY.get(slot) {
+        flag.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Opt-in switch for raising all busy background pipeline workers while a
+/// title thread waits for or compiles a pipeline (`LARP_BOOST_BUSY_WORKERS=1`).
+/// Off by default so the existing maker-only boost remains the default until
+/// paired first-use stall measurements confirm a win.
+fn boost_busy_workers_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_BOOST_BUSY_WORKERS"))
+}
+
+/// Number of title threads currently waiting for or compiling a pipeline while
+/// `LARP_BOOST_BUSY_WORKERS=1`. Pairs with [`WORKER_BUSY`] + [`BUSY`] using
+/// `SeqCst` so a worker that starts `Pending::make` after a title thread's
+/// [`boost_busy_workers`] scan still raises itself via
+/// [`boost_for_title_demand`].
+static TITLE_DEMAND: AtomicUsize = AtomicUsize::new(0);
+
+/// Tracks active title-thread wait/compile demand in `counter` while
+/// `LARP_BOOST_BUSY_WORKERS=1`. When disabled, this is a no-op.
+struct TitleDemand<'a>(Option<&'a AtomicUsize>);
+
+impl TitleDemand<'static> {
+    fn enter(enabled: bool) -> Self {
+        Self::enter_in(&TITLE_DEMAND, enabled)
+    }
+}
+
+impl<'a> TitleDemand<'a> {
+    fn enter_in(counter: &'a AtomicUsize, enabled: bool) -> Self {
+        if enabled {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Self(Some(counter))
+        } else {
+            Self(None)
+        }
+    }
+}
+
+impl Drop for TitleDemand<'_> {
+    fn drop(&mut self) {
+        if let Some(counter) = self.0 {
+            counter.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Raises a worker that just entered `Pending::make` after a title thread's
+/// [`boost_busy_workers`] scan if title demand is already active.
+fn boost_for_title_demand(lock: &Mutex<()>, mark: &AtomicU8, title_demand: &AtomicUsize, raise: impl FnOnce() -> bool) -> bool {
+    title_demand.load(Ordering::SeqCst) > 0 && raise_marked(lock, mark, || true, raise)
+}
+
+/// Raises all currently busy background pipeline workers to normal priority
+/// while a title thread waits for or compiles a pipeline. Drivers serialize
+/// pipeline creation and shader-cache storage on internal locks (e.g.
+/// `nvwgf2umx.dll` / `NvMemMapStoragex.dll`), so any below-normal worker
+/// holding that driver lock can invert priority against a waiting title thread
+/// even when the worker is compiling a different pipeline.
+fn boost_busy_workers() {
+    if !boost_busy_workers_enabled() || BUSY.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let count = NEXT_SLOT.load(Ordering::Acquire).min(BOOSTABLE);
+    let raised = boost_busy_workers_in(
+        count,
+        &WORKER_BUSY,
+        &PRIORITY_LOCKS,
+        &BOOSTED,
+        |i| WORKER_HANDLES[i].load(Ordering::Acquire) != 0,
+        raise_worker_priority,
+    );
+    if raised > 0 {
+        BOOSTS.fetch_add(raised as u64, Ordering::Relaxed);
+    }
+}
+
+/// Marks worker `slot` busy in [`WORKER_BUSY`] for the duration of
+/// `Pending::make`, clearing it on drop before [`after_made`].
+struct WorkerBusy(Option<&'static AtomicBool>);
+
+impl WorkerBusy {
+    fn enter(slot: usize) -> Self {
+        let flag = WORKER_BUSY.get(slot).map(|a| &a.0);
+        if let Some(flag) = flag {
+            flag.store(true, Ordering::SeqCst);
+        }
+        Self(flag)
+    }
+}
+
+impl Drop for WorkerBusy {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0 {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Workers raised by a waiting thread or on pop ([`boost_maker`],
+/// [`boost_busy_workers`], [`boost_on_pop`]), since the start.
 static BOOSTS: AtomicU64 = AtomicU64::new(0);
 
 /// Gives up a pipeline's maker (`slot`, [`Pending::maker`]) when the worker
@@ -4716,7 +4884,7 @@ struct HoldRole {
 }
 
 fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
-    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+    let slot = NEXT_SLOT.fetch_add(1, Ordering::AcqRel);
     let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{slot}"));
     if let Some(stack) = worker_stack() {
         builder = builder.stack_size(stack);
@@ -4762,18 +4930,28 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
                 set_own_thread_priority(normal);
             });
             let began = Instant::now();
-            BUSY.fetch_add(1, Ordering::Relaxed);
             {
                 // Cleared however `make` ends: no stale maker for a waiter
                 // to raise. If the compiler crashes in here this thread never
                 // returns: `lost` accounts for what follows for it.
                 // Its permit too: given back by `lost` then, once.
+                // `WorkerBusy::enter` runs before `BUSY.fetch_add(Release)` so
+                // any waiter observing `BUSY != 0` via Acquire sees
+                // `WORKER_BUSY[slot] == true`, and `_worker_busy` still drops
+                // before `BUSY.fetch_sub` and `after_made`.
                 let _permit = permit;
                 let _making = Making::new(&p.maker, worker_id(slot));
+                let _worker_busy = WorkerBusy::enter(slot);
+                BUSY.fetch_add(1, Ordering::SeqCst);
+                if boost_busy_workers_enabled()
+                    && boost_for_title_demand(lock, mark, &TITLE_DEMAND, || set_own_thread_priority(true))
+                {
+                    BOOSTS.fetch_add(1, Ordering::Relaxed);
+                }
                 let _compile = Compile::begin(slot, &p);
                 p.make(mask);
             }
-            BUSY.fetch_sub(1, Ordering::Relaxed);
+            BUSY.fetch_sub(1, Ordering::Release);
             // Raised by a waiter: only the worker sets itself back, at its
             // next pipeline ([`after_made`]).
             raised = after_made(lock, mark, raised);
@@ -5367,6 +5545,7 @@ unsafe extern "system" fn compiler_crashed(
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let _ = COMPILING.try_with(|c| c.set(false));
+        clear_worker_busy(slot);
         FAULT_ACCESS[slot].store(record.ExceptionInformation[0], Ordering::Relaxed);
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
         FAULT_RIP[slot].store(rip, Ordering::Relaxed);
@@ -5440,6 +5619,7 @@ fn watch() {
 
 /// The worker at `slot` is gone with the pipeline it was making.
 fn lost(slot: usize) {
+    clear_worker_busy(slot);
     // It never returns to give back its compile permit ([`CompilePermit`]
     // is not dropped on its thread): given back here, once, as a worker that
     // leaves gives its back, and the workers waiting for one are woken.
@@ -5493,7 +5673,7 @@ fn lost(slot: usize) {
     }
     // The crashed worker never comes back from its compile: drop its busy
     // and worker counts before replacing it, and count its queue slot done.
-    BUSY.fetch_sub(1, Ordering::Relaxed);
+    BUSY.fetch_sub(1, Ordering::Release);
     WORKERS.fetch_sub(1, Ordering::Relaxed);
     finished(&p);
     // Each crashed worker stays parked with what the driver allocated for
@@ -9327,6 +9507,138 @@ mod tests {
         assert_eq!(boosted[1].load(Ordering::SeqCst), BOOST_NONE);
     }
 
+    #[test]
+    fn wait_needs_busy_worker_boost_only_while_unmade_and_with_budget() {
+        assert!(!wait_needs_busy_worker_boost(true, Duration::from_secs(1)));
+        assert!(!wait_needs_busy_worker_boost(false, Duration::ZERO));
+        assert!(wait_needs_busy_worker_boost(
+            false,
+            Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn boost_for_title_demand_raises_late_starting_worker_and_is_idempotent() {
+        let demand = AtomicUsize::new(0);
+        let (lock, mark) = priority_slot();
+
+        // No active title demand -> late-starting worker stays unraised.
+        assert!(!boost_for_title_demand(&lock, &mark, &demand, || panic!("no title demand")));
+        assert_eq!(mark.load(Ordering::SeqCst), BOOST_NONE);
+
+        // Disabled guard leaves demand untouched.
+        {
+            let _disabled = TitleDemand::enter_in(&demand, false);
+            assert_eq!(demand.load(Ordering::SeqCst), 0);
+            assert!(!boost_for_title_demand(&lock, &mark, &demand, || panic!("disabled")));
+        }
+
+        // Enabled guard marks active demand so a worker starting after the scan raises itself.
+        let mut raises = 0;
+        {
+            let _active = TitleDemand::enter_in(&demand, true);
+            assert_eq!(demand.load(Ordering::SeqCst), 1);
+            assert!(boost_for_title_demand(&lock, &mark, &demand, || {
+                raises += 1;
+                true
+            }));
+            assert_eq!(raises, 1);
+            assert_eq!(mark.load(Ordering::SeqCst), BOOST_RAISED);
+            // Already raised -> second check is a no-op.
+            assert!(!boost_for_title_demand(&lock, &mark, &demand, || panic!("already raised")));
+        }
+        assert_eq!(demand.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn boost_busy_workers_raises_other_busy_workers_and_clears_via_after_made() {
+        let busy = [
+            Aligned(AtomicBool::new(false)),
+            Aligned(AtomicBool::new(true)),
+            Aligned(AtomicBool::new(true)),
+            Aligned(AtomicBool::new(true)),
+        ];
+        let locks = [const { Aligned(Mutex::new(())) }; 4];
+        let marks = [const { Aligned(AtomicU8::new(BOOST_NONE)) }; 4];
+        // Worker 2 is already raised; worker 3 has no thread handle; only worker 1 should be raised.
+        marks[2].0.store(BOOST_RAISED, Ordering::SeqCst);
+
+        let mut raised = Vec::new();
+        let count = boost_busy_workers_in(
+            4,
+            &busy,
+            &locks,
+            &marks,
+            |i| i != 3,
+            |i| {
+                raised.push(i);
+                true
+            },
+        );
+        assert_eq!(count, 1);
+        assert_eq!(raised, vec![1]);
+        assert_eq!(marks[0].0.load(Ordering::SeqCst), BOOST_NONE);
+        assert_eq!(marks[1].0.load(Ordering::SeqCst), BOOST_RAISED);
+        assert_eq!(marks[2].0.load(Ordering::SeqCst), BOOST_RAISED);
+        assert_eq!(marks[3].0.load(Ordering::SeqCst), BOOST_NONE);
+
+        // Second call while still busy is a no-op (idempotent).
+        assert_eq!(
+            boost_busy_workers_in(4, &busy, &locks, &marks, |i| i != 3, |_| panic!("already raised or unhandleable")),
+            0
+        );
+
+        // Worker 1 finishes its pipeline: clears busy, then `after_made` resets its mark.
+        busy[1].0.store(false, Ordering::SeqCst);
+        assert_eq!(after_made(&locks[1].0, &marks[1].0, Some(false)), None);
+        assert_eq!(marks[1].0.load(Ordering::SeqCst), BOOST_NONE);
+        // Idle worker 1 is not raised again.
+        assert_eq!(
+            boost_busy_workers_in(4, &busy, &locks, &marks, |i| i != 3, |_| panic!("worker 1 is idle")),
+            0
+        );
+    }
+
+    #[test]
+    fn boost_busy_workers_rechecks_a_worker_after_waiting_for_its_lock() {
+        let busy = [Aligned(AtomicBool::new(true))];
+        let locks = [const { Aligned(Mutex::new(())) }; 1];
+        let marks = [const { Aligned(AtomicU8::new(BOOST_NONE)) }; 1];
+        let raised = AtomicUsize::new(0);
+        let (ready, waiting) = std::sync::mpsc::channel();
+
+        // Hold the worker's priority lock until the boosting thread has passed
+        // its quick busy check. The worker then finishes before the recheck
+        // under the lock, so it must not be raised after it has gone idle.
+        let held = locks[0].0.lock().unwrap();
+        std::thread::scope(|scope| {
+            let boost = scope.spawn(|| {
+                boost_busy_workers_in(
+                    1,
+                    &busy,
+                    &locks,
+                    &marks,
+                    |_| {
+                        ready.send(()).unwrap();
+                        true
+                    },
+                    |_| {
+                        raised.fetch_add(1, Ordering::SeqCst);
+                        true
+                    },
+                )
+            });
+            waiting
+                .recv_timeout(Duration::from_secs(1))
+                .expect("busy worker reached priority lock");
+            busy[0].0.store(false, Ordering::SeqCst);
+            drop(held);
+            assert_eq!(boost.join().unwrap(), 0);
+        });
+
+        assert_eq!(raised.load(Ordering::SeqCst), 0);
+        assert_eq!(marks[0].0.load(Ordering::SeqCst), BOOST_NONE);
+    }
     /// The warm manifest passes a pipeline over for its blob (`warming`
     /// decided while nothing had asked for it); a draw that asks before it is
     /// released makes the release refuse, and the pipeline is made, not left
