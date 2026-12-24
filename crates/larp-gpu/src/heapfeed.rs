@@ -220,9 +220,12 @@ const SMALL_MAX: usize = 4096;
 /// sequential staging write and `CopyBufferRegion`. Above the ~670 bytes between
 /// the title's small writes into consecutive draw records.
 const COALESCE_GAP: u64 = 1024;
-const ASYNC_GAP: u64 = 256;
+/// Default gap when `LARP_ASYNC_UNBLOCK_S0=1` and `LARP_HEAPFEED_GAP` is unset.
+/// Matches `COALESCE_GAP` so consecutive draw records (~670 B apart) coalesce
+/// into sequential staging spans instead of fragmenting Copy Queue batches.
+const ASYNC_GAP: u64 = COALESCE_GAP;
 
-/// Enables range-aware queue dependencies and smaller heap upload gaps.
+/// Enables range-aware queue dependencies.
 pub fn async_unblock_s0() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::asked("LARP_ASYNC_UNBLOCK_S0").unwrap_or(false))
@@ -260,19 +263,18 @@ impl BridgeLimits {
         }
     }
 
-    fn for_async(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.gap = self.gap.min(ASYNC_GAP);
-        }
-        self
+    fn for_async(gap: Option<u64>, cap: Option<u64>, enabled: bool) -> Self {
+        let default_gap = if enabled { ASYNC_GAP } else { COALESCE_GAP };
+        Self::bounded(Some(gap.unwrap_or(default_gap)), cap)
     }
 
     fn configured() -> Self {
         static LIMITS: OnceLock<BridgeLimits> = OnceLock::new();
-        *LIMITS.get_or_init(|| Self::bounded(
+        *LIMITS.get_or_init(|| Self::for_async(
             larp_core::switch::number("LARP_HEAPFEED_GAP"),
             larp_core::switch::number("LARP_HEAPFEED_BRIDGE_CAP"),
-        ).for_async(async_unblock_s0()))
+            async_unblock_s0(),
+        ))
     }
 }
 
@@ -2930,10 +2932,17 @@ mod coalesce_tests {
     }
 
     #[test]
-    fn async_gap_preserves_tighter_limits() {
-        assert_eq!(BridgeLimits::DEFAULT.for_async(false).gap, 1024);
-        assert_eq!(BridgeLimits::DEFAULT.for_async(true).gap, 256);
-        assert_eq!(BridgeLimits::bounded(Some(64), None).for_async(true).gap, 64);
+    fn async_gap_defaults_to_coalesce_gap_and_respects_override() {
+        assert_eq!(BridgeLimits::for_async(None, None, false).gap, 1024);
+        assert_eq!(BridgeLimits::for_async(None, None, true).gap, 1024);
+        assert_eq!(BridgeLimits::for_async(Some(64), None, true).gap, 64);
+        assert_eq!(BridgeLimits::for_async(Some(256), None, true).gap, 256);
+        assert_eq!(BridgeLimits::for_async(Some(2048), None, true).gap, 2048);
+        assert_eq!(BridgeLimits::for_async(Some(0), Some(0), true), BridgeLimits { gap: 0, cap: 0 });
+        assert_eq!(
+            BridgeLimits::for_async(Some(u64::MAX), Some(u64::MAX), true),
+            BridgeLimits { gap: 65536, cap: 16 << 20 },
+        );
     }
 
     use super::*;
