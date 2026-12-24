@@ -4,6 +4,7 @@
 
 use super::timefmt;
 use super::ziputil::ZipBuilder;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Text files larger than this are cut to their first and last halves of it.
@@ -100,17 +101,67 @@ fn replace_ignore_case(text: &str, find: &str, with: &str) -> String {
     out
 }
 
-fn trimmed_text(bytes: &[u8]) -> String {
-    if bytes.len() <= MAX_TEXT {
-        return String::from_utf8_lossy(bytes).into_owned();
+fn read_trimmed<R: Read + Seek>(mut input: R, limit: usize) -> io::Result<String> {
+    debug_assert!(limit >= 2);
+    let len = input.seek(SeekFrom::End(0))?;
+    let half = limit / 2;
+    if len <= limit as u64 {
+        input.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::with_capacity(len as usize);
+        input
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() <= limit {
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        // The log grew after its length was read. Keep only the head before seeking to its tail.
+        bytes.truncate(half);
+        return format_trimmed(input, bytes, limit);
     }
-    let half = MAX_TEXT / 2;
-    format!(
+    input.seek(SeekFrom::Start(0))?;
+    let mut head = Vec::with_capacity(half);
+    input.by_ref().take(half as u64).read_to_end(&mut head)?;
+    format_trimmed(input, head, limit)
+}
+
+fn format_trimmed<R: Read + Seek>(
+    mut input: R,
+    mut head: Vec<u8>,
+    limit: usize,
+) -> io::Result<String> {
+    let half = limit / 2;
+    let end = input.seek(SeekFrom::End(0))?;
+    if end <= limit as u64 {
+        input.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::with_capacity(end as usize);
+        input
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() <= limit {
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        bytes.truncate(half);
+        head = bytes;
+    }
+    let end = input.seek(SeekFrom::End(0))?;
+    input.seek(SeekFrom::Start(end.saturating_sub(half as u64)))?;
+    let mut tail = Vec::with_capacity(half);
+    input.take(half as u64).read_to_end(&mut tail)?;
+    let omitted = end
+        .saturating_sub(head.len() as u64)
+        .saturating_sub(tail.len() as u64);
+    Ok(format!(
         "{}\n\n[... {} bytes left out by the launcher ...]\n\n{}",
-        String::from_utf8_lossy(&bytes[..half]),
-        bytes.len() - MAX_TEXT,
-        String::from_utf8_lossy(&bytes[bytes.len() - half..])
-    )
+        String::from_utf8_lossy(&head),
+        omitted,
+        String::from_utf8_lossy(&tail)
+    ))
+}
+
+fn read_trimmed_text(path: &Path) -> io::Result<String> {
+    read_trimmed(std::fs::File::open(path)?, MAX_TEXT)
 }
 
 pub struct BundleRequest<'a> {
@@ -174,9 +225,9 @@ pub fn bundle(req: &BundleRequest) -> Result<Bundle, String> {
     let mut zip = ZipBuilder::create(&dest).map_err(io)?;
     let mut files = Vec::new();
     let mut add_text = |zip: &mut ZipBuilder, name: String, path: &Path| -> Result<(), String> {
-        if let Ok(bytes) = std::fs::read(path) {
-            zip.add_bytes(&name, req.redactor.apply(&trimmed_text(&bytes)).as_bytes())
-                .map_err(io)?;
+        if let Ok(text) = read_trimmed_text(path) {
+            let redacted = req.redactor.apply(&text);
+            zip.add_bytes(&name, redacted.as_bytes()).map_err(io)?;
             files.push(name);
         }
         Ok(())
@@ -272,6 +323,20 @@ mod tests {
     use super::*;
     use crate::core::ziputil::{extract, temp_dir};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn bounded_text_read_keeps_small_files_whole_and_large_files_edges_only() {
+        let small = read_trimmed(std::io::Cursor::new(b"small"), 10).unwrap();
+        assert_eq!(small, "small");
+
+        let large = read_trimmed(std::io::Cursor::new(b"0123456789abcdefghij"), 10).unwrap();
+        assert!(large.starts_with("01234"), "{large}");
+        assert!(large.ends_with("fghij"), "{large}");
+        assert!(
+            large.contains("[... 10 bytes left out by the launcher ...]"),
+            "{large}"
+        );
+    }
 
     #[test]
     fn redacts_personal_paths_in_every_spelling() {
