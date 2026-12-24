@@ -1863,6 +1863,10 @@ void comp_main()
         uint _5099 = _5097 >> 2u;
         uint _5102 = (_5097 & 3u) << 3u;
         uint _5107;
+#ifdef LARP_COMMITTED_GUARD
+        // (what other lanes wrote above, in this order: the translator's `lds_wave_fence_on`)
+        GroupMemoryBarrier();
+#endif
         InterlockedAnd(_67[_5099], ~(65535u << _5102), _5107);
         uint _5108;
         InterlockedOr(_67[_5099], (((_5032 & 4294901760u) | uint(asuint16(float16_t(asfloat(_5043))))) & 65535u) << _5102, _5108);
@@ -1952,6 +1956,10 @@ void comp_main()
         bool _5353 = 4294967295u == _5261;
         uint _5364 = uint(int(_5340 + (uint(int(_5340) >> int(31u)) >> 29u)) >> int(3u)) + _225;
         uint _5365 = uint(int(_5347 + (uint(int(_5347) >> int(31u)) >> 29u)) >> int(3u)) + _229;
+#ifdef LARP_COMMITTED_GUARD
+        // (what other lanes wrote above, in this order: the translator's `lds_wave_fence_on`)
+        GroupMemoryBarrier();
+#endif
         if (255u < _67[0u])
         {
             if (!(_5332 ? (_5353 || (256u > _67[0u])) : _5353))
@@ -2161,6 +2169,10 @@ void comp_main()
         uint _5846 = _5845 >> 2u;
         uint _5849 = (_5845 & 3u) << 3u;
         uint _5853;
+#ifdef LARP_COMMITTED_GUARD
+        // (what other lanes wrote above, in this order: the translator's `lds_wave_fence_on`)
+        GroupMemoryBarrier();
+#endif
         InterlockedAnd(_67[_5846], ~(65535u << _5849), _5853);
         uint _5854;
         InterlockedOr(_67[_5846], 0u << _5849, _5854);
@@ -2171,6 +2183,10 @@ void comp_main()
         uint _5887 = _5803 - (_5827 * _5704);
         uint _5888 = ((_94 + (((7u < _5828) ? 7u : _5828) << 3u)) << 1u) + 2052u;
         bool _5897 = _5704 <= _5887;
+#ifdef LARP_COMMITTED_GUARD
+        // (what other lanes wrote above, in this order: the translator's `lds_wave_fence_on`)
+        GroupMemoryBarrier();
+#endif
         float2 _5902 = spvUnpackHalf2x16(((_67[_5856 >> 2u] >> ((_5856 & 3u) << 3u)) & 65535u) & 65535u);
         float _5903 = _5902.x;
         uint _5904 = WaveReadLaneFirst(_5897 ? (1u + _5827) : _5827);

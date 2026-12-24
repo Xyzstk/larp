@@ -232,6 +232,9 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
         ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
         ("emit/lower.rs", "return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);"),
+        // Asked of a loop's header alone, as in `Lower::run`: the key of a program with a backward
+        // branch holds `emit/counted.rs`.
+        ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(header, back).is_none()"),
         ("emit/lower.rs", "let mut alike: Option<super::alike::Alike> = None;"),
         ("emit/lower.rs", "alike = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
         ("emit/lower.rs", "let own_bits: super::own_bits::OwnBits = match &exchange {"),

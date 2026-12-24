@@ -405,11 +405,13 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(key, stage)).and_then(|file| host_build(hash, file, committed_guard()))
 }
 
-/// The replacements whose source reads a ray query's committed hit behind
-/// `LARP_COMMITTED_GUARD` (its own, or `trace_shadow_rays.hlsli`'s), the ones
+/// The replacements whose source has something behind `LARP_COMMITTED_GUARD` (its own, or
+/// `trace_shadow_rays.hlsli`'s): the reads of a ray query's committed hit, or (in
+/// `b0f711280e298008` nothing else) the group-memory fences the translator's
+/// `lds_wave_fence_on` puts into translated programs for the same hosts. They are the ones
 /// `apps/larp/build.rs` also compiles into `intel/`. Kept equal to the sources
 /// by `apps/larp/tests/shader_sources.rs`.
-const GUARDED: [&str; 26] = [
+const GUARDED: [&str; 27] = [
     "002e93a6cc2aa355",
     "02737aba304c298a",
     "07c93bfb77fecebb",
@@ -430,6 +432,7 @@ const GUARDED: [&str; 26] = [
     "a74a0746279f960d",
     "aeb93e0888250bd3",
     "afeea48bbb9913ad",
+    "b0f711280e298008",
     "b58eb3ca6ee46427",
     "be59cd593738e557",
     "dbdbf36298727135",

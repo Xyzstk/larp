@@ -7114,12 +7114,24 @@ void comp_main()
         uint _22271 = (_22238 + 16u) >> 2u;
         _92[_22271] = 0u;
         uint _22273;
+#ifdef LARP_COMMITTED_GUARD
+        // (what other lanes wrote above, in this order: the translator's `lds_wave_fence_on`)
+        GroupMemoryBarrier();
+#endif
         InterlockedMin(_92[_22263], (_22221 < _22187) ? _22221 : _22187, _22273);
         uint _22277 = (_22213 + 2096u) >> 2u;
         uint _22279;
         InterlockedMax(_92[_22277], (_22229 > _22187) ? _22229 : _22187, _22279);
+#ifdef LARP_COMMITTED_GUARD
+        // (what other lanes wrote above, in this order: the translator's `lds_wave_fence_on`)
+        GroupMemoryBarrier();
+#endif
         uint _22285 = _92[_22263];
         uint _22286 = _92[_22266];
+#ifdef LARP_COMMITTED_GUARD
+        // (what other lanes wrote above, in this order: the translator's `lds_wave_fence_on`)
+        GroupMemoryBarrier();
+#endif
         _92[_22263] = 4294967295u;
         _92[_22266] = 0u;
         uint _22287;
@@ -7127,9 +7139,17 @@ void comp_main()
         uint _22292;
         InterlockedAdd(_92[(_22213 + 2064u) >> 2u], uint((_22257 == 0.0f) ? 0.0f : _22258), _22292);
         uint _22293;
+#ifdef LARP_COMMITTED_GUARD
+        // (what other lanes wrote above, in this order: the translator's `lds_wave_fence_on`)
+        GroupMemoryBarrier();
+#endif
         InterlockedMin(_92[_22263], (_22256 < _22179) ? _22256 : _22179, _22293);
         uint _22294;
         InterlockedMax(_92[_22277], (_22245 > _22179) ? _22245 : _22179, _22294);
+#ifdef LARP_COMMITTED_GUARD
+        // (what other lanes wrote above, in this order: the translator's `lds_wave_fence_on`)
+        GroupMemoryBarrier();
+#endif
         uint _22295 = _92[_22268];
         uint _22297 = _92[_22263];
         uint _22298 = _92[_22266];

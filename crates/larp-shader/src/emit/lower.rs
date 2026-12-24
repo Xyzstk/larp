@@ -6312,6 +6312,8 @@ pub const INTEL_TABLE_ATOMICS: u8 = 2;
 pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
 /// See [`light_forms`].
 pub const INTEL_LIGHT_FORMS: u8 = 8;
+/// See [`lds_any_width`].
+pub const INTEL_LDS_ANY_WIDTH: u8 = 16;
 
 /// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
 /// by the host (an Intel card, not under Wine).
@@ -6362,7 +6364,7 @@ pub fn intel_forms() -> u8 {
     if let Some(forms) = TEST_INTEL_FORMS.get() {
         return forms;
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 4]> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<[Option<bool>; 5]> = std::sync::OnceLock::new();
     let asked = ASKED.get_or_init(|| {
         [
             intel_form_asked("LARP_COMMITTED_GUARD"),
@@ -6370,11 +6372,12 @@ pub fn intel_forms() -> u8 {
             intel_form_asked("LARP_LDS_WAVE_FENCE"),
             // (only where asked for: no card has it by default)
             Some(intel_form_asked("LARP_LIGHT_WAVE_FORMS") == Some(true)),
+            Some(intel_form_asked("LARP_LDS_ANY_WIDTH") == Some(true)),
         ]
     });
     let (intel, wine) = (host_is_intel(), super::on_wine());
     let mut forms = 0;
-    let bits = [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS];
+    let bits = [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_LDS_ANY_WIDTH];
     for (bit, asked) in bits.into_iter().zip(asked) {
         if intel_form_for(*asked, intel, wine) {
             forms |= bit;
@@ -6411,6 +6414,52 @@ pub fn table_atomics() -> bool {
 /// the exact forms or spills in them. On whatever the host; off unless asked for.
 pub(super) fn light_forms() -> bool {
     intel_forms() & INTEL_LIGHT_FORMS != 0
+}
+
+/// `LARP_LDS_ANY_WIDTH=1` ([`INTEL_LDS_ANY_WIDTH`]): a 32-lane compute program that is held to
+/// waves of 32 only for the order of its LDS accesses runs in waves of any width, with that
+/// order kept by group barriers instead ([`any_width_meetings`]). In 16 lanes an Intel
+/// compiler has twice the registers for each lane. On whatever the host; off unless asked for.
+fn lds_any_width() -> bool {
+    intel_forms() & INTEL_LDS_ANY_WIDTH != 0
+}
+
+/// For a compute program of one console wave of 32 lanes that shares LDS and reads no other
+/// lane: the group barriers that keep the order of its LDS accesses at any wave width, or
+/// `None` where they cannot be placed and the program keeps its waves of 32.
+///
+/// The console's lanes run in lockstep, so its compiler left the barriers out. Without the
+/// lockstep every access waits for the whole group (`Lower::inst`, `lds_barrier`), but a read
+/// behind which no write lies since the last wait ([`lds_left_out`]). A barrier must be passed
+/// by every thread, equally often: each access has to be in a block every lane runs, and in no
+/// loop the lanes leave on their own. A first-lane read outside a waterfall loop gives another
+/// value in a narrower wave, and refuses the program too.
+fn any_width_meetings(x: &Parts, all: &[bool], fence_only: &HashSet<usize>) -> Option<LdsLeft> {
+    // A plain back jump can add a return at the loop limit during
+    // lowering, even if the original LDS block is a reconvergence.
+    // Until the absence of that return is proven, do not add a group
+    // wait that a stopped lane could miss.
+    if may_return_at_plain_latch(x.p, x.st) {
+        return None;
+    }
+    let loops = own_loop_blocks(x.st)?;
+    let mut accesses = 0;
+    for (b, block) in x.p.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if inst.name() == "v_readfirstlane_b32"
+                && !inst.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+            {
+                return None;
+            }
+            if matches!(lds_use(inst), LdsUse::Read | LdsUse::Write) {
+                if !all.get(b).copied().unwrap_or(false) || loops.get(b).copied().unwrap_or(true) {
+                    return None;
+                }
+                accesses += 1;
+            }
+        }
+    }
+    (accesses > 0).then(|| lds_left_out(x.p, x.st, all, None, fence_only))
 }
 
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
@@ -6465,21 +6514,41 @@ pub(super) fn barriers_a_thread_may_miss(p: &Program, st: &Structured) -> HashSe
     if !(0..p.blocks.len()).any(barrier) {
         return HashSet::new();
     }
-    let order = crate::ir::reverse_postorder(&p.blocks);
-    let mut place = vec![usize::MAX; p.blocks.len()];
-    for (n, &b) in order.iter().enumerate() {
-        place[b] = n;
-    }
-    let back = |from: usize, to: usize| {
-        let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
-        at(from) != usize::MAX && at(to) <= at(from)
-    };
-    let cut_short = st.exits.iter().enumerate().any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+    let cut_short = has_plain_back_jump(p, st, |_, _| true);
     let all = all_lane_blocks(st);
     (0..p.blocks.len())
         .filter(|&b| barrier(b))
         .filter(|&b| cut_short || all.as_ref().is_none_or(|all| !all.get(b).copied().unwrap_or(false)))
         .collect()
+}
+
+/// Reachable structured plain jumps that close a loop, in the same RPO
+/// used by `Lower::run` to establish its iteration counters.
+fn has_plain_back_jump(p: &Program, st: &Structured, mut relevant: impl FnMut(usize, &[usize]) -> bool) -> bool {
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut place = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        place[b] = n;
+    }
+    st.exits.iter().enumerate().any(|(b, e)| match *e {
+        LaneExit::Jump(t) if place[b] != usize::MAX && place.get(t).is_some_and(|&n| n <= place[b]) => {
+            relevant(t, &place)
+        }
+        _ => false,
+    })
+}
+
+/// A loop counted by the title itself has no synthetic iteration-limit
+/// return. For any other plain back jump, conservatively keep wave32:
+/// width selection cannot rely on the later latch-folding pass to remove
+/// the return from every reachable latch.
+fn may_return_at_plain_latch(p: &Program, st: &Structured) -> bool {
+    let mut counted = None;
+    has_plain_back_jump(p, st, |header, place| {
+        let back = |q: usize| place[q] != usize::MAX && place[header] <= place[q];
+        p.blocks[header].preds.iter().any(|&q| back(q))
+            && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(header, back).is_none()
+    })
 }
 
 pub fn coherent_views_enabled() -> bool {
@@ -7783,7 +7852,21 @@ impl<'a> Lower<'a> {
                     s.lds_dwords += extra;
                 }
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            // (any width, with barriers for the lockstep the program counts on)
+            let any_width = (lds_any_width()
+                && !console_lanes
+                && one_wave
+                && s.lds_dwords > 0
+                && !x.native.wave64
+                && !LOCAL_WAVES.get()
+                && super::by_hash::current_lowering().own_barriers.is_none()
+                && fixed.left.is_empty())
+            .then(|| any_width_meetings(x, fixed.whole_blocks(x.st)?, &fence_only))
+            .flatten();
+            if let Some(left) = any_width {
+                split_lds = true;
+                lds_left = left;
+            } else if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
         }
@@ -28284,7 +28367,7 @@ mod intel_form_tests {
 
 #[cfg(test)]
 mod lds_fence_tests {
-    use super::{INTEL_LDS_WAVE_FENCE, Parts, TEST_HOST_WAVE32, TEST_INTEL_FORMS, lower};
+    use super::{INTEL_LDS_ANY_WIDTH, INTEL_LDS_WAVE_FENCE, Parts, TEST_HOST_WAVE32, TEST_INTEL_FORMS, lower};
     use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
     use crate::{io, ir, resource, structure};
 
@@ -28354,6 +28437,139 @@ mod lds_fence_tests {
         assert_eq!(fenced.cs_group_size, 32, "4x8 threadgroup reports 32 threads");
         assert_eq!(run(false, false).lds_fences, 0, "no fence with the switch off");
         assert_eq!(run(true, true).lds_fences, 0, "no fence when Rule::NoLdsFence suppresses it");
+    }
+
+    /// The wave size and the group barriers made and left out for the LDS accesses of a native
+    /// 32-lane program of `threads`, under the Intel forms `forms`.
+    fn lower_lds(words: &[u32], threads: [u32; 3], forms: u8) -> super::Lowered {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 2 << 1, threads }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let wave = TEST_HOST_WAVE32.replace(Some(true));
+        let was = TEST_INTEL_FORMS.replace(Some(forms));
+        let lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        TEST_INTEL_FORMS.set(was);
+        TEST_HOST_WAVE32.set(wave);
+        lowered.expect("a 32-lane LDS program lowers")
+    }
+
+    fn widths(words: &[u32], threads: [u32; 3], forms: u8) -> (Option<u32>, [u32; 2], u32) {
+        let l = lower_lds(words, threads, forms);
+        (l.wave_size, l.lds_meetings, l.lds_fences)
+    }
+
+    const V1_ZERO: u32 = 0x7E02_0280; // v_mov_b32 v1, 0
+    const WRITE: [u32; 2] = [0x36 << 26 | 0x0D << 18, 1 << 8 | 1]; // ds_write_b32 v1, v1
+    const READ: [u32; 2] = [0x36 << 26 | 0x36 << 18, 2 << 24 | 1]; // ds_read_b32 v2, v1
+
+    /// A write, two reads: any width, a barrier before the write and the first read, none
+    /// before the second read, and no fences beside them.
+    #[test]
+    fn an_lds_program_of_one_wave_runs_at_any_width_behind_barriers() {
+        let words = [&[V1_ZERO][..], &WRITE, &READ, &READ, &[S_ENDPGM]].concat();
+        let forms = INTEL_LDS_WAVE_FENCE | INTEL_LDS_ANY_WIDTH;
+        assert_eq!(widths(&words, [4, 8, 1], forms), (None, [2, 1], 0));
+        // Off, the program keeps its waves of 32 and its fences.
+        assert_eq!(widths(&words, [4, 8, 1], INTEL_LDS_WAVE_FENCE), (Some(32), [0, 0], 3));
+    }
+
+    /// Lanes with thread X other than zero leave the loop immediately. A zero-X lane
+    /// can reach the synthetic return instead of the LDS rendezvous.
+    #[test]
+    fn a_loop_limit_return_keeps_the_console_wave_width() {
+        let add = 0x25 << 25 | 1 << 17 | 1 << 9 | 129; // v_add_nc_u32 v1, 1, v1
+        let words = [
+            &[
+                V1_ZERO,
+                0xBE94_037E,             // s_mov_b32 s20, exec_lo
+                add,                    // header
+                0x7D84_0080,             // v_cmp_eq_u32 vcc_lo, 0, v0
+                0x8000_0000 | 0x0E << 23 | 126 << 16 | 106 << 8 | 126, // s_and_b32 exec, exec, vcc
+                0xBF88_0004,             // s_cbranch_execz -> exit
+                0xBF06_8000,             // s_cmp_eq_u32 s0, 0
+                0xBF84_0001,             // s_cbranch_scc0 -> latch
+                add,                    // second predecessor of latch
+                0xBF82_FFF8,             // s_branch -> header
+                0xBEFE_0314,             // exit: s_mov_b32 exec_lo, s20
+                V1_ZERO,
+            ][..],
+            &WRITE, &READ, &[S_ENDPGM],
+        ].concat();
+        // Even when loop-exit folding is on, the latch has two
+        // predecessors, so it cannot fold into the loop exit test.
+        let was = super::super::LOOP_EXIT_FOR_TEST.replace(Some(true));
+        let off = lower_lds(&words, [4, 8, 1], INTEL_LDS_WAVE_FENCE);
+        let on = lower_lds(&words, [4, 8, 1], INTEL_LDS_WAVE_FENCE | INTEL_LDS_ANY_WIDTH);
+        super::super::LOOP_EXIT_FOR_TEST.set(was);
+        assert!(super::dxil_ret_count(&off.dxil) > 1, "the fixture must emit an early return");
+        assert_eq!((off.wave_size, off.lds_meetings), (Some(32), [0, 0]));
+        assert_eq!((on.wave_size, on.lds_meetings, on.lds_fences),
+            (off.wave_size, off.lds_meetings, off.lds_fences));
+    }
+
+    /// At the iteration limit a branch leaves its loop, and the lane goes on to the write behind it:
+    /// such a loop does not hold the program to waves of 32.
+    #[test]
+    fn a_loop_closed_by_a_branch_leaves_the_wave_width_open() {
+        let words = [
+            &[
+                V1_ZERO,
+                0x7E06_0280, // v_mov_b32 v3, 0
+                0xBE82_037E, // s_mov_b32 s2, exec_lo
+                0x4A06_0681, // header: v_add_nc_u32 v3, 1, v3
+                0x7D88_0700, // v_cmp_gt_u32 vcc, v0, v3
+                0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+                0xBF89_FFFC, // s_cbranch_execnz -> header
+                0xBEFE_0302, // s_mov_b32 exec_lo, s2
+            ][..],
+            &WRITE,
+            &[S_ENDPGM],
+        ]
+        .concat();
+        assert_eq!(widths(&words, [4, 8, 1], INTEL_LDS_WAVE_FENCE | INTEL_LDS_ANY_WIDTH), (None, [1, 0], 0));
+    }
+
+    /// An access only some lanes run, or a first-lane read: waves of 32, as without the switch.
+    #[test]
+    fn an_lds_program_keeps_its_width_where_barriers_cannot_order_it() {
+        let guarded = [
+            &[V1_ZERO, 0x7D84_0280][..], // v_cmp_eq_u32 vcc, 0, v0 (by lane)
+            &[0xBE80_3C6A],              // s_and_saveexec_b32 s0, vcc_lo
+            &[0xBF88_0002],              // s_cbranch_execz +2
+            &WRITE,
+            &[S_ENDPGM],
+        ]
+        .concat();
+        assert_eq!(widths(&guarded, [4, 8, 1], INTEL_LDS_ANY_WIDTH).0, Some(32));
+        let first = [&[V1_ZERO, 0x7E00_0500][..], &WRITE, &READ, &[S_ENDPGM]].concat(); // v_readfirstlane_b32 s0, v0
+        assert_eq!(widths(&first, [4, 8, 1], INTEL_LDS_ANY_WIDTH).0, Some(32));
     }
 }
 

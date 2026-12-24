@@ -1024,6 +1024,10 @@ void comp_main()
                     bool _1681;
                     for (;;)
                     {
+#ifdef LARP_COMMITTED_GUARD
+                        // (what other lanes wrote above, in this order: the translator's `lds_wave_fence_on`)
+                        GroupMemoryBarrier();
+#endif
                         _1494 = _57[(_1474 << 2u) >> 2u];
                         _1496 = WaveReadLaneFirst(_1494) * 92u;
                         uint _1502 = asuint(asfloat(table_lists.Load<uint>((_888 >> 2u) * 4 + 0)));
