@@ -2899,6 +2899,66 @@ pub(super) mod gpu {
         }
     }
 
+    /// `LARP_DEPTH_OF_FIELD` as a player sets it, and the same program hash at translation and
+    /// cache lookup: only an off word changes anything, and only in the listed programs.
+    #[test]
+    fn depth_of_field_switch() {
+        use super::super::{by_hash, depth_of_field_left_out, translate_native};
+        const EXPECT: &str = "TEST_DEPTH_OF_FIELD_EXPECT";
+        const SWITCH: &str = "LARP_DEPTH_OF_FIELD";
+        let Ok(expected) = std::env::var(EXPECT) else {
+            for (value, expected) in
+                [(None, "kept"), (Some(""), "kept"), (Some("1"), "kept"), (Some("0"), "out"), (Some("off"), "out")]
+            {
+                let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+                cmd.args(["--exact", "emit::buffer_tests::gpu::depth_of_field_switch"])
+                    .env(EXPECT, expected)
+                    .env_remove(SWITCH);
+                if let Some(value) = value {
+                    cmd.env(SWITCH, value);
+                }
+                let out = cmd.output().expect("run the isolated switch test");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                    "{SWITCH}={value:?}: {stdout}{}", String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        };
+
+        // `s_mov_b32 s12, -23.0`, then `v_med3_f32 v0, v1, s12, 23.0`; and in its place
+        // `v_mov_b32 v0, 0` with two `s_nop`.
+        let bound = [s_mov_b32(12, 0xff), (-23.0f32).to_bits()];
+        let clamp = [0xd557_0000, 0xff << 18 | 12 << 9 | u32::from(vgpr(1)), 23.0f32.to_bits()];
+        let zero = [vop1(1, 0, 128), sopp(0, 0), sopp(0, 0)];
+        let program = |body: [u32; 3]| {
+            cs_native(&[&bound[..], &body[..]].concat(), false, test_cs_io([1, 1, 1]), false, None, 0)
+        };
+        let dxil = |hash, native: &NativeProgram| {
+            translate_native(&no_container(), hash, native, false, false).expect("translate").0.dxil
+        };
+        // CS_SceneColorTemporalResolveDOFAware, which has one clamp, and a program not listed.
+        const LISTED: u64 = 0x83d6_b673_93c1_aa6d;
+        const OTHER: u64 = LISTED ^ 1;
+        let (blurred, sharp) = (dxil(OTHER, &program(clamp)), dxil(OTHER, &program(zero)));
+        assert_ne!(blurred, sharp);
+        validate_dxil(&sharp, "circle of confusion 0");
+
+        let out = expected == "out";
+        assert_eq!(dxil(LISTED, &program(clamp)), if out { sharp } else { blurred });
+        assert_eq!(depth_of_field_left_out(LISTED, &program(clamp)), out.then_some(true));
+        assert_eq!(depth_of_field_left_out(LISTED, &program(zero)), out.then_some(false));
+        assert_eq!(depth_of_field_left_out(OTHER, &program(clamp)), None);
+
+        let facts = by_hash::ProgramFacts::from_bits(0).expect("no scoped subsystems");
+        let left_out = *blake3::hash(&41u64.to_le_bytes()).as_bytes();
+        for (hash, key) in [(LISTED, if out { left_out } else { by_hash::NO_RULES }), (OTHER, by_hash::NO_RULES)] {
+            assert_eq!(by_hash::static_rules_for(&no_container(), hash), key, "{hash:016x}");
+            assert_eq!(by_hash::rules_for_with_code(&no_container(), hash, None, facts), key, "{hash:016x}");
+        }
+    }
+
     /// A panic inside [`lower::with_split_joins`] (caught, as a compile worker does) leaves the
     /// setting it found: the next program on the thread is widened again, and inside an outer
     /// `with_split_joins` it stays per-lane.

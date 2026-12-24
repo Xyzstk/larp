@@ -540,7 +540,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
     }
 
     // The per-program rules must not invalidate unrelated translations.
-    let scoped = ["LARP_WIDE_JOINS_ANY_GROUP", "LARP_HEAT_HAZE", "LARP_LAMP_CONTACT_SHADOWS"];
+    let scoped = ["LARP_WIDE_JOINS_ANY_GROUP", "LARP_HEAT_HAZE", "LARP_LAMP_CONTACT_SHADOWS", "LARP_DEPTH_OF_FIELD"];
     assert!(scoped.iter().all(|sw| larp_shader::SWITCHES.contains(sw)));
     let all_set = collect_extra_switches(larp_shader::SWITCHES, |_| Some(OsString::from("1")));
     for &sw in larp_shader::SWITCHES {

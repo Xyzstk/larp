@@ -187,7 +187,7 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 ///   `LARP_PLAIN_WAVE_COUNTER`, `LARP_USER_DATA_DENSE`, `LARP_USER_TABLE_WORDS` and
 ///   `LARP_W32_BARRIER_OPT` are represented by typed
 ///   [`SettingsKeyInputs`] fields rather than raw strings.
-/// - `LARP_WIDE_JOINS_ANY_GROUP`, `LARP_HEAT_HAZE` and `LARP_LAMP_CONTACT_SHADOWS` are keyed by
+/// - `LARP_WIDE_JOINS_ANY_GROUP`, `LARP_HEAT_HAZE`, `LARP_LAMP_CONTACT_SHADOWS` and `LARP_DEPTH_OF_FIELD` are keyed by
 ///   [`emit::static_rules_for`] and
 ///   [`emit::rules_for_with_code`] only for the programs it affects.
 /// - Any other switch is omitted when unset (`None`), and otherwise included
@@ -215,6 +215,7 @@ fn collect_extra_switches<'a>(
             | "LARP_USER_TABLE_WORDS"
             | "LARP_W32_BARRIER_OPT" => {}
             "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_HEAT_HAZE" | "LARP_LAMP_CONTACT_SHADOWS" => {}
+            "LARP_DEPTH_OF_FIELD" => {}
             _ => match lookup(name) {
                 Some(value) => {
                     extra.insert(name, value.as_encoded_bytes().to_vec());
@@ -610,6 +611,14 @@ fn translate_cold(
         .map(|len| (len, emit::code_key(&native.code)));
     let facts = emit::ProgramFacts::of(Some(native));
     let rules = emit::rules_for_with_code(c, hash64, code_key, facts);
+    match emit::depth_of_field_left_out(hash64, native) {
+        None => {}
+        Some(true) => tracing::info!("LARP_DEPTH_OF_FIELD: program {hash64:016x} translated without its blur"),
+        Some(false) => tracing::warn!(
+            "LARP_DEPTH_OF_FIELD: program {hash64:016x} is not as expected and keeps its blur; \
+             the picture may be wrong with the depth of field off"
+        ),
+    }
     let (shader, diag) =
         emit::translate_native(c, hash64, native, quad_masked, with_diag).map_err(|e| e.to_string())?;
     let meta = native_meta(&programs, diag);

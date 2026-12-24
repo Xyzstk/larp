@@ -1,6 +1,7 @@
 //! The title's depth of field, as its programs name it ([`PROGRAMS`]).
-//! Nothing here changes what is drawn: the list is what a switch for the
-//! effect (issue #446, `LARP_DOF`) would act on, and there is none yet.
+//! Nothing here changes what is drawn. `LARP_DEPTH_OF_FIELD=0` acts on the
+//! programs of this list that work out a circle of confusion, in the
+//! translator (`larp-shader`'s `emit/dof.rs`), and drops no pass.
 //!
 //! What the containers the title creates its pipelines with say
 //! (`pipeline::created`: the `PS_<name>_<hash>_Wrapped` each holds, and its
@@ -21,7 +22,7 @@
 //! ([`Role::AwareResolve`]): they are not passes of it and are never to be
 //! dropped.
 //!
-//! What is not known, and why there is no switch:
+//! What is not known, and why the switch drops no pass:
 //! - which form a frame runs (the title creates every permutation and binds
 //!   what it needs), and which of the passes a frame without blur runs;
 //! - what the composite's target holds when its dispatch is dropped. It is
