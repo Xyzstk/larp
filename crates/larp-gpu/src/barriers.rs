@@ -584,6 +584,41 @@ fn around_raw(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32, acce
     ]
 }
 
+/// The barriers ahead of and behind an alias copy's write of `texture`, the host texture of a view
+/// the title placed in another's memory (`crate::texture::alias`). It stays in the common layout,
+/// which holds both the write and a shader's read but orders neither: a list ahead in the same
+/// submission, or this one before the source was written again, may have read it, and the title's
+/// shaders read it next. The title has no barrier for it: on the console the two are one memory.
+/// (ALL with COMMON is legal on every kind of list.)
+pub(crate) fn around_alias_write(texture: &ID3D12Resource) -> [Texture; 2] {
+    let ahead = Texture {
+        sync: [SYNC_ALL, SYNC_COPY],
+        access: [ACCESS_COMMON, ACCESS_COPY_DEST],
+        layout: [LAYOUT_COMMON, LAYOUT_COMMON],
+        resource: texture.as_raw(),
+        sub: WHOLE,
+        flags: 0,
+    };
+    let behind = Texture { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON], ..ahead };
+    [ahead, behind]
+}
+
+#[test]
+fn an_alias_write_waits_for_earlier_reads_and_is_seen_by_later_ones() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    let texture = crate::host::pix_test_support::mock_resource();
+    let sides = around_alias_write(&texture).map(|b| {
+        assert_eq!((b.resource, b.sub[0], b.flags), (texture.as_raw(), u32::MAX, 0));
+        // No barrier of the title's names the texture: it must stay in the common layout.
+        assert_eq!(b.layout.map(|l| D3D12_BARRIER_LAYOUT(l as i32)), [D3D12_BARRIER_LAYOUT_COMMON; 2]);
+        (b.sync.map(|s| D3D12_BARRIER_SYNC(s as i32)), b.access.map(|a| D3D12_BARRIER_ACCESS(a as i32)))
+    });
+    let (all, copy) = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY);
+    let (any, dest) = (D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST);
+    assert_eq!(sides, [([all, copy], [any, dest]), ([copy, all], [dest, any])]);
+}
+
 /// What a compute shader of the layer's needs before it reads a title
 /// texture that is in some layout ([`classify_compute_read`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

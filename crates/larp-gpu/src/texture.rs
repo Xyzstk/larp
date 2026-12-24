@@ -346,10 +346,13 @@ fn record_alias_copy(list: &HostList, through: &Through, from: &ID3D12Resource, 
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
+        let [ahead, behind] = crate::barriers::around_alias_write(to);
+        crate::barriers::record_global(list, None, &[ahead]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
+        crate::barriers::record_global(list, None, &[behind]);
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
@@ -437,6 +440,9 @@ mod alias_layout_tests {
             &[
                 Transition(buffer, common, dest),
                 Transition(buffer, dest, source),
+                // Around the write of the view's own texture.
+                Barrier(1),
+                Barrier(1),
                 Transition(buffer, source, common),
             ]
         );
