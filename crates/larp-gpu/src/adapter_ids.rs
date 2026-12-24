@@ -22,7 +22,7 @@ type Ids = (u32, u32);
 
 /// `IDXGIAdapter1::GetDesc1`, with the vendor, device and name of the card the adapter is
 /// on where DXGI's answer is another vendor's ([`corrected`]). Under Wine DXGI's answer
-/// stands: what DXVK hides there is told apart by the name (`crate::host::amd_adapter`).
+/// stands: what DXVK hides there is told apart by the name (`larp_shader::emit::amd_adapter`).
 pub(crate) fn desc(adapter: &IDXGIAdapter1) -> windows::core::Result<DXGI_ADAPTER_DESC1> {
     // SAFETY: a live adapter fills a descriptor of value fields.
     let told = unsafe { adapter.GetDesc1() }?;

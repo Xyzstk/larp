@@ -30,7 +30,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("frame", "frame counters, pacing, and present hooks"),
     ("heapfeed", "runtime descriptor copy batching into GPU heaps"),
     ("heaps", "descriptor heap allocation pools, not descriptor limits in translation"),
-    ("host", "calls `set_host_max_wave` once at init (captured via `host_uses_wave32()` in `translation_settings()`), `set_host_native16` (captured via `native_f16()` there) and `set_host_f32tof16` (captured via `host_f32tof16()` there), and exposes adapter/driver/capability queries (`nvidia_driver_version()`, `is_nvidia_blackwell()`, `mesh_shaders()`, `depth_bounds()`, `is_amd()`, `native_16bit_ops()`) captured directly in `Parts`"),
+    ("host", "calls `set_host_max_wave` once at init (captured via `host_uses_wave32()` in `translation_settings()`), `set_host_native16` (captured via `native_f16()` there) `set_host_f32tof16` (captured via `host_f32tof16()` there) and `set_host_f16_conversion` (captured via `host_f16_conversion()` there), and exposes adapter/driver/capability queries (`nvidia_driver_version()`, `is_nvidia_blackwell()`, `mesh_shaders()`, `depth_bounds()`, `is_amd()`, `native_16bit_ops()`) captured directly in `Parts`"),
     ("hostmem", "host-visible upload memory allocator"),
     ("hud_layout", "UI HUD overlay layout metadata"),
     ("hudless", "HUD-less frame capture output routing"),
@@ -592,6 +592,7 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_ps_keep_waterfall_default", "ps_keep_waterfall_enabled"),
         ("set_emulate_barycentrics", "barycentrics_emulated"),
         ("set_host_intel", "host_is_intel"),
+        ("set_host_f16_conversion", "host_f16_conversion"),
     ]);
     let manifest_text = std::fs::read_to_string(src.join("pipeline/manifest.rs")).unwrap();
     let manifest_code = strip_comments_and_strings(&manifest_text);

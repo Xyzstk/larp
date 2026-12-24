@@ -132,6 +132,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         intel_forms: 0,
         user_data_dense: false,
         user_table_words: false,
+        host_f16_conversion: false,
         extra_switches: &EMPTY_SWITCHES,
     }
 }
@@ -1735,6 +1736,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { plain_wave_counter: true, ..base.settings });
     check(SettingsKeyInputs { intel_forms: 1, ..base.settings });
     check(SettingsKeyInputs { host_f32tof16: true, ..base.settings });
+    check(SettingsKeyInputs { host_f16_conversion: true, ..base.settings });
 }
 
 /// Both digests of the settings that the layout switches set to `dense` and

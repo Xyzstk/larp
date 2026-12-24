@@ -103,6 +103,9 @@ mod bitcode;
 mod buffer_tests;
 #[cfg(test)]
 mod lower_tests;
+/// The f32 to f16 conversion, run on the CPU in a small DXIL interpreter.
+#[cfg(test)]
+mod f16_tests;
 /// Wave64 programs on a 64-lane host where not every lane runs: translated; the 16-bit sum
 /// also run on a 64-lane GPU (Windows).
 #[cfg(test)]
@@ -176,6 +179,7 @@ pub use lower::{
     set_host_nvidia, set_ps_keep_waterfall_default, table_atomics, lds_wave_fence_on, moves_user_data, take_list_reads, user_data_dense,
     user_data_layout, user_data_layout_in, user_words_cap, with_console_layout,
 };
+pub use lower::{adapter_name, amd_adapter, host_f16_conversion, host_f16_conversion_for, set_host_f16_conversion};
 pub use rect::rect_list_gs;
 pub use lower::{host_float_bits_of, host_float_experimental};
 pub use shader::{

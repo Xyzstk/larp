@@ -66,6 +66,22 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+/// Whether the device runs native 16-bit shader operations
+/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), `None` if the query
+/// fails.
+pub fn native_16bit_supported(device: &ID3D12Device) -> Option<bool> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS4,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked.is_ok().then_some(options.Native16BitShaderOpsSupported.as_bool())
+}
+
 impl Host {
     /// DXVK can return its first hardware adapter from EnumWarpAdapter.
     /// Reject that substitution when the caller explicitly asks for WARP.
@@ -80,6 +96,30 @@ impl Host {
             ));
         }
         Ok(adapter)
+    }
+
+    /// This device's adapter: its vendor id and its name ([`super::adapter_name`]); `None`
+    /// where DXGI cannot say.
+    pub(crate) fn adapter(&self) -> Option<(u32, String)> {
+        // SAFETY: plain DXGI calls on a live device.
+        let desc = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(self.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+        }
+        .ok()?;
+        Some((desc.VendorId, super::adapter_name(&desc.Description)))
+    }
+
+    /// Whether translations for this device narrow f32 to f16 by the card's own conversions
+    /// ([`super::host_f16_conversion_for`]), as `larp-gpu` decides for its host device.
+    pub fn f16_conversion(&self) -> bool {
+        let adapter = self.adapter();
+        super::host_f16_conversion_for(
+            adapter.as_ref().map(|(vendor, name)| (*vendor, name.as_str())),
+            super::on_wine(),
+            native_16bit_supported(&self.device),
+        )
     }
 
     /// The default adapter, or WARP with `LARP_WARP=1`.

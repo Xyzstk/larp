@@ -476,6 +476,14 @@ pub fn run(
     let asked = larp_gpu::native16_env_override();
     let (checked, f32tof16) = if pipelines {
         let host = Host::new().map_err(anyhow::Error::msg)?;
+        // As the runtime decides for its device; without one (no `--pipelines`) the card's own
+        // f16 conversions stay off.
+        let f16_conversion =
+            larp_gpu::probe_device_f16_conversion(&host.device, None, host.f16_conversion(), asked);
+        larp_shader::emit::set_host_f16_conversion(f16_conversion);
+        if f16_conversion {
+            println!("f16          by the card's own conversions (RADV under Wine)");
+        }
         let native16 = larp_gpu::probe_device_native16(&host.device, None, asked);
         (Some(native16), Some(larp_gpu::probe_device_f32tof16(&host.device, None)))
     } else {

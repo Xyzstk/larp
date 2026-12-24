@@ -468,6 +468,65 @@ pub fn check_f32tof16(device: &ID3D12Device, queue: Option<&ID3D12CommandQueue>)
     wrong_toward_zero(TOWARD_ZERO, &got).map_or(Ok(()), Err)
 }
 
+/// The f32 values [`check_f16_conversion`] converts: [`TOWARD_ZERO`], and those [`CASES`] give
+/// `fptrunc`, which lie on and beside the ties to nearest.
+fn conversion_inputs() -> Vec<u32> {
+    TOWARD_ZERO.iter().copied().chain(CASES.iter().map(|r| r[0])).collect()
+}
+
+/// The f32 `x` as the console narrows it to nearest even: [`narrowed`], and for a NaN the top
+/// of its payload, quieted.
+fn to_nearest(x: u32) -> u16 {
+    if x & 0x7FFF_FFFF > 0x7F80_0000 { toward_zero(x) } else { narrowed(x) }
+}
+
+/// The first of `inputs` whose two results in `got` ([`conversion_shader`]'s) are not the
+/// console's.
+fn wrong_conversion(inputs: &[u32], got: &[u32]) -> Option<String> {
+    inputs.iter().zip(got.chunks_exact(2)).find_map(|(&x, got)| {
+        let want = [("to nearest even", to_nearest(x)), ("toward zero", toward_zero(x))];
+        want.into_iter().zip(got).find(|((_, want), got)| u32::from(*want) != **got).map(|((rounding, want), got)| {
+            format!("the conversion {rounding} of {x:#010x} gave {got:#010x}, not {want:#06x}")
+        })
+    })
+}
+
+/// The shader of [`check_f16_conversion`]: thread `i` narrows the f32 in dword `i` as the
+/// lowering does (`card_half`, `lower.rs`), to nearest even into dword `2i` and toward zero into
+/// dword `2i + 1`. The values come from memory, as in [`toward_zero_shader`].
+fn conversion_shader() -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([GROUP, 1, 1]);
+    let e = s.entry;
+    let (input, output) = (s.root_srv_handle(SLOT), s.root_uav_handle(SLOT));
+    let i32t = s.t.i32;
+    let [zero, two, three] = [0, 2, 3].map(|k| s.m.i32(k));
+    let i = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+    let at = s.m.bin(e, Bin::Shl, i, two);
+    let word = s.raw_buffer_load_i32(e, input, at, 1, 4, true);
+    let bits = s.m.extract(e, word, 0);
+    let nearest = super::lower::card_half(&mut s, e, bits, false);
+    let down = super::lower::card_half(&mut s, e, bits, true);
+    let at = s.m.bin(e, Bin::Shl, i, three);
+    let (void, undef) = (s.t.void, s.m.undef(i32t));
+    let (mask, align) = (s.m.i8(3), s.m.i32(4));
+    let args = [output, at, undef, nearest, down, undef, undef, mask, align];
+    s.op(e, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    s.m.terminate(e, Term::Ret);
+    s.finish()
+}
+
+/// Whether the card's own f32 to f16 conversions on `device`, which must report native 16-bit
+/// operations, give the console's bits in both roundings as the lowering takes them
+/// (`card_half`, `lower.rs`), for every one of [`conversion_inputs`]. `Err` says what it got
+/// wrong, or why it could not be asked. The work goes to `queue` as in [`check`].
+pub fn check_f16_conversion(device: &ID3D12Device, queue: Option<&ID3D12CommandQueue>) -> Result<(), String> {
+    let inputs = conversion_inputs();
+    let groups = (inputs.len() as u32).div_ceil(GROUP);
+    let got = run(device, queue, &conversion_shader(), &inputs, 2 * inputs.len(), groups)?;
+    wrong_conversion(&inputs, &got).map_or(Ok(()), Err)
+}
+
 fn buffer(
     device: &ID3D12Device,
     bytes: usize,
@@ -976,6 +1035,64 @@ pub(super) mod tests {
             let got = run(&device, None, &toward_zero_shader(), &inputs, 2 * inputs.len(), groups)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let other = wrong_toward_zero(&inputs, &got);
+            eprintln!("{name}, 65536 other values: {other:?}");
+            if verdict.is_ok() {
+                assert_eq!(other, None, "{name} passes the check");
+            }
+        }
+    }
+
+    /// [`to_nearest`] is the console's conversion as the lowering's integer code models it.
+    #[test]
+    fn to_nearest_is_the_integer_code_to_nearest() {
+        for x in conversion_inputs().into_iter().chain(spread()) {
+            assert_eq!(u32::from(to_nearest(x)), f16_bits_rne_model(x, false), "{x:#010x}");
+        }
+    }
+
+    /// The right halves pass the check of the card's conversions; a card that rounds, flushes
+    /// or takes NaNs otherwise in either rounding fails it.
+    #[test]
+    fn every_wrong_card_conversion_fails_the_check() {
+        type Host<'a> = &'a dyn Fn(u32) -> u16;
+        let inputs = conversion_inputs();
+        let verdict = |nearest: Host, down: Host| {
+            let got: Vec<u32> = inputs.iter().flat_map(|&x| [nearest(x), down(x)].map(u32::from)).collect();
+            wrong_conversion(&inputs, &got)
+        };
+        assert_eq!(verdict(&to_nearest, &toward_zero), None);
+        let flushed = |h: u16| if h & 0x7C00 == 0 { h & 0x8000 } else { h };
+        // Ties away from zero: the next half where the f32 lies on a tie with an even half below.
+        let away = |x: u32| {
+            let h = to_nearest(x);
+            if x & 0x3FFF == 0x1000 && h & 0x7C00 != 0 && !is_nan(h) && h & 0x7FFF != 0x7C00 { h + 1 } else { h }
+        };
+        let wrong: [(&str, Host, Host); 6] = [
+            ("toward zero for nearest", &toward_zero, &toward_zero),
+            ("nearest for toward zero", &to_nearest, &to_nearest),
+            ("ties away from zero", &away, &toward_zero),
+            ("denormal halves flushed to nearest", &|x| flushed(to_nearest(x)), &toward_zero),
+            ("denormal halves flushed toward zero", &to_nearest, &|x| flushed(toward_zero(x))),
+            ("one NaN for all", &|x| if is_nan(to_nearest(x)) { NAN } else { to_nearest(x) }, &toward_zero),
+        ];
+        for (what, nearest, down) in wrong {
+            assert!(verdict(nearest, down).is_some(), "{what} passes the check");
+        }
+    }
+
+    /// A device whose own conversions pass the check gives the console's bits for 65536 other
+    /// values too.
+    #[test]
+    fn a_device_that_passes_the_conversion_check_is_right_on_other_values_too() {
+        let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, device) in devices() {
+            let verdict = check_f16_conversion(&device, None);
+            eprintln!("{name}: the card's f16 conversions: {verdict:?}");
+            let inputs = spread();
+            let groups = (inputs.len() as u32).div_ceil(GROUP);
+            let got = run(&device, None, &conversion_shader(), &inputs, 2 * inputs.len(), groups)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let other = wrong_conversion(&inputs, &got);
             eprintln!("{name}, 65536 other values: {other:?}");
             if verdict.is_ok() {
                 assert_eq!(other, None, "{name} passes the check");

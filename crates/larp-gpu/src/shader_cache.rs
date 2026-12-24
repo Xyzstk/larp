@@ -140,6 +140,9 @@ struct SettingsKeyInputs<'a> {
     /// Whether list words go in the user data (`LARP_USER_TABLE_WORDS`): only
     /// with [`SettingsKeyInputs::user_data_dense`].
     user_table_words: bool,
+    /// Whether f32 narrows to f16 by the card's own conversions
+    /// (`larp_shader::emit::host_f16_conversion`).
+    host_f16_conversion: bool,
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
 }
 
@@ -303,6 +306,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
             hash_tagged(hash, b"opt", b"user_table_words", &[1]);
         }
     }
+    if settings.host_f16_conversion {
+        hash_tagged(hash, b"opt", b"host_f16_conversion", &[1]);
+    }
 
     for (&name, value) in settings.extra_switches {
         hash_tagged(hash, b"switch", name.as_bytes(), value.as_slice());
@@ -379,6 +385,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         intel_forms: larp_shader::emit::intel_forms(),
         user_data_dense,
         user_table_words,
+        host_f16_conversion: larp_shader::emit::host_f16_conversion(),
         extra_switches: &extra_switches,
     };
     f(&settings)

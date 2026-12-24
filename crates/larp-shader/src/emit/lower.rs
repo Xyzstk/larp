@@ -7134,6 +7134,135 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether f32 narrows to f16 by the card's own conversions; see [`set_host_f16_conversion`].
+static HOST_F16_CONVERSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_f16_conversion`] as given, whatever
+    /// [`set_host_f16_conversion`] said.
+    pub(super) static TEST_HOST_F16_CONVERSION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator whether f32 narrows to f16 by the card's own conversions
+/// ([`Lower::f16_bits_host`]), as [`host_f16_conversion_for`] and the check at start decide for the host device.
+/// Unknown (no device, as in `larp translate` without `--pipelines`): off, and the
+/// translations are the integer and float-add forms every other host takes.
+pub fn set_host_f16_conversion(on: bool) {
+    HOST_F16_CONVERSION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether f32 narrows to f16 by the card's own conversions ([`set_host_f16_conversion`]).
+pub fn host_f16_conversion() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_F16_CONVERSION.get() {
+        return on;
+    }
+    HOST_F16_CONVERSION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a host device takes the card's own f32-to-f16 conversions
+/// ([`set_host_f16_conversion`]): an AMD card ([`amd_adapter`], from the adapter's vendor id
+/// and name; `adapter` is `None` where DXGI cannot say) under Wine (`wine`) driven by Mesa's
+/// RADV, as the adapter's name says (`AMD Radeon RX 7900 XTX (RADV NAVI31)`), that runs
+/// native 16-bit shader operations (`native_16bit`; the conversion to nearest even makes a
+/// half). D3D leaves the rounding of these conversions and their half denormals to the
+/// driver's compiler. They are measured to give the console's bits on RADV with Mesa 26.3.1
+/// under Wine (Proton's vkd3d-proton); other drivers are untested, and a check at start
+/// ([`super::fp16_probe::check_f16_conversion`]) keeps them off where a device converts
+/// otherwise. A RADV device whose name lacks the marker, or another driver's whose name
+/// carries it, is taken for what its name says.
+pub fn host_f16_conversion_for(
+    adapter: Option<(u32, &str)>,
+    wine: bool,
+    native_16bit: Option<bool>,
+) -> bool {
+    wine
+        && native_16bit == Some(true)
+        && adapter.is_some_and(|(vendor, name)| {
+            amd_adapter(vendor, name) && contains_ascii_case_insensitive(name, b"RADV")
+        })
+}
+
+/// The f32 of bits `x` as an f16 in the low bits of a dword (the rest 0) by the card's own
+/// conversion of the magnitude, in block `c`: `fptrunc` to a native half to nearest even,
+/// `legacyF32ToF16` toward zero (`rtz`). D3D leaves their rounding and half denormals to the
+/// driver's compiler; on RADV with Mesa 26.3.1 under Wine they are measured to give the
+/// console's bits. [`super::fp16_probe::check_f16_conversion`] runs this on the device.
+///
+/// The magnitude is capped at infinity as an integer, which changes only a NaN; its
+/// payload is taken from its bits, as the conversion need not keep it. The cap also
+/// keeps the conversion apart from the operation that made the f32: Mesa's ACO merges a
+/// conversion of either rounding with a multiply, an add or a fused multiply-add that
+/// nothing else reads into one `v_fma_mixlo_f16` (`apply_f2f16`, `opt_split_cvt_pkrtz`),
+/// where the f32 is to be rounded to 24 bits first.
+///
+/// Mesa converts toward zero on the card (`v_cvt_pkrtz_f16_f32`) but folds the same
+/// operation of a constant to nearest even (NIR's `pack_half_2x16_split`), so a half
+/// above the magnitude it came from steps down by one, infinity to the largest half
+/// among them.
+pub(in crate::emit) fn card_half(s: &mut Shader, c: usize, x: V, rtz: bool) -> V {
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let m = s.m.i32(0x7FFF_FFFF);
+    let a = s.m.bin(c, Bin::And, x, m);
+    let infinity = s.m.i32(0x7F80_0000);
+    let capped = s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, infinity]); // UMin
+    let value = s.m.cast(c, Cast::Bitcast, capped, f32t);
+    let h = if rtz {
+        let h = s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[value]);
+        let back = s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+        let back = s.m.cast(c, Cast::Bitcast, back, i32t);
+        let above = s.m.cmp(c, pred::IUGT, back, capped);
+        let above = s.m.cast(c, Cast::ZExt, above, i32t);
+        s.m.bin(c, Bin::Sub, h, above)
+    } else {
+        let (half, i16t) = (s.m.half(), s.m.int(16));
+        let h = s.m.cast(c, Cast::FpTrunc, value, half);
+        let h = s.m.cast(c, Cast::Bitcast, h, i16t);
+        s.m.cast(c, Cast::ZExt, h, i32t)
+    };
+    let is_nan = s.m.cmp(c, pred::IUGT, a, infinity);
+    let k13 = s.m.i32(13);
+    let payload = s.m.bin(c, Bin::LShr, a, k13);
+    let (low10, quiet) = (s.m.i32(0x3FF), s.m.i32(0x7E00));
+    let payload = s.m.bin(c, Bin::And, payload, low10);
+    let nan = s.m.bin(c, Bin::Or, payload, quiet);
+    let r = s.m.select(c, is_nan, nan, h);
+    let k16 = s.m.i32(16);
+    let t = s.m.bin(c, Bin::LShr, x, k16);
+    let m = s.m.i32(0x8000);
+    let sign = s.m.bin(c, Bin::And, t, m);
+    s.m.bin(c, Bin::Or, r, sign)
+}
+
+/// Whether an adapter with this vendor id and description is AMD's
+/// (`VendorId == 0x1002`). Under Wine, DXVK's DXGI reports a card it hides
+/// with AMD's vendor id: an NVIDIA card unless NVAPI is enabled
+/// (`dxgi.hideNvidiaGpu`), an Intel card when asked or when XeSS is loaded
+/// (`dxgi.hideIntelGpu`). The description keeps the card's name, so such a
+/// card is not taken for AMD.
+pub fn amd_adapter(vendor: u32, description: &str) -> bool {
+    vendor == 0x1002
+        && !contains_ascii_case_insensitive(description, b"NVIDIA")
+        && !contains_ascii_case_insensitive(description, b"INTEL")
+}
+
+/// Checks for an ASCII vendor marker without allocating a temporary string.
+fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|candidate| candidate.eq_ignore_ascii_case(needle))
+}
+
+/// The adapter's name in a DXGI adapter description (`DXGI_ADAPTER_DESC1::Description`),
+/// up to its first NUL.
+pub fn adapter_name(description: &[u16]) -> String {
+    let end = description.iter().position(|&c| c == 0).unwrap_or(description.len());
+    String::from_utf16_lossy(&description[..end])
+}
+
 /// Default for [`ps_keep_waterfall_enabled`]; set once at device startup
 /// (`true` only on Windows AMD GPUs without native `SV_Barycentrics`, i.e.
 /// RDNA 1 / RX 5000).
@@ -10909,6 +11038,7 @@ impl<'a> Lower<'a> {
             _ if host_float_bits() & 64 != 0 => {
                 self.f16_bits_native(f).unwrap_or_else(|| self.f16_bits_rne(f))
             }
+            _ if host_f16_conversion() => self.f16_bits_host(f, false),
             _ => self.f16_bits_rne(f),
         }
     }
@@ -10917,17 +11047,23 @@ impl<'a> Lower<'a> {
     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts). Toward zero,
-    /// a host whose conversion passed the check at start converts instead
-    /// ([`Self::f16_bits_host_rtz`]).
+    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts). To
+    /// nearest even, a host whose `half` operations passed the check at start converts by
+    /// them ([`Self::f16_bits_native`]). Where the card's own conversions are measured to
+    /// give these bits ([`host_f16_conversion`]), [`Self::f16_bits_host`] makes them, of a
+    /// constant too. Else, toward zero, a host whose conversion passed the check at start
+    /// converts instead ([`Self::f16_bits_host_rtz`]).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if !rtz && let Some(h) = self.f16_bits_native(f) {
+            return h;
+        }
+        if host_f16_conversion() {
+            return self.f16_bits_host(f, rtz);
+        }
         if rtz && let Some(h) = self.f16_bits_host_rtz(f) {
             return h;
         }
         if !rtz {
-            if let Some(h) = self.f16_bits_native(f) {
-                return h;
-            }
             // The nearest-even branches below are kept as the reference this
             // conversion-free form must match; `rne_tests` compares them.
             return self.f16_bits_rne(f);
@@ -11008,7 +11144,8 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
-    /// [`Self::f16_bits`] to nearest even, on every host, with no conversion instruction
+    /// [`Self::f16_bits`] to nearest even where the card's own conversions are not taken
+    /// ([`host_f16_conversion`]), with no conversion instruction
     /// (17 DXIL operations against the bit path's 42; issue 3299). `s = |f| + C` with
     /// `C = 2^(max(e, -14) + 13)` stays in C's binade, where one f32 ULP is one f16 ULP at
     /// f's exponent (2^-24 in the f16 denormal range) and C is an even multiple of it, so
@@ -11068,6 +11205,13 @@ impl<'a> Lower<'a> {
         let mk = k(self, F16_RNE_K.wrapping_neg());
         let sign = self.s.m.bin(c, Bin::Add, sign, mk);
         self.s.m.bin(c, Bin::Add, h, sign)
+    }
+
+    /// [`Self::f16_bits`] by the card's own conversion, where [`host_f16_conversion`] says
+    /// the card's conversions give the console's bits ([`card_half`]).
+    fn f16_bits_host(&mut self, f: V, rtz: bool) -> V {
+        let bits = self.as_int(f);
+        card_half(&mut self.s, self.cur, bits, rtz)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -24261,7 +24405,7 @@ pub(in crate::emit) mod int_image_load_tests {
         0xBF80_0000 | 0x04 << 16 | (rel_dwords as u16) as u32
     }
 
-    const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+    pub(in crate::emit) const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
         [
             0x3C << 26 | (dmask as u32 & 0xF) << 8 | 1 << 3,
             ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
@@ -24286,7 +24430,7 @@ pub(in crate::emit) mod int_image_load_tests {
         lower_image_load_cs_with(load, body).dxil
     }
 
-    fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+    pub(in crate::emit) fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
         lower_image_cs_with(&[], load, body)
     }
 
@@ -28925,5 +29069,58 @@ mod reset_words_tests {
         });
         assert!(caught.is_err());
         assert!(!TABLE_WORDS_OFF.get());
+    }
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::{adapter_name, amd_adapter};
+
+    #[test]
+    fn an_amd_card_is_amd() {
+        assert!(amd_adapter(0x1002, "AMD Radeon RX 5700 XT"));
+    }
+
+    #[test]
+    fn an_nvidia_card_dxvk_reports_with_amds_vendor_id_is_not_amd() {
+        assert!(!amd_adapter(0x1002, "NVIDIA GeForce GTX 1080 Ti"));
+        assert!(!amd_adapter(0x1002, "NVIDIA GeForce RTX 4070"));
+        assert!(!amd_adapter(0x1002, "nViDiA GeForce RTX 4090"));
+    }
+
+    #[test]
+    fn an_intel_card_dxvk_reports_with_amds_vendor_id_is_not_amd() {
+        assert!(!amd_adapter(0x1002, "Intel(R) Arc(TM) A770 Graphics"));
+        assert!(!amd_adapter(0x1002, "Intel(R) UHD Graphics 770"));
+        assert!(!amd_adapter(0x1002, "iNtEl(R) Arc(TM) A770 Graphics"));
+    }
+
+    #[test]
+    fn other_vendors_are_not_amd() {
+        assert!(!amd_adapter(0x10de, "NVIDIA GeForce RTX 4070"));
+        assert!(!amd_adapter(0x8086, "Intel(R) Arc(TM) A770 Graphics"));
+    }
+
+    /// The name in a DXGI adapter description ends at its first NUL; a name that fills the
+    /// description has none.
+    #[test]
+    fn an_adapter_name_ends_at_its_first_nul() {
+        let description = |name: &str| {
+            let mut units = [0u16; 128];
+            for (slot, unit) in units.iter_mut().zip(name.encode_utf16()) {
+                *slot = unit;
+            }
+            units
+        };
+        assert_eq!(
+            adapter_name(&description("AMD Radeon RX 7900 XTX (RADV NAVI31)")),
+            "AMD Radeon RX 7900 XTX (RADV NAVI31)"
+        );
+        assert_eq!(
+            adapter_name(&description("AMD Radeon RX 7900 XTX\0(RADV NAVI31)")),
+            "AMD Radeon RX 7900 XTX"
+        );
+        assert_eq!(adapter_name(&description("")), "");
+        assert_eq!(adapter_name(&[u16::from(b'A'); 128]), "A".repeat(128));
     }
 }

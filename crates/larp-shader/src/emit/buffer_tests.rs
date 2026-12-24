@@ -284,6 +284,38 @@ fn a_fence_wait_reads_back_only_once_the_fence_is_reached() {
     }
 }
 
+/// The hardware device `opened` gave, where translations for it narrow f32 to f16 by the
+/// card's own conversions (`takes`, else why not); otherwise `None`, after a log line saying
+/// why the test of those conversions runs nothing.
+pub(super) fn conversion_card<H>(
+    opened: Result<H, String>,
+    takes: impl FnOnce(&H) -> Result<(), String>,
+) -> Option<H> {
+    let host = match opened {
+        Ok(host) => host,
+        Err(e) => {
+            eprintln!("no SM 6.6 hardware device ({e}); skipped");
+            return None;
+        }
+    };
+    if let Err(why) = takes(&host) {
+        eprintln!("{why}: translations for this card do not take its own f16 conversions; skipped");
+        return None;
+    }
+    Some(host)
+}
+
+/// No hardware device, and a card whose translations do not take its own f16 conversions,
+/// skip the card tests of them; a card that takes them runs them.
+#[test]
+fn a_card_test_of_the_f16_conversion_skips_without_a_card_that_takes_it() {
+    let refuses = |_: &u32| Err::<(), _>("NVIDIA GeForce RTX 4070".to_owned());
+    let takes = |_: &u32| Ok(());
+    assert_eq!(conversion_card(Err::<u32, _>("no device".to_owned()), takes), None);
+    assert_eq!(conversion_card(Ok(7u32), refuses), None);
+    assert_eq!(conversion_card(Ok(7u32), takes), Some(7));
+}
+
 /// Every code of every width from 2 to 16 gives the nearest float by the
 /// method `norm_quotient` takes for its width, and by `exact_norm` for any.
 #[test]
@@ -6285,6 +6317,226 @@ pub(super) mod gpu {
             Ok(())
         })
         .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// The card's own f32 to f16 conversions (`lower.rs` `f16_bits_host`) on the hardware
+    /// adapter, against the exact conversion of `f16_tests` (`half`), where translations for
+    /// the card take them (`Host::f16_conversion`: an AMD card under Wine driven by RADV).
+    /// Without such a card each test says why and runs nothing.
+    mod f16_conversion {
+        use super::super::super::f16_tests::{
+            LANE_NUMBER, NEAREST, PACKED_FMA, PACKED_FMA_TOWARD_ZERO, TOWARD_ZERO, half, half_of_sum, inputs,
+            sums, vop1, vop2, with_conversion,
+        };
+        use super::super::conversion_card;
+        use super::*;
+
+        /// The hardware adapter's device, the GPU tests' lock held with it.
+        struct Card {
+            host: Host,
+            _one: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl Card {
+            /// The card, where translations for it take its own conversions.
+            fn new() -> Option<Self> {
+                let one = super::super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let host = conversion_card(device(false), |host: &Host| {
+                    if host.f16_conversion() {
+                        Ok(())
+                    } else {
+                        Err(format!("adapter {:?} (vendor id, name)", host.adapter()))
+                    }
+                })?;
+                eprintln!("hardware: {:?}", host.adapter());
+                Some(Self { host, _one: one })
+            }
+
+            /// What `body`, made with the card's conversions or without (`on`), stores for each
+            /// case, in waves of the host's choice or of 32.
+            fn run(&self, on: bool, waves_of_32: bool, body: &[u32], cases: &[[u32; 4]]) -> Vec<u32> {
+                let body = if waves_of_32 { [&LANE_NUMBER[..], body].concat() } else { body.to_vec() };
+                let shader = with_conversion(on, || {
+                    build_cs_full(
+                        &body,
+                        false,
+                        test_cs_io([1, 1, 1]),
+                        false,
+                        false,
+                        None,
+                        0,
+                        (|_| {}, |l: &lower::Lowered| assert_eq!(l.wave_size, waves_of_32.then_some(32))),
+                    )
+                });
+                // (a list of a few hundred thousand dispatches is more than a driver expects)
+                cases
+                    .chunks(1 << 13)
+                    .flat_map(|some| {
+                        run(&self.host, &shader, some, None)
+                            .unwrap_or_else(|e| panic!("the card's conversions {on}: {e}"))
+                    })
+                    .collect()
+            }
+        }
+
+        /// What differs, the first 20 of it in full.
+        #[derive(Default)]
+        struct Wrong {
+            count: usize,
+            first: Vec<String>,
+        }
+
+        impl Wrong {
+            fn compare(&mut self, got: u32, want: u32, what: impl FnOnce() -> String) {
+                if got == want {
+                    return;
+                }
+                self.count += 1;
+                if self.first.len() < 20 {
+                    self.first.push(format!("{}: {got:#010x}, want {want:#010x}", what()));
+                }
+            }
+
+            fn none(self, ran: usize) {
+                eprintln!("{ran} words compared, {} differ", self.count);
+                assert!(ran > 0);
+                assert!(self.count == 0, "{} of {ran} words differ, the first:\n{}", self.count, self.first.join("\n"));
+            }
+        }
+
+        /// The card's conversions give the exact halves of every input, two to a word, in both
+        /// wave sizes.
+        fn every_input(body: &[u32], down: bool) {
+            let Some(card) = Card::new() else { return };
+            let cases: Vec<[u32; 4]> = inputs().chunks(2).map(|x| [x[0], x[1], 0, 0]).collect();
+            let (mut wrong, mut ran) = (Wrong::default(), 0);
+            for waves_of_32 in [false, true] {
+                for ([a, b, ..], got) in cases.iter().zip(card.run(true, waves_of_32, body, &cases)) {
+                    wrong.compare(got, half(*a, down) | half(*b, down) << 16, || {
+                        format!("waves of 32 {waves_of_32}: {a:#010x} (low), {b:#010x} (high)")
+                    });
+                    ran += 1;
+                }
+            }
+            wrong.none(ran);
+        }
+
+        #[test]
+        fn the_cards_conversion_toward_zero_gives_the_exact_halves_on_the_card() {
+            every_input(&TOWARD_ZERO, true);
+        }
+
+        #[test]
+        fn the_cards_conversion_to_nearest_even_gives_the_exact_halves_on_the_card() {
+            every_input(&NEAREST, false);
+        }
+
+        /// The conversion of a sum rounds it to 24 bits first, then to the half: a compiler that
+        /// makes one instruction of the two rounds once, which differs where the sum lies just
+        /// beside a half (toward zero) or a tie (to nearest). The forms every host takes run
+        /// beside them.
+        #[test]
+        fn the_cards_conversion_rounds_a_sum_before_it_converts_it_on_the_card() {
+            let Some(card) = Card::new() else { return };
+            let cases = sums();
+            let add = vop2(0x03, 1, 256 + 1, 2); // v_add_f32 v1, v1, v2
+            let (mut wrong, mut ran) = (Wrong::default(), 0);
+            for on in [false, true] {
+                for (conversion, down) in [
+                    (vop1(0x0A, 0, 256 + 1), false),
+                    (vop2(0x2F, 0, 256 + 1, 3), true), // (v3 is zero, and so the high half)
+                ] {
+                    for waves_of_32 in [false, true] {
+                        for (case, got) in cases.iter().zip(card.run(on, waves_of_32, &[add, conversion], &cases)) {
+                            wrong.compare(got & 0xFFFF, half_of_sum(case, down).0, || {
+                                format!(
+                                    "the card's conversions {on}, toward zero {down}, waves of 32 {waves_of_32}: \
+                                     {:#010x} + {:#010x}",
+                                    case[0], case[1]
+                                )
+                            });
+                            ran += 1;
+                        }
+                    }
+                }
+            }
+            wrong.none(ran);
+        }
+
+        /// A constant is converted by the compiler, which need not round as the card does.
+        #[test]
+        fn the_cards_conversion_converts_constants_exactly_on_the_card() {
+            let Some(card) = Card::new() else { return };
+            let (mut wrong, mut ran) = (Wrong::default(), 0);
+            for constant in [
+                0x3DCC_CCCDu32, // 0.1
+                0x3F2A_AAAB,    // 2/3
+                0xBF2A_AAAB,
+                0x3F80_1001, // just above a tie
+                0x3F80_3000, // a tie, odd below
+                0x387F_FFFF, // the last f32 below the smallest normal half
+                0x3586_37BD, // 1e-6, a half denormal
+                0x3300_0001, // just above half the smallest denormal
+                0x477F_EFFF, // the last f32 below the overflow tie
+                0x477F_F000, // the overflow tie
+                0x4788_B800, // 70000
+                0xFF7F_FFFF, // the largest f32, negative
+                0x7F80_0000,
+                0x7F80_2000, // a signalling NaN
+                0xFFC0_0001,
+                0x8000_0001,
+            ] {
+                for on in [false, true] {
+                    for down in [false, true] {
+                        // Through a register, as v_cvt_pkrtz's other source is one.
+                        let conversion = if down { vop2(0x2F, 0, 256 + 6, 3) } else { vop1(0x0A, 0, 256 + 6) };
+                        let body = [vop1(0x01, 6, 0xFF), constant, conversion];
+                        let got = card.run(on, false, &body, &[[0; 4]])[0];
+                        wrong.compare(got & 0xFFFF, half(constant, down), || {
+                            format!("the card's conversions {on}, toward zero {down}: constant {constant:#010x}")
+                        });
+                        ran += 1;
+                    }
+                }
+            }
+            wrong.none(ran);
+        }
+
+        /// Fused multiply-adds of halves narrowed to halves (`v_fma_mixlo_f16`,
+        /// `v_pk_fma_f16`): the card's conversions store what the forms every host takes
+        /// store.
+        #[test]
+        fn the_cards_conversion_agrees_on_fused_multiply_adds_of_halves_on_the_card() {
+            let Some(card) = Card::new() else { return };
+            let mut state = 0x9E37_79B9u32;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state
+            };
+            let cases: Vec<[u32; 4]> = (0..1 << 16).map(|_| [next(), next(), next(), 0]).collect();
+            let (mut wrong, mut ran) = (Wrong::default(), 0);
+            for body in [&PACKED_FMA[..], &PACKED_FMA_TOWARD_ZERO] {
+                for waves_of_32 in [false, true] {
+                    let want = card.run(false, waves_of_32, body, &cases);
+                    let got = card.run(true, waves_of_32, body, &cases);
+                    for ((case, &got), &want) in cases.iter().zip(&got).zip(&want) {
+                        wrong.compare(got, want, || {
+                            format!(
+                                "{} instructions, waves of 32 {waves_of_32}: {:#010x} * {:#010x} + {:#010x}",
+                                body.len(),
+                                case[0],
+                                case[1],
+                                case[2]
+                            )
+                        });
+                        ran += 1;
+                    }
+                }
+            }
+            wrong.none(ran);
+        }
     }
 
     #[test]

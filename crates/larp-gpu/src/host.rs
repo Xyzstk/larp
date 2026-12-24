@@ -6413,7 +6413,10 @@ pub(crate) fn host() -> Option<&'static Host> {
             let verdict =
                 require_shader_caps(&host.device).and_then(|()| require_ray_queries(&host.device));
             match verdict {
-                Ok(()) => match note_native_16bit(&host).and_then(|()| note_host_f32tof16(&host)) {
+                Ok(()) => match note_native_16bit(&host)
+                    .and_then(|()| note_host_f32tof16(&host))
+                    .and_then(|()| note_f16_conversion(&host))
+                {
                     Ok(()) => {
                         host.ahead_owner = crate::ahead::claim_host_owner();
                         crate::drivercache::start();
@@ -6575,23 +6578,8 @@ pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
     asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
 }
 
-/// Whether the device runs native 16-bit shader operations
-/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), `None` if the query
-/// fails.
-pub(crate) fn native_16bit_supported(device: &ID3D12Device) -> Option<bool> {
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS4,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    };
-    asked.is_ok().then_some(options.Native16BitShaderOpsSupported.as_bool())
-}
-
-/// [`native_16bit_supported`] of the host device, read once when it is made.
+/// [`larp_shader::emit::host::native_16bit_supported`] of the host device, read once when it
+/// is made.
 static NATIVE_16BIT: OnceLock<Option<bool>> = OnceLock::new();
 
 /// Whether the host device runs native 16-bit shader operations: `None`
@@ -6607,7 +6595,7 @@ pub(crate) fn native_16bit_ops() -> Option<bool> {
 /// first use, and translations keep their integer code. Called before anything
 /// else is sent to the queues of `host`.
 fn note_native_16bit(host: &Host) -> Result<(), String> {
-    let supported = native_16bit_supported(&host.device);
+    let supported = larp_shader::emit::host::native_16bit_supported(&host.device);
     let _ = NATIVE_16BIT.set(supported);
     if supported == Some(false) {
         tracing::warn!("{}", native_16bit_missing(on_wine()));
@@ -6643,6 +6631,26 @@ fn note_host_f32tof16(host: &Host) -> Result<(), String> {
         }
     }
     apply_host_f32tof16(Some(passed));
+    Ok(())
+}
+
+/// Tells the translator whether f32 narrows to f16 by the card's own conversions: where the
+/// host device is one they are for ([`desc_f16_conversion`]) and it passed the check
+/// ([`probe_device_f16_conversion`]). Called before anything else is sent to the queues of
+/// `host`, after [`note_native_16bit`].
+fn note_f16_conversion(host: &Host) -> Result<(), String> {
+    // SAFETY: a plain DXGI query on a live adapter.
+    let desc = host.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok());
+    let wanted = desc_f16_conversion(desc.as_ref(), on_wine(), native_16bit_ops());
+    let queue = &host.queues[crate::queues::COMPUTE];
+    let on = probe_device_f16_conversion(&host.device, Some(queue), wanted, native16_env_override());
+    if wanted && !on {
+        // SAFETY: `host.device` is a live D3D12 device created by `create()`.
+        if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+            return Err(setup_refusal("the f16 conversion check", &reason.to_string(), reason.code().0));
+        }
+    }
+    larp_shader::emit::set_host_f16_conversion(on);
     Ok(())
 }
 
@@ -7322,7 +7330,7 @@ pub fn probe_device_native16(
         tracing::info!("native 16-bit translation: off (LARP_SHADER_OPT lacks 1024), check not run");
         return false;
     }
-    if native_16bit_supported(device) != Some(true) {
+    if larp_shader::emit::host::native_16bit_supported(device) != Some(true) {
         tracing::info!("native 16-bit translation: off, the host device does not report 16-bit operations");
         return false;
     }
@@ -7376,6 +7384,43 @@ pub fn probe_device_f32tof16(device: &ID3D12Device, queue: Option<&ID3D12Command
         }
         Err(why) => {
             tracing::warn!("host f32tof16: LARP_HOST_F32TOF16=1 ignored, the host device failed the check ({ms:.1} ms): {why}");
+            false
+        }
+    }
+}
+
+/// Whether translated programs narrow f32 to f16 by the own conversions of `device`: `wanted`
+/// says that it is a device they are for (`larp_shader::emit::host_f16_conversion_for`),
+/// `LARP_HOST_NATIVE16` (`asked`) is not off, and a small compute dispatch gave the console's
+/// bits (`larp_shader::emit::fp16_probe::check_f16_conversion`), on `queue` if there is an idle
+/// one. The name alone promises no rounding: another Mesa may convert otherwise than the one
+/// they were measured on.
+pub fn probe_device_f16_conversion(
+    device: &ID3D12Device,
+    queue: Option<&ID3D12CommandQueue>,
+    wanted: bool,
+    asked: Option<bool>,
+) -> bool {
+    if !wanted {
+        return false;
+    }
+    if asked == Some(false) {
+        tracing::info!("RADV f16 conversions: off (LARP_HOST_NATIVE16), check not run");
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let checked = larp_shader::emit::fp16_probe::check_f16_conversion(device, queue);
+    let ms = started.elapsed().as_secs_f32() * 1000.0;
+    match checked {
+        Ok(()) => {
+            tracing::info!("RADV f16 conversions: on, the host device passed the check ({ms:.1} ms)");
+            true
+        }
+        Err(why) => {
+            tracing::warn!(
+                "RADV f16 conversions: off, the host device failed the check ({ms:.1} ms), shaders keep the \
+                 integer code: {why}"
+            );
             false
         }
     }
@@ -40046,38 +40091,31 @@ pub(crate) mod pix_test_support {
     }
 }
 
-/// Checks for an ASCII vendor marker without allocating a temporary string.
-fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
-    needle.is_empty()
-        || haystack
-            .as_bytes()
-            .windows(needle.len())
-            .any(|candidate| candidate.eq_ignore_ascii_case(needle))
-}
-
-/// Whether an adapter with this vendor id and description is AMD's
-/// (`VendorId == 0x1002`). Under Wine, DXVK's DXGI reports a card it hides
-/// with AMD's vendor id: an NVIDIA card unless NVAPI is enabled
-/// (`dxgi.hideNvidiaGpu`), an Intel card when asked or when XeSS is loaded
-/// (`dxgi.hideIntelGpu`). The description keeps the card's name, so such a
-/// card is not taken for AMD.
-fn amd_adapter(vendor: u32, description: &str) -> bool {
-    vendor == 0x1002
-        && !contains_ascii_case_insensitive(description, b"NVIDIA")
-        && !contains_ascii_case_insensitive(description, b"INTEL")
-}
-
-/// Whether the adapter `desc` describes is AMD's ([`amd_adapter`]): the
+/// Whether the adapter `desc` describes is AMD's ([`larp_shader::emit::amd_adapter`]): the
 /// answer [`Host::is_amd`] gives and the shader translator is told.
 pub(crate) fn desc_amd(desc: &DXGI_ADAPTER_DESC1) -> bool {
-    let end = desc
-        .Description
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(desc.Description.len());
-    amd_adapter(
+    larp_shader::emit::amd_adapter(
         desc.VendorId,
-        &String::from_utf16_lossy(&desc.Description[..end]),
+        &larp_shader::emit::adapter_name(&desc.Description),
+    )
+}
+
+/// Whether the host device, whose adapter `desc` describes (`None`: DXGI could not say),
+/// takes the card's own f32-to-f16 conversions in translated shaders
+/// ([`larp_shader::emit::host_f16_conversion_for`]): an AMD card under Wine (`wine`) whose
+/// name says RADV, with native 16-bit operations (`native_16bit`).
+fn desc_f16_conversion(
+    desc: Option<&DXGI_ADAPTER_DESC1>,
+    wine: bool,
+    native_16bit: Option<bool>,
+) -> bool {
+    let adapter = desc.map(|desc| {
+        (desc.VendorId, larp_shader::emit::adapter_name(&desc.Description))
+    });
+    larp_shader::emit::host_f16_conversion_for(
+        adapter.as_ref().map(|(vendor, name)| (*vendor, name.as_str())),
+        wine,
+        native_16bit,
     )
 }
 
@@ -40162,7 +40200,7 @@ mod rx_6000_tests {
 
 #[cfg(test)]
 mod amd_adapter_tests {
-    use super::{amd_adapter, desc_amd};
+    use super::{desc_amd, desc_f16_conversion};
     use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
 
     fn desc(vendor: u32, name: &str) -> DXGI_ADAPTER_DESC1 {
@@ -40185,29 +40223,37 @@ mod amd_adapter_tests {
         assert!(desc_amd(&desc(0x1002, "AMD Radeon RX 6800\0NVIDIA")));
     }
 
+    /// The host reads RADV from the adapter's name, as DXGI gives it: only an AMD card under
+    /// Wine named so, with native 16-bit operations, takes the card's own f16 conversions.
     #[test]
-    fn an_amd_card_is_amd() {
-        assert!(amd_adapter(0x1002, "AMD Radeon RX 5700 XT"));
-    }
-
-    #[test]
-    fn an_nvidia_card_dxvk_reports_with_amds_vendor_id_is_not_amd() {
-        assert!(!amd_adapter(0x1002, "NVIDIA GeForce GTX 1080 Ti"));
-        assert!(!amd_adapter(0x1002, "NVIDIA GeForce RTX 4070"));
-        assert!(!amd_adapter(0x1002, "nViDiA GeForce RTX 4090"));
-    }
-
-    #[test]
-    fn an_intel_card_dxvk_reports_with_amds_vendor_id_is_not_amd() {
-        assert!(!amd_adapter(0x1002, "Intel(R) Arc(TM) A770 Graphics"));
-        assert!(!amd_adapter(0x1002, "Intel(R) UHD Graphics 770"));
-        assert!(!amd_adapter(0x1002, "iNtEl(R) Arc(TM) A770 Graphics"));
-    }
-
-    #[test]
-    fn other_vendors_are_not_amd() {
-        assert!(!amd_adapter(0x10de, "NVIDIA GeForce RTX 4070"));
-        assert!(!amd_adapter(0x8086, "Intel(R) Arc(TM) A770 Graphics"));
+    fn only_an_amd_card_under_wine_named_radv_takes_the_cards_f16_conversion() {
+        let radv = desc(0x1002, "AMD Radeon RX 7900 XTX (RADV NAVI31)");
+        assert!(desc_f16_conversion(Some(&radv), true, Some(true)));
+        for (adapter, wine, native) in [
+            (Some(desc(0x1002, "AMD Radeon RX 7900 XTX")), true, Some(true)),
+            (Some(desc(0x10de, "NVIDIA GeForce RTX 4070")), true, Some(true)),
+            // DXVK's DXGI reports a card it hides with AMD's vendor id, under its own name.
+            (Some(desc(0x1002, "NVIDIA GeForce RTX 4070")), true, Some(true)),
+            (Some(desc(0x8086, "Intel(R) Arc(TM) A770 Graphics")), true, Some(true)),
+            (Some(desc(0x1002, "")), true, Some(true)),
+            // The name ends at its first NUL; what follows it is not read.
+            (Some(desc(0x1002, "AMD Radeon RX 7900 XTX\0(RADV NAVI31)")), true, Some(true)),
+            // AMD's id under a name that also says another vendor's, and RADV under another's id.
+            (Some(desc(0x1002, "NVIDIA GeForce RTX 4070 (RADV NAVI31)")), true, Some(true)),
+            (Some(desc(0x1002, "Intel(R) Arc(TM) A770 Graphics (RADV NAVI31)")), true, Some(true)),
+            (Some(desc(0x10de, "AMD Radeon RX 7900 XTX (RADV NAVI31)")), true, Some(true)),
+            (None, true, Some(true)),
+            (Some(radv), false, Some(true)),
+            (Some(radv), true, Some(false)),
+            (Some(radv), true, None),
+        ] {
+            assert!(
+                !desc_f16_conversion(adapter.as_ref(), wine, native),
+                "{:?} ({:#06x}), under Wine {wine}, native 16-bit {native:?}",
+                adapter.as_ref().map(|d| larp_shader::emit::adapter_name(&d.Description)),
+                adapter.as_ref().map_or(0, |d| d.VendorId)
+            );
+        }
     }
 }
 
@@ -41571,7 +41617,8 @@ mod fatal_tests {
 
 #[cfg(test)]
 mod wave_override_tests {
-    use super::{amd_adapter, parse_wave_override, wave_override};
+    use larp_shader::emit::amd_adapter;
+    use super::{parse_wave_override, wave_override};
     use std::sync::{Arc, Mutex};
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Metadata};

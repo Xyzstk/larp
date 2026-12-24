@@ -201,8 +201,8 @@ pub use host::{
     apply_host_native16, device_removed, dispatch_presenter_message, erase_background, forget_title_window,
     is_noted_title_window, is_title_window, log_removal_context, native16_env_override, note_title_window,
     on_allocator_commit, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message,
-    on_report, on_title_memory, on_wine, presentation_hwnd, probe_device_f32tof16, probe_device_native16,
-    set_borderless, window_destroyed,
+    on_report, on_title_memory, on_wine, presentation_hwnd, probe_device_f16_conversion, probe_device_f32tof16,
+    probe_device_native16, set_borderless, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
