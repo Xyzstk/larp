@@ -283,6 +283,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SHED_UPLOADED_COPIES",
     // How a piece's system copy is read (`crate::pieces`).
     "LARP_PIECES_IN_PLACE",
+    // How large one heap of the alias pool gets (`poolheap`): backing memory only.
+    "LARP_ALIAS_HEAP_MAX_MB",
     // Alias-pool sharing selects resource backing memory, independent of the PSO description.
     "LARP_ALIAS_SHARE",
     // How long a list's draws keep the buffers they found by address (`descriptor::stage`).
