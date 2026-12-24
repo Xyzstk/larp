@@ -512,8 +512,27 @@ pub(crate) const SMALL_CARD: u64 = 10 << 30;
 /// The card's memory a small card is told by: the card's own (`adapter`,
 /// `DedicatedVideoMemory`), or the launch's budget (`asked`, `--card-budget`,
 /// 0 for none) where that is lower or the card's is not known (0).
-fn card_memory_of(adapter: u64, asked: u64) -> u64 {
+pub(crate) fn card_memory_of(adapter: u64, asked: u64) -> u64 {
     if asked != 0 && (adapter == 0 || asked < adapter) { asked } else { adapter }
+}
+
+/// The host card's memory as a small card is told by ([`card_memory_of`]),
+/// in bytes; 0: not known.
+fn card_memory(host: &crate::host::Host) -> u64 {
+    card_memory_of(host.adapter_memory(), ASKED.load(Relaxed))
+}
+
+/// [`card_memory_of`] for what only a card known to be large may have: 0
+/// (not known) as well where the card does not say its own memory and only
+/// the launch's budget names an amount. A budget is what may be used, not
+/// what is there.
+pub(crate) fn known_card_memory_of(adapter: u64, asked: u64) -> u64 {
+    if adapter == 0 { 0 } else { card_memory_of(adapter, asked) }
+}
+
+/// The host card's memory by [`known_card_memory_of`].
+pub(crate) fn known_card_memory(host: &crate::host::Host) -> u64 {
+    known_card_memory_of(host.adapter_memory(), ASKED.load(Relaxed))
 }
 
 /// `LARP_VRAM_RESERVE`: whether the process asks the system to keep its
@@ -534,7 +553,7 @@ fn card_memory_of(adapter: u64, asked: u64) -> u64 {
 fn vram_reserve_on(host: &crate::host::Host) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let memory = card_memory_of(host.adapter_memory(), ASKED.load(Relaxed));
+        let memory = card_memory(host);
         let uma = host.uma_classification();
         let asked = larp_core::switch::asked("LARP_VRAM_RESERVE");
         let on = vram_reserve_for(asked, uma, memory);
@@ -4643,6 +4662,12 @@ mod vram_reserve_tests {
         assert_eq!(card_memory_of(8 * GB, 12 * GB), 8 * GB);
         assert_eq!(card_memory_of(0, 7178 * MB), 7178 * MB);
         assert_eq!(card_memory_of(0, 0), 0);
+        // For a card that has to be known as large, a budget alone says nothing.
+        assert_eq!(known_card_memory_of(0, 16 * GB), 0);
+        assert_eq!(known_card_memory_of(0, 0), 0);
+        assert_eq!(known_card_memory_of(16 * GB, 0), 16 * GB);
+        assert_eq!(known_card_memory_of(16 * GB, 7178 * MB), 7178 * MB);
+        assert_eq!(known_card_memory_of(8 * GB, 12 * GB), 8 * GB);
     }
 
     #[test]

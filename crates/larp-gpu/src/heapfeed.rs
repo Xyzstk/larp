@@ -24,6 +24,14 @@
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
 //!
+//! The direct feed (`LARP_FEED_DIRECT`; with `auto`, on cards of 12 GB and
+//! more, [`direct_over`]), where the host
+//! has D3D12 GPU upload heaps: the card buffer lies in one and stays mapped,
+//! and announced bytes are written from title memory straight into it, by a
+//! thread of ours or by the submission that needs them ([`feeder`]). No
+//! upload memory is cut, nothing is queued and no submission waits for the
+//! copy queue on the heap's account.
+//!
 //! Diagnostics builds, `LARP_HEAP_CHECK=1`: the feed keeps a model in
 //! the PC's memory of every byte it queued, the first fill's included, and
 //! at each flip ([`flipped`]) compares title memory with it over the heap's
@@ -51,14 +59,17 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{CopyClass, CopyRef};
+use crate::host::{CardMapping, CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, RingHeap, Staging, Want};
+
+mod feeder;
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -801,8 +812,10 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is mapped memory of `len` bytes that only this thread
+    // writes now: upload memory, under the feed's lock, or the range's place
+    // in the mapped card buffer, under its region's lock ([`feeder`]) or
+    // under the feed's lock before the direct feed begins ([`fill_direct`]).
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -1130,6 +1143,170 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     }
 }
 
+/// What `LARP_FEED_DIRECT` asks of the direct feed ([`feeder`],
+/// [`direct_over`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectAsked {
+    /// An off word, unset, empty, or (with a warning) any other value: the
+    /// copy queue. The default until the direct feed has been run in the
+    /// game on a card of [`DIRECT_CARD`] or more; `auto` is to take its
+    /// place then.
+    Off,
+    /// An on word: on a card of any size.
+    On,
+    /// `auto`: the card decides.
+    Auto,
+}
+
+impl DirectAsked {
+    /// The words `LARP_FEED_DIRECT` takes.
+    const WORDS: [&'static str; 9] = ["0", "off", "false", "no", "1", "on", "true", "yes", "auto"];
+
+    /// What the word `word` of [`Self::WORDS`] asks for (none: unset, empty
+    /// or another value).
+    fn of(word: Option<&str>) -> Self {
+        match word.map(str::to_ascii_lowercase).as_deref() {
+            Some("1" | "on" | "true" | "yes") => DirectAsked::On,
+            Some("auto") => DirectAsked::Auto,
+            _ => DirectAsked::Off,
+        }
+    }
+}
+
+/// What `LARP_FEED_DIRECT` asks of the direct feed. Read once, when the fed
+/// heap's card buffer is made (`crate::shadow`).
+pub(crate) fn direct_asked() -> DirectAsked {
+    static ASKED: OnceLock<DirectAsked> = OnceLock::new();
+    *ASKED.get_or_init(|| DirectAsked::of(larp_core::switch::word("LARP_FEED_DIRECT", &DirectAsked::WORDS)))
+}
+
+/// The card memory of its own from which `LARP_FEED_DIRECT=auto` takes the
+/// direct feed ([`direct_over`]): 12 GB cards and larger. The card buffer of the direct
+/// feed is memory the CPU maps, which the system cannot move off the card
+/// when the card is full, and the cards that run full are the small ones
+/// (`crate::cardmem::SMALL_CARD`): there mapped card memory cost frame rate
+/// where it was tried (an RX 6650 XT, 8 GB), and gave it on an RX 7800 XT
+/// (16 GB).
+pub(crate) const DIRECT_CARD: u64 = crate::cardmem::SMALL_CARD;
+
+/// How the fed heap's card buffer is made ([`direct_over`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direct {
+    /// Not wanted (an off word, or nothing asked), or left to the card on a
+    /// host with no GPU upload heaps: a buffer no CPU maps, fed through the
+    /// copy queue.
+    Unasked,
+    /// Left to the card, which has GPU upload heaps and under [`DIRECT_CARD`]
+    /// of memory, or an unknown amount: as [`Direct::Unasked`], and a line
+    /// says so ([`direct_left`]).
+    SmallCard,
+    /// In a GPU upload heap, mapped, written straight from title memory
+    /// ([`fill_direct`]).
+    Mapped,
+    /// Asked for and refused, for the reason given: fed through the copy
+    /// queue.
+    Refused(&'static str),
+}
+
+/// How the fed heap's card buffer is made, by what `LARP_FEED_DIRECT` asks
+/// (`asked`, [`direct_asked`]), how the host gives card memory the CPU maps
+/// (`kind`, not asked of the host where the feed is off) and the card's memory in
+/// bytes (`memory`, `crate::cardmem::known_card_memory`; 0: not known; asked
+/// only where the card decides).
+///
+/// Only over D3D12 GPU upload heaps: NVAPI's CPU-visible memory is small and
+/// shared with everything else that maps the card's. An on word takes them on
+/// a card of any size. With `auto` the card decides: it has them and at
+/// least [`DIRECT_CARD`] of memory, which it says itself: a card that does not
+/// say its memory keeps the copy queue, whatever `--card-budget` names. With
+/// nothing asked the copy queue stays.
+pub(crate) fn direct_over(
+    asked: DirectAsked,
+    kind: impl FnOnce() -> Option<CardMapping>,
+    memory: impl FnOnce() -> u64,
+) -> Direct {
+    if asked == DirectAsked::Off {
+        return Direct::Unasked;
+    }
+    let by_card = asked == DirectAsked::Auto;
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        const CHECK: &str = "LARP_HEAP_CHECK=1 compares title memory with the copies queued";
+        return if by_card { Direct::Unasked } else { Direct::Refused(CHECK) };
+    }
+    if kind() != Some(CardMapping::GpuUpload) {
+        return if by_card { Direct::Unasked } else { Direct::Refused("the host has no D3D12 GPU upload heaps") };
+    }
+    if by_card && memory() < DIRECT_CARD { Direct::SmallCard } else { Direct::Mapped }
+}
+
+/// The direct feed was wanted (asked for, or by the card under `auto`) and its card
+/// buffer cannot be had, for `why`: the heap is fed through the copy queue
+/// (said once).
+pub(crate) fn not_direct(why: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            "the title's graphics heap is not written straight into the card's memory (LARP_FEED_DIRECT): {why}; fed \
+             through the copy queue (said once)"
+        );
+    });
+}
+
+/// The direct feed could be had and is left out by the card's size
+/// ([`Direct::SmallCard`]), a card of `memory` bytes (0: not known): one line.
+pub(crate) fn direct_left(memory: u64) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            card_mb = memory >> 20,
+            "the title's graphics heap: fed through the copy queue, as the card has under {} MB of its own or of \
+             --card-budget, or the amount is not known; LARP_FEED_DIRECT=1 writes it straight into the card's memory \
+             all the same",
+            DIRECT_CARD >> 20
+        );
+    });
+}
+
+/// [`fill`] for the direct feed: the heap's whole range is written from title
+/// memory into its card buffer, which the CPU writes at `mapped`, and the
+/// direct feed begins ([`feeder::start`]). All under the feed's lock: an
+/// announcement that had the lock before is in this fill; one that gets it
+/// after finds the direct feed ([`written`]). So none is ever queued. False
+/// if another fill came first.
+///
+/// # Safety
+///
+/// `mapped` is where the CPU writes `shadow`'s card buffer, whole
+/// (`Shadow::fed_copy`), and it stays mapped while that buffer lives.
+pub(crate) unsafe fn fill_direct(shadow: &Arc<Shadow>, mapped: NonNull<u8>) -> bool {
+    let (start, len) = shadow.span();
+    let (start, end) = (start as usize, (start + len) as usize);
+    let mut feed = feed();
+    if feed.heap.is_some() {
+        return false;
+    }
+    take(start, mapped.as_ptr(), end - start);
+    feeder::store_fence();
+    feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+    // (Before the range: a caller that finds the range finds the copy and the
+    // direct feed; an announcement that finds neither waits for the lock held
+    // here.)
+    let _ = FED.set(shadow.clone());
+    // SAFETY: the caller's contract; `FED` now holds the copy, and so its
+    // buffer and the mapping, for the run.
+    unsafe { feeder::start(start, end, mapped, feed.cards_own.clone()) };
+    RANGE[0].store(start as u64, Ordering::Release);
+    RANGE[1].store(end as u64, Ordering::Release);
+    drop(feed);
+    tracing::info!(
+        "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, mapped for the CPU in a GPU upload heap \
+         and written straight from title memory at the title's announcements (LARP_FEED_DIRECT); nothing queued, nothing \
+         copied on the card"
+    );
+    true
+}
+
 /// The fed heap, if it holds title memory `[start, start + len)`: another
 /// title buffer inside the heap's shares its copy. Lock-free via [`FED`] and
 /// [`RANGE`] (set once in [`fill`] before [`RANGE`] is published).
@@ -1284,6 +1461,10 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+///
+/// With the direct feed the range is marked, with no lock and no upload
+/// memory, and its bytes are read and written before the next submission's
+/// lists ([`feeder`]).
 pub fn written(address: usize, len: usize, event: Event) {
     queue_written(address, len, event);
 }
@@ -1480,6 +1661,9 @@ fn queue_written(address: usize, len: usize, event: Event) -> bool {
     if stop != 0 && (address >= stop || end <= start) {
         return false;
     }
+    if let Some(feeder) = feeder::get() {
+        return announced(feeder, address, end, event);
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -1488,6 +1672,13 @@ fn queue_written(address: usize, len: usize, event: Event) -> bool {
     let mut refused = false;
     loop {
         let mut feed = feed();
+        // The direct feed began while this waited for the lock
+        // ([`fill_direct`]): nothing is queued beside it.
+        if let Some(feeder) = feeder::get() {
+            drop(feed);
+            drop(made);
+            return announced(feeder, at, end, event);
+        }
         let held = HeldTimer::start();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -1550,6 +1741,31 @@ fn queue_written(address: usize, len: usize, event: Event) -> bool {
     }
 }
 
+/// [`written`] with the direct feed: title bytes `[from, to)`, counted by
+/// `event` as the copies queued are.
+///
+/// Never true, which would say that the bytes are held whole as they are
+/// now ([`transient_retired`]): they are marked, and the writing thread
+/// takes them as they are when it writes. So a retired page's bytes are
+/// announced again at its release, as without `LARP_ASYNC_UNBLOCK_S0`.
+fn announced(feeder: &feeder::Feeder, from: usize, to: usize, event: Event) -> bool {
+    let bytes = feeder.announce(from, to);
+    if bytes > 0 {
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, bytes as u64);
+    }
+    false
+}
+
+/// Ahead of a host submission's lists, with the direct feed: returns once every
+/// byte announced so far is in the card buffer ([`feeder::Feeder::flush`]).
+/// Nothing without it: the copies go by [`send`] and [`take_for_send`].
+pub(crate) fn flush_direct() {
+    if let Some(feeder) = feeder::get() {
+        feeder.flush();
+    }
+}
+
 /// The layer itself wrote title memory `[at, at + len)` on the CPU (a value
 /// a title list writes when it has run, what a card wrote put back, a title
 /// copy carried out in memory, a file or storage read into it:
@@ -1578,7 +1794,14 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    // Under the feed's lock for both, so that a direct feed that begins
+    // meanwhile begins with the set as it is now ([`fill_direct`]). Then a
+    // region's lock and the feeder's set, in that order ([`feeder`]).
+    let mut feed = feed();
+    if let Some(feeder) = feeder::get() {
+        feeder.own(&joined);
+    }
+    feed.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -2488,8 +2711,10 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
+    let direct = feeder::get();
+    let what = if direct.is_some() { "ranges announced" } else { "copies queued" };
     tracing::debug!(
-        "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
+        "the fed graphics heap per frame: {what} (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
@@ -2524,6 +2749,9 @@ pub(crate) fn line(frames: f64) {
         "the fed graphics heap per frame: the feed's lock held {:.0} microseconds",
         n(c[HELD_US])
     );
+    if let Some(feeder) = direct {
+        feeder.line(frames);
+    }
     lie_line(frames);
 }
 
@@ -3471,6 +3699,182 @@ mod tests {
         let heap = feed().staging.heap();
         assert_eq!(heap.target(false, false), crate::staging::UploadTarget::Upload, "on Windows title threads write the PC's memory");
         assert_eq!(heap.target(true, false), crate::staging::UploadTarget::CardMapped, "under Wine the arenas stay in the card's memory");
+    }
+
+    /// Bytes stored before a change of the card's ranges and announced after it
+    /// go by the ranges as they are at the announcement, with the copies and with
+    /// the direct feed alike: what is the card's by then stays out, since the
+    /// card may have written there meanwhile.
+    #[test]
+    fn a_store_announced_after_the_cards_ranges_changed_stays_out_of_them_in_both_feeds() {
+        const NAME: &str = "a_store_announced_after_the_cards_ranges_changed_stays_out_of_them_in_both_feeds";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::atomic::AtomicU8;
+            const LEN: usize = 1 << 16;
+            const CARD: u8 = 9;
+            let bytes = |value: u8| -> &'static [AtomicU8] { (0..LEN).map(|_| AtomicU8::new(value)).collect::<Vec<_>>().leak() };
+            let (title, card) = (bytes(1), bytes(0));
+            let store = |of: &[AtomicU8], value: u8| of.iter().for_each(|b| b.store(value, Ordering::Relaxed));
+            let start = title.as_ptr() as usize;
+            let shadow = Shadow::test_owned(start as u64, LEN as u64, true);
+            hooked();
+            let late = |value: u8| {
+                cards_own(&[]);
+                store(&title[..512], value);
+                cards_own(&[(start, start + 100)]);
+                store(&card[..100], CARD);
+                written(start, 512, Event::WriteBack);
+            };
+
+            // The copies.
+            feed().heap = Some(Heap { start, end: start + LEN, shadow: shadow.clone() });
+            late(2);
+            {
+                let mut feed = feed();
+                let queued: Vec<(u64, u32)> = feed.pending_small.iter().map(|w| (w.at, w.len)).collect();
+                assert_eq!(queued, [(100, 412)]);
+                feed.pending_small.clear();
+                feed.heap = None;
+            }
+
+            // The direct feed.
+            let mapped = NonNull::new(card.as_ptr().cast_mut().cast::<u8>()).expect("a buffer");
+            // SAFETY: `mapped` is `LEN` writable bytes that live for the run.
+            assert!(unsafe { fill_direct(&shadow, mapped) });
+            late(3);
+            flush_direct();
+            let on_card = |at: usize| card[at].load(Ordering::Relaxed);
+            assert_eq!([0, 99, 100, 511, 512].map(on_card), [CARD, CARD, 3, 3, 1]);
+        });
+    }
+
+    /// The direct feed from its first fill on, through the functions the
+    /// hooks and the submissions call: the fill puts the whole heap on the
+    /// card, an announcement is there after the flush, nothing is queued, the
+    /// card's own ranges stay the card's, and a second fill does nothing.
+    #[test]
+    fn the_direct_feed_writes_what_is_announced_and_queues_nothing() {
+        const NAME: &str = "the_direct_feed_writes_what_is_announced_and_queues_nothing";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::atomic::AtomicU8;
+            const LEN: usize = 4 << 16;
+            let bytes = |value: u8| -> &'static [AtomicU8] { (0..LEN).map(|_| AtomicU8::new(value)).collect::<Vec<_>>().leak() };
+            let (title, card) = (bytes(1), bytes(0));
+            let start = title.as_ptr() as usize;
+            let store = |from: usize, to: usize, value: u8| title[from..to].iter().for_each(|b| b.store(value, Ordering::Relaxed));
+            let on_card = |at: usize| card[at].load(Ordering::Relaxed);
+            let shadow = Shadow::test_owned(start as u64, LEN as u64, true);
+            let mapped = NonNull::new(card.as_ptr().cast_mut().cast::<u8>()).expect("a buffer");
+
+            hooked();
+            cards_own(&[(start + 100, start + 200)]);
+            // Before the fill: dropped, as the fill carries it.
+            written(start, 64, Event::WriteBack);
+            flush_direct();
+            assert_eq!(on_card(0), 0);
+            // SAFETY: `mapped` is `LEN` writable bytes that live for the run.
+            assert!(unsafe { fill_direct(&shadow, mapped) });
+            assert!(card.iter().all(|b| b.load(Ordering::Relaxed) == 1), "the first fill is the whole heap");
+            assert!(holds(start as u64, LEN as u64));
+
+            store(0, 512, 2);
+            written(start, 512, Event::WriteBack);
+            flush_direct();
+            assert_eq!([0, 99, 100, 199, 200, 511, 512].map(on_card), [2, 2, 1, 1, 2, 2, 1]);
+            // The set changes: the same announcement goes by the new one.
+            cards_own(&[(start, start + 100)]);
+            store(0, 512, 3);
+            layer_wrote(start, 512);
+            flush_direct();
+            assert_eq!([0, 99, 100, 199, 200, 511, 512].map(on_card), [2, 2, 3, 3, 3, 3, 1]);
+
+            assert!(!queued(), "a copy was queued beside the direct feed");
+            // SAFETY: as above.
+            assert!(!unsafe { fill_direct(&shadow, mapped) }, "a second fill");
+            assert_eq!(on_card(0), 2);
+        });
+    }
+
+    /// With `LARP_FEED_DIRECT=0`, the card buffer is made as without the
+    /// direct feed whatever the host has, and the host is not asked how it
+    /// maps card memory nor how large the card is.
+    #[test]
+    fn turned_off_the_fed_heap_is_fed_through_the_copy_queue_and_the_host_is_not_asked() {
+        let off = direct_over(
+            DirectAsked::Off,
+            || panic!("the host was asked how it maps card memory"),
+            || panic!("the host was asked for the card's size"),
+        );
+        assert_eq!(off, Direct::Unasked);
+    }
+
+    /// Unset, the direct feed is off on every card: `auto` asks for the
+    /// card's own choice, an on word for the feed on a card of any size.
+    #[test]
+    fn nothing_asked_keeps_the_copy_queue_and_auto_leaves_it_to_the_card() {
+        use DirectAsked::{Auto, Off, On};
+        for (word, asked) in [
+            (None, Off),
+            (Some("0"), Off),
+            (Some("off"), Off),
+            (Some("false"), Off),
+            (Some("no"), Off),
+            (Some("1"), On),
+            (Some("on"), On),
+            (Some("true"), On),
+            (Some("yes"), On),
+            (Some("auto"), Auto),
+            (Some("AUTO"), Auto),
+        ] {
+            assert_eq!(DirectAsked::of(word), asked, "{word:?}");
+            assert!(word.is_none_or(|w| DirectAsked::WORDS.contains(&w.to_ascii_lowercase().as_str())), "{word:?}");
+        }
+        // A 16 GB card with GPU upload heaps: the copy queue unless asked.
+        let large = |asked| direct_over(asked, || Some(CardMapping::GpuUpload), || 16 << 30);
+        assert_eq!(large(DirectAsked::of(None)), Direct::Unasked);
+        assert_eq!(large(Auto), Direct::Mapped);
+        assert_eq!(large(On), Direct::Mapped);
+    }
+
+    /// `LARP_FEED_DIRECT=1` takes GPU upload heaps on a card of any size.
+    #[test]
+    fn the_direct_feed_is_for_gpu_upload_heaps_alone() {
+        const NONE: Direct = Direct::Refused("the host has no D3D12 GPU upload heaps");
+        let size = || -> u64 { panic!("the card's size was asked for though the switch decides") };
+        assert_eq!(direct_over(DirectAsked::On, || Some(CardMapping::GpuUpload), size), Direct::Mapped);
+        assert_eq!(direct_over(DirectAsked::On, || Some(CardMapping::Cvv), size), NONE);
+        assert_eq!(direct_over(DirectAsked::On, || None, size), NONE);
+    }
+
+    /// With `auto` the card decides: GPU upload heaps and 12 GB or more
+    /// of its own. A smaller card, one of unknown size and a launch with a
+    /// smaller `--card-budget` keep the copy queue; a host with no GPU upload
+    /// heaps does so with no line, as its card's size plays no part.
+    #[test]
+    fn left_to_the_card_the_direct_feed_is_for_large_cards() {
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        let by_card = |kind, memory: u64| direct_over(DirectAsked::Auto, || kind, || memory);
+        let upload = Some(CardMapping::GpuUpload);
+        for large in [DIRECT_CARD, 12 * GB, 12_282 * MB, 16 * GB, 24 * GB] {
+            assert_eq!(by_card(upload, large), Direct::Mapped, "{large}");
+        }
+        for small in [0, 4 * GB, 6 * GB, 8 * GB, 8176 * MB, 10_067 * MB, DIRECT_CARD - 1] {
+            assert_eq!(by_card(upload, small), Direct::SmallCard, "{small}");
+        }
+        // (`--card-budget 7178` on a 16 GB card: the lower of the two is the card's size here.)
+        let known = |card, budget| by_card(upload, crate::cardmem::known_card_memory_of(card, budget));
+        assert_eq!(known(16 * GB, 7178 * MB), Direct::SmallCard);
+        assert_eq!(known(16 * GB, 0), Direct::Mapped);
+        // A card that does not say its memory: no budget makes it a large one.
+        for budget in [0, 7178 * MB, DIRECT_CARD, 24 * GB] {
+            assert_eq!(known(0, budget), Direct::SmallCard, "{budget}");
+        }
+        for none in [Some(CardMapping::Cvv), None] {
+            let quiet =
+                direct_over(DirectAsked::Auto, || none, || panic!("the card's size was asked for with no GPU upload heap"));
+            assert_eq!(quiet, Direct::Unasked);
+        }
     }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {

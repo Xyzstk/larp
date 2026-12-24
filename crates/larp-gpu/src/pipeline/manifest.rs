@@ -541,6 +541,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // (`crate::cardmem`): what the system keeps for it, not how a pipeline
     // is made.
     "LARP_VRAM_RESERVE",
+    // Where the fed graphics heap's card buffer lies and how its bytes reach
+    // it (`heapfeed`): the buffer has the same description in either heap, so
+    // no pipeline's description or translation follows from it.
+    "LARP_FEED_DIRECT",
     // Whether a long wait for the card holds the title's watchdog off
     // (`pipeline::make::card_wait_feed`): one counter of the title's.
     "LARP_CARD_WAIT_FEED",
@@ -1732,6 +1736,8 @@ mod tests {
             ("LARP_RESIDENCY_ALIAS_POOL", "1"),
             ("LARP_VRAM_RESERVE", "0"),
             ("LARP_VRAM_RESERVE", "1"),
+            ("LARP_FEED_DIRECT", "0"),
+            ("LARP_FEED_DIRECT", "1"),
             ("LARP_TITLE_MEMORY", "process"),
             ("LARP_TITLE_MEMORY", "title"),
             ("LARP_SKIP_INTRO", "0"),

@@ -23369,6 +23369,11 @@ impl Host {
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
         self.signal_copies();
+        // The fed heap where it is written straight into the card's memory
+        // (`LARP_FEED_DIRECT`): every byte announced so far is there before
+        // anything sent from here on. Behind the copies' signal, so they run
+        // meanwhile.
+        crate::heapfeed::flush_direct();
         // Tile mappings of reserved buffers (`crate::sparse`): non-geometry
         // classes go out on the graphics queue ahead of this submission's
         // lists, while `Class::Geometry` goes onto `copy_queue`.
@@ -36210,10 +36215,12 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
-/// How the host gives card memory the CPU maps ([`Host::card_mapped_buffer_as`]).
-#[derive(Clone, Copy)]
-enum CardMapping {
+/// How the host gives card memory the CPU maps ([`Host::card_mapping`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CardMapping {
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` (`GPUUploadHeapSupported`).
     GpuUpload,
+    /// Opt-in NVAPI CPU-visible VRAM heaps (`crate::nvapi`).
     Cvv,
 }
 
@@ -36604,7 +36611,9 @@ impl Host {
         self.card_mapping().is_some()
     }
 
-    fn card_mapping(&self) -> Option<CardMapping> {
+    /// How the host gives card memory the CPU maps, asked once a run. `None`:
+    /// it gives none.
+    pub(crate) fn card_mapping(&self) -> Option<CardMapping> {
         static KIND: OnceLock<Option<CardMapping>> = OnceLock::new();
         *KIND.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
@@ -36917,8 +36926,18 @@ impl Host {
     /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
     /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
     /// The heap is counted in `pool` (`crate::hostmem`).
+    ///
+    /// `heap_type` is `DEFAULT`, or `GPU_UPLOAD` for card memory the CPU may
+    /// map as well (write-combined), only where [`Host::card_mapping`]
+    /// says [`CardMapping::GpuUpload`].
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+    pub(crate) fn uav_buffer_in_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+        heap_type: D3D12_HEAP_TYPE,
+    ) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -36927,7 +36946,7 @@ impl Host {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: total.max(1),
             Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
+                Type: heap_type,
                 ..Default::default()
             },
             Alignment: 0,
