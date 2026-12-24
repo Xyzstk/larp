@@ -249,6 +249,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Host worker count/affinity only. No shader or PSO description changes.
     "LARP_THIN_THREADS",
     "LARP_THIN_CAP_16T",
+    // How the title's threads take turns at its shared tables of views
+    // (`apps/larp` `table_locks`).
+    "LARP_TABLE_LOCKS",
     "LARP_SHADOW_HYBRID_WORKERS",
     // Which processors the runtime's background threads run on
     // (`crate::driverthreads`).

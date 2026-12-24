@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -2497,6 +2497,11 @@ static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Microseconds those stood waiting, all threads together.
+static GLOBAL_TABLE_WAITED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A lock per block in place of the one (`LARP_TABLE_LOCKS=block`).
+static GLOBAL_TABLE_PER_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GLOBAL_TABLE_LOCKS: crate::table_locks::BlockLocks = crate::table_locks::BlockLocks::new();
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
@@ -2519,30 +2524,43 @@ thread_local! {
 /// every rewrite; the layer reads them as each draw is recorded
 /// (`larp_gpu` `table_lists`), where a draw on one thread met another
 /// thread's rewrite and read that entry as null for one frame.
+///
+/// With `LARP_TABLE_LOCKS=block` a thread keeps out only those that bind the
+/// same block, and a bind inside another runs with no other thread writing any
+/// table (`crate::table_locks`).
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+    let blocks = GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed);
+    let written = index < blocks && {
         // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+        let byte = unsafe { AtomicU8::from_ptr((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *mut u8) };
+        // Acquire: what the thread that set it wrote before, and ahead of the look at the locks.
+        byte.load(Ordering::Acquire) & 1 != 0
+    };
+    if GLOBAL_TABLE_PER_BLOCK.load(Ordering::Relaxed) {
+        let slot = crate::table_locks::slot_of(index, blocks);
+        if written && !GLOBAL_TABLE_LOCKS.unfinished(slot) {
+            return original(context, block);
+        }
+        return GLOBAL_TABLE_LOCKS.hold(slot, |way| global_table_way(index, way), || original(context, block));
+    }
+    if written {
+        return original(context, block);
+    }
+    if GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
-            }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            let began = std::time::Instant::now();
+            let held = GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            global_table_waited(began.elapsed());
+            held
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -2556,6 +2574,46 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     drop(drained);
     drop(held);
     result
+}
+
+/// Counts a first bind that waited for another thread, and says so at each
+/// power of two.
+fn global_table_waited(waited: std::time::Duration) {
+    let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+    let total_us = GLOBAL_TABLE_WAITED_US.fetch_add(us, Ordering::Relaxed).saturating_add(us);
+    let times = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() {
+        tracing::debug!(
+            total_us,
+            "global tables: a frame's first bind waited for another thread in one {times} times so far, of {} first \
+             binds",
+            GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+        );
+    }
+}
+
+/// Counts a first bind under a block's own lock.
+fn global_table_way(block: usize, way: crate::table_locks::Way) {
+    if let Some(waited) = way.waited {
+        global_table_waited(waited);
+    }
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    if way.crossed {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                block,
+                "global tables: two threads were inside each other's blocks; one went on after the other (said once)"
+            );
+        });
+    }
+}
+
+/// Whether each block gets a lock of its own: asked for, and no thread of
+/// ours translates lists, whose rewrites take the tables' locks one rewrite
+/// at a time (`larp_gpu::list::thin_drain`).
+fn locks_per_block(asked: bool, deferred_lists: bool) -> bool {
+    asked && !deferred_lists
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -2578,6 +2636,16 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    if larp_core::switch::word("LARP_TABLE_LOCKS", &["block", "one"]) == Some("block") {
+        let deferred_lists = larp_hle::thin_requested();
+        let per_block = locks_per_block(true, deferred_lists);
+        GLOBAL_TABLE_PER_BLOCK.store(per_block, Ordering::Relaxed);
+        tracing::info!(
+            per_block,
+            deferred_lists,
+            "global tables: a lock per block (LARP_TABLE_LOCKS=block; one lock for all with LARP_DEFER_LISTS)"
+        );
+    }
     let binds = [
         ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
         ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),
@@ -4256,10 +4324,20 @@ mod tests {
         RETAIL_BUILD,
         fence_reached,
         first_other_code,
+        locks_per_block,
         map_upscaler_mode,
         should_report_audio_change,
     };
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn deferred_lists_keep_the_one_table_lock() {
+        assert!(locks_per_block(true, false));
+        assert!(!locks_per_block(true, true));
+        assert!(!locks_per_block(false, false));
+        let blocks = larp_game::hooks::hooks(larp_game::KNOWN_BUILDS[0].blake3).unwrap().global_tables.unwrap().blocks;
+        assert!(blocks < crate::table_locks::SLOTS, "a block without a lock of its own");
+    }
 
     #[test]
     fn own_upscaler_sizes_are_refused_both_when_either_entry_is_other_code() {

@@ -81,6 +81,11 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether [`on`] is or will be true once a host exists.
+pub(super) fn requested() -> bool {
+    requested_mode().is_some()
+}
+
 /// The same request controls both activation and native compute's caller fallback.
 fn requested_mode() -> Option<startup::Mode> {
     static MODE: OnceLock<Option<startup::Mode>> = OnceLock::new();

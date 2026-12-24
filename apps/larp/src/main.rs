@@ -53,6 +53,7 @@ mod shadow_drawing;
 mod startup_report;
 mod subrender;
 mod sunshadow;
+mod table_locks;
 #[cfg(windows)]
 mod tdr_cmd;
 mod translate;

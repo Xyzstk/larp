@@ -5284,6 +5284,11 @@ pub(crate) fn thin_on() -> bool {
     thin::on()
 }
 
+/// Whether `LARP_DEFER_LISTS` asks for that, now or once there is a device.
+pub fn thin_requested() -> bool {
+    thin::requested()
+}
+
 /// Feed the optional adaptive translation trial from the existing present meter.
 pub(crate) fn thin_frame(now: std::time::Instant) {
     thin::frame(now);
