@@ -52,6 +52,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod off_lock;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -6398,12 +6400,14 @@ impl Sends {
 struct Sends {
     pending: Option<PendingRanges>,
     sends: Vec<OwnedSend>,
+    flights: off_lock::Flights,
     staging: crate::staging::Staging,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     pending: None,
     sends: Vec::new(),
+    flights: off_lock::Flights::new(),
     staging: crate::staging::Staging::new(
         "upload memory of buffer objects and taken buffers",
         crate::staging::RingHeap::CardMappedOnWine,
@@ -6581,7 +6585,9 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
                                open: bool,
                                window: Option<(usize, usize)>|
              -> OwnedUploadStep {
-                let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                // (A copy with a mirror has no flight, so this never waits with the mirror held.)
+                let mut sends = off_lock::copy_free(sends, shadow);
                 let (owner_opt, mut mirror_opt) = match mirror_pair {
                     Some((o, m)) => (Some(o), Some(m)),
                     None => (None, None),
@@ -6687,6 +6693,8 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
                             // Release publishes the pending cut to owned_sends_waiting.
                             OWNED_WAITING.store(true, Ordering::Release);
                             drop(sends);
+                        } else if off_lock::takes(shadow, why) {
+                            off_lock::upload(sends, piece, shadow);
                         } else {
                             owned_upload_held(sends, piece, shadow, why);
                             if let Some(m) = mirror_opt.as_deref_mut() {
@@ -6913,10 +6921,7 @@ fn owned_upload_held(
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     match &shadow.uploaded {
         Some(object) => {
-            let why = match why {
-                Upload::First => crate::bufobj::Sent::First,
-                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
-            };
+            let why = sent_for(why);
             // Diagnostics builds' check hashes what goes up: read beside,
             // not from the upload memory (write-combined).
             #[cfg(feature = "diagnostics")]
@@ -6942,21 +6947,41 @@ fn owned_upload_held(
             } else {
                 read_upload(&shadow.upload_ready, shadow.start as *const u8, into, true);
             }
-            if !matches!(why, Upload::Readback) {
-                let i = why as usize * 2;
-                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
-                OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
-            }
+            count_taken(why, len);
         }
     }
-    // Once: under `OWNED_SENDS`, with the upload that is ahead of the
-    // copy's first use.
-    let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
-    let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
+    push_full(&mut sends, shadow, upload, offset, arena);
     #[cfg(feature = "diagnostics")]
     if matches!(why, Upload::Written) {
         FULL_CLOSES.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+fn sent_for(why: Upload) -> crate::bufobj::Sent {
+    match why {
+        Upload::First => crate::bufobj::Sent::First,
+        Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+    }
+}
+
+/// Counts a taken buffer's upload of `len` bytes (`crate::copyback` counts
+/// a readback object's).
+fn count_taken(why: Upload, len: u64) {
+    if !matches!(why, Upload::Readback) {
+        let i = why as usize * 2;
+        OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+        OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
+    }
+}
+
+/// Queues the whole of `shadow` from its cut of upload memory, behind
+/// everything queued before.
+fn push_full(sends: &mut Sends, shadow: &Arc<Shadow>, upload: ID3D12Resource, offset: u64, arena: Option<usize>) {
+    let len = shadow.len;
+    // Once: under `OWNED_SENDS`, with the upload that is ahead of the
+    // copy's first use.
+    let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
+    let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
     sends.finish_ranges();
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, cut_len: len, tail, arena, at: 0, first_range: true });
     OWNED_WAITING.store(true, Ordering::Release);
@@ -6984,6 +7009,8 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     OWNED_WAITING.store(false, Ordering::Release);
     s.finish_ranges();
     let sends = std::mem::take(&mut s.sends);
+    // Their bytes are all there once the flights under way have ended.
+    let mut s = off_lock::wait(s);
     for send in &sends {
         if send.first_range {
             // Readbacks always use Graphics. Other cuts stay waiting until
@@ -9061,6 +9088,7 @@ mod tests {
         let mut sends = Sends {
             pending: None,
             sends: Vec::new(),
+            flights: off_lock::Flights::new(),
             staging: crate::staging::Staging::new(
                 "test uploads", crate::staging::RingHeap::CardMappedOnWine, crate::bufobj::upload_memory,
             ),
@@ -9111,6 +9139,7 @@ mod tests {
         let mut sends = Sends {
             pending: None,
             sends: Vec::new(),
+            flights: off_lock::Flights::new(),
             staging: crate::staging::Staging::new(
                 "test uploads", crate::staging::RingHeap::CardMappedOnWine, crate::bufobj::upload_memory,
             ),
@@ -9194,6 +9223,7 @@ mod tests {
         let mut sends = Sends {
             pending: None,
             sends: Vec::new(),
+            flights: off_lock::Flights::new(),
             staging: crate::staging::Staging::new(
                 "test uploads", crate::staging::RingHeap::CardMappedOnWine, crate::bufobj::upload_memory,
             ),
@@ -9232,6 +9262,7 @@ mod tests {
                 dirty,
             }),
             sends: Vec::new(),
+            flights: off_lock::Flights::new(),
             staging: crate::staging::Staging::new(
                 "test uploads",
                 crate::staging::RingHeap::CardMappedOnWine,

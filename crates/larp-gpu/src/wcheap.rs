@@ -1619,6 +1619,16 @@ fn report_taken(frames: f64, w: &[u64; counts::N]) {
         "buffer objects and taken buffers: {} full snapshots at write closes since startup",
         crate::shadow::FULL_CLOSES.load(Relaxed)
     );
+    if let Some(off) = crate::shadow::off_lock::counts() {
+        tracing::debug!(
+            "  of them read with the upload lock let go (LARP_UPLOAD_OFF_LOCK): {} ({:.1} MB); submissions that waited \
+             for one: {}, {:.1} ms in all",
+            off.flights,
+            off.bytes as f64 / 1e6,
+            off.waits,
+            off.waited_us as f64 / 1e3,
+        );
+    }
     let [copies, copy_bytes] = crate::shadow::taken_copies();
     let [ranges, range_bytes] = crate::regions::taken_now();
     tracing::debug!(
