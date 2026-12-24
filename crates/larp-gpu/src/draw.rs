@@ -25,6 +25,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
+use crate::pipeline::Lost;
 use crate::pipeline::host::HostPipeline;
 use crate::shadow::joined;
 use crate::tablefill::Described;
@@ -6334,13 +6335,22 @@ impl State {
         self.prepare_for(list, indexed, false)
     }
 
+    /// Leaves a draw out for `why`, which the log says for work the title
+    /// makes only once.
+    #[cold]
+    fn lost(&self, why: Lost) -> Prepare {
+        crate::pipeline::note_once_draw_lost(self.pipeline as This, why);
+        Prepare::Dropped
+    }
+
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Prepare {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return Prepare::Dropped;
+            return self.lost(Lost::Skipped);
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return Prepare::Dropped;
+        let p = match crate::pipeline::host_pipeline_for_draw(self.pipeline as This) {
+            Ok(p) => p,
+            Err(why) => return self.lost(why),
         };
         // Re-check quad mask immediately after cold resolution to preserve exact
         // warm/cold parity with the pre-check in `draw`/`draw_indexed`/`dispatch_mesh`
@@ -6348,16 +6358,13 @@ impl State {
         if self.is_masked_out(p) {
             return Prepare::MaskedOut;
         }
-        if p.compute || p.mesh != mesh {
-            once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-            return Prepare::Dropped;
-        }
-        if indexed && !mesh && self.topology == RECTANGLES && !p.rects {
-            // Indexed rectangles are drawn by the rectangle geometry stage
-            // alone (nothing expands them on the CPU); reject before binding
-            // or marking targets written.
-            once!("rectangles: indexed ones not drawn");
-            return Prepare::Dropped;
+        if let Some(why) = unfit((p.compute, p.mesh, p.rects), mesh, indexed && self.topology == RECTANGLES) {
+            if why == Lost::OtherKind {
+                once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
+            } else {
+                once!("rectangles: indexed ones not drawn");
+            }
+            return self.lost(why);
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -6365,10 +6372,10 @@ impl State {
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
-            return Prepare::Dropped;
+            return self.lost(Lost::Unbound);
         }
         if !self.input_buffers(list, p.slots, indexed) {
-            return Prepare::Dropped;
+            return self.lost(Lost::NoIndices);
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -10217,6 +10224,9 @@ impl State {
         let rects = ready && self.topology == RECTANGLES && !self.completes_rects();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if rects {
+            if !ran {
+                self.lost(Lost::Rectangles);
+            }
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
         }
@@ -10587,7 +10597,7 @@ impl State {
                     self.list_dropped_roots(list, None);
                 }
             }
-            return Prepare::Dropped;
+            return self.lost(Lost::Skipped);
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
             return Prepare::Dropped;
@@ -10604,15 +10614,18 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::pipeline::note_drop(self.pipeline as This);
-                if kind == DISPATCH {
-                    self.list_dropped_roots(list, None);
+        let p = match crate::pipeline::host_pipeline_for_draw(self.pipeline as This) {
+            Ok(p) => p,
+            Err(why) => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::pipeline::note_drop(self.pipeline as This);
+                    if kind == DISPATCH {
+                        self.list_dropped_roots(list, None);
+                    }
                 }
+                return self.lost(why);
             }
-            return Prepare::Dropped;
         };
         // Re-check quad mask once a cold pipeline resolves synchronously,
         // matching the warm fast-path above without a second `host_pipeline` call.
@@ -10647,19 +10660,20 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return Prepare::Dropped;
+            let rectangles = matches!(kind, DRAW | INDEXED) && !p.compute && !p.mesh;
+            return self.lost(if rectangles { Lost::Rectangles } else { Lost::OtherKind });
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
-            return Prepare::Dropped;
+            return self.lost(Lost::Arguments);
         };
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
-                    return Prepare::Dropped;
+                    return self.lost(Lost::Arguments);
                 }
             },
             None => None,
@@ -10669,12 +10683,12 @@ impl State {
             .flatten()
         else {
             why("no host signature");
-            return Prepare::Dropped;
+            return self.lost(Lost::Arguments);
         };
         let offset = args.offset(arguments);
         if !offset.is_multiple_of(4) || counter.as_ref().is_some_and(|(s, at)| !s.offset(*at).is_multiple_of(4)) {
             why("unaligned host indirect offset");
-            return Prepare::Dropped;
+            return self.lost(Lost::Arguments);
         }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -10689,7 +10703,7 @@ impl State {
         let parts = if let Some((base, plan)) = based.zip(plan) {
             let Some(signature) = split_signature() else {
                 why("no split dispatch signature");
-                return Prepare::Dropped;
+                return self.lost(Lost::Arguments);
             };
             Some((base, plan, signature))
         } else {
@@ -10723,7 +10737,7 @@ impl State {
             };
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return Prepare::Dropped;
+                return self.lost(Lost::Arguments);
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -15126,6 +15140,35 @@ mod table_word_tests {
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
     }
+}
+
+/// Why a draw (or a mesh dispatch, `mesh`) cannot run with a host pipeline
+/// that is (compute, mesh, completes rectangles); `None` if it can.
+/// `indexed_rectangles`: the draw's topology is rectangles with an index
+/// buffer. Those are drawn by the rectangle geometry stage alone (nothing
+/// expands them on the CPU), so they are rejected before binding or marking
+/// targets written.
+fn unfit((compute, is_mesh, rects): (bool, bool, bool), mesh: bool, indexed_rectangles: bool) -> Option<Lost> {
+    if compute || is_mesh != mesh {
+        Some(Lost::OtherKind)
+    } else if indexed_rectangles && !mesh && !rects {
+        Some(Lost::Rectangles)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn a_draw_its_pipeline_does_not_fit_is_not_said_to_be_unbound() {
+    let (plain, compute, meshes, rects) =
+        ((false, false, false), (true, false, false), (false, true, false), (false, false, true));
+    assert_eq!(unfit(plain, false, false), None);
+    assert_eq!(unfit(compute, false, false), Some(Lost::OtherKind));
+    assert_eq!(unfit(meshes, false, true), Some(Lost::OtherKind));
+    assert_eq!(unfit(plain, true, false), Some(Lost::OtherKind));
+    assert_eq!(unfit(meshes, true, true), None);
+    assert_eq!(unfit(plain, false, true), Some(Lost::Rectangles));
+    assert_eq!(unfit(rects, false, true), None);
 }
 
 #[cfg(any(test, feature = "diagnostics"))]

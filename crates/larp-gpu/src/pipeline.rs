@@ -993,6 +993,13 @@ pub(crate) fn bound(this: This) {
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    observed_host_pipeline(this)?.as_ref()
+}
+
+/// The final observed state of the pipeline, not a second lookup after
+/// the caller has already decided to drop the draw.
+#[inline]
+fn observed_host_pipeline<'a>(this: This) -> Option<&'a Option<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -1020,7 +1027,7 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))?.as_ref()
 }
 
 /// Host pipelines queued and not made yet.
@@ -1134,6 +1141,31 @@ mod cullfirst_tests {
     }
 
     #[test]
+    fn a_lost_draw_is_said_only_for_work_drawn_once() {
+        let bake = crate::draw::BAKE_PIXEL_SHADERS[0];
+        let other = shader("0123456789abcdef", false);
+        assert_eq!(once_drawn(&[other.clone(), shader(bake, false)]), Some(bake));
+        assert_eq!(once_drawn(&[other]), None);
+    }
+
+    #[test]
+    fn a_pipeline_published_after_the_failed_lookup_was_still_late() {
+        use std::sync::OnceLock;
+        for published in [Some(7u32), None] {
+            let made = OnceLock::new();
+            // Read the same OnceLock state as make::ready, then force
+            // publication before the caller classifies the observation.
+            let observed = made.get();
+            made.set(published).unwrap();
+            assert_eq!(observed_result(observed), Err(Lost::Late));
+            assert_eq!(
+                observed_result(made.get()),
+                published.as_ref().ok_or(Lost::Refused),
+            );
+        }
+    }
+
+    #[test]
     fn unrelated_pipelines_keep_the_existing_hash_skip_behavior() {
         let shader = shader("0123456789abcdef", false);
         let hashes = vec![shader.hash.clone()];
@@ -1163,6 +1195,90 @@ mod cullfirst_tests {
 
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+}
+
+/// Why a draw was left out, noted where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lost {
+    /// `LARP_SKIP_PIPELINES` names a shader of its pipeline.
+    Skipped,
+    /// Its host pipeline was not there when the draw asked for it.
+    Late,
+    /// The host refused its pipeline, or a shader does not translate.
+    Refused,
+    /// A draw with a compute or mesh pipeline, or the other way round.
+    OtherKind,
+    /// Rectangles that neither its pipeline nor the CPU could complete.
+    Rectangles,
+    /// A view or a buffer its shaders read could not be bound.
+    Unbound,
+    /// Its index buffer has no host copy.
+    NoIndices,
+    /// The arguments of an indirect draw could not be used.
+    Arguments,
+}
+
+impl Lost {
+    fn why(self) -> &'static str {
+        match self {
+            Lost::Skipped => "its shader is named in LARP_SKIP_PIPELINES",
+            Lost::Late => "its pipeline was not made in time",
+            Lost::Refused => "its pipeline could not be made",
+            Lost::OtherKind => "its pipeline is of another kind (compute or mesh)",
+            Lost::Rectangles => "its rectangles could not be completed",
+            Lost::Unbound => "its views or buffers could not be bound",
+            Lost::NoIndices => "its index buffer has no host copy",
+            Lost::Arguments => "its indirect arguments could not be used",
+        }
+    }
+}
+
+/// Classify exactly the state read after waiting, including pending and
+/// refused. A published value cannot change that earlier observation.
+#[inline]
+fn observed_result<T>(observed: Option<&Option<T>>) -> Result<&T, Lost> {
+    match observed {
+        Some(Some(host)) => Ok(host),
+        Some(None) => Err(Lost::Refused),
+        None => Err(Lost::Late),
+    }
+}
+
+/// The host pipeline of a draw, or its observed absence.
+#[inline]
+pub(crate) fn host_pipeline_for_draw<'a>(this: This) -> Result<&'a host::HostPipeline, Lost> {
+    observed_result(observed_host_pipeline(this))
+}
+
+/// The shader that makes a pipeline's draws ones the title makes only once.
+fn once_drawn(shaders: &[Arc<Shader>]) -> Option<&str> {
+    shaders.iter().map(|s| s.hash.as_str()).find(|hash| crate::draw::BAKE_PIXEL_SHADERS.contains(hash))
+}
+
+/// Says that a draw of `this` was left out if the title makes it only once
+/// (`crate::draw::BAKE_PIXEL_SHADERS`: character skin and lighting tables):
+/// what it would have written stays empty until the title makes it again. The
+/// first 16 are said.
+#[cold]
+pub(crate) fn note_once_draw_lost(this: This, why: Lost) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if this.is_null() || SAID.load(Relaxed) >= 16 {
+        return;
+    }
+    let Some(pixel_shader) = once_drawn(&pipeline(this).shaders) else {
+        return;
+    };
+    if SAID.fetch_add(1, Relaxed) >= 16 {
+        return;
+    }
+    tracing::warn!(
+        frame = crate::frame::current(),
+        pixel_shader,
+        why = why.why(),
+        "pipelines: a draw the title makes only once (character skin or a lighting table) was left out; skin or \
+         indoor light can stay black (the first 16 are said)"
+    );
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

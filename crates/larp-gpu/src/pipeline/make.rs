@@ -1069,9 +1069,9 @@ fn run_first_use_wait(
     }
 }
 
-/// The host pipeline if it is made (or is made within the frame's budget);
-/// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+/// The observed state after the first-use wait: no value while making,
+/// a refused pipeline, or the host pipeline. Queues it on first use.
+pub(crate) fn ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -1143,7 +1143,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             );
         }
     }
-    p.made.get()?.as_ref()
+    p.made.get()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
