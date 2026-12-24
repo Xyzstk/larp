@@ -1806,12 +1806,14 @@ impl Drop for Tiles {
 
 /// Preserve the existing backing on refusal and pin the actual pool in Tiles
 /// so its post-fence release never returns a chunk to its preferred pool by mistake.
+/// `step` is what a geometry buffer gets at a time (`crate::pieces::chunk`): a power of
+/// two that divides these heaps evenly, so they hold no other sizes.
 fn take_tiles_with<T>(
-    kind: Kind, pool: crate::hostmem::Pool, len: u64,
+    kind: Kind, pool: crate::hostmem::Pool, len: u64, step: u64,
     enabled: impl FnOnce() -> bool, mut take: impl FnMut(Kind) -> Option<T>,
 ) -> Option<(Kind, T)> {
     if kind == Kind::Card && pool == crate::hostmem::Pool::Geometry
-        && len == crate::pieces::CHUNK && enabled()
+        && len == step && enabled()
         && let Some(backing) = take(Kind::Geometry)
     {
         return Some((Kind::Geometry, backing));
@@ -1849,7 +1851,7 @@ pub(crate) fn tiles(
         }
         return None;
     }
-    let (kind, (heap, number, at)) = take_tiles_with(kind, pool, len, geometry_heaps, |actual| {
+    let (kind, (heap, number, at)) = take_tiles_with(kind, pool, len, crate::pieces::chunk(), geometry_heaps, |actual| {
         take(device, actual, pool, len)
     })?;
     crate::hostmem::piece(pool, kind.place(), len);
@@ -3775,8 +3777,8 @@ mod tests {
     #[test]
     fn only_exact_card_geometry_chunks_use_the_experiment_and_fallback_owns_the_cut() {
         use crate::hostmem::Pool::{Geometry, RayTracing, Streamed};
-        let chunk = crate::pieces::CHUNK;
-        for enabled in [false, true] {
+        // The default step, and smaller ones (`LARP_GEOMETRY_STEP_KB`).
+        for (enabled, chunk) in [false, true].into_iter().flat_map(|on| [crate::pieces::CHUNK, 1 << 20, 256 << 10].map(|c| (on, c))) {
             for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Brief] {
                 for pool in [Geometry, RayTracing, Streamed] {
                     for len in [chunk - STEP, chunk, chunk + STEP] {
@@ -3784,7 +3786,7 @@ mod tests {
                         for geom_ok in [false, true] {
                             for regular_ok in [false, true] {
                                 let mut calls = Vec::new();
-                                let r = take_tiles_with(kind, pool, len, || {
+                                let r = take_tiles_with(kind, pool, len, chunk, || {
                                     assert!(eligible);
                                     enabled
                                 }, |k| {
@@ -3844,7 +3846,7 @@ mod tests {
             for _ in 0..rounds {
                 for n in 0..=temporaries {
                     let label = if n == 0 { Geometry } else { Streamed };
-                    let (kind, taken) = take_tiles_with(Kind::Card, label, chunk, || geo_size.is_some(), |k| {
+                    let (kind, taken) = take_tiles_with(Kind::Card, label, chunk, chunk, || geo_size.is_some(), |k| {
                         let size = if k == Kind::Geometry { geo_size.unwrap() } else { HEAP };
                         take_from_pool_with(
                             chunk, false,

@@ -137,6 +137,48 @@ const OWN: u64 = LARGE / 2;
 /// (geometry mappings run on the copy queue, behind active graphics/compute
 /// work on unmaps), small against what a buffer holds.
 pub(crate) const CHUNK: u64 = 4 << 20;
+
+/// `LARP_GEOMETRY_STEP_KB`: other bytes that get their memory together, in KiB.
+/// Fewer leave less of the card's memory under no piece and cost more
+/// mappings. One value for the run.
+pub(crate) fn chunk() -> u64 {
+    static CHOSEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CHOSEN.get_or_init(|| {
+        let asked = larp_core::switch::number::<u64>("LARP_GEOMETRY_STEP_KB");
+        let chosen = chunk_of(asked);
+        match asked {
+            Some(kb) if chosen >> 10 == kb => {
+                tracing::info!(step_kb = kb, "pieces: the large buffers get their memory in steps of this size (LARP_GEOMETRY_STEP_KB)");
+            }
+            Some(kb) => tracing::warn!(
+                asked_kb = kb,
+                step_kb = chosen >> 10,
+                "LARP_GEOMETRY_STEP_KB: only a power of two from 64 to 4096 is taken; the default is kept"
+            ),
+            None => {}
+        }
+        chosen
+    })
+}
+
+/// The step for `asked` KiB: whole tiles of 64 KiB that divide a buffer evenly,
+/// at most [`CHUNK`]; else [`CHUNK`].
+fn chunk_of(asked: Option<u64>) -> u64 {
+    match asked {
+        Some(kb) if kb.is_power_of_two() && (64..=CHUNK >> 10).contains(&kb) => kb << 10,
+        _ => CHUNK,
+    }
+}
+
+#[test]
+fn a_geometry_step_is_a_power_of_two_of_whole_tiles_or_the_default() {
+    assert_eq!(chunk_of(None), CHUNK);
+    assert_eq!([64, 256, 1024, 4096].map(|kb| chunk_of(Some(kb))), [64 << 10, 256 << 10, 1 << 20, 4 << 20]);
+    for refused in [0, 32, 96, 1000, 8192, u64::MAX] {
+        assert_eq!(chunk_of(Some(refused)), CHUNK, "{refused}");
+    }
+    assert!([64u64, 4096].iter().all(|&kb| LARGE.is_multiple_of(chunk_of(Some(kb)))));
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -622,7 +664,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );

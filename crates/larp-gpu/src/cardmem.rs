@@ -213,6 +213,11 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
+    /// [`small_card_full`] of these figures. (A budget of 0 is not known.)
+    fn small_and_full(self) -> bool {
+        self.budget != 0 && self.budget < SMALL_CARD && self.used >= self.target()
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
@@ -489,6 +494,13 @@ pub(crate) fn figures_with_room_look() -> (Option<Figures>, u64) {
 /// budget and reset the allocation counters just to produce a report.
 pub(crate) fn last_figures() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures.map(|s| s.local)
+}
+
+/// Whether a small card (a budget under [`SMALL_CARD`]) is at or over the
+/// target, by the last look at the system. Asks nobody and waits for no lock,
+/// so a caller may hold one; `false` where that look is not to be had.
+pub(crate) fn small_card_full() -> bool {
+    last_figures().is_some_and(Figures::small_and_full)
 }
 
 /// A card under this much memory of its own is a small one: the automatic
@@ -3365,6 +3377,19 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn a_small_card_is_full_from_its_target_on() {
+        const GB: u64 = 1 << 30;
+        let at = |budget: u64, used: u64| Figures { budget, system: budget, used }.small_and_full();
+        let small = Figures { budget: 7 * GB, system: 7 * GB, used: 0 }.target();
+        assert!(!at(7 * GB, small - 1));
+        assert!(at(7 * GB, small));
+        assert!(at(7 * GB, 8 * GB));
+        // A larger card, however full, and a budget the system does not say.
+        assert!(!at(super::SMALL_CARD, 12 * GB));
+        assert!(!at(0, 8 * GB));
     }
 
     use super::{Figures, SPARE_LEAST, SPARE_MOST, spare_bytes};

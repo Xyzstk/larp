@@ -79,9 +79,23 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 const IDLE_US: u64 = 2_000_000;
 const PRESSURE_IDLE_US: u64 = 500_000;
 
-/// Use the shorter grace period only when streaming pressure is severe.
-fn idle_expired(age: u64, pressure: impl FnOnce() -> u32) -> bool {
-    age >= IDLE_US || (age >= PRESSURE_IDLE_US && pressure() >= 3)
+/// Use the shorter grace period only while memory is `short` ([`short`]).
+fn idle_expired(age: u64, short: impl FnOnce() -> bool) -> bool {
+    age >= IDLE_US || (age >= PRESSURE_IDLE_US && short())
+}
+
+/// Whether idle chunks are wanted back early: the streaming pressure is severe
+/// (`pressure`), or, with `LARP_SPARSE_IDLE_FULL_CARD=1` (`asked`), a small card
+/// is full. A full card alone raises the pressure only to
+/// `crate::cardmem::CARD_OVER_MOST`, which is below severe.
+fn short(pressure: u32, asked: bool, small_card_full: impl FnOnce() -> bool) -> bool {
+    pressure >= 3 || (asked && small_card_full())
+}
+
+/// `LARP_SPARSE_IDLE_FULL_CARD`.
+fn idle_by_full_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_SPARSE_IDLE_FULL_CARD"))
 }
 
 /// What a buffer is for, for the counts.
@@ -878,10 +892,12 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        let mut pressure = None;
+        let mut memory_short = None;
         while let Some(&(at, id, c)) = idle.front() {
-            // Sample pressure at most once, only for entries whose age needs it.
-            if !idle_expired(now.saturating_sub(at), || *pressure.get_or_insert_with(crate::cardmem::pressure_level)) {
+            // Sample at most once, only for entries whose age needs it. (The registry's
+            // lock is held: neither of the two asks the system or waits.)
+            let look = || short(crate::cardmem::pressure_level(), idle_by_full_card(), crate::cardmem::small_card_full);
+            if !idle_expired(now.saturating_sub(at), || *memory_short.get_or_insert_with(look)) {
                 break;
             }
             idle.pop_front();
@@ -1169,10 +1185,22 @@ mod span_tests {
     fn sparse_idle_grace_shortens_only_at_severe_pressure() {
         use super::idle_expired;
         assert!(!idle_expired(499_999, || panic!("idle chunk too young to sample pressure")));
-        assert!(!idle_expired(500_000, || 2));
-        assert!(idle_expired(500_000, || 3));
-        assert!(!idle_expired(1_999_999, || 0));
+        assert!(!idle_expired(500_000, || false));
+        assert!(idle_expired(500_000, || true));
+        assert!(!idle_expired(1_999_999, || false));
         assert!(idle_expired(2_000_000, || panic!("grace expired regardless of pressure")));
+        use super::short;
+        assert!(!short(2, false, || panic!("not asked for")));
+        assert!(short(3, true, || panic!("severe pressure is enough")));
+        assert!(short(3, false, || false));
+    }
+
+    #[test]
+    fn a_full_small_card_shortens_the_idle_grace_only_if_asked() {
+        use super::short;
+        assert!(short(2, true, || true));
+        assert!(!short(2, true, || false));
+        assert!(!short(2, false, || true));
     }
 
     #[test]

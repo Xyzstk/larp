@@ -340,6 +340,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DLSS_BIAS_MASK",
     "LARP_RR_WATER",
     "LARP_COMPACT_CARD_HEAPS",
+    // How much memory stands behind streamed geometry and for how long (`pieces`, `sparse`).
+    "LARP_GEOMETRY_STEP_KB",
+    "LARP_SPARSE_IDLE_FULL_CARD",
     // Where copies of title memory lie (`cardmem`, `shadow`).
     "LARP_COPIES_RETURN",
     "LARP_LAZY_DEPTH_TWIN",
