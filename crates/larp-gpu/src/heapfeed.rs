@@ -220,6 +220,13 @@ const SMALL_MAX: usize = 4096;
 /// sequential staging write and `CopyBufferRegion`. Above the ~670 bytes between
 /// the title's small writes into consecutive draw records.
 const COALESCE_GAP: u64 = 1024;
+const ASYNC_GAP: u64 = 256;
+
+/// Enables range-aware queue dependencies and smaller heap upload gaps.
+pub fn async_unblock_s0() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_ASYNC_UNBLOCK_S0").unwrap_or(false))
+}
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
 /// Maximum buffered small writes. `SCRATCH_CAP` bounds the snapshotted payload
@@ -253,12 +260,19 @@ impl BridgeLimits {
         }
     }
 
+    fn for_async(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.gap = self.gap.min(ASYNC_GAP);
+        }
+        self
+    }
+
     fn configured() -> Self {
         static LIMITS: OnceLock<BridgeLimits> = OnceLock::new();
         *LIMITS.get_or_init(|| Self::bounded(
             larp_core::switch::number("LARP_HEAPFEED_GAP"),
             larp_core::switch::number("LARP_HEAPFEED_BRIDGE_CAP"),
-        ))
+        ).for_async(async_unblock_s0()))
     }
 }
 
@@ -1269,15 +1283,200 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
 pub fn written(address: usize, len: usize, event: Event) {
+    queue_written(address, len, event);
+}
+
+/// Memory ordering for [`RetirementWord`], keeping the protocol's orderings
+/// in one place across production `std` atomics and `loom` model tests.
+#[derive(Clone, Copy)]
+enum TokenOrdering {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+}
+
+impl TokenOrdering {
+    #[inline]
+    const fn to_std(self) -> Ordering {
+        match self {
+            Self::Relaxed => Ordering::Relaxed,
+            Self::Acquire => Ordering::Acquire,
+            Self::Release => Ordering::Release,
+            Self::AcqRel => Ordering::AcqRel,
+        }
+    }
+}
+
+/// Atomic word backing [`RetirementToken`], abstracted so `loom` tests
+/// execute the exact same generation/bit protocol and memory orderings as
+/// production code.
+trait RetirementWord {
+    fn load(&self, order: TokenOrdering) -> u64;
+    fn compare_exchange(
+        &self,
+        current: u64,
+        new: u64,
+        success: TokenOrdering,
+        failure: TokenOrdering,
+    ) -> Result<u64, u64>;
+    fn fetch_update(
+        &self,
+        set_order: TokenOrdering,
+        fetch_order: TokenOrdering,
+        f: impl FnMut(u64) -> Option<u64>,
+    ) -> Result<u64, u64>;
+}
+
+impl RetirementWord for AtomicU64 {
+    #[inline]
+    fn load(&self, order: TokenOrdering) -> u64 {
+        self.load(order.to_std())
+    }
+
+    #[inline]
+    fn compare_exchange(
+        &self,
+        current: u64,
+        new: u64,
+        success: TokenOrdering,
+        failure: TokenOrdering,
+    ) -> Result<u64, u64> {
+        self.compare_exchange(current, new, success.to_std(), failure.to_std())
+    }
+
+    #[inline]
+    fn fetch_update(
+        &self,
+        set_order: TokenOrdering,
+        fetch_order: TokenOrdering,
+        f: impl FnMut(u64) -> Option<u64>,
+    ) -> Result<u64, u64> {
+        self.fetch_update(set_order.to_std(), fetch_order.to_std(), f)
+    }
+}
+
+/// Lock-free retirement-generation state machine parameterized over its atomic
+/// word. Even values identify page lifetimes; bit 0 publishes a complete
+/// retired prefix for the matching even lifetime only.
+#[derive(Debug, Default)]
+struct RetirementState<W>(W);
+
+impl<W: RetirementWord> RetirementState<W> {
+    #[inline]
+    fn begin(&self) -> u64 {
+        // Acquire: pairs with the Release half of `release()` so a reused page
+        // observes the lifetime transition from the previous release/discard.
+        self.0.load(TokenOrdering::Acquire)
+    }
+
+    #[inline]
+    fn publish(&self, expected: u64) -> bool {
+        if expected & 1 != 0 {
+            return false;
+        }
+        // Release: pairs with the Acquire half of `release()`, publishing the
+        // completed `transient_retired` prefix snapshot before setting bit 0.
+        self.0
+            .compare_exchange(
+                expected,
+                expected | 1,
+                TokenOrdering::Release,
+                TokenOrdering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    #[inline]
+    fn release(&self) -> bool {
+        // AcqRel/Acquire: acquires a snapshot published by `publish()` when
+        // bit 0 is set, and releases the next even lifetime to `begin()`.
+        self.0
+            .fetch_update(TokenOrdering::AcqRel, TokenOrdering::Acquire, |n| {
+                Some((n & !1).wrapping_add(2))
+            })
+            .is_ok_and(|n| n & 1 != 0)
+    }
+}
+
+/// Per-page lock-free retirement token pairing a retired transient prefix
+/// snapshot ([`transient_retired`]) with the page's release or discard.
+///
+/// Even values identify distinct page lifetimes; bit 0 publishes a complete
+/// retired prefix for the matching even lifetime only.
+#[derive(Debug, Default)]
+pub struct RetirementToken(RetirementState<AtomicU64>);
+
+impl RetirementToken {
+    /// Creates a token at lifetime `0` with no published retired prefix.
+    pub const fn new() -> Self {
+        Self(RetirementState(AtomicU64::new(0)))
+    }
+
+    /// Captures the page's current generation token.
+    ///
+    /// Pairs with [`Self::release`] (`Acquire` vs `Release`) so a reused page
+    /// observes the next even lifetime after a prior release or discard.
+    pub fn begin(&self) -> u64 {
+        self.0.begin()
+    }
+
+    /// Publishes a complete retired prefix snapshot for even lifetime `expected`.
+    ///
+    /// Returns `true` only when `expected` is even and still matches the
+    /// token's current value, setting bit 0 with `Release` ordering so a
+    /// subsequent [`Self::release`] observes the snapshot.
+    pub fn publish(&self, expected: u64) -> bool {
+        self.0.publish(expected)
+    }
+
+    /// Consumes any retired prefix published for the current lifetime and
+    /// advances the token to the next even lifetime.
+    ///
+    /// Returns `true` if and only if [`Self::publish`] succeeded for this
+    /// lifetime before this call, acquiring the published snapshot.
+    pub fn release(&self) -> bool {
+        self.0.release()
+    }
+}
+
+/// Snapshots the remaining prefix of a retired, still referenced page.
+/// Only a complete snapshot can replace its subsequent release upload.
+pub fn transient_retired(memory: usize, len: usize) -> bool {
+    queue_written(memory, len, Event::TransientRetired)
+}
+
+/// Releases a downward-growing page. A kick already sent the suffix
+/// above its cursor. Without a valid mark no bytes may be omitted.
+pub fn transient_release(memory: usize, page: usize, mark: usize, retired: bool) {
+    let len = release_len(memory, page, mark, retired, async_unblock_s0());
+    #[cfg(feature = "diagnostics")]
+    if retired && async_unblock_s0() {
+        // Count only the extra reduction over the existing kick cursor.
+        crate::host::transient_saved(release_len(memory, page, mark, false, false) - len);
+    }
+    if len != 0 {
+        written(memory, len, Event::TransientRelease);
+    }
+}
+
+fn release_len(memory: usize, page: usize, mark: usize, retired: bool, enabled: bool) -> usize {
+    match mark.checked_sub(memory) {
+        Some(n) if mark != 0 && n <= page => if enabled && retired { 0 } else { n },
+        _ => page,
+    }
+}
+
+fn queue_written(address: usize, len: usize, event: Event) -> bool {
     if len == 0 || !on() {
-        return;
+        return false;
     }
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = watch_range();
     let (start, stop) = (start as usize, stop as usize);
     if stop != 0 && (address >= stop || end <= start) {
-        return;
+        return false;
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -1293,7 +1492,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
-            return;
+            return false;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
@@ -1336,13 +1535,13 @@ pub fn written(address: usize, len: usize, event: Event) {
         let Some((want, a)) = wanted else {
             let bytes = QUEUED_BYTES.load(Ordering::Relaxed);
             try_early(bytes, || crate::host::heap_early(bytes));
-            return;
+            return !refused && address >= start && end <= to && address.checked_add(len).is_some();
         };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
                 no_upload_memory();
-                return;
+                return false;
             }
         }
         at = a;
@@ -2718,6 +2917,25 @@ pub(crate) fn test_dropped_counts() -> (u64, u64) {
 
 #[cfg(test)]
 mod coalesce_tests {
+    #[test]
+    fn transient_release_needs_a_current_cursor_and_a_complete_prefix() {
+        let span = |cursor, retired, on| release_len(1000, 256, cursor, retired, on);
+        assert_eq!(span(1100, true, false), 100);
+        assert_eq!(span(1100, false, true), 100);
+        assert_eq!(span(1100, true, true), 0);
+        assert_eq!(span(1000, false, true), 0);
+        for unknown in [0, 999, 1257, usize::MAX] {
+            assert_eq!(span(unknown, true, true), 256);
+        }
+    }
+
+    #[test]
+    fn async_gap_preserves_tighter_limits() {
+        assert_eq!(BridgeLimits::DEFAULT.for_async(false).gap, 1024);
+        assert_eq!(BridgeLimits::DEFAULT.for_async(true).gap, 256);
+        assert_eq!(BridgeLimits::bounded(Some(64), None).for_async(true).gap, 64);
+    }
+
     use super::*;
 
     #[test]
@@ -3586,5 +3804,356 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod retirement_loom_tests {
+    use std::sync::atomic::{AtomicBool as StdAtomicBool, AtomicU64 as StdAtomicU64, Ordering as StdOrdering};
+
+    use loom::cell::UnsafeCell;
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicU64 as LoomAtomicU64, Ordering as LoomOrdering};
+    use loom::thread;
+
+    use super::{RetirementState, RetirementToken, RetirementWord, TokenOrdering};
+
+    fn to_loom(order: TokenOrdering) -> LoomOrdering {
+        match order {
+            TokenOrdering::Relaxed => LoomOrdering::Relaxed,
+            TokenOrdering::Acquire => LoomOrdering::Acquire,
+            TokenOrdering::Release => LoomOrdering::Release,
+            TokenOrdering::AcqRel => LoomOrdering::AcqRel,
+        }
+    }
+
+    impl RetirementWord for LoomAtomicU64 {
+        fn load(&self, order: TokenOrdering) -> u64 {
+            self.load(to_loom(order))
+        }
+
+        fn compare_exchange(
+            &self,
+            current: u64,
+            new: u64,
+            success: TokenOrdering,
+            failure: TokenOrdering,
+        ) -> Result<u64, u64> {
+            self.compare_exchange(current, new, to_loom(success), to_loom(failure))
+        }
+
+        fn fetch_update(
+            &self,
+            set_order: TokenOrdering,
+            fetch_order: TokenOrdering,
+            f: impl FnMut(u64) -> Option<u64>,
+        ) -> Result<u64, u64> {
+            self.fetch_update(to_loom(set_order), to_loom(fetch_order), f)
+        }
+    }
+
+    /// Test-only weakened word that downgrades every ordering to `Relaxed` so
+    /// the negative control proves the Loom harness catches broken causality.
+    struct RelaxedWord(LoomAtomicU64);
+
+    impl RetirementWord for RelaxedWord {
+        fn load(&self, _order: TokenOrdering) -> u64 {
+            self.0.load(LoomOrdering::Relaxed)
+        }
+
+        fn compare_exchange(
+            &self,
+            current: u64,
+            new: u64,
+            _success: TokenOrdering,
+            _failure: TokenOrdering,
+        ) -> Result<u64, u64> {
+            self.0
+                .compare_exchange(current, new, LoomOrdering::Relaxed, LoomOrdering::Relaxed)
+        }
+
+        fn fetch_update(
+            &self,
+            _set_order: TokenOrdering,
+            _fetch_order: TokenOrdering,
+            f: impl FnMut(u64) -> Option<u64>,
+        ) -> Result<u64, u64> {
+            self.0
+                .fetch_update(LoomOrdering::Relaxed, LoomOrdering::Relaxed, f)
+        }
+    }
+
+    #[test]
+    fn retirement_token_rejects_odd_expected_and_wraps_even_generations() {
+        let token = RetirementToken::new();
+        assert_eq!(token.begin(), 0);
+        assert_eq!(RetirementToken::default().begin(), 0);
+
+        // Odd expected values are never valid lifetimes to publish against.
+        assert!(!token.publish(1));
+        assert!(token.publish(0));
+        assert_eq!(token.begin(), 1);
+        // Must still reject odd expected even when the token itself is odd.
+        assert!(!token.publish(1));
+        assert!(!token.publish(0));
+        assert!(token.release());
+        assert_eq!(token.begin(), 2);
+        assert!(!token.release());
+        assert_eq!(token.begin(), 4);
+
+        // Wrapping across u64::MAX - 1 -> u64::MAX -> 0 preserves even lifetimes.
+        let near_wrap = RetirementState(StdAtomicU64::new(u64::MAX - 1));
+        let last_even = near_wrap.begin();
+        assert_eq!(last_even, u64::MAX - 1);
+        assert!(near_wrap.publish(last_even));
+        assert!(!near_wrap.publish(u64::MAX));
+        assert!(near_wrap.release());
+        assert_eq!(near_wrap.begin(), 0);
+        assert!(!near_wrap.release());
+        assert_eq!(near_wrap.begin(), 2);
+    }
+
+    fn run_publish_vs_release<W: RetirementWord + Send + Sync + 'static>(
+        make_word: fn() -> W,
+    ) {
+        struct Shared<W> {
+            token: RetirementState<W>,
+            snapshot_complete: UnsafeCell<bool>,
+        }
+
+        let saw_published = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_rejected = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_published_m = std::sync::Arc::clone(&saw_published);
+        let saw_rejected_m = std::sync::Arc::clone(&saw_rejected);
+
+        loom::model(move || {
+            let shared = Arc::new(Shared {
+                token: RetirementState(make_word()),
+                snapshot_complete: UnsafeCell::new(false),
+            });
+            let gen0 = shared.token.begin();
+            assert_eq!(gen0, 0);
+
+            let c_shared = Arc::clone(&shared);
+            let consumer = thread::spawn(move || {
+                let first = c_shared.token.release();
+                if first {
+                    // SAFETY: AcqRel `release()` returning true synchronizes
+                    // with `publish()`'s Release CAS after the snapshot write.
+                    let observed = c_shared.snapshot_complete.with(|ptr| unsafe { *ptr });
+                    assert!(observed, "release returned true before snapshot completion was visible");
+                }
+                let second = c_shared.token.release();
+                (first, second)
+            });
+
+            // SAFETY: exclusive write before Release publish; consumer only
+            // reads `snapshot_complete` after observing bit 0 via AcqRel.
+            shared.snapshot_complete.with_mut(|ptr| unsafe {
+                *ptr = true;
+            });
+            let published = shared.token.publish(gen0);
+
+            let (first, second) = consumer.join().unwrap();
+            assert!(!second, "release must return true at most once per published snapshot");
+            assert_eq!(
+                published, first,
+                "first release observes true iff publish won before release"
+            );
+
+            if published {
+                saw_published_m.store(true, StdOrdering::Relaxed);
+            } else {
+                saw_rejected_m.store(true, StdOrdering::Relaxed);
+            }
+        });
+
+        assert!(saw_published.load(StdOrdering::Relaxed));
+        assert!(saw_rejected.load(StdOrdering::Relaxed));
+    }
+
+    #[test]
+    fn loom_publish_vs_release_establishes_happens_before() {
+        run_publish_vs_release(|| LoomAtomicU64::new(0));
+    }
+
+    #[test]
+    #[should_panic]
+    fn loom_weakened_publish_release_orderings_fail() {
+        run_publish_vs_release(|| RelaxedWord(LoomAtomicU64::new(0)));
+    }
+
+    #[test]
+    fn loom_release_to_begin_handoff_establishes_happens_before() {
+        struct Shared {
+            token: RetirementState<LoomAtomicU64>,
+            freed_for_reuse: UnsafeCell<bool>,
+        }
+
+        let saw_before = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_after = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_before_m = std::sync::Arc::clone(&saw_before);
+        let saw_after_m = std::sync::Arc::clone(&saw_after);
+
+        loom::model(move || {
+            let shared = Arc::new(Shared {
+                token: RetirementState(LoomAtomicU64::new(0)),
+                freed_for_reuse: UnsafeCell::new(false),
+            });
+
+            let r_shared = Arc::clone(&shared);
+            let reuser = thread::spawn(move || {
+                let gen2 = r_shared.token.begin();
+                if gen2 >= 2 {
+                    assert_eq!(gen2, 2);
+                    // SAFETY: Acquire `begin()` observing lifetime 2 synchronizes
+                    // with `release()`'s Release advance after `freed_for_reuse` write.
+                    assert!(r_shared.freed_for_reuse.with(|ptr| unsafe { *ptr }));
+                }
+                gen2
+            });
+
+            // SAFETY: exclusive write before Release advance in `release()`.
+            shared.freed_for_reuse.with_mut(|ptr| unsafe {
+                *ptr = true;
+            });
+            assert!(!shared.token.release());
+
+            let observed_gen = reuser.join().unwrap();
+            if observed_gen == 0 {
+                saw_before_m.store(true, StdOrdering::Relaxed);
+            } else {
+                saw_after_m.store(true, StdOrdering::Relaxed);
+            }
+        });
+
+        assert!(saw_before.load(StdOrdering::Relaxed));
+        assert!(saw_after.load(StdOrdering::Relaxed));
+    }
+
+    #[test]
+    fn loom_stale_publish_cannot_retire_reused_lifetime_without_new_snapshot() {
+        struct Shared {
+            token: RetirementState<LoomAtomicU64>,
+            snap0: UnsafeCell<bool>,
+        }
+
+        let saw_stale_fail = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_pre_discard_win = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_stale_fail_m = std::sync::Arc::clone(&saw_stale_fail);
+        let saw_pre_discard_win_m = std::sync::Arc::clone(&saw_pre_discard_win);
+
+        loom::model(move || {
+            let shared = Arc::new(Shared {
+                token: RetirementState(LoomAtomicU64::new(0)),
+                snap0: UnsafeCell::new(false),
+            });
+            let gen0 = shared.token.begin();
+            assert_eq!(gen0, 0);
+
+            let a_shared = Arc::clone(&shared);
+            let thread_a = thread::spawn(move || {
+                // SAFETY: exclusive write before Release publish for lifetime 0.
+                a_shared.snap0.with_mut(|ptr| unsafe {
+                    *ptr = true;
+                });
+                a_shared.token.publish(gen0)
+            });
+
+            // Thread B: discard/release lifetime 0 -> advances token to lifetime 2.
+            let d0 = shared.token.release();
+            if d0 {
+                // SAFETY: AcqRel release saw bit 0 published by thread_a.
+                assert!(shared.snap0.with(|ptr| unsafe { *ptr }));
+            }
+            // Reuse the page for lifetime 2 without publishing a lifetime-2 snapshot.
+            let gen2 = shared.token.begin();
+            assert_eq!(gen2, 2);
+            let r2 = shared.token.release();
+
+            let pub0 = thread_a.join().unwrap();
+
+            assert!(
+                !r2,
+                "stale publish(gen0) must never mark reused lifetime 2 as retired"
+            );
+            assert_eq!(pub0, d0, "stale publish(gen0) must fail once lifetime 0 was discarded");
+
+            if d0 {
+                saw_pre_discard_win_m.store(true, StdOrdering::Relaxed);
+            } else {
+                saw_stale_fail_m.store(true, StdOrdering::Relaxed);
+            }
+        });
+
+        assert!(saw_stale_fail.load(StdOrdering::Relaxed));
+        assert!(saw_pre_discard_win.load(StdOrdering::Relaxed));
+    }
+
+    #[test]
+    fn loom_stale_publish_vs_reused_lifetime_with_new_snapshot() {
+        struct Shared {
+            token: RetirementState<LoomAtomicU64>,
+            snap0: UnsafeCell<bool>,
+            snap2: UnsafeCell<bool>,
+        }
+
+        let saw_stale_fail = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_pre_discard_win = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_stale_fail_m = std::sync::Arc::clone(&saw_stale_fail);
+        let saw_pre_discard_win_m = std::sync::Arc::clone(&saw_pre_discard_win);
+
+        loom::model(move || {
+            let shared = Arc::new(Shared {
+                token: RetirementState(LoomAtomicU64::new(0)),
+                snap0: UnsafeCell::new(false),
+                snap2: UnsafeCell::new(false),
+            });
+            let gen0 = shared.token.begin();
+            assert_eq!(gen0, 0);
+
+            // Thread A: delayed lifetime-0 snapshot publish racing with discard + reuse.
+            let a_shared = Arc::clone(&shared);
+            let thread_a = thread::spawn(move || {
+                // SAFETY: exclusive write before Release publish for lifetime 0.
+                a_shared.snap0.with_mut(|ptr| unsafe {
+                    *ptr = true;
+                });
+                a_shared.token.publish(gen0)
+            });
+
+            // Thread B: discards/releases lifetime 0, reuses the page for
+            // lifetime 2, publishes lifetime 2's complete snapshot, and releases.
+            let d0 = shared.token.release();
+            if d0 {
+                // SAFETY: AcqRel release saw bit 0 published by thread_a.
+                assert!(shared.snap0.with(|ptr| unsafe { *ptr }));
+            }
+            let gen2 = shared.token.begin();
+            assert_eq!(gen2, 2);
+            // SAFETY: exclusive write for lifetime 2 before `publish(gen2)`.
+            shared.snap2.with_mut(|ptr| unsafe {
+                *ptr = true;
+            });
+            let pub2 = shared.token.publish(gen2);
+            assert!(pub2, "stale publish(gen0) must not interfere with lifetime 2 publish");
+            let r2 = shared.token.release();
+            assert!(r2, "lifetime 2 release must observe its own published snapshot");
+            // SAFETY: synchronized after lifetime 2 release.
+            assert!(shared.snap2.with(|ptr| unsafe { *ptr }));
+            assert!(!shared.token.release(), "second release on empty lifetime 4 must be false");
+
+            let pub0 = thread_a.join().unwrap();
+
+            assert_eq!(pub0, d0);
+            if d0 {
+                saw_pre_discard_win_m.store(true, StdOrdering::Relaxed);
+            } else {
+                saw_stale_fail_m.store(true, StdOrdering::Relaxed);
+            }
+        });
+
+        assert!(saw_stale_fail.load(StdOrdering::Relaxed));
+        assert!(saw_pre_discard_win.load(StdOrdering::Relaxed));
     }
 }

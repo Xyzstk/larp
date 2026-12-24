@@ -107,9 +107,25 @@ struct Pool {
     base: usize,
     page: usize,
     marks: Box<[AtomicUsize]>,
+    retirements: Box<[heapfeed::RetirementToken]>,
 }
 
 impl Pool {
+    fn retirement(&self, memory: usize) -> Option<&heapfeed::RetirementToken> {
+        if self.retirements.is_empty() {
+            return None;
+        }
+        let offset = memory.checked_sub(self.base)?;
+        if offset % self.page != 0 {
+            return None;
+        }
+        self.retirements.get(offset / self.page)
+    }
+
+    fn release(&self, memory: usize) -> bool {
+        self.retirement(memory).is_some_and(heapfeed::RetirementToken::release)
+    }
+
     /// The mark of the page at `memory`, if it is a page of the pool.
     fn mark(&self, memory: usize) -> Option<&AtomicUsize> {
         let offset = memory.wrapping_sub(self.base);
@@ -138,11 +154,30 @@ mod tests {
     }
 
     #[test]
+    fn retired_prefix_expires_on_release_even_if_the_cursor_repeats() {
+        let pool = Pool {
+            base: 100,
+            page: 32,
+            marks: Box::new([AtomicUsize::new(108)]),
+            retirements: Box::new([super::heapfeed::RetirementToken::new()]),
+        };
+        let token = pool.retirement(100).unwrap();
+        let gen0 = token.begin();
+        assert!(!pool.release(100));
+        assert!(!token.publish(gen0));
+        let gen2 = token.begin();
+        assert!(token.publish(gen2));
+        assert!(pool.release(100));
+        assert!(!pool.release(100));
+    }
+
+    #[test]
     fn mark_selects_only_aligned_pages_inside_the_pool() {
         let pool = Pool {
             base: 0x1000,
             page: 0x100,
             marks: Box::new([AtomicUsize::new(0), AtomicUsize::new(0)]),
+            retirements: Box::new([]),
         };
 
         pool.mark(0x1000).unwrap().store(0x1010, Ordering::Relaxed);
@@ -203,7 +238,12 @@ impl Marks {
             return None;
         }
         let marks = (0..count).map(|_| AtomicUsize::new(0)).collect();
-        let _ = self.pool.set(Pool { base, page, marks });
+        let retirements = if heapfeed::async_unblock_s0() {
+            (0..count).map(|_| heapfeed::RetirementToken::new()).collect()
+        } else {
+            Box::<[heapfeed::RetirementToken]>::default()
+        };
+        let _ = self.pool.set(Pool { base, page, marks, retirements });
         self.pool.get()
     }
 }
@@ -434,13 +474,20 @@ unsafe fn release_freed(t: &HeapEvents, image: usize, batch: usize) {
 #[derive(Clone, Copy, Default)]
 struct Held {
     kept: usize,
-    left: Option<(usize, usize)>,
+    left: Option<KeptPage>,
+}
+
+#[derive(Clone, Copy)]
+struct KeptPage {
+    memory: usize,
+    cursor: usize,
+    generation: Option<u64>,
 }
 
 /// Per context (its page state's address): the page it kept at its last
 /// keep-enqueue of the graphics queue and its cursor there, which is that
 /// page's mark until the page is released.
-static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+static LAST_KEPT: Mutex<BTreeMap<usize, KeptPage>> = Mutex::new(BTreeMap::new());
 
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
@@ -462,7 +509,7 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// knows by its mark. Each that is neither freed nor kept goes up, whole,
 /// or below its mark: nothing but the CPU writes a page of the pool, and
 /// below a retired page's last cursor lie bytes no list of this lifetime
-/// reads. Its release later sends it again.
+/// reads. The release can reuse a complete snapshot of that prefix.
 ///
 /// # Safety
 /// As [`walk_freed`].
@@ -483,12 +530,16 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     }
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
-    if let Some((memory, cursor)) = held.left
+    if let Some(KeptPage { memory, cursor, generation }) = held.left
         && cursor > memory
-        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
+        && let Some(pool) = MARKS.pool(t, image)
+        && let Some(mark) = pool.mark(memory)
         && mark.load(Ordering::Acquire) == cursor
+        && heapfeed::transient_retired(memory, cursor - memory)
+        && let Some(expected) = generation
+        && let Some(token) = pool.retirement(memory)
     {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+        let _ = token.publish(expected);
     }
 }
 
@@ -498,25 +549,21 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
         seen(OUTSIDE, 1);
         return;
     }
-    let end = memory + page;
-    let mark = match pool.and_then(|p| p.mark(memory)) {
-        Some(mark) => mark.swap(0, Ordering::AcqRel),
+    let mut retired = false;
+    let mark = match pool.and_then(|p| p.mark(memory).map(|m| (p, m))) {
+        Some((pool, mark)) => {
+            retired = pool.release(memory);
+            mark.swap(0, Ordering::AcqRel)
+        }
         None => {
             seen(OUTSIDE, 1);
             0
         }
     };
-    let top = match mark {
-        0 => end,
-        m if (memory..=end).contains(&m) => m,
-        _ => {
-            seen(STALE_MARK, 1);
-            end
-        }
-    };
-    if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
+    if mark != 0 && mark.checked_sub(memory).is_none_or(|n| n > page) {
+        seen(STALE_MARK, 1);
     }
+    heapfeed::transient_release(memory, page, mark, retired);
 }
 
 /// A context's page state as it stands.
@@ -650,7 +697,11 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
         last.remove(&keeping.cmdbuf);
         return Held::default();
     };
-    let before = last.insert(keeping.cmdbuf, (now.memory, now.cursor));
+    let generation = MARKS
+        .pool(t, image)
+        .and_then(|p| p.retirement(now.memory))
+        .map(heapfeed::RetirementToken::begin);
+    let before = last.insert(keeping.cmdbuf, KeptPage { memory: now.memory, cursor: now.cursor, generation });
     drop(last);
     if now.record == keeping.entry.record {
         let expected = trimmed(t, keeping.entry);
@@ -658,7 +709,7 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
             seen(keeping.below_trim, (expected - now.cursor) as u64);
         }
     }
-    Held { kept: now.memory, left: before.filter(|b| b.0 != now.memory) }
+    Held { kept: now.memory, left: before.filter(|b| b.memory != now.memory) }
 }
 
 /// In place of `frame_gpuqueue_enqueue_lists(batch, ...)`: a keep-enqueue
@@ -710,7 +761,8 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
         // SAFETY: the batch the title passed, alive for this call.
         unsafe {
             walk_freed(t, *image, batch, |pool, memory, _| {
-                if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
+                if let Some(pool) = pool && let Some(mark) = pool.mark(memory) {
+                    pool.release(memory);
                     mark.store(0, Ordering::Release);
                 }
             })
