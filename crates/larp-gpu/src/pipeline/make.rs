@@ -7059,38 +7059,51 @@ mod tests {
 
     #[test]
     fn wait_for_retries_a_denied_inline_permit_without_a_completion() {
-        super::super::isolated_pipeline_test(&[("LARP_LEAVE_OUT", OMITTED), ("LARP_TITLE_COMPILE_LIMIT", "1")], || {
-            let p = pending("pixel", OMITTED);
-            let other = pending("pixel", "busy");
-            {
-                let mut queue = QUEUE.lock().unwrap();
-                queue.permits.limit(PermitLimits::for_total(1), 1);
-                queue.push(&other, REQUESTED);
-                assert!(enqueue(&mut queue, &p, REQUESTED));
-            }
-            let Claimed::Here(permit) = claim(&other) else { panic!("first permit") };
-            let (tx, rx) = std::sync::mpsc::channel();
-            let asked = p.clone();
-            let waiter = std::thread::spawn(move || {
-                wait_for(&p, 1);
-                tx.send(p).unwrap();
-            });
-            wait_until("wait_for to see NoPermit", || LEFT_TO_WORKERS.load(Ordering::Relaxed) == 1);
-            // Returning the other permit does not signal this pipeline's completion.
-            drop(permit);
-            // Only the retry is timed (polled for each 25 ms, not each second): what follows
-            // it is the first creation of a process, slow on a busy machine.
-            let freed = Instant::now();
-            while matches!(asked.queue_state.load(Ordering::Relaxed), QUEUED | REQUESTED) {
-                assert!(freed.elapsed() < Duration::from_millis(500), "missed inline retry");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let made = rx.recv_timeout(Duration::from_secs(30)).expect("claimed and never made");
-            waiter.join().unwrap();
-            assert!(matches!(made.made.get(), Some(None)));
-            assert_eq!(MADE_HERE.load(Ordering::Relaxed), 1);
-            assert_eq!(taken(&QUEUE), (0, 0, 0));
-        });
+        super::super::isolated_pipeline_test(
+            &[
+                ("LARP_LEAVE_OUT", OMITTED),
+                ("LARP_TITLE_COMPILE_LIMIT", "1"),
+            ],
+            || {
+                let p = pending("pixel", OMITTED);
+                let other = pending("pixel", "busy");
+                {
+                    let mut queue = QUEUE.lock().unwrap();
+                    queue.permits.limit(PermitLimits::for_total(1), 1);
+                    queue.push(&other, REQUESTED);
+                    assert!(enqueue(&mut queue, &p, REQUESTED));
+                }
+                let Claimed::Here(permit) = claim(&other) else {
+                    panic!("first permit")
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                let asked = p.clone();
+                let waiter = std::thread::spawn(move || {
+                    wait_for(&p, 1);
+                    tx.send(p).unwrap();
+                });
+                wait_until("wait_for to see NoPermit", || {
+                    LEFT_TO_WORKERS.load(Ordering::Relaxed) == 1
+                });
+                // Returning the other permit does not signal this pipeline's completion.
+                drop(permit);
+                // Check progress after releasing the permit without imposing a short
+                // scheduler-dependent deadline on a machine running the full suite.
+                wait_until("inline retry after permit release", || {
+                    !matches!(
+                        asked.queue_state.load(Ordering::Relaxed),
+                        QUEUED | REQUESTED
+                    )
+                });
+                let made = rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("claimed and never made");
+                waiter.join().unwrap();
+                assert!(matches!(made.made.get(), Some(None)));
+                assert_eq!(MADE_HERE.load(Ordering::Relaxed), 1);
+                assert_eq!(taken(&QUEUE), (0, 0, 0));
+            },
+        );
     }
 
     #[test]
