@@ -1876,7 +1876,7 @@ struct Ready {
 
 impl Queue {
     /// The uploads the drain of submission `number` has still to read.
-    fn unread(&self, number: u64) -> Vec<Arc<Late>> {
+    fn unread(&self, number: u64) -> smallvec::SmallVec<[Arc<Late>; 8]> {
         self.pending.iter().filter(|p| p.late.unread(number)).map(|p| p.late.clone()).collect()
     }
 
@@ -5342,7 +5342,7 @@ pub(crate) fn take(number: u64) -> Option<Drained> {
     }
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
-    let mut used_arenas: Vec<(usize, Option<crate::staging::Pin>)> = Vec::new();
+    let mut used_arenas: smallvec::SmallVec<[(usize, Option<crate::staging::Pin>); 8]> = smallvec::SmallVec::new();
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
     for p in pending {
@@ -7251,6 +7251,21 @@ mod tests {
         };
         assert_eq!(addresses(&pending), [0x2000]);
         assert!(later.is_empty() && q.pending.is_empty());
+    }
+
+    /// A worker-sized unread snapshot stays in its inline storage.
+    #[test]
+    fn unread_snapshot_keeps_worker_batch_inline() {
+        let mut q = Queue::default();
+        for index in 0..super::LATE_MAX_WORKERS {
+            q.pending.push(Pending {
+                late: upload(0x3000 + index as u64 * 0x1000, false, Bytes::Waiting),
+                frame: 0,
+            });
+        }
+        let unread = q.unread(5);
+        assert_eq!(unread.len(), super::LATE_MAX_WORKERS);
+        assert!(!unread.spilled());
     }
 
     /// The slots that wait with an upload are those whose own record views the
