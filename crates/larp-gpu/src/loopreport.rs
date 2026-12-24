@@ -67,6 +67,18 @@ pub(crate) fn show(heap: &crate::descriptor::host::HostHeap, first_dynamic: u32)
 /// found each.
 static FOUND: Mutex<BTreeMap<(u64, u32), u64>> = Mutex::new(BTreeMap::new());
 
+fn program_count(found: &BTreeMap<(u64, u32), u64>) -> usize {
+    let mut programs = 0;
+    let mut previous = None;
+    for &(hash, _) in found.keys() {
+        if previous != Some(hash) {
+            programs += 1;
+            previous = Some(hash);
+        }
+    }
+    programs
+}
+
 /// Says the loops stopped by the limit since the last report.
 pub(crate) fn report() {
     let Some(Some(made)) = MADE.get() else { return };
@@ -101,7 +113,7 @@ pub(crate) fn report() {
             again += 1;
         }
     }
-    let programs = found.keys().map(|k| k.0).collect::<std::collections::BTreeSet<_>>().len();
+    let programs = program_count(&found);
     tracing::debug!(
         loops = found.len(),
         programs,
@@ -110,4 +122,21 @@ pub(crate) fn report() {
         "  loop report: loops stopped by the iteration limit since the start, their programs, those found again \
          since the last report, entries read in the middle of a store"
     );
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::program_count;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn program_count_counts_unique_hashes_from_sorted_keys() {
+        let mut found = BTreeMap::new();
+        for key in [(3, 4), (1, 9), (3, 2), (2, 0), (1, 1)] {
+            found.insert(key, 1);
+        }
+        assert_eq!(program_count(&found), 3);
+        assert_eq!(program_count(&BTreeMap::new()), 0);
+    }
 }
