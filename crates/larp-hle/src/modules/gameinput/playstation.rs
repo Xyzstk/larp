@@ -957,6 +957,58 @@ pub(super) fn rumble_report(
     rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None)
 }
 
+/// Whether the DualSense takes the enhanced motor report flags, and the
+/// firmware version its feature report 0x20 gave (`None` when it gave none).
+/// The mode is used from version 0x0224 (2.24) up, `0xFFFF` excluded. With no
+/// firmware report it is used over Bluetooth only; over USB, and for a
+/// version of 0, the pad keeps the default flags (more cautious than SDL,
+/// which takes both as new firmware).
+fn supports_enhanced_rumble(
+    kind: Sony,
+    bluetooth: bool,
+    output_len: usize,
+    buffer: &mut [u8],
+    read: impl FnOnce(u8, &mut [u8]) -> bool,
+) -> (bool, Option<u16>) {
+    if kind != Sony::DualSense || output_len < 48 || buffer.len() < 46 {
+        return (false, None);
+    }
+    if !read(0x20, buffer) || buffer[0] != 0x20 {
+        return (bluetooth, None);
+    }
+    let version = u16::from_le_bytes([buffer[44], buffer[45]]);
+    ((0x0224..u16::MAX).contains(&version), Some(version))
+}
+
+/// Select enhanced rumble while motors are active. Over USB, idle and
+/// release reports keep their default flags, since those reports share the
+/// wired PadHaptics actuator-audio path (as a v1.3.1 diagnostics build that
+/// gave working HD haptics did). Bluetooth clears the enhanced selection when
+/// idle and needs its CRC updated. False, and the report unchanged, for a
+/// report that is not a DualSense output report of its transport.
+fn apply_enhanced_rumble(report: &mut [u8], bluetooth: bool) -> bool {
+    let common = match (report.first().copied(), bluetooth) {
+        (Some(0x02), false) => 1,
+        (Some(0x31), true) => 3,
+        _ => return false,
+    };
+    if report.len() < if bluetooth { 78 } else { 48 } {
+        return false;
+    }
+    let active = report[common + 2] != 0 || report[common + 3] != 0;
+    if active {
+        report[common] = (report[common] & !0x01) | 0x02;
+        report[common + 38] |= 0x04;
+    } else if bluetooth {
+        report[common] &= !0x03;
+    }
+    if bluetooth {
+        let crc = crc32(&[&[0xA2], &report[..74]]);
+        report[74..78].copy_from_slice(&crc.to_le_bytes());
+    }
+    true
+}
+
 pub(super) fn rumble_report_with_lightbar(
     pad: Sony,
     bluetooth: bool,
@@ -1064,6 +1116,7 @@ const RESEND_MOST: std::time::Duration = std::time::Duration::from_secs(5);
 struct Output {
     pad: Sony,
     bluetooth: bool,
+    enhanced: bool,
     /// The device's output report length.
     length: usize,
     /// The speeds, effects and light bar of the last report that went out. A
@@ -1087,10 +1140,11 @@ impl Output {
     /// were set, so the next report releases both triggers.
     const UNKNOWN: Triggers = Triggers { left: [0xFF; 11], right: [0xFF; 11] };
 
-    fn new(pad: Sony, bluetooth: bool, length: usize) -> Self {
+    fn new(pad: Sony, bluetooth: bool, length: usize, enhanced: bool) -> Self {
         Output {
             pad,
             bluetooth,
+            enhanced,
             length,
             speeds: (0, 0),
             triggers: Self::UNKNOWN,
@@ -1128,7 +1182,7 @@ impl Output {
             _ => {}
         }
         let sent = if self.again.is_some() { Self::UNKNOWN } else { self.triggers };
-        let report = rumble_report_with_lightbar(
+        let mut report = rumble_report_with_lightbar(
             self.pad,
             self.bluetooth,
             self.length,
@@ -1137,6 +1191,9 @@ impl Output {
             resolve_trigger_transition(sent, triggers),
             lightbar,
         );
+        if self.enhanced {
+            apply_enhanced_rumble(&mut report, self.bluetooth);
+        }
         let out = write(&report);
         if out {
             (self.speeds, self.triggers, self.lightbar) = wanted;
@@ -1150,6 +1207,17 @@ impl Output {
         }
         Some(out)
     }
+}
+
+/// [`release_report`] as it goes out: with the enhanced-rumble selection
+/// ([`apply_enhanced_rumble`]) on a pad that takes it, so a Bluetooth pad gets
+/// the same flags at exit as for any other stop.
+pub(super) fn exit_report(pad: Sony, bluetooth: bool, length: usize, reset_lightbar: bool, enhanced: bool) -> Vec<u8> {
+    let mut report = release_report(pad, bluetooth, length, reset_lightbar);
+    if enhanced {
+        apply_enhanced_rumble(&mut report, bluetooth);
+    }
+    report
 }
 
 /// Builds the shutdown output report sent when the game exits: stops both
@@ -1316,10 +1384,9 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar, mac,
-        parse, raw_clicks, release_report, rumble_report_with_lightbar,
-        serial_mac, sync_active_hooks, triggers,
+        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, apply_split_click,
+        clear_effects, dongle_empty, enabled, full_press_short_of_end, lightbar, mac,
+        parse, raw_clicks, serial_mac, sync_active_hooks, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1915,12 +1982,26 @@ mod host {
             )
         };
         // What the pad was sent, and the speeds the title wants.
-        let mut sent = super::Output::new(kind, bluetooth, reports.output);
         let mut wanted = (0, 0);
         let mut write_failed = false;
+        let enhanced_rumble = !RELEASING.load(Ordering::Acquire) && {
+            let (on, firmware) = super::supports_enhanced_rumble(
+                kind,
+                bluetooth,
+                reports.output,
+                &mut reports.feature,
+                |id, data| feature(handle, id, data),
+            );
+            if kind == Sony::DualSense {
+                let firmware = firmware.map_or_else(|| "no firmware report".to_owned(), |v| format!("{v:#06x}"));
+                tracing::info!(pad = kind.name(), bluetooth, %firmware, enhanced = on, "DualSense rumble mode");
+            }
+            on
+        };
+        let mut sent = super::Output::new(kind, bluetooth, reports.output, enhanced_rumble);
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
-        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
+        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output, enhanced_rumble);
         let why = 'pad: loop {
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
@@ -2070,8 +2151,13 @@ mod host {
                 pad.releasing = true;
             }
             if reports.output > 0 && !wrote.is_null() {
-                let report =
-                    release_report(kind, bluetooth, reports.output, sent.lit);
+                let report = super::exit_report(
+                    kind,
+                    bluetooth,
+                    reports.output,
+                    sent.lit,
+                    enhanced_rumble,
+                );
                 let _ = write(handle, wrote, &report);
             }
         }
@@ -2083,7 +2169,7 @@ mod host {
         );
         // Release adaptive triggers before closing the HID handle so resistance
         // does not stick until the pad is power-cycled (#1285).
-        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
+        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output, enhanced_rumble);
         on_pad_disconnected(id);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
@@ -2104,15 +2190,13 @@ mod host {
         kind: Sony,
         bluetooth: bool,
         output_len: usize,
+        enhanced_rumble: bool,
     ) {
         if kind != Sony::DualSense || output_len == 0 || wrote.is_null() {
             return;
         }
-        let off = Triggers {
-            left: effect_off(),
-            right: effect_off(),
-        };
-        let report = rumble_report_with_lightbar(kind, bluetooth, output_len, 0, 0, off, None);
+        // The exit report without the light-bar reset: both triggers off, the motors stopped.
+        let report = super::exit_report(kind, bluetooth, output_len, false, enhanced_rumble);
         if !write(handle, wrote, &report) {
             tracing::debug!(
                 pad = kind.name(),
@@ -2558,6 +2642,113 @@ mod tests {
     #[test]
     fn the_crc_is_ieee_crc_32() {
         assert_eq!(crc32(&[b"1234", b"56789"]), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn enhanced_rumble_sets_the_mode_while_the_motors_run() {
+        // USB: the control section starts at byte 1; idle reports keep their flags.
+        let mut r = rumble_report(Sony::DualSense, false, 48, 0xFF00, 0x8000, Triggers::default());
+        assert!(apply_enhanced_rumble(&mut r, false));
+        assert_eq!(r[1], 0x02);
+        assert_eq!(r[1 + 38] & 0x04, 0x04);
+        let idle = rumble_report(Sony::DualSense, false, 48, 0, 0, Triggers::default());
+        let mut r = idle.clone();
+        assert!(apply_enhanced_rumble(&mut r, false));
+        assert_eq!(r, idle);
+        // Bluetooth: at byte 3, cleared when idle, the CRC redone either way.
+        for (low, flags) in [(0xFFFF, 0x02), (0, 0x00)] {
+            let mut r = rumble_report(Sony::DualSense, true, 547, low, 0, Triggers::default());
+            assert!(apply_enhanced_rumble(&mut r, true));
+            assert_eq!(r[3] & 0x03, flags);
+            assert_eq!(r[3 + 38] & 0x04, if low > 0 { 0x04 } else { 0 });
+            let crc = crc32(&[&[0xA2], &r[..74]]);
+            assert_eq!(&r[74..78], &crc.to_le_bytes());
+        }
+        // The trigger bits in the first flag byte and the light-bar bit in the
+        // third stay as they were.
+        let triggers = Triggers {
+            right: [0x06, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            left: [0x03, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+        };
+        for (bt, len, common) in [(false, 48, 1), (true, 547, 3)] {
+            let before = rumble_report_with_lightbar(Sony::DualSense, bt, len, 0xFFFF, 0, triggers, Some([1, 2, 3]));
+            let mut r = before.clone();
+            assert!(apply_enhanced_rumble(&mut r, bt));
+            assert_eq!(r[common] & 0x0C, before[common] & 0x0C);
+            assert_eq!(r[common] & 0x03, 0x02);
+            assert_eq!(r[common + 38], before[common + 38] | 0x04);
+            assert_eq!(before[common + 38] & 0x02, 0x02);
+        }
+        // Not a DualSense report of that transport: left alone.
+        for (pad, report_bt, len, as_bt) in [
+            (Sony::DualShock4, false, 32, false),
+            (Sony::DualShock4, true, 547, true),
+            (Sony::DualSense, false, 48, true),
+        ] {
+            let before = rumble_report(pad, report_bt, len, 0xFFFF, 0, Triggers::default());
+            let mut r = before.clone();
+            assert!(!apply_enhanced_rumble(&mut r, as_bt));
+            assert_eq!(r, before);
+        }
+    }
+
+    /// The exit report, with and without the light-bar reset (the adaptive-trigger
+    /// release sends it without), carries the enhanced-rumble selection on a pad that
+    /// takes it: over Bluetooth both motor-selection bits clear, as for any stop, with
+    /// the CRC redone; over USB the default flags stay. The payload is the release
+    /// contract's either way: both triggers `effect_off`, the motors at zero, the light
+    /// bar untouched unless reset. Without enhanced rumble it is the plain report.
+    #[test]
+    fn exit_and_trigger_release_reports_stop_in_the_enhanced_mode() {
+        for (bt, len, common) in [(false, 48, 1usize), (true, 547, 3usize)] {
+            for reset in [true, false] {
+                let what = if reset { "exit" } else { "trigger release" };
+                let enhanced = exit_report(Sony::DualSense, bt, len, reset, true);
+                let plain = release_report(Sony::DualSense, bt, len, reset);
+                assert_eq!(exit_report(Sony::DualSense, bt, len, reset, false), plain, "{what}, bluetooth {bt}");
+                let mut expected = plain.clone();
+                assert!(apply_enhanced_rumble(&mut expected, bt), "{what}");
+                assert_eq!(enhanced, expected, "{what}, bluetooth {bt}");
+                // The payload itself.
+                let motors = common + 2;
+                assert_eq!((enhanced[motors], enhanced[motors + 1]), (0, 0), "{what}: motors off");
+                assert_eq!(&enhanced[common + 10..common + 21], &effect_off(), "{what}: R2 off");
+                assert_eq!(&enhanced[common + 21..common + 32], &effect_off(), "{what}: L2 off");
+                assert_eq!(enhanced[common] & 0x0C, 0x0C, "{what}: both trigger sections selected");
+                assert_eq!(enhanced[common + 1] & 0x04, if reset { 0x04 } else { 0 }, "{what}: light bar");
+                // The selection.
+                assert_eq!(enhanced[common] & 0x03, if bt { 0 } else { 0x03 }, "{what}, bluetooth {bt}");
+                if bt {
+                    assert_ne!(enhanced, plain, "{what}: the Bluetooth stop carries the enhanced flags");
+                    let crc = crc32(&[&[0xA2], &enhanced[..74]]);
+                    assert_eq!(&enhanced[74..78], &crc.to_le_bytes(), "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enhanced_rumble_needs_firmware_2_24_or_a_silent_bluetooth_pad() {
+        let firmware = |version: u16| {
+            move |id: u8, data: &mut [u8]| {
+                data[0] = id;
+                data[44..46].copy_from_slice(&version.to_le_bytes());
+                true
+            }
+        };
+        let mut buffer = vec![0; 64];
+        assert!(!supports_enhanced_rumble(Sony::DualShock4, false, 48, &mut buffer, firmware(0x0300)).0);
+        assert!(!supports_enhanced_rumble(Sony::DualSense, false, 48, &mut buffer, firmware(0x0223)).0);
+        assert!(supports_enhanced_rumble(Sony::DualSense, false, 48, &mut buffer, firmware(0x0224)).0);
+        assert!(!supports_enhanced_rumble(Sony::DualSense, false, 48, &mut buffer, firmware(0xFFFF)).0);
+        // No firmware report: Bluetooth assumes it, USB does not.
+        assert!(supports_enhanced_rumble(Sony::DualSense, true, 547, &mut buffer, |_, _| false).0);
+        assert!(!supports_enhanced_rumble(Sony::DualSense, false, 48, &mut buffer, |_, _| false).0);
+        assert!(!supports_enhanced_rumble(Sony::DualSense, false, 48, &mut [0; 8], firmware(0x0300)).0);
+        // A Bluetooth pad that does give a report is held to it.
+        assert_eq!(supports_enhanced_rumble(Sony::DualSense, true, 547, &mut buffer, firmware(0x0223)), (false, Some(0x0223)));
+        assert_eq!(supports_enhanced_rumble(Sony::DualSense, true, 547, &mut buffer, firmware(0x0224)), (true, Some(0x0224)));
+        assert_eq!(supports_enhanced_rumble(Sony::DualSense, true, 547, &mut buffer, |_, _| false), (true, None));
     }
 
     #[test]
@@ -3088,7 +3279,7 @@ mod tests {
     /// and one [`Output::sync`] with no light bar: what it returned, and the
     /// report it wrote.
     fn settled(pad: Sony, bluetooth: bool, length: usize, at: std::time::Instant) -> Output {
-        let mut out = Output::new(pad, bluetooth, length);
+        let mut out = Output::new(pad, bluetooth, length, false);
         assert_eq!(synced(&mut out, (0, 0), Triggers::default(), at, true).0, Some(true));
         assert_eq!(synced(&mut out, (0, 0), Triggers::default(), at, true), (None, None));
         out
@@ -3156,6 +3347,36 @@ mod tests {
         }
         assert_eq!(sync(&mut out, (512, 0)), Some(false));
         assert_eq!(sync(&mut out, (0, 0)), Some(false), "a stop does not rest");
+    }
+
+    /// The retry state and enhanced encoding are composed at the actual writer boundary.
+    #[test]
+    fn enhanced_output_retries_the_stop_and_keeps_its_packet_contract() {
+        let t0 = std::time::Instant::now();
+        let idle = Triggers::default();
+        for (bt, len, common) in [(false, 48, 1usize), (true, 547, 3usize)] {
+            let mut out = Output::new(Sony::DualSense, bt, len, true);
+            assert_eq!(synced(&mut out, (0, 0), idle, t0, true).0, Some(true));
+            let (went, active) = synced(&mut out, (512, 0), idle, t0, false);
+            assert_eq!(went, Some(false));
+            let active = active.unwrap();
+            assert_eq!(active[common] & 3, 2);
+            assert_eq!(active[common + 38] & 4, 4);
+            // The failed write may have reached the pad. A stop is sent immediately.
+            let (went, stopped) = synced(&mut out, (0, 0), idle, t0, false);
+            assert_eq!(went, Some(false));
+            let stopped = stopped.unwrap();
+            assert_eq!(&stopped[common + 2..common + 4], &[0, 0]);
+            assert_eq!(stopped[common] & 3, if bt { 0 } else { 3 });
+            assert_eq!(stopped[common + 38] & 4, 0);
+            if bt {
+                let crc = crc32(&[&[0xA2], &stopped[..74]]);
+                assert_eq!(&stopped[74..78], &crc.to_le_bytes());
+            }
+            assert_eq!(synced(&mut out, (0, 0), idle, t0 + RESEND_AFTER, true).0, None);
+            assert_eq!(synced(&mut out, (0, 0), idle, t0 + RESEND_AFTER * 2, true), (Some(true), Some(stopped)));
+            assert_eq!(synced(&mut out, (0, 0), idle, t0 + RESEND_MOST, true), (None, None));
+        }
     }
 
     /// The stop goes out whatever became of the start: a start that did not
