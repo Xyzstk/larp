@@ -1119,6 +1119,93 @@ fn translate_built_hashed(
     native: &NativeProgram,
     p: &ir::Program,
 ) -> Result<HostShader, ShaderError> {
+    if native.stage == HwStage::Ps && lod_dither().leaves_out(hash) {
+        return structure::without_dither_kills(|| translate_kills_hashed(c, hash, native, p));
+    }
+    translate_kills_hashed(c, hash, native, p)
+}
+
+/// The pixel programs of the title that discard by a dither pattern alone to fade between two
+/// levels of detail, named by the forks that replaced them on RX 7000 cards (DominickDuh's
+/// list in Bogdy's fork, nolan-k's): foliage, props and buildings.
+const LOD_DITHER: [u64; 13] = [
+    0x04c0_3f1f_bca6_e95a,
+    0x1b76_a385_9a22_8436,
+    0x2631_9e68_357c_ef57,
+    0x271a_87c5_4ac6_48a5,
+    0x3562_5827_a266_650a,
+    0x6590_393e_d93f_f071,
+    0x7941_98ca_2f7c_9b67,
+    0x8906_9e13_1eab_ee03,
+    0xa565_0efa_ef27_41c6,
+    0xb564_0b10_7548_3a54,
+    0xb8df_1385_9358_8098,
+    0xd5bd_4e47_430e_3b15,
+    0xef11_1e39_488b_7561,
+];
+
+/// `LARP_LOD_DITHER`: which pixel programs keep the pixels a dithered fade between two levels
+/// of detail would discard ([`structure::without_dither_kills`]). The objects then change over
+/// at once instead of dissolving. On RX 7000 cards under Windows the driver hangs in pixel
+/// programs that discard, after minutes to hours, and these are the ones the removal reports
+/// name most.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LodDither {
+    /// Unset or an on word: the title's fade.
+    Kept,
+    /// An off word: left out of [`LOD_DITHER`].
+    Known,
+    /// `all`: left out of every program that has it.
+    All,
+    /// Left out of the programs of these hashes, in order.
+    Named(Vec<u64>),
+}
+
+impl LodDither {
+    fn read(value: Option<&str>) -> Self {
+        let v = value.map(str::trim).unwrap_or_default();
+        if v.eq_ignore_ascii_case("all") {
+            return LodDither::All;
+        }
+        if v.is_empty() || larp_core::switch::on_off(v) == Some(true) {
+            return LodDither::Kept;
+        }
+        match read_no_live_quads(Some(v)) {
+            (NoLiveQuads::None, _) => LodDither::Known,
+            (NoLiveQuads::All, _) => LodDither::All,
+            (NoLiveQuads::Named(named), _) => LodDither::Named(named),
+            _ => LodDither::Kept,
+        }
+    }
+
+    fn leaves_out(&self, hash: u64) -> bool {
+        match self {
+            LodDither::Kept => false,
+            LodDither::Known => LOD_DITHER.binary_search(&hash).is_ok(),
+            LodDither::All => true,
+            LodDither::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+}
+
+fn lod_dither() -> &'static LodDither {
+    static ASKED: std::sync::OnceLock<LodDither> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| LodDither::read(std::env::var("LARP_LOD_DITHER").ok().as_deref()))
+}
+
+/// The tests of a fade's dither pattern left out of the program translated last on this thread
+/// (`LARP_LOD_DITHER`), for the log; taken once.
+pub fn lod_dither_left_out() -> u32 {
+    structure::dither_tests_left_out()
+}
+
+/// [`translate_built_hashed`] with its fades as [`lod_dither`] has them.
+fn translate_kills_hashed(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
@@ -2704,6 +2791,34 @@ mod windows_amd_default_tests {
         assert!(!windows_switch_for(None, true));
         assert!(!super::live_quads_host_for(true, false, true));
         assert!(!super::lower::heap_first_lane_default(true, true, None));
+    }
+}
+
+#[cfg(test)]
+mod lod_dither_tests {
+    use super::{LOD_DITHER, LodDither};
+
+    #[test]
+    fn the_fade_stays_unless_it_is_turned_off() {
+        let known = LOD_DITHER[3];
+        for kept in [None, Some(""), Some(" 1 "), Some("on"), Some("sometimes"), Some("271a87c5")] {
+            let read = LodDither::read(kept);
+            assert_eq!(read, LodDither::Kept, "{kept:?}");
+            assert!(!read.leaves_out(known));
+        }
+        for off in ["0", "off", " False "] {
+            let read = LodDither::read(Some(off));
+            assert!(LOD_DITHER.iter().all(|&h| read.leaves_out(h)), "{off:?}");
+            assert!(!read.leaves_out(1));
+        }
+        assert!(LodDither::read(Some("ALL")).leaves_out(1));
+        let named = LodDither::read(Some("0x271a87c54ac648a5, 0000000000000001"));
+        assert!(named.leaves_out(1) && named.leaves_out(known) && !named.leaves_out(LOD_DITHER[0]));
+    }
+
+    #[test]
+    fn the_known_programs_are_in_order_for_the_search() {
+        assert!(LOD_DITHER.is_sorted());
     }
 }
 

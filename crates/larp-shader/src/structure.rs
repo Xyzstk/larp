@@ -1228,6 +1228,103 @@ pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
     crate::scope::with_cell(&LIVE_QUADS, false, f)
 }
 
+thread_local! {
+    /// On inside [`without_dither_kills`].
+    static KEEP_DITHERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The tests the last [`structure`] of a program in there left out ([`dither_tests_left_out`]).
+    static LEFT_OUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `f` with the pixels a fade's dither pattern would discard kept: the tests of the pattern
+/// ([`dither_tests`]) are taken to come out the way that kills no lane.
+pub fn without_dither_kills<T>(f: impl FnOnce() -> T) -> T {
+    LEFT_OUT.set(0);
+    crate::scope::with_cell(&KEEP_DITHERED, true, f)
+}
+
+/// How many tests of a dither pattern the last translation in [`without_dither_kills`] on this
+/// thread left out; taken once.
+pub fn dither_tests_left_out() -> u32 {
+    LEFT_OUT.take()
+}
+
+/// 52.9829189, by which interleaved gradient noise (`fract(52.98 * fract(dot(pixel, k)))`, the
+/// usual screen-space dither pattern) is scaled before its last `fract`.
+const NOISE_SCALE: u32 = 0x4253_EE82;
+
+/// The compare results of `program` (their low dwords) that test interleaved gradient noise
+/// against something other than a texture: what a fade between two levels of detail discards
+/// by. A test with a sampled value in it is a cutout and not among them.
+fn dither_tests(program: &Program) -> HashSet<Value> {
+    let defs: Map<Value, &Inst> = program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .flat_map(|i| i.writes.iter().map(move |w| (w.1, i)))
+        .collect();
+    let literal = |inst: &Inst| match &inst.fields {
+        Fields::Valu(v) => v.src.iter().any(|s| *s == Operand::Literal(NOISE_SCALE)),
+        Fields::Sop { src, .. } => src.iter().any(|s| *s == Operand::Literal(NOISE_SCALE)),
+        _ => false,
+    };
+    // Multiplied by the scale, as a literal or from a register that holds it.
+    let scaled = |inst: &Inst| {
+        literal(inst)
+            || inst.reads.iter().filter_map(|r| defs.get(&r.1)).any(|d| d.name().contains("_mov_b32") && literal(d))
+    };
+    let noise = |v: Value| -> bool {
+        // (value, the steps of arithmetic between it and the compare)
+        let mut open = vec![(v, 0)];
+        while let Some((v, steps)) = open.pop() {
+            let Some(&inst) = defs.get(&v) else { continue };
+            let name = inst.name();
+            if name == "v_fract_f32" {
+                if inst.reads.iter().filter_map(|r| defs.get(&r.1)).any(|d| scaled(d)) {
+                    return true;
+                }
+            } else if steps < 2
+                && ["v_add_f", "v_sub_f", "v_subrev_f", "v_mul_f", "v_mad_f", "v_fma_f", "v_mac_f", "v_fmac_f",
+                    "v_cvt_f16_f32", "v_mov_b32"].iter().any(|p| name.starts_with(p))
+            {
+                open.extend(inst.reads.iter().map(|r| (r.1, steps + 1)));
+            }
+        }
+        false
+    };
+    let sampled = |inst: &Inst| -> bool {
+        let mut seen = HashSet::new();
+        let mut open: Vec<Value> = inst.reads.iter().map(|r| r.1).collect();
+        while let Some(v) = open.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            match defs.get(&v) {
+                Some(d) if matches!(d.fields, Fields::Image { .. }) => return true,
+                Some(d) if matches!(d.fields, Fields::Valu(_)) => {
+                    let lanes = |r: &&(Reg, Value)| !matches!(r.0, Reg::S(EXEC) | Reg::S(127));
+                    open.extend(d.reads.iter().filter(lanes).map(|r| r.1));
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| {
+            let name = i.name();
+            name.starts_with("v_cmp")
+                && !name.contains("_class_")
+                && (name.ends_with("_f32") || name.ends_with("_f16"))
+                && i.reads.iter().any(|r| noise(r.1))
+                && !sampled(i)
+        })
+        .filter_map(|i| i.writes.iter().find(|w| matches!(w.0, Reg::S(_))).map(|w| w.1))
+        .collect()
+}
+
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_wide(program, &HashSet::new())
@@ -1258,6 +1355,17 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
             return Err(TOO_LARGE);
         }
         if wrong.is_empty() && new_derived.is_empty() {
+            if !l.dithers.is_empty() && l.kept.is_empty() {
+                l.kept = l.dithers_kept(&execs, &cond);
+                LEFT_OUT.set(l.kept.len() as u32);
+                if !l.kept.is_empty() {
+                    // Once more from the start, with those tests decided.
+                    l.unresolved.clear();
+                    l.derived_phis.clear();
+                    l.reset();
+                    continue;
+                }
+            }
             return l.finish(&execs, &cond);
         }
         l.unresolved.extend(wrong);
@@ -1324,6 +1432,10 @@ struct Lanes<'a> {
     quad_sources: HashSet<Value>,
     /// For branches: SCC of a kill ([`Atom::QuadLive`]), in place of [`Self::scc_lane`]'s.
     scc_quad: Map<Value, Bool>,
+    /// [`dither_tests`] inside [`without_dither_kills`], none elsewhere.
+    dithers: HashSet<Value>,
+    /// Of those, what each is taken to come out as in every lane ([`Self::dithers_kept`]).
+    kept: Map<Value, bool>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -1408,6 +1520,8 @@ impl<'a> Lanes<'a> {
             left: vec![None; blocks.len()],
             quad_sources: if LIVE_QUADS.get() { live_quad_sources(p) } else { HashSet::new() },
             scc_quad: Map::default(),
+            dithers: if KEEP_DITHERED.get() { dither_tests(p) } else { HashSet::new() },
+            kept: Map::default(),
         })
     }
 
@@ -2134,6 +2248,8 @@ impl<'a> Lanes<'a> {
                         if let (Some((k, d)), None) = (r.dst, r.exec)
                             && d == m
                             && self.quad_sources.contains(&k.0)
+                            // (nothing killed: its only test was left out)
+                            && (m != Bool::TRUE || self.kept.is_empty())
                         {
                             let born = self.born(k.0);
                             let q = self.b.atom(Atom::QuadLive(k.0), born);
@@ -2185,8 +2301,14 @@ impl<'a> Lanes<'a> {
             Fields::Valu(v) => {
                 let exec = self.exec(inst);
                 let lane = |l: &mut Self, k: Key| {
-                    let born = l.born(k.0);
-                    let a = l.b.atom(Atom::Lane(k.0), born);
+                    let a = match l.kept.get(&k.0) {
+                        Some(true) => Bool::TRUE,
+                        Some(false) => Bool::FALSE,
+                        None => {
+                            let born = l.born(k.0);
+                            l.b.atom(Atom::Lane(k.0), born)
+                        }
+                    };
                     let m = l.b.and(exec, a);
                     l.masks.insert(k, m);
                     l.active.insert(k.0);
@@ -2228,6 +2350,41 @@ impl<'a> Lanes<'a> {
             }
             _ => {}
         }
+    }
+
+    /// The tests of [`Self::dithers`] that do nothing but discard, with the result that does
+    /// not: with the other one no lane reaches a last export. So every lane the title exports
+    /// had the result taken here, and its pixel stays what it was; only the discarded ones are
+    /// added. A test that also chooses between two exports, or between two values of a lane
+    /// exported either way, is left as it is.
+    fn dithers_kept(&mut self, execs: &[Vec<Option<Bool>>], cond: &[Bool]) -> Map<Value, bool> {
+        let p = self.p;
+        let mut exported = Bool::FALSE;
+        for (n, block) in p.blocks.iter().enumerate() {
+            for (inst, exec) in block.insts.iter().zip(&execs[n]) {
+                if let Fields::Exp { done: true, .. } = inst.fields {
+                    let here = self.b.and(cond[n], exec.unwrap_or(Bool::TRUE));
+                    exported = self.b.or(exported, here);
+                }
+            }
+        }
+        let mut kept = Map::default();
+        for atom in self.b.support(exported) {
+            let Atom::Lane(v) = atom else { continue };
+            if !self.dithers.contains(&v) {
+                continue;
+            }
+            let born = self.born(v);
+            let set = self.b.atom(atom, born);
+            let clear = self.b.not(set);
+            let (with, without) = (self.b.given(exported, set), self.b.given(exported, clear));
+            if without == Bool::FALSE {
+                kept.insert(v, true);
+            } else if with == Bool::FALSE {
+                kept.insert(v, false);
+            }
+        }
+        kept
     }
 
     /// The per-lane condition under which a block's closing branch is taken.
@@ -2692,6 +2849,131 @@ mod tests {
             pool.push(r);
             check(&mut b, r, x);
         }
+    }
+
+    const fn sop2(op: u32, dst: u32, a: u32, b: u32) -> u32 {
+        0x8000_0000 | op << 23 | dst << 16 | b << 8 | a
+    }
+    const fn sop1(op: u32, dst: u32, a: u32) -> u32 {
+        0xBE80_0000 | dst << 16 | op << 8 | a
+    }
+    const VCC_LO: u32 = 106;
+    const EXEC_LO: u32 = 126;
+    const S_AND: u32 = 0x0E;
+    const S_ANDN2: u32 = 0x14;
+    /// v0 = fract(52.9829189 * v0): the end of interleaved gradient noise.
+    const NOISE: [u32; 3] = [0x08 << 25 | 255, super::NOISE_SCALE, 0x7E00_0000 | 0x20 << 9 | 256];
+
+    /// `v_cmp_<op>_f32 vcc_lo, v<a>, v<b>`.
+    const fn compare(op: u32, a: u32, b: u32) -> u32 {
+        0x7C00_0000 | op << 17 | b << 9 | (256 + a)
+    }
+
+    /// A pixel program that computes the noise in v0, kills the lanes each of `kills` (a
+    /// compare and what the live mask in s0 makes of it) says, and exports the rest.
+    fn killing(before: &[u32], kills: &[(u32, u32)]) -> Program {
+        let mut words = before.to_vec();
+        words.extend(NOISE);
+        words.push(sop1(0x03, 0, EXEC_LO));
+        for (n, &(compare, op)) in kills.iter().enumerate() {
+            // compare; s0 = s0 op vcc; leave if no lane is live; exec = wqm(s0)
+            let after = (kills.len() - n - 1) as u32 * 4 + 5;
+            words.extend([compare, sop2(op, 0, 0, VCC_LO), 0xBF84_0000 | after, sop1(0x09, EXEC_LO, 0)]);
+        }
+        // v1 = 1.0; exec &= s0; exp mrt0 v1 done vm; s_endpgm
+        words.extend([0x7E00_0000 | 1 << 17 | 1 << 9 | 242, sop2(S_AND, EXEC_LO, EXEC_LO, 0)]);
+        words.extend([0xF800_180F, 0x0101_0101, 0xBF81_0000]);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::ir::build(&code, false, 8).expect("builds")
+    }
+
+    /// What decides whether a lane leaves early or is exported: the atoms of the branches'
+    /// conditions and of the export's guard.
+    fn decided_by(p: &Program, s: &Structured) -> Vec<Atom> {
+        let mut atoms = Vec::new();
+        for (n, block) in p.blocks.iter().enumerate() {
+            if let LaneExit::Branch { when, .. } = s.exits[n] {
+                atoms.extend(s.bools.support(when));
+            }
+            for (inst, guard) in block.insts.iter().zip(&s.guards[n]) {
+                if let (Fields::Exp { .. }, Some(g)) = (&inst.fields, guard) {
+                    assert_ne!(*g, Bool::FALSE, "nothing would be exported");
+                    atoms.extend(s.bools.support(*g));
+                }
+            }
+        }
+        atoms
+    }
+
+    /// `noise > fade` killed, and the same said in the three other ways a compiler may.
+    #[test]
+    fn a_dithered_fade_kills_no_lane_where_it_is_left_out() {
+        for kill in [
+            (compare(4, 0, 2), S_ANDN2),  // live & !(noise > fade)
+            (compare(3, 0, 2), S_AND),    // live & noise <= fade
+            (compare(1, 2, 0), S_ANDN2),  // live & !(fade < noise)
+            (compare(6, 2, 0), S_AND),    // live & fade >= noise
+        ] {
+            let p = killing(&[], &[kill]);
+            assert!(!decided_by(&p, &structure(&p).unwrap()).is_empty(), "the fade as the title has it");
+            assert_eq!(dither_tests_left_out(), 0);
+            let s = without_dither_kills(|| structure(&p)).unwrap();
+            assert_eq!(decided_by(&p, &s), [], "{kill:x?}");
+            assert_eq!(dither_tests_left_out(), 1);
+            assert_eq!(dither_tests_left_out(), 0, "taken once");
+        }
+    }
+
+    #[test]
+    fn a_cutout_beside_the_fade_still_kills() {
+        // v3 < v4 is killed too.
+        let p = killing(&[], &[(compare(4, 0, 2), S_ANDN2), (compare(1, 3, 4), S_ANDN2)]);
+        let s = without_dither_kills(|| structure(&p)).unwrap();
+        assert_eq!(dither_tests_left_out(), 1);
+        let cutout = p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == "v_cmp_lt_f32");
+        let cutout: Vec<_> = cutout.filter_map(|i| i.write(Reg::S(VCC_LO as u8))).collect();
+        let left = decided_by(&p, &s);
+        assert!(left.contains(&Atom::Lane(cutout[0])), "{left:?}");
+        assert!(left.iter().all(|a| matches!(a, Atom::QuadLive(_)) || *a == Atom::Lane(cutout[0])), "{left:?}");
+    }
+
+    /// Lanes with more noise than the fade are exported from one block (where v3 >= v4, or all
+    /// of them), the others from another: the test chooses the pixel, so it stays.
+    #[test]
+    fn a_dither_that_chooses_between_two_exports_is_no_fade() {
+        let export = [0xF800_180F, 0x0101_0101, 0xBF81_0000];
+        for cut in [None, Some(compare(1, 3, 4))] {
+            let mut words = NOISE.to_vec();
+            // s0 = exec; vcc = noise > fade; exec = s0 & vcc; to the other export if none is left
+            words.extend([sop1(0x03, 0, EXEC_LO), compare(4, 0, 2), sop2(S_AND, 2, 0, VCC_LO)]);
+            words.extend([sop2(S_ANDN2, 3, 0, VCC_LO), sop1(0x03, EXEC_LO, 2)]);
+            let first = cut.map_or(vec![], |c| vec![c, sop2(S_ANDN2, EXEC_LO, EXEC_LO, VCC_LO)]);
+            words.push(0xBF88_0000 | (first.len() + 3) as u32);
+            words.extend(&first);
+            // v1 = 1.0, exported; exec = the other lanes; v1 = 0, exported
+            words.extend([0x7E00_0000 | 1 << 17 | 1 << 9 | 242, export[0], export[1]]);
+            words.extend([sop1(0x03, EXEC_LO, 3), 0x7E00_0000 | 1 << 17 | 1 << 9 | 128]);
+            words.extend(export);
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, false, 8).expect("builds");
+            assert_eq!(dither_tests(&p).len(), 1, "the noise is found");
+            let before = decided_by(&p, &structure(&p).unwrap());
+            assert!(!before.is_empty());
+            let s = without_dither_kills(|| structure(&p)).unwrap();
+            assert_eq!(dither_tests_left_out(), 0, "cut {cut:x?}");
+            assert_eq!(decided_by(&p, &s), before);
+        }
+    }
+
+    #[test]
+    fn a_cutout_dithered_by_a_texture_is_no_fade() {
+        // image_sample v2, v[5:6], s[8:15], s[16:19] dmask:1 dim:2D
+        let sample = [0xF080_0108, 5 | 2 << 8 | 2 << 16 | 4 << 21];
+        let p = killing(&sample, &[(compare(4, 0, 2), S_ANDN2)]);
+        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.fields, Fields::Image { .. })));
+        let s = without_dither_kills(|| structure(&p)).unwrap();
+        assert_eq!(dither_tests_left_out(), 0);
+        assert!(!decided_by(&p, &s).is_empty());
     }
 
     #[test]

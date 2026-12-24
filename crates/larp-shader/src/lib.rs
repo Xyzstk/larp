@@ -185,6 +185,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_JOIN_EDGES",
     "LARP_KILLS_GO_ON",
     "LARP_LAMP_CONTACT_SHADOWS",
+    "LARP_LOD_DITHER",
     "LARP_LOOP_EXIT",
     "LARP_LOOP_FOLD",
     "LARP_LOOP_REPORT",

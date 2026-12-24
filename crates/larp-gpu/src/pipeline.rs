@@ -553,6 +553,14 @@ impl Shader {
                          with their quad"
                     );
                 }
+                let faded = larp_shader::emit::lod_dither_left_out();
+                if faded > 0 {
+                    tracing::info!(
+                        hash = %self.hash,
+                        tests = faded,
+                        "pixel program translated without its dithered fade between levels of detail (LARP_LOD_DITHER)"
+                    );
+                }
                 #[cfg(feature = "diagnostics")]
                 if let Ok(t) = &done {
                     use std::sync::atomic::Ordering::Relaxed;
