@@ -5260,8 +5260,10 @@ impl Wheel {
 
     fn push(&mut self, mut delta: i32) {
         const NOTCH: i32 = 120;
-        // Smooth scrolling can fill a partial notch. A reversal starts a new
-        // press instead of cancelling one the poll has not delivered yet.
+        // A reversal drops stale, undelivered presses but keeps any release gap.
+        if delta != 0 && self.len != 0 && self.presses[0].signum() != delta.signum() {
+            self.len = 0;
+        }
         if let Some(last) = self.presses[..self.len].last_mut()
             && last.signum() == delta.signum()
         {
@@ -6982,36 +6984,38 @@ mod tests {
     }
 
     #[test]
-    fn wheel_reversal_keeps_the_notch_waiting_during_the_release_poll() {
+    fn wheel_reversal_drops_undelivered_presses_but_keeps_the_release_poll() {
         let mut wheel = Wheel::EMPTY;
         wheel.push(240);
         assert_eq!(wheel.poll(), 120);
         wheel.push(-120);
-        assert_eq!([(); 6].map(|_| wheel.poll()), [0, 120, 0, -120, 0, 0]);
+        assert_eq!([(); 4].map(|_| wheel.poll()), [0, -120, 0, 0]);
 
         // Also cover a partial tail: after +180 has delivered +120, its
-        // remaining +60 must not absorb a later -60 during the release gap.
+        // remaining +60 must be dropped when direction reverses.
         let mut partial = Wheel::EMPTY;
         partial.push(180);
         assert_eq!(partial.poll(), 120);
         partial.push(-60);
-        assert_eq!([(); 5].map(|_| partial.poll()), [0, 60, 0, -60, 0]);
+        assert_eq!([(); 4].map(|_| partial.poll()), [0, -60, 0, 0]);
     }
 
     #[test]
     fn smooth_wheel_combines_only_adjacent_deltas_in_the_same_direction() {
         let mut wheel = Wheel::EMPTY;
-        for delta in [30, 90, -60, 30] {
+        for delta in [30, 90] {
             wheel.push(delta);
         }
-        assert_eq!([(); 6].map(|_| wheel.poll()), [120, 0, -60, 0, 30, 0]);
+        assert_eq!([(); 2].map(|_| wheel.poll()), [120, 0]);
+        wheel.push(-60);
+        wheel.push(30);
+        assert_eq!([(); 4].map(|_| wheel.poll()), [30, 0, 0, 0]);
     }
 
     #[test]
     fn wheel_overflow_keeps_the_oldest_bounded_backlog() {
         let mut wheel = Wheel::EMPTY;
         wheel.push(20 * 120);
-        wheel.push(-120);
 
         assert_eq!(wheel.len, 1 + WHEEL_BACKLOG);
         let mut delivered = Vec::new();
@@ -7037,7 +7041,7 @@ mod tests {
         assert_eq!(wheel_press(), 120);
         assert!(wheel_queue().gap);
         wheel_queue().push(-120);
-        assert_eq!(wheel_queue().len, 2);
+        assert_eq!(wheel_queue().len, 1);
 
         discard_motion();
         {
@@ -9122,7 +9126,7 @@ mod tests {
         wheel_queue().push(240);
         assert_eq!(wheel_press(), 120);
         wheel_queue().push(-120);
-        assert_eq!(wheel_queue().len, 2);
+        assert_eq!(wheel_queue().len, 1);
 
         // (e) WM_KILLFOCUS on PRESENTER_HWND releases capture.
         assert!(!larp_gpu::dispatch_presenter_message(
