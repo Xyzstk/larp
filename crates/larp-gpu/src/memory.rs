@@ -199,6 +199,8 @@ struct Memory {
     /// page offsets live only in the GPU-facing directory.
     copy_numbers: Vec<CopyNumber>,
     faults: (ID3D12Resource, *mut u32, u64),
+    /// Reused scratch space for fault pages read at each frame boundary.
+    fault_pages: Vec<u32>,
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
     copies: Vec<Option<Numbered>>,
@@ -503,6 +505,7 @@ impl Memory {
             directory,
             copy_numbers: vec![0; MEMORY_PAGES as usize],
             faults,
+            fault_pages: Vec::new(),
             copies: Vec::new(),
             by_shadow: HashMap::new(),
             free: Vec::new(),
@@ -760,33 +763,26 @@ impl Memory {
     /// The pages shaders found empty since the last frame: each gets its
     /// copy now.
     fn take_faults(&mut self) {
-        let mut pages = Vec::new();
-        for i in 1..MEMORY_FAULTS as usize {
-            // SAFETY: inside the faults' mapping; the GPU may be writing, a
-            // number missed now is written again next frame.
-            let at = unsafe { self.faults.1.add(i) };
-            // SAFETY: as above.
-            let page = unsafe { at.read_volatile() };
-            if page != 0 {
-                pages.push(page);
-                // SAFETY: as above.
-                unsafe { at.write_volatile(0) };
-            }
+        // SAFETY: `faults.1` maps `MEMORY_FAULTS` writable words; the GPU may
+        // write them concurrently, so the helper uses volatile accesses.
+        unsafe { collect_fault_pages(self.faults.1, &mut self.fault_pages) };
+        if self.fault_pages.is_empty() {
+            return;
         }
-        if !pages.is_empty() {
-            // Each is an access that read 0 or was dropped.
-            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
-                tracing::warn!(
-                    pages = pages.len(),
-                    first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
-                    "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
-                );
-            }
+        let mut pages = std::mem::take(&mut self.fault_pages);
+        // Each is an access that read 0 or was dropped.
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
+            tracing::warn!(
+                pages = pages.len(),
+                first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
+                "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
+            );
         }
-        for page in pages {
+        for page in pages.drain(..) {
             let _ = self.map(u64::from(page) * PAGE);
         }
+        self.fault_pages = pages;
     }
 
     /// What a dispatch names: the copy around `address` and the 4 MiB
@@ -794,6 +790,26 @@ impl Memory {
     fn name(&mut self, address: u64) {
         let _ = self.map(address);
         let _ = self.map((address & !(CELL - 1)) + CELL);
+    }
+}
+
+/// Collects nonzero GPU fault notes into reusable scratch storage and clears the slots.
+///
+/// # Safety
+///
+/// `faults` must point to `MEMORY_FAULTS` writable, properly aligned `u32` slots.
+unsafe fn collect_fault_pages(faults: *mut u32, pages: &mut Vec<u32>) {
+    pages.clear();
+    for i in 1..MEMORY_FAULTS as usize {
+        // SAFETY: the caller guarantees the mapped range; volatile reads observe GPU writes.
+        let at = unsafe { faults.add(i) };
+        // SAFETY: as above.
+        let page = unsafe { at.read_volatile() };
+        if page != 0 {
+            pages.push(page);
+            // SAFETY: as above; clear the consumed fault note.
+            unsafe { at.write_volatile(0) };
+        }
     }
 }
 
@@ -1047,6 +1063,114 @@ pub(crate) fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fault_pages_reuse_scratch_capacity_and_clear_slots() {
+        let mut faults = vec![0u32; MEMORY_FAULTS as usize];
+        let mut pages = Vec::new();
+        faults[1] = 7;
+        faults[4] = 11;
+
+        // SAFETY: the test owns a writable array of the required length.
+        unsafe { collect_fault_pages(faults.as_mut_ptr(), &mut pages) };
+        assert_eq!(pages, [7, 11]);
+        assert_eq!(faults[1], 0);
+        assert_eq!(faults[4], 0);
+        let capacity = pages.capacity();
+
+        faults[2] = 13;
+        // SAFETY: same owned array and length.
+        unsafe { collect_fault_pages(faults.as_mut_ptr(), &mut pages) };
+        assert_eq!(pages, [13]);
+        assert_eq!(pages.capacity(), capacity);
+        assert_eq!(faults[2], 0);
+    }
+
+    fn fresh_fault_batches(
+        faults: &mut [u32],
+        active: usize,
+        iterations: usize,
+    ) -> std::time::Duration {
+        use std::hint::black_box;
+        let ptr = faults.as_mut_ptr();
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            faults[1..=active].fill(1);
+            let mut pages = Vec::new();
+            // SAFETY: `faults` owns at least MEMORY_FAULTS writable slots for the full call.
+            unsafe { collect_fault_pages(ptr, &mut pages) };
+            for page in pages {
+                black_box(page);
+            }
+        }
+        start.elapsed()
+    }
+
+    fn reused_fault_batches(
+        faults: &mut [u32],
+        scratch: &mut Vec<u32>,
+        active: usize,
+        iterations: usize,
+    ) -> std::time::Duration {
+        use std::hint::black_box;
+        let ptr = faults.as_mut_ptr();
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            faults[1..=active].fill(1);
+            // SAFETY: `faults` owns at least MEMORY_FAULTS writable slots for the full call.
+            unsafe { collect_fault_pages(ptr, scratch) };
+            if scratch.is_empty() {
+                continue;
+            }
+            let mut pages = std::mem::take(scratch);
+            for page in pages.drain(..) {
+                black_box(page);
+            }
+            *scratch = pages;
+        }
+        start.elapsed()
+    }
+
+    /// Run with `cargo test --release -p larp-gpu --lib fault_page_scratch_reuse_throughput -- --ignored --nocapture`.
+    /// Compares the old fresh-Vec batch with the retained scratch Vec on the same fault scan.
+    #[test]
+    #[ignore = "manual release-mode hot-path benchmark"]
+    fn fault_page_scratch_reuse_throughput() {
+        const ACTIVE: usize = 64;
+        const ITERATIONS: usize = 5_000;
+        let mut faults = vec![0u32; MEMORY_FAULTS as usize];
+        let mut scratch = Vec::new();
+        let mut fresh = Vec::with_capacity(3);
+        let mut reused = Vec::with_capacity(3);
+        for round in 0..3 {
+            if round % 2 == 0 {
+                fresh.push(fresh_fault_batches(&mut faults, ACTIVE, ITERATIONS));
+                reused.push(reused_fault_batches(
+                    &mut faults,
+                    &mut scratch,
+                    ACTIVE,
+                    ITERATIONS,
+                ));
+            } else {
+                reused.push(reused_fault_batches(
+                    &mut faults,
+                    &mut scratch,
+                    ACTIVE,
+                    ITERATIONS,
+                ));
+                fresh.push(fresh_fault_batches(&mut faults, ACTIVE, ITERATIONS));
+            }
+        }
+        fresh.sort();
+        reused.sort();
+        println!(
+            "{ITERATIONS} batches x {ACTIVE} faults: fresh Vec median {:?}; reused Vec median {:?}; retained capacity {}",
+            fresh[1],
+            reused[1],
+            scratch.capacity()
+        );
+        assert!(scratch.capacity() >= ACTIVE);
+    }
 
     #[test]
     fn directory_slots_match_full_scan_across_independent_heaps() {
