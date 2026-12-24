@@ -8,6 +8,7 @@ use crate::ui::app::{Action, App, Page, Pick};
 use crate::ui::theme::{self, Palette};
 use crate::ui::widgets::{self as w, Art};
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, Vec2};
+use std::time::{Duration, Instant};
 
 pub fn home(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
     banner(ui, app, art, p);
@@ -48,6 +49,25 @@ pub fn home(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
 
 /// Where the height of everything under the banner is remembered between frames.
 const BELOW_BANNER: &str = "home-below-banner";
+const PLAYTIME_CACHE: &str = "home-playtime-seconds";
+const PLAYTIME_CACHE_TTL: Duration = Duration::from_secs(1);
+
+/// Home is immediate-mode: do not walk every profile directory on every frame.
+fn cached_playtime(ctx: &egui::Context, now: Instant, read: impl FnOnce() -> u64) -> u64 {
+    let id = egui::Id::new(PLAYTIME_CACHE);
+    if let Some((at, seconds)) = ctx.data(|d| d.get_temp::<(Instant, u64)>(id)) {
+        let age = now.saturating_duration_since(at);
+        if age < PLAYTIME_CACHE_TTL {
+            // Only here: a read that asked for the next one would never let Home rest.
+            ctx.request_repaint_after(PLAYTIME_CACHE_TTL - age);
+            return seconds;
+        }
+    }
+
+    let seconds = read();
+    ctx.data_mut(|d| d.insert_temp(id, (now, seconds)));
+    seconds
+}
 
 /// The game's own picture, read from the player's folder (or one the player chose).
 /// Without one the banner stays low: a glow and the palm mark.
@@ -199,7 +219,9 @@ fn play_row(ui: &mut Ui, app: &mut App, p: &Palette, wide: bool) {
         }
         ui.add_space(16.0);
         let now = timefmt::now_unix();
-        let playtime = crate::core::stats::playtime_seconds(&app.data_dir(), &app.stats);
+        let playtime = cached_playtime(ui.ctx(), Instant::now(), || {
+            crate::core::stats::playtime_seconds(&app.data_dir(), &app.stats)
+        });
         let (unlocked, total) = achievements::summary(&app.achievements);
         w::stat(ui, p, "Playtime", &timefmt::duration(playtime));
         ui.add_space(16.0);
@@ -361,4 +383,55 @@ fn achievement_strip(ui: &mut Ui, app: &mut App, p: &Palette) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn playtime_cache_avoids_repeated_profile_reads_for_one_second() {
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        let reads = Cell::new(0u32);
+
+        let first = cached_playtime(&ctx, start, || {
+            reads.set(reads.get() + 1);
+            120
+        });
+        let cached = cached_playtime(&ctx, start + Duration::from_millis(999), || {
+            reads.set(reads.get() + 1);
+            999
+        });
+        let refreshed = cached_playtime(&ctx, start + Duration::from_secs(1), || {
+            reads.set(reads.get() + 1);
+            180
+        });
+
+        assert_eq!(first, 120);
+        assert_eq!(cached, 120);
+        assert_eq!(refreshed, 180);
+        assert_eq!(reads.get(), 2);
+    }
+
+    /// Else an idle launcher would wake up and read every file once a second.
+    #[test]
+    fn only_a_stored_playtime_asks_for_a_redraw() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ctx = egui::Context::default();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+
+        cached_playtime(&ctx, start, || 120);
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+        cached_playtime(&ctx, start + Duration::from_millis(400), || unreachable!());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+    }
 }
