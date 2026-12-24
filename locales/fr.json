@@ -823,6 +823,8 @@
         "setting.weapon_texture_limit.label": "Textures armes",
         "setting.weather_fix.about": "Expérimental : corrige la météo bloquée du jeu : maintiens de météo expirés, verrous de météo laissés par les scripts et saison du chapitre de l'histoire atteint. La météo change toujours lentement, selon le calendrier du jeu. Version 1.0.2.1 du jeu uniquement.",
         "setting.weather_fix.label": "Correctif météo",
+        "setting.weather_rain_sky.about": "Expérimental : les types de pluie de la saison (bruine, averse, pluie, orage) affichent un ciel avec des nuages de pluie, pour que la pluie tombe là où auparavant seul le ciel se couvrait et le sol se mouillait. En mémoire seulement ; rien n'est enregistré. Version 1.0.2.1 du jeu uniquement.",
+        "setting.weather_rain_sky.label": "Ciel de pluie",
         "setting.world_height_shadow_quality.about": "Qualité des ombres de carte de hauteur.",
         "setting.world_height_shadow_quality.label": "Ombres relief monde",
         "share.cancelled": "Import annulé.",

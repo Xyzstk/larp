@@ -823,6 +823,8 @@
         "setting.weapon_texture_limit.label": "武器纹理上限",
         "setting.weather_fix.about": "实验性：修复游戏中卡住的天气：已过期的天气保持、脚本遗留的天气锁定，以及已到达剧情章节对应的季节。天气仍会按游戏自身的日程缓慢变化。仅限游戏版本 1.0.2.1。",
         "setting.weather_fix.label": "天气修复",
+        "setting.weather_rain_sky.about": "实验性：让本季节的降雨天气类型（毛毛雨、阵雨、雨、雷雨）显示带雨云的天空，使原本只有天空变阴、地面变湿的地方真正下雨。仅在内存中生效，不会保存任何内容。仅限游戏版本 1.0.2.1。",
+        "setting.weather_rain_sky.label": "雨天天空",
         "setting.world_height_shadow_quality.about": "世界高度图阴影品质。",
         "setting.world_height_shadow_quality.label": "高度图阴影品质",
         "share.cancelled": "已取消导入。",

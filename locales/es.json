@@ -821,6 +821,8 @@
         "setting.weapon_texture_limit.label": "Límite de textura de armas",
         "setting.weather_fix.about": "Experimental: corrige el clima atascado del juego: retenciones de clima caducadas, bloqueos de clima que dejan los scripts y la estación del capítulo de la historia alcanzado. El clima sigue cambiando despacio, según el calendario del propio juego. Solo versión 1.0.2.1 del juego.",
         "setting.weather_fix.label": "Corrección del clima",
+        "setting.weather_rain_sky.about": "Experimental: los tipos de lluvia de la estación (llovizna, chubasco, lluvia, tormenta) muestran un cielo con nubes de lluvia, para que llueva donde antes solo se nublaba el cielo y se mojaba el suelo. Solo en memoria; no se guarda nada. Solo para la versión 1.0.2.1 del juego.",
+        "setting.weather_rain_sky.label": "Cielo de lluvia",
         "setting.world_height_shadow_quality.about": "Calidad de las sombras del mapa de alturas del mundo.",
         "setting.world_height_shadow_quality.label": "Sombras del mapa de alturas",
         "share.cancelled": "Importación cancelada.",

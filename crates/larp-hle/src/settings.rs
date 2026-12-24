@@ -427,6 +427,9 @@ fn env_with(
         | Target::WeatherFix
         | Target::RayReconstruction
         | Target::AntiLag2 => switch_value(&text),
+        // A switch word, or the number of the type whose sky every rain
+        // type takes (on; `crate::weather` reads the number at start).
+        Target::WeatherRainSky => switch_value(&text).or_else(|| crate::weather::rain_sky_type(&text).map(|_| 1.0)),
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -509,6 +512,7 @@ fn env_values(s: &Setting) -> String {
         | Target::WeatherFix
         | Target::RayReconstruction
         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::WeatherRainSky => "on, off, 1, 0, true, false, yes, no, or a weather type from 2 to 167".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
@@ -568,6 +572,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        Target::WeatherRainSky => crate::weather::set_rain_sky(value.map(|v| v >= 0.5)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -630,6 +635,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::WeatherRainSky => crate::weather::rain_sky_status(),
         Target::Language
         | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
         | Target::Vignette
@@ -1542,6 +1548,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::WeatherRainSky
             | Target::NvapiCvv
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
@@ -1598,6 +1605,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::WeatherRainSky
             | Target::NvapiCvv
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
@@ -2817,6 +2825,21 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
+    }
+
+    /// `LARP_WEATHER_RAIN_SKY` takes the switch words, and a weather type's
+    /// number as on (the type itself is read by `crate::weather` at start).
+    #[test]
+    fn the_rain_sky_variable_takes_switch_words_and_a_type() {
+        let def = SETTINGS.iter().find(|s| s.key == "weather_rain_sky").unwrap();
+        assert_eq!(own_env(def, "1"), Some(("1".to_owned(), 1.0)));
+        assert_eq!(own_env(def, "on"), Some(("on".to_owned(), 1.0)));
+        assert_eq!(own_env(def, "off"), Some(("off".to_owned(), 0.0)));
+        assert_eq!(own_env(def, "0"), Some(("0".to_owned(), 0.0)));
+        assert_eq!(own_env(def, " 36 "), Some(("36".to_owned(), 1.0)));
+        assert_eq!(own_env(def, "168"), None);
+        assert_eq!(own_env(def, "rain"), None);
+        assert_eq!(own_env(def, " "), None);
     }
 
     /// Every value a variable's warning lists by name is one the variable

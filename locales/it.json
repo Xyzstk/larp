@@ -820,6 +820,8 @@
         "setting.weapon_texture_limit.label": "Limite texture delle armi",
         "setting.weather_fix.about": "Sperimentale: corregge il meteo bloccato del gioco: blocchi temporanei del meteo scaduti, blocchi del meteo lasciati dagli script e la stagione del capitolo della storia raggiunto. Il meteo cambia comunque lentamente, secondo il calendario del gioco. Solo versione 1.0.2.1 del gioco.",
         "setting.weather_fix.label": "Correzione del meteo",
+        "setting.weather_rain_sky.about": "Sperimentale: i tipi di pioggia della stagione (pioviggine, rovescio, pioggia, temporale) mostrano un cielo con nuvole di pioggia, così la pioggia cade dove prima il cielo si annuvolava soltanto e il terreno si bagnava. Solo in memoria; non viene salvato nulla. Solo per la versione 1.0.2.1 del gioco.",
+        "setting.weather_rain_sky.label": "Cielo di pioggia",
         "setting.world_height_shadow_quality.about": "Qualità delle ombre generate dalla mappa altimetrica del mondo.",
         "setting.world_height_shadow_quality.label": "Qualità ombre mappa altimetrica",
         "share.cancelled": "Importazione annullata.",

@@ -90,7 +90,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.effects", &["vignette", "screen_gradient", "film_grain", "lens_flares", "+heat_haze"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
-            ("look.section.weather", &["weather_fix"]),
+            ("look.section.weather", &["weather_fix", "weather_rain_sky"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
         ],
@@ -2366,13 +2366,21 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
+    fn the_display_tab_has_the_weather_rows_and_they_are_options() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
-        assert_eq!(section, Some(&["weather_fix"][..]));
-        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
+        assert_eq!(section, Some(&["weather_fix", "weather_rain_sky"][..]));
+        for option in ["weather_fix", "weather_rain_sky"] {
+            assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == option), "{option} is no option");
+        }
         // Its strings are in the catalog (every locale has every English key: `larp_core::i18n`).
-        for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
+        for key in [
+            "look.section.weather",
+            "setting.weather_fix.label",
+            "setting.weather_fix.about",
+            "setting.weather_rain_sky.label",
+            "setting.weather_rain_sky.about",
+        ] {
             assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
         }
     }

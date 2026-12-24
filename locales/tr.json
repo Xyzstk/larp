@@ -820,6 +820,8 @@
         "setting.weapon_texture_limit.label": "Silah doku sınırı",
         "setting.weather_fix.about": "Deneysel: oyunun takılı kalan hava durumunu düzeltir: süresi dolmuş hava beklemeleri, betiklerin geride bıraktığı hava kilitleri ve ulaşılan hikâye bölümünün mevsimi. Hava yine yavaş, oyunun kendi takvimine göre değişir. Yalnızca oyun sürümü 1.0.2.1.",
         "setting.weather_fix.label": "Hava durumu düzeltmesi",
+        "setting.weather_rain_sky.about": "Deneysel: mevsimin yağmurlu hava türleri (çisenti, sağanak, yağmur, fırtına) yağmur bulutlu bir gökyüzü gösterir; böylece önceden yalnızca gökyüzünün bulutlandığı ve zeminin ıslandığı yerde yağmur yağar. Yalnızca bellekte; hiçbir şey kaydedilmez. Yalnızca oyun sürümü 1.0.2.1.",
+        "setting.weather_rain_sky.label": "Yağmurlu gökyüzü",
         "setting.world_height_shadow_quality.about": "Dünya yükseklik haritası gölge kalitesi.",
         "setting.world_height_shadow_quality.label": "Yükseklik gölgeleri",
         "share.cancelled": "İçe aktarma iptal edildi.",

@@ -333,7 +333,8 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
-    // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
+    // The stuck weather (the `weather_fix` option, build 1.0.2.1 only) and the opt-in rain switches
+    // (`weather_rain_sky` or `LARP_WEATHER_RAIN_SKY`, `LARP_WEATHER_RAIN_LINEAR`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.

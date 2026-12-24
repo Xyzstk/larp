@@ -823,6 +823,8 @@
         "setting.weapon_texture_limit.label": "Waffen-Texturen",
         "setting.weather_fix.about": "Experimentell: behebt das festhängende Wetter des Spiels: abgelaufene Wetter-Haltezeiten, von Skripten zurückgelassene Wettersperren und die Jahreszeit des erreichten Story-Kapitels. Das Wetter wechselt weiterhin langsam, nach dem Zeitplan des Spiels. Nur Spielversion 1.0.2.1.",
         "setting.weather_fix.label": "Wetter-Korrektur",
+        "setting.weather_rain_sky.about": "Experimentell: Die Regen-Wettertypen der Jahreszeit (Nieselregen, Schauer, Regen, Gewitter) zeigen einen Himmel mit Regenwolken, damit Regen fällt, wo sich zuvor nur der Himmel bewölkte und der Boden nass wurde. Nur im Speicher; nichts wird gespeichert. Nur Spiel-Build 1.0.2.1.",
+        "setting.weather_rain_sky.label": "Regenhimmel",
         "setting.world_height_shadow_quality.about": "Qualität der Welt-Höhenkarten-Schatten.",
         "setting.world_height_shadow_quality.label": "Höhenkarten-Schatten",
         "share.cancelled": "Import abgebrochen.",

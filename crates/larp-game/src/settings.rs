@@ -96,6 +96,9 @@ pub enum Target {
     /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
     /// 1 on.
     WeatherFix,
+    /// The calendar's rain types drawn with a rainy sky
+    /// (`larp_hle::weather` `rain`): 0 off, 1 on.
+    WeatherRainSky,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -136,7 +139,7 @@ impl Target {
             Target::FirstPersonOnFoot | Target::FirstPersonVehicle => Some("on"),
             Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
-            Target::WeatherFix => Some("off"),
+            Target::WeatherFix | Target::WeatherRainSky => Some("off"),
         }
     }
 
@@ -163,6 +166,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::WeatherRainSky
             | Target::NvapiCvv
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
@@ -775,6 +779,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_WEATHER_FIX"),
     },
     Setting {
+        key: "weather_rain_sky",
+        page: Page::Picture,
+        label: "Rain sky",
+        about: "Experimental: the season's rain types (drizzle, shower, rain, thunder) draw a sky with rain clouds, so rain falls where before only the sky clouded over and the ground got wet. Memory only; nothing is saved. Game build 1.0.2.1 only.",
+        target: Target::WeatherRainSky,
+        choices: SWITCH,
+        when: When::Start("the hook is placed once, before the title starts"),
+        env: Some("LARP_WEATHER_RAIN_SKY"),
+    },
+    Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
@@ -1047,6 +1061,16 @@ mod weather_fix_tests {
         // The layer's own: nothing of it goes into the title's settings block.
         assert!(!s.target.in_block());
         assert!(s.target.layer_default().is_some());
+    }
+
+    #[test]
+    fn the_rain_sky_is_an_off_by_default_switch_read_at_start() {
+        let s = SETTINGS.iter().find(|s| s.key == "weather_rain_sky").expect("weather_rain_sky is no option");
+        assert_eq!((s.target, s.env), (Target::WeatherRainSky, Some("LARP_WEATHER_RAIN_SKY")));
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        assert!(matches!(s.when, When::Start(_)));
+        assert!(!s.target.in_block());
+        assert_eq!(s.target.layer_default(), Some("off"));
     }
 }
 

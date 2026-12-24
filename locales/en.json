@@ -820,6 +820,8 @@
         "setting.weapon_texture_limit.label": "Weapon texture limit",
         "setting.weather_fix.about": "Experimental: puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only.",
         "setting.weather_fix.label": "Weather fix",
+        "setting.weather_rain_sky.about": "Experimental: the season's rain types (drizzle, shower, rain, thunder) draw a sky with rain clouds, so rain falls where before only the sky clouded over and the ground got wet. Memory only; nothing is saved. Game build 1.0.2.1 only.",
+        "setting.weather_rain_sky.label": "Rain sky",
         "setting.world_height_shadow_quality.about": "Quality of the world height-map shadows.",
         "setting.world_height_shadow_quality.label": "Height-map shadow quality",
         "share.cancelled": "Import cancelled.",
