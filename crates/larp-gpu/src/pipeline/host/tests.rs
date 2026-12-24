@@ -652,6 +652,83 @@ fn translated(mut host: larp_shader::emit::HostShader) -> super::super::Translat
     }
 }
 
+/// A container with one signature `part` that has one element `name`: all that tells whether a
+/// translated stage hands on its triangles or solves its barycentrics from them.
+fn with_element(part: &[u8; 4], name: &str) -> Vec<u8> {
+    let mut signature = Vec::new();
+    for word in [1u32, 8, 0, 40, 0, 0, 3, 0, 0x0F0F, 0] {
+        signature.extend(word.to_le_bytes());
+    }
+    signature.extend(name.as_bytes());
+    signature.resize(signature.len().next_multiple_of(4) + 4, 0);
+    let mut out = b"DXBC".to_vec();
+    out.extend([0u8; 16]);
+    for word in [1u32, 36 + 8 + signature.len() as u32, 1, 36] {
+        out.extend(word.to_le_bytes());
+    }
+    out.extend(part);
+    out.extend((signature.len() as u32).to_le_bytes());
+    out.extend(signature);
+    out
+}
+
+#[test]
+fn a_mesh_pair_takes_its_triangle_codes_only_when_both_fit_the_own_translations() {
+    use larp_shader::HwStage::{Ms, Ps};
+    use larp_shader::emit::HostShader;
+
+    let stage = |kind, replaced| {
+        let mut t = translated(dense(kind, 4));
+        t.replaced = replaced;
+        super::Stage {
+            plan: t.binding_plan(),
+            shader: super::super::Shader::for_test("mesh pair", "triangles", t, None),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            fallback: false,
+        }
+    };
+    let made = |kind| {
+        let mut host = dense(kind, 4);
+        host.dxil = with_element(if kind == Ms { b"OSG1" } else { b"ISG1" }, "LARPCLIP");
+        host
+    };
+    // The codes the pair gets where the translation of stage `at` is changed by `change`.
+    let codes = |at: larp_shader::HwStage, change: &dyn Fn(&mut HostShader)| {
+        super::triangles_handed_on_by(&[stage(Ms, false), stage(Ps, false)], |s| {
+            let kind = s.translated().host.stage;
+            let mut host = made(kind);
+            if kind == at {
+                change(&mut host);
+            }
+            Ok(host)
+        })
+    };
+    let taken = codes(Ms, &|_| {}).expect("both stages fit");
+    assert_eq!(taken.iter().map(|c| c.to_vec()).collect::<Vec<_>>(), [made(Ms).dxil, made(Ps).dxil]);
+
+    for at in [Ms, Ps] {
+        // As many dwords, read in another order.
+        assert!(codes(at, &|h| h.user_data[2].dword += 1).is_none(), "{at:?}: another dword at a place");
+        assert!(codes(at, &|h| h.user_data.swap(0, 1)).is_none(), "{at:?}: another order");
+        assert!(codes(at, &|h| h.root_srvs.push(3)).is_none(), "{at:?}: a view the signature lacks");
+        assert!(codes(at, &|h| h.half_views.push((1, 9))).is_none(), "{at:?}: a view of another kind");
+        assert!(codes(at, &|h| h.slot_views.push((1, 9))).is_none(), "{at:?}: a slot not kept");
+        // The translator had no room for the triangles, or the stage does not read them.
+        assert!(codes(at, &|h| h.dxil = Vec::new()).is_none(), "{at:?}: no triangles");
+    }
+    let refused = super::triangles_handed_on_by(&[stage(Ms, false), stage(Ps, false)], |_| Err("refused".to_owned()));
+    assert!(refused.is_none());
+    // A replacement's code is not the translator's.
+    let replaced = super::triangles_handed_on_by(&[stage(Ms, false), stage(Ps, true)], |s| Ok(made(s.translated().host.stage)));
+    assert!(replaced.is_none());
+}
+
 // These are the five-word records that the shader cache hands to Plan::of.
 // A root constant masked to ten bits selects a 32-byte descriptor.
 fn heap_plan(records: &[u32], strides: bool, replaced: bool) -> super::Plan {

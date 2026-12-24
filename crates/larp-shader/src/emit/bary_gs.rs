@@ -263,6 +263,26 @@ fn column(s: &mut Shader, id: usize, col: u8, vertex: u32, float: bool) -> V {
     }
 }
 
+/// Whether the translated pixel shader `ps` solves its barycentrics from the triangle its mesh
+/// shader hands on ([`super::with_triangles`]).
+pub fn solves_barycentrics(ps: &[u8]) -> bool {
+    declares(ps, FourCC::ISG1, super::lower::EMULATED_CLIP)
+}
+
+/// Whether the translated mesh shader `ms` hands on its triangles ([`super::with_triangles`]): not
+/// one that had no room for them.
+pub fn hands_on_triangles(ms: &[u8]) -> bool {
+    declares(ms, FourCC::OSG1, super::lower::EMULATED_CLIP)
+}
+
+/// Whether signature `part` of `dxil` has an element `name`.
+fn declares(dxil: &[u8], part: FourCC, name: &str) -> bool {
+    Container::parse(dxil)
+        .ok()
+        .and_then(|c| c.part(part).and_then(|p| super::signature(p.data).ok()))
+        .is_some_and(|elements| elements.iter().any(|e| e.name == name))
+}
+
 /// Whether the translated pixel shader `ps` reads emulated barycentrics or corners (inputs
 /// of ours a title vertex shader does not write; [`barycentric_gs`] does).
 pub fn reads_emulated_barycentrics(ps: &[u8]) -> bool {
@@ -629,6 +649,10 @@ mod tests {
         /// exp mrt0 v2, v3, v4, v5 done vm
         /// ```
         fn pixel(comp: u8, emulated: bool) -> HostShader {
+            pixel_of(comp, emulated).expect("lower")
+        }
+
+        fn pixel_of(comp: u8, emulated: bool) -> Result<HostShader, crate::ShaderError> {
             let words = [
                 vintrp(0, 2, 0, 0, 0),
                 vintrp(1, 2, 1, 0, 0),
@@ -696,10 +720,14 @@ mod tests {
                 mesh_stride: 0,
             });
             lower::TEST_EMULATE_BARYCENTRICS.set(None);
-            let l = lowered.expect("lower");
+            let l = lowered?;
             validate(&l.dxil);
+            Ok(host_shader(HwStage::Ps, l, &res))
+        }
+
+        fn host_shader(stage: HwStage, l: lower::Lowered, res: &resource::Resources) -> HostShader {
             HostShader {
-                stage: HwStage::Ps,
+                stage,
                 dxil: l.dxil,
                 user_data: l.user_data,
                 static_samplers: Vec::new(),
@@ -945,11 +973,22 @@ mod tests {
             desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
             desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
                 D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            // SAFETY: the description points at live data.
+            let pso = unsafe { device.CreateGraphicsPipelineState(&desc) }.map_err(err)?;
+            render(device, &root, &pso, false)
+        }
+
+        /// [`draw`] with the pipeline made: of a vertex shader, or `mesh` of a mesh shader, which
+        /// makes the triangle itself.
+        fn render(
+            device: &ID3D12Device,
+            root: &ID3D12RootSignature,
+            pso: &ID3D12PipelineState,
+            mesh: bool,
+        ) -> Result<[f32; 4], String> {
             // SAFETY: D3D12 calls on live objects with valid descriptions; the list's
             // resources outlive its execution (waited for below).
             unsafe {
-                let pso: ID3D12PipelineState =
-                    device.CreateGraphicsPipelineState(&desc).map_err(err)?;
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                         Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -960,7 +999,7 @@ mod tests {
                     .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                     .map_err(err)?;
                 let list: ID3D12GraphicsCommandList = device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso)
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, pso)
                     .map_err(err)?;
                 // The vertices: a position, then the value (as floats, or their bits).
                 let mut words = Vec::new();
@@ -1025,7 +1064,7 @@ mod tests {
                     D3D12_HEAP_TYPE_READBACK,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 );
-                list.SetGraphicsRootSignature(&root);
+                list.SetGraphicsRootSignature(root);
                 list.OMSetRenderTargets(1, Some(&rtv), false, None);
                 list.ClearRenderTargetView(rtv, &[0.0; 4], None);
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -1049,7 +1088,11 @@ mod tests {
                         StrideInBytes: 32,
                     }]),
                 );
-                list.DrawInstanced(3, 1, 0, 0);
+                if mesh {
+                    list.cast::<ID3D12GraphicsCommandList6>().map_err(err)?.DispatchMesh(1, 1, 1);
+                } else {
+                    list.DrawInstanced(3, 1, 0, 0);
+                }
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1127,6 +1170,149 @@ mod tests {
         fn close(got: [f32; 4], want: [f32; 4]) -> bool {
             // The interpolated channel within rounding; the per-vertex ones exactly.
             (got[0] - want[0]).abs() <= 1e-4 * want[0].abs() && got[1..] == want[1..]
+        }
+
+        /// The clip-space w of the mesh shader's three vertices, all in view and all different, so
+        /// that perspective weights are not the screen's.
+        const W: [f32; 3] = [1.0, 2.0, 4.0];
+
+        /// A console mesh program whose lanes 0, 1 and 2 export the vertices of the triangle over
+        /// the whole target with [`VALUES`] and [`W`], and lane 0 the triangle, in 32 lanes.
+        fn mesh() -> HostShader {
+            let vop1 = |vdst: u32, src0: u32| 0x7E00_0000 | vdst << 17 | 1 << 9 | src0;
+            // v_mbcnt_lo_u32_b32 v0, -1, 0
+            let mut words = vec![0xD765_0000, 193 | 128 << 9];
+            // v<dst> = of[lane], by v_cmp_eq_u32 and v_cndmask_b32
+            let mut pick = |dst: u32, of: [f32; 3]| {
+                words.extend([vop1(dst, 255), of[0].to_bits()]);
+                for k in [1u32, 2] {
+                    words.extend([vop1(1, 255), of[k as usize].to_bits()]);
+                    words.push(0x7D84_0000 | (128 + k));
+                    words.push(1 << 25 | dst << 17 | 1 << 9 | 256 + dst);
+                }
+            };
+            for (dst, of) in [(4, [-1.0, 3.0, -1.0]), (5, [-1.0, -1.0, 3.0]), (6, [0.5; 3]), (7, [1.0; 3])] {
+                pick(dst, [0, 1, 2].map(|k| of[k] * W[k]));
+            }
+            for ch in 0..4 {
+                pick(8 + ch, VALUES.map(|v| v[ch as usize]));
+            }
+            words.extend([vop1(2, 255), 1 << 10 | 2 << 20]); // the corners 0, 1, 2
+            words.extend([0xF800_0941, 0x0000_0002]); // exp prim v2 done
+            words.extend([0xF800_08CF, 0x0706_0504]); // exp pos0 v4..v7 done
+            words.extend([0xF800_020F, 0x0B0A_0908]); // exp param0 v8..v11
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Ms,
+                wave64: false,
+                vgprs: 12,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Ms(crate::native::MeshIo {
+                    outputs: vec![crate::native::VsOutput {
+                        usage: Usage::Generic,
+                        row: 1,
+                        param: 0,
+                        fp16: false,
+                        pack2: false,
+                    }],
+                    clip_cntl: 0,
+                    threads: 32,
+                    max_vertices: 3,
+                    max_primitives: 1,
+                    topology: 2,
+                    lds_bytes: 0,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            lower::TEST_EMULATE_BARYCENTRICS.set(Some(true));
+            let lowered = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: vec![element("SV_Position", 3, 9, 4, 0), element("TEXCOORD", 0, 9, 2, 1)],
+                prims: Vec::new(),
+                mesh_stride: 0,
+            });
+            lower::TEST_EMULATE_BARYCENTRICS.set(None);
+            let l = lowered.expect("lower");
+            validate(&l.dxil);
+            host_shader(HwStage::Ms, l, &res)
+        }
+
+        /// Behind a mesh shader, which no geometry stage can follow, the same reads as in
+        /// [`emulated_barycentrics_read_what_native_ones_do`] are solved from the triangle the
+        /// mesh shader hands on. Without it the pipeline is refused, as it was on an A750.
+        #[test]
+        fn a_mesh_shader_hands_its_triangles_to_a_pixel_shader_without_barycentrics() {
+            use super::super::{hands_on_triangles, reads_emulated_barycentrics, solves_barycentrics};
+            // Made for a vertex shader, the pair does not link.
+            let (plain_ms, plain_ps) = (mesh(), pixel(9, true));
+            assert!(reads_emulated_barycentrics(&plain_ps.dxil) && !solves_barycentrics(&plain_ps.dxil));
+            assert!(!hands_on_triangles(&plain_ms.dxil));
+            let (ms, ps) = lower::with_triangles(|| (mesh(), pixel(9, true)));
+            assert!(hands_on_triangles(&ms.dxil) && solves_barycentrics(&ps.dxil));
+            assert!(!reads_emulated_barycentrics(&ps.dxil));
+            // A vertex's own integer cannot be solved for: the program is refused, not wrong.
+            assert!(lower::with_triangles(|| pixel_of(5, true)).is_err());
+
+            if larp_core::agility::tests_lack_shader_model_6_6() {
+                return;
+            }
+            // 1/2, 1/4, 1/4 on the screen, each over its vertex's w.
+            let l = [0.5 / W[0], 0.25 / W[1], 0.25 / W[2]];
+            let sum: f32 = l.iter().sum();
+            let [v0, v1, v2] = VALUES;
+            let x = (l[0] * v0[0] + l[1] * v1[0] + l[2] * v2[0]) / sum;
+            let want = [x, v1[1] - v0[1], v2[1] - v0[1], v0[2]];
+            let near = |got: [f32; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1e-3 * w.abs());
+            let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ran = 0;
+            for (label, warp) in [("hardware", false), ("warp", true)] {
+                let host = match device(warp) {
+                    Ok(host) => host,
+                    Err(e) => {
+                        eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                        continue;
+                    }
+                };
+                let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+                // SAFETY: a valid out pointer of the size given.
+                let asked = unsafe {
+                    host.device.CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS7,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                };
+                if asked.is_err() || options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+                    eprintln!("{label}: no mesh shaders; skipped");
+                    continue;
+                }
+                let shoot = |ms: &HostShader, ps: &HostShader| {
+                    let (root, pso) = host.mesh_pipeline(ms, ps)?;
+                    render(&host.device, &root, &pso, true)
+                };
+                let got = shoot(&ms, &ps).unwrap_or_else(|e| panic!("{label}, solved: {e}"));
+                assert!(near(got), "{label}, solved: {got:?}, want {want:?}");
+                // Not on WARP: with these unlike w its own barycentrics gave 1.2303 for the first value
+                // (2026-12-22; why is not known), where a card's and the solved ones on both give the
+                // calculated 1.4545.
+                if !warp && has_barycentrics(&host) {
+                    let native = shoot(&plain_ms, &pixel(9, false)).unwrap_or_else(|e| panic!("{label}, native: {e}"));
+                    assert!(near(native), "{label}, native: {native:?}, want {want:?}");
+                }
+                assert!(shoot(&plain_ms, &plain_ps).is_err(), "{label}: the pair that does not link was taken");
+                ran += 1;
+            }
+            eprintln!("drawn on {ran} device(s)");
         }
 
         /// The values an input reads interpolated, at P10 and P20 and at the provoking vertex

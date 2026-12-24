@@ -557,6 +557,18 @@ pub(crate) fn host_shader_quad_masked(
     translation(container, full_hash, "shader-quad-mask.dxil", true)
 }
 
+/// The translation of a mesh pipeline's program for a host without barycentrics, whose mesh
+/// program hands its triangles to the pixel program (`larp_shader::emit::with_triangles`), from
+/// the cache when there is one: entries of their own, beside the program's translations.
+pub(crate) fn host_shader_triangles(
+    container: &[u8],
+    full_hash: Option<&[u8; 32]>,
+    quad_masked: bool,
+) -> Result<HostShader, String> {
+    let id = if quad_masked { "shader-triangles-quad-mask.dxil" } else { "shader-triangles.dxil" };
+    emit::with_triangles(|| translation(container, full_hash, id, quad_masked)).map(|(shader, _)| shader)
+}
+
 /// The translation of a program whose code is replaced by our own
 /// (`crate::shader_replace`), with its user data at the console layout's
 /// places (`larp_shader::emit::with_console_layout`), from the cache when

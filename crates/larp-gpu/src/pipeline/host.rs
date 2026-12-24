@@ -993,6 +993,66 @@ impl Stage {
     }
 }
 
+/// The code of a mesh pipeline's two stages with the mesh shader handing its triangles to the
+/// pixel shader, which solves its barycentrics from them (`larp_shader::emit::with_triangles`):
+/// for a host without barycentrics. None where they do not translate so, where the mesh shader has
+/// no room for it, or where a stage's code is not the translator's: the pipeline is then refused
+/// as before.
+fn triangles_handed_on(stages: &[Stage]) -> Option<Vec<Arc<[u8]>>> {
+    triangles_handed_on_by(stages, |stage| {
+        let s = &stage.shader;
+        super::catch_translation(s.stage, &s.hash, stage.quad, || {
+            crate::shader_cache::host_shader_triangles(&s.container, Some(&s.blake3), stage.quad)
+        })
+    })
+}
+
+/// [`triangles_handed_on`] with the translation of a stage for it from `translate`.
+fn triangles_handed_on_by(
+    stages: &[Stage],
+    translate: impl Fn(&Stage) -> Result<larp_shader::emit::HostShader, String>,
+) -> Option<Vec<Arc<[u8]>>> {
+    let shaders = || stages.iter().map(|s| &s.shader.hash).collect::<Vec<_>>();
+    let mut codes = Vec::new();
+    for stage in stages {
+        let t = stage.translated();
+        if t.replaced {
+            return None;
+        }
+        let host = match translate(stage) {
+            Ok(host) => host,
+            Err(error) => {
+                tracing::info!(%error, shaders = ?shaders(), "barycentrics behind a mesh shader: a stage does not translate for them");
+                return None;
+            }
+        };
+        if !bound_alike(&host, &t.host) {
+            tracing::warn!(shaders = ?shaders(), "barycentrics behind a mesh shader: a stage's bindings differ");
+            return None;
+        }
+        codes.push(Arc::<[u8]>::from(host.dxil));
+    }
+    if !(larp_shader::emit::hands_on_triangles(&codes[0]) && larp_shader::emit::solves_barycentrics(&codes[1])) {
+        tracing::info!(shaders = ?shaders(), "barycentrics behind a mesh shader: no room for its triangles");
+        return None;
+    }
+    Some(codes)
+}
+
+/// Whether `made` reads what a bind for `own` gives it: the root signature is made from a stage's
+/// own translation, and so is what each bind puts there (a user-data dword by its place, which
+/// under `LARP_USER_DATA_DENSE` is the order of the program's reads; the kind of a table's view).
+fn bound_alike(made: &larp_shader::emit::HostShader, own: &larp_shader::emit::HostShader) -> bool {
+    made.user_data == own.user_data
+        && made.static_samplers == own.static_samplers
+        && made.root_cbvs == own.root_cbvs
+        && made.root_srvs == own.root_srvs
+        && made.root_uavs == own.root_uavs
+        && made.root_indexed_views == own.root_indexed_views
+        && made.half_views == own.half_views
+        && made.slot_views == own.slot_views
+}
+
 fn should_retry_without_replacement(device_healthy: bool, any_replaced: bool) -> bool {
     device_healthy && any_replaced
 }
@@ -1497,6 +1557,14 @@ impl HostPipeline {
                 tracing::info!(error = %e, ?shaders, "host pipeline: refused, a stage's code could not be made again");
                 return Err(BuildOutcome::Refused);
             }
+        };
+        // Behind a mesh shader no geometry stage can write what a pixel shader translated
+        // without barycentrics reads: both stages take their translations for that.
+        let codes = match codes.get(1) {
+            Some(ps) if is_mesh && larp_shader::emit::reads_emulated_barycentrics(ps) => {
+                triangles_handed_on(&bound).unwrap_or(codes)
+            }
+            _ => codes,
         };
         // Where the driver keeps the static samplers: a part of the blobs'
         // names beside the root signature.

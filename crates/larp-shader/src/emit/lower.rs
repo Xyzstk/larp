@@ -1871,6 +1871,11 @@ struct Lower<'a> {
     mesh_alloc: Option<MeshAllocPlan>,
     /// Mesh: dynamic `(out_v, out_p)` passed to `setMeshOutputCounts`, dominating all exports.
     mesh_counts: Option<(V, V)>,
+    /// Mesh: what it takes to hand each triangle to the pixel program ([`with_triangles`]).
+    triangles: Option<Triangles>,
+    /// Pixel: the barycentrics solved so far, i and j by interpolation mode
+    /// ([`Self::solved_barycentrics`]).
+    solved: Vec<(u8, [V; 2])>,
     /// `v_mbcnt_lo_u32_b32(-1, 0)` result -> `every_lane`, so a chained
     /// `v_mbcnt_hi_u32_b32(-1, lo)` simplifies directly to `lane` when `lane < 64`.
     mbcnt_lo_all: HashMap<V, bool>,
@@ -7617,6 +7622,67 @@ pub const EMULATED_BARYCENTRICS: &str = "LARPBARY";
 /// `attributeAtVertex` is emulated.
 pub const EMULATED_CORNER: &str = "LARPV";
 
+thread_local! {
+    /// On inside [`with_triangles`].
+    static TRIANGLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` with programs translated for a mesh pipeline of a host without barycentrics
+/// ([`set_emulate_barycentrics`]). No geometry stage can stand between a mesh program and its
+/// pixel program, and a mesh program's vertices are shared by triangles, so none can carry the
+/// weight of "its" corner. There the mesh program hands on, beside its own outputs, each vertex's
+/// clip-space position ([`EMULATED_CLIP`]) and, constant over each triangle, those of its three
+/// corners ([`EMULATED_TRIANGLE`]), and the pixel program solves its barycentrics from them
+/// ([`Lower::solved_barycentrics`]). A mesh program with no room for them is translated without
+/// (`super::hands_on_triangles`). After lezmox's port (Arc VI's larp-on-arc `7a3c5b70`) of
+/// Victory-Arc-4-All `4fc32f6a`.
+pub fn with_triangles<T>(f: impl FnOnce() -> T) -> T {
+    crate::scope::with_cell(&TRIANGLES, true, f)
+}
+
+/// Whether programs are translated as in [`with_triangles`] (only where barycentrics are emulated).
+fn triangles() -> bool {
+    TRIANGLES.get() && barycentrics_emulated()
+}
+
+/// The element of ours with a vertex's clip-space x, y and w ([`with_triangles`]).
+pub const EMULATED_CLIP: &str = "LARPCLIP";
+/// The elements of ours with the clip-space x, y and w of a triangle's corner 0, 1 or 2 (the
+/// index), constant over it ([`with_triangles`]).
+pub const EMULATED_TRIANGLE: &str = "LARPTRI";
+
+/// An element of ours of three floats at `row` ([`with_triangles`]).
+fn triangle_element(name: &str, index: u32, interp: u8, row: u32, usage: u8) -> SigElement {
+    SigElement {
+        name: name.into(),
+        index,
+        kind: 0,
+        comp: 9,
+        interp,
+        row: Some(row),
+        col: 0,
+        cols: 3,
+        usage,
+        half: false,
+    }
+}
+
+/// Where a mesh program gathers its triangles for the pixel program ([`with_triangles`]).
+#[derive(Clone, Copy)]
+struct Triangles {
+    /// The LDS dword of vertex 0's clip x; x, y and w of each vertex follow.
+    vertices: u32,
+    /// The LDS dword of primitive 0's corners, 10 bits each; one per primitive.
+    primitives: u32,
+    /// The vertices that have a place there.
+    count: u32,
+    /// The vertex output [`EMULATED_CLIP`] and the primitive outputs [`EMULATED_TRIANGLE`].
+    clip: usize,
+    corners: [usize; 3],
+    /// The block every lane ends in, once one does ([`Lower::end_with_triangles`]).
+    end: Option<usize>,
+}
+
 /// Whether the host's own widest waves are 32 lanes: [`host_uses_wave32`] without the forms
 /// for 32 lanes that a 64-lane host also tries ([`with_forced_wave32`]) and without lane pairs.
 pub(super) fn host_max_wave_is_32() -> bool {
@@ -8221,7 +8287,9 @@ impl<'a> Lower<'a> {
                     no_barrier.insert(b);
                 }
             }
-            mesh_alloc = find_mesh_alloc(
+            // (With triangles handed on, the counts are the declared ones, set in the entry
+            // block: the block every lane ends in writes primitives, and no other dominates it.)
+            mesh_alloc = if triangles() { None } else { find_mesh_alloc(
                 p,
                 x.st,
                 x.io,
@@ -8235,7 +8303,7 @@ impl<'a> Lower<'a> {
                 ms.threads,
                 ms.max_primitives,
                 s.lds_dwords,
-            );
+            ) };
             if let Some(plan) = &mesh_alloc
                 && let Some(slot) = plan.lds_slot
             {
@@ -8355,6 +8423,8 @@ impl<'a> Lower<'a> {
             flat: None,
             mesh_alloc,
             mesh_counts: None,
+            triangles: None,
+            solved: Vec::new(),
             mbcnt_lo_all: HashMap::new(),
             no_barrier,
             fence_only,
@@ -9262,6 +9332,9 @@ impl<'a> Lower<'a> {
             self.s.kill_by_quad_mask(entry, position, mask);
         }
         if let Some(mesh) = self.s.mesh {
+            if triangles() {
+                self.hand_on_triangles(mesh);
+            }
             let mesh = self.mesh_validate_and_clamp(mesh).map_err(|w| unsupported(0, w))?;
             if self.mesh_alloc.is_none() {
                 self.mesh_prologue(mesh);
@@ -9778,6 +9851,16 @@ impl<'a> Lower<'a> {
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
         }
+        if triangles() {
+            return match self.solved_barycentrics(mode) {
+                Ok(ij) => {
+                    let x = ij[usize::from(index)];
+                    let (entry, i32t) = (self.s.entry, self.s.t.i32);
+                    Val::I32(self.s.m.cast(entry, Cast::Bitcast, x, i32t))
+                }
+                Err(why) => Val::Missing(why),
+            };
+        }
         if barycentrics_emulated() {
             // An ordinary input of ours, interpolated in the same mode: the geometry stage
             // writes each corner's weight 1, the others 0.
@@ -9846,6 +9929,128 @@ impl<'a> Lower<'a> {
         e.interp = mode;
         self.s.flags |= flags::BARYCENTRICS;
         self.load_any_input(id, index + 1)
+    }
+
+    /// The barycentrics i and j (the weights of vertices 1 and 2) of interpolation mode `mode`
+    /// as floats, solved from what the mesh program hands on ([`with_triangles`]), in the entry
+    /// block. The pixel's clip-space position P interpolated in that mode is the same weighing
+    /// of the corners' as any other attribute's: P - P0 = i (P1 - P0) + j (P2 - P0) in the
+    /// three dimensions x, y and w. With n the normal of the triangle there,
+    /// i = ((P - P0) x E2) . n / n . n and j = (E1 x (P - P0)) . n / n . n: exact whether the
+    /// mode is perspective or not, without the viewport, and from differences, so a small
+    /// triangle far from the origin keeps its precision. A triangle without area gives 0.
+    fn solved_barycentrics(&mut self, mode: u8) -> Result<[V; 2], Why> {
+        if let Some(&(_, ij)) = self.solved.iter().find(|(m, _)| *m == mode) {
+            return Ok(ij);
+        }
+        // (One element of the mesh program's can be interpolated in one mode only.)
+        if !self.solved.is_empty() {
+            return Err("barycentrics of a second interpolation mode behind a mesh shader");
+        }
+        let entry = self.s.entry;
+        let mut points = [[None; 3]; 4];
+        for (k, point) in points.iter_mut().enumerate() {
+            let row = self.emulated_row().ok_or("no input row left for a triangle's corners")?;
+            self.s.inputs.push(match k {
+                0 => triangle_element(EMULATED_CLIP, 0, mode, row, 0),
+                _ => triangle_element(EMULATED_TRIANGLE, k as u32 - 1, 1, row, 0),
+            });
+            let id = self.s.inputs.len() - 1;
+            for (col, slot) in point.iter_mut().enumerate() {
+                let Val::I32(x) = self.load_any_input(id, col as u8) else {
+                    return Err("a triangle's corners");
+                };
+                *slot = Some(self.s.m.cast(entry, Cast::Bitcast, x, self.s.t.f32));
+            }
+        }
+        let [p, p0, p1, p2] = points.map(|p| p.map(|x| x.expect("loaded")));
+        let m = &mut self.s.m;
+        let mut from0 = |a: [V; 3]| [0, 1, 2].map(|k| m.bin(entry, Bin::Sub, a[k], p0[k]));
+        let (d, e1, e2) = (from0(p), from0(p1), from0(p2));
+        let mut cross = |a: [V; 3], b: [V; 3]| {
+            [(1, 2), (2, 0), (0, 1)].map(|(y, z)| {
+                let l = m.bin(entry, Bin::Mul, a[y], b[z]);
+                let r = m.bin(entry, Bin::Mul, a[z], b[y]);
+                m.bin(entry, Bin::Sub, l, r)
+            })
+        };
+        let (n, ni, nj) = (cross(e1, e2), cross(d, e2), cross(e1, d));
+        let mut along = |a: [V; 3]| {
+            let [x, y, z] = [0, 1, 2].map(|k| m.bin(entry, Bin::Mul, a[k], n[k]));
+            let xy = m.bin(entry, Bin::Add, x, y);
+            m.bin(entry, Bin::Add, xy, z)
+        };
+        let (whole, i, j) = (along(n), along(ni), along(nj));
+        let zero = m.f32(0f32.to_bits());
+        let none = m.cmp(entry, pred::OEQ, whole, zero);
+        let ij = [i, j].map(|x| {
+            let q = m.bin(entry, Bin::SDiv, x, whole);
+            m.select(entry, none, zero, q)
+        });
+        self.solved.push((mode, ij));
+        Ok(ij)
+    }
+
+    /// `p0` P0 + `i` (P1 - P0) + `j` (P2 - P0) of channel `col` of input `id` (console row `row`)
+    /// behind a mesh program ([`with_triangles`]), where no input holds a vertex's own value.
+    /// The channel as the host interpolates it is P0 + a D1 + b D2 for the barycentrics a and b of
+    /// its mode, so its differences across the pixel quad are those of a and b weighed by D1 and
+    /// D2: one equation along x and one along y, solved for the two. In the entry block, where
+    /// all four lanes are.
+    fn solved_weights(&mut self, row: u8, id: usize, col: u8, p0: bool, i: Option<V>, j: Option<V>) -> Result<V, Why> {
+        // The mode the program interpolates the row in, if it does.
+        let asked = self.x.io.interps.iter().find_map(|(_, i)| match *i {
+            Interp::Interpolated { attribute, barycentric, .. } if attribute.row == row => interp_mode(barycentric),
+            _ => None,
+        });
+        let e = &mut self.s.inputs[id];
+        if e.comp != 9 {
+            return Err("a vertex's own integer behind a mesh shader, without barycentrics");
+        }
+        let mode = asked.unwrap_or(2);
+        if e.usage != 0 && e.interp != mode {
+            return Err("one input interpolated two ways");
+        }
+        e.interp = mode;
+        let entry = self.s.entry;
+        let f32t = self.s.t.f32;
+        let Val::I32(x) = self.load_any_input(id, col) else {
+            return Err("an input");
+        };
+        let x = self.s.m.cast(entry, Cast::Bitcast, x, f32t);
+        let [a, b] = self.solved_barycentrics(mode)?;
+        // DerivFineX, DerivFineY
+        let [[xx, xy], [ax, ay], [bx, by]] =
+            [x, a, b].map(|v| [85, 86].map(|op| self.s.op(entry, "unary.f32", Attr::ReadNone, f32t, op, &[v])));
+        let m = &mut self.s.m;
+        let mut det = |[a, b]: [V; 2], [c, d]: [V; 2]| {
+            let l = m.bin(entry, Bin::Mul, a, d);
+            let r = m.bin(entry, Bin::Mul, b, c);
+            m.bin(entry, Bin::Sub, l, r)
+        };
+        let whole = det([ax, ay], [bx, by]);
+        let (n1, n2) = (det([xx, xy], [bx, by]), det([ax, ay], [xx, xy]));
+        let zero = m.f32(0f32.to_bits());
+        let none = m.cmp(entry, pred::OEQ, whole, zero);
+        let [d1, d2] = [n1, n2].map(|n| {
+            let q = m.bin(entry, Bin::SDiv, n, whole);
+            m.select(entry, none, zero, q)
+        });
+        let mut sum = p0.then(|| {
+            let l = m.bin(entry, Bin::Mul, a, d1);
+            let r = m.bin(entry, Bin::Mul, b, d2);
+            let away = m.bin(entry, Bin::Add, l, r);
+            m.bin(entry, Bin::Sub, x, away)
+        });
+        for (w, d) in [(i, d1), (j, d2)] {
+            let Some(w) = w else { continue };
+            sum = Some(match sum {
+                Some(s) => self.fmad(w, d, s),
+                None => self.s.m.bin(self.cur, Bin::Mul, w, d),
+            });
+        }
+        let sum = sum.ok_or("an interpolation")?;
+        Ok(self.as_int(sum))
     }
 
     /// A row past every input's, for an input of ours, if the pixel program has one left.
@@ -13132,6 +13337,140 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Mesh: declares the outputs a pixel program solves its barycentrics from
+    /// ([`with_triangles`]) and the LDS they are gathered in, or leaves the program as it is if
+    /// they do not fit (D3D12: 32 rows and 32 KiB of vertex and primitive outputs together, 28 KiB
+    /// of LDS).
+    fn hand_on_triangles(&mut self, mesh: super::shader::Mesh) {
+        use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
+        let threads = self.s.threads.expect("mesh")[0];
+        // (Lane n writes vertex n and primitive n alone.)
+        let (count, prims) = (mesh.max_vertices.min(threads), mesh.max_primitives.min(threads));
+        // (Not one the program exports to without an element: that export would land in ours.)
+        let StageIo::Ms(io) = &self.x.native.io else { return };
+        let rows = |of: &[SigElement], primitive: bool| -> std::collections::BTreeSet<u32> {
+            let named = io.outputs.iter().filter(|o| (o.param & 0x80 != 0) == primitive);
+            of.iter().filter_map(|e| e.row).chain(named.map(|o| u32::from(o.row))).collect()
+        };
+        let (vrows, prows) = (rows(&self.s.outputs, false), rows(&self.s.prims, true));
+        let free = |taken: &std::collections::BTreeSet<u32>| {
+            (0..32u32).filter(|r| !taken.contains(r)).take(3).collect::<Vec<_>>()
+        };
+        let (Some(&row), &[r0, r1, r2]) = (free(&vrows).first(), &free(&prows)[..]) else { return };
+        let mut outputs = self.s.outputs.clone();
+        outputs.push(triangle_element(EMULATED_CLIP, 0, 2, row, 7));
+        let mut corners = self.s.prims.clone();
+        for (k, row) in [r0, r1, r2].into_iter().enumerate() {
+            corners.push(triangle_element(EMULATED_TRIANGLE, k as u32, 1, row, 7));
+        }
+        let need = 3 * count + prims;
+        if vrows.len() + prows.len() + 4 > 32
+            || mesh_output_bytes(&outputs, &corners, count, prims) > MESH_OUTPUT_LIMIT
+            || self.s.lds_dwords + need > 28 * 1024 / 4
+        {
+            return;
+        }
+        let first = corners.len() - 3;
+        self.triangles = Some(Triangles {
+            vertices: self.s.lds_dwords,
+            primitives: self.s.lds_dwords + 3 * count,
+            count,
+            clip: outputs.len() - 1,
+            corners: [first, first + 1, first + 2],
+            end: None,
+        });
+        self.s.lds_dwords += need;
+        (self.s.outputs, self.s.prims) = (outputs, corners);
+    }
+
+    /// The LDS dword `at` dwords (times `each`) past `base`, as a pointer.
+    fn triangle_dword(&mut self, base: u32, at: V, each: u32, plus: u32) -> V {
+        let c = self.cur;
+        let (each, base) = (self.s.m.i32(each), self.s.m.i32(base + plus));
+        let at = self.s.m.bin(c, Bin::Mul, at, each);
+        let at = self.s.m.bin(c, Bin::Add, at, base);
+        let lds = self.s.lds();
+        self.s.m.element(c, lds, at)
+    }
+
+    /// At the lane's position export: its vertex's clip x, y and w as the output of ours, and in
+    /// LDS for the triangles that use it.
+    fn hand_on_position(&mut self, values: [Option<Value>; 4]) -> Result<(), Why> {
+        let Some(t) = self.triangles else { return Ok(()) };
+        let flat = self.mesh_thread();
+        let void = self.s.t.void;
+        for (col, v) in [values[0], values[1], values[3]].into_iter().enumerate() {
+            let v = self.i32_of(v.ok_or("a position export without x, y or w")?)?;
+            let f = self.as_float(v);
+            let args = [self.s.m.i32(t.clip as u32), self.s.m.i32(0), self.s.m.i8(col as u8), f, flat];
+            self.s.op(self.cur, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+            let to = self.triangle_dword(t.vertices, flat, 3, col as u32);
+            self.s.m.store(self.cur, to, v);
+        }
+        Ok(())
+    }
+
+    /// At the lane's primitive export: its corners in LDS.
+    fn hand_on_corners(&mut self, corners: [V; 3]) {
+        let Some(t) = self.triangles else { return };
+        let c = self.cur;
+        let mut word = corners[0];
+        for (k, &corner) in corners.iter().enumerate().skip(1) {
+            let shift = self.s.m.i32(10 * k as u32);
+            let corner = self.s.m.bin(c, Bin::Shl, corner, shift);
+            word = self.s.m.bin(c, Bin::Or, word, corner);
+        }
+        let flat = self.mesh_thread();
+        let to = self.triangle_dword(t.primitives, flat, 1, 0);
+        self.s.m.store(self.cur, to, word);
+    }
+
+    /// How a lane of this program ends: at once, or for a mesh program that hands on its
+    /// triangles in one block all lanes of the group come to and meet in. There each lane writes
+    /// its primitive's corners, which other lanes may have exported. (A primitive no lane
+    /// exported is culled, whatever its corners.)
+    fn lane_end(&mut self) -> Term {
+        let Some(mut t) = self.triangles else { return Term::Ret };
+        if let Some(end) = t.end {
+            return Term::Br(end);
+        }
+        let end = self.s.m.new_block();
+        t.end = Some(end);
+        self.triangles = Some(t);
+        let was = std::mem::replace(&mut self.cur, end);
+        let (void, i32t) = (self.s.t.void, self.s.t.i32);
+        let mode = self.s.m.i32(MEETING_MODE);
+        self.s.op(end, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let flat = self.mesh_thread();
+        let declared = self.s.mesh.expect("mesh").max_primitives;
+        let guard = (self.s.threads.expect("mesh")[0] > declared).then(|| {
+            let declared = self.s.m.i32(declared);
+            self.s.m.cmp(end, pred::IULT, flat, declared)
+        });
+        let at = self.begin_guarded(guard);
+        let from = self.triangle_dword(t.primitives, flat, 1, 0);
+        let word = self.s.m.load(self.cur, from);
+        for (k, id) in t.corners.into_iter().enumerate() {
+            let c = self.cur;
+            let (shift, mask, last) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x3FF), self.s.m.i32(t.count - 1));
+            let corner = self.s.m.bin(c, Bin::LShr, word, shift);
+            let corner = self.s.m.bin(c, Bin::And, corner, mask);
+            // UMin: an unwritten word names no place outside.
+            let corner = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[corner, last]);
+            for col in 0..3u8 {
+                let from = self.triangle_dword(t.vertices, corner, 3, u32::from(col));
+                let x = self.s.m.load(self.cur, from);
+                let x = self.as_float(x);
+                let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col), x, flat];
+                self.s.op(self.cur, "storePrimitiveOutput.f32", Attr::NoUnwind, void, 172, &args);
+            }
+        }
+        self.end_guarded(at, &[]);
+        self.s.m.terminate(self.cur, Term::Ret);
+        self.cur = was;
+        Term::Br(end)
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -20239,6 +20578,11 @@ impl<'a> Lower<'a> {
                 };
                 (attribute, eval)
             }
+            // Behind a mesh program that hands on its triangles, an element that is also
+            // interpolated has one mode there: P0 is solved from it.
+            Interp::Vertex { attribute, vertex: 2 } if triangles() && self.interpolated(attribute.row) => {
+                (attribute, Eval::Weights { p0: true, i: None, j: None })
+            }
             // P0, the provoking vertex: a flat (nointerpolation) input.
             Interp::Vertex {
                 attribute,
@@ -20390,9 +20734,10 @@ impl<'a> Lower<'a> {
 
     /// Whether the program reads attribute row `row` per vertex (an
     /// interpolation with computed barycentrics, or P10 or P20): then its
-    /// element is declared constant and read with `attributeAtVertex`.
+    /// element is declared constant and read with `attributeAtVertex`. None is behind a mesh
+    /// program that hands on its triangles ([`Self::solved_weights`]).
     fn per_vertex(&self, row: u8) -> bool {
-        self.x.io.interps.iter().any(|(_, i)| match *i {
+        !triangles() && self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {
                 attribute.row == row && vertex != 2 && self.interpolated(row)
@@ -20417,6 +20762,11 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        if let Eval::Weights { p0, i, j } = eval
+            && triangles()
+        {
+            return self.solved_weights(row, id, col, p0, i, j);
+        }
         let mode = match eval {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
@@ -22655,6 +23005,9 @@ impl<'a> Lower<'a> {
                 &args,
             );
         }
+        if e.target == Target::Position(0) {
+            self.hand_on_position(e.values)?;
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -22726,6 +23079,7 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        self.hand_on_corners(indices);
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -22745,7 +23099,7 @@ impl<'a> Lower<'a> {
             .s
             .outputs
             .iter()
-            .filter(|o| o.kind == 0)
+            .filter(|o| o.kind == 0 && o.name != EMULATED_CLIP)
             .filter_map(|o| o.row)
             .filter(|&r| !named(r))
             .collect();
@@ -22964,7 +23318,7 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
-                Term::Ret
+                self.lane_end()
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -23298,7 +23652,8 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.s.m.terminate(a, Term::Ret);
+        let end = self.lane_end();
+        self.s.m.terminate(a, end);
         self.abort = Some(a);
         a
     }
