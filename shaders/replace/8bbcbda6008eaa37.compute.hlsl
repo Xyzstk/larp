@@ -162,7 +162,7 @@ LARP_PRECISE float density(ByteAddressBuffer frame, uint base, uint channel, flo
 
 struct Cascades
 {
-    float3 scale[4], offset[4];
+    uint base;
     float limit;
     bool useDepth, useFirst;
 };
@@ -185,19 +185,21 @@ LARP_PRECISE float extent(float3 p, bool useDepth)
 
 // Pick the first cascade inside the margin, falling back to the fourth.
 // The unscaled row is needed when interpolating taps in one cascade.
-Projection project(Cascades c, float3 pointInLight)
+Projection project(ByteAddressBuffer shadow, Cascades c, float3 pointInLight)
 {
     Projection p;
-    [unroll] for (int i = 3; i >= 0; --i)
+    // Load only the candidate being tested. The last level also covers unordered comparisons.
+    [loop] for (uint i = c.useFirst ? 0u : 1u; i < 4; ++i)
     {
-        LARP_PRECISE float3 q = mad(c.scale[i], pointInLight, c.offset[i]);
+        LARP_PRECISE float3 scale = asfloat(shadow.Load3(c.base + 144 + 16 * i));
+        LARP_PRECISE float3 offset = asfloat(shadow.Load3(c.base + 208 + 16 * i));
+        LARP_PRECISE float3 q = mad(scale, pointInLight, offset);
         LARP_PRECISE float r = extent(q, c.useDepth);
-        if ((i == 3) | (((i != 0) | c.useFirst) & (c.limit > r)))
-        {
-            p.level = i;
-            p.extent = r;
-            p.coord = q;
-        }
+        p.level = i;
+        p.extent = r;
+        p.coord = q;
+        if ((i == 3) | (c.limit > r))
+            break;
     }
     LARP_PRECISE float row = (0.5f + float(p.level)) + p.coord.y;
     p.row = row;
@@ -210,8 +212,11 @@ bool inside(Projection p)
     return !((p.coord.z < 0) | (p.coord.z > 1)) & (abs(p.extent) <= 0.5f);
 }
 
-LARP_PRECISE float3 lightSpace(float3 q, float3 x, float3 y, float3 z)
+LARP_PRECISE float3 lightSpace(float3 q, ByteAddressBuffer shadow, uint base)
 {
+    LARP_PRECISE float3 x = asfloat(shadow.Load3(base));
+    LARP_PRECISE float3 y = asfloat(shadow.Load3(base + 16));
+    LARP_PRECISE float3 z = asfloat(shadow.Load3(base + 32));
     return mad(z, q.z, mad(y, q.y, product3(x, q.x)));
 }
 
@@ -259,20 +264,8 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     Texture2D<float4> surfaceMap = ResourceDescriptorHeap[slot(pass(160))];
     Texture2D<float4> densityDepth = ResourceDescriptorHeap[slot(pass(192))];
     Texture2D<float4> materialMap = ResourceDescriptorHeap[slot(pass(256))];
-#ifndef LARP_FAST_REPLACE
-    RWTexture2D<float4> materialThroughput = ResourceDescriptorHeap[slot(pass(288))];
-    RWTexture2D<float4> fullThroughput = ResourceDescriptorHeap[slot(pass(320))];
-#endif
     RWTexture3D<float4> volumeThroughput = ResourceDescriptorHeap[slot(pass(352))];
     RWTexture3D<float4> volumeScatter = ResourceDescriptorHeap[slot(pass(384))];
-#ifndef LARP_FAST_REPLACE
-    RWTexture2D<float4> luminanceOut = ResourceDescriptorHeap[slot(pass(416))];
-    RWTexture2D<float4> materialColor = ResourceDescriptorHeap[slot(pass(448))];
-    RWTexture2D<float4> motionOut = ResourceDescriptorHeap[slot(pass(480))];
-    RWTexture2D<float4> fullColor = ResourceDescriptorHeap[slot(pass(512))];
-    RWTexture2D<float4> clearOut = ResourceDescriptorHeap[slot(pass(544))];
-    RWTexture2D<float4> densityOut = ResourceDescriptorHeap[slot(pass(576))];
-#endif
     Texture2D<float4> phaseMap = ResourceDescriptorHeap[slot(scene(1088))];
     Texture3D<float4> stepMap = ResourceDescriptorHeap[slot(scene(1120))];
     Texture2DArray<float4> skyLower = ResourceDescriptorHeap[slot(scene(1152))];
@@ -399,7 +392,16 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     LARP_PRECISE float3 materialScatter = 0, materialTransmission = 1;
     LARP_PRECISE float3 weightedMotion = 0;
     LARP_PRECISE float totalWeight = 0, weightedDepth = 0, filteredDepth = nearDepth;
-    LARP_PRECISE float previousSliceDepth = 0, distanceAlongRay = nearDepth;
+    LARP_PRECISE float distanceAlongRay = nearDepth;
+    // The volume parameters and writer selection are invariant across the march.
+    // Carry the previous end index, including across empty spans.
+    LARP_PRECISE float invRange = 0;
+    int begin = 0;
+    if (writeVolume)
+    {
+        invRange = 1 / asfloat(volume.Load(volumeBase + 576));
+        begin = sliceFor(0, invRange, asfloat(sliceParams.xy));
+    }
     LARP_PRECISE float maxDensity = 0, steps = 0, boundary = 0;
     bool crossedMaterial = false;
     if ((cutoff < 1) & (nearDepth <= farDepth))
@@ -879,14 +881,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 c.limit = 0.5f - (asfloat(shadow.Load(shadowBase + 376)) + asfloat(shadow.Load(shadowBase + 376)));
                 c.useDepth = shadow.Load(shadowBase + 452) != 0;
                 c.useFirst = view.Load(viewBase + 1324) == asuint(1.0f);
-                [unroll] for (uint level = 0; level < 4; ++level)
-                {
-                    c.scale[level] = asfloat(shadow.Load3(shadowBase + 144 + 16 * level));
-                    c.offset[level] = asfloat(shadow.Load3(shadowBase + 208 + 16 * level));
-                }
-                LARP_PRECISE float3 axisX = asfloat(shadow.Load3(shadowBase));
-                LARP_PRECISE float3 axisY = asfloat(shadow.Load3(shadowBase + 16));
-                LARP_PRECISE float3 axisZ = asfloat(shadow.Load3(shadowBase + 32));
+                c.base = shadowBase;
 #ifdef LARP_FAST_REPLACE
                 float weight = shadowRayWeight;
 #else
@@ -898,7 +893,10 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
 #endif
                 LARP_PRECISE float fade = saturate(product(0.071428575f, distanceAlongRay - 16));
                 LARP_PRECISE float count = max(1, round(mad(mad(-weight, countRange, -1), fade, mad(weight, countRange, 2))));
-                Projection center = project(c, lightSpace(float3(worldX, worldY, worldZ), axisX, axisY, axisZ));
+                // Finish all light-space transforms before walking the cascades so the
+                // three basis vectors do not have to survive the projection loop.
+                LARP_PRECISE float3 centerLight = lightSpace(float3(worldX, worldY, worldZ), shadow, shadowBase);
+                LARP_PRECISE float3 p = 0, delta = 0;
                 sunVisibility = unitWeight;
                 if (count > 1)
                 {
@@ -912,15 +910,19 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                     LARP_PRECISE float3 start = eye + mad(distanceAlongRay, ray, negativeEye);
                     LARP_PRECISE float3 finish = eye + mad(stepLength + distanceAlongRay, ray, negativeEye);
 #endif
-                    LARP_PRECISE float3 p = lightSpace(start, axisX, axisY, axisZ);
-                    LARP_PRECISE float3 delta = lightSpace(finish, axisX, axisY, axisZ) - p;
+                    p = lightSpace(start, shadow, shadowBase);
+                    delta = lightSpace(finish, shadow, shadowBase) - p;
+                }
+                Projection center = project(shadow, c, centerLight);
+                if (count > 1)
+                {
                     LARP_PRECISE float invCount = 1 / count;
                     LARP_PRECISE float endTap = (jitter - 1) + count;
                     LARP_PRECISE float3 firstPoint = mad(product(jitter, invCount), delta, p);
-                    Projection first = project(c, firstPoint);
+                    Projection first = project(shadow, c, firstPoint);
                     if (inside(first))
                     {
-                        Projection last = project(c, mad(product(endTap, invCount), delta, p));
+                        Projection last = project(shadow, c, mad(product(endTap, invCount), delta, p));
                         LARP_PRECISE float3 tint = shadowTint(center, shadowDepth, shadowColors);
                         LARP_PRECISE float sum = compareShadow(first.coord, shadowMap);
                         LARP_PRECISE float span = count - 1;
@@ -936,7 +938,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                             if (first.level == last.level)
                                 q = mad(t, projectedStep, first.coord);
                             else
-                                q = project(c, mad(t, stride, firstPoint)).coord;
+                                q = project(shadow, c, mad(t, stride, firstPoint)).coord;
                             sum = compareShadow(q, shadowMap) + sum;
                         }
                         sum = compareShadow(last.coord, shadowMap) + sum;
@@ -1138,12 +1140,10 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
             // The first span starts at zero even if nearDepth was clipped.
             if (writeVolume)
             {
-                LARP_PRECISE float invRange = 1 / asfloat(volume.Load(volumeBase + 576));
-                int begin = sliceFor(previousSliceDepth, invRange, asfloat(sliceParams.xy));
                 int end = sliceFor(nextDistance, invRange, asfloat(sliceParams.xy));
                 if (!storeSlices(volumeScatter, volumeThroughput, cell, begin, end, end, scatter, transmission)) return;
+                begin = end;
             }
-            previousSliceDepth = nextDistance;
             if (!(nextDistance > densityLimit.x))
                 maxDensity = max(maxDensity, samplePeak);
             distanceAlongRay = nextDistance;
@@ -1203,8 +1203,6 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
 
     if (writeVolume)
     {
-        LARP_PRECISE float invRange = 1 / asfloat(volume.Load(volumeBase + 576));
-        int begin = sliceFor(previousSliceDepth, invRange, asfloat(sliceParams.xy));
         if (begin < 68)
         {
             int last = sliceFor(farDepth, invRange, asfloat(sliceParams.xy));
@@ -1258,7 +1256,6 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     LARP_PRECISE float multiplier = asfloat(exposure.Load(exposureBase + 4));
     LARP_PRECISE float3 color = product3(multiplier, scatter);
     LARP_PRECISE float luma = mad(0.0721f, color.z, mad(0.2125f, color.x, product(0.7154f, color.y)));
-#ifdef LARP_FAST_REPLACE
     // Resolve pixel outputs only after the nested marches release their temporaries.
     RWTexture2D<float4> materialThroughput = ResourceDescriptorHeap[slot(pass(288))];
     RWTexture2D<float4> fullThroughput = ResourceDescriptorHeap[slot(pass(320))];
@@ -1268,7 +1265,6 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     RWTexture2D<float4> fullColor = ResourceDescriptorHeap[slot(pass(512))];
     RWTexture2D<float4> clearOut = ResourceDescriptorHeap[slot(pass(544))];
     RWTexture2D<float4> densityOut = ResourceDescriptorHeap[slot(pass(576))];
-#endif
     fullColor[pixel] = float4(color, 0);
 #ifdef LARP_FAST_REPLACE
     materialColor[pixel] = float4(product3(multiplier, useMaterial ? materialScatter : scatter), 0);

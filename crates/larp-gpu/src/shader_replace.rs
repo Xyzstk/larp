@@ -351,8 +351,13 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
     )
 }
 
-// Limit these replacements to wave32 profiles until runtime equivalence is verified on AMD wave64.
-const WAVE32_ONLY_COMPUTE: &[&str] = &["2dc364df5d3278b8", "940c2635dc1312f4", "e535cfd7baac93b8"];
+// Limit wave32-required compute replacements to wave32 profiles.
+const WAVE32_ONLY_COMPUTE: &[&str] = &[
+    "2dc364df5d3278b8",
+    "940c2635dc1312f4",
+    "e535cfd7baac93b8",
+    "f0c91b4d2578f5bf",
+];
 
 fn wave_profile_allowed(hash: &str, stage: &str, host_wave32: bool) -> bool {
     host_wave32 || stage != "compute" || !WAVE32_ONLY_COMPUTE.contains(&hash)
@@ -1977,21 +1982,26 @@ mod tests {
 
     #[test]
     fn final_gather_compute_requires_wave32() {
-        assert!(super::wave_profile_allowed("2dc364df5d3278b8", "compute", true));
-        assert!(super::wave_profile_allowed("940c2635dc1312f4", "compute", true));
-        assert!(super::wave_profile_allowed("e535cfd7baac93b8", "compute", true));
-        assert!(!super::wave_profile_allowed("2dc364df5d3278b8", "compute", false));
-        assert!(!super::wave_profile_allowed("940c2635dc1312f4", "compute", false));
-        assert!(!super::wave_profile_allowed("e535cfd7baac93b8", "compute", false));
+        for hash in [
+            "2dc364df5d3278b8",
+            "940c2635dc1312f4",
+            "e535cfd7baac93b8",
+            "f0c91b4d2578f5bf",
+        ] {
+            assert!(super::wave_profile_allowed(hash, "compute", true));
+            assert!(!super::wave_profile_allowed(hash, "compute", false));
+        }
     }
 
     #[test]
     fn other_compute_programs_and_stages_allow_both_wave_profiles() {
         for wave32 in [false, true] {
             assert!(super::wave_profile_allowed("191ecaed66eea3b1", "compute", wave32));
+            assert!(super::wave_profile_allowed("34fb51b8a0312e82", "compute", wave32));
             assert!(super::wave_profile_allowed("2dc364df5d3278b8", "pixel", wave32));
             assert!(super::wave_profile_allowed("940c2635dc1312f4", "pixel", wave32));
             assert!(super::wave_profile_allowed("e535cfd7baac93b8", "pixel", wave32));
+            assert!(super::wave_profile_allowed("f0c91b4d2578f5bf", "pixel", wave32));
         }
     }
 
