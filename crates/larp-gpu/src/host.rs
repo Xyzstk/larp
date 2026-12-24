@@ -24941,6 +24941,35 @@ impl HostList {
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None, None];
     }
 
+    /// Closes a recording that will never be submitted, if it is still open, so that the list can
+    /// be given back ([`HostList::release_collecting`]). None of a title close's work is done
+    /// for it. After an error the list can neither be given back nor opened again.
+    ///
+    /// The preludes and the list behind are closed by the call that records them. One that is
+    /// open all the same is an error too: its allocator must not be reset under it.
+    pub(crate) fn close_cancelled(&mut self) -> windows::core::Result<()> {
+        let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
+        if leases.iter().enumerate().any(|(side, l)| side != LEASE_LIST && l.as_ref().is_some_and(|l| l.recording())) {
+            return Err(windows::Win32::Foundation::E_UNEXPECTED.into());
+        }
+        if let Some(lease) = leases[LEASE_LIST].as_ref().filter(|lease| lease.recording()) {
+            // SAFETY: our list, open on this lease; nothing records into it any more, as the
+            // caller owns it.
+            unsafe { self.list.Close()? };
+            lease.closed();
+        }
+        #[cfg(debug_assertions)]
+        self.closed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Leaves the prelude open, as no caller does.
+    #[cfg(test)]
+    pub(crate) fn open_prelude(&self) {
+        let list = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list(self.list_kind())));
+        self.open_side(LEASE_PRELUDE, list.as_ref().expect("a prelude")).expect("the prelude opens");
+    }
+
     #[cfg(test)]
     pub(crate) fn release(&self) {
         let mut evicted = RecycledBindBuffers::default();

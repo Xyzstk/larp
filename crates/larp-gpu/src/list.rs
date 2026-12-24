@@ -160,9 +160,9 @@ impl OpenEvents {
     }
 }
 
-/// Dropped title lists' host lists, kept for the run with `LARP_COMMAND_MEMORY=keep` (the
-/// default on an Intel card under Windows, [`keep_command_memory`]) so their command
-/// memory is never released while other lists run. Empty on every other host.
+/// Host lists whose recording was never submitted and did not close: D3D12 cannot open such a list
+/// again, and with [`keep_command_memory`] its command memory is not released while other lists
+/// run, so they stay for the run. Empty where command memory is released.
 static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
 
 impl List {
@@ -191,18 +191,49 @@ impl Drop for List {
     fn drop(&mut self) {
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
         if keep_command_memory() {
-            let mut kept = Vec::new();
-            if let Some(host) = self.host.take() {
-                kept.push(Idle(host, 0));
-            }
-            for part in std::mem::take(&mut self.earlier) {
-                kept.push(Idle(part.host, 0));
-            }
-            if !kept.is_empty() {
-                KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).extend(kept);
-            }
+            let hosts = self.host.take().into_iter().chain(self.earlier.drain(..).map(|part| part.host));
+            give_back_cancelled(hosts, &IDLE, &KEPT_DROPPED);
         }
     }
+}
+
+/// Where command memory is never released ([`keep_command_memory`]): gives back host lists the
+/// title will not submit, for [`fresh_list`], [`spare_list`] and the title's next lists. Each is a
+/// spare holding nothing, or a recording the title dropped or reset. None is on the card: a
+/// submission takes a list's host lists from it ([`detach`]) or has waited for them.
+fn give_back_cancelled(
+    hosts: impl Iterator<Item = crate::host::HostList>,
+    idle: &std::sync::Mutex<(Vec<Idle>, u64)>,
+    kept: &std::sync::Mutex<Vec<Idle>>,
+) {
+    let mut evicted = crate::host::RecycledBindBuffers::default();
+    for mut host in hosts {
+        if !host.released() {
+            if let Err(e) = host.close_cancelled() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(error = %e, "command lists: a dropped recording did not close; its list is not used again (said once)");
+                });
+                // It never runs: what is freed later must not wait for it.
+                drop(host.take_live());
+                kept.lock().unwrap_or_else(|e| e.into_inner()).push(Idle(host, 0));
+                continue;
+            }
+            host.release_collecting(&mut evicted);
+        }
+        let bytes = host.scratch_kept();
+        let mut idle = idle.lock().unwrap_or_else(|e| e.into_inner());
+        idle.0.push(Idle(host, bytes));
+        idle.1 += bytes;
+    }
+}
+
+/// The parts of a recording that was cut and never submitted go.
+fn drop_parts(parts: &mut Vec<Part>) {
+    if !parts.is_empty() && keep_command_memory() {
+        give_back_cancelled(parts.drain(..).map(|part| part.host), &IDLE, &KEPT_DROPPED);
+    }
+    parts.clear();
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -1937,7 +1968,7 @@ pub(super) fn discard_back(this: This, closed: bool) {
     }
     // SAFETY: `thin` owns this unsubmitted back list exclusively on this thread.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    list.earlier.clear();
+    drop_parts(&mut list.earlier);
     list.gate.clear();
     list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
     list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1952,6 +1983,25 @@ pub(super) fn discard_back(this: This, closed: bool) {
     }
 }
 
+fn title_host(
+    kind: u32,
+    make: impl FnOnce() -> Option<crate::host::HostList>,
+) -> Option<crate::host::HostList> {
+    let given_back = if keep_command_memory() {
+        idle_list(false)
+    } else {
+        None
+    };
+    let list = match given_back {
+        Some(list) => {
+            list.open();
+            list
+        }
+        None => make()?,
+    };
+    list.rr.records_for(kind);
+    Some(list)
+}
 fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
     Box::new(List {
         object: match (crate::device::newer(), made == Made::Front) {
@@ -1970,16 +2020,17 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         uploads: Default::default(),
         has_uploads: Default::default(),
         host: match made {
-            Made::Title => crate::host::host().and_then(|h| match h.new_list() {
-                Ok(mut list) => {
-                    list.mark_title();
-                    list.rr.records_for(kind);
-                    Some(list)
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "command lists: no host command list");
-                    None
-                }
+            Made::Title => crate::host::host().and_then(|h| {
+                title_host(kind, || match h.new_list() {
+                    Ok(mut list) => {
+                        list.mark_title();
+                        Some(list)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "command lists: no host command list");
+                        None
+                    }
+                })
             }),
             Made::Front => None,
             // (Opened by its stream's reset, which tells it its kind.)
@@ -2073,7 +2124,7 @@ fn reset_list(this: This, pipeline: This) {
         if std::mem::take(list.has_uploads.get_mut()) {
             list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        list.earlier.clear();
+        drop_parts(&mut list.earlier);
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -5617,6 +5668,80 @@ mod pix_table_tests {
     }
 
     #[test]
+    fn a_spare_of_a_dropped_list_is_given_back() {
+        use windows::core::Interface;
+
+        let (idle, kept) = (std::sync::Mutex::default(), std::sync::Mutex::default());
+        let (host, log) = mock_host_list();
+        assert!(host.released(), "holds no allocator");
+        let native = host.list.as_raw();
+        give_back_cancelled(std::iter::once(host), &idle, &kept);
+        let idle = idle.into_inner().unwrap().0;
+        assert_eq!(idle.iter().map(|i| i.0.list.as_raw()).collect::<Vec<_>>(), [native]);
+        assert!(kept.into_inner().unwrap().is_empty());
+        assert!(log.ops.lock().unwrap().is_empty(), "it is closed already");
+        log.assert_no_failures();
+    }
+
+    /// Recordings dropped open and closed, as a title's list and its earlier parts are.
+    #[test]
+    #[ignore = "requires a D3D12 host"]
+    fn dropped_recordings_are_given_back_and_open_again() {
+        use windows::core::Interface;
+
+        let host = crate::host::host().expect("a D3D12 host");
+        let (idle, kept) = (std::sync::Mutex::default(), std::sync::Mutex::default());
+        let recordings = [false, true].map(|closed| {
+            let list = host.new_list().expect("a list");
+            crate::barriers::record_global(&list, Some(&crate::barriers::FULL), &[]);
+            if closed {
+                list.close();
+            }
+            assert!(!list.released());
+            list
+        });
+        let natives = recordings.each_ref().map(|l| l.list.as_raw());
+        give_back_cancelled(recordings.into_iter(), &idle, &kept);
+        assert!(kept.into_inner().unwrap().is_empty());
+        let given_back = idle.into_inner().unwrap().0;
+        assert_eq!(given_back.iter().map(|i| i.0.list.as_raw()).collect::<Vec<_>>(), natives);
+        for Idle(list, _) in given_back {
+            assert!(list.released(), "its allocator went back");
+            list.open();
+            list.close();
+            host.execute(&[&list]);
+        }
+    }
+
+    /// Neither is given back: a recording that does not close, and one with a prelude still open.
+    #[test]
+    #[ignore = "requires a D3D12 host"]
+    fn a_dropped_recording_that_cannot_close_is_kept_with_its_allocators() {
+        use windows::core::Interface;
+
+        let host = crate::host::host().expect("a D3D12 host");
+        let (idle, kept) = (std::sync::Mutex::default(), std::sync::Mutex::default());
+        let broken = host.new_list().expect("a list");
+        // Closed behind the lease's back: the second Close fails.
+        // SAFETY: an open list of ours.
+        unsafe { broken.list.Close() }.expect("the first Close");
+        let prelude_open = host.new_list().expect("a list");
+        prelude_open.open_prelude();
+        for list in [&broken, &prelude_open] {
+            let mut live = crate::descriptor::stage::Live::default();
+            live.begin();
+            list.live_since(live);
+        }
+        let natives = [&broken, &prelude_open].map(|l| l.list.as_raw());
+        give_back_cancelled([broken, prelude_open].into_iter(), &idle, &kept);
+        assert!(idle.into_inner().unwrap().0.is_empty(), "neither may be opened again");
+        let kept = kept.into_inner().unwrap();
+        assert_eq!(kept.iter().map(|i| i.0.list.as_raw()).collect::<Vec<_>>(), natives);
+        assert!(kept.iter().all(|i| !i.0.released()), "their allocators are not reset");
+        assert!(kept.iter().all(|i| i.0.take_live().serial() == 0), "nothing freed later waits for them");
+    }
+
+    #[test]
     fn closed_recording_transfers_uploads_and_leaves_the_spare_empty() {
         let mut list = test_list(mock_host_list().0);
         let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
@@ -8091,5 +8216,70 @@ mod spare_states_tests {
         }
         assert_eq!(pool.states.len(), IDLE_MOST.0);
         assert!(pool.keep(crate::draw::State::default(), 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod dropped_pool_tests {
+    use super::{IDLE, KEPT_DROPPED, Part, drop_parts, give_back_cancelled, idle_list, title_host};
+    use crate::host::HostList;
+    use windows::core::Interface;
+
+    /// A closed list of the card on no allocator, as a pooled one is.
+    fn spare() -> HostList {
+        let list = crate::host::host().expect("a D3D12 host").new_list().expect("a list");
+        list.close();
+        list.release_collecting(&mut crate::host::RecycledBindBuffers::default());
+        list
+    }
+
+    /// Opening a list takes an allocator from the card.
+    #[test]
+    #[ignore = "requires a D3D12 host"]
+    fn dropped_title_pool_reopens_and_recycles_parts() {
+        const NAME: &str = "dropped_title_pool_reopens_and_recycles_parts";
+        // The pools are the process's, and whether command memory is kept is read once.
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[("LARP_COMMAND_MEMORY", "keep")], || {
+            assert!(IDLE.lock().unwrap().0.is_empty());
+            assert!(KEPT_DROPPED.lock().unwrap().is_empty());
+
+            // The production title acquisition must reopen the pooled host list,
+            // not call the fallback allocator.
+            let host = spare();
+            assert!(host.released());
+            let native = host.list.as_raw();
+            give_back_cancelled(std::iter::once(host), &IDLE, &KEPT_DROPPED);
+            let opened = title_host(0, || panic!("pool miss")).expect("reused list");
+            assert_eq!(opened.list.as_raw(), native);
+            assert!(
+                !opened.released(),
+                "production title acquisition reopened the pooled list"
+            );
+
+            let local_idle = std::sync::Mutex::default();
+            let local_kept = std::sync::Mutex::default();
+            give_back_cancelled(std::iter::once(opened), &local_idle, &local_kept);
+            assert!(local_kept.into_inner().unwrap().is_empty());
+            assert_eq!(local_idle.into_inner().unwrap().0.len(), 1);
+
+            // reset_list and discard_back both use drop_parts for unsubmitted parts.
+            let host = spare();
+            let native = host.list.as_raw();
+            host.open();
+            assert!(!host.released(), "an unsubmitted part is still recording");
+            let mut parts = vec![Part {
+                waits: Vec::new(),
+                host,
+            }];
+            drop_parts(&mut parts);
+            assert!(parts.is_empty(), "unsubmitted earlier parts are drained");
+            let recycled = idle_list(false).expect("reset/discard returned the earlier host list");
+            assert_eq!(recycled.list.as_raw(), native);
+            assert!(recycled.released());
+            drop(recycled);
+
+            assert!(IDLE.lock().unwrap().0.is_empty());
+            assert!(KEPT_DROPPED.lock().unwrap().is_empty());
+        });
     }
 }

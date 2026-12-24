@@ -238,6 +238,11 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    /// Whether the list is still open on it.
+    pub(crate) fn recording(&self) -> bool {
+        self.recording.load(Relaxed)
+    }
+
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
