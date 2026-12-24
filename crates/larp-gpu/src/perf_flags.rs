@@ -65,6 +65,29 @@ pub(crate) fn opt_list_reuse() -> bool {
     env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
 }
 
+/// Whether textures, copies of title memory, ray tracing's structures and the
+/// space of streamed buffers the title let go wait for the lists recorded by
+/// then as well as for the submissions running (`LARP_HOLD_FREED`,
+/// `crate::host::retire_held`, `crate::pieces`). On
+/// for AMD cards unless said otherwise: there a list that names such memory
+/// after it is freed faults and the device is removed, and the card's
+/// removal reports named freed textures and heaps.
+pub(crate) fn hold_freed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let asked = larp_core::switch::asked_in("LARP_HOLD_FREED", std::env::var_os("LARP_HOLD_FREED").as_deref());
+    // The card is known once the host device is made. Before that nothing was
+    // submitted, and the answer is not kept.
+    let Some(host) = crate::host::host_if_initialized() else { return asked.unwrap_or(false) };
+    *ON.get_or_init(|| {
+        let on = asked.unwrap_or(host.is_amd());
+        tracing::info!(on, "freed textures, copies and structures wait for the lists recorded before (LARP_HOLD_FREED)");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

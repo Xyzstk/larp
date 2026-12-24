@@ -1319,7 +1319,7 @@ impl Drop for TextureUnlock {
             // Take the batch first: a release may re-enter the registry.
             for action in AFTER_UNLOCK.take() {
                 match action {
-                    AfterUnlock::Retire(owners) => crate::host::retire(Retiring(owners)),
+                    AfterUnlock::Retire(owners) => crate::host::retire_held(Retiring(owners), crate::host::retire),
                     AfterUnlock::Release(owners) => drop(owners),
                 }
             }
@@ -1349,7 +1349,7 @@ impl Drop for Hosted {
             return;
         }
         if TEXTURE_LOCKS.get() == 0 {
-            crate::host::retire(Retiring(owners));
+            crate::host::retire_held(Retiring(owners), crate::host::retire);
         } else {
             AFTER_UNLOCK.with_borrow_mut(|queue| queue.push(AfterUnlock::Retire(owners)));
         }

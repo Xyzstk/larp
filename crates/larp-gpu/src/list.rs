@@ -175,6 +175,16 @@ impl List {
         let state = std::mem::replace(self.state.get_mut(), spare_state());
         (uploads, state)
     }
+
+    /// What was recorded is never submitted, and the list waits among the
+    /// unused ones: its places in the order of lists end now, not at its next
+    /// reset, or all that is freed meanwhile waits for a list that never runs.
+    fn never_runs(&mut self) {
+        self.state.get_mut().leave_order();
+        for host in self.earlier.iter().map(|p| &p.host).chain(&self.host) {
+            drop(host.take_live());
+        }
+    }
 }
 
 impl Drop for List {
@@ -513,6 +523,9 @@ pub(crate) fn tables_done(lists: &[This]) {
                 host.assert_closed();
             }
             list.state.with(crate::draw::State::tables_done);
+            for host in list.earlier.iter().map(|p| &p.host).chain(&list.host) {
+                drop(host.take_live());
+            }
         }
     }
 }

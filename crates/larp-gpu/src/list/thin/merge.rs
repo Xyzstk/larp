@@ -388,6 +388,20 @@ pub(super) fn retain_until_done(back: This, recording: &Recording) {
     }
 }
 
+/// The combined stream must keep the earliest recording's place, even
+/// when submit order differs from record order. That place protects every
+/// later stamp too. Drop the redundant token outside both recording locks.
+fn keep_guest_live(owner: &Recording, guest: &Recording) {
+    let mut guest = std::mem::take(&mut *held(&guest.live));
+    {
+        let mut own = held(&owner.live);
+        if own.serial() == 0 || (guest.serial() != 0 && guest.serial() < own.serial()) {
+            std::mem::swap(&mut *own, &mut guest);
+        }
+    }
+    drop(guest);
+}
+
 fn has_repeated(lists: &[This]) -> bool {
     if lists.len() < 192 {
         return crate::host::sendprep::repeated(lists);
@@ -490,6 +504,12 @@ fn pack(lists: &[This], mut emit: impl FnMut(&mut Front), mut split: impl FnMut(
                     owner.packed = true;
                     dst.extend_from_slice(&src.words[2..]);
                     src.words.clear();
+                    if crate::perf_flags::hold_freed() {
+                        keep_guest_live(
+                            owner.recording.as_ref().expect("classified owner"),
+                            src.recording.as_ref().expect("classified guest"),
+                        );
+                    }
                     src.recording = None;
                     size += 1;
                     merged += 1;
@@ -634,6 +654,36 @@ mod tests {
 
     fn ptr(l: &mut List) -> This {
         std::ptr::from_mut(l).cast()
+    }
+
+    #[test]
+    fn merged_guests_keep_the_earliest_live_recording() {
+        const NAME: &str = "merged_guests_keep_the_earliest_live_recording";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[("LARP_HOLD_FREED", "1")], || {
+            let mut first_recorded = guest();
+            let first_serial = held(&first_recorded.thin.recording.as_ref().unwrap().live).serial();
+            let freed = Arc::new(AtomicBool::new(false));
+            let told = freed.clone();
+            crate::descriptor::stage::after_live_lists(Box::new(move || told.store(true, Release)));
+            let mut owner = guest();
+            let mut third = guest();
+            // The later-recorded owner is submitted first. Absorbing the earlier
+            // guest must not run a release stamped before this owner existed.
+            assert_eq!(pack(&[ptr(&mut owner), ptr(&mut first_recorded), ptr(&mut third)], |_| {}, |_| {}), 2);
+            assert!(!freed.load(Acquire));
+            assert!(first_recorded.thin.recording.is_none());
+            assert!(third.thin.recording.is_none());
+            let recording = owner.thin.recording.as_ref().unwrap();
+            assert_eq!(held(&recording.live).serial(), first_serial);
+            let (host, _) = mock_host_list();
+            let mut back = list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), Some(host));
+            hand_live(recording, ptr(&mut back));
+            hand_live(recording, ptr(&mut back));
+            drop(owner);
+            assert!(!freed.load(Acquire));
+            drop(back.host.as_ref().unwrap().take_live());
+            assert!(freed.load(Acquire));
+        });
     }
 
     #[test]

@@ -484,8 +484,10 @@ fn transfer_bytes(width: u64) -> u64 {
 
 impl Twin {
     fn retire(self: std::sync::Arc<Self>) {
-        let entries = 1 + usize::from(self.plane.is_some()) + usize::from(self.through.is_some());
-        crate::host::retire_release_payload(entries, 0, self);
+        crate::host::retire_held(self, |twin| {
+            let entries = 1 + usize::from(twin.plane.is_some()) + usize::from(twin.through.is_some());
+            crate::host::retire_release_payload(entries, 0, twin);
+        });
     }
 }
 
@@ -2724,7 +2726,7 @@ impl HostTexture {
 
     /// Keep the host copy through completion, charging only its last owner.
     pub(crate) fn retire(self: std::sync::Arc<Self>) {
-        crate::host::retire_release_payload(1, 0, self);
+        crate::host::retire_held(self, |texture| crate::host::retire_release_payload(1, 0, texture));
     }
 }
 
@@ -4766,6 +4768,39 @@ pub(crate) mod copyback_tests {
         assert!(matches!(handle.gives_back(), GivesBack::Nothing));
         drop(recording);
         assert!(matches!(handle.gives_back(), GivesBack::Bytes(n) if n == SIZE as usize));
+    }
+
+    /// A texture the title released while a list recorded before is not
+    /// submitted yet, with the card idle.
+    fn released_under_a_recorded_list() -> (bool, bool) {
+        let texture = host_texture();
+        let gone = Arc::downgrade(&texture);
+        let mut list = crate::descriptor::stage::Live::default();
+        list.begin();
+        texture.retire();
+        let during = gone.upgrade().is_none();
+        list.end();
+        (during, gone.upgrade().is_none())
+    }
+
+    #[test]
+    fn a_held_texture_outlives_the_lists_recorded_before_its_release() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_held_texture_outlives_the_lists_recorded_before_its_release",
+            &[("LARP_HOLD_FREED", "1")],
+            || assert_eq!(released_under_a_recorded_list(), (false, true)),
+        );
+    }
+
+    #[test]
+    fn a_texture_goes_at_once_where_freed_memory_is_not_held() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_texture_goes_at_once_where_freed_memory_is_not_held",
+            &[("LARP_HOLD_FREED", "0")],
+            || assert_eq!(released_under_a_recorded_list(), (true, true)),
+        );
     }
 
     #[test]

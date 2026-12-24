@@ -472,6 +472,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_VIEW_MIRROR",
     "LARP_OPT_LIST_REUSE",
     "LARP_OPT_RELEASE_HELD",
+    // When freed textures, copies and structures are released, nothing of a
+    // pipeline.
+    "LARP_HOLD_FREED",
     "LARP_OPT_FENCE_WAIT",
     "LARP_OPT_DRAW_BIND",
     "LARP_SKIP_REPEATED_TARGETS",
@@ -1655,6 +1658,7 @@ mod tests {
             ("LARP_OPT_LIST_REUSE", "1"),
             ("LARP_OPT_RELEASE_HELD", "0"),
             ("LARP_OPT_RELEASE_HELD", "1"),
+            ("LARP_HOLD_FREED", "1"),
             ("LARP_OPT_FENCE_WAIT", "0"),
             ("LARP_OPT_FENCE_WAIT", "1"),
             ("LARP_OPT_DRAW_BIND", "0"),

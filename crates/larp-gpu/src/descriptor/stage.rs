@@ -36,7 +36,11 @@
 //! ([`Live`]) from its first bind of tables through lists, with a serial of
 //! a count that only grows, until its submission has run or it is reset or
 //! dropped (`crate::draw`'s `State`: the title's list, with every host list
-//! it was cut into). A staged view ends in one of these ways, which are all
+//! it was cut into). (Where freed memory is held, `crate::perf_flags::hold_freed`,
+//! it is live from its first bind of any kind, and a host list that names a
+//! buffer of pieces and a recording of calls written down have places of their
+//! own: what is not a view waits for them too, [`after_live_lists`].)
+//! A staged view ends in one of these ways, which are all
 //! there are: a kept view of a table's entry let go or replaced in its
 //! entry ([`sweep`], a making); a view kept by address taken out of its map
 //! (a change met it, [`sweep`]); a view made at a bind that a change met
@@ -429,10 +433,11 @@ impl Order {
     fn retire_batch(&mut self, ended: impl IntoIterator<Item = Ended>) -> Vec<Ended> {
         let stamp = self.serial;
         let ended = ended.into_iter().inspect(|ended| {
-            count(match ended {
-                Ended::Kept(_) => N::EndedViews,
-                Ended::Set(_) => N::EndedSets,
-            });
+            match ended {
+                Ended::Kept(_) => count(N::EndedViews),
+                Ended::Set(_) => count(N::EndedSets),
+                Ended::Freed(_) => {}
+            }
         });
         // Nothing can hold this batch back or precede it. Collecting directly
         // also lets a sweep hand its Vec through without copying the views.
@@ -473,6 +478,8 @@ impl Order {
 enum Ended {
     Kept(#[allow(dead_code)] Arc<Kept>),
     Set(SetInner),
+    /// What waits with them though it is no view ([`after_live_lists`]).
+    Freed(#[allow(dead_code)] Freed),
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
@@ -497,6 +504,42 @@ impl Drop for Ended {
         drop(framed);
         // A running submission may still read them.
         crate::host::retire_references(resources);
+    }
+}
+
+/// What to do once no list live when it was let go is live still. Done at
+/// its drop, which [`Order`] makes at that time and nothing does earlier.
+struct Freed(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        if let Some(then) = self.0.take() {
+            then();
+        }
+    }
+}
+
+impl Order {
+    /// Keeps `then` until every list live now has ended, or gives it back
+    /// where none is live. What else is ready is left to the next list that
+    /// ends: the caller may hold locks its drop would take.
+    fn after_live(&mut self, then: Box<dyn FnOnce() + Send>) -> Option<Box<dyn FnOnce() + Send>> {
+        if self.live.is_empty() {
+            return Some(then);
+        }
+        self.ended.push_back((self.serial, Ended::Freed(Freed(Some(then)))));
+        None
+    }
+}
+
+/// Runs `then` once every list live now has ended (its submission has run,
+/// or it was reset or dropped), here and now if none is live: for memory a
+/// list recorded but not submitted yet may name, which the submissions
+/// running do not tell of (`crate::host::retire_after_lists`).
+pub(crate) fn after_live_lists(then: Box<dyn FnOnce() + Send>) {
+    let now = ORDER.lock().unwrap_or_else(|e| e.into_inner()).after_live(then);
+    if let Some(then) = now {
+        then();
     }
 }
 
@@ -3215,7 +3258,7 @@ mod tests {
                     .iter()
                     .map(|e| match e {
                         Ended::Kept(k) => k.key,
-                        Ended::Set(_) => unreachable!(),
+                        _ => unreachable!(),
                     })
                     .collect::<Vec<_>>()
             };
@@ -3237,6 +3280,31 @@ mod tests {
             assert_eq!(keys(order.ready()), [6]);
             assert!(order.ended.is_empty());
         });
+    }
+
+    #[test]
+    fn what_is_let_go_waits_for_the_lists_live_then_only() {
+        let ran = Arc::new(AtomicU64::new(0));
+        let then = || {
+            let ran = ran.clone();
+            Box::new(move || { ran.fetch_add(1, Relaxed); }) as Box<dyn FnOnce() + Send>
+        };
+        let mut order = Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() };
+        assert!(order.after_live(then()).is_some(), "nothing live: given back");
+        assert!(order.ended.is_empty());
+
+        order.serial = 1;
+        order.live.insert(1);
+        assert!(order.after_live(then()).is_none());
+        // A list made live later was recorded without it.
+        order.serial = 2;
+        order.live.insert(2);
+        assert!(order.ready().is_empty());
+        assert_eq!(ran.load(Relaxed), 0);
+        order.live.remove(&1);
+        drop(order.ready());
+        assert_eq!(ran.load(Relaxed), 1);
+        assert!(order.ended.is_empty());
     }
 
     /// cargo test --release -p larp-gpu --lib stage_ready_cost -- --ignored --nocapture

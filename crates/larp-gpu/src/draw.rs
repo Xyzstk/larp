@@ -626,7 +626,8 @@ pub(crate) struct State {
     held: Vec<HeldResource>,
     /// The state's place in the order of lists
     /// (`crate::descriptor::stage::Live`): live from its first bind of
-    /// tables through lists until the list has run or is reset, so the
+    /// tables through lists (its first bind of any kind where freed memory
+    /// is held, `crate::perf_flags::hold_freed`) until the list has run or is reset, so the
     /// staged slots its lists name stay what they show meanwhile, with
     /// nothing held for them.
     live: crate::descriptor::stage::Live,
@@ -5169,6 +5170,11 @@ impl State {
         self.recycled_clean = false;
     }
 
+    /// The recording is never submitted: nothing waits for it any more.
+    pub(crate) fn leave_order(&mut self) {
+        self.live.end();
+    }
+
     /// Clears this state for `SPARE_STATES` reuse and marks it clean so an
     /// untouched [`Self::reset`] avoids a duplicate [`Self::clear`].
     pub(crate) fn clear_for_recycle(&mut self) {
@@ -6602,6 +6608,13 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // Freed memory held for the lists that may read it: live from here,
+        // before any address is looked up, and not from the first tables
+        // read through lists only (`HostList::hold_copy` has the commands
+        // that bind nothing).
+        if crate::perf_flags::hold_freed() {
+            self.live.begin();
+        }
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()

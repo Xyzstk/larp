@@ -1565,7 +1565,7 @@ impl Drop for Lease {
         };
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire_reference(b.resource);
+            crate::host::retire_held(b.resource, crate::host::retire_reference);
         }
     }
 }
@@ -1760,9 +1760,9 @@ pub(crate) fn freed(at: u64) -> bool {
         // (a reserved block's memory goes once no span of it is left either)
         if let Some(sparse) = block.sparse {
             // Dropping Sparse schedules tile unmaps for the next submission.
-            crate::host::retire((block.resource, sparse));
+            crate::host::retire_held((block.resource, sparse), crate::host::retire);
         } else {
-            crate::host::retire_reference(block.resource);
+            crate::host::retire_held(block.resource, crate::host::retire_reference);
         }
         return false;
     }
@@ -1915,9 +1915,9 @@ impl Shown {
         // Spans and bottom-level holds return leases and schedule sparse unmaps
         // at completion. Only a bare view reference is release-only.
         if self.span.is_some() || self.holds.is_some() {
-            crate::host::retire(self);
+            crate::host::retire_held(self, crate::host::retire);
         } else {
-            crate::host::retire_reference(self.resource);
+            crate::host::retire_held(self.resource, crate::host::retire_reference);
         }
     }
 }
@@ -2035,7 +2035,7 @@ fn shown_built(
             }
             drop(slots);
             if !retired.is_empty() {
-                crate::host::retire(retired);
+                crate::host::retire_held(retired, crate::host::retire);
             }
             return;
         }

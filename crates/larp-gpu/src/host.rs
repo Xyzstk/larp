@@ -3335,6 +3335,39 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
 }
 
+/// An object on its way to `retire`, with the lists it waits for first.
+struct AfterLists<T>(T, fn(T));
+// SAFETY: as for [`Retired`]: D3D12 objects (free-threaded) and the
+// reference-counted wrappers holding them, handed on once.
+unsafe impl<T> Send for AfterLists<T> {}
+
+impl<T> AfterLists<T> {
+    fn go(self) {
+        self.1(self.0);
+    }
+}
+
+/// Hands `object` to `retire` ([`retire`] or one of its kind) once every
+/// list live now has ended (`crate::descriptor::stage::after_live_lists`).
+/// `retire` alone counts the submissions started, and a list that is
+/// recorded and not submitted yet is in none of them: with the card idle the
+/// object went at once, and the list then named freed memory.
+pub(crate) fn retire_after_lists<T: 'static>(object: T, retire: fn(T)) {
+    let object = AfterLists(object, retire);
+    crate::descriptor::stage::after_live_lists(Box::new(move || object.go()));
+}
+
+/// [`retire_after_lists`] for textures, copies of title memory and ray
+/// tracing's structures where [`crate::perf_flags::hold_freed`] says so,
+/// `retire` at once elsewhere.
+pub(crate) fn retire_held<T: 'static>(object: T, retire: fn(T)) {
+    if crate::perf_flags::hold_freed() {
+        retire_after_lists(object, retire);
+    } else {
+        retire(object);
+    }
+}
+
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
 /// never completion side effects such as `rt::Remake`.
@@ -8161,6 +8194,13 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// The list's own place in the order of lists
+    /// (`crate::descriptor::stage::Live`), where freed memory is held
+    /// (`crate::perf_flags::hold_freed`): live from its first hold of a
+    /// buffer of pieces, by whatever command, until it has run or is
+    /// cleared or dropped. Holding the buffer keeps no piece in it: the
+    /// piece's space waits for this (`crate::pieces`).
+    names_pieces: Mutex<crate::descriptor::stage::Live>,
     fed_access: FedAccess,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
@@ -10896,6 +10936,9 @@ pub(crate) struct RecycledBindBuffers<R = ID3D12Resource> {
     // Keep ownership here until the caller has released its outer locks.
     card_resources: Vec<R>,
     card_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    // The lists' places in the order of lists: what waited for one is let
+    // go where it ends.
+    lives: Vec<crate::descriptor::stage::Live>,
 }
 
 impl<R> Default for RecycledBindBuffers<R> {
@@ -10906,6 +10949,7 @@ impl<R> Default for RecycledBindBuffers<R> {
             indirect: Vec::new(),
             card_resources: Vec::new(),
             card_shadows: Vec::new(),
+            lives: Vec::new(),
         }
     }
 }
@@ -10922,6 +10966,7 @@ impl<R> RecycledBindBuffers<R> {
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.guest_refs.is_empty() && self.consts.is_empty() && self.indirect.is_empty() && self.card_resources.is_empty() && self.card_shadows.is_empty()
+            && self.lives.is_empty()
     }
 
     #[cfg(test)]
@@ -18650,6 +18695,7 @@ impl Host {
                 compute_list,
                 deferred: Mutex::default(),
                 held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+                names_pieces: Mutex::default(),
                 fed_access: Default::default(),
                 scratch: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
@@ -24050,6 +24096,10 @@ impl HostList {
         self.keep_behind(None);
         self.recording().clear();
         self.collect_card_ranges(evicted);
+        let live = self.take_live();
+        if live.serial() != 0 {
+            evicted.lives.push(live);
+        }
         self.has_incoming_reads.store(false, Ordering::Relaxed);
         self.has_away.store(false, Ordering::Relaxed);
         self.compute_fallback.store(false, Ordering::Relaxed);
@@ -26164,12 +26214,36 @@ impl HostList {
             }
             first
         };
+        if first && shadow.pieces_buffer() && crate::perf_flags::hold_freed() {
+            self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()).begin();
+        }
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    /// The list stands in the order of lists from where `live` began, if
+    /// that is before its own place: the title wrote its calls down then,
+    /// and they were made on this list later (`crate::list`'s `thin`).
+    pub(crate) fn live_since(&self, mut live: crate::descriptor::stage::Live) {
+        {
+            let mut own = self.names_pieces.lock().unwrap_or_else(|e| e.into_inner());
+            if own.serial() == 0 || (live.serial() != 0 && live.serial() < own.serial()) {
+                std::mem::swap(&mut *own, &mut live);
+            }
+        }
+        // The later place goes with no lock held.
+        drop(live);
+    }
+
+    /// The list has run (submissions are waited for), or nothing of its
+    /// recording will: its place in the order of lists, for the caller to
+    /// let go with no lock held.
+    pub(crate) fn take_live(&self) -> crate::descriptor::stage::Live {
+        std::mem::take(&mut *self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Holds every copy of `set` until the list is reset, as
@@ -39605,6 +39679,7 @@ pub(crate) mod pix_test_support {
             compute_list: false,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            names_pieces: Mutex::default(),
             fed_access: Default::default(),
             scratch: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),

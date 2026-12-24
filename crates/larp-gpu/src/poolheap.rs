@@ -56,9 +56,10 @@
 //! submission is sent. One a title object outlived is evicted only after a
 //! look begun after the release of the last of them, as a look keeps the
 //! slot of an object that lives, and after the submission that look was
-//! made for ([`Eviction`]). Not covered: a list recorded before that
-//! release and sent after the eviction can still name a resource in the
-//! heap; its host copy is alive, but not resident.
+//! made for ([`Eviction`]). A list recorded before that release and not sent
+//! yet can still name a resource in the heap, whose host copy is alive but
+//! would not be resident: the eviction waits for the lists live then
+//! (`crate::host::retire_after_lists`).
 //!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`). Where that hangs on what the members
@@ -545,9 +546,11 @@ fn raw(heap: &ID3D12Heap) -> usize {
 
 fn retire(due: Vec<Heaps>) {
     for heaps in due {
-        #[cfg(test)]
-        HANDED.fetch_add(1, Relaxed);
-        crate::host::retire(Evicted(heaps));
+        crate::host::retire_after_lists(Evicted(heaps), |heaps| {
+            #[cfg(test)]
+            HANDED.fetch_add(1, Relaxed);
+            crate::host::retire(heaps);
+        });
     }
 }
 
@@ -588,10 +591,10 @@ impl Drop for Evicted {
                     // slots that showed a resource in them and made them
                     // again from their records, before the next submission
                     // was sent; and host::retire waited out the submissions
-                    // running or being prepared then. A slot that look left
-                    // unchanged, and a list recorded before the last release
-                    // and sent after this call, can still name such a
-                    // resource.
+                    // running or being prepared then, after the lists live
+                    // when the heaps were handed over had ended
+                    // (host::retire_after_lists). A slot that look left
+                    // unchanged can still name such a resource.
                     unsafe { host.device.Evict(&pageables) }
                 }) {
                     COUNT[EVICTED].fetch_add(1, Relaxed);
@@ -991,6 +994,27 @@ mod replaced_tests {
     fn end(s: &mut State, now: u64, begun: &[u64], left: usize) -> (Vec<Ended>, Vec<Heaps>) {
         let Looked { ended, evict } = s.looked(now, |r| begun.contains(&r.placement).then_some(0), |_| left);
         (ended, evict)
+    }
+
+    /// A list recorded and not submitted yet may name a resource in the old
+    /// heaps; the submissions running do not tell of it.
+    #[test]
+    fn replaced_heaps_are_not_evicted_before_a_list_recorded_by_then_has_run() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "replaced_heaps_are_not_evicted_before_a_list_recorded_by_then_has_run",
+            &[],
+            || {
+                let mut list = crate::descriptor::stage::Live::default();
+                list.begin();
+                super::retire(vec![Heaps::from([])]);
+                assert_eq!(evictions().0, 0, "a recorded list is live");
+                list.end();
+                assert_eq!(evictions().0, 1);
+                super::retire(vec![Heaps::from([])]);
+                assert_eq!(evictions().0, 2, "no list is live: at once, as before");
+            },
+        );
     }
 
     /// While a title object of a replaced layout lives, its slot may show it:

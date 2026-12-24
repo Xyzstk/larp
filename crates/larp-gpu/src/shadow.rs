@@ -3102,7 +3102,7 @@ mod return_tests {
 /// thread waits for, so the reaper does it; charged whole, whoever else holds
 /// the copy.
 fn retire_copy(shadow: Arc<Shadow>) {
-    crate::host::retire_release(retained_bytes(&shadow) as usize, shadow);
+    crate::host::retire_held(shadow, |shadow| crate::host::retire_release(retained_bytes(&shadow) as usize, shadow));
 }
 
 fn retained_bytes(shadow: &Shadow) -> u64 {
@@ -3928,6 +3928,11 @@ impl Shadow {
     pub(crate) fn pieces(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Shadow::pieces_at(buffer, gpu, start, len)
+    }
+
+    /// [`Shadow::pieces`] of a buffer at `gpu`.
+    pub(crate) fn pieces_at(buffer: ID3D12Resource, gpu: u64, start: u64, len: u64) -> Shadow {
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, 0);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         shadow.len = len;

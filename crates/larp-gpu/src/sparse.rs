@@ -743,6 +743,16 @@ impl Drop for Sparse {
     }
 }
 
+#[cfg(test)]
+impl Span {
+    /// A span of a buffer no registry has, and what tells that it was dropped.
+    pub(crate) fn unregistered() -> (Span, std::sync::Weak<Sparse>) {
+        let sparse = Arc::new(Sparse { id: u64::MAX, resource: None, width: 0, chunk: TILE, class: Class::Geometry });
+        let gone = Arc::downgrade(&sparse);
+        (Span { sparse, first: 0, last: 0 }, gone)
+    }
+}
+
 impl Span {
     /// Its chunks: the buffer's id, the first and the last.
     pub(crate) fn chunks(&self) -> (u64, u32, u32) {
