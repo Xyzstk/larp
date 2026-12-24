@@ -99,14 +99,24 @@ pub enum Source {
 impl Source {
     /// The sources this one picks from (itself unless a phi).
     pub fn leaves(&self) -> Vec<&Source> {
+        let mut leaves = Vec::new();
+        self.visit_leaves(&mut |leaf| leaves.push(leaf));
+        leaves
+    }
+
+    pub(crate) fn visit_leaves<'a>(&'a self, visit: &mut impl FnMut(&'a Source)) {
         match self {
             Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
-                args.iter().flat_map(Source::leaves).collect()
+                for arg in args {
+                    arg.visit_leaves(visit);
+                }
             }
             Source::LanePhi { args, .. } => {
-                args.iter().flatten().flat_map(Source::leaves).collect()
+                for arg in args.iter().flatten() {
+                    arg.visit_leaves(visit);
+                }
             }
-            s => vec![s],
+            source => visit(source),
         }
     }
 }
@@ -2521,6 +2531,136 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         247 => float(-4.0),
         248 => Some(0x3E22_F983),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaves_flatten_nested_sources_in_order() {
+        let a = Source::Constant(vec![1]);
+        let b = Source::Constant(vec![2]);
+        let c = Source::Constant(vec![3]);
+        let d = Source::Constant(vec![4]);
+        let source = Source::Phi {
+            block: 0,
+            args: vec![
+                a.clone(),
+                Source::LanePhi {
+                    block: 1,
+                    args: vec![
+                        Some(b.clone()),
+                        None,
+                        Some(Source::Select {
+                            scc: Value(7),
+                            args: vec![
+                                c.clone(),
+                                Source::Lanes {
+                                    mask: Value(8),
+                                    args: vec![d.clone()],
+                                },
+                            ],
+                        }),
+                    ],
+                },
+            ],
+        };
+
+        let expected = vec![&a, &b, &c, &d];
+        assert_eq!(source.leaves(), expected);
+
+        let mut visited = Vec::new();
+        source.visit_leaves(&mut |leaf| visited.push(leaf));
+        assert_eq!(visited, expected);
+    }
+}
+
+#[cfg(test)]
+mod benches {
+    use super::*;
+
+    /// Compare the old recursive Vec collection with the single-buffer Vec
+    /// and allocation-free visitor on a nested shader source tree.
+    ///
+    /// Run with:
+    /// `cargo test --release --locked -p larp-shader --lib source_leaves_recursive_collect_vs_visitor -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn source_leaves_recursive_collect_vs_visitor() {
+        const BREADTH: usize = 4;
+        const DEPTH: usize = 4;
+        const ROUNDS: usize = 500;
+
+        fn make_tree(depth: usize, breadth: usize, next: &mut u32) -> Source {
+            if depth == 0 {
+                let value = *next;
+                *next += 1;
+                return Source::Constant(vec![value]);
+            }
+            Source::Phi {
+                block: 0,
+                args: (0..breadth)
+                    .map(|_| make_tree(depth - 1, breadth, next))
+                    .collect(),
+            }
+        }
+
+        fn recursive_collect(source: &Source) -> Vec<&Source> {
+            match source {
+                Source::Phi { args, .. }
+                | Source::Select { args, .. }
+                | Source::Lanes { args, .. } => {
+                    args.iter().flat_map(recursive_collect).collect()
+                }
+                Source::LanePhi { args, .. } => {
+                    args.iter().flatten().flat_map(recursive_collect).collect()
+                }
+                leaf => vec![leaf],
+            }
+        }
+
+        fn measure(
+            source: &Source,
+            collect: for<'a> fn(&'a Source) -> Vec<&'a Source>,
+            rounds: usize,
+        ) -> f64 {
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                let leaves = collect(std::hint::black_box(source));
+                std::hint::black_box(leaves.as_slice());
+            }
+            started.elapsed().as_secs_f64() * 1e9 / rounds as f64
+        }
+
+        fn measure_visit(source: &Source, rounds: usize) -> f64 {
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                let mut count = 0;
+                source.visit_leaves(&mut |_| count += 1);
+                std::hint::black_box(count);
+            }
+            started.elapsed().as_secs_f64() * 1e9 / rounds as f64
+        }
+
+        let mut next = 0;
+        let source = make_tree(DEPTH, BREADTH, &mut next);
+        let mut recursive_best = f64::MAX;
+        let mut single_buffer_best = f64::MAX;
+        let mut direct_visitor_best = f64::MAX;
+        for _ in 0..5 {
+            recursive_best = recursive_best.min(measure(&source, recursive_collect, ROUNDS));
+            single_buffer_best = single_buffer_best.min(measure(&source, Source::leaves, ROUNDS));
+            direct_visitor_best = direct_visitor_best.min(measure_visit(&source, ROUNDS));
+        }
+
+        println!(
+            "source leaves ({} leaves): recursive collect {recursive_best:.0} ns/tree,              single-buffer Vec {single_buffer_best:.0} ns/tree,              direct visitor {direct_visitor_best:.0} ns/tree; {:.2}x / {:.2}x",
+            next,
+            recursive_best / single_buffer_best,
+            recursive_best / direct_visitor_best,
+        );
     }
 }
 

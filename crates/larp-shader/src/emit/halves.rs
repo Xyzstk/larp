@@ -148,14 +148,14 @@ impl<'a> Lower<'a> {
                 .blocks
                 .get(d.site.0)
                 .and_then(|b| b.insts.get(d.site.1));
-            let half =
-                matches!(d.source, Source::Loaded { .. }) && inst.is_some_and(|i| self.moves_halves(i));
-            for leaf in d.source.leaves() {
+            let half = matches!(d.source, Source::Loaded { .. })
+                && inst.is_some_and(|i| self.moves_halves(i));
+            d.source.visit_leaves(&mut |leaf| {
                 let Source::Loaded { load, .. } = leaf else {
-                    continue;
+                    return;
                 };
                 let Some(a) = self.scalar.get(load) else {
-                    continue;
+                    return;
                 };
                 if a.dynamic.is_some() {
                     if let Some(rp) = self.x.native.layout.get(a.param)
@@ -170,7 +170,7 @@ impl<'a> Lower<'a> {
                         other.insert(place);
                     }
                 }
-            }
+            });
         }
         halves.retain(|p| !other.contains(p) && !picked.contains(&p.0));
         halves
