@@ -426,6 +426,24 @@ pub fn native_f16_asked() -> bool {
     shader_opt() & bitcode::opt::NATIVE_F16 != 0
 }
 
+/// Whether the zero test of a legacy product is one compare where neither factor can be a
+/// denormal (`bitcode/opt/zero_tests.rs`): asked for with `LARP_LEGACY_MUL_ONE_COMPARE`, and the
+/// host's card is AMD's. The shader cache and warm manifest use this effective value.
+pub fn legacy_mul_one_compare() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_MUL_ONE_COMPARE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_is_amd() && *ASKED.get_or_init(|| larp_core::switch::on("LARP_LEGACY_MUL_ONE_COMPARE"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`legacy_mul_one_compare`].
+    pub(crate) static TEST_LEGACY_MUL_ONE_COMPARE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether translations use native `half` code: asked for, and the host
 /// device gives the console's results with it.
 pub fn native_f16() -> bool {

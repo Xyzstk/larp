@@ -1053,6 +1053,9 @@ impl Shader {
             self.m.drop_idle_meetings();
         }
         self.fix_road_normals();
+        if super::legacy_mul_one_compare() {
+            self.join_zero_tests();
+        }
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
         let pixel = self.program_kind().1 == 0;

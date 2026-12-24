@@ -67,6 +67,7 @@ mod d2;
 mod guarded_facts;
 mod meetings;
 mod road;
+mod zero_tests;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, PACKED_HALF_STEPS,

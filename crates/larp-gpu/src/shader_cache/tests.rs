@@ -122,6 +122,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         loop_report: false,
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
+        legacy_mul_one_compare: false,
         native_f16: false,
         host_f32tof16: false,
         plain_wave_counter: false,
@@ -459,6 +460,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         "LARP_SHADER_D2",
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_LEGACY_MUL_ONE_COMPARE",
         "LARP_PLAIN_WAVE_COUNTER",
         "LARP_HOST_NATIVE16",
         "LARP_HOST_F32TOF16",
@@ -1727,6 +1729,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
     check(SettingsKeyInputs { host_is_intel: true, ..base.settings });
+    check(SettingsKeyInputs { legacy_mul_one_compare: true, ..base.settings });
     check(SettingsKeyInputs { plain_wave_counter: true, ..base.settings });
     check(SettingsKeyInputs { intel_forms: 1, ..base.settings });
     check(SettingsKeyInputs { host_f32tof16: true, ..base.settings });

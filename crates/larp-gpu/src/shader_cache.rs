@@ -114,6 +114,9 @@ struct SettingsKeyInputs<'a> {
     loop_report: bool,
     mesh_edge_flags: bool,
     ps_keep_waterfall_enabled: bool,
+    /// Whether the zero test of a legacy product is one compare
+    /// (`larp_shader::emit::legacy_mul_one_compare`).
+    legacy_mul_one_compare: bool,
     /// Whether the counter of the host's half waves is made without branches
     /// (`larp_shader::emit::plain_wave_counter`).
     plain_wave_counter: bool,
@@ -173,7 +176,7 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 
 /// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
 /// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_SHADER_D2`, `LARP_LOOP_REPORT`,
-///   `LARP_HOST_FLOAT`, `LARP_FAST_BUF_ADDR`,
+///   `LARP_HOST_FLOAT`, `LARP_FAST_BUF_ADDR`, `LARP_LEGACY_MUL_ONE_COMPARE`,
 ///   `LARP_MESH_EDGE_FLAGS`, `LARP_HOST_NATIVE16`, `LARP_HOST_F32TOF16`,
 ///   `LARP_PLAIN_WAVE_COUNTER`, `LARP_USER_DATA_DENSE`, `LARP_USER_TABLE_WORDS` and
 ///   `LARP_W32_BARRIER_OPT` are represented by typed
@@ -198,6 +201,7 @@ fn collect_extra_switches<'a>(
             | "LARP_SHADER_D2"
             | "LARP_LOOP_REPORT"
             | "LARP_MESH_EDGE_FLAGS"
+            | "LARP_LEGACY_MUL_ONE_COMPARE"
             | "LARP_PLAIN_WAVE_COUNTER"
             | "LARP_HOST_NATIVE16"
             | "LARP_HOST_F32TOF16"
@@ -262,6 +266,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     }
     if settings.ps_keep_waterfall_enabled {
         hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
+    }
+    if settings.legacy_mul_one_compare {
+        hash_tagged(hash, b"opt", b"legacy_mul_one_compare", &[1]);
     }
     // Recorded only when on, so the keys of other hosts stay as they were.
     if settings.plain_wave_counter {
@@ -355,6 +362,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
         ps_keep_waterfall_enabled: larp_shader::emit::ps_keep_waterfall_enabled(),
+        legacy_mul_one_compare: larp_shader::emit::legacy_mul_one_compare(),
         plain_wave_counter: larp_shader::emit::plain_wave_counter(),
         native_f16: larp_shader::emit::native_f16(),
         host_f32tof16: larp_shader::emit::host_f32tof16(),

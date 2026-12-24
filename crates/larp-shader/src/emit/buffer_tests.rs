@@ -7491,6 +7491,63 @@ pub(super) mod gpu {
         }
     }
 
+    /// `v_mul_legacy_f32` gives the same bits with `LARP_LEGACY_MUL_ONE_COMPARE` for every pair
+    /// of edge values (any NaN for a NaN). Factors read as they are may be denormals, of which
+    /// the smallest times the largest number or infinity is far from zero: their zero test
+    /// keeps its two compares. Factors made of halves are never denormals: theirs is joined.
+    #[test]
+    fn legacy_products_of_one_compare_match_the_usual_ones() {
+        const EDGE: [u32; 14] = [
+            0,
+            0x8000_0000,
+            0x3F80_0000, // 1
+            0xBF80_0000,
+            0x4040_0000, // 3
+            0x0080_0000, // the smallest normal number
+            0x8080_0000,
+            0x7F7F_FFFF, // the largest
+            0x0000_0001, // the smallest denormal
+            0x807F_FFFF, // the largest, negative
+            0x7F80_0000, // infinities
+            0xFF80_0000,
+            0x7FC0_0000, // NaN
+            0xFFC0_0001,
+        ];
+        // The same as halves: zeros, 1, 3, the largest, denormals, infinities, NaN.
+        const HALVES: [u32; 12] =
+            [0, 0x8000, 0x3C00, 0xBC00, 0x4200, 0x0400, 0x7BFF, 0x0001, 0x83FF, 0x7C00, 0xFC00, 0x7E00];
+        fn pairs(of: &[u32]) -> Vec<[u32; 4]> {
+            of.iter().flat_map(|&a| of.iter().map(move |&b| [a, b, 0, 0])).collect()
+        }
+        let raw = [host_float_tests::vop2(0x07, 0, 2, vgpr(1))]; // v_mul_legacy_f32 v0, v1, v2
+        let halves = [
+            vop1(0x0B, 3, vgpr(1)), // v_cvt_f32_f16 v3, v1
+            vop1(0x0B, 4, vgpr(2)),
+            host_float_tests::vop2(0x07, 0, 4, vgpr(3)), // v_mul_legacy_f32 v0, v3, v4
+        ];
+        for (what, body, cases, joins) in
+            [("bits", &raw[..], pairs(&EDGE), false), ("halves", &halves[..], pairs(&HALVES), true)]
+        {
+            let eval = |on| {
+                crate::scope::with_cell(&super::super::TEST_LEGACY_MUL_ONE_COMPARE, Some(on), || {
+                    let dxil = host_float_tests::with_float_bits(0, || build_valu_cs(body).dxil);
+                    (dxil, host_float_tests::eval_shader(0, body, &cases))
+                })
+            };
+            let ((usual, two), (asked, one)) = (eval(false), eval(true));
+            assert_eq!(usual != asked, joins, "{what}: whether the zero test was joined");
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut asked.clone()).expect("a valid program");
+            }
+            for ((backend, two), (_, one)) in two.iter().zip(&one) {
+                for ((case, &want), &got) in cases.iter().zip(two).zip(one) {
+                    let nan = f32::from_bits(want).is_nan() && f32::from_bits(got).is_nan();
+                    assert!(got == want || nan, "{backend} {what} {case:x?}: {got:#010x}, usually {want:#010x}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn s5_raw_buffer_load_i32_and_finite_legacy_mul() {
         // 1. legacy_mul of `v_cvt_f32_i32 v3, v1` (provably finite) and `v2` (unproven
