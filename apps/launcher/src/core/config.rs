@@ -92,6 +92,10 @@ pub struct Config {
     pub banner: String,
     /// Which of LARP's three mods folders a file dropped on the Mods page goes to.
     pub mods_drop: super::mods::Place,
+    /// The folder the saves are synced through. Empty: save sync is off.
+    pub sync_folder: String,
+    /// What this PC is called there. Empty: the system's name for it.
+    pub sync_pc_name: String,
     /// What the recommended settings replaced, for putting it back.
     pub recommended_undo: Vec<super::replaced::Record>,
 }
@@ -127,6 +131,8 @@ impl Default for Config {
             include_dumps_in_reports: false,
             banner: String::new(),
             mods_drop: super::mods::Place::Larp,
+            sync_folder: String::new(),
+            sync_pc_name: String::new(),
             recommended_undo: Vec::new(),
         }
     }
@@ -387,6 +393,7 @@ mod tests {
         assert!(!c.discord_presence, "rich presence is opt-in");
         assert!(c.update_url.is_empty(), "no update check unless configured");
         assert!(c.show_prereleases);
+        assert!(c.sync_folder.is_empty(), "no save sync until a folder is chosen");
         assert_eq!(c.sources, [DEFAULT_SOURCE]);
         assert!(c.sources.iter().all(|s| s.starts_with("https://")));
     }

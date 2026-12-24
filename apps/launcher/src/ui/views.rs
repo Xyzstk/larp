@@ -168,6 +168,8 @@ impl Shell {
             toasts(ctx, app, &p, footer_rect.height() + 28.0);
             overlays::search(ctx, app, &p);
             overlays::confirm(ctx, app, &p);
+            overlays::save_sync(ctx, app, &p);
+            overlays::unfinished_saves(ctx, app, &p);
             recommend::review(ctx, app, &p);
         } else {
             self.shown = None;

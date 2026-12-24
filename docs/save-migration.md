@@ -126,4 +126,5 @@ BLAKE3 hash of the manifest, and any entries left out. Safety rules:
 `settings.ini` or `temp\`. An `larp saves import`/`apply` command is a follow-up;
 this MVP only makes safe backups so data loss is avoidable today. The LarpCity
 Launcher copies a profile in for you, with a backup first: Settings, Save backups,
-**Bring in existing saves** (see [Launcher](launcher.md)).
+**Bring in existing saves** (see [Launcher](launcher.md)). To play on two PCs in
+turn, see [Save sync](launcher.md#save-sync).

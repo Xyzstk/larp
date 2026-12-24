@@ -253,7 +253,12 @@ impl ZipBuilder {
         let _ = fs::remove_file(tmp);
     }
     pub fn finish(self) -> io::Result<PathBuf> {
-        self.writer.finish().map_err(io::Error::other)?;
+        // On the disk before the name says it is whole: a save backup must outlive a
+        // power cut right after the saves it was made of were replaced.
+        self.writer
+            .finish()
+            .map_err(io::Error::other)?
+            .sync_all()?;
         fs::rename(&self.tmp, &self.dest)?;
         Ok(self.dest)
     }

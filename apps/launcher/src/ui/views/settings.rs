@@ -7,7 +7,8 @@ use crate::core::config::{Theme, WhilePlaying};
 use crate::core::larp::InputPreset;
 use crate::core::settings_schema::{self, Kind, Setting};
 use crate::core::timefmt;
-use crate::ui::app::{Action, App, Confirm, NoticeKind, Pick, SAVES_SECTION};
+use crate::ui::app::sync::Dialog;
+use crate::ui::app::{Action, App, Confirm, NoticeKind, Pick, SAVES_SECTION, SYNC_SECTION};
 use crate::ui::theme::Palette;
 use crate::ui::widgets::{self as w, CONTROL_WIDTH};
 use eframe::egui::{self, Align, CornerRadius, Key, Stroke, StrokeKind, Ui};
@@ -24,6 +25,7 @@ const JUMP_TIME: std::time::Duration = std::time::Duration::from_millis(700);
 const LOOK: &str = "Look and accessibility";
 const GAME: &str = crate::ui::app::FOLDERS_SECTION;
 const SAVES: &str = SAVES_SECTION;
+const SYNC: &str = SYNC_SECTION;
 const SOURCES: &str = "Release sources";
 const DISCORD: &str = "Discord rich presence";
 const LAUNCHER: &str = "Launcher updates and links";
@@ -37,6 +39,7 @@ fn short(section: &'static str) -> &'static str {
         settings_schema::GROUP_MODS => "Mods & safety",
         settings_schema::GROUP_CONTROLS => "Controls",
         SAVES => "Saves",
+        SYNC => "Save sync",
         SOURCES => "Sources",
         DISCORD => "Discord",
         LAUNCHER => "Updates & links",
@@ -230,7 +233,7 @@ pub fn links(ui: &mut Ui, app: &mut App, p: &Palette) {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 let mut sections = vec![LOOK, GAME];
                 sections.extend(settings_schema::groups().iter().copied());
-                sections.extend([SAVES, SOURCES, DISCORD, LAUNCHER]);
+                sections.extend([SAVES, SYNC, SOURCES, DISCORD, LAUNCHER]);
                 let current = app.section_in_view.unwrap_or(LOOK);
                 for name in sections {
                     if w::nav_tab(ui, p, current == name, "", short(name), short(name))
@@ -623,6 +626,9 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         app.confirm = Some(Confirm::RestoreSaves(path));
     }
 
+    section(ui, app, p, SYNC);
+    save_sync(ui, app, p);
+
     section(ui, app, p, SOURCES);
     w::muted(
         ui,
@@ -732,4 +738,133 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         app.section_in_view = now;
         ui.ctx().request_repaint();
     }
+}
+
+/// The sync folder, what the last sync did, and what it needs from the player.
+fn save_sync(ui: &mut Ui, app: &mut App, p: &Palette) {
+    app.find_sync_places();
+    w::muted(
+        ui,
+        p,
+        "Go on playing on another PC. Choose a folder both PCs see: one of OneDrive, Google Drive, Dropbox or Syncthing, a network share or a USB stick. Newer saves are brought in when you press PLAY and sent when the game has closed. The launcher has no server or account for this. Settings, keys and game files are not sent.",
+    );
+    ui.add_space(8.0);
+    let on = app.sync_on();
+    w::field(
+        ui,
+        p,
+        "Sync folder",
+        "",
+        "The snapshots go to a folder \"LarpCity saves\" in it. Choose the same folder on the other PC.",
+        "",
+        |ui, label| {
+            if on {
+                ui.label(app.cfg.sync_folder.as_str());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open the sync folder").clicked() {
+                        let dir = std::path::PathBuf::from(&app.cfg.sync_folder);
+                        app.open_sync_folder(&dir);
+                    }
+                    if ui.button("Use another sync folder…").clicked() {
+                        app.pick_folder(Pick::SyncFolder);
+                    }
+                    if ui.button("Turn save sync off").clicked() {
+                        app.sync_off();
+                    }
+                });
+                return;
+            }
+            w::muted(ui, p, "Off");
+            let places = app.sync.places.clone();
+            for place in &places {
+                let text = format!("Use {}: {}", place.name, place.dir.display());
+                if ui.button(text).clicked() {
+                    app.choose_sync_folder(&place.dir.to_string_lossy());
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                let edit = ui
+                    .add(
+                        w::edit(&mut app.sync.folder_input, CONTROL_WIDTH)
+                            .hint_text(w::hint(p, "a folder both PCs see")),
+                    )
+                    .labelled_by(label);
+                let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if (ui.button("Use this folder").clicked() || entered)
+                    && !app.sync.folder_input.trim().is_empty()
+                {
+                    let dir = app.sync.folder_input.clone();
+                    app.choose_sync_folder(&dir);
+                }
+                if ui.button("Choose the sync folder…").clicked() {
+                    app.pick_folder(Pick::SyncFolder);
+                }
+            });
+        },
+    );
+    if on {
+        w::field(ui, p, "Status", "", "", "", |ui, _| {
+            match &app.sync.last {
+                Some(last) => {
+                    let from = if last.this_pc {
+                        "this PC".to_owned()
+                    } else {
+                        last.pc_name.clone()
+                    };
+                    ui.label(format!(
+                        "Last synced {}, with the saves from {from}.",
+                        timefmt::date_time(last.unix)
+                    ));
+                }
+                None => {
+                    ui.label("Not synced yet.");
+                }
+            }
+            let status = app.sync.status.clone();
+            if app.sync.busy() {
+                w::muted(ui, p, "Syncing…");
+            } else if status.problem {
+                ui.label(egui::RichText::new(format!("Note: {}", status.text)).color(p.danger));
+            } else if !status.text.is_empty() {
+                w::muted(ui, p, status.text);
+            }
+            ui.horizontal_wrapped(|ui| {
+                let idle = !app.sync.busy() && app.running.is_none();
+                if ui
+                    .add_enabled(idle, egui::Button::new("Sync now"))
+                    .on_disabled_hover_text("The saves are synced when the game has closed")
+                    .clicked()
+                {
+                    app.sync_now();
+                }
+                if app.sync.question.is_some() && idle {
+                    let choose = ui.button("Choose the saves…");
+                    if choose.clicked() {
+                        app.sync.dialog = Some(Dialog::Choose { starting: false });
+                    }
+                }
+            });
+        });
+    }
+    let hint = app.sync_pc_name();
+    w::field(
+        ui,
+        p,
+        "Name of this PC",
+        "",
+        "Shown on the other PC beside these saves.",
+        "",
+        |ui, label| {
+            let edit = ui
+                .add(
+                    w::edit(&mut app.cfg.sync_pc_name, CONTROL_WIDTH)
+                        .char_limit(crate::core::savesync::store::MAX_NAME)
+                        .hint_text(w::hint(p, &hint)),
+                )
+                .labelled_by(label);
+            if edit.lost_focus() {
+                app.save_cfg();
+            }
+        },
+    );
 }

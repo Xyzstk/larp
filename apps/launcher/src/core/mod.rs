@@ -26,6 +26,7 @@ pub mod releases;
 pub mod replaced;
 pub mod safemode;
 pub mod saves;
+pub mod savesync;
 pub mod search;
 pub mod settings_schema;
 pub mod startup;

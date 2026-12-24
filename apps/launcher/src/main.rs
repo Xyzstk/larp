@@ -7,7 +7,9 @@ use larpcity_launcher::core::config::{AppDirs, Theme};
 use larpcity_launcher::core::links;
 use larpcity_launcher::core::startup::{PATIENCE, Startup, Step};
 use larpcity_launcher::core::{gpu, net::Net, sysinfo};
-use larpcity_launcher::ui::app::{Action, ModsTab, Page};
+use larpcity_launcher::core::savesync::{Last, Question, Side, decide::Why, places::Place};
+use larpcity_launcher::ui::app::sync::{Dialog, Status};
+use larpcity_launcher::ui::app::{Action, ModsTab, Page, SYNC_SECTION};
 use larpcity_launcher::ui::{App, Shell, widgets};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,7 +32,7 @@ struct Tour {
     mods: Vec<larpcity_launcher::core::mods::Mod>,
 }
 
-const SCREENS: [&str; 24] = [
+const SCREENS: [&str; 27] = [
     "onboarding-1-folder",
     "onboarding-2-game",
     "onboarding-3-look",
@@ -49,6 +51,9 @@ const SCREENS: [&str; 24] = [
     "home-no-banner",
     "messages",
     "mods-empty",
+    "save-sync-off",
+    "save-sync",
+    "save-sync-choice",
     // Smaller windows and larger text. The two at 150 % come last: the size is set
     // while the text is still at 100 %.
     "home-1280x720",
@@ -58,6 +63,55 @@ const SCREENS: [&str; 24] = [
     "home-150pct",
     "settings-150pct",
 ];
+
+/// Made-up states of the save sync for its pictures. No sync runs in them.
+fn sample_sync(app: &mut App, screen: &str) {
+    const SENT: u64 = 1_797_960_300;
+    app.sync = Default::default();
+    app.cfg.sync_folder.clear();
+    if !screen.starts_with("save-sync") {
+        return;
+    }
+    app.find_sync_places();
+    app.sync.places = vec![Place {
+        name: "OneDrive",
+        dir: "C:\\Users\\Alex\\OneDrive".into(),
+    }];
+    if screen == "save-sync-off" {
+        return;
+    }
+    app.cfg.sync_folder = "C:\\Users\\Alex\\OneDrive".into();
+    app.sync.last = Some(Last {
+        unix: SENT,
+        pc_name: "LAPTOP".into(),
+        this_pc: false,
+    });
+    app.sync.status = Status {
+        text: "This PC has the newest saves.".into(),
+        problem: false,
+    };
+    if screen == "save-sync-choice" {
+        let side = |id: Option<&str>, pc_name: &str, unix, bytes| Side {
+            id: id.map(str::to_owned),
+            pc_name: pc_name.into(),
+            unix,
+            files: 41,
+            bytes,
+        };
+        app.sync.status = Status {
+            text: "There are new saves on both sides. Choose which ones to go on with.".into(),
+            problem: true,
+        };
+        app.sync.question = Some(Question::sample(
+            Why::Both,
+            vec![
+                side(None, "DESK", SENT - 5_400, 3_460_000),
+                side(Some("sample"), "LAPTOP", SENT, 3_512_000),
+            ],
+        ));
+        app.sync.dialog = Some(Dialog::Choose { starting: true });
+    }
+}
 
 impl Tour {
     fn setup(&mut self, ctx: &egui::Context, app: &mut App, theme: Theme, screen: &str) {
@@ -105,6 +159,7 @@ impl Tour {
         } else if !self.mods.is_empty() {
             app.mods = std::mem::take(&mut self.mods);
         }
+        sample_sync(app, screen);
         match screen {
             "onboarding-1-folder" | "onboarding-keyboard-focus" => app.onboarding_step = 0,
             "onboarding-2-game" => app.onboarding_step = 1,
@@ -124,6 +179,7 @@ impl Tour {
             "achievements" => app.page = Page::Achievements,
             "settings" => app.page = Page::Settings,
             "settings-larp" => app.run_action(Action::Setting("LARP_FRAME_GENERATION")),
+            s if s.starts_with("save-sync") => app.go_to_section(SYNC_SECTION),
             "console" => {
                 app.page = Page::Console;
                 if app.console.is_empty() {

@@ -111,7 +111,7 @@ When a run did not end cleanly, LARP asks at the next start: **Yes** starts norm
 
 **Input preset** sets the same switches as the keyboard and gamepad launchers in `docs/launchers`.
 
-Also in Settings: the look, text size (80 % to 200 %), reduce motion, the system title bar, the game folder, save and cache folders, save backups, release sources, Discord rich presence (off unless you turn it on) and the address for update notices (empty means the launcher never checks).
+Also in Settings: the look, text size (80 % to 200 %), reduce motion, the system title bar, the game folder, save and cache folders, save backups, save sync, release sources, Discord rich presence (off unless you turn it on) and the address for update notices (empty means the launcher never checks).
 
 ### Check game files
 
@@ -123,7 +123,29 @@ A check without findings is not proof that every file is whole: a file cut off a
 
 **Back up saves now** writes a zip of every profile's `saves` and `storage` folders to the launcher's `save-backups` folder. **Restore** first backs up what is there now, then puts the chosen backup in place; the two folders always move together. If either cannot be replaced (the game is still open, for example), both are put back as they were. Should that fail as well, the message gives the full path of the backup made just before, and of the folder your saves were kept in.
 
+If the launcher is closed or the PC goes off while saves are being replaced, `saves` and `storage` may not belong together. The next **PLAY** then asks before anything starts. **Restore the backup and play** goes back to the saves from before, **Play with what is there** starts with the saves as they are. Until you have chosen, save sync sends nothing.
+
 **Bring in existing saves** copies the saves of another Larp folder into the one you use now. Each Larp folder has its own `data` folder, so a copy unpacked or downloaded somewhere else starts a new game. Choose the old Larp folder, its `data` folder or the game's folder in it. The launcher shows how many files it found, their size and when the game last saved, and copies them only after you agree. The current saves are backed up first and replaced as a whole. The old folder is only read. A folder without both `saves` and `storage` is refused, because the game may start anew without `storage`. Series X and Series S use the same saves. For a check in more detail, see [Finding, checking and backing up game saves](save-migration.md).
+
+### Save sync
+
+Play on one PC and go on with another. There is no LarpCity server or account: the launcher uses a folder that both PCs see. That can be a folder of OneDrive, Google Drive, Dropbox or Syncthing, a network share, or a USB stick.
+
+1. On the PC with your saves, open Settings, **Save sync**, and choose the folder. Your saves are sent at once, into a folder `LarpCity saves` in it.
+2. Wait until your cloud program is done, then choose the same folder on the other PC.
+3. From then on, **PLAY** first brings in newer saves from the other PC, and your saves are sent when the game has closed. **Sync now** does both without starting the game.
+
+Close the game and let the cloud program finish before you change PCs. The launcher cannot see how far the upload is.
+
+- **New saves on both PCs.** Nothing is merged and nothing is picked for you. The launcher shows both with PC name, time and size, and you choose. The ones you do not choose are kept in **Save backups**, where **Restore** brings them back. You are also asked when a PC joins with saves of its own, and when this PC's saves look older than the synced ones, as after starting a new game.
+- **Not fully arrived.** Each file is checked for size and content before it is used. If the newest saves are still on their way, the launcher says so: look again, or start with the saves on this PC.
+- **The folder cannot be reached.** The game starts with the saves on this PC. After a few seconds without an answer it starts too. If the other PC had newer saves, you are asked at the next sync.
+- **Backups.** Before saves are brought in, the current ones are backed up as `saves-...-before-sync.zip`. The newest 10 of these are kept. Your own backups are never removed.
+- **What is sent.** The game's `saves` and `storage` folders, whole. `storage/cloudcache` is left out. `storage/settings/settings.xml` describes the display and console model of one PC: it is used only on a PC that has none. Settings, keys, mods, playtime, achievements and game files are not sent.
+- **In the folder.** The newest 5 snapshots, and any version nobody has decided about yet. The launcher deletes only files it wrote. The snapshots are ordinary zips and are not encrypted: anyone who can read the folder can read your saves, the PC names and the times.
+- **Turning it off** leaves the files in the folder.
+
+Start the game with the launcher: saves made by a game started another way are sent the next time the launcher opens.
 
 ## Mods
 

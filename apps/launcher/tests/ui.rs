@@ -1348,6 +1348,121 @@ fn settings_links_mark_the_section_in_view() {
     assert!(marked(&h, "Discord") && !marked(&h, "Display"));
 }
 
+/// The save sync by keyboard and by its words: off, on, and the choice between two
+/// versions, which names both PCs and keeps the one not chosen.
+#[test]
+fn the_save_sync_section_and_its_question() {
+    use larpcity_launcher::core::savesync::{Question, Side, decide::Why};
+    use larpcity_launcher::ui::app::SYNC_SECTION;
+    use larpcity_launcher::ui::app::sync::Dialog;
+    let app = demo_app("ui-sync");
+    let shared = scratch("ui-sync-folder");
+    let mut h = harness(app, [1400.0, 800.0]);
+    h.state_mut().app.go_to_section(SYNC_SECTION);
+    h.run_steps(24);
+    assert!(!h.state().app.sync_on() && !has(&h, "Sync now"));
+    // A path that is no whole path is refused in words.
+    h.state_mut().app.sync.folder_input = "OneDrive".into();
+    click_in_view(&mut h, "Use this folder");
+    assert!(!h.state().app.sync_on() && has(&h, "Type the whole path"));
+    h.state_mut().app.sync.folder_input = shared.to_string_lossy().into_owned();
+    click_in_view(&mut h, "Use this folder");
+    assert!(h.state().app.sync_on());
+    let start = Instant::now();
+    while h.state().app.sync.busy() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(20));
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    assert!(has(&h, "with the saves from this PC"), "{:?}", h.state().app.sync.status);
+    assert!(has(&h, "Sync now"));
+
+    let side = |id: Option<&str>, pc_name: &str| Side {
+        id: id.map(str::to_owned),
+        pc_name: pc_name.into(),
+        unix: 1_797_960_300,
+        files: 41,
+        bytes: 3_460_000,
+    };
+    let ask = |h: &mut H, starting| {
+        let sync = &mut h.state_mut().app.sync;
+        sync.question = Some(Question::sample(
+            Why::Both,
+            vec![side(None, "DESK"), side(Some("x"), "LAPTOP")],
+        ));
+        sync.dialog = Some(Dialog::Choose { starting });
+        h.run_steps(3);
+    };
+    ask(&mut h, true);
+    for text in ["This PC (DESK)", "LAPTOP", "41 files", "kept as a backup"] {
+        assert!(has(&h, text), "{text}");
+    }
+    tab_to(&mut h, "Use the saves of LAPTOP");
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 800.0));
+    let last = h.get_by_label("Decide later and start with this PC's saves").rect();
+    assert!(window.contains_rect(last), "{last:?}");
+    // Esc chooses nothing and starts nothing; the question can be opened again.
+    press(&mut h, Key::Escape);
+    let app = &h.state().app;
+    assert!(app.sync.dialog.is_none() && app.sync.question.is_some() && app.running.is_none());
+    click_in_view(&mut h, "Choose the saves…");
+    assert!(has(&h, "Which saves do you want to go on with?"));
+    h.get_by_label("Decide later").click();
+    h.run_steps(3);
+    assert!(h.state().app.sync.dialog.is_none() && h.state().app.running.is_none());
+
+    h.state_mut().app.sync.dialog = Some(Dialog::Arriving("the saves LAPTOP sent".into()));
+    h.run_steps(3);
+    assert!(has(&h, "have not fully arrived") && has(&h, "Start with this PC's saves"));
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(h.state().app.running.is_none());
+    // The smallest window at the largest text has this much room: every answer can
+    // still be reached, by keyboard and by pointer.
+    let room = egui::vec2(430.0, 280.0);
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, room);
+    let mut h = harness(demo_app("ui-sync-small"), [room.x, room.y]);
+    ask(&mut h, false);
+    for answer in ["Use the saves of This PC (DESK)", "Use the saves of LAPTOP", "Decide later"] {
+        tab_to(&mut h, answer);
+        h.run_steps(24);
+        let at = h.get_by_label(answer).rect();
+        assert!(window.contains_rect(at), "{answer}: {at:?}");
+    }
+    h.get_by_label("Decide later").click();
+    h.run_steps(3);
+    assert!(h.state().app.sync.dialog.is_none());
+}
+
+/// The question about half replaced saves, also in the smallest window at the largest text.
+#[test]
+fn half_replaced_saves_are_asked_about_in_words() {
+    use larpcity_launcher::core::saves::Before;
+    let room = egui::vec2(430.0, 280.0);
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, room);
+    let mut h = harness(demo_app("ui-half-saves"), [room.x, room.y]);
+    let backup = Before::Backup("saves-1-before-sync.zip".into());
+    for (before, says, answer) in [
+        (backup, "saves-1-before-sync.zip", Some("Restore the backup and play")),
+        (Before::Nothing, "There were no saves before", Some("Set them aside")),
+        (Before::Lost, "was not found", None),
+    ] {
+        h.state_mut().app.unfinished = Some(before);
+        h.run_steps(3);
+        assert!(has(&h, "only half replaced") && has(&h, says), "{says}");
+        for button in ["Cancel", "Play with what is there"].into_iter().chain(answer) {
+            tab_to(&mut h, button);
+            h.run_steps(24);
+            let at = h.get_by_label(button).rect();
+            assert!(window.contains_rect(at), "{button}: {at:?}");
+        }
+        // Esc chooses nothing and starts nothing.
+        press(&mut h, Key::Escape);
+        assert!(h.state().app.unfinished.is_none() && h.state().app.running.is_none());
+    }
+}
+
 /// The whole way by its controls, in a low window: the buttons of the review stay in
 /// reach whatever the list needs.
 #[test]

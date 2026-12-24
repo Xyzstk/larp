@@ -1424,11 +1424,17 @@ fn saves_backup_and_restore_through_the_app() {
     );
 }
 
-/// A launcher over the made-up setup, for Windows' files on any system.
-fn windows_app(tag: &str) -> (demo::Demo, TestApp) {
+/// A launcher over the made-up setup, as this system has it.
+fn app_here(tag: &str) -> (demo::Demo, TestApp) {
     let d = demo::build(&scratch(tag).join("demo"));
     let mut app = App::new(d.dirs.clone(), Net::new(true), nvidia());
     app.dry_open = true;
+    (d, TestApp(app))
+}
+
+/// The same for Windows' files on any system.
+fn windows_app(tag: &str) -> (demo::Demo, TestApp) {
+    let (d, mut app) = app_here(tag);
     // The demo made its profile in the host's data folder.
     if app.os != Os::Windows {
         std::fs::rename(app.data_dir(), d.larp_root.join("data")).unwrap();
@@ -1440,7 +1446,7 @@ fn windows_app(tag: &str) -> (demo::Demo, TestApp) {
     )
     .unwrap();
     app.reload_files();
-    (d, TestApp(app))
+    (d, app)
 }
 
 fn setting(key: &str) -> &'static larpcity_launcher::core::settings_schema::Setting {
@@ -1715,6 +1721,211 @@ fn old_saves_are_brought_in_after_asking() {
     app.look_for_old_saves(&d.home.join("mods").to_string_lossy());
     assert!(app.confirm.is_none());
     assert_eq!(last_kind(&app), NoticeKind::Error);
+}
+
+/// A second launcher with its own made-up install, for the same game.
+fn second_pc(tag: &str, shared: &Path, slot: &str) -> TestApp {
+    let (_, mut app) = windows_app(tag);
+    app.cfg.sync_pc_name = "LAPTOP".into();
+    std::fs::write(app.saves_folder().join("saves/0001/slot.bin"), slot).unwrap();
+    app.choose_sync_folder(&shared.to_string_lossy());
+    wait(&mut app, "the first sync", |a| !a.sync.busy());
+    app
+}
+
+#[test]
+fn saves_go_from_one_pc_to_the_other_around_the_game() {
+    use larpcity_launcher::core::savesync::Choice;
+    use larpcity_launcher::ui::app::sync::Dialog;
+    let (d, mut app) = app_here("sync-play");
+    app.cfg.sync_pc_name = "DESK".into();
+    let slot = app.saves_folder().join("saves/0001/slot.bin");
+    let shared = d.home.join("Shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    app.play();
+    wait(&mut app, "the stand-in to end", |a| a.running.is_none());
+    assert!(!app.sync.busy() && app.sync.status.text.is_empty(), "off until chosen");
+
+    // Choosing the folder sends the saves.
+    app.choose_sync_folder(&shared.to_string_lossy());
+    wait(&mut app, "the first sync", |a| !a.sync.busy());
+    assert!(!app.sync.status.problem, "{:?}", app.sync.status);
+    assert!(app.sync.last.as_ref().is_some_and(|l| l.this_pc));
+
+    // The other PC has saves of its own: it is asked, and takes these.
+    let mut other = second_pc("sync-play-2", &shared, "laptop save");
+    let theirs = other.saves_folder().join("saves/0001/slot.bin");
+    assert_eq!(other.sync.dialog, Some(Dialog::Choose { starting: false }));
+    assert_eq!(read(&theirs), "laptop save", "nothing happens before the answer");
+    let id = other.sync.question.as_ref().unwrap().sides[1].id.clone().unwrap();
+    other.sync_answer(Choice::There(id));
+    wait(&mut other, "the answer", |a| !a.sync.busy());
+    assert_eq!(read(&theirs), "demo save");
+    assert!(other.backups.iter().any(|b| b.name.contains("before-sync")));
+    std::fs::write(&theirs, "played on the laptop").unwrap();
+    other.sync_now();
+    wait(&mut other, "the laptop's saves to go out", |a| !a.sync.busy());
+
+    // PLAY brings them in first, then starts the game.
+    let sessions = app.stats.count();
+    app.play();
+    assert!(app.running.is_none() && app.sync.starting());
+    assert!(app.can_play().is_err(), "PLAY twice starts it once");
+    wait(&mut app, "the run", |a| a.stats.count() == sessions + 1);
+    assert_eq!(read(&slot), "played on the laptop");
+
+    // What a run changed is sent when it has ended.
+    std::fs::write(&slot, "played on the desk").unwrap();
+    app.play();
+    wait(&mut app, "the second run", |a| {
+        a.stats.count() == sessions + 2 && !a.sync.busy()
+    });
+    assert!(app.sync.last.as_ref().is_some_and(|l| l.this_pc), "{:?}", app.sync.status);
+    other.sync_now();
+    wait(&mut other, "the desk's saves", |a| !a.sync.busy());
+    assert_eq!(read(&theirs), "played on the desk");
+
+    // A folder that is gone does not stop the game, and turning off leaves the files.
+    std::fs::rename(&shared, d.home.join("away")).unwrap();
+    app.play();
+    wait(&mut app, "a run without the folder", |a| {
+        a.stats.count() == sessions + 3 && !a.sync.busy()
+    });
+    assert!(app.sync.status.problem);
+    std::fs::rename(d.home.join("away"), &shared).unwrap();
+    app.sync_off();
+    assert!(!app.sync_on() && shared.join("LarpCity saves").is_dir());
+}
+
+/// Leaves the saves as a launcher does that is killed between `saves` and `storage`.
+fn half_replaced(app: &mut App) {
+    let had = app.backups.clone();
+    app.backup_saves();
+    let backup = app.backups.iter().find(|b| !had.contains(b)).unwrap().name.clone();
+    let home = app.saves_folder();
+    std::fs::write(home.join("saves/0001/slot.bin"), "half").unwrap();
+    std::fs::remove_dir_all(home.join("storage")).unwrap();
+    std::fs::write(
+        app.data_dir().join(".saves-unfinished.json"),
+        format!(r#"{{"profiles":["{}"],"backup":"{backup}"}}"#, demo::PROFILE),
+    )
+    .unwrap();
+}
+
+#[test]
+fn play_asks_first_when_the_saves_were_half_replaced() {
+    use larpcity_launcher::core::saves::Before;
+    let (d, mut app) = app_here("half-replaced");
+    let home = app.saves_folder();
+    let slot = home.join("saves/0001/slot.bin");
+    half_replaced(&mut app);
+    let sessions = app.stats.count();
+    app.play();
+    assert!(app.running.is_none(), "the game waits for the answer");
+    assert!(matches!(app.unfinished, Some(Before::Backup(_))), "{:?}", app.unfinished);
+    // Closed without an answer: nothing is lost, and the next PLAY asks again.
+    app.unfinished = None;
+    app.play();
+    assert!(app.running.is_none() && app.unfinished.is_some());
+    app.go_back_to_saves();
+    wait(&mut app, "the run", |a| a.stats.count() == sessions + 1);
+    assert_eq!(read(&slot), "demo save");
+    assert!(home.join("storage").is_dir());
+
+    // The player goes on with what is there, and is not asked again.
+    half_replaced(&mut app);
+    app.play();
+    assert!(app.running.is_none());
+    app.play_with_these_saves();
+    wait(&mut app, "the second run", |a| a.stats.count() == sessions + 2);
+    assert_eq!(read(&slot), "half");
+    app.play();
+    wait(&mut app, "the third run", |a| a.stats.count() == sessions + 3);
+
+    // With the save sync on: nothing of it is sent, and PLAY asks before it syncs.
+    std::fs::create_dir_all(home.join("storage")).unwrap();
+    std::fs::write(&slot, "whole").unwrap();
+    half_replaced(&mut app);
+    let shared = d.home.join("Shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    app.choose_sync_folder(&shared.to_string_lossy());
+    wait(&mut app, "the sync", |a| !a.sync.busy());
+    assert!(app.sync.status.problem && app.sync.last.is_none(), "{:?}", app.sync.status);
+    app.play();
+    assert!(app.running.is_none() && !app.sync.starting() && app.unfinished.is_some());
+    app.go_back_to_saves();
+    wait(&mut app, "the last run", |a| {
+        a.stats.count() == sessions + 4 && !a.sync.busy()
+    });
+    assert_eq!(read(&slot), "whole");
+    assert!(app.sync.last.is_some(), "{:?}", app.sync.status);
+}
+
+/// Turning the sync off does not let the game start into an active replacement.
+#[test]
+fn saves_being_put_in_place_are_not_interrupted_by_sync_off_or_play() {
+    let (d, mut app) = windows_app("sync-replacing");
+    app.os = Os::current();
+    app.reload_files();
+    app.cfg.sync_folder = d.home.join("Shared").to_string_lossy().into_owned();
+    let sessions = app.stats.count();
+    let replacing = app.sync.replacing_for_test();
+    app.sync_off();
+    app.play();
+    assert!(app.running.is_none(), "the game waits");
+    assert_eq!(last_kind(&app), NoticeKind::Error);
+    drop(replacing);
+    wait(&mut app, "the end of it", |a| !a.sync.busy());
+    app.play();
+    wait(&mut app, "the run", |a| a.stats.count() == sessions + 1);
+}
+
+#[test]
+fn a_question_at_play_waits_for_the_player() {
+    use larpcity_launcher::core::savesync::Choice;
+    use larpcity_launcher::ui::app::sync::Dialog;
+    let (d, mut app) = app_here("sync-ask");
+    let slot = app.saves_folder().join("saves/0001/slot.bin");
+    let shared = d.home.join("Shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    app.choose_sync_folder(&shared.to_string_lossy());
+    wait(&mut app, "the first sync", |a| !a.sync.busy());
+    let mut other = second_pc("sync-ask-2", &shared, "laptop save");
+    other.sync_answer(Choice::Here);
+    wait(&mut other, "the answer", |a| !a.sync.busy());
+    std::fs::write(&slot, "desk save").unwrap();
+
+    let sessions = app.stats.count();
+    app.play();
+    wait(&mut app, "the question", |a| a.sync.dialog.is_some());
+    assert_eq!(app.sync.dialog, Some(Dialog::Choose { starting: true }));
+    assert!(app.running.is_none(), "the game waits for the answer");
+    // Later: the game starts with this PC's saves, and the question stays.
+    app.sync_later();
+    // An answer while the game starts or runs moves no saves and is not lost.
+    assert!(app.running.is_some());
+    let id = app.sync.question.as_ref().unwrap().sides[1].id.clone().unwrap();
+    app.sync.dialog = Some(Dialog::Choose { starting: false });
+    app.sync_answer(Choice::There(id));
+    assert!(!app.sync.busy() && app.sync.question.is_some() && app.sync.dialog.is_none());
+    wait(&mut app, "the run", |a| a.stats.count() == sessions + 1 && !a.sync.busy());
+    assert_eq!(read(&slot), "desk save");
+    assert!(app.sync.question.is_some() && app.sync.dialog.is_none());
+
+    // Answered at the next start: the choice is carried out, then the game starts.
+    app.play();
+    wait(&mut app, "the question again", |a| a.sync.dialog.is_some());
+    app.sync_answer(Choice::Here);
+    wait(&mut app, "the second run", |a| a.stats.count() == sessions + 2 && !a.sync.busy());
+    assert_eq!(read(&slot), "desk save");
+    assert!(app.sync.question.is_none(), "{:?}", app.sync.status);
+    assert!(app.backups.iter().any(|b| b.name.contains("from-LAPTOP")), "{:?}", app.backups);
+
+    // A folder that does not answer: the game does not wait for it for long.
+    app.sync.patience = Duration::ZERO;
+    app.play();
+    wait(&mut app, "a run without waiting", |a| a.stats.count() == sessions + 3 && !a.sync.busy());
+    assert_eq!(read(&slot), "desk save");
 }
 
 /// A card of 8 GB, for which the table changes the most.

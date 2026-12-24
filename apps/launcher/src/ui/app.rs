@@ -23,6 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
+pub mod sync;
+mod unfinished;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Home,
@@ -81,6 +84,8 @@ pub enum Pick {
     OldCache,
     /// A folder with saves to copy in.
     OldSaves,
+    /// The folder both PCs see.
+    SyncFolder,
     LarpRoot,
     AchievementPack,
     /// A picture file for the Home banner.
@@ -143,6 +148,7 @@ pub enum Action {
     BackupSaves,
     CarryCache,
     BringInSaves,
+    SyncSaves,
     OpenSaves,
     OpenLogs,
     OpenMods,
@@ -161,6 +167,7 @@ pub enum Action {
 pub const FOLDERS_SECTION: &str = "Game and folders";
 /// The heading of the Settings section with the saves.
 pub const SAVES_SECTION: &str = "Save backups";
+pub const SYNC_SECTION: &str = "Save sync";
 
 pub struct App {
     pub dirs: AppDirs,
@@ -192,6 +199,8 @@ pub struct App {
     pub console: ConsoleBuffer,
     pub notices: Vec<Notice>,
     pub confirm: Option<Confirm>,
+    /// PLAY found saves that were half replaced, and the player is asked how to go on.
+    pub unfinished: Option<saves::Before>,
     /// The recommended settings, while the player looks at them.
     pub recommended: Option<Review>,
     /// The size in pixels of the display the window is on.
@@ -243,6 +252,7 @@ pub struct App {
     pub achievement_names: Option<String>,
     pub backups: Vec<saves::Backup>,
     pub backup_label: String,
+    pub sync: sync::SaveSync,
     pub update: Option<update::UpdateInfo>,
     pub last_session: Option<Session>,
     pub source_input: String,
@@ -351,6 +361,7 @@ impl App {
             console: ConsoleBuffer::default(),
             notices: Vec::new(),
             confirm: None,
+            unfinished: None,
             recommended: None,
             monitor: None,
             search_open: false,
@@ -381,6 +392,7 @@ impl App {
             achievement_names: None,
             backups: Vec::new(),
             backup_label: String::new(),
+            sync: Default::default(),
             update: None,
             last_session: None,
             source_input: String::new(),
@@ -426,6 +438,11 @@ impl App {
             }
         }
         app.reload_files();
+        // What an earlier run could not send, and whether there is something newer.
+        if let Some(profile) = app.profile().filter(|_| app.sync_on()) {
+            app.sync.last = crate::core::savesync::last(&app.dirs.root, &profile);
+            app.sync_in(crate::core::savesync::Phase::Start);
+        }
         app.say_if_cut_short();
         app
     }
@@ -1273,6 +1290,9 @@ impl App {
         if self.running.is_some() {
             return Err("The game is already running.".into());
         }
+        if self.sync.starting() {
+            return Err("The launcher is looking for newer saves first.".into());
+        }
         if self.task.is_some() {
             return Err("Wait for the current job to finish.".into());
         }
@@ -1285,9 +1305,30 @@ impl App {
         Ok(())
     }
 
+    /// Starts the game; with the save sync on, newer saves are brought in first.
     pub fn play(&mut self) {
+        let ready = self.can_play().is_ok();
+        // A sync that runs may be replacing the saves right now: `start_game` looks then.
+        if ready && self.sync.idle() && self.asks_about_saves() {
+            return;
+        }
+        if self.sync_on() && ready {
+            self.sync_before_play();
+        } else {
+            self.start_game();
+        }
+    }
+
+    fn start_game(&mut self) {
+        if self.can_play().is_ok() && self.sync.let_go() && self.asks_about_saves() {
+            return;
+        }
         let result = (|| {
             self.can_play()?;
+            // Also with the sync turned off a moment ago.
+            if !self.sync.let_go() {
+                return Err("The saves are being put in place. Try again in a moment.".into());
+            }
             let game = self.game.clone().ok_or("No game folder.")?;
             let root = self.larp_root();
             // A folder holding files of two versions is never started.
@@ -1426,6 +1467,8 @@ impl App {
         self.load_achievements(&data);
         // What F10 changed during the run.
         self.reload_game_settings();
+        // However the run ended: the saves it made are there.
+        self.sync_in(crate::core::savesync::Phase::AfterPlay);
     }
 
     // ---------------------------------------------------------------- releases
@@ -1590,6 +1633,9 @@ impl App {
             self.notify(NoticeKind::Error, "Close the game before restoring saves.");
             return;
         }
+        if self.sync_holds_saves() {
+            return;
+        }
         let result = saves::restore(
             archive,
             &self.data_dir(),
@@ -1633,6 +1679,9 @@ impl App {
         let Some(profile) = self.profile() else {
             return;
         };
+        if self.sync_holds_saves() {
+            return;
+        }
         let result = saves::bring_in(
             &found.folder,
             &self.data_dir(),
@@ -1816,7 +1865,8 @@ impl App {
                 self.session_ended(run, ended);
             }
         }
-        self.running.is_some() || self.task.is_some()
+        let syncing = self.poll_sync();
+        self.running.is_some() || self.task.is_some() || syncing
     }
 
     pub fn folder_picked(&mut self, pick: Pick, dir: String) {
@@ -1845,6 +1895,7 @@ impl App {
                 self.old_saves_input = dir.clone();
                 self.look_for_old_saves(&dir);
             }
+            Pick::SyncFolder => self.choose_sync_folder(&dir),
             Pick::AchievementPack => {
                 self.cfg.achievements_pack = dir;
                 self.save_cfg();
@@ -1942,6 +1993,12 @@ impl App {
                 Action::BringInSaves,
             ),
             e(
+                "Sync saves with another PC",
+                "cloud save sync upload download onedrive dropbox drive laptop transfer",
+                "Action",
+                Action::SyncSaves,
+            ),
+            e(
                 "Open saves folder",
                 "data save",
                 "Folder",
@@ -2023,11 +2080,12 @@ impl App {
             Action::Stop => self.stop(),
             Action::CollectLogs => self.collect_logs(),
             Action::BackupSaves => self.backup_saves(),
-            Action::BringInSaves => {
-                self.page = Page::Settings;
-                self.jump_to = Some(SAVES_SECTION);
-                self.jump_asked = std::time::Instant::now();
-                self.section_pick = Some(SAVES_SECTION);
+            Action::BringInSaves => self.go_to_section(SAVES_SECTION),
+            Action::SyncSaves => {
+                self.go_to_section(SYNC_SECTION);
+                if self.sync_on() {
+                    self.sync_now();
+                }
             }
             Action::OpenSaves => self.open_folder(&self.data_dir()),
             Action::OpenLogs => self.open_folder(&self.places().logs_dir()),
@@ -2076,6 +2134,14 @@ impl App {
         }
     }
 
+    /// Opens Settings at one of its sections.
+    pub fn go_to_section(&mut self, section: &'static str) {
+        self.page = Page::Settings;
+        self.jump_to = Some(section);
+        self.jump_asked = std::time::Instant::now();
+        self.section_pick = Some(section);
+    }
+
     pub fn confirmed(&mut self, what: Confirm) {
         match what {
             Confirm::RestoreSaves(path) => self.restore_saves(&path),
@@ -2094,6 +2160,7 @@ impl Drop for App {
         if let Some(mut p) = self.presence.take() {
             let _ = p.clear();
         }
+        self.sync_closing();
     }
 }
 
