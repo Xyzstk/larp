@@ -482,12 +482,33 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
-    };
+    let spawned = std::env::current_exe().and_then(|exe| {
+        let mut command = std::process::Command::new(exe);
+        command.args(&args);
+        start_successor(command)
+    });
+    match spawned {
+        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
+        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+    }
+}
+
+/// Starts `command`, a `larp` that replaces this process: it inherits a handle
+/// of this process and waits for its end ([`wait_for_previous`]). Without that
+/// handle nothing is started: the two would use the caches at the same time.
+pub(crate) fn start_successor(
+    command: std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    spawn_waiting_for(command, inheritable_self())
+}
+
+/// A handle of this process that a child inherits.
+fn inheritable_self() -> std::io::Result<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut me: HANDLE = std::ptr::null_mut();
-    // SAFETY: an inheritable duplicate of our own process handle.
-    let duplicated = unsafe {
+    // SAFETY: makes an inheritable handle of this process for the child.
+    let made = unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
             GetCurrentProcess(),
@@ -498,24 +519,22 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
             DUPLICATE_SAME_ACCESS,
         )
     } != 0;
-    let spawned = std::env::current_exe().and_then(|exe| {
-        let mut command = std::process::Command::new(exe);
-        command.args(&args);
-        if duplicated {
-            command.env(RELAUNCHED_FROM, (me as usize).to_string());
-        }
-        command.spawn()
-    });
-    match spawned {
-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
-        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
-    }
-    if duplicated && !me.is_null() {
-        // Our duplicate: the child has its own inherited copy by now (or
-        // never started), so this process's handle goes back.
-        // SAFETY: a handle `DuplicateHandle` made for us above.
-        unsafe { CloseHandle(me) };
-    }
+    if made { Ok(me) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Starts `command` with `previous`, a handle it inherits and waits for, and
+/// closes this process's copy of it.
+fn spawn_waiting_for(
+    mut command: std::process::Command,
+    previous: std::io::Result<windows_sys::Win32::Foundation::HANDLE>,
+) -> std::io::Result<std::process::Child> {
+    let previous = previous?;
+    command.env(RELAUNCHED_FROM, (previous as usize).to_string());
+    let spawned = command.spawn();
+    // The child has its own inherited copy by now, or never started.
+    // SAFETY: the handle `inheritable_self` made for us.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(previous) };
+    spawned
 }
 
 /// In a relaunched `larp`, waits (30 s at most) for the process it replaces.
@@ -523,8 +542,15 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
 /// exited within the wait, and `false` on malformed/zero handles,
 /// `WAIT_TIMEOUT`, or `WAIT_FAILED` so callers avoid truncating shared files.
 pub fn wait_for_previous() -> bool {
+    wait_for_previous_by(|handle, timeout| {
+        // SAFETY: the inherited process handle the previous process gave us.
+        unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(handle, timeout) }
+    })
+}
+
+/// [`wait_for_previous`], waiting by `wait`.
+fn wait_for_previous_by(wait: impl FnOnce(windows_sys::Win32::Foundation::HANDLE, u32) -> u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
     wait_for_previous_with(
         || std::env::var_os(RELAUNCHED_FROM),
         || {
@@ -535,10 +561,7 @@ pub fn wait_for_previous() -> bool {
             wait_for_handle(
                 handle as HANDLE,
                 30_000,
-                |handle, timeout| {
-                    // SAFETY: the inherited process handle the previous process gave us.
-                    unsafe { WaitForSingleObject(handle, timeout) }
-                },
+                wait,
                 |handle| {
                     // SAFETY: close the inherited process handle exactly once.
                     unsafe { CloseHandle(handle) };
@@ -854,6 +877,153 @@ mod wndproc_tests {
 mod tests {
     use super::*;
     use windows_sys::core::w;
+
+    /// A process started to replace this one is told which one to wait for.
+    #[test]
+    fn a_successor_inherits_the_handle_it_waits_for() {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/c", "if defined LARP_RELAUNCHED_FROM (exit 7) else (exit 3)"]);
+        command.env_remove(RELAUNCHED_FROM);
+        let mut child = start_successor(command).expect("cmd starts");
+        assert_eq!(child.wait().expect("cmd ends").code(), Some(7));
+    }
+
+    const TEST_SUCCESSOR_RELEASE: &str = concat!("LARP_TEST_", "SUCCESSOR_RELEASE");
+    const TEST_SUCCESSOR_STARTED: &str = concat!("LARP_TEST_", "SUCCESSOR_STARTED");
+    const TEST_SUCCESSOR_COMPLETED: &str = concat!("LARP_TEST_", "SUCCESSOR_COMPLETED");
+
+    /// Runs inside the short-lived predecessor process. It starts a second
+    /// test process, then stays alive until the parent test releases it.
+    #[test]
+    fn successor_launcher_probe() {
+        let Some(release) = std::env::var_os(TEST_SUCCESSOR_RELEASE) else {
+            return;
+        };
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut command = std::process::Command::new(exe);
+        command.args([
+            "--exact",
+            "modules::lifecycle::tests::successor_wait_probe",
+            "--nocapture",
+        ]);
+        command.env_remove(RELAUNCHED_FROM);
+        let _successor = start_successor(command).expect("successor starts");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::path::Path::new(&release).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parent did not release the launcher"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Runs in the successor process. It says that it has started from inside
+    /// the wait, once the inherited handle shows its predecessor still alive;
+    /// only then does the parent test let the predecessor end.
+    #[test]
+    fn successor_wait_probe() {
+        let (Some(started), Some(completed)) = (
+            std::env::var_os(TEST_SUCCESSOR_STARTED),
+            std::env::var_os(TEST_SUCCESSOR_COMPLETED),
+        ) else {
+            return;
+        };
+        let exited = wait_for_previous_by(|handle, timeout| {
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            // SAFETY: the process handle inherited from the predecessor.
+            let now = unsafe { WaitForSingleObject(handle, 0) };
+            assert_eq!(now, windows_sys::Win32::Foundation::WAIT_TIMEOUT, "predecessor is alive");
+            std::fs::write(&started, b"started").expect("write started marker");
+            // SAFETY: as above.
+            unsafe { WaitForSingleObject(handle, timeout) }
+        });
+        assert!(exited, "predecessor must have exited");
+        std::fs::write(&completed, b"waited").expect("write completed marker");
+    }
+
+    #[test]
+    fn a_successor_waits_until_its_predecessor_exits() {
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, b"release");
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "larp-successor-wait-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("create test directory");
+        let release = directory.join("release");
+        let started = directory.join("started");
+        let completed = directory.join("completed");
+        let release_guard = ReleaseOnDrop(release.clone());
+
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut launcher = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "modules::lifecycle::tests::successor_launcher_probe",
+                "--nocapture",
+            ])
+            .env(TEST_SUCCESSOR_RELEASE, &release)
+            .env(TEST_SUCCESSOR_STARTED, &started)
+            .env(TEST_SUCCESSOR_COMPLETED, &completed)
+            .env_remove(RELAUNCHED_FROM)
+            .spawn()
+            .expect("predecessor launcher starts");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.exists() {
+            if let Some(status) = launcher.try_wait().expect("check launcher") {
+                panic!("launcher exited before successor entered wait: {status}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "successor did not enter its wait"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(
+            !completed.exists(),
+            "successor completed while its predecessor was still alive"
+        );
+        std::fs::write(&release, b"release").expect("release predecessor");
+        drop(release_guard);
+
+        let status = launcher.wait().expect("wait for predecessor launcher");
+        assert!(status.success(), "launcher failed: {status}");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !completed.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "successor did not complete after predecessor exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read(&completed).expect("read completion marker"),
+            b"waited"
+        );
+        std::fs::remove_dir_all(directory).expect("remove test directory");
+    }
+    #[test]
+    fn a_successor_that_could_not_wait_is_not_started() {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/c", "exit 0"]);
+        let refused = std::io::Error::from_raw_os_error(5);
+        let error = spawn_waiting_for(command, Err(refused)).expect_err("it would not wait");
+        assert_eq!(error.raw_os_error(), Some(5));
+    }
 
     #[test]
     fn predecessor_timeout_disallows_shared_trace_file_and_closes_handle() {

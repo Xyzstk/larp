@@ -494,7 +494,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelaunchState {
     Ready,
-    Unconfirmed { disabled_zone_trace: bool },
+    Abort { disabled_zone_trace: bool },
 }
 
 fn prepare_relaunch(
@@ -506,8 +506,24 @@ fn prepare_relaunch(
         return RelaunchState::Ready;
     }
     let disabled_zone_trace = disable_zone_trace();
-    RelaunchState::Unconfirmed {
+    RelaunchState::Abort {
         disabled_zone_trace,
+    }
+}
+
+fn require_relaunch_ready(state: RelaunchState) -> Result<()> {
+    match state {
+        RelaunchState::Ready => Ok(()),
+        RelaunchState::Abort {
+            disabled_zone_trace,
+        } => {
+            let message = if disabled_zone_trace {
+                "relaunch predecessor exit was not confirmed; refusing to start to protect shared caches (LARP_ZONE_TRACE disabled)"
+            } else {
+                "relaunch predecessor exit was not confirmed; refusing to start to protect shared caches"
+            };
+            Err(anyhow::anyhow!("{}", message))
+        }
     }
 }
 
@@ -536,6 +552,8 @@ fn main() -> Result<()> {
             had_trace
         },
     );
+    // An unconfirmed handoff must not proceed into shared cache initialization.
+    require_relaunch_ready(relaunch_state)?;
     // Read first (it loads no Direct3D 12): a run started by itself (as Steam
     // starts it), with no launcher to keep the log, keeps it in the package's
     // logs\play.log as the launchers do, from its first line on.
@@ -544,17 +562,6 @@ fn main() -> Result<()> {
     }
     agility::choose();
     larp_core::logging::init();
-    if let RelaunchState::Unconfirmed { disabled_zone_trace } = relaunch_state {
-        if disabled_zone_trace {
-            tracing::warn!(
-                "relaunch: predecessor exit was not confirmed; disabling shared LARP_ZONE_TRACE output for this run"
-            );
-        } else {
-            tracing::warn!(
-                "relaunch: predecessor exit was not confirmed; continuing launch without waiting longer"
-            );
-        }
-    }
     #[cfg(feature = "diagnostics")]
     let _trace = {
         struct Flush;
@@ -824,7 +831,8 @@ mod tests {
 
     use super::{
         Cli, Command, ConfigKey, RelaunchState, config_get_path, describe_game_dir,
-        parse_budget_mb, prepare_relaunch, resolved_pipelines, title_profile_paths,
+        parse_budget_mb, prepare_relaunch, require_relaunch_ready, resolved_pipelines,
+        title_profile_paths,
     };
     use clap::{CommandFactory, Parser};
 
@@ -846,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn relaunch_wait_disables_zone_trace_only_when_run_predecessor_is_unconfirmed() {
+    fn relaunch_wait_aborts_only_when_run_predecessor_is_unconfirmed() {
         let mut waited = false;
         let mut disabled = false;
         assert_eq!(
@@ -882,16 +890,29 @@ mod tests {
 
         assert_eq!(
             prepare_relaunch(true, || false, || true),
-            RelaunchState::Unconfirmed {
+            RelaunchState::Abort {
                 disabled_zone_trace: true
             }
         );
         assert_eq!(
             prepare_relaunch(true, || false, || false),
-            RelaunchState::Unconfirmed {
+            RelaunchState::Abort {
                 disabled_zone_trace: false
             }
         );
+    }
+
+    #[test]
+    fn unconfirmed_relaunch_cannot_continue_startup() {
+        assert!(require_relaunch_ready(RelaunchState::Ready).is_ok());
+        for disabled_zone_trace in [false, true] {
+            assert!(
+                require_relaunch_ready(RelaunchState::Abort {
+                    disabled_zone_trace
+                })
+                .is_err()
+            );
+        }
     }
 
     #[test]

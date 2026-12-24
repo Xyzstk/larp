@@ -703,20 +703,28 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 
 /// Starts larp again with the same command line and ends this run. The
 /// variables `larp run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
+/// run reads that file again. This run ends as it does when its window is
+/// closed ([`lifecycle::end_title`]), so it leaves no crash marker for the new
+/// one to start in Safe Mode by, and the new one waits for that end. False if
+/// the new run could not be started.
 pub(super) fn restart() -> bool {
+    use crate::modules::lifecycle;
+
+    // A second press while this run ends starts nothing more.
+    if lifecycle::title_ending() {
+        return true;
+    }
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
-    match cmd.spawn() {
+    match lifecycle::start_successor(cmd) {
         Ok(_) => {
             println!("settings       menu: restarting");
-            crate::playtime::checkpoint();
-            crate::modules::gameinput::shutdown();
-            std::process::exit(0);
+            lifecycle::end_title("restart from the menu", Box::new(|| {}));
+            true
         }
         Err(e) => {
             println!("settings       menu: restart not started ({e})");
