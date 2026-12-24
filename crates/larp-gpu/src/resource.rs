@@ -1905,18 +1905,79 @@ impl HairTables {
 
 static HAIR_TABLES: HairTables = HairTables::NEW;
 
+/// Whether record-time hair colour LUT snapshots are enabled.
+/// Off by default until a close-up before/after capture confirms the race and fix.
+pub(crate) fn hair_lut_snapshot_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HAIR_LUT_SNAPSHOT"))
+}
+
+fn read_hair_tables_if_enabled(
+    enabled: bool,
+    epoch: impl FnOnce() -> u64,
+    read: impl FnOnce() -> Option<[usize; 2]>,
+) -> Option<(u64, [usize; 2])> {
+    if !enabled {
+        return None;
+    }
+    let before = epoch();
+    read().map(|pair| (before, pair))
+}
+
 pub(crate) fn note_hair_tables(read: impl FnOnce() -> Option<[usize; 2]>) {
-    // Resolve descriptors without holding TEXTURES. Reject even a release
-    // followed by reuse of the same address during that lookup.
-    let before = HAIR_TABLES.epoch();
-    let Some(pair) = read() else {
+    // This runs for the hair LUT copy: with the switch off, skip descriptor
+    // resolution and the texture registry lock for an unused snapshot.
+    let Some((before, pair)) = read_hair_tables_if_enabled(
+        hair_lut_snapshot_enabled(),
+        || HAIR_TABLES.epoch(),
+        read,
+    ) else {
         return;
     };
+    // Resolve descriptors without holding TEXTURES. Reject even a release
+    // followed by reuse of the same address during that lookup.
     HAIR_TABLES.observe(before, Some(pair), &textures());
 }
 
 pub(crate) fn hair_table(dst: This) -> bool {
     HAIR_TABLES.contains(dst as usize)
+}
+
+#[test]
+fn disabled_hair_lut_snapshot_skips_epoch_and_descriptor_lookup() {
+    let calls = std::cell::Cell::new(0);
+    let pair = read_hair_tables_if_enabled(
+        false,
+        || {
+            calls.set(calls.get() + 1);
+            7
+        },
+        || {
+            calls.set(calls.get() + 1);
+            Some([1, 2])
+        },
+    );
+    assert_eq!(pair, None);
+    assert_eq!(
+        calls.get(),
+        0,
+        "disabled snapshots must skip epoch and descriptor reads"
+    );
+
+    let order = std::cell::Cell::new(0);
+    let pair = read_hair_tables_if_enabled(
+        true,
+        || {
+            assert_eq!(order.replace(1), 0, "epoch must be first");
+            7
+        },
+        || {
+            assert_eq!(order.replace(2), 1, "descriptor read must follow epoch");
+            Some([1, 2])
+        },
+    );
+    assert_eq!(pair, Some((7, [1, 2])));
+    assert_eq!(order.get(), 2);
 }
 
 #[test]

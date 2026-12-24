@@ -2787,13 +2787,6 @@ fn is_depth_stencil_format(fmt: u32) -> bool {
     matches!(fmt, 19..=22 | 39 | 40 | 44..=47 | 53 | 55)
 }
 
-/// Opt-in switch for record-time hair colour LUT snapshots (`LARP_HAIR_LUT_SNAPSHOT=1`).
-/// Off by default until a close-up before/after capture confirms the race and fix.
-fn hair_lut_snapshot_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_HAIR_LUT_SNAPSHOT"))
-}
-
 /// Decides between a record-time snapshot into `staging` and a deferred
 /// submission fill for a placed-footprint texture upload. Returns `true` when
 /// the snapshot succeeded (no `Fill` step recorded).
@@ -3538,7 +3531,7 @@ extern "system" fn copy_texture_region(
             // runs `defer_fill`. Snapshot them directly into the already-mapped
             // upload buffer at record time when no pending write hazards exist.
             // Note: with `LARP_DEFER_LISTS` on, this runs at list-translation time rather than the title's call site.
-            let eligible = hair_lut_snapshot_enabled()
+            let eligible = crate::resource::hair_lut_snapshot_enabled()
                 && should_eager_fill_footprint(&src.footprint, dst_fmt, bytes)
                 && crate::resource::hair_table(dst.resource)
                 && !crate::pieces::holds(data as u64, bytes)
