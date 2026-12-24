@@ -5015,6 +5015,80 @@ fn finish_decodes(
     }
 }
 
+// Two u64 table words (guest and host address) per bottom level. Below this size,
+// constantly changing snapshots can cost more to track than the copies they avoid.
+const REUSE_INSTANCE_TABLE_WORDS: usize = 2 * 1024;
+
+/// Scratch addresses for the last immutable snapshot in this recording run. Holding the
+/// snapshot prevents pointer recycling; its reference comes from `live`, not another clone.
+struct InstanceUploads<T> {
+    last: Option<(Arc<T>, [u64; 2])>,
+}
+
+impl<T> InstanceUploads<T> {
+    #[inline]
+    fn resolve(
+        &self,
+        snapshot: &Arc<T>,
+        reusable: bool,
+        upload: impl FnOnce() -> Option<[u64; 2]>,
+    ) -> Option<([u64; 2], bool)> {
+        if reusable
+            && let Some((previous, pair)) = &self.last
+            && Arc::ptr_eq(previous, snapshot)
+        {
+            return Some((*pair, false));
+        }
+        // A failed/partial upload is not a new pair and cannot replace the last successful one.
+        Some((upload()?, reusable))
+    }
+
+    #[inline]
+    fn remember(&mut self, snapshot: Arc<T>, pair: [u64; 2]) {
+        self.last = Some((snapshot, pair));
+    }
+}
+
+/// Successful instance dispatches in one report window, not hardware transfer counters.
+/// Collect locally and publish once per non-empty run so the numerator, denominator and
+/// bytes from any given recording run reach the same reporting interval.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct InstanceUploadStats {
+    jobs: u64,
+    eligible: u64,
+    reused: u64,
+    skipped_bytes: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl InstanceUploadStats {
+    fn job(&mut self, eligible: bool, hit: bool, size: usize) {
+        self.jobs += 1;
+        self.eligible += u64::from(eligible);
+        if hit {
+            self.reused += 1;
+            self.skipped_bytes += size as u64;
+        }
+    }
+
+    fn add_run(&mut self, run: Self) {
+        self.jobs += run.jobs;
+        self.eligible += run.eligible;
+        self.reused += run.reused;
+        self.skipped_bytes += run.skipped_bytes;
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static INSTANCE_UPLOADS: Mutex<InstanceUploadStats> = Mutex::new(InstanceUploadStats {
+    jobs: 0, eligible: 0, reused: 0, skipped_bytes: 0,
+});
+
+#[cfg(test)]
+#[path = "rt/instance_upload_tests.rs"]
+mod instance_upload_tests;
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(
     ready: &Ready,
@@ -5149,6 +5223,10 @@ fn record_jobs(
     let rt_mode = RtBarrierMode::for_list(l);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     flush_before_tlas_instances(l, jobs.iter().any(|j| j.top));
+    let mut uploads = InstanceUploads { last: None };
+    let several = jobs.len() > 1;
+    #[cfg(feature = "diagnostics")]
+    let mut upload_stats = InstanceUploadStats::default();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -5166,14 +5244,21 @@ fn record_jobs(
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        // A list owns its scratch until reset. Each job still fetched the current snapshot,
+        // as a different recording thread may have changed the bottom-level map in between.
+        // On small tables an identity miss may cost more than the copies it would avoid.
+        let reusable = several && table.len() >= REUSE_INSTANCE_TABLE_WORDS;
+        let Some(([table_gpu, offsets_gpu], remember)) = uploads.resolve(&live, reusable, || {
+            let bytes = (table.len() as u64 * 8).max(16);
+            let (table_gpu, data) = l.scratch(bytes)?;
+            // SAFETY: `bytes` of upload memory the list holds; the table fits.
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+            let bytes = (offsets.len() as u64 * 4).max(16);
+            let (offsets_gpu, data) = l.scratch(bytes)?;
+            // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+            unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+            Some([table_gpu, offsets_gpu])
+        }) else { continue };
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
@@ -5206,7 +5291,16 @@ fn record_jobs(
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
         tables.push((k, InstanceTable { buffer: out.clone(), holds, ranges, array: array.at }));
+        #[cfg(feature = "diagnostics")]
+        upload_stats.job(reusable, reusable && !remember, table.len() * 8 + offsets.len() * 4);
+        if remember {
+            uploads.remember(live, [table_gpu, offsets_gpu]);
+        }
         written.push(out);
+    }
+    #[cfg(feature = "diagnostics")]
+    if upload_stats.jobs != 0 {
+        INSTANCE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).add_run(upload_stats);
     }
     finish_decodes(
         l,
@@ -8078,6 +8172,13 @@ pub(crate) fn report(frames: f64) {
         );
         return;
     };
+    let uploads = std::mem::take(&mut *INSTANCE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()));
+    if uploads.jobs != 0 {
+        tracing::debug!(
+            "  host ray tracing instance-table uploads: {} jobs, {} eligible, {} reused, {} CPU-copy bytes skipped",
+            uploads.jobs, uploads.eligible, uploads.reused, uploads.skipped_bytes,
+        );
+    }
     let (alive, bytes, tops) = map_read().as_ref().map_or((0, 0, 0), |m| {
         (m.len(), m.values().map(|s| s.size).sum::<u64>(), m.values().filter(|s| s.top).count())
     });
