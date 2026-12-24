@@ -54,6 +54,8 @@ pub struct Config {
     /// Release sources, tried in order. `https://` only.
     pub sources: Vec<String>,
     pub show_prereleases: bool,
+    /// Larp folders with a launcher that the player did not want to use from there.
+    pub own_folder_declined: Vec<super::own_folder::Declined>,
     /// Empty: detect. Otherwise `nvidia`, `amd` or `arc`.
     pub gpu_override: String,
     /// 1.0 is 100 %.
@@ -92,6 +94,7 @@ impl Default for Config {
             keep_intro: false,
             sources: vec![DEFAULT_SOURCE.to_owned()],
             show_prereleases: true,
+            own_folder_declined: Vec::new(),
             gpu_override: String::new(),
             text_scale: 1.0,
             reduced_motion: false,

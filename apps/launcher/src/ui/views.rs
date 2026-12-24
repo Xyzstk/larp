@@ -10,6 +10,7 @@
 mod home;
 mod onboarding;
 mod overlays;
+mod own_folder;
 mod pages;
 mod recommend;
 mod settings;

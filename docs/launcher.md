@@ -12,6 +12,11 @@ Its source is in `apps/launcher`. It is built on Voltage's (Hi_Voltag3) launcher
 
 If the launcher is started from inside an unpacked LARP release (it sits in the `Larp` folder or beside it), it uses that copy. Otherwise it offers to download LARP on the Versions page.
 
+If another Larp folder is set already, because you unpacked a new version beside the old one, Home says which version **PLAY** starts and asks:
+
+- **Use the launcher's folder** switches to the folder the launcher sits in. If nobody has played from it yet, `user.env`, `user.ps1`, `controls.ini`, `bindings.ini`, the values of `options.ini`, what you set in the F10 menu, the play time and the achievements come along, and you are asked whether to copy the saves. Files that are there already are not replaced. The old folder is only read, and mods stay there.
+- **Keep the folder in use** changes nothing. The launcher does not ask again about that version. **Use another Larp folder** in Settings changes it later.
+
 ## Home
 
 - **PLAY** starts the profile chosen under **Console**: Series X or Series S. It runs LARP's own `series-x.cmd` or `series-s.cmd` (on Linux `linux/run.sh`), exactly as a double-click would. While the game runs the button reads **STOP**, which ends the game and whatever it started, and nothing else; afterwards the launcher says "Stopped", not that the game failed. While Series X is chosen on a card with less than 10 GB of memory, a line under PLAY recommends Series S (see [Recommended settings](recommended-settings.md)); the choice stays yours. On such a card the launcher starts with Series S if the saves folder is still empty when the first setup ends.

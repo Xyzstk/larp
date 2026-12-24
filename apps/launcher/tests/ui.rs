@@ -1098,6 +1098,35 @@ fn home_fits_its_row_at_every_size() {
 }
 
 #[test]
+fn home_asks_about_the_larp_folder_the_launcher_sits_in() {
+    let mut app = demo_app("ui-own-folder");
+    let new = app.dirs.root.join("New").join("Larp");
+    for marker in ["bin/larp.exe", "linux/run.sh"] {
+        std::fs::create_dir_all(new.join(marker).parent().unwrap()).unwrap();
+        std::fs::write(new.join(marker), "placeholder").unwrap();
+    }
+    std::fs::write(new.join("BUILD.txt"), "LarpCity v1.5 - Windows NVIDIA\r\n").unwrap();
+    app.own_folder.root = Some(new.clone());
+    app.reload_files();
+    let used = app.larp_root();
+    let mut h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, "this launcher came with LARP v1.5"));
+    assert!(has(&h, "PLAY starts LARP v1.4-rc.2"));
+    h.get_by_label("Keep the folder in use").click();
+    h.run_steps(3);
+    assert_eq!(h.state().app.larp_root(), used);
+    assert!(!has(&h, "this launcher came with"));
+
+    h.state_mut().app.cfg.own_folder_declined.clear();
+    h.state_mut().app.reload_files();
+    h.run_steps(3);
+    h.get_by_label("Use the launcher's folder").click();
+    h.run_steps(3);
+    assert_eq!(h.state().app.larp_root(), new);
+    assert!(!has(&h, "this launcher came with"));
+}
+
+#[test]
 fn damaged_game_files_are_named_with_what_to_do() {
     let mut app = demo_app("ui-check-files");
     let game = app.game.as_ref().unwrap().dir.clone();

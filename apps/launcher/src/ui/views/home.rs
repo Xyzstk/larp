@@ -16,6 +16,7 @@ pub fn home(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
         let wide = ui.available_width() >= WIDE;
         title_row(ui, app, art, p, wide);
         ui.add_space(8.0);
+        super::own_folder::offer(ui, app);
         play_row(ui, app, p, wide);
         if let Some(advice) = app.gpu.console_advice(app.cfg.profile) {
             ui.label(RichText::new(advice).color(p.text_muted));

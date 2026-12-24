@@ -671,6 +671,239 @@ fn walk(dir: &Path) -> Vec<String> {
     out
 }
 
+/// A second Larp folder with a newer version, as a player unpacks it, and the
+/// launcher in it.
+fn newer_folder(d: &demo::Demo, app: &mut App) -> PathBuf {
+    let new = d.home.join("New").join("Larp");
+    for (rel, text) in [
+        ("bin/larp.exe", "placeholder, never run"),
+        ("linux/run.sh", "#!/bin/sh\n"),
+        (
+            "BUILD.txt",
+            "LarpCity v1.5 - Windows NVIDIA (FULL)\r\n",
+        ),
+        ("options.ini", "; v1.5\r\nframe_rate = 30\r\n"),
+    ] {
+        std::fs::create_dir_all(new.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(new.join(rel), text).unwrap();
+    }
+    app.own_folder.root = Some(new.clone());
+    app.reload_files();
+    new
+}
+
+#[test]
+fn a_new_version_in_its_own_folder_is_taken_up_with_settings_and_saves() {
+    use larpcity_launcher::ui::app::Confirm;
+    let (d, mut app) = windows_app("own-folder-new");
+    assert_eq!(app.own_folder.offer, None);
+    let env = read(&d.larp_root.join("user.env"));
+    let new = newer_folder(&d, &mut app);
+    let offer = app.own_folder.offer.clone().expect("the new folder is offered");
+    assert_eq!(offer.version.as_deref(), Some("v1.5"));
+    assert_eq!(offer.used_version.as_deref(), Some("v1.4-rc.2"));
+    assert_eq!(app.larp_root(), d.larp_root, "nothing changes unasked");
+
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), new);
+    assert_eq!(app.own_folder.offer, None);
+    assert_eq!(app.larp_version().as_deref(), Some("v1.5"));
+    assert_eq!(read(&new.join("user.env")), env);
+    assert_eq!(app.env.get("LARP_REFLEX").as_deref(), Some("boost"));
+    assert_eq!(
+        read(&new.join("options.ini")),
+        "; v1.5\r\nframe_rate = 60\r\nstream_budget = default\r\n"
+    );
+    assert_eq!(
+        larp::read_game_dir(&new),
+        Some(PathBuf::from(&app.cfg.game_dir))
+    );
+    let mine = new.join("data").join(demo::PROFILE);
+    assert_eq!(read(&mine.join("playtime.txt")), "45240\n");
+    assert_eq!(app.achievements.len(), 7);
+    // The saves are asked about, and copied only after a yes.
+    let slot = mine.join("saves/0001/slot.bin");
+    assert!(!slot.exists());
+    let Some(Confirm::BringInSaves(found)) = app.confirm.take() else {
+        panic!("the saves are not asked about: {:?}", app.notices);
+    };
+    app.confirmed(Confirm::BringInSaves(found));
+    assert_eq!(read(&slot), "demo save");
+    // The old folder is as it was, and the choice lasts.
+    let old = d.larp_root.join("data").join(demo::PROFILE);
+    assert_eq!(read(&old.join("saves/0001/slot.bin")), "demo save");
+    assert_eq!(read(&d.larp_root.join("user.env")), env);
+    assert_eq!(Config::load(&d.dirs).larp_root, new.to_string_lossy());
+
+    // Back to the old one by hand, on purpose: the launcher does not ask again.
+    app.use_larp_root(&d.larp_root.to_string_lossy());
+    assert_eq!(app.own_folder.offer, None);
+    // The new folder has been played from by now. It keeps what it has.
+    app.set_setting(setting("LARP_REFLEX"), Some("off"));
+    assert_ne!(read(&d.larp_root.join("user.env")), env);
+    std::fs::write(new.join("BUILD.txt"), "LarpCity v1.6 - Windows NVIDIA\r\n").unwrap();
+    app.reload_files();
+    assert!(app.own_folder.offer.is_some(), "a newer version is a new question");
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), new);
+    assert_eq!(read(&new.join("user.env")), env);
+    assert!(app.confirm.is_none());
+}
+
+#[test]
+fn keeping_the_larp_folder_in_use_is_asked_once() {
+    let (d, mut app) = windows_app("own-folder-kept");
+    let new = newer_folder(&d, &mut app);
+    app.keep_larp_root();
+    assert_eq!(app.own_folder.offer, None);
+    app.reload_files();
+    assert_eq!(app.own_folder.offer, None);
+    // The next start reads the answer from the settings file.
+    let mut next = App::new(d.dirs.clone(), Net::new(true), nvidia());
+    next.os = Os::Windows;
+    next.own_folder.root = Some(new.clone());
+    next.reload_files();
+    assert_eq!(next.own_folder.offer, None);
+    assert_eq!(next.larp_root(), d.larp_root);
+    assert!(!new.join("user.env").exists(), "nothing was copied");
+    // Without LARP in the folder in use there is nothing to keep.
+    std::fs::remove_file(d.larp_root.join("bin/larp.exe")).unwrap();
+    next.reload_files();
+    assert!(next.own_folder.offer.is_some());
+    next.use_own_folder();
+    assert_eq!(next.larp_root(), new);
+}
+
+fn check_own_folder_spacing(tag: &str, name: &str) {
+    let (d, mut app) = windows_app(tag);
+    let env = read(&d.larp_root.join("user.env"));
+    let trimmed = d.home.join("own");
+    let spaced = d.home.join(name);
+    for folder in [&trimmed, &spaced] {
+        std::fs::create_dir_all(folder.join("bin")).unwrap();
+        std::fs::create_dir_all(folder.join("linux")).unwrap();
+        std::fs::write(folder.join("bin/larp.exe"), b"stub").unwrap();
+        std::fs::write(folder.join("linux/run.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(folder.join("BUILD.txt"), "LarpCity v1.5 - Windows NVIDIA\r\n").unwrap();
+    }
+    app.own_folder.root = Some(spaced.clone());
+    app.reload_files();
+    assert!(app.own_folder.offer.is_some());
+
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), spaced);
+    assert_eq!(Config::load(&d.dirs).larp_root, spaced.to_string_lossy());
+    assert_eq!(read(&spaced.join("user.env")), env);
+    assert!(!trimmed.join("user.env").exists());
+}
+
+#[test]
+fn own_folder_keeps_leading_space_and_skips_trimmed_sibling() {
+    check_own_folder_spacing("own-folder-leading-space", " own");
+}
+
+#[test]
+fn own_folder_keeps_trailing_unicode_space_and_skips_trimmed_sibling() {
+    // Win32 normalizes trailing ASCII spaces, but not a non-breaking space.
+    check_own_folder_spacing("own-folder-trailing-nbsp", "own\u{00a0}");
+}
+
+#[cfg(unix)]
+#[test]
+fn own_folder_keeps_trailing_space_and_skips_trimmed_sibling() {
+    check_own_folder_spacing("own-folder-trailing-space", "own ");
+}
+
+#[test]
+fn use_own_folder_does_not_rewrite_config_when_carry_fails() {
+    let (d, mut app) = windows_app("own-folder-carry-fails");
+    let new = newer_folder(&d, &mut app);
+    let config = d.dirs.config_file();
+    let mut json = serde_json::to_value(&app.cfg).unwrap();
+    json["future_launcher_setting"] = serde_json::json!(true);
+    let before = serde_json::to_vec(&json).unwrap();
+    std::fs::write(&config, &before).unwrap();
+
+    // A directory in place of the lock file fails before any settings are copied.
+    std::fs::create_dir(new.join(".larp-own-folder.lock")).unwrap();
+    app.notices.clear();
+    app.use_own_folder();
+
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+    assert_eq!(app.larp_root(), d.larp_root);
+    assert!(!new.join("user.env").exists());
+    assert!(app.confirm.is_none());
+    assert!(app.notices.iter().any(|n| n.text.contains("Could not open")));
+}
+
+#[test]
+fn use_own_folder_keeps_current_root_when_config_cannot_be_saved_or_root_vanished() {
+    // 1. Frozen launcher settings: refuse before copying anything.
+    let (d, mut app) = windows_app("own-folder-frozen");
+    let new = newer_folder(&d, &mut app);
+    app.settings_frozen = true;
+    app.notices.clear();
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), d.larp_root);
+    assert!(!new.join("user.env").exists());
+    assert!(app.confirm.is_none());
+    assert!(
+        app.notices
+            .iter()
+            .any(|n| n.text.contains("The Larp folder was not changed.")),
+        "{:?}",
+        app.notices
+    );
+
+    // 2. The final save fails: put back existing settings and remove newly copied files.
+    let (d, mut app) = windows_app("own-folder-unwritable-cfg");
+    let new = newer_folder(&d, &mut app);
+    std::fs::write(d.larp_root.join("options.ini"), "frame_rate = 40\r\n").unwrap();
+    let options = std::fs::read(new.join("options.ini")).unwrap();
+    let before = app.cfg.clone();
+    let config = d.dirs.config_file();
+    if config.exists() {
+        std::fs::remove_file(&config).unwrap();
+    }
+    std::fs::create_dir_all(config.join("kept")).unwrap();
+    app.notices.clear();
+    app.use_own_folder();
+    assert_eq!(app.cfg, before);
+    assert_eq!(app.larp_root(), d.larp_root);
+    assert!(config.join("kept").is_dir());
+    assert!(!config.with_extension("tmp").exists());
+    // The carry started, but the real configuration save failed.
+    assert!(new.join(".larp-own-folder.lock").is_file());
+    assert_eq!(std::fs::read(new.join("options.ini")).unwrap(), options);
+    assert!(!new.join("user.env").exists());
+    assert!(!new.join("data").exists());
+    assert!(app.confirm.is_none());
+    assert!(
+        app.notices
+            .iter()
+            .any(|n| n.text.contains("Could not save the launcher's settings")),
+        "{:?}",
+        app.notices
+    );
+
+    // 3. Target folder disappeared after offer: no migration and no success notice.
+    let (d, mut app) = windows_app("own-folder-vanished");
+    let new = newer_folder(&d, &mut app);
+    std::fs::remove_file(new.join("bin/larp.exe")).unwrap();
+    app.notices.clear();
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), d.larp_root);
+    assert!(!new.join("user.env").exists());
+    assert!(app.confirm.is_none());
+    assert!(
+        !app.notices
+            .iter()
+            .any(|n| n.text.contains("came along")),
+        "{:?}",
+        app.notices
+    );
+}
+
 #[test]
 fn network_policy_and_update_notice() {
     let mut f = setup("policy");

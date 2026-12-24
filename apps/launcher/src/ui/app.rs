@@ -103,6 +103,7 @@ pub struct Task {
     pub cancel: Arc<AtomicBool>,
 }
 
+pub mod own_folder;
 pub mod verify;
 
 /// The two halves of the Mods page.
@@ -161,6 +162,8 @@ pub struct App {
     pub net: Net,
     pub gpu: gpu::GpuInfo,
     pub sys: sysinfo::SystemInfo,
+    /// The Larp folder this launcher sits in.
+    pub own_folder: own_folder::OwnFolder,
     pub page: Page,
     pub onboarding_step: usize,
     pub path_input: String,
@@ -294,11 +297,11 @@ impl App {
         let mut cfg = loaded_cfg.value;
         let os = Os::current();
         // Shipped inside a Larp folder: use that copy instead of downloading another.
+        let own_root = std::env::current_exe()
+            .ok()
+            .and_then(|exe| install::bundled_root(&exe, os));
         if cfg.larp_root.is_empty() {
-            if let Some(root) = std::env::current_exe()
-                .ok()
-                .and_then(|exe| install::bundled_root(&exe, os))
-            {
+            if let Some(root) = &own_root {
                 cfg.larp_root = root.to_string_lossy().into_owned();
             }
         }
@@ -317,6 +320,10 @@ impl App {
             net,
             gpu,
             sys: sysinfo::read(),
+            own_folder: own_folder::OwnFolder {
+                root: own_root,
+                offer: None,
+            },
             page: Page::Home,
             onboarding_step: 0,
             onboarding_error: None,
@@ -472,10 +479,7 @@ impl App {
     }
     /// `v1.4-rc.2`, from the install record or BUILD.txt.
     pub fn larp_version(&self) -> Option<String> {
-        install::read_record(&self.larp_root())
-            .map(|r| r.tag)
-            .filter(|t| !t.is_empty())
-            .or_else(|| larp::version_of(&self.build_line()).map(str::to_owned))
+        crate::core::own_folder::version(&self.larp_root())
     }
     pub fn vendor(&self) -> gpu::Vendor {
         gpu::Vendor::from_setting(&self.cfg.gpu_override).unwrap_or_else(|| self.gpu.vendor())
@@ -497,6 +501,7 @@ impl App {
     pub fn reload_files(&mut self) {
         let root = self.larp_root();
         let at = self.places();
+        self.look_at_own_folder();
         self.unreadable.clear();
         let load = |target: Target,
                     path: PathBuf,
@@ -1470,23 +1475,8 @@ impl App {
     /// Registers an existing Larp folder instead of downloading one.
     pub fn use_larp_root(&mut self, dir: &str) {
         let path = PathBuf::from(dir.trim().trim_matches('"'));
-        if larp::is_root(&path, self.os) {
-            self.cfg.larp_root = path.to_string_lossy().into_owned();
-            if let Some(g) = &self.game {
-                let _ = larp::write_game_dir(&path, &g.dir);
-            }
-            self.save_cfg();
-            self.reload_files();
-            self.notify(
-                NoticeKind::Success,
-                format!("Using the LARP in {}.", path.display()),
-            );
-        } else {
-            let marker = larp::package_markers(self.os)[0];
-            self.notify(
-                NoticeKind::Error,
-                format!("That folder is not a Larp folder (it has no {marker})."),
-            );
+        if let Err(e) = self.use_larp_root_path(&path, None) {
+            self.larp_root_switch_failed(e);
         }
     }
 

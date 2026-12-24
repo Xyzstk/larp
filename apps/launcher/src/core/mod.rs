@@ -17,6 +17,7 @@ pub mod install;
 pub mod larp;
 pub mod links;
 pub mod logs;
+pub mod own_folder;
 pub mod mods;
 pub mod net;
 pub mod recommend;
