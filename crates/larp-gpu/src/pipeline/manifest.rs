@@ -488,6 +488,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // (`crate::cardmem`): what the system keeps for it, not how a pipeline
     // is made.
     "LARP_VRAM_RESERVE",
+    // Whether a long wait for the card holds the title's watchdog off
+    // (`pipeline::make::card_wait_feed`): one counter of the title's.
+    "LARP_CARD_WAIT_FEED",
     // HLE working-set accounting (`xmem`), movie-skip hooks (`bink`), audio
     // thread MMCSS (`audio`), frame-wait spinning (`frame`), and title
     // scheduler/float hints (`placement`, `kernel`): never reach GPU pipeline

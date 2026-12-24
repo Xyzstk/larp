@@ -1436,6 +1436,74 @@ fn feeds_always() -> bool {
 /// Title threads waiting in [`wait_for`] now.
 static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 
+/// Long waits for the card that hold the title's watchdog off now
+/// ([`card_wait_feed`]).
+static CARD_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// While it lives, the title's watchdog is fed ([`feeder`]).
+pub(crate) struct CardWaitFeed(());
+
+impl CardWaitFeed {
+    fn begin() -> Self {
+        CARD_WAITS.fetch_add(1, Ordering::Relaxed);
+        Self(())
+    }
+}
+
+impl Drop for CardWaitFeed {
+    fn drop(&mut self) {
+        CARD_WAITS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Feeds the title's watchdog for a long wait for the card, until what it
+/// gives is dropped. The title may wait on such a wait in no call of ours: a
+/// fence it reads is signalled only after the card's. `None` where the
+/// heartbeat is not known, or with `LARP_CARD_WAIT_FEED=0`. The caller bounds
+/// how long it is held: a card that never answers must still end the run.
+pub(crate) fn card_wait_feed() -> Option<CardWaitFeed> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| larp_core::switch::asked("LARP_CARD_WAIT_FEED").unwrap_or(true));
+    card_wait_feed_of(on, HEARTBEAT.load(Ordering::Relaxed))
+}
+
+/// How long long waits for the card feed the watchdog while the title begins no
+/// frame: as long as one wait may ([`card_wait_feed`]'s caller).
+const CARD_FEED_MOST: Duration = Duration::from_secs(55);
+
+/// The limit all long waits for the card share: the title has one heartbeat, and
+/// waits that overlap or follow one another would feed it for good. A frame
+/// begun is what shows that the title goes on; a wait that ended is not.
+#[derive(Default)]
+struct CardFeedLimit {
+    /// The frame it stands at, and when it was first fed for the card there.
+    frame: u64,
+    since: Option<Instant>,
+}
+
+impl CardFeedLimit {
+    /// Whether to feed at `now` for the card, with a wait under way or not
+    /// (`waits`) and the title at `frame`.
+    fn due(&mut self, waits: bool, frame: u64, now: Instant) -> bool {
+        if self.frame != frame {
+            *self = Self { frame, since: None };
+        }
+        waits && now.saturating_duration_since(*self.since.get_or_insert(now)) < CARD_FEED_MOST
+    }
+}
+
+fn card_wait_feed_of(on: bool, heartbeat: usize) -> Option<CardWaitFeed> {
+    (on && heartbeat != 0).then(CardWaitFeed::begin)
+}
+
+/// Whether the title's watchdog is to be fed now for something else than the card ([`feeder`]).
+fn feed_due() -> bool {
+    WAITING.load(Ordering::Relaxed) != 0
+        || IN_WAIT.load(Ordering::Relaxed) != 0
+        || AT_PHASES.load(Ordering::Relaxed)
+        || feeds_always()
+}
+
 /// A stretch of time in which title threads waited for pipelines
 /// ([`wait_for`]), from the first wait to the last one's end with less
 /// than a second between waits.
@@ -1892,7 +1960,8 @@ fn tell_episode() {
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
+/// waits for one, while long waits for the card last ([`CardFeedLimit`]),
+/// or all the time ([`feeds_always`]) (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
 ///
@@ -1908,15 +1977,20 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            let (mut card, mut card_fed) = (CardFeedLimit::default(), false);
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
-                if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || AT_PHASES.load(Ordering::Relaxed)
-                        || feeds_always())
-                {
+                let waits = CARD_WAITS.load(Ordering::Relaxed) != 0;
+                let for_card = card.due(waits, crate::frame::current(), Instant::now());
+                if waits && card_fed && !for_card {
+                    tracing::warn!(
+                        limit_s = CARD_FEED_MOST.as_secs(),
+                        "card wait: the title's watchdog is no longer fed for the card until the title begins a frame"
+                    );
+                }
+                card_fed = for_card;
+                if at != 0 && (for_card || feed_due()) {
                     // SAFETY: the heartbeat of this build of the title
                     // (`larp_loader::watchdog_heartbeat`), an aligned
                     // 8-byte value in its mapped data; the title only
@@ -1928,7 +2002,7 @@ fn feeder() {
                         if feeds_always() {
                             tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
                         } else {
-                            tracing::info!("title's watchdog: fed while pipelines are being made");
+                            tracing::info!("title's watchdog: fed while pipelines are being made or a long wait for the card lasts");
                         }
                     }
                 }
@@ -5886,6 +5960,48 @@ mod window_visibility_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_card_wait_feeds_the_watchdog_until_its_guard_drops() {
+        // No other test holds one: the tests know no heartbeat.
+        let held = || CARD_WAITS.load(Ordering::Relaxed);
+        assert!(card_wait_feed_of(true, 0).is_none(), "no heartbeat to feed");
+        assert!(card_wait_feed_of(false, 8).is_none(), "switched off");
+        assert_eq!(held(), 0);
+        let first = card_wait_feed_of(true, 8);
+        let second = card_wait_feed_of(true, 8);
+        assert_eq!(held(), 2);
+        drop(first);
+        assert_eq!(held(), 1);
+        drop(second);
+        assert_eq!(held(), 0);
+    }
+
+    #[test]
+    fn long_card_waits_share_one_limit_until_the_title_begins_a_frame() {
+        let start = Instant::now();
+        // The seconds in which the watchdog is fed for the card, with waits that feed it in `waits`
+        // (first second and the one behind the last) and frames begun at `frames`.
+        let fed = |waits: &[(u64, u64)], frames: &[u64]| {
+            let mut limit = CardFeedLimit::default();
+            (0..400u64)
+                .filter(|&now| {
+                    let waiting = waits.iter().any(|&(from, to)| (from..to).contains(&now));
+                    let frame = 7 + frames.iter().filter(|&&at| at <= now).count() as u64;
+                    limit.due(waiting, frame, start + Duration::from_secs(now))
+                })
+                .collect::<Vec<_>>()
+        };
+        let seconds = |from: u64, to: u64| (from..to).collect::<Vec<_>>();
+        assert_eq!(fed(&[(5, 60)], &[]), seconds(5, 60), "one wait feeds as long as it may");
+        // The second one began at 45 s: by itself it would feed until 105 s.
+        assert_eq!(fed(&[(5, 60), (50, 105)], &[]), seconds(5, 60));
+        // One after another, with no frame begun.
+        assert_eq!(fed(&[(5, 30), (40, 95), (100, 155), (300, 355)], &[]), [seconds(5, 30), seconds(40, 60)].concat());
+        // A frame begun gives the next wait its whole time, also after the limit.
+        assert_eq!(fed(&[(5, 60), (100, 155)], &[98]), [seconds(5, 60), seconds(100, 155)].concat());
+        assert_eq!(fed(&[(5, 30), (50, 105)], &[31]), [seconds(5, 30), seconds(50, 105)].concat());
+    }
 
     #[test]
     fn culling_chain_bypasses_first_use_wait_budget_only_for_base_pipeline() {

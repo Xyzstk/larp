@@ -23236,7 +23236,7 @@ impl Host {
                                     }
                                 }
                             }
-                            wait_long(self.event, "a host submission");
+                            wait_long(self.event, "a host submission", started);
                             tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                         }) {
                             if host_if_initialized().is_some_and(|h| h.device.GetDeviceRemovedReason().is_err()) {
@@ -27301,11 +27301,93 @@ fn finish_submission_wait(
     Ok(())
 }
 
-fn wait_long(event: HANDLE, what: &str) {
+/// How long a wait for the card has lasted when it begins to feed the title's
+/// watchdog, and when it stops. The watchdog ends the title 30 s after the last
+/// change it sees: a card that answers by then keeps the run, and one
+/// that never does still ends it about 30 s later. Waits that overlap or follow
+/// one another share a limit too (`crate::pipeline::make`).
+const WATCHDOG_FED_FROM: std::time::Duration = std::time::Duration::from_secs(5);
+/// See [`WATCHDOG_FED_FROM`].
+const WATCHDOG_FED_UNTIL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Where one wait for the card stands with the title's watchdog: `G` feeds it
+/// while held (`crate::pipeline::card_wait_feed`). Taken at most once a wait.
+enum WaitFeed<G> {
+    NotYet,
+    Feeding { _guard: G },
+    Over,
+}
+
+/// What a step of a [`WaitFeed`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitFeedStep {
+    Same,
+    Began,
+    Stopped,
+}
+
+impl<G> WaitFeed<G> {
+    /// The wait has lasted `waited`; `take` gives the guard, or none where the
+    /// watchdog is not fed.
+    fn step(&mut self, waited: std::time::Duration, take: impl FnOnce() -> Option<G>) -> WaitFeedStep {
+        match self {
+            Self::NotYet if waited >= WATCHDOG_FED_UNTIL => {
+                *self = Self::Over;
+                WaitFeedStep::Same
+            }
+            Self::NotYet if waited >= WATCHDOG_FED_FROM => match take() {
+                Some(guard) => {
+                    *self = Self::Feeding { _guard: guard };
+                    WaitFeedStep::Began
+                }
+                None => {
+                    *self = Self::Over;
+                    WaitFeedStep::Same
+                }
+            },
+            Self::Feeding { .. } if waited >= WATCHDOG_FED_UNTIL => {
+                *self = Self::Over;
+                WaitFeedStep::Stopped
+            }
+            _ => WaitFeedStep::Same,
+        }
+    }
+}
+
+/// [`WaitFeed::step`] of a wait of `what` that began at `started`, said in the log.
+fn feed_for_wait(feed: &mut WaitFeed<crate::pipeline::CardWaitFeed>, what: &str, started: std::time::Instant) {
+    let waited = started.elapsed();
+    match feed.step(waited, crate::pipeline::card_wait_feed) {
+        WaitFeedStep::Same => {}
+        WaitFeedStep::Began => tracing::warn!(
+            what,
+            waited_s = waited.as_secs(),
+            limit_s = WATCHDOG_FED_UNTIL.as_secs(),
+            "card wait: the title's watchdog is fed while it lasts, up to the limit (LARP_CARD_WAIT_FEED=0 leaves it out)"
+        ),
+        WaitFeedStep::Stopped => tracing::warn!(
+            what,
+            waited_s = waited.as_secs(),
+            "card wait: the title's watchdog is no longer fed; it ends the run in about 30 s if the card does not answer"
+        ),
+    }
+}
+
+/// The rest of a wait of `what` for the card that began at `started`.
+fn wait_long(event: HANDLE, what: &str, started: std::time::Instant) {
+    let mut feed = WaitFeed::NotYet;
+    feed_for_wait(&mut feed, what, started);
     loop {
         match wait_card_bounded(
             60,
-            |_| WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) }),
+            |_| {
+                // SAFETY: an event of ours.
+                let res = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
+                if res == WaitSlice::TimedOut {
+                    feed_for_wait(&mut feed, what, started);
+                }
+                res
+            },
             || host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err()),
         ) {
             CardWaitOutcome::Signaled => return,
@@ -27333,7 +27415,8 @@ fn wait_long(event: HANDLE, what: &str) {
 /// promptly and never hang indefinitely on `INFINITE`. A wait longer than 10 s
 /// is logged once when reached, then repeated every 60 s while the device is
 /// still present (and again when it eventually completes); only a removed
-/// device or wait failure ends the run.
+/// device or wait failure ends the run. The title's watchdog is fed for part
+/// of a long one ([`WATCHDOG_FED_FROM`]).
 pub(crate) fn wait_card(event: HANDLE, what: &'static str) {
     wait_card_with_retirement(event, what, None);
 }
@@ -27342,12 +27425,16 @@ fn wait_card_with_retirement(event: HANDLE, what: &'static str, retirement: Opti
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let started = std::time::Instant::now();
     let mut warned = false;
+    let mut feed = WaitFeed::NotYet;
     loop {
         let outcome = wait_card_bounded(
             60,
             |slice| {
                 // SAFETY: an event of ours.
                 let res = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
+                if res == WaitSlice::TimedOut {
+                    feed_for_wait(&mut feed, what, started);
+                }
                 if res == WaitSlice::TimedOut && slice == 9 && !warned {
                     warned = true;
                     tracing::warn!(what, "card wait: not ended after 10 s");
@@ -27396,7 +27483,83 @@ fn wait_card_with_retirement(event: HANDLE, what: &'static str, retirement: Opti
 
 #[cfg(test)]
 mod card_wait_tests {
-    use super::{CardWaitOutcome, WaitSlice, finish_submission_wait, wait_card_bounded};
+    use super::{CardWaitOutcome, WaitFeed, WaitFeedStep, WaitSlice, finish_submission_wait, wait_card_bounded};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    /// Counts the guards alive.
+    struct Held<'a>(&'a Cell<u32>);
+
+    impl<'a> Held<'a> {
+        fn take(held: &'a Cell<u32>, taken: &Cell<u32>) -> Option<Self> {
+            held.set(held.get() + 1);
+            taken.set(taken.get() + 1);
+            Some(Self(held))
+        }
+    }
+
+    impl Drop for Held<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+
+    /// A wait of `ends_after` one-second slices, as `wait_card` runs one: the seconds at which
+    /// the watchdog was fed, and how often the guard was taken.
+    fn fed_seconds(ends_after: u64) -> (Vec<u64>, u32) {
+        let (held, taken) = (Cell::new(0), Cell::new(0));
+        let mut seconds = Vec::new();
+        {
+            let mut feed = WaitFeed::NotYet;
+            let mut now = 0;
+            while wait_card_bounded(
+                60,
+                |_| {
+                    if now == ends_after {
+                        return WaitSlice::Signaled;
+                    }
+                    now += 1;
+                    feed.step(Duration::from_secs(now), || Held::take(&held, &taken));
+                    if held.get() != 0 {
+                        seconds.push(now);
+                    }
+                    WaitSlice::TimedOut
+                },
+                || false,
+            ) != CardWaitOutcome::Signaled
+            {}
+        }
+        assert_eq!(held.get(), 0, "the guard goes with the wait");
+        (seconds, taken.get())
+    }
+
+    #[test]
+    fn a_card_wait_feeds_the_watchdog_from_5_to_60_seconds_once() {
+        assert_eq!(fed_seconds(4), (vec![], 0));
+        assert_eq!(fed_seconds(33), ((5..=33).collect(), 1));
+        // Past the 60 slices of one round, where the count starts again.
+        assert_eq!(fed_seconds(200), ((5..60).collect(), 1));
+    }
+
+    #[test]
+    fn a_card_wait_says_when_feeding_begins_and_stops() {
+        let (held, taken) = (Cell::new(0), Cell::new(0));
+        let mut feed = WaitFeed::NotYet;
+        let mut step = |ms| feed.step(Duration::from_millis(ms), || Held::take(&held, &taken));
+        assert_eq!(step(4_999), WaitFeedStep::Same);
+        assert_eq!(step(5_000), WaitFeedStep::Began);
+        assert_eq!(step(59_999), WaitFeedStep::Same);
+        assert_eq!(step(60_000), WaitFeedStep::Stopped);
+        assert_eq!(step(61_000), WaitFeedStep::Same);
+
+        // A wait first looked at past the end, and one whose watchdog is not fed.
+        let mut late = WaitFeed::NotYet;
+        assert_eq!(late.step(Duration::from_secs(61), || Held::take(&held, &taken)), WaitFeedStep::Same);
+        assert_eq!(taken.get(), 1);
+        let mut off = WaitFeed::<Held<'_>>::NotYet;
+        assert_eq!(off.step(Duration::from_secs(5), || None), WaitFeedStep::Same);
+        assert_eq!(off.step(Duration::from_secs(60), || None), WaitFeedStep::Same);
+    }
 
     #[test]
     fn submission_wait_only_continues_on_timeout_and_propagates_failures() {
