@@ -7875,8 +7875,87 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Places of a list's `held_lately`. A frame's draws take turns between far
+/// more than a handful of copies (vertex and index buffers, root views), and
+/// two of them at one place take the lock at every use.
+const HELD_LATELY: usize = 64;
+
+/// The place of the copy at address `copy` in a list's `held_lately`.
+/// Copies are allocations of one size, so their addresses can agree in the
+/// low bits: the product's top bits depend on all of them.
+#[inline(always)]
+fn held_place(copy: usize) -> usize {
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - HELD_LATELY.ilog2())) as usize
+}
+
+#[cfg(test)]
+mod held_place_tests {
+    use super::{HELD_LATELY, held_place, pix_test_support};
+    use crate::shadow::Shadow;
+    use std::sync::Arc;
+
+    fn copies(count: usize) -> Vec<Arc<Shadow>> {
+        let buffer = pix_test_support::mock_uav_buffer_resource();
+        (0..count).map(|_| Arc::new(Shadow::pieces(buffer.clone(), 0, 0x1_0000))).collect()
+    }
+
+    /// The step between two copies must not decide how many places are used:
+    /// with a step of 512 bytes, the bits from 6 up name one place of eight.
+    #[test]
+    fn copies_at_even_steps_use_most_places() {
+        const { assert!(HELD_LATELY.is_power_of_two()) };
+        for step in (64..=4096).step_by(16) {
+            let used: std::collections::HashSet<usize> =
+                (0..HELD_LATELY).map(|i| held_place(0x1_9C40_0000 + i * step)).collect();
+            assert!(used.len() >= 12, "step {step}: {} places", used.len());
+        }
+    }
+
+    /// A place that names another copy must send the caller to the list's
+    /// own record, and a recorded copy must never be reported as new.
+    #[test]
+    fn a_copy_is_new_once_until_the_list_is_cleared() {
+        let (list, _log) = pix_test_support::mock_host_list();
+        let copies = copies(4 * HELD_LATELY);
+        for copy in &copies {
+            assert!(list.hold_copy(copy));
+        }
+        for _ in 0..2 {
+            for copy in &copies {
+                assert!(!list.hold_copy(copy));
+            }
+        }
+        list.clear(&mut Default::default());
+        for copy in &copies {
+            assert_eq!(Arc::strong_count(copy), 1, "a cleared list holds no copy");
+            assert!(list.hold_copy(copy), "a place kept its copy past the clear");
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with --release --ignored --nocapture"]
+    fn repeated_holds() {
+        let (list, _log) = pix_test_support::mock_host_list();
+        let all = copies(128);
+        for count in [4, 8, 16, 32, 64, 128] {
+            let held = &all[..count];
+            for copy in held {
+                list.hold_copy(copy);
+            }
+            let mut best = f64::MAX;
+            for _ in 0..9 {
+                let start = std::time::Instant::now();
+                for _ in 0..200_000 / count {
+                    for copy in held {
+                        std::hint::black_box(list.hold_copy(std::hint::black_box(copy)));
+                    }
+                }
+                best = best.min(start.elapsed().as_nanos() as f64 / (200_000 / count * count) as f64);
+            }
+            println!("{count} copies in turn: {best:.2} ns per hold");
+        }
+    }
+}
 
 struct IncomingRead {
     key: usize,
@@ -18377,7 +18456,7 @@ impl Host {
                 pending_barriers: crate::barriers::Pending::from_switch(),
                 compute_list,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 fed_access: Default::default(),
                 scratch: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
@@ -25758,8 +25837,7 @@ impl HostList {
         if shadow.fed() {
             self.fed_access.unmatched.fetch_add(1, Ordering::Relaxed);
         }
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let lately = &self.held_lately[held_place(copy)];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
