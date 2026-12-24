@@ -2384,26 +2384,22 @@ pub(super) mod gpu {
         }
 
         #[test]
-        fn wave32_non_nvidia_keeps_host_float_disabled_while_nvidia_enables_it() {
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, false), 0);
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, true), 0b111);
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101, true), 0b101);
-
+        fn wave32_non_nvidia_emits_fast_floats_only_when_asked() {
+            use crate::emit::lower::resolve_host_float_bits;
             let max_body = [build_vop2(0x10, Vgpr(0), Src::Vgpr(1), Vgpr(2)).unwrap()];
             let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
             let base_w32 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
-            let non_nv_w32 = with_float_bits(
-                crate::emit::lower::resolve_host_float_bits(0b111, false),
-                || build_valu_cs(&max_body).dxil,
-            );
-            let nv_w32 = with_float_bits(
-                crate::emit::lower::resolve_host_float_bits(0b111, true),
-                || build_valu_cs(&max_body).dxil,
-            );
+            let of = |asked, nvidia| {
+                with_float_bits(resolve_host_float_bits(asked, nvidia), || build_valu_cs(&max_body).dxil)
+            };
+            let non_nv_w32 = of(None, false);
+            let non_nv_asked_w32 = of(Some(0b111), false);
+            let nv_w32 = of(None, true);
             crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave);
 
-            assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
-            assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
+            assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA with the switch unset must match baseline DXIL");
+            assert_ne!(base_w32, nv_w32, "wave32 NVIDIA must emit optimized DXIL");
+            assert_eq!(non_nv_asked_w32, nv_w32, "a mask asked for gives one DXIL on every vendor");
         }
     }
 

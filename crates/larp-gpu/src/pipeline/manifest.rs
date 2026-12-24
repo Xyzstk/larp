@@ -3040,11 +3040,15 @@ mod tests {
 
         let nv = ("LARP_HOST_NVIDIA", "1");
         let nvidia = probe(&[nv], "32", "0");
-        for (key, value) in [
-            ("LARP_HOST_FLOAT", "255"),
-            ("LARP_FAST_BUF_ADDR", "1"),
-        ] {
-            check(key, probe(&[(key, value)], "64", "0"), true);
+        check("fast addresses off NVIDIA", probe(&[("LARP_FAST_BUF_ADDR", "1")], "64", "0"), true);
+        // Off NVIDIA a valid mask is in the keys as well, and anything else is the default, 0.
+        for word in ["0", "off", "", "256", "abc"] {
+            check(word, probe(&[("LARP_HOST_FLOAT", word)], "64", "0"), true);
+        }
+        let masks = ["1", "8", "128", "136", "255"].map(|mask| probe(&[("LARP_HOST_FLOAT", mask)], "64", "0"));
+        for (i, &mask) in masks.iter().enumerate() {
+            check("host float mask", mask, false);
+            assert!(masks[..i].iter().all(|other| other.0 != mask.0 && other.1 != mask.1), "mask {i}");
         }
         for word in ["1", "on", "7", "256", "999", "abc"] {
             assert_eq!(probe(&[nv, ("LARP_HOST_FLOAT", word)], "32", "0"), nvidia);

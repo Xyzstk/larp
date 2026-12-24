@@ -6531,21 +6531,25 @@ fn host_half_nan() -> bool {
     host_float_bits() & 32 != 0
 }
 
-fn parse_host_float_bits(value: Option<&std::ffi::OsStr>) -> u32 {
+/// The mask `LARP_HOST_FLOAT`'s on words stand for, and NVIDIA's when nothing is asked for.
+const HOST_FLOAT_ON: u32 = 0b111;
+
+/// The mask `LARP_HOST_FLOAT` asks for: `None` when it is unset, empty, invalid or past `255`
+/// (the last two with a warning), so that the host's vendor decides.
+fn parse_host_float_bits(value: Option<&std::ffi::OsStr>) -> Option<u32> {
     use larp_core::switch::{number_in, on_off, unquoted};
 
-    const DEFAULT: u32 = 0b111;
     if let Some(on) = value.and_then(|v| v.to_str()).and_then(|v| on_off(unquoted(v))) {
-        return if on { DEFAULT } else { 0 };
+        return Some(if on { HOST_FLOAT_ON } else { 0 });
     }
-    match number_in::<u8>("LARP_HOST_FLOAT", value) {
-        None | Some(1) => DEFAULT,
-        Some(mask) => u32::from(mask),
-    }
+    // Every spelling of the number 1 (`01`) is the on word.
+    number_in::<u8>("LARP_HOST_FLOAT", value)
+        .map(|mask| if mask == 1 { HOST_FLOAT_ON } else { u32::from(mask) })
 }
 
-pub(crate) fn resolve_host_float_bits(bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { bits } else { 0 }
+/// The mask in force: the one `asked` for on every host, else the vendor's default.
+pub(crate) fn resolve_host_float_bits(asked: Option<u32>, is_nvidia: bool) -> u32 {
+    asked.unwrap_or(if is_nvidia { HOST_FLOAT_ON } else { 0 })
 }
 
 #[cfg(test)]
@@ -6768,18 +6772,19 @@ pub fn user_words_cap(stage: HwStage) -> u32 {
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
 /// bit 2: med3 clamp, bit 3: relaxed legacy products, bit 4: relaxed f32 MED3, fraction,
 /// trig and reciprocal, bit 5: allow host half NaN payloads, bit 6: relax runtime IEEE MED3,
-/// half overflow and rounding, bit 7: DXIL fast math). Defaults to `7` (`0b111`) on NVIDIA (and `0` on non-NVIDIA
-/// via [`resolve_host_float_bits`]); override with `LARP_HOST_FLOAT=0` (off) or `2..255`. The words `1` and `on` keep the default seven.
+/// half overflow and rounding, bit 7: DXIL fast math). Defaults to `7` (`0b111`) on NVIDIA and `0` elsewhere
+/// ([`resolve_host_float_bits`]); a valid `LARP_HOST_FLOAT` acts on every host: `0` (off), `2..=255`,
+/// or `1` and `on` for `7`.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return resolve_host_float_bits(bits, true);
+        return bits;
     }
-    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let bits = *ASKED.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         parse_host_float_bits(std::env::var_os("LARP_HOST_FLOAT").as_deref())
     });
-    resolve_host_float_bits(bits, host_nvidia())
+    resolve_host_float_bits(asked, host_nvidia())
 }
 
 #[cfg(test)]
@@ -6807,8 +6812,8 @@ thread_local! {
 }
 
 /// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
-/// user-data rows (`super::shader::USER_ZERO` says why), and `LARP_HOST_FLOAT` acts only
-/// there ([`host_float_bits`]).
+/// user-data rows (`super::shader::USER_ZERO` says why), and float fast paths are on
+/// there with `LARP_HOST_FLOAT` unset ([`host_float_bits`]).
 pub fn set_host_nvidia(nvidia: bool) {
     HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
 }
@@ -25130,17 +25135,21 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     #[test]
-    fn host_float_switch_respects_mask_range_and_vendor() {
+    fn host_float_switch_acts_on_every_vendor_only_when_valid() {
+        let resolve = |raw: Option<&str>, nvidia| {
+            super::resolve_host_float_bits(super::parse_host_float_bits(raw.map(std::ffi::OsStr::new)), nvidia)
+        };
         for (raw, expected) in [
-            (None, 7), (Some("0"), 0), (Some("1"), 7), (Some("on"), 7),
-            (Some("7"), 7), (Some("15"), 15), (Some("255"), 255),
-            (Some("256"), 7), (Some("999"), 7), (Some("4294967295"), 7),
-            (Some("abc"), 7), (Some("off"), 0), (Some(" false "), 0),
-            (Some("NO"), 0), (Some("true"), 7), (Some("yes"), 7), (Some("2"), 2),
+            ("0", 0), ("1", 7), ("01", 7), ("\"1\"", 7), ("on", 7), ("7", 7), ("8", 8), ("15", 15),
+            ("128", 128), ("136", 136), ("255", 255), ("off", 0), (" false ", 0), ("NO", 0),
+            ("true", 7), ("yes", 7), ("2", 2),
         ] {
-            let bits = super::parse_host_float_bits(raw.map(std::ffi::OsStr::new));
-            assert_eq!(super::resolve_host_float_bits(bits, true), expected, "{raw:?}");
-            assert_eq!(super::resolve_host_float_bits(bits, false), 0, "{raw:?}");
+            assert_eq!(resolve(Some(raw), true), expected, "NVIDIA, {raw:?}");
+            assert_eq!(resolve(Some(raw), false), expected, "another vendor, {raw:?}");
+        }
+        for raw in [None, Some(""), Some("256"), Some("999"), Some("4294967295"), Some("-1"), Some("abc")] {
+            assert_eq!(resolve(raw, true), 7, "NVIDIA, {raw:?}");
+            assert_eq!(resolve(raw, false), 0, "another vendor, {raw:?}");
         }
     }
 

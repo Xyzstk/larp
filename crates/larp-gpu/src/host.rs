@@ -7502,7 +7502,7 @@ fn create() -> windows::core::Result<Host> {
         }
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
-        // `LARP_HOST_FLOAT` only acts there too.
+        // the float fast paths are on by default there only (`LARP_HOST_FLOAT`).
         let vendor = desc.map(|d| d.VendorId);
         let wine = on_wine();
         let driver_id = if wine && vendor == Some(0x10de) {
@@ -7542,20 +7542,21 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: keeping console pixel-shader waterfall loops (LARP_PS_KEEP_WATERFALL)"
             );
         }
-        if nvidia {
-            let bits = larp_shader::emit::host_float_bits();
-            tracing::info!(
-                bits,
-                "NVIDIA float forms: LARP_HOST_FLOAT={bits} ({bits:#04x})"
-            );
-            if bits & !0b111 != 0 {
-                static WARN: std::sync::Once = std::sync::Once::new();
-                WARN.call_once(|| {
-                    tracing::warn!(
-                        "NVIDIA float forms: LARP_HOST_FLOAT={bits} ({bits:#04x}) enables experimental math that may change rendering. Unset LARP_HOST_FLOAT to restore defaults (said once)"
-                    );
-                });
-            }
+        let bits = larp_shader::emit::host_float_bits();
+        tracing::info!(
+            bits,
+            nvidia,
+            "host float forms: LARP_HOST_FLOAT={bits} ({bits:#04x})"
+        );
+        // NVIDIA's default forms are the only ones in general use.
+        let experimental = if nvidia { bits & !0b111 } else { bits };
+        if experimental != 0 {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                tracing::warn!(
+                    "host float forms: LARP_HOST_FLOAT={bits} ({bits:#04x}) enables math that is experimental on this card and may change rendering. Unset LARP_HOST_FLOAT to restore defaults (said once)"
+                );
+            });
         }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
