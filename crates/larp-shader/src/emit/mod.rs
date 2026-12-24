@@ -399,6 +399,28 @@ pub fn shader_d2() -> bool {
         && *ENABLED.get_or_init(|| larp_core::switch::asked("LARP_SHADER_D2").unwrap_or(false))
 }
 
+/// Whether compute programs lose the group barriers that order nothing (`bitcode/opt/meetings.rs`):
+/// asked for with `LARP_W32_BARRIER_OPT`, and the host's widest waves are 32 lanes. Not where a
+/// 64-lane host tries a program's forms for 32 lanes. The shader cache and warm manifest use this
+/// effective value.
+pub fn w32_barrier_opt() -> bool {
+    if !lower::host_max_wave_is_32() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_BARRIER_OPT.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::asked("LARP_W32_BARRIER_OPT").unwrap_or(false))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether `LARP_W32_BARRIER_OPT` is on.
+    pub(crate) static TEST_W32_BARRIER_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether [`shader_opt`] has the native 16-bit float pass (bit 1024).
 pub fn native_f16_asked() -> bool {
     shader_opt() & bitcode::opt::NATIVE_F16 != 0

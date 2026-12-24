@@ -1049,6 +1049,9 @@ impl Shader {
         } else {
             self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
+        if self.mesh.is_none() && self.threads.is_some() && super::w32_barrier_opt() {
+            self.m.drop_idle_meetings();
+        }
         self.fix_road_normals();
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));

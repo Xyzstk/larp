@@ -108,6 +108,9 @@ struct SettingsKeyInputs<'a> {
     shader_opt: u32,
     fast_buf_addr: bool,
     shader_d2: bool,
+    /// Whether group barriers that order nothing are left out
+    /// (`larp_shader::emit::w32_barrier_opt`).
+    w32_barrier_opt: bool,
     loop_report: bool,
     mesh_edge_flags: bool,
     ps_keep_waterfall_enabled: bool,
@@ -172,7 +175,8 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 /// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_SHADER_D2`, `LARP_LOOP_REPORT`,
 ///   `LARP_HOST_FLOAT`, `LARP_FAST_BUF_ADDR`,
 ///   `LARP_MESH_EDGE_FLAGS`, `LARP_HOST_NATIVE16`, `LARP_HOST_F32TOF16`,
-///   `LARP_PLAIN_WAVE_COUNTER`, `LARP_USER_DATA_DENSE` and `LARP_USER_TABLE_WORDS` are represented by typed
+///   `LARP_PLAIN_WAVE_COUNTER`, `LARP_USER_DATA_DENSE`, `LARP_USER_TABLE_WORDS` and
+///   `LARP_W32_BARRIER_OPT` are represented by typed
 ///   [`SettingsKeyInputs`] fields rather than raw strings.
 /// - `LARP_WIDE_JOINS_ANY_GROUP`, `LARP_HEAT_HAZE` and `LARP_LAMP_CONTACT_SHADOWS` are keyed by
 ///   [`emit::static_rules_for`] and
@@ -198,7 +202,8 @@ fn collect_extra_switches<'a>(
             | "LARP_HOST_NATIVE16"
             | "LARP_HOST_F32TOF16"
             | "LARP_USER_DATA_DENSE"
-            | "LARP_USER_TABLE_WORDS" => {}
+            | "LARP_USER_TABLE_WORDS"
+            | "LARP_W32_BARRIER_OPT" => {}
             "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_HEAT_HAZE" | "LARP_LAMP_CONTACT_SHADOWS" => {}
             _ => match lookup(name) {
                 Some(value) => {
@@ -245,6 +250,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     }
     if settings.shader_d2 {
         hash_tagged(hash, b"opt", b"shader_d2", &[1]);
+    }
+    if settings.w32_barrier_opt {
+        hash_tagged(hash, b"opt", b"w32_barrier_opt", &[1]);
     }
     if settings.loop_report {
         hash_tagged(hash, b"opt", b"loop_report", &[1]);
@@ -343,6 +351,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         shader_opt: larp_shader::emit::shader_opt(),
         fast_buf_addr: larp_shader::emit::fast_buf_addr(),
         shader_d2: larp_shader::emit::shader_d2(),
+        w32_barrier_opt: larp_shader::emit::w32_barrier_opt(),
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
         ps_keep_waterfall_enabled: larp_shader::emit::ps_keep_waterfall_enabled(),

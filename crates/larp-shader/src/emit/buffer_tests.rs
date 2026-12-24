@@ -2590,6 +2590,67 @@ pub(super) mod gpu {
         }
     }
 
+    /// A program that shares group memory across host waves gives the same results without the
+    /// barriers `LARP_W32_BARRIER_OPT` leaves out: the second of a pair, and the one between two
+    /// reads. Thread n writes n, then reads what threads n ^ 32 and n ^ 1 wrote.
+    #[test]
+    fn group_memory_reads_the_same_without_the_idle_barriers() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut body = vec![
+            0x340c_0082,               // v_lshlrev_b32 v6, 2, v0
+            0xd834_0000, 0x0000_0006,  // ds_write_b32 v6, v0
+            S_BARRIER,
+            S_BARRIER,                 // covered by the one before it
+            0x3a0e_00a0,               // v_xor_b32 v7, 32, v0
+            0x340e_0e82,               // v_lshlrev_b32 v7, 2, v7
+            0xd8d8_0000, 0x0800_0007,  // ds_read_b32 v8, v7
+            S_BARRIER,                 // between two reads
+            0x3a12_0081,               // v_xor_b32 v9, 1, v0
+            0x3412_1282,               // v_lshlrev_b32 v9, 2, v9
+            0xd8d8_0000, 0x0900_0009,  // ds_read_b32 v9, v9
+            0xbf8c_c07f,               // s_waitcnt lgkmcnt(0)
+            S_BARRIER,
+            0x3412_1288,               // v_lshlrev_b32 v9, 8, v9
+            0x380a_1308,               // v_or_b32 v5, v8, v9
+        ];
+        let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+        store[0] |= 1 << 12;
+        body.extend(store);
+        let expected: Vec<u32> = (0..64).map(|n| (n ^ 32) | (n ^ 1) << 8).collect();
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        for wave64 in [false, true] {
+            let build = |on: bool| {
+                crate::scope::with_cell(&super::super::TEST_W32_BARRIER_OPT, Some(on), || {
+                    let io = test_cs_io([64, 1, 1]);
+                    let shader = build_cs_full(&body, false, io, wave64, false, None, 256, (|_| {}, |_| {}));
+                    let barriers =
+                        super::super::shader::LISTING.with(|l| l.borrow().matches("[Int(80), Int(").count());
+                    (shader, barriers)
+                })
+            };
+            let ((all, had), (fewer, kept)) = (build(false), build(true));
+            assert!(had >= 4, "wave64 {wave64}: {had}");
+            assert!(kept <= had - 2 && kept > 0, "wave64 {wave64}: {kept} of {had} barriers stay");
+            let mut hosts = wave_hosts(32);
+            // (the software device's waves are narrower: it runs the program of 32-lane waves,
+            // which asks for no width)
+            if !wave64 && let Ok(warp) = device(true) {
+                hosts.push(("the software device".to_owned(), warp));
+            }
+            for (adapter, host) in hosts {
+                for (shader, what) in [(&all, "every barrier"), (&fewer, "without the idle ones")] {
+                    let got = run_words(&host, shader, [0; 4], 65).expect(what);
+                    assert_eq!(got[1..], expected, "{adapter}, wave64 {wave64}, {what}");
+                }
+                eprintln!("group memory read back on {adapter}, wave64 {wave64}: {had} barriers, then {kept}");
+            }
+        }
+        lower::TEST_HOST_WAVE32.set(was);
+    }
+
     /// The heap handles (`(sampler, nonuniform)`) that translating `body` (a wave64 program
     /// with `wave64`) in a group of `threads` as `emit` does makes, and how many branches it
     /// took wave-wide. `host_wave32`: on a host whose widest wave is 32 lanes.

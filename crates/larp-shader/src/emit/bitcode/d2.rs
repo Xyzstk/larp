@@ -29,13 +29,13 @@ impl Load {
 }
 
 impl Module {
-    fn is_tgsm(&self, ptr: V) -> bool {
+    pub(super) fn is_tgsm(&self, ptr: V) -> bool {
         matches!(self.types[self.type_of(ptr).0 as usize], TypeDef::Ptr(_, 3))
     }
 
     // Include reads too: a write following a sync must not race an earlier
     // read. Unknown effects conservatively keep both classes of fence.
-    fn mesh_access(&self, id: u32, effects: &[Effect]) -> u32 {
+    pub(super) fn mesh_access(&self, id: u32, effects: &[Effect]) -> u32 {
         match &self.insts[id as usize].op {
             Op::Load(p) | Op::Store(p, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _) => {
                 if self.is_tgsm(*p) {

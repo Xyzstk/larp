@@ -118,6 +118,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         shader_opt: 0x7f,
         fast_buf_addr: false,
         shader_d2: false,
+        w32_barrier_opt: false,
         loop_report: false,
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
@@ -463,6 +464,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         "LARP_HOST_F32TOF16",
         "LARP_USER_DATA_DENSE",
         "LARP_USER_TABLE_WORDS",
+        "LARP_W32_BARRIER_OPT",
     ];
 
     for sw in typed_switches {
@@ -1721,6 +1723,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { single_return: true, ..base.settings });
     check(SettingsKeyInputs { fast_buf_addr: true, ..base.settings });
     check(SettingsKeyInputs { shader_d2: true, ..base.settings });
+    check(SettingsKeyInputs { w32_barrier_opt: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
     check(SettingsKeyInputs { host_is_intel: true, ..base.settings });

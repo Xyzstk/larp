@@ -65,6 +65,7 @@ use std::hash::{Hash, Hasher};
 #[path = "d2.rs"]
 mod d2;
 mod guarded_facts;
+mod meetings;
 mod road;
 
 use super::{

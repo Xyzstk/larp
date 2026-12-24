@@ -3112,6 +3112,15 @@ mod tests {
         assert_ne!(changed.0, nvidia.0, "manifest {fast}");
         assert_ne!(changed.1, nvidia.1, "shader {fast}");
 
+        // Only on a host whose widest waves are 32 lanes, the 64-lane host's own keys stay.
+        let waits = "LARP_W32_BARRIER_OPT";
+        let w32 = probe(&[], "32", "0");
+        assert_eq!(probe(&[(waits, "0")], "32", "0"), w32);
+        let on = probe(&[(waits, "1")], "32", "0");
+        assert_ne!(on.0, w32.0, "manifest {waits}");
+        assert_ne!(on.1, w32.1, "shader {waits}");
+        check(waits, probe(&[(waits, "1")], "64", "0"), true);
+
         let d2 = "LARP_SHADER_D2";
         check("default passes", opt("127", "0"), true);
         for value in ["0", "off", "false", "no", "", "invalid"] {

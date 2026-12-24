@@ -91,6 +91,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/d2.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
+        include_str!("emit/bitcode/opt/meetings.rs"),
         include_str!("emit/bitcode/opt/road.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
@@ -199,5 +200,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHORT_LANE_MASK",
     "LARP_USER_DATA_DENSE",
     "LARP_USER_TABLE_WORDS",
+    "LARP_W32_BARRIER_OPT",
     "LARP_WIDE_JOINS_ANY_GROUP",
 ];
