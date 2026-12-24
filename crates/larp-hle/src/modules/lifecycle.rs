@@ -657,11 +657,11 @@ fn end() {
 }
 
 /// Whether [`end`] leaves through `ExitProcess` instead of
-/// `TerminateProcess`: only where `LARP_CLEAN_EXIT` asks for it. NVIDIA's
-/// Linux driver writes the index of its shader cache in the exit handlers of
-/// the Linux process, which Wine skips for `TerminateProcess`: the cache's
-/// data then grows with every session while nothing in it is found again, and
-/// each start compiles everything anew. Off unless asked: `ExitProcess` ends
+/// `TerminateProcess`: only where `LARP_CLEAN_EXIT` asks for it. For a
+/// Linux driver that writes the index of its shader cache in the exit handlers
+/// of the Linux process, which Wine skips for `TerminateProcess`. NVIDIA's
+/// 620.85.02 does not: its index is complete after either end, and no driver
+/// is known where this helps. Off unless asked: `ExitProcess` ends
 /// the other threads before the DLLs' clean-up, so nothing in this process
 /// can end it if that clean-up waits for a lock one of them held.
 fn clean_exit(asked: Option<bool>) -> bool {
