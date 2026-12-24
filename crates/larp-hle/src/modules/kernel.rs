@@ -645,10 +645,59 @@ fn parse_title_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
         .map(|n| n.clamp(-1, 2))
 }
 
+/// The most logical processors a PC may have for `auto` to cap the title's
+/// priorities. A larger PC has more room to run the layer's
+/// normal-priority threads beside the title's `HIGHEST` ones.
+const AUTO_CAP_PROCESSORS: u32 = 16;
+
+/// The cap `LARP_TITLE_PRIORITY_MAX=auto` stands for: `ABOVE_NORMAL` on
+/// native Windows with 1 to [`AUTO_CAP_PROCESSORS`] logical processors,
+/// otherwise none. `processors` counts the whole PC, not the cores the title
+/// is bound to; 0 (Windows could not say) gives no cap.
+fn auto_title_priority_max(processors: u32, wine: bool) -> Option<i32> {
+    (!wine && (1..=AUTO_CAP_PROCESSORS).contains(&processors)).then_some(1)
+}
+
+/// The cap for a value of `LARP_TITLE_PRIORITY_MAX`: `auto` asks `pc` for the
+/// PC's logical processors and whether this is Wine, anything else is read by
+/// [`parse_title_priority_max`].
+fn title_priority_cap(
+    value: Option<&std::ffi::OsStr>,
+    pc: impl FnOnce() -> (u32, bool),
+) -> Option<i32> {
+    let auto = value
+        .and_then(std::ffi::OsStr::to_str)
+        .map(larp_core::switch::unquoted)
+        .is_some_and(|text| larp_core::switch::match_word(text, &["auto"]).is_some());
+    if !auto {
+        return parse_title_priority_max(value);
+    }
+    let (processors, wine) = pc();
+    let cap = auto_title_priority_max(processors, wine);
+    tracing::info!(
+        processors,
+        wine,
+        cap = ?cap,
+        "title priorities: LARP_TITLE_PRIORITY_MAX=auto {}",
+        if cap.is_some() { "caps them at ABOVE_NORMAL" } else { "leaves them alone" }
+    );
+    cap
+}
+
+/// The PC's logical processors over all processor groups, whatever this
+/// process may use of them; 0 when Windows cannot say.
+fn pc_processors() -> u32 {
+    use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+    // SAFETY: the call takes a plain number and touches no memory of ours.
+    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+}
+
 fn title_priority_max() -> Option<i32> {
     static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        parse_title_priority_max(std::env::var_os("LARP_TITLE_PRIORITY_MAX").as_deref())
+        title_priority_cap(std::env::var_os("LARP_TITLE_PRIORITY_MAX").as_deref(), || {
+            (pc_processors(), larp_core::wine::on_wine())
+        })
     })
 }
 
@@ -670,7 +719,7 @@ fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
 }
 
 /// Optionally caps title-requested `SetThreadPriority` calls when opted into
-/// via `LARP_TITLE_PRIORITY_MAX` (`-1..=2`, default `off`/`"none"`), while
+/// via `LARP_TITLE_PRIORITY_MAX` (`-1..=2` or `auto`, default `off`/`"none"`), while
 /// explicitly preserving `THREAD_PRIORITY_TIME_CRITICAL` (`15`) and background
 /// mode flags.
 ///
@@ -1238,6 +1287,45 @@ mod tests {
             let (got, warns) = parse(raw);
             assert_eq!(got, expected, "{raw:?}");
             assert!(warns.is_empty(), "{raw:?} unexpectedly warned: {warns:?}");
+        }
+    }
+
+    #[test]
+    fn title_priority_auto_caps_small_native_pcs_only() {
+        let cap = |raw: Option<&str>, processors, wine| {
+            capture_warns(|| title_priority_cap(raw.map(std::ffi::OsStr::new), || (processors, wine)))
+        };
+        for (processors, wine, expected) in [
+            (0, false, None),
+            (1, false, Some(1)),
+            (12, false, Some(1)),
+            (16, false, Some(1)),
+            (17, false, None),
+            (24, false, None),
+            (128, false, None),
+            (12, true, None),
+        ] {
+            for word in ["auto", " AUTO ", "\"auto\""] {
+                let (got, warns) = cap(Some(word), processors, wine);
+                assert_eq!(got, expected, "{word:?} on {processors} processors, wine {wine}");
+                assert!(warns.is_empty(), "{word:?}: {warns:?}");
+            }
+        }
+        // Every other value keeps its meaning on a PC where `auto` caps, and
+        // the PC is not asked.
+        for (raw, expected, warned) in [
+            (None, None, 0),
+            (Some("off"), None, 0),
+            (Some("none"), None, 0),
+            (Some("0"), Some(0), 0),
+            (Some("2"), Some(2), 0),
+            (Some("automatic"), None, 1),
+        ] {
+            let (got, warns) = capture_warns(|| {
+                title_priority_cap(raw.map(std::ffi::OsStr::new), || panic!("{raw:?} asked the PC"))
+            });
+            assert_eq!(got, expected, "{raw:?}");
+            assert_eq!(warns.len(), warned, "{raw:?}: {warns:?}");
         }
     }
 
