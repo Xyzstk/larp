@@ -480,8 +480,19 @@ pub struct Running {
     pub began: std::time::SystemTime,
     /// The player pressed Stop.
     stopped: bool,
+    ended: Option<Ended>,
     #[cfg(windows)]
     job: isize,
+    #[cfg(windows)]
+    console: ConsoleBuffer,
+    #[cfg(windows)]
+    job_query_failed_at: Option<std::time::Instant>,
+    #[cfg(windows)]
+    job_termination_requested_at: Option<std::time::Instant>,
+    #[cfg(windows)]
+    job_query_error_logged: bool,
+    #[cfg(windows)]
+    job_query_retry_at: Option<std::time::Instant>,
 }
 
 /// How a run ended.
@@ -508,6 +519,24 @@ pub enum StopSignal {
 
 /// How long a group is given to end by itself after being asked.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+const JOB_QUERY_BACKOFF_AFTER: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const JOB_TERMINATION_GRACE: Duration = Duration::from_secs(5);
+#[cfg(windows)]
+const JOB_QUERY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(windows)]
+const JOB_QUERY_SLOW_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+fn job_query_retry_interval(failed_at: std::time::Instant, now: std::time::Instant) -> Duration {
+    if now.duration_since(failed_at) < JOB_QUERY_BACKOFF_AFTER {
+        JOB_QUERY_RETRY_INTERVAL
+    } else {
+        JOB_QUERY_SLOW_RETRY_INTERVAL
+    }
+}
 
 /// Ends a process group the polite way first. It is asked to end, so that LARP's
 /// start script can tidy up after itself (its temporary file, the log follower, the
@@ -557,22 +586,22 @@ impl Running {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console window; the game opens its own.
-        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0); // Its own group, so Stop reaches what it starts.
         }
         let began = std::time::SystemTime::now();
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start {}: {e}", plan.program))?;
+        let failed = |e| format!("Could not start {}: {e}", plan.program);
         #[cfg(windows)]
-        let job = win::job_for(&child);
+        let (mut child, job, start_warning) = win::spawn(&mut cmd, win::job_for).map_err(failed)?;
+        #[cfg(windows)]
+        if let Some(warning) = start_warning {
+            console.push(warning);
+            wake();
+        }
+        #[cfg(not(windows))]
+        let mut child = cmd.spawn().map_err(failed)?;
         if let Some(s) = child.stdout.take() {
             pump(s, console.clone(), wake.clone());
         }
@@ -585,8 +614,19 @@ impl Running {
             started_unix: super::timefmt::now_unix(),
             began,
             stopped: false,
+            ended: None,
             #[cfg(windows)]
             job,
+            #[cfg(windows)]
+            console: console.clone(),
+            #[cfg(windows)]
+            job_query_failed_at: None,
+            #[cfg(windows)]
+            job_termination_requested_at: None,
+            #[cfg(windows)]
+            job_query_error_logged: false,
+            #[cfg(windows)]
+            job_query_retry_at: None,
         })
     }
 
@@ -594,35 +634,99 @@ impl Running {
         self.child.id()
     }
 
-    /// How the run ended, once the process has.
+    /// The run ends when its root process and, on Windows, its job have ended.
     pub fn poll(&mut self) -> Option<Ended> {
-        let status = match self.child.try_wait() {
-            Ok(Some(status)) => Some(status),
-            Ok(None) => return None,
-            Err(_) => None,
-        };
-        #[cfg(unix)]
-        let signal = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s));
-        #[cfg(not(unix))]
-        let signal = None;
-        Some(Ended {
-            code: status.and_then(|s| s.code()).unwrap_or(-1),
-            signal,
-            stopped: self.stopped,
-        })
+        if self.ended.is_none() {
+            let status = match self.child.try_wait() {
+                Ok(Some(status)) => Some(status),
+                Ok(None) => return None,
+                Err(_) => None,
+            };
+            #[cfg(unix)]
+            let signal = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s));
+            #[cfg(not(unix))]
+            let signal = None;
+            self.ended = Some(Ended {
+                code: status.and_then(|s| s.code()).unwrap_or(-1),
+                signal,
+                stopped: self.stopped,
+            });
+        }
+        #[cfg(windows)]
+        if self.job != 0 {
+            let now = std::time::Instant::now();
+            if self
+                .job_query_retry_at
+                .is_some_and(|retry_at| now < retry_at)
+            {
+                return None;
+            }
+            match win::active_processes(self.job) {
+                Ok(0) => {
+                    self.job_query_failed_at = None;
+                    self.job_termination_requested_at = None;
+                    self.job_query_error_logged = false;
+                    self.job_query_retry_at = None;
+                }
+                Ok(active) => {
+                    self.job_query_failed_at = None;
+                    self.job_query_error_logged = false;
+                    self.job_query_retry_at = None;
+                    if self.stopped {
+                        if let Some(terminated_at) = self.job_termination_requested_at {
+                            if now.duration_since(terminated_at) >= JOB_TERMINATION_GRACE {
+                                self.console.push(format!(
+                                    "Windows game job still has {active} active process(es) after termination; retrying termination."
+                                ));
+                                if let Err(error) = win::terminate(self.job) {
+                                    self.console.push(format!(
+                                        "Could not terminate remaining game processes: {error}. Press Stop to retry."
+                                    ));
+                                }
+                                self.job_termination_requested_at = Some(now);
+                            }
+                        }
+                    }
+                    return None;
+                }
+                Err(error) => {
+                    let failed_at = *self.job_query_failed_at.get_or_insert(now);
+                    if !self.job_query_error_logged {
+                        self.console.push(format!(
+                            "Could not query the Windows game job: {error}; game state is unknown. The launcher remains locked to prevent duplicate launches; press Stop to attempt termination."
+                        ));
+                        self.job_query_error_logged = true;
+                    }
+                    self.job_query_retry_at = Some(now + job_query_retry_interval(failed_at, now));
+                    return None;
+                }
+            }
+        }
+        self.ended.take()
     }
 
     /// Stops the process tree the launcher started, and nothing else. On Windows
     /// the tree is gone when this returns. On Linux it is asked to end and given
     /// `STOP_GRACE`, on a thread of its own so the window stays live; `poll` says
-    /// when the start script itself has ended.
+    /// when the Windows job has emptied, or the Linux start script has ended.
     pub fn stop(&mut self) {
         self.stopped = true;
+        if let Some(ended) = &mut self.ended {
+            ended.stopped = true;
+        }
         #[cfg(windows)]
         {
             // No wait for the end here: a program that is ended while it starts another
             // can take minutes to go, and the window would stand still. `poll` sees it.
-            win::terminate(self.job);
+            {
+                let now = std::time::Instant::now();
+                if let Err(error) = win::terminate(self.job) {
+                    self.console
+                        .push(format!("Could not terminate Windows game job: {error}"));
+                }
+                self.job_termination_requested_at = Some(now);
+                self.job_query_retry_at = None;
+            }
             let _ = self.child.kill();
         }
         #[cfg(unix)]
@@ -658,41 +762,196 @@ impl Drop for Running {
 
 #[cfg(windows)]
 mod win {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use std::io;
+    use std::process::{Child, Command};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
 
+    /// Starts `cmd` in a job of its own, which every program it starts is in too. It
+    /// waits before its first instruction until it is in the job: a program started
+    /// earlier would be outside. Without its job it does not run at all: Stop would not
+    /// reach the game, and nothing would say when it ends. `job_for` is [`job_for`]
+    /// outside the tests.
+    pub fn spawn(
+        cmd: &mut Command,
+        job_for: impl FnOnce(&Child) -> io::Result<isize>,
+    ) -> io::Result<(Child, isize, Option<String>)> {
+        spawn_with(cmd, job_for, |child| resume(child.id()), terminate)
+    }
+
+    pub(super) fn spawn_with(
+        cmd: &mut Command,
+        job_for: impl FnOnce(&Child) -> io::Result<isize>,
+        resume: impl FnOnce(&mut Child) -> io::Result<Option<io::Error>>,
+        terminate: impl FnOnce(isize) -> io::Result<()>,
+    ) -> io::Result<(Child, isize, Option<String>)> {
+        use std::os::windows::process::CommandExt;
+        // No console window; the game opens its own.
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        let mut child = cmd.spawn()?;
+        let end = |mut child: Child, e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        };
+        let job = match job_for(&child) {
+            Ok(job) => job,
+            Err(e) => return end(child, e),
+        };
+        // A thread resumed before a later failure may already have started a
+        // descendant. Retain the job until poll confirms it is empty, even
+        // when requesting termination succeeds; a failed request leaves Stop
+        // available rather than reporting a failed launch with no live handle.
+        let warning = match resume(&mut child) {
+            Ok(passed) => passed.map(|error| format!(
+                "One thread in the start script could not be woken: {error}. It is most likely one that a security program added. If the game does not start, press Stop."
+            )),
+            Err(error) => Some(match terminate(job) {
+                Ok(()) => format!("Could not resume the start script: {error}. Ending the incomplete game job."),
+                Err(cleanup) => format!("Could not resume the start script: {error}. Could not end the incomplete game job: {cleanup}. Press Stop to retry."),
+            }),
+        };
+        Ok((child, job, warning))
+    }
+
+    /// Lets a process that was started suspended run. Security software can have put a
+    /// thread of its own into it by then, and the list does not say which is the
+    /// program's: all of them are resumed, which does nothing to one that runs. Gives
+    /// the error of one that was passed over, see [`resumed`].
+    pub fn resume(pid: u32) -> io::Result<Option<io::Error>> {
+        let mut ids = Vec::new();
+        // SAFETY: a snapshot read with an entry of the right size; its handle is
+        // checked and closed once.
+        unsafe {
+            let threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if threads == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(threads, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    ids.push(entry.th32ThreadID);
+                }
+                more = Thread32Next(threads, &mut entry) != 0;
+            }
+            CloseHandle(threads);
+        }
+        resumed(ids.into_iter().map(resume_thread))
+    }
+
+    /// Whether a process that was held back runs, from what [`resume_thread`] gave for
+    /// each of its threads. The program's own thread was held back, and one that another
+    /// program put there runs as a rule: so waking one that ran already is no sign of a
+    /// start where another failed. Where a held-back one was woken, the first error is
+    /// given for the player to see, as it is not known for certain whose thread that was.
+    pub(super) fn resumed(
+        threads: impl Iterator<Item = io::Result<Option<u32>>>,
+    ) -> io::Result<Option<io::Error>> {
+        let (mut woken, mut ran, mut failed) = (false, false, None);
+        for thread in threads {
+            match thread {
+                Ok(Some(0)) => ran = true,
+                Ok(Some(_)) => woken = true,
+                Ok(None) => {}
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+        // All that are left run: somebody else has woken them.
+        if woken || (ran && failed.is_none()) {
+            return Ok(failed);
+        }
+        Err(failed.unwrap_or_else(|| io::Error::other("its thread was not found")))
+    }
+
+    /// How many times the thread was held back before, 0 for one that ran. `None`: it
+    /// has ended since it was listed.
+    fn resume_thread(id: u32) -> io::Result<Option<u32>> {
+        // SAFETY: the handle is checked, used here only and closed once.
+        unsafe {
+            let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, id);
+            if thread.is_null() {
+                let error = io::Error::last_os_error();
+                return match error.raw_os_error() {
+                    Some(code) if code == ERROR_INVALID_PARAMETER as i32 => Ok(None),
+                    _ => Err(error),
+                };
+            }
+            let done = match ResumeThread(thread) {
+                u32::MAX => Err(io::Error::last_os_error()),
+                held => Ok(Some(held)),
+            };
+            CloseHandle(thread);
+            done
+        }
+    }
+
     /// A job object holding the child; processes it starts join the job on their own.
-    pub fn job_for(child: &std::process::Child) -> isize {
+    pub fn job_for(child: &Child) -> io::Result<isize> {
         use std::os::windows::io::AsRawHandle;
         // SAFETY: the child handle is valid for the life of `child`; the job handle is owned by the caller.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
-                return 0;
+                return Err(io::Error::last_os_error());
             }
             if AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+                let error = io::Error::last_os_error();
                 CloseHandle(job);
-                return 0;
+                return Err(error);
             }
-            job as isize
+            Ok(job as isize)
         }
     }
-    pub fn terminate(job: isize) {
-        if job != 0 {
-            // SAFETY: `job` is a job handle from `job_for` that has not been closed.
-            unsafe {
-                TerminateJobObject(job as HANDLE, 1);
-            }
+    /// Active descendants keep the launch session alive after its script exits.
+    pub fn active_processes(job: isize) -> io::Result<u32> {
+        if job == 0 {
+            return Ok(0);
         }
+        // SAFETY: this accounting structure contains only integer fields.
+        let mut info = unsafe { std::mem::zeroed::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() };
+        // SAFETY: `job` is the live job handle from `job_for`; `info` is a writable
+        // buffer of the exact size required by JobObjectBasicAccountingInformation.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job as HANDLE,
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.ActiveProcesses)
+    }
+    pub fn terminate(job: isize) -> io::Result<()> {
+        if job == 0 {
+            return Ok(());
+        }
+        // SAFETY: `job` is a job handle from `job_for` that has not been closed.
+        if unsafe { TerminateJobObject(job as HANDLE, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
     pub fn close(job: isize) {
-        if job != 0 {
-            // SAFETY: closes the handle `job_for` returned, once, from Drop.
-            unsafe {
-                CloseHandle(job as HANDLE);
-            }
+        // SAFETY: closes the handle `job_for` returned, once, from Drop.
+        unsafe {
+            CloseHandle(job as HANDLE);
         }
     }
 }
@@ -951,10 +1210,7 @@ mod tests {
         // A relative folder is one in the Larp folder, not in the launcher's own.
         set_data_dir(&mut f, DataFolder::Saves, Some("my saves"));
         f.save(&at.env_file).unwrap();
-        assert_eq!(
-            places(&dir, Os::Windows, &user).data,
-            dir.join("my saves")
-        );
+        assert_eq!(places(&dir, Os::Windows, &user).data, dir.join("my saves"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1155,12 +1411,11 @@ mod tests {
                 "@echo off\r\necho stub game: %~nx0 %*\r\nexit /b 7\r\n",
             )
             .unwrap();
-            // ping is a grandchild of cmd: Stop has to reach it through the job. It is
-            // stopped only once ping writes: ending cmd while it starts a program can
-            // leave it hanging in a driver.
+            // `start /b` lets cmd exit while ping remains in its job. `poll` must keep
+            // the run alive until that child is gone; Stop must still kill it.
             std::fs::write(
                 dir.join("series-s.cmd"),
-                "@echo off\r\n\"%SystemRoot%\\System32\\ping.exe\" -n 30 127.0.0.1\r\n",
+                "@echo off\r\nstart \"\" /b \"%SystemRoot%\\System32\\ping.exe\" -n 30 127.0.0.1\r\necho child started\r\n",
             )
             .unwrap();
         } else {
@@ -1202,11 +1457,26 @@ mod tests {
         let mut long = Stopped(Running::start(&slow, &console, wake).unwrap());
         let long = &mut long.0;
         let t0 = std::time::Instant::now();
-        while !console.snapshot().iter().any(|l| !l.trim().is_empty()) {
-            assert!(t0.elapsed().as_secs() < 20, "the stub never started");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        #[cfg(windows)]
+        {
+            while long.child.try_wait().unwrap().is_none() {
+                assert!(t0.elapsed().as_secs() < 20, "the start script did not exit");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(
+                win::active_processes(long.job).is_ok_and(|active| active > 0),
+                "the detached child remains in the launch job"
+            );
+            assert_eq!(long.poll(), None, "the child keeps the Windows job alive");
         }
-        assert_eq!(long.poll(), None);
+        #[cfg(unix)]
+        {
+            while !console.snapshot().iter().any(|l| !l.trim().is_empty()) {
+                assert!(t0.elapsed().as_secs() < 20, "the stub never started");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(long.poll(), None);
+        }
         long.stop();
         let ended = loop {
             if let Some(e) = long.poll() {
@@ -1222,5 +1492,330 @@ mod tests {
         // The folder can be removed: no process of the tree still holds it.
         std::thread::sleep(std::time::Duration::from_millis(300));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_started_at_once_is_in_the_job() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/c", "start /b ping.exe -n 30 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Time enough for the script to start ping, were it not held back.
+        let late = |child: &Child| {
+            std::thread::sleep(Duration::from_secs(1));
+            win::job_for(child)
+        };
+        let (mut script, job, warning) = win::spawn(&mut cmd, late).unwrap();
+        script.wait().unwrap();
+        let left = win::active_processes(job);
+        let _ = win::terminate(job);
+        win::close(job);
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(
+            left.as_ref().is_ok_and(|n| *n > 0),
+            "ping is outside the job: {left:?}"
+        );
+    }
+
+    /// A later resume error does not hand an already started descendant back
+    /// to the system untracked. Exercise both outcomes of the job cleanup request.
+    #[cfg(windows)]
+    #[test]
+    fn partial_resume_failure_retains_the_job_until_empty() {
+        for fail_cleanup in [false, true] {
+            use std::cell::{Cell, RefCell};
+            use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle};
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/d", "/c", "start /b ping.exe -n 15 127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let known_job = Cell::new(0);
+            let cleanup_job = RefCell::new(None::<OwnedHandle>);
+            let active_before = Cell::new(None);
+            let cleanup_called = Cell::new(false);
+            let started = win::spawn_with(
+                &mut cmd,
+                |child| {
+                    let job = win::job_for(child)?;
+                    known_job.set(job);
+                    // SAFETY: job_for made and still owns the live job handle.
+                    let copy = unsafe { BorrowedHandle::borrow_raw(job as _) }.try_clone_to_owned();
+                    match copy {
+                        Ok(copy) => *cleanup_job.borrow_mut() = Some(copy),
+                        Err(error) => {
+                            win::close(job);
+                            return Err(error);
+                        }
+                    }
+                    Ok(job)
+                },
+                |child| {
+                    win::resume(child.id())?;
+                    child.wait()?;
+                    active_before.set(win::active_processes(known_job.get()).ok());
+                    Err(std::io::Error::other("injected late resume error"))
+                },
+                |job| {
+                    cleanup_called.set(true);
+                    if fail_cleanup {
+                        Err(std::io::Error::other("injected cleanup error"))
+                    } else {
+                        win::terminate(job)
+                    }
+                },
+            );
+            let cleanup = cleanup_job.into_inner().expect("assigned job has a fixture cleanup handle");
+            // If the implementation erroneously discards the original handle,
+            // clean up the fixture with its independent handle before failing.
+            let (mut child, job, warning) = match started {
+                Ok(started) => started,
+                Err(error) => {
+                    let retained = cleanup.as_raw_handle() as isize;
+                    let abandoned = win::active_processes(retained);
+                    let ended = win::terminate(retained);
+                    let start = std::time::Instant::now();
+                    let empty = loop {
+                        match win::active_processes(retained) {
+                            Ok(0) => break true,
+                            Ok(_) if start.elapsed() < Duration::from_secs(10) => {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            _ => break false,
+                        }
+                    };
+                    panic!("assigned job was abandoned: {error}; active={abandoned:?}, fixture cleanup={ended:?}, empty={empty}");
+                }
+            };
+            let active_after = win::active_processes(job);
+            // Clean up this fixture's own process tree, even if an assertion fails.
+            let ended = win::terminate(job);
+            let root = child.wait();
+            let start = std::time::Instant::now();
+            let empty = loop {
+                match win::active_processes(job) {
+                    Ok(0) => break true,
+                    Ok(_) if start.elapsed() < Duration::from_secs(10) => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => break false,
+                }
+            };
+            win::close(job);
+            assert!(active_before.get().is_some_and(|n| n > 0), "descendant was running");
+            assert!(cleanup_called.get());
+            assert_eq!(job, known_job.get());
+            assert!(active_after.is_ok(), "job handle remains valid");
+            if fail_cleanup {
+                assert!(active_after.is_ok_and(|n| n > 0), "failed cleanup did not end the descendant");
+            }
+            let warning = warning.expect("resume failure is reported");
+            assert!(warning.contains("injected late resume error"));
+            assert_eq!(warning.contains("Press Stop"), fail_cleanup);
+            assert!(ended.is_ok() && root.is_ok() && empty);
+        }
+    }
+
+    /// The threads of this process stand for those of a held-back one: two are
+    /// suspended, and neither is the first in the list.
+    #[cfg(windows)]
+    #[test]
+    fn every_thread_of_a_held_back_program_is_resumed() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, CreateThread, WaitForSingleObject,
+        };
+        static RAN: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn run(_: *mut std::ffi::c_void) -> u32 {
+            RAN.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        let threads = [(); 2].map(|()| {
+            // SAFETY: `run` takes no data and lives as long as the program.
+            let thread = unsafe {
+                CreateThread(
+                    std::ptr::null(),
+                    0,
+                    Some(run),
+                    std::ptr::null(),
+                    CREATE_SUSPENDED,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(!thread.is_null());
+            thread
+        });
+        // SAFETY: both handles are open until the end of this test.
+        let wait = |ms| threads.map(|t| unsafe { WaitForSingleObject(t, ms) });
+        assert_eq!(wait(0), [WAIT_TIMEOUT; 2], "held back");
+        win::resume(std::process::id()).unwrap();
+        assert_eq!(wait(20_000), [WAIT_OBJECT_0; 2]);
+        assert_eq!(RAN.load(Ordering::SeqCst), 2);
+        for thread in threads {
+            // SAFETY: closed once.
+            unsafe { CloseHandle(thread) };
+        }
+        // No process has this number: they are multiples of four.
+        assert!(win::resume(3).is_err());
+    }
+
+    /// A thread that another program put there and that this user may not open does
+    /// not keep the script's own from running, whichever is listed first. But it is said.
+    #[cfg(windows)]
+    #[test]
+    fn a_thread_that_cannot_be_opened_does_not_stop_the_start() {
+        let denied = || Err(std::io::Error::from_raw_os_error(5));
+        let (held, ran, gone) = (|| Ok(Some(1)), || Ok(Some(0)), || Ok(None));
+        for threads in [
+            vec![held(), denied()],
+            vec![denied(), held()],
+            vec![gone(), denied(), ran(), held(), denied()],
+        ] {
+            let passed = win::resumed(threads.into_iter()).unwrap().expect("it is said");
+            assert_eq!(passed.raw_os_error(), Some(5));
+        }
+        assert!(win::resumed([held(), ran()].into_iter()).unwrap().is_none());
+        assert!(win::resumed([ran()].into_iter()).unwrap().is_none(), "woken by others");
+        // None was resumed: the start fails with the reason.
+        let error = win::resumed([denied(), gone()].into_iter()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert!(win::resumed([gone()].into_iter()).is_err());
+        assert!(win::resumed(std::iter::empty()).is_err());
+    }
+
+    /// The script's own thread is held back. That another one runs, which was never held
+    /// back, does not make a start of its failure.
+    #[cfg(windows)]
+    #[test]
+    fn a_thread_that_ran_already_does_not_hide_that_the_script_was_not_woken() {
+        let denied = || Err(std::io::Error::from_raw_os_error(5));
+        for threads in [[denied(), Ok(Some(0))], [Ok(Some(0)), denied()]] {
+            let error = win::resumed(threads.into_iter()).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(5));
+        }
+    }
+
+    /// A thread that was passed over is told to the player, and the game goes on.
+    #[cfg(windows)]
+    #[test]
+    fn a_passed_over_thread_is_said_and_ends_nothing() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/c", "exit 7"]).stdin(Stdio::null());
+        let (mut child, job, warning) = win::spawn_with(
+            &mut cmd,
+            win::job_for,
+            |child| {
+                win::resume(child.id())?;
+                Ok(Some(std::io::Error::from_raw_os_error(5)))
+            },
+            |_| panic!("nothing is to be ended"),
+        )
+        .unwrap();
+        let code = child.wait().unwrap().code();
+        win::close(job);
+        assert_eq!(code, Some(7));
+        let warning = warning.expect("it is said");
+        assert!(warning.contains("could not be woken") && warning.contains("os error 5"), "{warning}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn job_query_failure_backs_off_without_terminating() {
+        let failed_at = std::time::Instant::now();
+        assert_eq!(
+            job_query_retry_interval(failed_at, failed_at),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            job_query_retry_interval(failed_at, failed_at + JOB_QUERY_BACKOFF_AFTER),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn active_processes_reports_invalid_handle() {
+        assert!(win::active_processes(1).is_err());
+    }
+
+    /// The answer is missing, not zero: the run goes on until Windows says that the job
+    /// is empty, also after Stop, and nothing but Stop asks for an end.
+    #[cfg(windows)]
+    #[test]
+    fn a_run_with_an_unanswered_job_ends_only_after_an_answer() {
+        let plan = LaunchPlan {
+            program: "cmd.exe".into(),
+            args: ["/d", "/c", "exit 7"].map(String::from).into(),
+            cwd: std::env::temp_dir(),
+        };
+        let console = ConsoleBuffer::default();
+        let mut run = Running::start(&plan, &console, Arc::new(|| {})).unwrap();
+        run.child.wait().unwrap();
+        // Not a handle of a job: asking about it and ending it both fail.
+        let job = std::mem::replace(&mut run.job, 1);
+        let before = run.poll();
+        let asked_to_end = run.job_termination_requested_at.is_some();
+        run.job_query_retry_at = None;
+        let again = run.poll();
+        run.stop();
+        let after_stop = run.poll();
+        run.job = job; // Before the checks: closed when `run` is dropped.
+        assert_eq!((before, again, after_stop), (None, None, None));
+        assert!(!asked_to_end, "nobody has pressed Stop");
+        let said = |text: &str| console.snapshot().iter().filter(|l| l.contains(text)).count();
+        assert_eq!(said("Could not query the Windows game job"), 1, "said once, not at every try");
+        assert_eq!(said("Could not terminate Windows game job"), 1, "only by Stop");
+        run.job_query_retry_at = None;
+        // The console host the script had can end a moment after it.
+        let t0 = std::time::Instant::now();
+        let ended = loop {
+            if let Some(ended) = run.poll() {
+                break ended;
+            }
+            assert!(t0.elapsed().as_secs() < 20, "the job is empty");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!((ended.code, ended.stopped), (7, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_gets_no_job_is_ended_before_it_runs() {
+        use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let start = |job_for: &dyn Fn(&Child) -> std::io::Result<isize>| {
+            let mut cmd = Command::new("ping.exe");
+            cmd.args(["-n", "30", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut held: Option<OwnedHandle> = None;
+            let error = win::spawn(&mut cmd, |child| {
+                held = Some(child.as_handle().try_clone_to_owned()?);
+                job_for(child)
+            })
+            .unwrap_err();
+            // SAFETY: `held` is a live handle of the process, only asked about.
+            let state = unsafe { WaitForSingleObject(held.unwrap().as_raw_handle(), 0) };
+            assert_eq!(state, WAIT_OBJECT_0, "it still runs outside a job");
+            error
+        };
+        // No job can be made.
+        let error = start(&|_| Err(std::io::Error::from_raw_os_error(8)));
+        assert_eq!(error.raw_os_error(), Some(8));
+        // Windows does not take the process into the job: it has ended already.
+        let error = start(&|child| {
+            // SAFETY: the child's own handle, valid while `child` lives.
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(child.as_raw_handle(), 1);
+                WaitForSingleObject(child.as_raw_handle(), 10_000);
+            }
+            win::job_for(child)
+        });
+        assert!(error.raw_os_error().is_some(), "{error}");
     }
 }

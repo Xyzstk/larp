@@ -26,6 +26,7 @@ It finds your graphics card, offers the LARP build made for it, downloads and ch
 | Console | What LARP prints while the game runs, copy, and "Collect logs for a bug report": one zip with `play.log`, crash lists, settings and system information, with your user name, home folder, PC name and game folder replaced. Saves are never included; a crash dump only if you tick it. |
 | Its own files | Settings and statistics are saved whole, through a temporary file. A settings or statistics file that is there and cannot be understood is copied to `config.unreadable.json` / `stats.unreadable.json` before the defaults replace it; one that cannot be read at all is left alone, the defaults are used for that run and nothing is saved over it. Either way a message says so. |
 | Search | Ctrl+K finds pages, actions and every setting. |
+| While you play | The launcher stays open, or is minimised and comes back when the game ends (Settings, Game and folders). It is not closed: it records the session and says when the game crashed. |
 | Links | Support on Ko-fi, Website, Join Fluxer (the invite is editable), About. |
 | Discord | Rich presence, off until you switch it on and enter an application ID. |
 | Launcher updates | A notice only, from an address you configure. Empty address: nothing is ever checked. The launcher never downloads or replaces itself. |
@@ -105,6 +106,7 @@ The game is started as `bash linux/run.sh <game exe> -- --console series-x|serie
 | What | Windows | Linux |
 |---|---|---|
 | Launcher settings, statistics, release list | `%LOCALAPPDATA%\LarpCity Launcher` | `~/.local/share/larpcity-launcher` |
+| Log of the launcher's own starts | `start.log` in that folder | same |
 | Downloads (only the last package is kept), save backups, reports | `downloads`, `save-backups`, `reports` in that folder | same |
 | LARP, when the launcher downloaded it | `Larp` in that folder | same |
 | LARP, when the launcher sits inside a Larp folder | that folder, found automatically | same |

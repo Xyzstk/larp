@@ -55,6 +55,8 @@ impl Page {
     }
 }
 
+pub mod window;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
     Info,
@@ -183,6 +185,8 @@ pub struct App {
     /// The shader cache of an older version.
     pub carry: carry::State,
     pub running: Option<Running>,
+    /// The launcher's window during that run.
+    pub window: window::WindowForGame,
     /// What the last "Check game files" found.
     pub checked: Option<verify::Checked>,
     pub console: ConsoleBuffer,
@@ -342,6 +346,7 @@ impl App {
             task: None,
             carry: Default::default(),
             running: None,
+            window: Default::default(),
             checked: None,
             console: ConsoleBuffer::default(),
             notices: Vec::new(),
@@ -1320,7 +1325,22 @@ impl App {
                 }
             }
             self.running = Some(run);
+            if self.cfg.while_playing == crate::core::config::WhilePlaying::Minimise {
+                self.window = window::WindowForGame::Minimise;
+            }
         }
+    }
+
+    /// What the launcher's window is to do now, asked once a frame: `Some(true)` be
+    /// minimised, `Some(false)` come back. `minimised` is what the system says of it.
+    pub fn window_command(&mut self, minimised: bool) -> Option<bool> {
+        if self.window == window::WindowForGame::Free {
+            return None;
+        }
+        // The start script can end before the game does. Coming back takes the
+        // keyboard, so it waits for the game itself.
+        let playing = self.game_open();
+        self.window.step(playing, minimised)
     }
 
     pub fn stop(&mut self) {
@@ -1640,8 +1660,11 @@ impl App {
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         let at = self.places();
         let (root, data, out) = (self.larp_root(), at.data.clone(), self.dirs.reports());
-        // What Linux keeps outside the Larp folder.
-        let mut extra: Vec<(String, PathBuf)> = Vec::new();
+        // The launcher's own starts, and what Linux keeps outside the Larp folder.
+        let mut extra: Vec<(String, PathBuf)> = vec![(
+            "launcher/start.log".to_owned(),
+            crate::core::startup::log_file(&self.dirs.root),
+        )];
         if self.os == Os::Linux {
             extra.push(("linux/play.log".to_owned(), at.play_log.clone()));
             extra.push(("linux/launch.ini".to_owned(), at.env_file.clone()));

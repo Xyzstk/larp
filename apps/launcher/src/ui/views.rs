@@ -17,6 +17,7 @@ mod recommend;
 mod settings;
 mod verify;
 
+use super::app::window::WindowForGame;
 use super::app::{Action, App, NoticeKind, Page, Pick};
 use super::theme::{self, Palette};
 use super::widgets::{self as w, Art};
@@ -96,6 +97,14 @@ impl Shell {
             self.app.theme_applied = Some(key);
         }
         if self.app.poll() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        let minimised = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if let Some(minimise) = self.app.window_command(minimised) {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(minimise));
+        }
+        if self.app.window != WindowForGame::Free {
+            // Until the game is over, also when its start script has ended before it.
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) && self.app.cfg.onboarded {

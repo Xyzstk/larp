@@ -32,6 +32,14 @@ impl ConsoleProfile {
     }
 }
 
+/// What the launcher's window does while the game runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WhilePlaying {
+    #[default]
+    KeepOpen,
+    Minimise,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -67,6 +75,7 @@ pub struct Config {
     /// 1.0 is 100 %.
     pub text_scale: f32,
     pub reduced_motion: bool,
+    pub while_playing: WhilePlaying,
     pub system_title_bar: bool,
     pub discord_presence: bool,
     pub discord_client_id: String,
@@ -107,6 +116,7 @@ impl Default for Config {
             gpu_override: String::new(),
             text_scale: 1.0,
             reduced_motion: false,
+            while_playing: WhilePlaying::KeepOpen,
             system_title_bar: false,
             discord_presence: false,
             discord_client_id: String::new(),
@@ -373,6 +383,7 @@ mod tests {
     #[test]
     fn defaults_are_private_and_quiet() {
         let c = Config::default();
+        assert_eq!(c.while_playing, WhilePlaying::KeepOpen);
         assert!(!c.discord_presence, "rich presence is opt-in");
         assert!(c.update_url.is_empty(), "no update check unless configured");
         assert!(c.show_prereleases);

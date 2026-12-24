@@ -686,6 +686,15 @@ fn footer_links_settings_and_mods() {
         Config::load(&h.state().app.dirs).reduced_motion,
         "choices are saved at once"
     );
+    // What the window does while the game runs: open unless asked otherwise.
+    use larpcity_launcher::core::config::WhilePlaying;
+    assert_eq!(h.state().app.cfg.while_playing, WhilePlaying::KeepOpen);
+    h.get_by_label("Minimise the launcher").click_accesskit();
+    h.run_steps(3);
+    assert_eq!(
+        Config::load(&h.state().app.dirs).while_playing,
+        WhilePlaying::Minimise
+    );
 }
 
 /// What LARP's Linux start script does not read is shown switched off, with the

@@ -145,6 +145,7 @@ pub fn desktop_picture_dialog(start_in: &Path) -> Result<Option<String>, String>
 /// Shows `text` in a dialog of the desktop, for a problem met before the launcher
 /// has a window of its own. Best effort: with no dialog program there is only the
 /// terminal the launcher was started from.
+#[cfg(not(windows))]
 pub fn show_error(text: &str) {
     let tries = [
         (
@@ -166,6 +167,17 @@ pub fn show_error(text: &str) {
             return;
         }
     }
+}
+
+/// Shows `text` in a message box, for a problem met before the launcher has a window
+/// of its own. A program without a console has no other place to say it.
+#[cfg(windows)]
+pub fn show_error(text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(crate::APP_NAME)
+        .set_description(text)
+        .show();
 }
 
 #[cfg(test)]

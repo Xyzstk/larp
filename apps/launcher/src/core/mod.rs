@@ -28,6 +28,7 @@ pub mod safemode;
 pub mod saves;
 pub mod search;
 pub mod settings_schema;
+pub mod startup;
 pub mod stats;
 pub mod sysinfo;
 pub mod timefmt;

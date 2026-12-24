@@ -907,6 +907,58 @@ fn use_own_folder_keeps_current_root_when_config_cannot_be_saved_or_root_vanishe
 }
 
 #[test]
+fn a_minimised_launcher_comes_back_when_the_game_is_really_over() {
+    use larpcity_launcher::core::config::WhilePlaying;
+    let (d, mut app) = windows_app("minimise");
+    if Os::current() != Os::Windows {
+        return; // The stand-in started here is a .cmd.
+    }
+    // As it comes, the window stays as it is.
+    app.play();
+    assert!(app.running.is_some(), "{:?}", app.notices);
+    assert_eq!(app.window_command(false), None);
+    wait(&mut app, "the stand-in to end", |a| a.running.is_none());
+    assert_eq!(app.window_command(false), None);
+
+    app.cfg.while_playing = WhilePlaying::Minimise;
+    // Nothing starts: the window stays, with the reason in it.
+    let game = app.game.take();
+    app.play();
+    assert_eq!(last_kind(&app), NoticeKind::Error);
+    assert_eq!(app.window_command(false), None);
+    app.game = game;
+
+    // A start that fails with an error, while a program of it still runs.
+    std::fs::write(
+        d.larp_root.join("series-x.cmd"),
+        "@echo off\r\nexit /b 7\r\n",
+    )
+    .unwrap();
+    app.play();
+    assert!(app.running.is_some(), "{:?}", app.notices);
+    assert_eq!(app.window_command(false), Some(true));
+    #[cfg(windows)]
+    let game = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Shared for reading only, as Windows holds a program that runs.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(d.larp_root.join("bin/larp.exe"))
+            .unwrap()
+    };
+    wait(&mut app, "the script to end", |a| a.running.is_none());
+    #[cfg(windows)]
+    {
+        assert_eq!(app.window_command(true), None, "the game is still open");
+        drop(game);
+    }
+    assert_eq!(app.window_command(true), Some(false));
+    assert_eq!(app.window_command(false), None);
+    assert!(app.notices.last().unwrap().text.contains("code 7"));
+}
+
+#[test]
 fn network_policy_and_update_notice() {
     let mut f = setup("policy");
     let net = Net::new(true);

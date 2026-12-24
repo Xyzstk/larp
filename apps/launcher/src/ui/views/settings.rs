@@ -3,7 +3,7 @@
 //! the control to its right. Jump links at the top lead to the sections.
 
 use super::{folder_rows, recommend};
-use crate::core::config::Theme;
+use crate::core::config::{Theme, WhilePlaying};
 use crate::core::larp::InputPreset;
 use crate::core::settings_schema::{self, Kind, Setting};
 use crate::core::timefmt;
@@ -408,6 +408,30 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
     ) {
         app.save_cfg();
     }
+    w::field(
+        ui,
+        p,
+        "While the game runs",
+        "",
+        "A minimised launcher comes back when the game ends. It is not closed, because it records the session and tells you when the game crashed.",
+        "",
+        |ui, _| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for (choice, name) in [
+                    (WhilePlaying::KeepOpen, "Keep the launcher open"),
+                    (WhilePlaying::Minimise, "Minimise the launcher"),
+                ] {
+                    if ui
+                        .radio_value(&mut app.cfg.while_playing, choice, name)
+                        .changed()
+                    {
+                        app.save_cfg();
+                    }
+                }
+            });
+        },
+    );
     w::field(
         ui,
         p,

@@ -23,6 +23,7 @@ If another Larp folder is set already, because you unpacked a new version beside
 - On a card with 6 GB of memory or less, Home offers the **Small graphics card profile**: Series S at 1280x720 with lower textures, a shorter draw distance and fewer cars (the whole list is in [Recommended settings](recommended-settings.md#one-switch-for-cards-with-6-gb-or-less)). **Use the profile** switches it on for the next start, **No thanks** puts the offer away for good. Nothing is changed before you choose. The switch is also in Settings under Performance and in the F10 menu under Memory; your own settings are kept and come back when it is off. While it is on, **Console** shows Series S and cannot be changed.
 - **Playtime**, **Last Played**, **Sessions Played**, **Longest Session** and **Average FPS** come from LARP's `playtime.txt`, from `logs\play.log` and from the sessions the launcher saw. Average FPS counts only frames of the 3D scene, not menus and loading screens.
 - **Achievements** shows the progress LARP recorded on this PC: as many as fit in a row, and **View all** for the rest.
+- The launcher stays open while you play. **While the game runs** in Settings, under Game and folders, minimises it instead; it comes back when the game ends, also when the start failed. It is not closed, because then the frame rate of the session, the message about a crash and **STOP** would be lost, and a launcher opened again would not know that the game runs. On Linux with Wayland a program cannot bring its own window back, so open it from the taskbar there.
 - The banner is the picture your game's manifest names. Right-click it, or use **Banner picture** in Settings, to choose another picture of your own; only its path is remembered.
 
 ## Versions
@@ -179,6 +180,15 @@ The launcher needs `libxkbcommon-x11` on X11 (it says so before opening its wind
 ## Where the launcher keeps its own files
 
 Windows: `%LOCALAPPDATA%\LarpCity Launcher`. Linux: `~/.local/share/larpcity-launcher`. Set `LARPCITY_LAUNCHER_HOME` to use another folder. Deleting that folder removes everything the launcher wrote, except a LARP copy you pointed it at.
+
+## The launcher does not open
+
+The window is shown only when its first picture is drawn. If there is none after 10 seconds, or the start fails, a message says what the launcher was doing, and `start.log` in the folder above has a line for every step.
+
+- **Reading the Larp folder and the game folder:** a network or USB drive that does not answer holds the start up.
+- **Opening or drawing the window:** this is where the graphics driver starts. Install the newest driver, and close programs that draw over other windows.
+
+Attach `start.log` to a bug report. LARP does not need the launcher: `series-x.cmd` and `series-s.cmd` start the game without it.
 
 ## What it does not do
 

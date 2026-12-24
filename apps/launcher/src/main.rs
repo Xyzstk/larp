@@ -4,10 +4,13 @@
 
 use eframe::egui;
 use larpcity_launcher::core::config::{AppDirs, Theme};
+use larpcity_launcher::core::links;
+use larpcity_launcher::core::startup::{PATIENCE, Startup, Step};
 use larpcity_launcher::core::{gpu, net::Net, sysinfo};
 use larpcity_launcher::ui::app::{Action, ModsTab, Page};
 use larpcity_launcher::ui::{App, Shell, widgets};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Walks every screen in both looks and saves a PNG of each (`--screenshots <dir>`).
@@ -203,6 +206,9 @@ struct Launcher {
     tour: Option<Tour>,
     /// `--measure-start <file>`: write the time to the third frame and close.
     measure: Option<(PathBuf, Instant, u32)>,
+    startup: Arc<Startup>,
+    /// The number of the first picture. A picture can take more than one `update`.
+    first: Option<u64>,
 }
 
 impl eframe::App for Launcher {
@@ -233,6 +239,14 @@ impl eframe::App for Launcher {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let picture = ctx.cumulative_frame_nr();
+        if *self.first.get_or_insert(picture) == picture {
+            self.startup.reach(Step::Picture);
+            ctx.request_repaint();
+        } else {
+            // The window is shown when the first picture is painted.
+            self.startup.reach(Step::Shown);
+        }
         if let Some(tour) = &mut self.tour {
             tour.step(ctx, &mut self.shell.app);
         }
@@ -271,6 +285,16 @@ fn main() -> eframe::Result {
         },
         None => (AppDirs::discover(), false),
     };
+    // From here on whatever holds the start up, or ends it, is said and logged.
+    let startup = Startup::begin(&dirs.root);
+    startup.watch(PATIENCE, links::show_error);
+    let crash = startup.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = crash.crashed(&info.to_string());
+        eprintln!("{text}");
+        // On another thread: this one may be in the middle of drawing the window.
+        let _ = std::thread::spawn(move || links::show_error(&text)).join();
+    }));
     // The tour only draws: no browser, file manager or dialog is opened from it, and
     // the pictures show a made-up PC rather than this one.
     let touring = args.iter().any(|a| a == "--screenshots");
@@ -293,6 +317,9 @@ fn main() -> eframe::Result {
         App::for_player(dirs, Net::new(false), card)
     };
     app.dry_open = touring;
+    for card in &app.gpu.adapters {
+        startup.note(&format!("{}, driver {}", card.name, card.driver));
+    }
     if touring {
         app.sys.os = "Example system".into();
         app.sys.cpu = "Example processor".into();
@@ -334,11 +361,14 @@ fn main() -> eframe::Result {
         if let Some(problem) =
             sysinfo::missing_window_library(wayland, &library_loads)
         {
-            eprintln!("{problem}");
-            larpcity_launcher::core::links::show_error(&problem);
+            let text = startup.failed(&problem);
+            eprintln!("{text}");
+            links::show_error(&text);
             std::process::exit(1);
         }
     }
+    startup.reach(Step::Window);
+    let opening = startup.clone();
     let shown = eframe::run_native(
         larpcity_launcher::APP_NAME,
         options,
@@ -349,6 +379,8 @@ fn main() -> eframe::Result {
                 shell: Shell::new(app),
                 tour,
                 measure,
+                startup: opening,
+                first: None,
             }))
         }),
     );
@@ -358,12 +390,13 @@ fn main() -> eframe::Result {
         Err(error @ (eframe::Error::Glutin(_) | eframe::Error::OpenGL(_))) => {
             Some(sysinfo::opengl_failed(&error.to_string()))
         }
-        _ => None,
+        Err(error) => Some(format!("The launcher cannot open its window ({error}).")),
+        Ok(()) => None,
     };
     if let Some(problem) = problem {
-        eprintln!("{problem}");
-        #[cfg(unix)]
-        larpcity_launcher::core::links::show_error(&problem);
+        let text = startup.failed(&problem);
+        eprintln!("{text}");
+        links::show_error(&text);
     }
     shown
 }
