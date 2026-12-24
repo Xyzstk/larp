@@ -35,6 +35,7 @@ developer or publisher.
 | **[Running on Linux (Proton / Wine)](docs/linux.md)** | Building, `linux/setup.sh`, `linux/run.sh`, `linux.env`, GPU notes and Linux troubleshooting |
 | **[Windows Launcher Templates](docs/launchers/README.md)** | One-click `.bat` launchers for keyboard & mouse, Xbox and PlayStation pads, and Safe Mode |
 | **[Weather Fix](docs/weather.md)** | The opt-in `weather_fix` for weather and seasons that stay stuck (game build 1.0.2.1) |
+| **[Tools](tools/README.md)** | Built-in commands for players, and the scripts for reading bug reports, measuring speed, building and CI |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
 
 ---
