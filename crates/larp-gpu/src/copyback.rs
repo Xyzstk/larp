@@ -240,12 +240,32 @@ pub(crate) fn behind(
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
+    async_list: Option<(
+        &crate::direct_stream_ops::AsyncReadbackCopy,
+        &mut Option<Box<crate::direct_stream_ops::ReadbackTicket>>,
+    )>,
 ) -> Option<Behind> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
+    // Keep mixed and verification batches together on the producer queue.
+    if kept.is_empty()
+        && let Some((lane, slot)) = async_list
+        && readbacks::exclusive(&buffer_copies)
+        && let Ok(ticket) = crate::direct_stream_ops::ReadbackTicket::record(
+            &host.device,
+            lane,
+            number,
+            |list| readbacks::record_regions(list, &buffer_copies),
+        )
+    {
+        // Flight owns the detached last list and through Back both buffers and the Arc<Shadow>.
+        readbacks::recorded(last, buffer_copies, crate::frame::current());
+        *slot = Some(Box::new(ticket));
+        return None;
+    }
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }

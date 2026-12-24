@@ -196,7 +196,7 @@ fn run_writes(
         })
         .collect();
     let runs: Vec<_> = lists.iter().collect();
-    let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
+    let behind = copyback::behind(host, &runs, number, &mut Vec::new(), None).expect("readback commands");
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
     commands.push(Some(behind.list));
     gpu_finished(host, queue, &commands);
@@ -267,7 +267,7 @@ fn compare_full_object(
     locked(rb, true);
     let list = host.new_list().unwrap();
     list.close();
-    let behind = copyback::behind(host, &[&list], number, &mut Vec::new())
+    let behind = copyback::behind(host, &[&list], number, &mut Vec::new(), None)
         .expect("full-object diagnostic compare");
     gpu_finished(
         host,
@@ -407,6 +407,111 @@ fn readback_write_ranges_on_hardware() {
         &mut errors,
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// Run alone with --ignored --exact, as Guest registers process-wide regions.
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+fn direct_stream_ops_readback_waits_for_producer_and_orders_rewrite() {
+    let Some(host) = crate::host::host() else {
+        eprintln!("no supported D3D12 host");
+        return;
+    };
+    let queue = adapter_and_queue(host);
+    let lane = crate::direct_stream_ops::AsyncReadbackCopy::create(&host.device).unwrap();
+    let guest = Guest::new();
+    let shadow = guest.create();
+    let rb = shadow.readback().unwrap();
+    let source = upload(host, &HEADWORD);
+    let rewrite = upload(host, &TAILWORD);
+    let write = |src: &ID3D12Resource| {
+        let list = host.new_list().unwrap();
+        // SAFETY: both resources have at least four bytes and live through the wait.
+        unsafe { list.list.CopyBufferRegion(&shadow.buffer, 0, src, 0, 4) };
+        shadow.gpu_writes(&list, shadow.span().0, 4);
+        list.close();
+        list
+    };
+    let first = write(&source);
+    let second = write(&rewrite);
+    let third = write(&source);
+    let mut slot = None;
+    let behind = copyback::behind(host, &[&first], 1, &mut Vec::new(), Some((&lane, &mut slot)));
+    assert!(behind.is_none());
+    let ticket = slot.expect("exclusive readback must use the COPY queue");
+    let first_allocator = ticket.allocator_raw_for_test();
+    let writers = || second.readback_writes().unwrap().map(|w| w.shadow.last_readback.load(Relaxed));
+    assert_eq!(lane.dependency(writers()), None);
+    // SAFETY: all lists, their allocators and both buffers remain live through
+    // gpu_finished. Release the producer gate before asserting the observations.
+    unsafe {
+        let gate: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        gpu_finished(host, &queue, &[Some(first.list.cast().unwrap())]);
+        ticket.send(&gate, 1, &lane).unwrap();
+        first.publish_readback(ticket.copy_fence_value);
+        let dependency = lane.dependency(writers());
+        let outstanding = rb.in_air.lock().unwrap().len();
+        let completed = lane.fence.GetCompletedValue();
+        gate.Signal(1).unwrap();
+        queue.Wait(&lane.fence, dependency.unwrap_or(1)).unwrap();
+        gpu_finished(host, &queue, &[Some(second.list.cast().unwrap())]);
+        assert_eq!((dependency, outstanding, completed), (Some(1), 1, 0));
+        assert_eq!(lane.dependency(writers()), None);
+        first.land_readbacks_for_test();
+        assert_eq!(std::slice::from_raw_parts(guest.pointer(), 4), HEADWORD);
+        // Drop the completed ticket so its COPY allocator/list pair returns to
+        // the lane pool, then record and run a second async readback on it.
+        drop(ticket);
+        let mut reused_slot = None;
+        let reused_behind = copyback::behind(host, &[&second], 2, &mut Vec::new(), Some((&lane, &mut reused_slot)));
+        assert!(reused_behind.is_none());
+        let reused_ticket = reused_slot.expect("recycled readback must use the COPY queue");
+        assert_eq!(
+            reused_ticket.allocator_raw_for_test(),
+            first_allocator,
+            "completed COPY allocator/list pair must be reset and reused"
+        );
+        reused_ticket.send(&gate, 1, &lane).unwrap();
+        second.publish_readback(reused_ticket.copy_fence_value);
+        queue.Wait(&lane.fence, reused_ticket.copy_fence_value).unwrap();
+        gpu_finished(host, &queue, &[Some(third.list.cast().unwrap())]);
+        second.land_readbacks_for_test();
+        assert_eq!(std::slice::from_raw_parts(guest.pointer(), 4), TAILWORD);
+        drop(reused_ticket);
+
+        // Exercise `lane.wait_for` on hardware independently of the producer
+        // ordering check above: fast path on an already-completed fence, then
+        // two gated COPY completions reusing the persistent Win32 wait event.
+        lane.wait_for(2);
+        let wait_gate: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        for step in 1u64..=2 {
+            let copy_val = 2 + step;
+            let wait_ticket = crate::direct_stream_ops::ReadbackTicket::record(
+                &host.device,
+                &lane,
+                copy_val,
+                |_| {},
+            )
+            .unwrap();
+            wait_ticket.send(&wait_gate, step, &lane).unwrap();
+            let signal_gate = wait_gate.clone();
+            let signaler = std::thread::spawn(move || {
+                signal_gate.Signal(step).unwrap();
+            });
+            lane.wait_for(copy_val);
+            signaler.join().unwrap();
+            assert!(lane.fence.GetCompletedValue() >= copy_val);
+            drop(wait_ticket);
+        }
+    }
+    assert!(rb.in_air.lock().unwrap().is_empty());
+    let fallback = copyback::behind(host, &[&third], 3, &mut Vec::new(), None)
+        .expect("synchronous readback stays on the producer queue");
+    gpu_finished(host, &queue, &[Some(fallback.list)]);
+    third.land_readbacks_for_test();
+    // SAFETY: both landing writes completed while guest still owns the region.
+    assert_eq!(unsafe { std::slice::from_raw_parts(guest.pointer(), 4) }, HEADWORD);
+    guest.release();
 }
 
 fn test_readback(buf: &[u8]) -> Arc<Readback> {

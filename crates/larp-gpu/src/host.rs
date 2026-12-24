@@ -388,6 +388,7 @@ pub(crate) struct Host {
     /// fence, signalled behind each send.
     copy_queue: ID3D12CommandQueue,
     copy_fence: ID3D12Fence,
+    readback_lane: Option<crate::direct_stream_ops::AsyncReadbackCopy>,
     /// The last value signalled on `copy_fence` (sent under the submission
     /// lock).
     copy_sent: std::sync::atomic::AtomicU64,
@@ -7401,6 +7402,7 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             }),
         )?;
+        let readback_lane = crate::direct_stream_ops::AsyncReadbackCopy::new(&device);
         let copy_fence: ID3D12Fence = step("creating the copy fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
         let event = step("creating the fence event", CreateEventW(None, false, false, None))?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -7630,6 +7632,7 @@ fn create() -> windows::core::Result<Host> {
             sends_at: std::sync::atomic::AtomicU64::new(0),
             copy_queue,
             copy_fence,
+            readback_lane,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
             event,
@@ -13734,6 +13737,7 @@ mod retirement_tests {
 
     fn flight(number: u64, queue: usize, fence: u64) -> Late {
         Late::Run(Flight {
+            readback: None,
             number,
             queue,
             fence,
@@ -14693,6 +14697,7 @@ fn release(flight: &Flight) {
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
+    readback: Option<Box<crate::direct_stream_ops::ReadbackTicket>>,
     /// Its number among the submissions started.
     number: u64,
     /// The host queue its lists went to (`crate::queues`), and the value
@@ -14723,6 +14728,7 @@ struct Sent {
 /// host lists, taken from the title's (which it may reset meanwhile), and
 /// what is to be done once it has run.
 struct Flight {
+    readback: Option<Box<crate::direct_stream_ops::ReadbackTicket>>,
     number: u64,
     /// The host queue its lists run on (`crate::queues`), and the value
     /// signalled on that queue's fence behind them.
@@ -17358,7 +17364,7 @@ fn independent_compute(items: &[Late]) -> Option<usize> {
     // Deliberately exhaustive. A second fence must
     // disqualify this path until its completion is independently proven.
     let Late::Run(Flight {
-        number: _, queue: _, fence: _, lists, order, card: None, back, closed, backs,
+        number: _, queue: _, fence: _, readback: None, lists, order, card: None, back, closed, backs,
         touch: Some(FlightTouch::Ready(t)), layers: _, sent_at: _,
     }) = &items[i] else { return None };
     if !back.is_empty() || !closed.is_empty() || !backs.is_empty() {
@@ -18576,6 +18582,13 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        if let Some(lane) = &self.readback_lane {
+            self.order_readback(
+                lane,
+                crate::queues::GRAPHICS,
+                owned.iter().map(|s| s.copy.last_readback.load(Ordering::Relaxed)),
+            );
+        }
         let list = self.pre_list(pre, crate::queues::SEND_READBACK, "readback objects' bytes");
         crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
         // SAFETY: an open list; live buffers (held with the list until this
@@ -18606,6 +18619,21 @@ impl Host {
             retire_release_many(retired_up.len(), retired_bytes, retired_up);
         }
         self.pre_send(number, pre);
+    }
+
+    fn order_readback(
+        &self,
+        lane: &crate::direct_stream_ops::AsyncReadbackCopy,
+        queue: usize,
+        writers: impl Iterator<Item = u64>,
+    ) {
+        if let Some(target) = lane.dependency(writers) {
+            // Prior submissions already signalled this value on the COPY fence.
+            // SAFETY: host-owned queue and host-owned readback COPY fence.
+            if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&lane.fence, target) }) {
+                fail(format_args!("readback: waiting for the copy failed ({e})"));
+            }
+        }
     }
 
     fn small_send(&self, number: u64) {
@@ -18651,6 +18679,13 @@ impl Host {
         }
         if owned.is_empty() {
             return;
+        }
+        if let Some(lane) = &self.readback_lane {
+            self.order_readback(
+                lane,
+                crate::queues::GRAPHICS,
+                owned.iter().map(|s| s.copy.last_readback.load(Ordering::Relaxed)),
+            );
         }
         self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
         let Some((lease, list)) = self.small_list() else {
@@ -20699,6 +20734,15 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
         {
             let flights = flights_in_items(&items);
+            if let Some(lane) = &self.readback_lane
+                && let Some(value) = lane.dependency(
+                    flights
+                        .iter()
+                        .filter_map(|f| f.readback.as_ref().map(|t| t.copy_fence_value)),
+                )
+            {
+                lane.wait_for(value);
+            }
             if !flights.is_empty() {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
@@ -21668,6 +21712,7 @@ impl Host {
             *flying += order.len();
             in_flight_changed(*flying);
             items.push(Late::Run(Flight {
+                readback: sent.readback,
                 number: sent.number,
                 queue: sent.queue,
                 fence: sent.fence,
@@ -21979,6 +22024,7 @@ impl Host {
             line.lists += 1;
             in_flight_changed(line.lists);
             line.line.push(Late::Run(Flight {
+                readback: None,
                 number,
                 queue: crate::queues::GRAPHICS,
                 fence,
@@ -22517,7 +22563,20 @@ impl Host {
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
-        if !own && let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+        let mut readback = None;
+        if let Some(lane) = &self.readback_lane {
+            let writers = runs
+                .iter()
+                .filter_map(|l| l.readback_writes())
+                .flatten()
+                .map(|w| w.shadow.last_readback.load(Ordering::Relaxed));
+            self.order_readback(lane, queue, writers);
+        }
+        let offload = (late && queue == crate::queues::GRAPHICS)
+            .then_some(self.readback_lane.as_ref())
+            .flatten()
+            .map(|lane| (lane, &mut readback));
+        if !own && let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves, offload) {
             scopes.copyback(&mut lists, Some(behind.list), &behind.sources);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
@@ -22727,6 +22786,11 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if let (Some(ticket), Some(lane)) = (&readback, &self.readback_lane)
+                && let Err(e) = ticket.send(&self.fences[queue], fence, lane)
+            {
+                fail(format_args!("readback: copy queue submission failed ({e})"));
+            }
             if joined {
                 // The compute queue's submissions from here on go behind the
                 // first signal that has the sends behind it
@@ -22740,6 +22804,13 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 self.commit_object_repeats(&mut pre);
                 pre.sent(this_submission);
+            }
+            // Publish only after Signal. This submission's own graphics uploads
+            // must still observe the preceding ticket, never wait on themselves.
+            if let Some(ticket) = &readback
+                && let Some(last) = runs.last()
+            {
+                last.publish_readback(ticket.copy_fence_value);
             }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
@@ -22776,6 +22847,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
             let sent = Sent {
+                readback,
                 number: this_submission,
                 queue,
                 fence,
@@ -25129,6 +25201,12 @@ impl HostList {
         self.deferred().readback_backs.extend(backs);
     }
 
+    pub(crate) fn publish_readback(&self, value: u64) {
+        for back in &self.deferred().readback_backs {
+            back.mark_reader(value);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn land_readbacks_for_test(&self) {
         read_backs(self);
@@ -26825,7 +26903,7 @@ fn wait_long(event: HANDLE, what: &str) {
 /// is logged once when reached, then repeated every 60 s while the device is
 /// still present (and again when it eventually completes); only a removed
 /// device or wait failure ends the run.
-fn wait_card(event: HANDLE, what: &'static str) {
+pub(crate) fn wait_card(event: HANDLE, what: &'static str) {
     wait_card_with_retirement(event, what, None);
 }
 

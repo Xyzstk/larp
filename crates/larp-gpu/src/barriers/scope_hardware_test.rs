@@ -551,7 +551,7 @@ fn generated_copyback_scopes_on_hardware() {
 
     // Re-record the producer after the writer has finished, with its real submitted layouts.
     let mut moved = Vec::new();
-    let mut behind = copyback::behind(host, &runs, crate::host::finished() + 1, &mut moved)
+    let mut behind = copyback::behind(host, &runs, crate::host::finished() + 1, &mut moved, None)
         .expect("generated texture copyback");
     behind.sources.sort_unstable();
     let mut expected = [(plain.key(), false, false), (mixed.key(), true, true)];

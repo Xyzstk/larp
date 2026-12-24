@@ -275,6 +275,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Copy-list submission strategy only; it changes no pipeline description or translation.
     "LARP_COPY_ARENA_RETIRE",
     "LARP_COPY_ENHANCED_BARRIER",
+    "LARP_ASYNC_READBACK_COPY",
     // Opt-in scoped RT/prelude/budget barriers (`barriers`, `rt`, `host`, `indirect`):
     // runtime synchronization only, never alters shader translation or PSO descriptions.
     "LARP_SCOPED_RT_BARRIERS",
@@ -1582,6 +1583,8 @@ mod tests {
             ("LARP_ALIAS_SHARE", "0"),
             ("LARP_ALIAS_SHARE", "1"),
             ("LARP_COPY_ENHANCED_BARRIER", "0"),
+            ("LARP_ASYNC_READBACK_COPY", "0"),
+            ("LARP_ASYNC_READBACK_COPY", "1"),
             ("LARP_RELEASE_SHADER_CODE", "0"),
             ("LARP_TITLE_COMPILE_LIMIT", "0"),
             ("LARP_COPY_ENHANCED_BARRIER", "1"),
@@ -1646,6 +1649,7 @@ mod tests {
         // Boundary check: longer prefix-sharing names and description switches still invalidate.
         for longer in [
             "LARP_KEEP_COMPUTE_2",
+            "LARP_ASYNC_READBACK_COPY_2",
             "LARP_OPT_COPY_BATCH_2",
              "LARP_OWNED_SLAB_SMALL_BINS_EXTRA",
             "LARP_OPT_DRAW_BIND_2",

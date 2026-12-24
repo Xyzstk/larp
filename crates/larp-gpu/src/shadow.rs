@@ -187,6 +187,8 @@ pub(crate) struct Shadow {
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
     // Positive proof only for owned_copy buffers outside the alias pool.
     exclusive_readback: bool,
+    // Accessed only by serialized submissions. The fence orders GPU operations.
+    pub(crate) last_readback: std::sync::atomic::AtomicU64,
     aliased_pool: bool,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
@@ -3658,6 +3660,7 @@ impl Shadow {
             mirror: None,
             readback: None,
             exclusive_readback: false,
+            last_readback: std::sync::atomic::AtomicU64::new(0),
             aliased_pool: false,
             held: Default::default(),
             slab: None,

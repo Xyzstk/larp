@@ -482,6 +482,7 @@ mod mock_host {
                 sends_at: AtomicU64::new(0),
                 copy_queue: into_com::<Arc<Mutex<QueueState>>, _>(QUEUE_VTBL.0.as_ptr(), Arc::default()),
                 copy_fence: new_mock_fence(None),
+                readback_lane: None,
                 copy_sent: AtomicU64::new(0),
                 copy_waited: Mutex::new([0; 2]),
                 event,
@@ -620,6 +621,7 @@ fn run_own_retires_during_and_after_execution_without_another_submit() {
 fn compute_flight(host: &Host) {
     let (submitted, sent) = host.submit(&[], true, false, crate::queues::COMPUTE, [0; 2], None).unwrap();
     let flight = Flight {
+        readback: None,
         number: sent.number,
         queue: sent.queue,
         fence: sent.fence,

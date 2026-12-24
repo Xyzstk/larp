@@ -625,6 +625,20 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
         unsafe { list.ResourceBarrier(batch) };
         batch.clear();
     });
+    record_regions(list, copies);
+}
+
+pub(super) fn exclusive(copies: &[Copy]) -> bool {
+    !copies.is_empty() && copies.iter().all(|c| c.tracked && c.shadow.exclusive_readback())
+}
+
+impl Back {
+    pub(crate) fn mark_reader(&self, number: u64) {
+        self.copy.shadow.last_readback.store(number, Relaxed);
+    }
+}
+
+pub(super) fn record_regions(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
