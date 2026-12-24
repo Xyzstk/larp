@@ -1219,6 +1219,12 @@ fn client_norms(hwnd: HWND, x: i32, y: i32) -> Option<([f32; 2], [f32; 2])> {
     Some((unit(area_norm(x, y, client, camera)), unit(area_norm(x, y, client, ui))))
 }
 
+/// A client pixel as a share of the title's interface (0..1 each way; the
+/// edge for a pixel beside it), for the pointer on the title's menus.
+pub(crate) fn interface_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
+    client_norms(hwnd, x, y).map(|(_, ui)| ui)
+}
+
 /// Whether the Windows pointer is over the map's interface, where the map's
 /// own cursor ring follows it and stands for it. Beside it the ring waits at
 /// the edge, and the pointer is still wanted.

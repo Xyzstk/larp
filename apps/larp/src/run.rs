@@ -364,6 +364,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The mouse on the title's menus (`menu_hover`, opt-in; build 1.0.2.1 only).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menuhover::install(&hash, image.base()) };
     // The title's clzero zeroing loops as stores of ours, on processors without
     // clzero (LARP_ZERO_LOOPS). Last of the patches, so that every byte-checked
     // hook above was placed on the title's own bytes.

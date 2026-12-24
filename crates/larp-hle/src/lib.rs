@@ -63,6 +63,7 @@ pub mod rainrange;
 pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;
+pub mod menuhover;
 pub mod memcheck;
 pub mod scriptevents;
 pub mod settings;

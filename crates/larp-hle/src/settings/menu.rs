@@ -575,6 +575,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if !s.menu.open {
             s.menu.open = true;
             super::set_menu_open(true);
+            crate::menuhover::on_settings_opened();
             #[cfg(windows)]
             mouse::on_settings_opened();
             s.menu.swallow = None;
@@ -1915,6 +1916,27 @@ mod dialog_cap_tests {
         let s = super::super::state().take().expect("the installed state");
         super::super::set_menu_open(false);
         s
+    }
+
+    /// F10 over a title menu: the input poll that would see the change does
+    /// not run while the overlay is open, so opening it must drop the move
+    /// and wheel notch the pointer queued for that menu.
+    #[test]
+    fn opening_the_overlay_drops_what_the_pointer_queued_for_the_title_menu() {
+        // The mouse lock before the settings one, as mapmouse's tests take them.
+        let _mouse = crate::modules::gameinput::mouse::test_lock();
+        let _held = super::super::test_globals();
+        let _queued = crate::menuhover::queue_move_on_menu_for_test();
+        assert_eq!(crate::menuhover::pending_for_test(), (true, true, true));
+        install(Menu::default());
+        assert!(input_with_state(TOGGLE, 0, &[0x79]), "F10 is the overlay's");
+        let s = take_state();
+        assert!(s.menu.open, "F10 opened the overlay");
+        assert_eq!(
+            crate::menuhover::pending_for_test(),
+            (false, false, false),
+            "the move and the wheel notch are dropped, and the next poll starts a new menu"
+        );
     }
 
     /// The wait after the dialog ends at its cap while a key is still down:

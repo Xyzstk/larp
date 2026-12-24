@@ -34,6 +34,8 @@ use super::{
 use crate::vehicle::Seat;
 
 #[cfg(windows)]
+mod menu_pointer;
+#[cfg(windows)]
 mod pad_cursor;
 mod vodka_ini;
 
@@ -1665,6 +1667,12 @@ fn env_switch_on_values(
     } else {
         false
     }
+}
+
+/// The value of `name` in `controls.ini` as last read, for a part outside
+/// this module that takes a setting of its own from the file.
+pub(crate) fn controls_entry(name: &str) -> Option<String> {
+    store().lock().unwrap_or_else(|e| e.into_inner()).entries.get(name).cloned()
 }
 
 fn store() -> &'static Mutex<LiveStore> {
@@ -3708,7 +3716,11 @@ pub(super) fn retake_after_release() {
         || FOCUS_RELEASED.load(Ordering::Relaxed);
     // Only while the window is in front: the handler's take-back needs it, so a
     // window behind another is not nudged once a poll until it comes back.
-    if pending && os_is_foreground(hwnd) && !crate::mapmouse::is_map_active() {
+    if pending
+        && os_is_foreground(hwnd)
+        && !crate::mapmouse::is_map_active()
+        && !crate::menuhover::active()
+    {
         os_post_cursor_sync(hwnd);
     }
 }
@@ -3896,6 +3908,11 @@ pub fn handle_window_message(
             // SAFETY: no cursor, on the window's own thread.
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return true;
+        }
+    } else if crate::menuhover::active() {
+        // `menu_hover`: the mouse is the title's menus' while one is up.
+        if let Some(answer) = menu_pointer::handle(hwnd, message, wparam, lparam) {
+            return answer;
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
@@ -5383,6 +5400,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let (wheel_open, hud_menu) = crate::mousehook::refresh_hud_state_cache();
+    crate::menuhover::note_poll(hud_menu, map_open);
 
     let mb = polled_mouse_buttons(captured);
 
@@ -5555,6 +5573,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     if map.right_trigger {
         right_trigger = 1.0;
     }
+    // The title's menus' clicks (`menu_hover`; nothing while it is off).
+    #[cfg(windows)]
+    menu_pointer::press(&mut buttons);
 
     // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
     // aiming sensitivity. The weapon is read only when one of them is on.
