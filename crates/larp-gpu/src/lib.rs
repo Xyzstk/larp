@@ -180,6 +180,7 @@ pub mod nvheap;
 pub mod tdr;
 mod texture;
 mod titleviews;
+mod twinsides;
 pub mod planes;
 mod stall;
 pub mod streamed;

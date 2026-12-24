@@ -525,10 +525,11 @@ impl Drop for Twin {
 }
 
 /// Colour twins alive, depth textures with unordered access left without
-/// one, and the copies recorded into depth textures and into twins since
-/// the last frame-rate line.
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// one, and since the last frame-rate line the copies recorded into depth
+/// textures and into twins, and those of both kinds that had nothing to bring
+/// (`crate::twinsides`, where a list follows that: left out, or recorded all the same).
+pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Depth planes drawn from their twins by the pass since the last
 /// frame-rate line; and since the start, how often a depth plane's twin

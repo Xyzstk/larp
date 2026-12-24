@@ -336,6 +336,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Where copies of title memory lie (`cardmem`, `shadow`).
     "LARP_COPIES_RETURN",
     "LARP_LAZY_DEPTH_TWIN",
+    // Which twin copies a list leaves out (`twinsides`).
+    "LARP_TWIN_COPY_SKIP",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",

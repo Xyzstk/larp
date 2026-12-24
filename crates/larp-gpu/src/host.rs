@@ -8112,6 +8112,13 @@ pub(crate) struct HostList {
     /// The last command was a full global barrier. Only the recording thread
     /// changes this, and borrowing the list for other work invalidates it.
     pub(crate) after_full_barrier: std::sync::atomic::AtomicBool,
+    /// Whether the list follows depth textures and their colour twins
+    /// (`LARP_TWIN_COPY_SKIP`), fixed when it is made.
+    twin_sides: crate::twinsides::Mode,
+    /// Moved each time the list is lent for a command that is no barrier,
+    /// where it follows twins ([`HostList::count_command`]). Only the
+    /// recording thread changes it.
+    commands: std::sync::atomic::AtomicU64,
     /// Set under the recording lock, visible at submission as for `has_barrier`.
     has_incoming_reads: std::sync::atomic::AtomicBool,
     /// True when `Deferred::wrote`, `Deferred::readbacks` and
@@ -8317,6 +8324,8 @@ struct Named {
     /// The layer took it to another layout and back inside the list
     /// ([`HostList::note_bracket`]).
     bracket: bool,
+    /// For a depth texture with a colour twin: whether both hold the same.
+    sides: crate::twinsides::Sides,
 }
 
 /// Adds to `entries` that a barrier leaves the subresources `sub` of `copy`
@@ -8402,7 +8411,40 @@ impl Named {
             whole_at: None,
             depth_whole: None,
             bracket: false,
+            sides: Default::default(),
         }
+    }
+}
+
+/// A list made with `LARP_TWIN_COPY_SKIP` off counts no commands and notes no
+/// sides, whatever it records; one that follows twins does both.
+#[test]
+fn a_list_follows_twins_only_where_the_switch_asks() {
+    use crate::barriers::{ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE, WHOLE, around};
+    use crate::twinsides::{Mode, Sides};
+    for (mode, commands, sides) in
+        [(Mode::Off, 0, Sides::Left), (Mode::Count, 3, Sides::Unknown), (Mode::Skip, 3, Sides::Unknown)]
+    {
+        let (mut list, _log) = pix_test_support::mock_host_list();
+        list.twin_sides = mode;
+        (0..3).for_each(|_| list.count_command());
+        assert_eq!(list.commands.load(Ordering::Relaxed), commands, "{mode:?}");
+        // A barrier that gives up what the texture holds ends what a list knows of it.
+        let copy = crate::resource::copyback_tests::depth_texture();
+        list.set_sides(&copy, Sides::Left);
+        let [_, mut barrier] = around(&copy.texture, WHOLE, LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE);
+        barrier.layout = [crate::barriers::LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE];
+        list.stated_batch(std::slice::from_ref(&copy), &mut [barrier], &[(0, false, false)], &mut Vec::new());
+        assert_eq!(list.sides(&copy), sides, "{mode:?}");
+        list.set_sides(&copy, Sides::Left);
+        list.note_bracket(&copy);
+        assert_eq!(list.sides(&copy), sides, "{mode:?} internal bracket");
+
+        let written = crate::resource::copyback_tests::host_texture();
+        list.set_sides(&written, Sides::Left);
+        const RENDER_TARGET: u32 = 0x4;
+        list.uses(std::ptr::null(), &written, RENDER_TARGET);
+        assert_eq!(list.sides(&written), sides, "{mode:?} write");
     }
 }
 
@@ -9675,6 +9717,12 @@ fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
     let mip_end = sub[0].saturating_add(sub[1]).min(mips);
     let slice_end = sub[2].saturating_add(sub[3]).min(slices);
     (sub[2]..slice_end).flat_map(|slice| (sub[0]..mip_end).map(move |mip| mip + slice * mips)).collect()
+}
+
+/// Whether [`crate::twinsides`] follows a twin copy of `sub`: of the whole of a
+/// depth texture with one plane, whose memory nothing else is placed in.
+fn knows_sides(depth: &crate::resource::HostTexture, twin: &crate::resource::Twin, sub: [u32; 6]) -> bool {
+    is_all_subresources(sub) && twin.through.is_none() && twin.plane.is_none() && !depth.pooled()
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -18526,6 +18574,8 @@ impl Host {
                 compute_run: std::sync::atomic::AtomicU32::new(0),
                 readable_epoch: Default::default(),
                 after_full_barrier: std::sync::atomic::AtomicBool::new(false),
+                twin_sides: crate::twinsides::Mode::asked(),
+                commands: std::sync::atomic::AtomicU64::new(0),
                 has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
                 has_wrote_textures: std::sync::atomic::AtomicBool::new(false),
                 has_readback_writes: std::sync::atomic::AtomicBool::new(false),
@@ -24038,6 +24088,7 @@ impl HostList {
             let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
             if write {
                 n.write_epoch = n.write_epoch.wrapping_add(1);
+                self.twin_sides.forget(&mut n.sides);
             }
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
@@ -24236,6 +24287,10 @@ impl HostList {
                 n.write_epoch = n.write_epoch.wrapping_add(1);
             }
             n.write |= written;
+            if self.twin_sides.follows() {
+                let lost = barrier.layout.contains(&crate::barriers::LAYOUT_UNDEFINED) || barrier.flags != 0;
+                n.sides = n.sides.barrier(lost, crate::barriers::twin_after(barrier.layout[1], written));
+            }
             n.none[1] |= terminal;
             let depth = !self.compute_list && copy.flags() & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32 != 0;
             let whole = is_all_subresources(barrier.sub);
@@ -24296,7 +24351,9 @@ impl HostList {
     /// order with another queue's lists that read it hangs on this ([`Touch`]).
     pub(crate) fn note_bracket(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
         let mut recording = self.recording();
-        recording.named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).bracket = true;
+        let n = recording.named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+        n.bracket = true;
+        self.twin_sides.forget(&mut n.sides);
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -24536,10 +24593,54 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        use crate::twinsides::Sides;
+        let follows = self.twin_sides.follows();
+        let known = follows && knows_sides(depth, twin, sub);
+        if known && self.sides(depth).enters_equal() && self.nothing_to_copy(twin) {
+            self.set_sides(depth, Sides::Entered(self.commands.load(Ordering::Relaxed)));
+            return;
+        }
         if self.twin_copy(depth, twin, sub, true) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
         }
+        if follows {
+            let now = if known { Sides::Entered(self.commands.load(Ordering::Relaxed)) } else { Sides::Unknown };
+            self.set_sides(depth, now);
+        }
+    }
+
+    /// A command that is no barrier is about to be recorded, or may be: what
+    /// ran in unordered access may have written a twin (`crate::twinsides`).
+    /// Runs for every draw and dispatch: one test of a plain value where the
+    /// list follows no twins.
+    #[inline]
+    pub(crate) fn count_command(&self) {
+        if self.twin_sides.follows() {
+            // One thread records: no read-modify-write.
+            self.commands.store(self.commands.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+        }
+    }
+
+    fn sides(&self, depth: &std::sync::Arc<crate::resource::HostTexture>) -> crate::twinsides::Sides {
+        let named = &self.recording().named;
+        named.get(&(std::sync::Arc::as_ptr(depth) as usize)).map(|n| n.sides).unwrap_or_default()
+    }
+
+    fn set_sides(&self, depth: &std::sync::Arc<crate::resource::HostTexture>, sides: crate::twinsides::Sides) {
+        let named = &mut self.recording().named;
+        named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).sides = sides;
+    }
+
+    /// Counts a twin copy that would change nothing. Whether it is left out;
+    /// the list holds the twin then as the copy would have made it.
+    fn nothing_to_copy(&self, twin: &std::sync::Arc<crate::resource::Twin>) -> bool {
+        crate::resource::TWINS[4].fetch_add(1, Ordering::Relaxed);
+        let skip = self.twin_sides == crate::twinsides::Mode::Skip;
+        if skip {
+            self.holds_twin(twin);
+        }
+        skip
     }
 
     /// Ahead of a barrier of the title's that takes the subresources `sub`
@@ -24558,7 +24659,21 @@ impl HostList {
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if !self.twin_copy(depth, twin, sub, false) {
+        let follows = self.twin_sides.follows();
+        let known = follows && knows_sides(depth, twin, sub);
+        let left = if known { self.sides_left(depth) } else { Default::default() };
+        if known
+            && self.sides(depth).leaves_equal(self.commands.load(Ordering::Relaxed))
+            && self.nothing_to_copy(twin)
+        {
+            self.set_sides(depth, left);
+            return;
+        }
+        let copied = self.twin_copy(depth, twin, sub, false);
+        if follows {
+            self.set_sides(depth, left);
+        }
+        if !copied {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -24579,6 +24694,15 @@ impl HostList {
     /// Internal passes replace the bound PSO and compute root signature.
     pub(crate) fn internal_pass_bound(&self) {
         self.pass_state.store(true, Ordering::Relaxed);
+    }
+
+    /// What a copy out of the twin leaves the two at, by the layout the title's
+    /// barrier just noted takes the depth texture to.
+    fn sides_left(&self, depth: &std::sync::Arc<crate::resource::HostTexture>) -> crate::twinsides::Sides {
+        let recording = self.recording();
+        let entry = recording.named.get(&(std::sync::Arc::as_ptr(depth) as usize)).and_then(|n| n.whole_at);
+        let after = entry.map(|at| crate::barriers::twin_after(recording.entries[at].2, false));
+        after.map(crate::twinsides::Sides::left).unwrap_or_default()
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
@@ -28671,8 +28795,8 @@ impl Meter {
         let [picked_views, picked_copies] =
             [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Copies between depth textures and their colour twins, each way.
-        let [twin_to_depth, twin_to_colour] =
-            [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let [twin_to_depth, twin_to_colour, twins_equal] =
+            [2, 3, 4].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Depth planes drawn from their twins.
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
@@ -28826,10 +28950,15 @@ impl Meter {
                 "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
                  {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
                  one; per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, \
-                 depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}; \
+                 {twins_equal:.1} with nothing to bring ({}); depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}; \
                  plane pass overflow so far: {ov_heaps} heaps, {ov_views} views",
                 crate::resource::TWINS[0].load(Ordering::Relaxed),
                 crate::resource::TWINS[1].load(Ordering::Relaxed),
+                match crate::twinsides::Mode::asked() {
+                    crate::twinsides::Mode::Off => "not counted",
+                    crate::twinsides::Mode::Count => "among them",
+                    crate::twinsides::Mode::Skip => "left out",
+                },
                 crate::resource::PLANES[1].load(Ordering::Relaxed),
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
@@ -39224,6 +39353,8 @@ pub(crate) mod pix_test_support {
             compute_run: std::sync::atomic::AtomicU32::new(0),
             readable_epoch: Default::default(),
             after_full_barrier: std::sync::atomic::AtomicBool::new(false),
+            twin_sides: crate::twinsides::Mode::asked(),
+            commands: std::sync::atomic::AtomicU64::new(0),
             has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
             has_wrote_textures: std::sync::atomic::AtomicBool::new(false),
             has_readback_writes: std::sync::atomic::AtomicBool::new(false),

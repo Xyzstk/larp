@@ -736,6 +736,138 @@ fn terminal_depth_uav_twin_copy_on_hardware() {
     }
 }
 
+/// Copies between a depth texture and its twin that have nothing to bring are
+/// counted with `LARP_TWIN_COPY_SKIP=count`, and left out too with `1`; every
+/// other one is recorded, and the texels are the same in each case.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation, without LARP_TWIN_COPY_SKIP, with count and with 1"]
+fn twin_copies_with_nothing_to_bring_can_be_left_out() {
+    let host = host().expect("D3D12 host with enhanced barriers");
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let callback = Callback::listen(host, &ERROR)
+        .expect("enable LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    let mode = crate::twinsides::Mode::asked();
+    let depth = TitleTexture::new(
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        1,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let twin = resource::host_side_with_twin(depth.guest()).expect("host texture").1.expect("D32 colour twin");
+    let view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: DXGI_FORMAT_D32_FLOAT,
+        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    let dsv = host.dsv(&depth.1.texture, Some(&view));
+    const WRITE: (u32, u32, u32) = (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE);
+    const UNORDERED: (u32, u32, u32) = (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS);
+    const READ: (u32, u32, u32) = (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE);
+    let clear = |list: &HostList, value: f32| {
+        list.count_command();
+        list.uses(depth.guest(), &depth.1, D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32);
+        // SAFETY: an open list and a view of a live texture in DEPTH_STENCIL_WRITE.
+        unsafe { list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, value, 0, None) };
+    };
+    // A shader's write of the twin, through a view no list is told of.
+    let heap = |flags| {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            Flags: flags,
+            NodeMask: 0,
+        };
+        // SAFETY: plain object creation.
+        unsafe { host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }.unwrap()
+    };
+    let (seen, plain) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE));
+    let colour = &twin.colour.texture;
+    let unordered = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    for heap in [&seen, &plain] {
+        // SAFETY: a live texture with unordered access and a heap of one slot.
+        unsafe {
+            host.device.CreateUnorderedAccessView(colour, None, Some(&unordered), heap.GetCPUDescriptorHandleForHeapStart())
+        };
+    }
+    let shade = |list: &HostList, value: f32| {
+        list.count_command();
+        // SAFETY: an open list; the twin rests in unordered access.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(seen.clone())]);
+            list.list.ClearUnorderedAccessViewUint(
+                seen.GetGPUDescriptorHandleForHeapStart(),
+                plain.GetCPUDescriptorHandleForHeapStart(),
+                colour,
+                &[value.to_bits(); 4],
+                &[],
+            );
+        }
+    };
+    let counts = || [2, 3, 4].map(|i| resource::TWINS[i].load(Relaxed));
+    // What `run` records of copies out, copies in and copies with nothing to bring.
+    let run = |record: &dyn Fn(&HostList)| {
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        let before = counts();
+        record(&list);
+        let after = counts();
+        callback.assert_clean();
+        list.close();
+        host.execute(&[&list]);
+        callback.assert_clean();
+        std::array::from_fn::<u64, 3, _>(|i| after[i] - before[i])
+    };
+    let recorded = |all: [u64; 2], equal: [u64; 2]| {
+        let left_out = if mode == crate::twinsides::Mode::Skip { equal } else { [0; 2] };
+        let counted = if mode.follows() { equal[0] + equal[1] } else { 0 };
+        [all[0] - left_out[0], all[1] - left_out[1], counted]
+    };
+    let to = |list: &HostList, from, to| title_barrier(list, depth.entry(from, to, 0));
+
+    // In, out with nothing between, in again after reads: one copy of three brings anything.
+    let first = run(&|list| {
+        clear(list, 0.25);
+        to(list, WRITE, UNORDERED);
+        to(list, UNORDERED, READ);
+        to(list, READ, UNORDERED);
+    });
+    assert_eq!(first, recorded([1, 2], [1, 1]));
+    assert_eq!(read_twin_texel(host, &depth), 0.25f32.to_bits());
+
+    // The twin is written between: that copy out counts, the copy in behind it does not.
+    let second = run(&|list| {
+        shade(list, 0.5);
+        to(list, UNORDERED, READ);
+        to(list, READ, UNORDERED);
+    });
+    assert_eq!(second, recorded([1, 1], [0, 1]));
+    // A list knows nothing of the one before: its first copies are recorded.
+    let third = run(&|list| {
+        to(list, UNORDERED, READ);
+        list.count_command();
+        to(list, READ, WRITE);
+        to(list, WRITE, UNORDERED);
+    });
+    assert_eq!(third, recorded([1, 1], [0, 0]));
+    assert_eq!(read_twin_texel(host, &depth), 0.5f32.to_bits(), "the depth texture was given the twin's texels");
+
+    // The depth texture is cleared between: the copy in counts.
+    let fourth = run(&|list| {
+        to(list, UNORDERED, READ);
+        to(list, READ, WRITE);
+        clear(list, 0.75);
+        to(list, WRITE, READ);
+        to(list, READ, UNORDERED);
+    });
+    assert_eq!(fourth, recorded([1, 1], [0, 0]));
+    assert_eq!(read_twin_texel(host, &depth), 0.75f32.to_bits());
+}
+
 /// A pool of parts of `POOL_PART` bytes that show the same pages.
 static POOL_PART: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static POOL_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

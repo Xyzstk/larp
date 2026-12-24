@@ -546,6 +546,7 @@ fn host_for_state<'a>(this: This) -> Option<&'a crate::host::HostList> {
     // Even a hook can record commands. Forget adjacency before handing
     // out the list, without inferring which stages the caller will run.
     host.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
+    host.count_command();
     Some(host)
 }
 

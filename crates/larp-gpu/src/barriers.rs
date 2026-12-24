@@ -131,7 +131,7 @@ pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -241,7 +241,7 @@ pub(crate) struct Texture {
     pub(crate) layout: [u32; 2],
     resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
-    flags: u32,
+    pub(crate) flags: u32,
 }
 
 /// Both layouts allow shader reads, but only the direct one allows depth reads.
@@ -283,6 +283,25 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// (`crate::host::HostList::stated_batch`).
 fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+}
+
+/// Where a title entry leaves a depth texture with a twin
+/// ([`crate::twinsides`]), by the host `layout` after it and whether the title's
+/// is one it writes in ([`written_layout`]: unordered access is the common layout
+/// on the host for such a texture, [`side`]).
+pub(crate) fn twin_after(layout: u32, written: bool) -> crate::twinsides::After {
+    use crate::twinsides::After;
+    match layout {
+        LAYOUT_COMMON if written => After::UnorderedAccess,
+        LAYOUT_GENERIC_READ
+        | LAYOUT_DIRECT_GENERIC_READ
+        | LAYOUT_DEPTH_STENCIL_READ
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_DIRECT_COPY_SOURCE
+        | LAYOUT_RESOLVE_SOURCE => After::ReadOnly,
+        _ => After::Other,
+    }
 }
 
 /// One side of a title texture entry on the host: the layout, access and
