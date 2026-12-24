@@ -158,6 +158,8 @@ impl Window {
 pub(crate) fn frame(now: Instant, idle: impl FnOnce() -> Option<Duration>) {
     let Some(fps) = target() else { return };
     static STATE: Mutex<(Option<Window>, Control)> = Mutex::new((None, Control { steps: 0, light: 0 }));
+    // Lock order: governor STATE -> host card-clock state via `idle()` at a
+    // window boundary. Keep this order if either side gains callbacks.
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let (window, control) = &mut *state;
     if let Some(w) = window {
