@@ -20,7 +20,8 @@
 //!
 //! [`Adapt`] tries each way for a [`WINDOW`] in turn, [`PAIRS`] times, then
 //! keeps the faster for [`HOLD`] and tries again ([`RETRY`] after a trial
-//! that could compare too few pairs). A window is scored by its
+//! that could compare too few pairs, up to [`LOST_MOST`] doublings of the hold
+//! where deferring was the slower way trial after trial). A window is scored by its
 //! mean frame time, plus half the mean change from one frame to the next
 //! (uneven frames count against a way even when the mean is shorter), plus a
 //! quarter of how far its longest frame lies above the mean (a way that
@@ -42,6 +43,10 @@ const SETTLE: Duration = Duration::from_millis(200);
 pub(super) const PAIRS: usize = 6;
 /// How long the better way is kept before the next trial.
 pub(super) const HOLD: Duration = Duration::from_secs(60);
+/// Where deferring is clearly slower, each trial is half a dozen seconds of
+/// worse frames: the hold doubles with each such trial in a row, this often at
+/// most (8 minutes).
+const LOST_MOST: u32 = 3;
 /// After a trial that could compare too few pairs (menus, a loading screen),
 /// how long until the next: not [`HOLD`], which kept the title's threads for
 /// the first ~33 s in the world after every start (JokieDev on #3863, -12%).
@@ -113,12 +118,15 @@ pub(super) struct Verdict {
     /// Median over the pairs of the score with our threads over the score
     /// without (below 1: deferring better).
     pub(super) ratio: f64,
+    /// The trials in a row before this one that deferring clearly lost, if
+    /// it lost this one too.
+    lost: u32,
 }
 
 impl Verdict {
     /// Duration until the next trial; also used by the line reporting this decision.
     pub(super) fn duration(self) -> Duration {
-        if self.pairs * 2 < PAIRS { RETRY } else { HOLD }
+        if self.pairs * 2 < PAIRS { RETRY } else { HOLD * (1 << self.lost.min(LOST_MOST)) }
     }
 }
 
@@ -139,7 +147,7 @@ pub(super) fn verdict(pairs: &[(Window, Window)]) -> Verdict {
     // Most pairs, and at least half the trial's (a trial of few usable
     // pairs keeps the title's threads).
     let defer = n * 2 >= PAIRS && wins * 2 > n && ratio < 1.0 - MARGIN;
-    Verdict { defer, pairs: n, wins, ratio }
+    Verdict { defer, pairs: n, wins, ratio, lost: 0 }
 }
 
 #[derive(Debug)]
@@ -160,6 +168,8 @@ pub(super) struct Adapt {
     last: Option<Instant>,
     last_ms: Option<f64>,
     drawn: Option<u64>,
+    /// The trials in a row that deferring clearly lost.
+    lost: u32,
 }
 
 impl Adapt {
@@ -171,6 +181,7 @@ impl Adapt {
             last: None,
             last_ms: None,
             drawn: None,
+            lost: 0,
         }
     }
 
@@ -227,8 +238,14 @@ impl Adapt {
                 if pairs.len() < PAIRS {
                     return None;
                 }
-                let v = verdict(pairs);
+                let mut v = verdict(pairs);
                 self.defer = v.defer;
+                // (A trial of too few pairs says nothing about either way.)
+                if v.pairs * 2 >= PAIRS {
+                    let slower = v.ratio > 1.0 + MARGIN;
+                    v.lost = if slower { self.lost } else { 0 };
+                    self.lost = if slower { self.lost.saturating_add(1) } else { 0 };
+                }
                 let next = v.duration();
                 self.phase = Phase::Keeping { until: now + next };
                 Some(v)
@@ -276,6 +293,19 @@ mod tests {
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(!v[0].defer, "{v:?}");
         assert!(!a.defer());
+    }
+
+    #[test]
+    fn a_way_that_loses_trial_after_trial_is_tried_less_often() {
+        let (mut at, mut drawn) = (Instant::now(), 0);
+        let mut a = Adapt::new(at);
+        let v = run(&mut a, &mut at, &mut drawn, 1200.0, |defer, _| (if defer { 52.0 } else { 48.0 }, 11_700));
+        let holds: Vec<u64> = v.iter().map(|v| v.duration().as_secs()).collect();
+        assert_eq!(holds, [60, 120, 240, 480, 480], "{v:?}");
+        // One it wins starts the count anew.
+        let v = run(&mut a, &mut at, &mut drawn, 300.0, |defer, _| (if defer { 25.0 } else { 33.0 }, 6000));
+        assert!(v[0].defer, "{v:?}");
+        assert!(v.iter().all(|v| v.duration() == HOLD), "{v:?}");
     }
 
     #[test]

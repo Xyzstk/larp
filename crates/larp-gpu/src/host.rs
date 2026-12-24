@@ -7698,13 +7698,11 @@ fn create() -> windows::core::Result<Host> {
             nvidia,
             "host float forms: LARP_HOST_FLOAT={bits} ({bits:#04x})"
         );
-        // NVIDIA's default forms are the only ones in general use.
-        let experimental = if nvidia { bits & !0b111 } else { bits };
-        if experimental != 0 {
+        if let Some(usual) = larp_shader::emit::host_float_experimental() {
             static WARN: std::sync::Once = std::sync::Once::new();
             WARN.call_once(|| {
                 tracing::warn!(
-                    "host float forms: LARP_HOST_FLOAT={bits} ({bits:#04x}) enables math that is experimental on this card and may change rendering. Unset LARP_HOST_FLOAT to restore defaults (said once)"
+                    "host float forms: LARP_HOST_FLOAT={bits} ({bits:#04x}) enables math that is experimental on this card and may change rendering. LARP_HOST_FLOAT={usual} has only the forms in general use on this card (said once)"
                 );
             });
         }

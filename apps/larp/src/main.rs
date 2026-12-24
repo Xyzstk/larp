@@ -29,6 +29,7 @@ mod census;
 mod check_files;
 mod copyback;
 mod doctor;
+mod fast_defaults;
 mod fgtools;
 mod gpu_report;
 mod header;
@@ -625,6 +626,7 @@ fn main() -> Result<()> {
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
         Command::PrepareShaders { paths, title, console, .. } => {
+            fast_defaults::apply(fast_defaults::Part::All);
             let title = title.context("pass --title with the directory containing MicrosoftGame.config")?;
             translate::prepare_shaders(&paths, &title, console)
         }
@@ -656,9 +658,10 @@ fn main() -> Result<()> {
             let marker = execute
                 .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
                 .flatten();
-            let marker_asked = marker
+            let last_run = marker
                 .as_ref()
-                .is_some_and(safe_mode::CrashMarker::take_previous);
+                .map_or(safe_mode::LastRun::Ended, safe_mode::CrashMarker::take_previous);
+            let marker_asked = last_run.crashed();
             let (env_safe, env_strict) = safe_mode::from_env();
             // `LARP_SAFE_MODE=0` refuses the automatic Safe Mode the marker
             // asks for (#6366): a run killed under Proton leaves the marker,
@@ -672,6 +675,7 @@ fn main() -> Result<()> {
                 );
             }
             let previous_crash = marker_asked && !auto_refused;
+            let marker = marker.map(|marker| marker.after(previous_crash));
             let safe_mode::Requests {
                 safe_requested,
                 strict_requested,
@@ -697,6 +701,8 @@ fn main() -> Result<()> {
             } else {
                 (console, stream_budget, card_budget)
             };
+            let last_run = if auto_refused { safe_mode::LastRun::Ended } else { last_run };
+            fast_defaults::apply(fast_defaults::Part::of(last_run, safe_asked));
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.

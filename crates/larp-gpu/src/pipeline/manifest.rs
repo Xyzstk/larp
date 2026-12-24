@@ -302,6 +302,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // Opt-in direct-list compute buffer copy (`direct_stream_ops`, `list`, `barriers`):
     // runtime copy dispatch only, never alters shader translation or PSO descriptions.
     "LARP_COMPUTE_COPY_DIRECT",
+    // Which waits go around copies and ray tracing builds (`barriers`): the same pipelines
+    // either way, so turning one off alone keeps the manifest.
+    "LARP_BATCH_COPY_BARRIERS",
+    "LARP_D3D12_DEFERRED_RT_BARRIERS",
     // Where prebuilt ray-tracing structures lie and how large they are (`rt::compact`).
     "LARP_RT_COMPACT_PREBUILT",
     "LARP_ANTILAG2",
@@ -540,6 +544,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_PRIORITY_MIN",
     // Background upload heap/arena pre-creation and single-maker coalescing
     // (`ahead`): changes when upload memory is created, never pipeline descriptions.
+    "LARP_UPLOAD_SINGLEFLIGHT",
     "LARP_UPLOAD_AHEAD",
     // The title's cache write-back loop left out while its graphics heap is
     // fed (`apps/larp` `heap_events`): CPU code only.
@@ -562,6 +567,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // there and leave this list.
     "LARP_IEEE_MUL",
     "LARP_IEEE_MUL_KEEP",
+    // Whether other variables get values, and which did: each of those counts by itself.
+    "LARP_FAST_DEFAULTS",
+    "LARP_FAST_DEFAULTS_GIVEN",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -3124,7 +3132,7 @@ mod tests {
         let nvidia = probe(&[nv], "32", "0");
         check("fast addresses off NVIDIA", probe(&[("LARP_FAST_BUF_ADDR", "1")], "64", "0"), true);
         // Off NVIDIA a valid mask is in the keys as well, and anything else is the default, 0.
-        for word in ["0", "off", "", "256", "abc"] {
+        for word in ["0", "off", "", "256", "abc", "nvidia:255"] {
             check(word, probe(&[("LARP_HOST_FLOAT", word)], "64", "0"), true);
         }
         let masks = ["1", "8", "128", "136", "255"].map(|mask| probe(&[("LARP_HOST_FLOAT", mask)], "64", "0"));
@@ -3142,6 +3150,7 @@ mod tests {
             assert_ne!(next.1, previous.1, "shader mask {mask}");
             previous = next;
         }
+        assert_eq!(probe(&[nv, ("LARP_HOST_FLOAT", "nvidia:255")], "32", "0"), previous, "255 as well");
         let fast = "LARP_FAST_BUF_ADDR";
         assert_eq!(probe(&[nv, (fast, "0")], "32", "0"), nvidia);
         let changed = probe(&[nv, (fast, "1")], "32", "0");

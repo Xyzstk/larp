@@ -275,8 +275,9 @@ impl Executable {
 }
 
 /// The marker's text: a format line, then the executable identity, one
-/// key per line. `None` for a path this format cannot carry.
-fn marker_text(exe: &Executable) -> Option<String> {
+/// key per line, and a last line for a run that was itself a start after a
+/// crash. `None` for a path this format cannot carry.
+fn marker_text(exe: &Executable, after_crash: bool) -> Option<String> {
     let path = exe.path.to_str()?;
     if path.contains(['\n', '\r']) {
         return None;
@@ -285,20 +286,22 @@ fn marker_text(exe: &Executable) -> Option<String> {
         .modified
         .map_or_else(|| "none".to_owned(), |nanos| nanos.to_string());
     Some(format!(
-        "larp-safe-mode-marker=1\npath={path}\nsize={}\nmodified={modified}\n",
-        exe.size
+        "larp-safe-mode-marker=1\npath={path}\nsize={}\nmodified={modified}\n{}",
+        exe.size,
+        if after_crash { "after=crash\n" } else { "" }
     ))
 }
 
 /// Parses [`marker_text`]. Every line it needs must be there once: a
 /// truncated file, a partial write, or anything else gives `None`, which
-/// the caller treats as no marker rather than as a crash.
-fn parse_marker(text: &str) -> Option<Executable> {
+/// the caller treats as no marker rather than as a crash. The flag: the run
+/// that left it was a start after a crash.
+fn parse_marker(text: &str) -> Option<(Executable, bool)> {
     let mut lines = text.lines();
     if lines.next()? != "larp-safe-mode-marker=1" {
         return None;
     }
-    let (mut path, mut size, mut modified) = (None, None, None);
+    let (mut path, mut size, mut modified, mut after_crash) = (None, None, None, false);
     for line in lines.filter(|line| !line.is_empty()) {
         let (key, value) = line.split_once('=')?;
         match key {
@@ -311,14 +314,32 @@ fn parse_marker(text: &str) -> Option<Executable> {
                     Some(value.parse::<u128>().ok()?)
                 });
             }
+            "after" if !after_crash && value == "crash" => after_crash = true,
             _ => return None,
         }
     }
-    Some(Executable {
+    let exe = Executable {
         path: path?,
         size: size?,
         modified: modified?,
-    })
+    };
+    Some((exe, after_crash))
+}
+
+/// How the run before this one ended, by its marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastRun {
+    /// Cleanly, or nothing is known of it.
+    Ended,
+    Crashed,
+    /// It crashed, and was itself the start after a crash.
+    CrashedAgain,
+}
+
+impl LastRun {
+    pub fn crashed(self) -> bool {
+        self != LastRun::Ended
+    }
 }
 
 /// The marker's path in the cache.
@@ -334,6 +355,8 @@ pub fn marker_path(cache_dir: &Path) -> PathBuf {
 pub struct CrashMarker {
     path: PathBuf,
     exe: Executable,
+    /// This run is a start after a crash.
+    after_crash: bool,
 }
 
 impl CrashMarker {
@@ -343,21 +366,32 @@ impl CrashMarker {
         Executable::of(exe).ok().map(|exe| Self {
             path: marker_path(cache_dir),
             exe,
+            after_crash: false,
         })
     }
 
-    /// Takes the marker a previous run may have left. `true` only when it
+    /// The marker of a run that is itself a start after a crash (`crashed`),
+    /// so that the next start can tell a second crash from a first.
+    pub fn after(self, crashed: bool) -> Self {
+        Self { after_crash: crashed, ..self }
+    }
+
+    /// Takes the marker a previous run may have left. A crash only when it
     /// names this exact executable: a forced termination, so Safe Mode is
     /// asked for once. A marker from an older build, or one that is
-    /// truncated or corrupt, is removed and gives `false`; the marker is
-    /// removed in every case it is read.
-    pub fn take_previous(&self) -> bool {
+    /// truncated or corrupt, is removed and gives [`LastRun::Ended`]; the
+    /// marker is removed in every case it is read.
+    pub fn take_previous(&self) -> LastRun {
         let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return false;
+            return LastRun::Ended;
         };
-        let current = parse_marker(&text).is_some_and(|previous| previous == self.exe);
+        let last = match parse_marker(&text) {
+            Some((exe, false)) if exe == self.exe => LastRun::Crashed,
+            Some((exe, true)) if exe == self.exe => LastRun::CrashedAgain,
+            _ => LastRun::Ended,
+        };
         self.clear();
-        current
+        last
     }
 
     /// Writes the marker for this run, atomically: a temporary file in the
@@ -365,7 +399,7 @@ impl CrashMarker {
     /// is therefore never at the marker's path; a stale temporary file is
     /// never read.
     fn arm(&self) {
-        let Some(text) = marker_text(&self.exe) else {
+        let Some(text) = marker_text(&self.exe, self.after_crash) else {
             tracing::warn!(
                 "safe mode: crash marker not written: the executable path cannot be stored"
             );
@@ -944,7 +978,7 @@ mod tests {
         marker.clear();
         assert!(!marker.path.exists(), "removed on a clean return");
         assert!(
-            !marker.take_previous(),
+            !marker.take_previous().crashed(),
             "nothing is left to ask for safe mode"
         );
     }
@@ -979,7 +1013,7 @@ mod tests {
             assert!(cache.is_dir(), "the child armed the marker");
             let next = CrashMarker::new(&cache, &exe).unwrap();
             assert_eq!(next.path.exists(), code != 0);
-            assert_eq!(next.take_previous(), code != 0);
+            assert_eq!(next.take_previous().crashed(), code != 0);
         }
     }
 
@@ -1027,7 +1061,7 @@ mod tests {
             assert!(cache.is_dir(), "{case}: the child armed the marker");
             let next = CrashMarker::new(&cache, &exe).unwrap();
             assert_eq!(next.path.exists(), left, "{case}: marker left behind");
-            assert_eq!(next.take_previous(), left, "{case}: next start is Safe Mode");
+            assert_eq!(next.take_previous().crashed(), left, "{case}: next start is Safe Mode");
         }
     }
 
@@ -1041,9 +1075,31 @@ mod tests {
         drop(running);
 
         let next = CrashMarker::new(dir.path(), &exe).expect("a marker");
-        assert!(next.take_previous(), "the next start is Safe Mode");
+        assert!(next.take_previous().crashed(), "the next start is Safe Mode");
         assert!(!next.path.exists(), "the marker is consumed");
-        assert!(!next.take_previous(), "only one start is forced");
+        assert!(!next.take_previous().crashed(), "only one start is forced");
+    }
+
+    #[test]
+    fn a_crash_of_the_start_after_a_crash_is_told_from_the_first() {
+        let dir = Scratch::new("again");
+        let exe = write_exe(dir.path(), b"build 1");
+        // Each start as `main` makes it; none of them ends cleanly until `clear`.
+        let start = || {
+            let marker = CrashMarker::new(dir.path(), &exe).expect("a marker");
+            let last = marker.take_previous();
+            let marker = marker.after(last.crashed());
+            marker.arm();
+            (last, marker)
+        };
+        assert_eq!(start().0, LastRun::Ended);
+        assert_eq!(start().0, LastRun::Crashed);
+        assert_eq!(start().0, LastRun::CrashedAgain);
+        let (last, marker) = start();
+        assert_eq!(last, LastRun::CrashedAgain);
+        marker.clear();
+        assert_eq!(start().0, LastRun::Ended, "a clean end starts the count anew");
+        assert_eq!(start().0, LastRun::Crashed);
     }
 
     #[test]
@@ -1071,7 +1127,7 @@ mod tests {
         // The relaunch (or any next start) reads no marker: it starts plain.
         let relaunched = CrashMarker::new(&cache, &exe).expect("a marker");
         assert!(
-            !relaunched.take_previous(),
+            !relaunched.take_previous().crashed(),
             "a normal close does not ask for Safe Mode"
         );
     }
@@ -1086,7 +1142,7 @@ mod tests {
         // A new build: same path, other size (and usually other time).
         std::fs::write(&exe, b"new build with a different size").expect("the updated executable");
         let updated = CrashMarker::new(dir.path(), &exe).expect("a marker");
-        assert!(!updated.take_previous(), "an older build's marker is stale");
+        assert!(!updated.take_previous().crashed(), "an older build's marker is stale");
         assert!(!updated.path.exists(), "the stale marker is cleared");
 
         // A marker for another executable at the same cache path is stale too.
@@ -1096,7 +1152,7 @@ mod tests {
         other_marker.arm();
         let current = CrashMarker::new(dir.path(), &exe).expect("a marker");
         assert!(
-            !current.take_previous(),
+            !current.take_previous().crashed(),
             "another executable's marker is stale"
         );
         assert!(!current.path.exists(), "the stale marker is cleared");
@@ -1117,7 +1173,7 @@ mod tests {
             "not a marker at all\n",
         ] {
             std::fs::write(&marker.path, text).expect("the test marker");
-            assert!(!marker.take_previous(), "treated as absent: {text:?}");
+            assert!(!marker.take_previous().crashed(), "treated as absent: {text:?}");
             assert!(!marker.path.exists(), "cleared: {text:?}");
         }
     }
@@ -1129,10 +1185,10 @@ mod tests {
         let marker = CrashMarker::new(dir.path(), &exe).expect("a marker");
         marker.arm();
         let first = std::fs::read_to_string(&marker.path).expect("the marker");
-        assert_eq!(parse_marker(&first), Some(marker.exe.clone()), "{first}");
+        assert_eq!(parse_marker(&first), Some((marker.exe.clone(), false)), "{first}");
         marker.arm();
         let second = std::fs::read_to_string(&marker.path).expect("the marker");
-        assert_eq!(parse_marker(&second), Some(marker.exe.clone()), "{second}");
+        assert_eq!(parse_marker(&second), Some((marker.exe.clone(), false)), "{second}");
         let temporary: Vec<_> = std::fs::read_dir(dir.path())
             .expect("the test folder")
             .flatten()
@@ -1150,7 +1206,7 @@ mod tests {
         std::fs::write(&partial, "larp-safe-mode-marker=1\npath=half").expect("the partial file");
         marker.clear();
         assert!(
-            !marker.take_previous(),
+            !marker.take_previous().crashed(),
             "a partial temporary file is never read as the marker"
         );
     }
@@ -1165,6 +1221,7 @@ mod tests {
                 size: 1,
                 modified: None,
             },
+            after_crash: false,
         };
         marker.arm();
         assert!(!dir.exists(), "the marker policy refused the source tree");

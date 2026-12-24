@@ -6807,6 +6807,43 @@ fn parse_host_float_bits(value: Option<&std::ffi::OsStr>) -> Option<u32> {
         .map(|mask| if mask == 1 { HOST_FLOAT_ON } else { u32::from(mask) })
 }
 
+/// What a value of `LARP_HOST_FLOAT` asks for ([`parse_host_float_bits`]).
+#[derive(Clone, Copy)]
+struct HostFloatAsked {
+    mask: Option<u32>,
+    /// `nvidia:` in front: another vendor's card keeps its default. For a mask that is chosen
+    /// before the card is known.
+    nvidia_only: bool,
+}
+
+impl HostFloatAsked {
+    fn read(value: Option<&std::ffi::OsStr>) -> Self {
+        const NVIDIA: &str = "nvidia:";
+        let mask = value.and_then(|v| v.to_str()).map(larp_core::switch::unquoted).and_then(|v| {
+            v.get(..NVIDIA.len()).filter(|p| p.eq_ignore_ascii_case(NVIDIA)).map(|_| &v[NVIDIA.len()..])
+        });
+        Self {
+            mask: parse_host_float_bits(mask.map(std::ffi::OsStr::new).or(value)),
+            nvidia_only: mask.is_some(),
+        }
+    }
+
+    fn on(self, is_nvidia: bool) -> u32 {
+        resolve_host_float_bits(self.mask.filter(|_| is_nvidia || !self.nvidia_only), is_nvidia)
+    }
+
+    /// Whether the player asked for forms that are experimental on this card: the ones beside
+    /// the vendor's default. A mask with `nvidia:` in front counts only where it acts.
+    fn experimental(self, is_nvidia: bool) -> bool {
+        self.on(is_nvidia) & !resolve_host_float_bits(None, is_nvidia) != 0
+    }
+}
+
+/// [`host_float_bits`] of a value of `LARP_HOST_FLOAT` on an NVIDIA card or on another vendor's.
+pub fn host_float_bits_of(value: Option<&std::ffi::OsStr>, is_nvidia: bool) -> u32 {
+    HostFloatAsked::read(value).on(is_nvidia)
+}
+
 /// The mask in force: the one `asked` for on every host, else the vendor's default.
 pub(crate) fn resolve_host_float_bits(asked: Option<u32>, is_nvidia: bool) -> u32 {
     asked.unwrap_or(if is_nvidia { HOST_FLOAT_ON } else { 0 })
@@ -7034,17 +7071,26 @@ pub fn user_words_cap(stage: HwStage) -> u32 {
 /// trig and reciprocal, bit 5: allow host half NaN payloads, bit 6: relax runtime IEEE MED3,
 /// half overflow and rounding, bit 7: DXIL fast math). Defaults to `7` (`0b111`) on NVIDIA and `0` elsewhere
 /// ([`resolve_host_float_bits`]); a valid `LARP_HOST_FLOAT` acts on every host: `0` (off), `2..=255`,
-/// or `1` and `on` for `7`.
+/// or `1` and `on` for `7`; with `nvidia:` in front it acts on NVIDIA's only.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
         return bits;
     }
-    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        parse_host_float_bits(std::env::var_os("LARP_HOST_FLOAT").as_deref())
-    });
-    resolve_host_float_bits(asked, host_nvidia())
+    host_float_asked().on(host_nvidia())
+}
+
+fn host_float_asked() -> HostFloatAsked {
+    static ASKED: std::sync::OnceLock<HostFloatAsked> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| HostFloatAsked::read(std::env::var_os("LARP_HOST_FLOAT").as_deref()))
+}
+
+/// Where the player's `LARP_HOST_FLOAT` turns on forms that are experimental on this card: the
+/// mask that has only the forms in general use there. A mask with `nvidia:` in front counts only
+/// on an NVIDIA card.
+pub fn host_float_experimental() -> Option<u32> {
+    let nvidia = host_nvidia();
+    host_float_asked().experimental(nvidia).then(|| resolve_host_float_bits(None, nvidia))
 }
 
 #[cfg(test)]
@@ -25893,9 +25939,7 @@ pub(in crate::emit) mod int_image_load_tests {
 
     #[test]
     fn host_float_switch_acts_on_every_vendor_only_when_valid() {
-        let resolve = |raw: Option<&str>, nvidia| {
-            super::resolve_host_float_bits(super::parse_host_float_bits(raw.map(std::ffi::OsStr::new)), nvidia)
-        };
+        let resolve = |raw: Option<&str>, nvidia| super::host_float_bits_of(raw.map(std::ffi::OsStr::new), nvidia);
         for (raw, expected) in [
             ("0", 0), ("1", 7), ("01", 7), ("\"1\"", 7), ("on", 7), ("7", 7), ("8", 8), ("15", 15),
             ("128", 128), ("136", 136), ("255", 255), ("off", 0), (" false ", 0), ("NO", 0),
@@ -25907,6 +25951,36 @@ pub(in crate::emit) mod int_image_load_tests {
         for raw in [None, Some(""), Some("256"), Some("999"), Some("4294967295"), Some("-1"), Some("abc")] {
             assert_eq!(resolve(raw, true), 7, "NVIDIA, {raw:?}");
             assert_eq!(resolve(raw, false), 0, "another vendor, {raw:?}");
+        }
+        // For NVIDIA cards alone: another vendor's keeps its default, as with no value.
+        for (raw, expected) in [
+            ("nvidia:255", 255), (" NVIDIA:255 ", 255), ("\"nvidia:255\"", 255), ("nvidia: 15", 15),
+            ("nvidia:on", 7), ("nvidia:0", 0), ("nvidia:", 7), ("nvidia:256", 7), ("nvidia:abc", 7),
+        ] {
+            assert_eq!(resolve(Some(raw), true), expected, "NVIDIA, {raw:?}");
+            assert_eq!(resolve(Some(raw), false), 0, "another vendor, {raw:?}");
+        }
+        for raw in ["amd:255", "nvidia255", "nvidia"] {
+            assert_eq!((resolve(Some(raw), true), resolve(Some(raw), false)), (7, 0), "{raw:?}");
+        }
+    }
+
+    /// The start warns where the player's mask turns on experimental forms, with `nvidia:` in
+    /// front on an NVIDIA card only.
+    #[test]
+    fn a_float_mask_with_experimental_forms_is_warned_of_where_it_acts() {
+        let warns = |raw: Option<&str>| {
+            let asked = super::HostFloatAsked::read(raw.map(std::ffi::OsStr::new));
+            (asked.experimental(true), asked.experimental(false))
+        };
+        for (raw, expected) in [
+            (None, (false, false)), (Some("nvidia:255"), (true, false)), (Some("0"), (false, false)),
+            (Some("nvidia:7"), (false, false)), (Some("nvidia:0"), (false, false)),
+            (Some("nvidia:256"), (false, false)), (Some("NVIDIA:15"), (true, false)),
+            (Some("7"), (false, true)), (Some("on"), (false, true)), (Some("15"), (true, true)),
+            (Some("255"), (true, true)), (Some("256"), (false, false)),
+        ] {
+            assert_eq!(warns(raw), expected, "(NVIDIA, another vendor), {raw:?}");
         }
     }
 
