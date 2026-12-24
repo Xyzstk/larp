@@ -1742,6 +1742,20 @@ struct MeshAllocPlan {
     early_return_empty: bool,
 }
 
+/// `LARP_LOOP_EXIT`: a loop whose limit its own exit branch takes ([`Lower::folded_latch`]),
+/// and what it does with the flag of a stopped lane ([`Lower::stuck`]). A loop with no loop
+/// around it or in it does neither: it starts once, so its limit already bounds it.
+#[derive(Clone, Copy)]
+struct FoldedLoop {
+    header: usize,
+    latch: usize,
+    /// It leaves where the flag is set: a loop in it may set it, or a loop around it that is
+    /// not folded runs it again and does not leave by the flag.
+    reads: bool,
+    /// It sets the flag at its limit: a loop is around it.
+    marks: bool,
+}
+
 struct Lower<'a> {
     fast_buf_addr: bool,
     s: Shader,
@@ -1989,11 +2003,15 @@ struct Lower<'a> {
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
     /// `LARP_LOOP_EXIT`: the thread's own variable (i32, 0 at the start) that says a folded
-    /// loop stopped it at the iteration limit. From then on every folded loop leaves at its
-    /// next latch, so the work after a limit stays bounded: a stuck inner loop no longer
-    /// starts over, to its limit again, on each pass of the loop around it (limit x limit per
-    /// lane, which is a likely cause of a GPU hang seen with the switch on).
+    /// loop with a loop around it stopped it at the iteration limit. The folded loops around
+    /// then leave at their next latch, so a stuck inner loop no longer starts over, to its
+    /// limit again, on each pass of the loop around it (limit x limit per lane, which is a
+    /// likely cause of a GPU hang seen with the switch on). Only loops in a nest name it
+    /// ([`FoldedLoop`]): it costs instructions on each pass.
     stuck: Option<V>,
+    /// `LARP_LOOP_EXIT`: the folded loops by the IR block whose branch leads to the latch,
+    /// once the first of them is lowered ([`Self::folded_loop`]).
+    folded: Option<HashMap<usize, FoldedLoop>>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -7893,6 +7911,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             latch_next: HashMap::new(),
             stuck: None,
+            folded: None,
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -22143,30 +22162,37 @@ impl<'a> Lower<'a> {
                 // AMD driver.)
                 // (`LARP_LOOP_EXIT`: a latch of its own behind this branch is counted here,
                 // and the limit leaves through the branch's other side, the loop's exit)
-                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
+                let folded = self.folded_loop(b);
+                let cond = if let Some(l) = folded.filter(|l| l.latch == taken) {
                     // (`cond` stays in the loop)
+                    let h = l.header;
                     let (over, next) = self.count_ahead(h, pred::IUGE);
                     let no = self.s.m.bool(false);
                     if super::loop_report() {
                         let stop = self.s.m.select(self.cur, cond, over, no);
                         self.report_limit(h, stop);
                     }
-                    let halt = self.halt_folded(over);
-                    let stopped = self.s.m.select(self.cur, cond, halt, no);
-                    self.mark_stuck(stopped);
+                    let halt = if l.reads { self.halt_folded(over) } else { over };
+                    if l.marks {
+                        let stopped = self.s.m.select(self.cur, cond, halt, no);
+                        self.mark_stuck(stopped);
+                    }
                     self.latch_next.insert(taken, next);
                     self.s.m.select(self.cur, halt, no, cond)
-                } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
+                } else if let Some(l) = folded {
                     // (`cond` leaves the loop)
+                    let h = l.header;
                     let (over, next) = self.count_ahead(h, pred::IUGE);
                     let no = self.s.m.bool(false);
                     if super::loop_report() {
                         let stopped = self.s.m.select(self.cur, cond, no, over);
                         self.report_limit(h, stopped);
                     }
-                    let halt = self.halt_folded(over);
-                    let stopped = self.s.m.select(self.cur, cond, no, halt);
-                    self.mark_stuck(stopped);
+                    let halt = if l.reads { self.halt_folded(over) } else { over };
+                    if l.marks {
+                        let stopped = self.s.m.select(self.cur, cond, no, halt);
+                        self.mark_stuck(stopped);
+                    }
                     self.latch_next.insert(not_taken, next);
                     self.s.m.bin(self.cur, Bin::Or, cond, halt)
                 } else if back(self, taken) {
@@ -22248,13 +22274,14 @@ impl<'a> Lower<'a> {
     /// program ([`Self::abort_block`]). That second exit (a return inside each loop) is what
     /// made AMD's compiler keep the values of the whole program live through its loops
     /// (CS_Gather_Classified_19 256 VGPRs and spills -> 144). Ported from cool_fox 6becc5fc2.
-    /// A lane that meets the limit goes on, so it marks itself stuck ([`Self::stuck`]) and
-    /// every folded loop then leaves at once. (Measured with RGA for gfx1100 when the flag
-    /// was added, with the flag: returning on the exit edge instead, or not folding nested
+    /// A lane that meets the limit goes on, so in a nest it marks itself stuck
+    /// ([`Self::stuck`]) and the folded loops around leave at their next latch. (Measured with
+    /// RGA for gfx1100 when the flag was added, on every folded loop then: returning on the
+    /// exit edge instead, or not folding nested
     /// loops, brings the VGPRs back: CS_Gather_Classified_3 213 -> 144 with the fold, 239 with
     /// that return, and nested loops hold nearly all of the gain. Over 33 compute shaders the
     /// flag itself moved the mean from 123.9 to 123.8 VGPRs.)
-    fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
+    fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<(usize, HashSet<usize>)> {
         // (Not where the other side is itself a back edge, "continue" of an outer loop: that
         // edge must keep its own count, `count_iteration`, which the fold would skip.)
         if !super::loop_exit() || latch == from || self.rpo[other] <= self.rpo[from] {
@@ -22264,22 +22291,93 @@ impl<'a> Lower<'a> {
         if !self.counters.contains_key(&h) || self.rpo[h] > self.rpo[latch] || h == latch {
             return None;
         }
-        let preds = |n: usize| self.x.p.blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some());
-        if preds(latch).any(|q| q != from) {
+        if self.reachable_preds(latch).any(|q| q != from) {
             return None;
         }
-        // the natural loop of the back edge latch -> h
-        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
+        let inside = self.natural_loop(h, latch);
+        (!inside.contains(&other)).then_some((h, inside))
+    }
+
+    fn reachable_preds(&self, n: usize) -> impl Iterator<Item = usize> + '_ {
+        self.x.p.blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some())
+    }
+
+    /// The natural loop of the back edge `latch` -> `header`.
+    fn natural_loop(&self, header: usize, latch: usize) -> HashSet<usize> {
+        let mut inside: HashSet<usize> = [header, latch].into_iter().collect();
+        // A self-edge's natural loop is the header alone. Walking its predecessors
+        // would pull entry blocks and earlier, unrelated loops into this region.
+        if header == latch {
+            return inside;
+        }
         let mut work = vec![latch];
-        // (`h` starts inside, so the walk never goes past it)
+        // (the header starts inside, so the walk never goes past it)
         while let Some(n) = work.pop() {
-            for q in preds(n) {
+            for q in self.reachable_preds(n) {
                 if inside.insert(q) {
                     work.push(q);
                 }
             }
         }
-        (!inside.contains(&other)).then_some(h)
+        inside
+    }
+
+    /// The folded loop ([`Self::folded_latch`]) whose latch IR block `from` branches to.
+    fn folded_loop(&mut self, from: usize) -> Option<FoldedLoop> {
+        if !super::loop_exit() {
+            return None;
+        }
+        if self.folded.is_none() {
+            self.folded = Some(self.folded_loops());
+        }
+        self.folded.as_ref().and_then(|f| f.get(&from).copied())
+    }
+
+    /// Every folded loop of the program, by the block that branches to its latch, with what
+    /// each does with the stuck flag ([`FoldedLoop`]).
+    fn folded_loops(&self) -> HashMap<usize, FoldedLoop> {
+        let mut found = Vec::new();
+        for (b, exit) in self.x.st.exits.iter().enumerate() {
+            let LaneExit::Branch { taken, not_taken, .. } = *exit else { continue };
+            if self.block[b].is_none() {
+                continue;
+            }
+            // (at most one side is the latch: the other lies outside the loop)
+            let fold = [(taken, not_taken), (not_taken, taken)]
+                .into_iter()
+                .find_map(|(latch, other)| Some((latch, self.folded_latch(b, latch, other)?)));
+            if let Some((latch, (header, inside))) = fold {
+                found.push((b, latch, header, inside));
+            }
+        }
+        if found.is_empty() {
+            return HashMap::new();
+        }
+        // The loops that are not folded cannot leave by the flag.
+        let mut unfolded = Vec::new();
+        for (h, block) in self.x.p.blocks.iter().enumerate() {
+            for &q in &block.preds {
+                let back = self.block[h].is_some() && self.block[q].is_some() && self.rpo[h] <= self.rpo[q];
+                if back && !found.iter().any(|(_, latch, header, _)| (*latch, *header) == (q, h)) {
+                    unfolded.push(self.natural_loop(h, q));
+                }
+            }
+        }
+        found
+            .iter()
+            .map(|(b, latch, header, inside)| {
+                let holds_folded = found.iter().any(|(o, ..)| o != b && inside.contains(o));
+                let in_folded = found.iter().any(|(o, _, _, around)| o != b && around.contains(b));
+                let in_unfolded = unfolded.iter().any(|around| around.contains(b));
+                let l = FoldedLoop {
+                    header: *header,
+                    latch: *latch,
+                    reads: holds_folded || in_unfolded,
+                    marks: in_folded || in_unfolded,
+                };
+                (*b, l)
+            })
+            .collect()
     }
 
     /// `LARP_LOOP_EXIT`: whether a folded loop ([`Self::folded_latch`]) leaves now, in the

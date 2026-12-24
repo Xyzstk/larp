@@ -253,10 +253,10 @@ fn windows_switch_for(name: &str, value: Option<&std::ffi::OsStr>, on_wine: bool
 /// already does, instead of returning from the program at the latch. That return inside each
 /// loop made AMD's compiler keep the values of the whole program live through its loops
 /// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
-/// then goes on after the loop (a pixel lane is no longer discarded there), and from then on
-/// every such loop it runs leaves at its next latch: otherwise a stuck inner loop starts over
-/// on each pass of the loop around it and runs to its limit again (the limits multiply, a
-/// likely cause of a GPU hang seen with the switch on). Off unless an on word (`1`)
+/// then goes on after the loop (a pixel lane is no longer discarded there). Stopped in a loop
+/// inside another, it leaves each such loop around at its next latch: otherwise the inner loop
+/// starts over on each pass of the outer one and runs to its limit again (the limits multiply,
+/// a likely cause of a GPU hang seen with the switch on). Off unless an on word (`1`)
 /// ([`WINDOWS_AMD_DEFAULTS`]: it was made for AMD's Windows driver). Part of the
 /// translation: the shader cache keys on it
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.

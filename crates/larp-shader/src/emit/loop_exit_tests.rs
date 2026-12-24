@@ -1,18 +1,21 @@
 //! `LARP_LOOP_EXIT`'s stuck flag (`lower.rs` `stuck_flag`, an internal i32 global in DXIL
-//! address space 0, HLSL's `static`) is each invocation's own: a synthetic console compute
-//! program in which only some lanes meet the iteration limit is translated, validated and run
-//! on the host GPU and on WARP, and every lane reports what its loops did.
+//! address space 0, HLSL's `static`) is each invocation's own, and only loops in a nest use it:
+//! two synthetic console compute programs in which only some lanes meet the iteration limit are
+//! translated, validated and run on the host GPU and on WARP, and every lane reports what its
+//! loops did.
 //!
-//! The program (wave32, 64 threads a group, several groups):
+//! [`nested_program`] has a loop in a loop: a lane stopped in the inner one leaves the outer one
+//! too. Were the flag shared by the lanes of a wave, a group or the dispatch, lanes that never
+//! met the limit would leave it as well.
+//!
+//! [`program`] has two loops one after the other (wave32, 64 threads a group, several groups):
 //!
 //! - loop A: lanes with `(tid & 3) | group == 0` (every fourth lane of group 0) never leave
-//!   by their own test, so they meet the compute limit (4,096) and set the flag; every other
-//!   lane leaves after one iteration;
-//! - loop B: every lane would run 8 iterations; a lane whose flag is set leaves at the first
-//!   latch, after 1.
+//!   by their own test, so they meet the compute limit (4,096); every other lane leaves after
+//!   one iteration;
+//! - loop B: every lane runs 8 iterations, the stopped ones too.
 //!
-//! Each lane stores `A << 16 | B`. Were the flag shared by the lanes of a wave, a group or
-//! the dispatch, lanes that never met the limit would read it set and leave loop B after 1.
+//! Each lane stores `A << 16 | B`.
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -114,6 +117,13 @@ fn program() -> Vec<u32> {
 /// 8 passes; on each, loop I runs once, or never leaves by its own test on the lanes of
 /// [`program`]'s loop A. Each lane stores `I << 8 | O`, I counted over all of O's passes.
 fn nested_program() -> Vec<u32> {
+    nested_program_with(false)
+}
+
+/// [`nested_program`]; with `unfolded` a second branch leads to loop O's latch (never taken: the
+/// mask is not empty there), so loop O's limit cannot leave through its exit branch and only
+/// loop I is folded.
+fn nested_program_with(unfolded: bool) -> Vec<u32> {
     let mut w = vec![
         s_mov_b32(21, 5), // s21 = group id
         s_mov_b32(5, inline(0)),
@@ -137,10 +147,15 @@ fn nested_program() -> Vec<u32> {
         sopp(S_BRANCH, -5),       // I latch -> I header
         // I exit
         s_mov_b32(EXEC_LO, 22),
+    ]);
+    if unfolded {
+        w.push(sopp(S_CBRANCH_EXECZ, 3)); // -> O latch
+    }
+    w.extend([
         vopc(V_CMP_GT_U32, inline(8), V + 6), // stay while 8 > v6
         s_and_b32(EXEC_LO, EXEC_LO, VCC_LO),
         sopp(S_CBRANCH_EXECZ, 1), // -> O exit
-        sopp(S_BRANCH, -12),      // O latch -> O header
+        sopp(S_BRANCH, if unfolded { -13 } else { -12 }), // O latch -> O header
         // O exit
         s_mov_b32(EXEC_LO, 20),
         vop2(V_LSHLREV_B32, 4, inline(8), V + 1), // v4 = I << 8
@@ -397,11 +412,11 @@ fn dispatch(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
     }
 }
 
-/// `cargo test -p larp-shader --lib loop_exit_flag -- --ignored --nocapture` (the test turns
+/// `cargo test -p larp-shader --lib a_lane_stopped -- --ignored --nocapture` (the test turns
 /// `LARP_LOOP_EXIT` on for itself).
 #[test]
 #[ignore = "runs on the host GPU and WARP"]
-fn loop_exit_flag_is_each_invocations_own() {
+fn a_lane_stopped_in_one_loop_runs_the_next_loop_whole() {
     let _switch = LoopExit::on();
     if larp_core::agility::tests_lack_shader_model_6_6() {
         eprintln!("SM 6.6 runtime unavailable; skipped");
@@ -434,9 +449,9 @@ fn loop_exit_flag_is_each_invocations_own() {
             let (tid, group) = (i as u32 % THREADS, i as u32 / THREADS);
             let (a, b) = (w >> 16, w & 0xFFFF);
             if tid & 3 == 0 && group == 0 {
-                // stopped by the limit in loop A, so loop B leaves at its first latch
+                // stopped by the limit in loop A; loop B, which is not around it, runs as ever
                 assert!(
-                    a >= 4095 && b == 1,
+                    a >= 4095 && b == 8,
                     "{label}: group {group} lane {tid}: A {a} B {b}"
                 );
                 stuck += 1;
@@ -467,7 +482,7 @@ fn loop_exit_flag_is_each_invocations_own() {
             .unwrap_or_default()
         };
         eprintln!(
-            "{label} ({adapter}): {stuck} lanes met the limit (A {}, B 1), {free} did not (A 1, B 8); first words {:08x?}",
+            "{label} ({adapter}): {stuck} lanes met the limit (A {}, B 8), {free} did not (A 1, B 8); first words {:08x?}",
             got[0] >> 16,
             &got[..8]
         );
@@ -486,12 +501,30 @@ fn loop_exit_flag_is_each_invocations_own() {
 #[test]
 #[ignore = "runs on the host GPU and WARP"]
 fn a_stuck_inner_loop_leaves_the_loop_around_it() {
+    // one run of I to its limit, then O leaves at its first latch
+    run_nested(nested_program(), 4095..=4097, 1);
+}
+
+/// Around an inner loop that a lane was stopped in, a loop that is not folded runs all its
+/// passes, as it does not leave by the flag; the inner loop then leaves at its first latch on each
+/// further pass, so its limit does not multiply here either. Run as the test above.
+#[test]
+#[ignore = "runs on the host GPU and WARP"]
+fn a_stuck_inner_loop_does_not_run_to_its_limit_again_in_an_unfolded_loop() {
+    // one run of I to its limit, then one pass of I on each of O's seven others
+    run_nested(nested_program_with(true), 4102..=4104, 8);
+}
+
+/// Runs `words` ([`nested_program_with`]) on the host GPU and WARP: the lanes that never leave
+/// loop I by their own test must count `inner_of_stuck` passes of it and `outer_of_stuck` of loop
+/// O, all others 8 and 8.
+fn run_nested(words: Vec<u32>, inner_of_stuck: std::ops::RangeInclusive<u32>, outer_of_stuck: u32) {
     let _switch = LoopExit::on();
     if larp_core::agility::tests_lack_shader_model_6_6() {
         eprintln!("SM 6.6 runtime unavailable; skipped");
         return;
     }
-    let shader = translate_words(nested_program());
+    let shader = translate_words(words);
     // Validated where dxil.dll is, as the other GPU tests are.
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -512,10 +545,9 @@ fn a_stuck_inner_loop_leaves_the_loop_around_it() {
             let (tid, group) = (i as u32 % THREADS, i as u32 / THREADS);
             let (inner, outer) = (w >> 8, w & 0xFF);
             if tid & 3 == 0 && group == 0 {
-                // one run of I to its limit, then O leaves at its first latch
                 assert!(
-                    (4095..=4097).contains(&inner) && outer == 1,
-                    "{label}: group {group} lane {tid}: I {inner} O {outer}, want I ~4096 O 1"
+                    inner_of_stuck.contains(&inner) && outer == outer_of_stuck,
+                    "{label}: group {group} lane {tid}: I {inner} O {outer}, want I {inner_of_stuck:?} O {outer_of_stuck}"
                 );
             } else {
                 assert!(
@@ -529,7 +561,6 @@ fn a_stuck_inner_loop_leaves_the_loop_around_it() {
     }
     if ran == 0 {
         eprintln!("no SM 6.6 hardware or WARP device; skipped");
-        return;
     }
 }
 
@@ -555,9 +586,9 @@ impl Drop for LoopExit {
 
 /// The lowering of [`nested_program`], with no GPU (CI runs it). With `LARP_LOOP_EXIT` on,
 /// loop I's and loop O's latch branches are both folded and share one thread-private flag:
-/// each loads it to leave (`halt_folded`), and loads and stores it to set it (`mark_stuck`).
-/// So loop O's exit depends on the flag loop I sets, and its limit no longer multiplies
-/// loop I's. With the switch off there is no flag. Validated where dxil.dll is.
+/// loop I loads and stores it to set it (`mark_stuck`), loop O loads it to leave
+/// (`halt_folded`). So loop O's exit depends on the flag loop I sets, and its limit no longer
+/// multiplies loop I's. With the switch off there is no flag. Validated where dxil.dll is.
 #[test]
 fn nested_folded_loops_share_one_stuck_flag_only_with_the_switch_on() {
     let on = {
@@ -568,7 +599,7 @@ fn nested_folded_loops_share_one_stuck_flag_only_with_the_switch_on() {
         let _switch = LoopExit::set(false);
         lower_words(nested_program())
     };
-    assert_eq!(on.private_globals, [(4, 2)], "one flag: two folded branches, each 2 loads and 1 store");
+    assert_eq!(on.private_globals, [(2, 1)], "one flag: loop I loads and stores it, loop O loads it");
     assert!(off.private_globals.is_empty(), "{:?}", off.private_globals);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         for dxil in [&on.dxil, &off.dxil] {
@@ -576,4 +607,43 @@ fn nested_folded_loops_share_one_stuck_flag_only_with_the_switch_on() {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
     }
+}
+
+/// Loops one after the other ([`program`]) take no flag: a lane starts each once, so their
+/// limits add up and never multiply, and the flag would cost instructions on every pass of
+/// every loop.
+#[test]
+fn loops_in_no_nest_take_no_stuck_flag() {
+    let _switch = LoopExit::on();
+    let on = lower_words(program());
+    assert!(on.private_globals.is_empty(), "{:?}", on.private_globals);
+}
+
+/// A distinct one-block loop *after* A and B cannot make A and B nested. The unfolded
+/// self-edge's own header has a predecessor in B's exit, but that predecessor is outside it.
+#[test]
+fn a_later_self_edge_does_not_make_previous_loops_read_the_stuck_flag() {
+    let mut words = program();
+    let end = words.pop().unwrap();
+    words.push(sopp(S_CBRANCH_EXECZ, -1));
+    words.push(end);
+
+    let native = native_program(words.clone());
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    assert!(st.exits.iter().enumerate().any(|(i, e)| matches!(
+        e, structure::LaneExit::Branch { taken, not_taken, .. } if *taken == i || *not_taken == i
+    )));
+    let _switch = LoopExit::on();
+    let on = lower_words(words);
+    assert!(on.private_globals.is_empty(), "{:?}", on.private_globals);
+}
+
+/// Inside a loop that is not folded, a folded loop both sets the flag and leaves by it: nothing
+/// else would keep its limit from running again on each pass around it.
+#[test]
+fn a_folded_loop_in_an_unfolded_one_sets_and_reads_the_flag() {
+    let _switch = LoopExit::on();
+    let on = lower_words(nested_program_with(true));
+    assert_eq!(on.private_globals, [(2, 1)], "loop I loads it to leave, and loads and stores it to set it");
 }
