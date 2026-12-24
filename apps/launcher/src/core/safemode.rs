@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! LARP's safe mode as the player meets it. When a run did not end cleanly LARP starts
-//! the next one with mods, frame generation and full screen off, for that run only,
-//! and says so only in its log. The launcher reads it there and tells the player.
+//! LARP's safe mode as the player meets it. When a run did not end cleanly LARP asks at
+//! the next start whether to have mods, frame generation and full screen off, for that
+//! run only, and says in its log what came of it. The launcher reads it there and tells
+//! the player.
 //!
 //! LARP knows an unclean end by a marker file in its cache folder, written at each
 //! start and removed at a clean end. STOP in the launcher ends the game at once, so it

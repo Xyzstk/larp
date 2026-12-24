@@ -38,9 +38,10 @@ rem Safe Mode suppresses larp's mod loader and MFG Unlocker loader, not
 rem every third-party DLL Windows can load: a winmm.dll proxy beside
 rem larp.exe can still be loaded by NVIDIA's API even with the mod loader
 rem off. Remove that file if it is the suspect.
-rem larp also writes a crash marker before it starts the title; a forced
-rem termination makes the next start of the same executable try Safe Mode
-rem once. An updated executable clears the stale marker.
+rem larp also writes a crash marker before it starts the title; after a
+rem forced termination the next start of the same executable asks whether to
+rem start normally or in Safe Mode, unless Safe Mode is asked for as below.
+rem An updated executable clears the stale marker.
 echo Starting Larp normally first. If it exits with an error, it is started
 echo once more in Safe Mode (no mods, no MFG Unlocker, no frame generation,
 echo windowed, a separate pipeline cache, conservative budgets).

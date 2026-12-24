@@ -66,7 +66,7 @@ The launcher and the F10 menu write the same line, so a choice made in the launc
 
 ### Safe mode after a crash
 
-When a run did not end cleanly, LARP starts the next one in safe mode: no mods, no frame generation (`LARP_FRAME_GENERATION=off`), and in a window, for that run only. The launcher shows a message when that happens, and F10 names safe mode as what fixes those rows. Your settings are not changed. **STOP** in the launcher does not count as a crash.
+When a run did not end cleanly, LARP asks at the next start: **Yes** starts normally, **No** starts in safe mode, which has no mods, no frame generation (`LARP_FRAME_GENERATION=off`) and a window, for that run only. The launcher shows a message when a run is in safe mode, and F10 names safe mode as what fixes those rows. Your settings are not changed. **STOP** in the launcher does not count as a crash.
 
 **Input preset** sets the same switches as the keyboard and gamepad launchers in `docs/launchers`.
 

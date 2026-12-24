@@ -651,32 +651,58 @@ fn main() -> Result<()> {
             // and a console given on the command line are kept; the plan
             // carries the values in effect either way.
             //
-            // The crash marker from an unclean previous run is read and
-            // consumed here, before the title: it forces Safe Mode once for
-            // this exact executable. A marker from another build, or a
-            // truncated/corrupt one, is cleared and does not.
+            // The crash marker from an unclean previous run is checked here,
+            // under a sidecar lock taken without waiting and held for this
+            // whole run. A matching marker asks the player before the title
+            // starts; the old marker remains until the choice is resolved. A
+            // marker from another build or a truncated/corrupt one does not
+            // prompt. If another live run holds the lock, this start skips
+            // recovery: no prompt, and no marker written or removed.
             let cache_dir = larp_core::Config::load()?.effective_cache_dir().to_path_buf();
             let marker = execute
                 .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
                 .flatten();
             let last_run = marker
                 .as_ref()
-                .map_or(safe_mode::LastRun::Ended, safe_mode::CrashMarker::take_previous);
+                .map_or(safe_mode::LastRun::Ended, safe_mode::CrashMarker::previous);
             let marker_asked = last_run.crashed();
             let (env_safe, env_strict) = safe_mode::from_env();
-            // `LARP_SAFE_MODE=0` refuses the automatic Safe Mode the marker
-            // asks for (#6366): a run killed under Proton leaves the marker,
-            // and nothing could refuse the start that follows. The marker is
-            // consumed either way, so a refused start clears it.
+            // `LARP_SAFE_MODE=0` refuses the automatic recovery prompt; explicit
+            // command-line and environment requests for Safe Mode still apply.
             let auto_refused = safe_mode::refuses_auto_from_env();
-            if marker_asked && auto_refused {
-                tracing::warn!(
-                    "safe mode: LARP_SAFE_MODE=0 refused the automatic Safe Mode request from the previous \
-                     crash marker; explicit safe-mode requests still apply"
-                );
+            let explicit_safe = safe || safe_strict || env_safe || env_strict;
+            // The choice is offered at most once, and only for an incident
+            // that neither of those has already decided. What became of it
+            // goes to the log, whether or not a dialog was shown.
+            let recovery = safe_mode::Recovery::decide(
+                marker_asked,
+                auto_refused,
+                explicit_safe,
+                safe_mode::prompt_recovery,
+            );
+            recovery.log();
+            let previous_crash = recovery.safe_mode();
+            // The performance options and this run's marker go by what the last
+            // run did, not by the answer: a normal start after a crash is a
+            // start after a crash all the same.
+            let last_run = last_run.counted(auto_refused);
+            let marker = marker.map(|marker| marker.after(last_run.crashed()));
+            // Keep the old marker while the choice is on screen. Once it is
+            // resolved, this run's marker replaces it in one step, still under
+            // the lock, so no other launch can write a record in between. It is
+            // armed before the mods load: a crash while loading them offers
+            // the choice (and Safe Mode, which loads none) on the next start.
+            //
+            // Armed only for an executing run; `run` returning (Ok or Err)
+            // is a clean exit, so the marker goes. A killed process leaves
+            // it for the next start. An orderly title close ends the process
+            // through `TerminateProcess`, which skips the cleanup after `run`
+            // returns, so the clear is also registered to run when the
+            // shutdown begins: a normal window close must not offer the
+            // recovery choice on the next launch.
+            if let Some(marker) = &marker {
+                marker.arm_for_run();
             }
-            let previous_crash = marker_asked && !auto_refused;
-            let marker = marker.map(|marker| marker.after(previous_crash));
             let safe_mode::Requests {
                 safe_requested,
                 strict_requested,
@@ -702,7 +728,6 @@ fn main() -> Result<()> {
             } else {
                 (console, stream_budget, card_budget)
             };
-            let last_run = if auto_refused { safe_mode::LastRun::Ended } else { last_run };
             fast_defaults::apply(fast_defaults::Part::of(last_run, safe_asked));
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
@@ -732,16 +757,6 @@ fn main() -> Result<()> {
             if let Some(host) = host {
                 advisor::check(read.as_ref(), own_exe.as_deref());
                 mods::load_all(host);
-            }
-            // Armed only for an executing run; `run` returning (Ok or Err)
-            // is a clean exit, so the marker goes. A killed process leaves
-            // it for the next start. An orderly title close ends the process
-            // through `TerminateProcess`, which skips the cleanup after `run`
-            // returns, so the clear is also registered to run when the
-            // shutdown begins: a normal window close must not force Safe
-            // Mode on the next launch.
-            if let Some(marker) = &marker {
-                marker.arm_for_run();
             }
             #[cfg(feature = "diagnostics")]
             larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(larp_tracy::flush));

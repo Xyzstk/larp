@@ -124,6 +124,8 @@ def runtime(args):
         if replacements.is_dir():
             env["LARP_SHADER_REPLACE"] = windows_path(replacements, runner)
 
+    # Nobody answers the question a start asks after a run that did not end cleanly.
+    env["LARP_SAFE_MODE"] = "0"
     state.mkdir(parents=True, exist_ok=True)
     if args.capture_dir:
         capture = external_path(args.capture_dir)

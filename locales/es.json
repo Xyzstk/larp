@@ -584,6 +584,8 @@
         "recommend.why.stream_default": "Left alone, larp sizes the stream budget for this card. A budget above its share fills the card and the frame rate collapses; one too low starves texture streaming.",
         "recommend.why.tex_1": "One level down takes about three quarters off the nearest textures' memory, so an 8 GB card does not fill over a long session.",
         "recommend.why.tex_2": "A card with 6 GB or less fills quickly: two levels down keeps the textures in its memory.",
+        "recovery.body": "La sesión anterior de LARP no se cerró correctamente. Puede que fallara o que se cerrara a la fuerza.\n\nSí: iniciar normalmente (recomendado).\nNo: iniciar en modo seguro (solo esta vez): sin mods, sin generación de fotogramas y en una ventana.\n\nCancelar, Esc o cerrar este cuadro: iniciar normalmente.",
+        "recovery.title": "LARP: inicio tras un cierre inesperado",
         "setting.alpha_transmission.about": "Calidad de la luz a través de superficies finas (hojas, tela).",
         "setting.alpha_transmission.label": "Luz a través de superficies finas",
         "setting.antilag2.about": "El controlador empieza cada fotograma lo más tarde que la tarjeta lo admite, así lo que hace el mando se ve antes. Se apaga solo mientras se generan fotogramas. Tarjetas AMD.",

@@ -580,6 +580,8 @@
     "recommend.why.stream_default": "Left alone, larp sizes the stream budget for this card. A budget above its share fills the card and the frame rate collapses; one too low starves texture streaming.",
     "recommend.why.tex_1": "One level down takes about three quarters off the nearest textures' memory, so an 8 GB card does not fill over a long session.",
     "recommend.why.tex_2": "A card with 6 GB or less fills quickly: two levels down keeps the textures in its memory.",
+    "recovery.body": "Предыдущий сеанс LARP завершился некорректно. Возможно, произошёл сбой или его закрыли принудительно.\n\nДа: обычный запуск (рекомендуется).\nНет: запуск в безопасном режиме (только на этот раз): без модов, без генерации кадров, в окне.\n\nОтмена, Esc или закрытие этого окна: обычный запуск.",
+    "recovery.title": "LARP: запуск после сбоя",
     "setting.alpha_transmission.about": "Качество прохождения света через тонкие поверхности (листва, ткань).",
     "setting.alpha_transmission.label": "Свет через листву/ткань",
     "setting.antilag2.about": "Драйвер запускает игровой такт каждого кадра как можно позже, когда видеокарта готова принять кадр, поэтому действия с геймпада видны быстрее. Видеокарты AMD. Отключается сам при генерации кадров.",

@@ -11,9 +11,12 @@
 //! or the title reads the environment, and prints the banner that also
 //! goes to `play.log`.
 
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Console;
 use crate::fgtools::{OptiScaler, Route};
@@ -58,7 +61,7 @@ pub struct Plan {
     pub left_alone: Vec<(&'static str, &'static str)>,
     /// The command line's choices, for the banner's "the command line's".
     pub given: Given,
-    /// Safe Mode is on because the previous run of this executable did not
+    /// Safe Mode was chosen after the previous run of this executable did not
     /// exit cleanly (the crash marker in the cache).
     pub from_previous_crash: bool,
     /// OptiScaler beside `larp.exe`, which Safe Mode cannot turn off
@@ -199,10 +202,9 @@ pub fn from_env() -> (bool, bool) {
 }
 
 /// Whether `LARP_SAFE_MODE` is an explicit off (`0`, `false`, `off` or
-/// `no`, in any case and with surrounding whitespace): the run refuses the
-/// automatic Safe Mode the crash marker asks for (#6366). Unset is not a
-/// refusal — an absent variable cannot mean "never" — and any other value
-/// leaves the marker's automatic run as it was.
+/// `no`, in any case and with surrounding whitespace): the next start skips
+/// the recovery prompt for the previous-run marker (#6366). Unset does not
+/// skip it, and explicit Safe Mode requests still apply.
 pub fn refuses_auto(safe: Option<&str>) -> bool {
     safe.is_some_and(|v| {
         matches!(
@@ -215,6 +217,239 @@ pub fn refuses_auto(safe: Option<&str>) -> bool {
 /// [`refuses_auto`] from the process' environment.
 pub fn refuses_auto_from_env() -> bool {
     refuses_auto(std::env::var("LARP_SAFE_MODE").ok().as_deref())
+}
+
+/// The player's choice after an unclean previous exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryChoice {
+    /// Continue with the user's normal settings.
+    Normal,
+    /// Apply the existing crash-recovery overrides for this launch.
+    SafeMode,
+}
+
+/// What became of the recovery prompt on one start. A native non-Windows
+/// build has no dialog, so it never makes the answers.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryPrompt {
+    /// No visible interactive window station (a service, a detached or
+    /// headless session, a native non-Windows build): nothing was shown.
+    NotInteractive,
+    /// The dialog could not be shown.
+    NotShown,
+    /// The dialog was answered with a normal start.
+    Normal,
+    /// The dialog was answered with Safe Mode.
+    SafeMode,
+    /// The dialog was cancelled or closed.
+    Dismissed,
+}
+
+impl RecoveryPrompt {
+    /// The start this outcome asks for: only an explicit Safe Mode answer
+    /// changes it.
+    pub fn choice(self) -> RecoveryChoice {
+        match self {
+            Self::SafeMode => RecoveryChoice::SafeMode,
+            Self::NotInteractive | Self::NotShown | Self::Normal | Self::Dismissed => {
+                RecoveryChoice::Normal
+            }
+        }
+    }
+}
+
+/// How one start dealt with the crash marker of the previous run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    /// Nothing to recover: no matching marker, or another live run owns it.
+    NoIncident,
+    /// `LARP_SAFE_MODE=0` skipped the prompt.
+    Refused,
+    /// Safe Mode was asked for on the command line or in the environment, so
+    /// there was nothing to ask.
+    AlreadySafe,
+    /// The prompt's outcome.
+    Prompted(RecoveryPrompt),
+}
+
+impl Recovery {
+    /// Decides one start. `marker_asked` is [`CrashMarker::previous`],
+    /// `auto_refused` is [`refuses_auto`] and `explicit_safe` is Safe Mode
+    /// asked for by `--safe`, `--safe-strict` or the environment. `prompt` is
+    /// called at most once, and only for an incident that nothing else has
+    /// already decided: a start with no incident never asks.
+    pub fn decide(
+        marker_asked: bool,
+        auto_refused: bool,
+        explicit_safe: bool,
+        prompt: impl FnOnce() -> RecoveryPrompt,
+    ) -> Self {
+        if !marker_asked {
+            Self::NoIncident
+        } else if auto_refused {
+            Self::Refused
+        } else if explicit_safe {
+            Self::AlreadySafe
+        } else {
+            Self::Prompted(prompt())
+        }
+    }
+
+    /// Whether the crash marker turns Safe Mode on for this start
+    /// ([`Plan::from_previous_crash`]).
+    pub fn safe_mode(self) -> bool {
+        match self {
+            Self::Prompted(prompt) => prompt.choice() == RecoveryChoice::SafeMode,
+            Self::NoIncident | Self::Refused | Self::AlreadySafe => false,
+        }
+    }
+
+    /// The line the log gets for an incident: whether the choice was offered
+    /// and how the start went on. `None` without an incident.
+    pub fn log_line(self) -> Option<&'static str> {
+        Some(match self {
+            Self::NoIncident => return None,
+            Self::Refused => {
+                "safe mode: LARP_SAFE_MODE=0 skipped the recovery prompt from the previous crash \
+                 marker; explicit safe-mode requests still apply"
+            }
+            Self::AlreadySafe => {
+                "safe mode: the previous run did not exit cleanly; Safe Mode was asked for \
+                 explicitly, so the recovery choice was not offered"
+            }
+            Self::Prompted(RecoveryPrompt::NotInteractive) => {
+                "safe mode: the previous run did not exit cleanly; there is no visible \
+                 interactive window station to offer the recovery choice on, so this start is \
+                 normal"
+            }
+            Self::Prompted(RecoveryPrompt::NotShown) => {
+                "safe mode: the previous run did not exit cleanly; the recovery dialog could not \
+                 be shown, so this start is normal"
+            }
+            Self::Prompted(RecoveryPrompt::Normal) => {
+                "safe mode: the previous run did not exit cleanly; recovery choice: start normally"
+            }
+            Self::Prompted(RecoveryPrompt::SafeMode) => {
+                "safe mode: the previous run did not exit cleanly; recovery choice: start in Safe \
+                 Mode (this launch only)"
+            }
+            Self::Prompted(RecoveryPrompt::Dismissed) => {
+                "safe mode: the previous run did not exit cleanly; the recovery dialog was \
+                 cancelled or closed, so this start is normal"
+            }
+        })
+    }
+
+    /// Writes [`Recovery::log_line`] to the log.
+    pub fn log(self) {
+        if let Some(line) = self.log_line() {
+            tracing::warn!("{line}");
+        }
+    }
+}
+
+#[cfg(windows)]
+fn recovery_prompt_from_message_box_result(result: i32) -> RecoveryPrompt {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDNO, IDYES};
+
+    match result {
+        0 => RecoveryPrompt::NotShown,
+        IDYES => RecoveryPrompt::Normal,
+        IDNO => RecoveryPrompt::SafeMode,
+        _ => RecoveryPrompt::Dismissed,
+    }
+}
+
+#[cfg(windows)]
+fn recovery_message_box_style() -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_DEFBUTTON1, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNOCANCEL,
+    };
+
+    MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1 | MB_SETFOREGROUND
+}
+
+/// The recovery prompt, given its two system calls: whether the process has
+/// a visible interactive window station, and the dialog (a message box's
+/// result). The dialog is shown only on a visible station, so a start
+/// without one never waits for an answer nobody can give.
+#[cfg(windows)]
+fn recovery_prompt_with(
+    station_visible: impl FnOnce() -> bool,
+    dialog: impl FnOnce() -> i32,
+) -> RecoveryPrompt {
+    if !station_visible() {
+        return RecoveryPrompt::NotInteractive;
+    }
+    recovery_prompt_from_message_box_result(dialog())
+}
+
+/// Whether this process runs on a visible interactive window station.
+#[cfg(windows)]
+fn window_station_is_visible() -> bool {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::WSF_VISIBLE;
+
+    // SAFETY: this API returns the current process window-station handle.
+    let station = unsafe { GetProcessWindowStation() };
+    if station.is_null() {
+        return false;
+    }
+    let mut flags = USEROBJECTFLAGS::default();
+    // SAFETY: `station` is the current process window-station handle returned
+    // above; `flags` is writable for its exact size.
+    let read = unsafe {
+        GetUserObjectInformationW(
+            station,
+            UOI_FLAGS,
+            (&mut flags as *mut USEROBJECTFLAGS).cast(),
+            std::mem::size_of::<USEROBJECTFLAGS>() as u32,
+            std::ptr::null_mut(),
+        ) != 0
+    };
+    read && flags.dwFlags & WSF_VISIBLE as u32 != 0
+}
+
+/// Shows the recovery dialog in the player's language and gives the message
+/// box's result (0 when it could not be shown). Windows names the buttons.
+#[cfg(windows)]
+fn show_recovery_dialog() -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
+
+    let wide = |key: &str| -> Vec<u16> {
+        larp_core::i18n::text(key).encode_utf16().chain(std::iter::once(0)).collect()
+    };
+    let (message, title) = (wide("recovery.body"), wide("recovery.title"));
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers that remain
+    // alive for the call; a null owner is permitted for a message box.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            recovery_message_box_style(),
+        )
+    }
+}
+
+/// Asks before applying crash-recovery overrides. Windows builds use a Win32
+/// dialog only on a visible interactive window station; otherwise the launch
+/// continues normally. The supported Linux launcher runs this Windows build
+/// under Proton, so it uses this same Win32 path.
+#[cfg(windows)]
+pub fn prompt_recovery() -> RecoveryPrompt {
+    recovery_prompt_with(window_station_is_visible, show_recovery_dialog)
+}
+
+/// Native non-Windows builds have no supported crash-recovery UI. The
+/// supported Linux launcher runs the Windows executable under Proton, where
+/// the Win32 dialog above is used when Wine exposes a visible window station.
+#[cfg(not(windows))]
+pub fn prompt_recovery() -> RecoveryPrompt {
+    RecoveryPrompt::NotInteractive
 }
 
 fn is_on(value: Option<&str>) -> bool {
@@ -274,34 +509,48 @@ impl Executable {
     }
 }
 
-/// The marker's text: a format line, then the executable identity, one
-/// key per line, and a last line for a run that was itself a start after a
-/// crash. `None` for a path this format cannot carry.
-fn marker_text(exe: &Executable, after_crash: bool) -> Option<String> {
+/// A parsed marker. Older version-1 markers have no run identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MarkerData {
+    exe: Executable,
+    run_id: Option<String>,
+    /// The run that left it was itself a start after a crash.
+    after_crash: bool,
+}
+
+/// The marker's text: a format line, the executable identity, a unique run
+/// identifier, and a last line for a run that was itself a start after a
+/// crash. The identifier distinguishes two runs of the same build. `None` for
+/// a path this format cannot carry.
+fn marker_text(exe: &Executable, run_id: &str, after_crash: bool) -> Option<String> {
     let path = exe.path.to_str()?;
-    if path.contains(['\n', '\r']) {
+    if path.contains(['\n', '\r'])
+        || run_id.is_empty()
+        || !run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
         return None;
     }
     let modified = exe
         .modified
         .map_or_else(|| "none".to_owned(), |nanos| nanos.to_string());
     Some(format!(
-        "larp-safe-mode-marker=1\npath={path}\nsize={}\nmodified={modified}\n{}",
+        "larp-safe-mode-marker=1\npath={path}\nsize={}\nmodified={modified}\nrun={run_id}\n{}",
         exe.size,
         if after_crash { "after=crash\n" } else { "" }
     ))
 }
 
-/// Parses [`marker_text`]. Every line it needs must be there once: a
-/// truncated file, a partial write, or anything else gives `None`, which
-/// the caller treats as no marker rather than as a crash. The flag: the run
-/// that left it was a start after a crash.
-fn parse_marker(text: &str) -> Option<(Executable, bool)> {
+/// Parses version-1 markers, including older ones without a run identifier.
+/// Every required field must occur exactly once; malformed markers are absent.
+fn parse_marker(text: &str) -> Option<MarkerData> {
     let mut lines = text.lines();
     if lines.next()? != "larp-safe-mode-marker=1" {
         return None;
     }
-    let (mut path, mut size, mut modified, mut after_crash) = (None, None, None, false);
+    let (mut path, mut size, mut modified, mut run_id) = (None, None, None, None);
+    let (mut run_seen, mut after_crash) = (false, false);
     for line in lines.filter(|line| !line.is_empty()) {
         let (key, value) = line.split_once('=')?;
         match key {
@@ -314,22 +563,37 @@ fn parse_marker(text: &str) -> Option<(Executable, bool)> {
                     Some(value.parse::<u128>().ok()?)
                 });
             }
+            "run" if !run_seen => {
+                run_seen = true;
+                if value.is_empty()
+                    || !value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                {
+                    return None;
+                }
+                run_id = Some(value.to_owned());
+            }
             "after" if !after_crash && value == "crash" => after_crash = true,
             _ => return None,
         }
     }
-    let exe = Executable {
-        path: path?,
-        size: size?,
-        modified: modified?,
-    };
-    Some((exe, after_crash))
+    Some(MarkerData {
+        exe: Executable {
+            path: path?,
+            size: size?,
+            modified: modified?,
+        },
+        run_id,
+        after_crash,
+    })
 }
 
 /// How the run before this one ended, by its marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LastRun {
     /// Cleanly, or nothing is known of it.
+    #[default]
     Ended,
     Crashed,
     /// It crashed, and was itself the start after a crash.
@@ -340,6 +604,67 @@ impl LastRun {
     pub fn crashed(self) -> bool {
         self != LastRun::Ended
     }
+
+    /// What the start after it goes by: `refused` (`LARP_SAFE_MODE=0`,
+    /// [`refuses_auto`]) counts a crash as a clean end.
+    pub fn counted(self, refused: bool) -> Self {
+        if refused { LastRun::Ended } else { self }
+    }
+}
+
+static NEXT_MARKER_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Unique across simultaneous processes and repeated arms in one process.
+fn next_marker_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        NEXT_MARKER_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The sidecar lock: the run that holds it owns the marker, from its
+/// recovery check through its own marker to its clean exit.
+fn marker_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+fn open_marker_lock_file(path: &Path) -> std::io::Result<File> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    larp_core::ensure_outside_repo(dir).map_err(std::io::Error::other)?;
+    std::fs::create_dir_all(dir)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(marker_lock_path(path))
+}
+
+/// Takes the sidecar lock without waiting. `Ok(None)`: another live run
+/// holds it.
+fn try_lock_marker(path: &Path) -> std::io::Result<Option<File>> {
+    let file = open_marker_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Logged once when another run owns the marker.
+fn log_marker_busy(path: &Path) {
+    tracing::warn!(
+        "safe mode: another larp run is using the crash marker in {}; crash recovery is skipped \
+         for this start (no prompt, no marker written)",
+        path.parent().unwrap_or(path).display()
+    );
 }
 
 /// The marker's path in the cache.
@@ -347,26 +672,42 @@ pub fn marker_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join(MARKER_FILE)
 }
 
-/// A crash marker for one executable in a cache. Written before the title
-/// starts and removed when `run` returns; a process that is killed leaves
-/// it, and the next start of the same executable asks for one Safe Mode
-/// run.
+#[derive(Default)]
+struct MarkerState {
+    /// The sidecar lock. Taken without waiting by `previous` (or `arm`) and
+    /// held through the recovery choice and this run's own marker until the
+    /// clean exit's `clear`. The OS releases it if the process dies.
+    lock: Option<File>,
+    /// Another live run held the lock: this start skipped recovery and never
+    /// writes or removes a marker.
+    busy: bool,
+    claimed: bool,
+    claimed_run_id: Option<String>,
+    /// What the claimed marker says of the run that left it.
+    claimed_run: LastRun,
+    armed_run_id: Option<String>,
+}
+
+/// A crash marker for one executable in a cache. One live run per cache owns
+/// the marker through a sidecar lock; a run only removes the marker it wrote.
 #[derive(Clone)]
 pub struct CrashMarker {
     path: PathBuf,
     exe: Executable,
     /// This run is a start after a crash.
     after_crash: bool,
+    state: Arc<Mutex<MarkerState>>,
 }
 
 impl CrashMarker {
-    /// The marker for `exe` under `cache_dir`; `None` when the executable
-    /// cannot be identified (the run then starts without one).
+    /// The marker for exe under cache_dir; None when the executable cannot
+    /// be identified (the run then starts without one).
     pub fn new(cache_dir: &Path, exe: &Path) -> Option<Self> {
         Executable::of(exe).ok().map(|exe| Self {
             path: marker_path(cache_dir),
             exe,
             after_crash: false,
+            state: Arc::new(Mutex::new(MarkerState::default())),
         })
     }
 
@@ -376,33 +717,119 @@ impl CrashMarker {
         Self { after_crash: crashed, ..self }
     }
 
-    /// Takes the marker a previous run may have left. A crash only when it
-    /// names this exact executable: a forced termination, so Safe Mode is
-    /// asked for once. A marker from an older build, or one that is
-    /// truncated or corrupt, is removed and gives [`LastRun::Ended`]; the
-    /// marker is removed in every case it is read.
-    pub fn take_previous(&self) -> LastRun {
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
+    /// Takes the sidecar lock without waiting and keeps it whether or not a
+    /// marker is there, so no other launch can write a marker between this
+    /// check and this run's own (`arm_for_run`). A matching marker is claimed
+    /// until the recovery choice is resolved; if this process dies first, the
+    /// OS releases the lock and the incident stays for the next start.
+    ///
+    /// When another live run holds the lock, its marker is not a crash: this
+    /// start skips recovery (no prompt) and never writes or removes a marker.
+    pub fn previous(&self) -> LastRun {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.claimed {
+            return state.claimed_run;
+        }
+        if !self.hold_lock(&mut state) {
+            return LastRun::Ended;
+        }
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LastRun::Ended,
+            Err(error) => {
+                tracing::warn!(
+                    "safe mode: crash marker {} not read ({error})",
+                    self.path.display()
+                );
+                return LastRun::Ended;
+            }
+        };
+        let Some(previous) = parse_marker(&text) else {
+            if let Err(error) = remove_marker_file(&self.path) {
+                tracing::warn!(
+                    "safe mode: corrupt crash marker {} not removed ({error})",
+                    self.path.display()
+                );
+            }
             return LastRun::Ended;
         };
-        let last = match parse_marker(&text) {
-            Some((exe, false)) if exe == self.exe => LastRun::Crashed,
-            Some((exe, true)) if exe == self.exe => LastRun::CrashedAgain,
-            _ => LastRun::Ended,
-        };
-        self.clear();
-        last
+        if previous.exe != self.exe {
+            if let Err(error) = remove_marker_file(&self.path) {
+                tracing::warn!(
+                    "safe mode: stale crash marker {} not removed ({error})",
+                    self.path.display()
+                );
+            }
+            return LastRun::Ended;
+        }
+        state.claimed = true;
+        state.claimed_run_id = previous.run_id;
+        state.claimed_run = if previous.after_crash { LastRun::CrashedAgain } else { LastRun::Crashed };
+        state.claimed_run
     }
 
-    /// Writes the marker for this run, atomically: a temporary file in the
-    /// same folder, synced, then renamed over the marker. A partial write
-    /// is therefore never at the marker's path; a stale temporary file is
-    /// never read.
+    /// Holds the sidecar lock in `state`, taking it without waiting. False
+    /// when another run holds it (logged once) or it cannot be opened.
+    fn hold_lock(&self, state: &mut MarkerState) -> bool {
+        if state.lock.is_some() {
+            return true;
+        }
+        if state.busy {
+            return false;
+        }
+        match try_lock_marker(&self.path) {
+            Ok(Some(lock)) => {
+                state.lock = Some(lock);
+                true
+            }
+            Ok(None) => {
+                state.busy = true;
+                log_marker_busy(&self.path);
+                false
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "safe mode: crash marker {} not locked ({error})",
+                    self.path.display()
+                );
+                false
+            }
+        }
+    }
+
+    /// Takes the marker a previous run may have left. A stale, truncated or
+    /// corrupt marker is removed and gives [`LastRun::Ended`]. For the tests:
+    /// a start keeps the claim until `arm_for_run` replaces it.
+    #[cfg(test)]
+    fn take_previous(&self) -> LastRun {
+        let current = self.previous();
+        self.clear();
+        current
+    }
+
+    /// Writes a unique marker for this run atomically and keeps the sidecar
+    /// lock for the run. The rename replaces a claimed incident in the same
+    /// step, so resolving the choice and arming leave no gap for another
+    /// launch. If the write fails, the claimed incident is still resolved and
+    /// the lock is released: the run goes on without a marker.
     fn arm(&self) {
-        let Some(text) = marker_text(&self.exe, self.after_crash) else {
+        let run_id = next_marker_id();
+        let text = marker_text(&self.exe, &run_id, self.after_crash);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.hold_lock(&mut state) {
+            return;
+        }
+        let Some(text) = text else {
             tracing::warn!(
                 "safe mode: crash marker not written: the executable path cannot be stored"
             );
+            self.clear_locked(&mut state);
             return;
         };
         if let Err(error) = write_atomic(&self.path, &text) {
@@ -410,10 +837,17 @@ impl CrashMarker {
                 "safe mode: crash marker {} not written ({error})",
                 self.path.display()
             );
+            self.clear_locked(&mut state);
+            return;
         }
+        state.armed_run_id = Some(run_id);
+        state.claimed = false;
+        state.claimed_run_id = None;
     }
 
-    /// Both orderly title shutdown and preload completion bypass the return from run().
+    /// Resolves the recovery choice and arms this run in one step, right
+    /// after the choice and before mods load. Both orderly title shutdown
+    /// and preload completion bypass the return from run().
     pub fn arm_for_run(&self) {
         use larp_hle::modules::lifecycle;
 
@@ -423,19 +857,81 @@ impl CrashMarker {
         larp_gpu::pipeline::on_preload_exit(lifecycle::run_orderly_shutdown_hooks);
     }
 
-    /// Removes the marker: after a clean return from `run`, and again when
-    /// an orderly shutdown begins, before `TerminateProcess` skips the
-    /// cleanup after `run` returns. Removing a marker that is already gone
-    /// is not an error.
+    /// Removes only the marker this object claimed or armed, then releases
+    /// the sidecar lock. A replacement written by another process is left
+    /// untouched, even on a later clean shutdown of this run.
     pub fn clear(&self) {
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(
-                "safe mode: crash marker {} not removed ({error})",
-                self.path.display()
-            ),
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.clear_locked(&mut state);
+    }
+
+    fn clear_locked(&self, state: &mut MarkerState) {
+        let claimed = state.claimed;
+        let expected_run_id = if claimed {
+            state.claimed_run_id.clone()
+        } else {
+            state.armed_run_id.clone()
+        };
+        if !claimed && expected_run_id.is_none() {
+            state.lock = None;
+            return;
         }
+        if !self.hold_lock(state) {
+            return;
+        }
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                finish_marker_clear(state, claimed, &expected_run_id);
+                state.lock = None;
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "safe mode: crash marker {} not read for removal ({error})",
+                    self.path.display()
+                );
+                state.lock = None;
+                return;
+            }
+        };
+        let owned = parse_marker(&text)
+            .is_some_and(|marker| marker.exe == self.exe && marker.run_id == expected_run_id);
+        if owned {
+            if let Err(error) = remove_marker_file(&self.path) {
+                tracing::warn!(
+                    "safe mode: crash marker {} not removed ({error})",
+                    self.path.display()
+                );
+                state.lock = None;
+                return;
+            }
+        }
+        finish_marker_clear(state, claimed, &expected_run_id);
+        state.lock = None;
+    }
+}
+
+fn finish_marker_clear(state: &mut MarkerState, claimed: bool, expected_run_id: &Option<String>) {
+    if claimed {
+        state.claimed = false;
+        state.claimed_run_id = None;
+        if state.armed_run_id == *expected_run_id {
+            state.armed_run_id = None;
+        }
+    } else {
+        state.armed_run_id = None;
+    }
+}
+
+fn remove_marker_file(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -590,7 +1086,7 @@ pub fn banner(plan: &Plan) -> String {
             "  reason                        the previous run of this executable ended without a clean exit (crash marker)\n",
         );
         text.push_str(
-            "  refuse automatic Safe Mode    set LARP_SAFE_MODE=0 before the next start\n",
+            "  skip recovery prompt         set LARP_SAFE_MODE=0 before the next start\n",
         );
         if !plan.strict {
             match (plan.stream_budget, plan.card_budget) {
@@ -935,6 +1431,195 @@ mod tests {
         assert_eq!(env_flags(None, None), (false, false));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_recovery_dialog_includes_a_cancel_button() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::MB_YESNOCANCEL;
+
+        assert_eq!(
+            recovery_message_box_style() & MB_YESNOCANCEL,
+            MB_YESNOCANCEL
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelling_or_closing_the_windows_recovery_dialog_starts_normally() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDNO, IDYES};
+
+        for (result, prompt, choice) in [
+            (IDYES, RecoveryPrompt::Normal, RecoveryChoice::Normal),
+            (IDNO, RecoveryPrompt::SafeMode, RecoveryChoice::SafeMode),
+            (IDCANCEL, RecoveryPrompt::Dismissed, RecoveryChoice::Normal),
+            (0, RecoveryPrompt::NotShown, RecoveryChoice::Normal),
+        ] {
+            assert_eq!(
+                recovery_prompt_from_message_box_result(result),
+                prompt,
+                "{result}"
+            );
+            assert_eq!(prompt.choice(), choice, "{result}");
+        }
+        assert_eq!(
+            RecoveryPrompt::NotInteractive.choice(),
+            RecoveryChoice::Normal
+        );
+    }
+
+    /// The reviewer's noninteractive start: without a visible window station
+    /// the dialog is never opened, so the start cannot wait on it.
+    #[cfg(windows)]
+    #[test]
+    fn the_recovery_dialog_is_only_opened_on_a_visible_window_station() {
+        use std::cell::Cell;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDNO, IDYES};
+
+        let opened = Cell::new(0);
+        let dialog = |result: i32| {
+            opened.set(opened.get() + 1);
+            result
+        };
+        assert_eq!(
+            recovery_prompt_with(|| false, || dialog(IDNO)),
+            RecoveryPrompt::NotInteractive
+        );
+        assert_eq!(
+            opened.get(),
+            0,
+            "no dialog without a visible window station"
+        );
+
+        for (result, prompt) in [
+            (IDYES, RecoveryPrompt::Normal),
+            (IDNO, RecoveryPrompt::SafeMode),
+            (IDCANCEL, RecoveryPrompt::Dismissed),
+            (0, RecoveryPrompt::NotShown),
+        ] {
+            opened.set(0);
+            assert_eq!(
+                recovery_prompt_with(|| true, || dialog(result)),
+                prompt,
+                "{result}"
+            );
+            assert_eq!(opened.get(), 1, "{result}: the dialog is opened once");
+        }
+    }
+
+    /// Every outcome of the prompt, for the tests that go through them all.
+    const PROMPTS: [RecoveryPrompt; 5] = [
+        RecoveryPrompt::Normal,
+        RecoveryPrompt::SafeMode,
+        RecoveryPrompt::Dismissed,
+        RecoveryPrompt::NotInteractive,
+        RecoveryPrompt::NotShown,
+    ];
+
+    #[test]
+    fn the_recovery_choice_is_offered_once_and_only_for_an_undecided_incident() {
+        use std::cell::Cell;
+
+        let asked = Cell::new(0);
+        let decide = |marker_asked, auto_refused, explicit_safe, answer| {
+            asked.set(0);
+            let recovery = Recovery::decide(marker_asked, auto_refused, explicit_safe, || {
+                asked.set(asked.get() + 1);
+                answer
+            });
+            (recovery, asked.get())
+        };
+
+        for answer in PROMPTS {
+            // No incident: nothing is asked, whatever else is set.
+            for (auto_refused, explicit_safe) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                assert_eq!(
+                    decide(false, auto_refused, explicit_safe, answer),
+                    (Recovery::NoIncident, 0)
+                );
+            }
+            // An explicit off, or Safe Mode asked for, decides without asking.
+            assert_eq!(decide(true, true, false, answer), (Recovery::Refused, 0));
+            assert_eq!(decide(true, true, true, answer), (Recovery::Refused, 0));
+            assert_eq!(
+                decide(true, false, true, answer),
+                (Recovery::AlreadySafe, 0)
+            );
+            // Otherwise the incident is offered exactly once.
+            assert_eq!(
+                decide(true, false, false, answer),
+                (Recovery::Prompted(answer), 1)
+            );
+            assert_eq!(
+                Recovery::Prompted(answer).safe_mode(),
+                answer == RecoveryPrompt::SafeMode,
+                "{answer:?}: only the Safe Mode answer turns it on"
+            );
+        }
+        for decided in [
+            Recovery::NoIncident,
+            Recovery::Refused,
+            Recovery::AlreadySafe,
+        ] {
+            assert!(
+                !decided.safe_mode(),
+                "{decided:?} leaves Safe Mode to the request"
+            );
+        }
+    }
+
+    #[test]
+    fn every_incident_is_named_in_the_log_and_a_clean_start_is_silent() {
+        assert_eq!(Recovery::NoIncident.log_line(), None);
+        let mut lines: Vec<&str> = [Recovery::Refused, Recovery::AlreadySafe]
+            .into_iter()
+            .chain(PROMPTS.map(Recovery::Prompted))
+            .map(|recovery| recovery.log_line().expect("a line for every incident"))
+            .collect();
+        assert!(
+            lines.iter().all(|line| line.starts_with("safe mode: ")),
+            "{lines:?}"
+        );
+        let normal = Recovery::Prompted(RecoveryPrompt::Normal)
+            .log_line()
+            .unwrap();
+        let safe = Recovery::Prompted(RecoveryPrompt::SafeMode)
+            .log_line()
+            .unwrap();
+        assert!(
+            normal.ends_with("recovery choice: start normally"),
+            "{normal}"
+        );
+        assert!(
+            safe.contains("recovery choice: start in Safe Mode"),
+            "{safe}"
+        );
+        let count = lines.len();
+        lines.sort_unstable();
+        lines.dedup();
+        assert_eq!(lines.len(), count, "each outcome has its own line");
+    }
+
+    #[test]
+    fn a_previous_marker_stays_available_until_the_recovery_choice_is_resolved() {
+        let dir = Scratch::new("pending-choice");
+        let exe = write_exe(dir.path(), b"build 1");
+        let marker = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        marker.arm();
+
+        assert!(marker.previous().crashed(), "the matching marker is detected");
+        assert!(
+            marker.path.exists(),
+            "reading the marker does not consume it"
+        );
+        assert!(
+            marker.take_previous().crashed(),
+            "the decision consumes the old marker"
+        );
+        assert!(!marker.path.exists(), "the resolved marker is removed");
+        assert!(!marker.previous().crashed(), "the same incident cannot prompt again");
+    }
+
     /// A folder of this test's own, removed at the end.
     struct Scratch(PathBuf);
 
@@ -1066,7 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_termination_asks_for_exactly_one_safe_start() {
+    fn a_forced_termination_triggers_one_recovery_prompt() {
         let dir = Scratch::new("killed");
         let exe = write_exe(dir.path(), b"build 1");
         let running = CrashMarker::new(dir.path(), &exe).expect("a marker");
@@ -1138,6 +1823,7 @@ mod tests {
         let exe = write_exe(dir.path(), b"old build");
         let old = CrashMarker::new(dir.path(), &exe).expect("a marker");
         old.arm();
+        drop(old); // The old run crashes and its OS lock is released.
 
         // A new build: same path, other size (and usually other time).
         std::fs::write(&exe, b"new build with a different size").expect("the updated executable");
@@ -1150,6 +1836,7 @@ mod tests {
         std::fs::write(&other, b"same bytes").expect("the other executable");
         let other_marker = CrashMarker::new(dir.path(), &other).expect("a marker");
         other_marker.arm();
+        drop(other_marker); // The next start then finds the stale marker.
         let current = CrashMarker::new(dir.path(), &exe).expect("a marker");
         assert!(
             !current.take_previous().crashed(),
@@ -1185,10 +1872,11 @@ mod tests {
         let marker = CrashMarker::new(dir.path(), &exe).expect("a marker");
         marker.arm();
         let first = std::fs::read_to_string(&marker.path).expect("the marker");
-        assert_eq!(parse_marker(&first), Some((marker.exe.clone(), false)), "{first}");
+        let data = |text: &str| parse_marker(text).map(|data| (data.exe, data.after_crash));
+        assert_eq!(data(&first), Some((marker.exe.clone(), false)), "{first}");
         marker.arm();
         let second = std::fs::read_to_string(&marker.path).expect("the marker");
-        assert_eq!(parse_marker(&second), Some((marker.exe.clone(), false)), "{second}");
+        assert_eq!(data(&second), Some((marker.exe.clone(), false)), "{second}");
         let temporary: Vec<_> = std::fs::read_dir(dir.path())
             .expect("the test folder")
             .flatten()
@@ -1211,6 +1899,459 @@ mod tests {
         );
     }
 
+    /// The run id in the cache's marker, if there is a marker.
+    fn run_id_in(cache: &Path) -> Option<String> {
+        std::fs::read_to_string(marker_path(cache))
+            .ok()
+            .and_then(|text| parse_marker(&text))
+            .and_then(|marker| marker.run_id)
+    }
+
+    /// Another launch, on a thread of its own as another process would be:
+    /// its recovery check, its arm and its clean exit. Gives what the check
+    /// found and whether the lock was busy; fails if the launch waited.
+    fn second_launch(cache: &Path, exe: &Path) -> (bool, bool) {
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (cache, exe) = (cache.to_path_buf(), exe.to_path_buf());
+        let launch = std::thread::spawn(move || {
+            let launch = CrashMarker::new(&cache, &exe).expect("a marker");
+            let previous = launch.previous().crashed();
+            let busy = launch.state.lock().unwrap().busy;
+            launch.arm();
+            launch.clear();
+            result_tx
+                .send((previous, busy))
+                .expect("the launch's result");
+        });
+        let result = result_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a launch never waits for the marker lock");
+        launch.join().expect("the second launch completes");
+        result
+    }
+
+    #[test]
+    fn a_busy_lock_skips_recovery_without_waiting() {
+        let dir = Scratch::new("busy-skip");
+        let exe = write_exe(dir.path(), b"build 1");
+        let other = dir.path().join("other.exe");
+        std::fs::write(&other, b"build 1").expect("the other executable");
+        let crashed = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        crashed.arm();
+        drop(crashed); // Process death releases the OS lock; the marker stays.
+        let incident = std::fs::read_to_string(marker_path(dir.path())).expect("the incident");
+
+        let prompt = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        assert!(prompt.previous().crashed(), "the previous run is detected");
+        assert!(
+            prompt.state.lock().unwrap().lock.is_some(),
+            "the exclusive marker lock stays held while the choice is pending"
+        );
+
+        // The same and another executable start while the choice is open.
+        for launched in [&exe, &other] {
+            let (previous, busy) = second_launch(dir.path(), launched);
+            assert!(busy, "{}: the lock is busy", launched.display());
+            assert!(
+                !previous,
+                "{}: a busy lock skips recovery",
+                launched.display()
+            );
+            assert_eq!(
+                std::fs::read_to_string(marker_path(dir.path())).expect("the incident"),
+                incident,
+                "{}: a skipped launch neither replaces nor removes the marker",
+                launched.display()
+            );
+        }
+
+        // The prompter dies before the answer: the incident is offered again.
+        drop(prompt);
+        let next = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        assert!(next.previous().crashed(), "the same crash remains recoverable");
+        next.arm();
+        next.clear();
+        let after = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        assert!(
+            !after.take_previous().crashed(),
+            "an answered incident is offered once"
+        );
+    }
+
+    #[test]
+    fn the_no_marker_path_takes_the_lock() {
+        let dir = Scratch::new("no-marker-lock");
+        let exe = write_exe(dir.path(), b"build 1");
+        let first = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        assert!(!first.previous().crashed(), "the first run has no previous marker");
+        assert!(
+            first.state.lock().unwrap().lock.is_some(),
+            "the lock is held from the check even without a marker"
+        );
+
+        // A launch between this check and this run's arm can neither prompt
+        // nor arm a marker the first run would then overwrite.
+        assert_eq!(second_launch(dir.path(), &exe), (false, true));
+        assert!(
+            !marker_path(dir.path()).exists(),
+            "the skipped launch wrote no marker"
+        );
+
+        first.arm();
+        let armed = run_id_in(dir.path());
+        assert!(armed.is_some(), "the first run is armed");
+        assert!(
+            first.state.lock().unwrap().lock.is_some(),
+            "the lock stays held for the live run"
+        );
+        assert_eq!(
+            second_launch(dir.path(), &exe),
+            (false, true),
+            "a live run's marker is never taken for a crash"
+        );
+        assert_eq!(
+            run_id_in(dir.path()),
+            armed,
+            "the live run's marker is kept"
+        );
+
+        drop(first); // The first run crashes.
+        let next = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        assert!(next.previous().crashed(), "the crashed run is recoverable");
+        assert_eq!(next.state.lock().unwrap().claimed_run_id, armed);
+        next.clear();
+    }
+
+    #[test]
+    fn resolving_the_choice_arms_this_run_with_no_gap() {
+        let dir = Scratch::new("choice-to-arm");
+        let exe = write_exe(dir.path(), b"build 1");
+        let crashed = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        crashed.arm();
+        let incident = run_id_in(dir.path());
+        drop(crashed);
+
+        let running = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        assert!(running.previous().crashed(), "the previous run is detected");
+        // The answer: this run's marker replaces the incident in one rename,
+        // under the lock taken by the check.
+        running.arm();
+        let armed = run_id_in(dir.path());
+        assert!(
+            armed.is_some() && armed != incident,
+            "the incident is replaced by this run's marker"
+        );
+        assert_eq!(
+            second_launch(dir.path(), &exe),
+            (false, true),
+            "no launch gets in after the choice"
+        );
+        assert_eq!(
+            run_id_in(dir.path()),
+            armed,
+            "nothing replaced this run's marker"
+        );
+
+        // A clean exit removes this run's marker and frees the lock.
+        running.clear();
+        assert!(
+            !marker_path(dir.path()).exists(),
+            "the clean exit removes its marker"
+        );
+        assert_eq!(
+            second_launch(dir.path(), &exe),
+            (false, false),
+            "after a clean exit the next launch owns the marker and is not prompted"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_resolves_the_incident_and_releases_the_lock() {
+        let dir = Scratch::new("failed-write");
+        let exe = write_exe(dir.path(), b"build 1");
+        let crashed = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        crashed.arm();
+        drop(crashed);
+
+        let running = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        assert!(running.previous().crashed(), "the previous run is detected");
+        // A folder where the write's temporary file goes makes the write fail.
+        let temporary = dir
+            .path()
+            .join(format!(".{MARKER_FILE}.{}.tmp", std::process::id()));
+        std::fs::create_dir(&temporary).expect("the blocking folder");
+        running.arm();
+        assert!(
+            running.state.lock().unwrap().lock.is_none(),
+            "a failed write releases the lock"
+        );
+        assert!(
+            !marker_path(dir.path()).exists(),
+            "the answered incident is resolved, not offered again"
+        );
+        std::fs::remove_dir(&temporary).expect("the blocking folder is removed");
+        assert_eq!(
+            second_launch(dir.path(), &exe),
+            (false, false),
+            "the next launch is neither blocked nor prompted"
+        );
+    }
+
+    /// One executing start, in `main`'s order: the recovery check, the
+    /// decision with `answer` as the prompt's outcome, then this run's marker
+    /// (`arm`: `arm_for_run` without the process-wide shutdown hooks). Gives
+    /// the live run, what was decided and how often the prompt was opened.
+    fn start(
+        cache: &Path,
+        exe: &Path,
+        auto_refused: bool,
+        explicit_safe: bool,
+        answer: RecoveryPrompt,
+    ) -> (CrashMarker, Recovery, u32) {
+        let run = CrashMarker::new(cache, exe).expect("a marker");
+        let mut prompts = 0;
+        let last = run.previous();
+        let recovery = Recovery::decide(last.crashed(), auto_refused, explicit_safe, || {
+            prompts += 1;
+            answer
+        });
+        run.arm();
+        (run, recovery, prompts)
+    }
+
+    /// A start with nothing set that would decide for the player.
+    fn plain_start(
+        cache: &Path,
+        exe: &Path,
+        answer: RecoveryPrompt,
+    ) -> (CrashMarker, Recovery, u32) {
+        start(cache, exe, false, false, answer)
+    }
+
+    #[test]
+    fn a_crash_is_offered_once_and_a_clean_exit_keeps_the_next_start_silent() {
+        for answer in PROMPTS {
+            let dir = Scratch::new(&format!("offered-once-{answer:?}"));
+            let exe = write_exe(dir.path(), b"build 1");
+
+            // No incident yet: the first start asks nothing; then it crashes.
+            let (first, recovery, prompts) = plain_start(dir.path(), &exe, answer);
+            assert_eq!((recovery, prompts), (Recovery::NoIncident, 0), "{answer:?}");
+            let incident = run_id_in(dir.path());
+            assert!(incident.is_some(), "{answer:?}: the run is armed");
+            drop(first);
+
+            // The start after the crash: the choice comes up once, and only
+            // the Safe Mode answer changes how the title starts.
+            let (second, recovery, prompts) = plain_start(dir.path(), &exe, answer);
+            assert_eq!(
+                (recovery, prompts),
+                (Recovery::Prompted(answer), 1),
+                "{answer:?}"
+            );
+            assert_eq!(
+                recovery.safe_mode(),
+                answer == RecoveryPrompt::SafeMode,
+                "{answer:?}"
+            );
+            let armed = run_id_in(dir.path());
+            assert!(
+                armed.is_some() && armed != incident,
+                "{answer:?}: the answered incident is replaced by this run's marker"
+            );
+
+            // A start beside the live run asks nothing and changes nothing.
+            let (beside, recovery, prompts) = plain_start(dir.path(), &exe, answer);
+            assert_eq!((recovery, prompts), (Recovery::NoIncident, 0), "{answer:?}");
+            beside.clear();
+            assert_eq!(run_id_in(dir.path()), armed, "{answer:?}");
+
+            // A clean exit: the next start is silent.
+            second.clear();
+            let (third, recovery, prompts) = plain_start(dir.path(), &exe, answer);
+            assert_eq!((recovery, prompts), (Recovery::NoIncident, 0), "{answer:?}");
+
+            // That run crashes in turn: a new incident, offered once again.
+            drop(third);
+            let (fourth, recovery, prompts) = plain_start(dir.path(), &exe, answer);
+            assert_eq!(
+                (recovery, prompts),
+                (Recovery::Prompted(answer), 1),
+                "{answer:?}"
+            );
+            fourth.clear();
+            let (fifth, recovery, prompts) = plain_start(dir.path(), &exe, answer);
+            assert_eq!((recovery, prompts), (Recovery::NoIncident, 0), "{answer:?}");
+            fifth.clear();
+        }
+    }
+
+    /// The answer decides on Safe Mode alone. What a start after a crash leaves out
+    /// of the performance options, and what the next one is told of this one, go by
+    /// the crash, whichever way the player starts.
+    #[test]
+    fn a_normal_start_after_a_crash_still_counts_as_a_start_after_a_crash() {
+        use crate::fast_defaults::Part;
+
+        // One start as `main` makes it; it crashes unless its marker is cleared.
+        let start = |cache: &Path, exe: &Path, refused, answer: RecoveryPrompt| {
+            let run = CrashMarker::new(cache, exe).expect("a marker");
+            let last = run.previous();
+            let recovery = Recovery::decide(last.crashed(), refused, false, || answer);
+            let last = last.counted(refused);
+            let run = run.after(last.crashed());
+            run.arm();
+            (run, recovery.safe_mode(), Part::of(last, false))
+        };
+        for answer in PROMPTS {
+            let dir = Scratch::new(&format!("counts-{answer:?}"));
+            let exe = write_exe(dir.path(), b"build 1");
+            let safe = answer == RecoveryPrompt::SafeMode;
+            let next = |refused| {
+                let (run, safe_mode, part) = start(dir.path(), &exe, refused, answer);
+                drop(run); // It crashes.
+                (safe_mode, part)
+            };
+            assert_eq!(next(false), (false, Part::All), "{answer:?}");
+            assert_eq!(next(false), (safe, Part::Shaders), "{answer:?}: the first crash");
+            assert_eq!(next(false), (safe, Part::Nothing), "{answer:?}: that start crashed too");
+            // `LARP_SAFE_MODE=0` takes no crash into account, nor passes one on.
+            assert_eq!(next(true), (false, Part::All), "{answer:?}");
+            assert_eq!(next(false), (safe, Part::Shaders), "{answer:?}: a first crash again");
+            let (run, ..) = start(dir.path(), &exe, false, answer);
+            run.clear();
+            assert_eq!(next(false), (false, Part::All), "{answer:?}: after a clean end");
+        }
+    }
+
+    #[test]
+    fn the_recovery_dialog_has_its_texts() {
+        for key in ["recovery.title", "recovery.body"] {
+            assert!(larp_core::i18n::lookup(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_start_that_decides_without_asking_still_resolves_the_incident() {
+        for (auto_refused, explicit_safe, decided) in [
+            (true, false, Recovery::Refused),
+            (false, true, Recovery::AlreadySafe),
+            (true, true, Recovery::Refused),
+        ] {
+            let dir = Scratch::new(&format!("decided-{auto_refused}-{explicit_safe}"));
+            let exe = write_exe(dir.path(), b"build 1");
+            let (crashed, ..) = plain_start(dir.path(), &exe, RecoveryPrompt::SafeMode);
+            drop(crashed);
+
+            let (run, recovery, prompts) = start(
+                dir.path(),
+                &exe,
+                auto_refused,
+                explicit_safe,
+                RecoveryPrompt::SafeMode,
+            );
+            assert_eq!((recovery, prompts), (decided, 0));
+            assert!(
+                !recovery.safe_mode(),
+                "{decided:?}: the marker itself asks for nothing"
+            );
+            run.clear();
+
+            // The incident was this start's to resolve: it is not kept for a
+            // later start that could ask.
+            let (next, recovery, prompts) = plain_start(dir.path(), &exe, RecoveryPrompt::SafeMode);
+            assert_eq!((recovery, prompts), (Recovery::NoIncident, 0));
+            next.clear();
+        }
+    }
+
+    #[test]
+    fn an_old_run_cannot_clear_a_replacement_marker() {
+        let dir = Scratch::new("replacement");
+        let exe = write_exe(dir.path(), b"build 1");
+        let old = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        old.arm();
+        let old_run = parse_marker(&std::fs::read_to_string(&old.path).expect("the old marker"))
+            .and_then(|marker| marker.run_id)
+            .expect("a run identifier");
+        // The old run's process ends without its clear: the OS releases the
+        // lock, and the stale cleanup below is still exercised.
+        drop(old.state.lock().unwrap().lock.take());
+
+        let replacement = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        replacement.arm();
+        let replacement_run = parse_marker(
+            &std::fs::read_to_string(&replacement.path).expect("the replacement marker"),
+        )
+        .and_then(|marker| marker.run_id)
+        .expect("a run identifier");
+        assert_ne!(
+            old_run, replacement_run,
+            "identical builds still have distinct run identities"
+        );
+
+        drop(replacement); // The replacement run crashes before the stale cleanup.
+        old.clear();
+        let next = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        assert!(
+            next.previous().crashed(),
+            "the old run's clean shutdown must not remove the newer run's marker"
+        );
+        next.clear();
+    }
+
+    #[test]
+    fn resolving_a_prompt_does_not_clear_a_marker_armed_afterward() {
+        let dir = Scratch::new("prompt-replacement");
+        let exe = write_exe(dir.path(), b"build 1");
+        let crashed = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        crashed.arm();
+        drop(crashed);
+
+        let prompt = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        assert!(prompt.previous().crashed());
+        prompt.clear();
+
+        let next_run = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        next_run.arm();
+        prompt.clear();
+        drop(next_run); // The newer run crashes and its OS lock is released.
+
+        let next = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        assert!(
+            next.previous().crashed(),
+            "a resolved prompt cannot erase a marker from a newer run"
+        );
+        next.clear();
+    }
+
+    #[test]
+    fn legacy_markers_without_run_ids_remain_recoverable() {
+        let dir = Scratch::new("legacy-marker");
+        let exe = write_exe(dir.path(), b"build 1");
+        let marker = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        let modified = marker
+            .exe
+            .modified
+            .map_or_else(|| "none".to_owned(), |nanos| nanos.to_string());
+        let legacy = format!(
+            "larp-safe-mode-marker=1\npath={}\nsize={}\nmodified={modified}\n",
+            marker.exe.path.display(),
+            marker.exe.size
+        );
+        std::fs::write(&marker.path, legacy).expect("the legacy marker is written");
+
+        assert!(
+            marker.previous().crashed(),
+            "version-1 markers without a run id remain readable"
+        );
+        marker.clear();
+        assert!(
+            !marker.path.exists(),
+            "the resolved legacy marker is removed"
+        );
+    }
+
     #[test]
     fn a_marker_is_never_written_inside_the_source_tree() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("safe-mode-marker-never-made");
@@ -1222,6 +2363,7 @@ mod tests {
                 modified: None,
             },
             after_crash: false,
+            state: Arc::new(Mutex::new(MarkerState::default())),
         };
         marker.arm();
         assert!(!dir.exists(), "the marker policy refused the source tree");
@@ -1272,6 +2414,7 @@ mod tests {
     }
 
     #[test]
+
     fn a_crash_marker_start_keeps_the_normal_pipeline_cache_and_the_users_console() {
         // From the crash marker alone, nothing given on the command line.
         let r = requests(false, false, false, false, true);
@@ -1397,7 +2540,7 @@ mod tests {
     }
 
     #[test]
-    fn the_crash_marker_alone_asks_for_safe_mode_but_not_as_asked() {
+    fn the_recovery_choice_enables_safe_mode_without_marking_it_as_explicit() {
         let r = requests(false, false, false, false, true);
         assert_eq!(
             r,

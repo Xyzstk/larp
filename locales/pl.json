@@ -582,6 +582,8 @@
         "recommend.why.stream_default": "Left alone, larp sizes the stream budget for this card. A budget above its share fills the card and the frame rate collapses; one too low starves texture streaming.",
         "recommend.why.tex_1": "One level down takes about three quarters off the nearest textures' memory, so an 8 GB card does not fill over a long session.",
         "recommend.why.tex_2": "A card with 6 GB or less fills quickly: two levels down keeps the textures in its memory.",
+        "recovery.body": "Poprzednia sesja LARP nie zakończyła się poprawnie. Mogła ulec awarii albo zostać zamknięta siłą.\n\nTak: uruchom normalnie (zalecane).\nNie: uruchom w trybie awaryjnym (tylko tym razem): bez modów, bez generowania klatek, w oknie.\n\nAnuluj, Esc lub zamknięcie tego okna: uruchom normalnie.",
+        "recovery.title": "LARP: start po awarii",
         "setting.alpha_transmission.about": "Jakość światła przechodzącego przez cienkie powierzchnie (liście, tkaniny).",
         "setting.alpha_transmission.label": "Przenikanie światła",
         "setting.antilag2.about": "Opóźnia logikę klatki dla mniejszego opóźnienia wejścia. Wyłączone podczas generowania klatek (AMD).",

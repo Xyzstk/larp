@@ -586,6 +586,8 @@
         "recommend.why.stream_default": "Wenn du den Wert nicht änderst, bemisst larp das Streaming-Budget passend für diese Karte. Ein zu hohes Budget füllt den Grafikspeicher und lässt die Bildrate einbrechen; ein zu niedriges bremst das Textur-Streaming aus.",
         "recommend.why.tex_1": "Eine Stufe niedriger reduziert den Speicherbedarf naher Texturen um etwa drei Viertel, damit sich eine 8-GB-Karte auch in langen Sitzungen nicht füllt.",
         "recommend.why.tex_2": "Eine Karte mit 6 GB oder weniger ist schnell voll; zwei Stufen niedriger halten die Texturen im verfügbaren Speicher.",
+        "recovery.body": "Die letzte LARP-Sitzung wurde nicht sauber beendet. Sie ist vielleicht abgestürzt oder wurde gewaltsam geschlossen.\n\nJa: normal starten (empfohlen).\nNein: im abgesicherten Modus starten (nur dieses Mal): ohne Mods, ohne Frame-Generierung, im Fenster.\n\nAbbrechen, Esc oder Schließen dieses Fensters: normal starten.",
+        "recovery.title": "LARP: Start nach einem Absturz",
         "setting.alpha_transmission.about": "Qualität des Lichts durch dünne Oberflächen (Blätter, Stoff).",
         "setting.alpha_transmission.label": "Lichtdurchlässigkeit",
         "setting.antilag2.about": "Startet jeden Frame-Tick so spät wie möglich für geringere Eingabelatenz. Aus, solange die Frame-Generierung läuft (AMD).",

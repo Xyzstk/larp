@@ -45,7 +45,8 @@ the standard `Z:` host mapping. Repeat `--runner` for arguments, using
 platform settings such as `PATH` and Wine configuration.
 
 Both commands start with inherited `LARP_*` variables cleared. For `run`,
-the wrapper sets the cache and data paths and enables capture when
+the wrapper sets the cache and data paths, sets `LARP_SAFE_MODE=0` so that a
+start after a crash does not wait for an answer, and enables capture when
 `--capture-dir` is present. Supply `--shader-replace PATH` to select a
 replacement shader directory explicitly. Builds under `target/` otherwise
 use `target/shader-replace/` if it exists. Packaged builds use the

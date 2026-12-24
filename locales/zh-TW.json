@@ -585,6 +585,8 @@
         "recommend.why.stream_default": "Left alone, larp sizes the stream budget for this card. A budget above its share fills the card and the frame rate collapses; one too low starves texture streaming.",
         "recommend.why.tex_1": "One level down takes about three quarters off the nearest textures' memory, so an 8 GB card does not fill over a long session.",
         "recommend.why.tex_2": "A card with 6 GB or less fills quickly: two levels down keeps the textures in its memory.",
+        "recovery.body": "上次 LARP 執行沒有正常結束，可能是當機了，或被強制關閉。\n\n是：正常啟動（建議）。\n否：以安全模式啟動（僅本次）：不載入模組，不生成影格，視窗執行。\n\n取消、Esc 或關閉此對話方塊：正常啟動。",
+        "recovery.title": "LARP：當機後啟動",
         "setting.alpha_transmission.about": "光線穿透薄表面（樹葉、布料）的品質。",
         "setting.alpha_transmission.label": "薄表面透光",
         "setting.antilag2.about": "驅動程式盡量延遲每幀遊戲邏輯以降低控制器延遲；幀生成執行時自動關閉。僅限 AMD 顯示卡。",

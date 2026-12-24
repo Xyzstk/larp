@@ -188,6 +188,7 @@ class RunnerTests(unittest.TestCase):
             "LARP_SHADER_REPLACE": "stale-path",
             "LARP_PIPELINE_CACHE_DIR": "stale-pipeline-cache",
             "larp_frame_rate": "30",
+            "LARP_SAFE_MODE": "1",
             "RUNNER_TEST": "kept",
         }
         result = subprocess.run(
@@ -204,6 +205,7 @@ class RunnerTests(unittest.TestCase):
             "LARP_CACHE_DIR": run.windows_path(state.resolve() / "cache", [sys.executable]),
             "LARP_DATA_DIR": run.windows_path(state.resolve() / "data", [sys.executable]),
             "LARP_CAPTURE": run.windows_path(capture.resolve(), [sys.executable]),
+            "LARP_SAFE_MODE": "0",
             "RUNNER_TEST": "kept",
         })
 

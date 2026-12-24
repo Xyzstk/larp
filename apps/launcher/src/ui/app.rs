@@ -1250,8 +1250,7 @@ impl App {
     fn session_ended(&mut self, run: Running, ended: Ended) {
         let seconds = run.started.elapsed().as_secs();
         self.look_for_safe_mode(run.began);
-        // STOP leaves the sign of a crash behind, and the next start would be in safe
-        // mode for it.
+        // STOP leaves the sign of a crash behind, and the next start would ask about it.
         let forgotten =
             ended.stopped && safemode::forget_stopped_run(&self.places().cache, run.began);
         let log = stats::summarize_log_file(&self.places().play_log).unwrap_or_default();
