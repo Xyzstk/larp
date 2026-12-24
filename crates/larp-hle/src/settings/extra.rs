@@ -133,6 +133,13 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_FG_BACKEND"),
     },
     Start {
+        key: "dlss_preset",
+        store: Store::Menu,
+        // Only the presets NVIDIA's SDK does not mark as removed or reverting to the default.
+        values: &[("auto", "menu.choice.auto"), ("J", "J"), ("K", "K"), ("L", "L"), ("M", "M")],
+        first: Some("LARP_DLSS_PRESET"),
+    },
+    Start {
         key: "perf_overlay",
         store: Store::Menu,
         values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
@@ -231,7 +238,8 @@ pub(super) fn live_now(o: &Start) -> bool {
 pub(super) struct Selection {
     /// Where to open the chooser, even when the live value falls between presets.
     pub(super) index: usize,
-    pub(super) custom: Option<f32>,
+    /// The value's own text, when no preset is that value.
+    pub(super) custom: Option<String>,
 }
 
 impl Selection {
@@ -282,10 +290,8 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
             return Selection { index, custom: None };
         }
     }
-    if fixed(i)
-        && let Some(raw) = o.first.and_then(first_raw)
-        && let Some(index) = match_first_value(o, &raw)
-    {
+    let raw = if fixed(i) { o.first.and_then(first_raw) } else { None };
+    if let Some(index) = raw.as_deref().and_then(|raw| match_first_value(o, raw)) {
         return Selection { index, custom: None };
     }
     let index = match o.store {
@@ -295,7 +301,7 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
                 .map(|(i, (value, _))| (i, (value.parse::<f32>().expect("numeric sensitivity choice") - sens).abs()))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .expect("sensitivity presets");
-            return Selection { index, custom: (distance != 0.0).then_some(sens) };
+            return Selection { index, custom: (distance != 0.0).then(|| sens.to_string()) };
         }
         Store::InvertY => usize::from(mouse::look_invert_y()),
         Store::WheelInvert => usize::from(mouse::wheel_invert()),
@@ -309,7 +315,9 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
             .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
             .unwrap_or_else(|| default_of(o)),
     };
-    Selection { index, custom: None }
+    // Fixed to something that is no preset: the menu's own choice does not count, so it is not shown.
+    let custom = raw.map(|raw| raw.trim().to_owned()).filter(|raw| !raw.is_empty());
+    Selection { index, custom }
 }
 
 /// The preset index used by menu navigation and settings import/export.
@@ -373,6 +381,14 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
         "fg_backend" => match lower.as_str() {
             "sl" => find("streamline"),
             "larp" => find("ngx"),
+            _ => None,
+        },
+        // NGX's own numbers of the presets.
+        "dlss_preset" => match lower.as_str() {
+            "10" => find("J"),
+            "11" => find("K"),
+            "12" => find("L"),
+            "13" => find("M"),
             _ => None,
         },
         "perf_overlay" => match lower.as_str() {
@@ -731,6 +747,14 @@ pub(super) fn restart() -> bool {
             false
         }
     }
+}
+
+/// Ends the title as closing its window does: suspended first, then the
+/// orderly-shutdown hooks, so the next start is a normal one. Returns at
+/// once.
+pub(super) fn quit() {
+    println!("settings       menu: quitting");
+    crate::modules::lifecycle::end_title("quit from the settings menu", Box::new(|| {}));
 }
 
 // ------------------------------------------------------------ shader heap
@@ -1420,6 +1444,11 @@ mod tests {
         assert_eq!(val("fg_backend", "larp"), Some("ngx"));
         assert_eq!(val("fg_backend", "unknown"), None);
 
+        for (raw, shown) in [("K", "K"), (" m ", "M"), ("10", "J"), ("11", "K"), ("12", "L"), ("13", "M")] {
+            assert_eq!(val("dlss_preset", raw), Some(shown), "{raw}");
+        }
+        assert_eq!(val("dlss_preset", "E"), None);
+
         for raw in ["nintendo", "switch", "switch-pro", " SWITCH-PRO "] {
             assert_eq!(val("prompts", raw), Some("nintendo"), "{raw}");
         }
@@ -1482,6 +1511,10 @@ mod tests {
         unsafe { std::env::set_var("LARP_FG_BACKEND", "streamline") };
         let shown = STARTS[fg_idx].values[current(&s, fg_idx)].0;
         let is_fixed = fixed(fg_idx);
+        // No preset: its own text is shown, and no preset is marked as chosen.
+        // SAFETY: as above.
+        unsafe { std::env::set_var("LARP_FG_BACKEND", " other ") };
+        let other = selection(&s, fg_idx);
         match prev {
             Some(v) => unsafe { std::env::set_var("LARP_FG_BACKEND", v) },
             None => unsafe { std::env::remove_var("LARP_FG_BACKEND") },
@@ -1490,6 +1523,8 @@ mod tests {
 
         assert!(is_fixed);
         assert_eq!(shown, "streamline");
+        assert_eq!(other.custom.as_deref(), Some("other"));
+        assert!((0..STARTS[fg_idx].values.len()).all(|i| !other.selected(i)));
     }
 
     fn batch_test_state(dir: &std::path::Path) -> State {

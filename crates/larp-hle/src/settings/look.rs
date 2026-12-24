@@ -63,6 +63,8 @@ pub(super) enum Item {
     Recommend,
     /// Starts the game again (two presses).
     Restart,
+    /// Ends the game (two presses).
+    Quit,
     /// Keyboard driving.
     KeyboardDriving,
     Binding(usize),
@@ -92,7 +94,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.language", &["language"]),
             ("look.section.weather", &["weather_fix", "weather_rain_sky"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart", "*quit"]),
         ],
     ),
     (
@@ -124,7 +126,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_stabilise", "upscaler_sharpening", "ray_reconstruction", "+lamp_contact_shadows"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "+dlss_preset", "upscaler_stabilise", "upscaler_sharpening", "ray_reconstruction", "+lamp_contact_shadows"]),
             ("look.section.detail", &["taa", "texture_detail", "shadow_sharpness", "+graphics_preset"]),
         ],
     ),
@@ -193,6 +195,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*quit" {
+                                return Some(Item::Quit);
                             }
                             if k == "*export" {
                                 return Some(Item::Export);
@@ -342,6 +347,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 super::extra::set(s, i, to);
             }
         }
+        Item::Quit => {}
         Item::See => menu::set_see(s, menu::SEES[to]),
         Item::Console => {
             if (to == 1) != menu::series_s(s) {
@@ -363,6 +369,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let quit_armed = s.menu.note.as_deref() == Some(t("look.quit.again"));
     s.menu.note = None;
     if let Some(&Item::Binding(i)) = list.get(at) {
         let row = &super::bindings::ROWS[i];
@@ -478,6 +485,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         s.menu.note = Some(t("look.restart.again").to_owned());
                     } else if !super::extra::restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
+                    }
+                }
+            }
+            Some(Item::Quit) => {
+                if act & CONFIRM != 0 {
+                    if quit_armed {
+                        menu::close(s);
+                        super::extra::quit();
+                    } else {
+                        s.menu.note = Some(t("look.quit.again").to_owned());
                     }
                 }
             }
@@ -814,6 +831,14 @@ fn view(s: &mut State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Quit => Line::Row {
+                    label: t("look.quit.label").to_owned(),
+                    value: t("look.quit.value").to_owned(),
+                    values: vec![t("look.quit.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     // (Never pending a restart: it applies at once, or this build does not have it.)
@@ -856,8 +881,9 @@ fn view(s: &mut State) -> View {
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string()),
-                        control: if off_on { Control::Switch(o.values[at.index].0 == "1") } else { Control::Choice },
+                        // A switch has no place for a text of its own.
+                        control: if off_on && at.custom.is_none() { Control::Switch(o.values[at.index].0 == "1") } else { Control::Choice },
+                        value: at.custom.unwrap_or_else(|| values[at.index].clone()),
                         values,
                         dim: fixed,
                         pending: false,
@@ -958,6 +984,12 @@ fn view(s: &mut State) -> View {
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::Quit) => (
+            t("look.quit.label").to_owned(),
+            t("look.quit.about").to_owned(),
             Vec::new(),
             Vec::new(),
         ),
@@ -2254,7 +2286,7 @@ pub(super) mod tests {
         with_controls(&bytes, |s, path| {
             let sens = start("sensitivity").unwrap();
             let before = selection(s, sens);
-            assert_eq!(before.custom, Some(1.48));
+            assert_eq!(before.custom.as_deref(), Some("1.48"));
             assert_eq!(STARTS[sens].values[before.index].0, "1.5");
             assert!(!before.selected(before.index));
             set_to(s, Item::Start(sens), before.index);
@@ -2619,6 +2651,57 @@ pub(super) mod tests {
         assert!(larp_core::i18n::display_width("Полное разрешение тумана и облаков") >= CLASSIC_LABEL_LIMIT);
     }
 
+    /// Every locale's file, the pending one too, by its name.
+    const LOCALES: [(&str, &str); 12] = [
+        ("de", include_str!("../../../../locales/de.json")),
+        ("en", include_str!("../../../../locales/en.json")),
+        ("es", include_str!("../../../../locales/es.json")),
+        ("fr", include_str!("../../../../locales/fr.json")),
+        ("it", include_str!("../../../../locales/it.json")),
+        ("pl", include_str!("../../../../locales/pl.json")),
+        ("pt-BR", include_str!("../../../../locales/pt-BR.json")),
+        ("ru", include_str!("../../../../locales/ru.json")),
+        ("tr", include_str!("../../../../locales/tr.json")),
+        ("zh-CN", include_str!("../../../../locales/zh-CN.json")),
+        ("zh-TW", include_str!("../../../../locales/zh-TW.json")),
+        ("fa", include_str!("../../../../locales/pending/fa.json")),
+    ];
+
+    /// The message `key` of a locale's file, one message a line.
+    fn message<'a>(json: &'a str, key: &str) -> &'a str {
+        let start = format!("\"{key}\": \"");
+        json.lines()
+            .find_map(|line| line.trim_start().strip_prefix(&start))
+            .and_then(|rest| rest.trim_end_matches(',').strip_suffix('"'))
+            .unwrap_or_else(|| panic!("no {key}"))
+    }
+
+    #[test]
+    fn the_menu_s_language_row_says_in_every_locale_that_it_is_the_menu_s() {
+        for (locale, json) in LOCALES {
+            let (label, menu) = (message(json, "setting.language.label").to_lowercase(), match locale {
+                "ru" => "меню",
+                "tr" => "menü",
+                "zh-CN" => "菜单",
+                "zh-TW" => "選單",
+                "fa" => "منو",
+                "es" => "menú",
+                "de" => "menü",
+                _ => "menu",
+            });
+            assert!(label.contains(menu), "{locale}: {label:?}");
+        }
+    }
+
+    /// Players look for the row by this word, which is the same in every language.
+    #[test]
+    fn the_sync_interval_row_says_vsync_in_every_locale() {
+        for (locale, json) in LOCALES {
+            let label = message(json, "setting.sync_interval.label");
+            assert!(label.contains("VSync"), "{locale}: {label:?}");
+        }
+    }
+
     /// #5116: the faster painting paints what the pixel at a time did.
     #[test]
     fn background_rows_are_the_gradient_at_every_pixel() {
@@ -2728,6 +2811,81 @@ pub(super) mod tests {
         act_on(&mut state, PREV_PAGE);
         let back = view(&mut state);
         assert_eq!((back.picked, back.layout.scroll), (up.picked, up.layout.scroll));
+    }
+
+    /// The test starts itself again, as a confirmed quit ends the process: only the hooks
+    /// write the file (removing the crash marker is one of them in `larp run`).
+    #[test]
+    fn quit_asks_first_and_then_ends_the_title_through_its_orderly_shutdown() {
+        use crate::modules::lifecycle::{on_orderly_shutdown, title_ending};
+        const HOOK_FILE: &str = "F10_QUIT_TEST_HOOK_FILE";
+        let Some(file) = std::env::var_os(HOOK_FILE).map(std::path::PathBuf::from) else {
+            let file = std::env::temp_dir().join(format!("larp-f10-quit-{}", std::process::id()));
+            let _ = std::fs::remove_file(&file);
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().expect("named test"), "--nocapture"])
+                .env(HOOK_FILE, &file)
+                .output()
+                .unwrap();
+            let hooks = std::fs::read_to_string(&file);
+            let _ = std::fs::remove_file(&file);
+            let said = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.code(), Some(0), "{said}");
+            assert_eq!(hooks.expect("the hooks ran before the end"), "ran", "{said}");
+            return;
+        };
+        on_orderly_shutdown(Box::new(move || std::fs::write(file, "ran").expect("the hook's file")));
+        let mut s = State {
+            path: std::path::PathBuf::new(), file: super::super::file::File::parse(""),
+            opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
+        };
+        let row = |s: &State, item| rows(&tabs(s)[0]).iter().position(|&i| i == item).expect("a Display row");
+        let (restart, quit) = (row(&s, Item::Restart), row(&s, Item::Quit));
+        let asked = Some(t("look.quit.again").to_owned());
+        s.menu.look.row = vec![restart];
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.note.as_deref(), Some(t("look.restart.again")));
+        s.menu.look.row[0] = quit;
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.note, asked, "the question of another row does not confirm this one");
+        for other in [LEFT, RIGHT, RESET, UP] {
+            s.menu.look.row[0] = quit;
+            act_on(&mut s, other);
+            assert_eq!(s.menu.note, None, "any other press takes the question back");
+            s.menu.look.row[0] = quit;
+            act_on(&mut s, CONFIRM);
+            assert_eq!(s.menu.note, asked);
+        }
+        assert!(!title_ending());
+        act_on(&mut s, CONFIRM);
+        // The process ends from here on; only a quit that does not work gets to the exit below.
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::process::exit(3);
+    }
+
+    #[test]
+    fn the_dlss_preset_row_is_kept_for_the_next_start() {
+        use super::super::extra::{fixed, start};
+        let i = start("dlss_preset").expect("a start option");
+        if fixed(i) {
+            return; // LARP_DLSS_PRESET set where the tests run: the row is fixed
+        }
+        let dir = std::env::temp_dir().join(format!("larp-look-dlss-preset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = State {
+            path: dir.join("settings.ini"), file: super::super::file::File::parse(""),
+            opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
+        };
+        let tab = tabs(&s).into_iter().find(|tab| tab.name == "look.tab.upscaling").expect("upscaling tab");
+        let shown = rows(&tab).contains(&Item::Start(i));
+        let mut kept = Vec::new();
+        for to in [3, 0] {
+            set_to(&mut s, Item::Start(i), to);
+            kept.push((values_of(&s, &Item::Start(i)), menu::value(&s, "dlss_preset")));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(shown, "the row is in the Upscaling tab");
+        assert_eq!(kept, [(Some((5, 3)), Some("L".to_owned())), (Some((5, 0)), None)]);
     }
 
     #[test]

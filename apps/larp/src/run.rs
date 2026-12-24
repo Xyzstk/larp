@@ -1193,7 +1193,7 @@ pub(crate) fn menu_choices_from_settings(
     card: Option<u64>,
 ) -> (Option<u64>, Option<u64>) {
     let value = larp_hle::settings::menu_reader(settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 20] = [
+    let vars: &[(&str, &'static str, fn(&str) -> Option<&'static str>)] = &[
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "direct" => Some("direct"),
@@ -1250,6 +1250,13 @@ pub(crate) fn menu_choices_from_settings(
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("dlss_preset", "LARP_DLSS_PRESET", |v| match v {
+            "J" => Some("J"),
+            "K" => Some("K"),
+            "L" => Some("L"),
+            "M" => Some("M"),
+            _ => None,
+        }),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
@@ -1299,7 +1306,7 @@ pub(crate) fn menu_choices_from_settings(
             _ => None,
         }),
     ];
-    for (key, var, to) in vars {
+    for &(key, var, to) in vars {
         if larp_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
             continue;
         }
@@ -1397,6 +1404,39 @@ fn title_dir(exe: &Path) -> &Path {
     exe.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(test)]
+mod menu_choices_tests {
+    /// Each row's choice in the menu's file and what its variable is after the start's pass.
+    #[test]
+    fn rows_for_the_next_start_reach_their_variables() {
+        // (A folder nobody had before: it is removed at the end.)
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock").as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-choices-{}-{now}", std::process::id()));
+        std::fs::create_dir(&dir).expect("a new scratch folder");
+        for (key, var, kept, given) in [
+            ("dlss_preset", "LARP_DLSS_PRESET", "L", Some("L")),
+            ("dlss_preset", "LARP_DLSS_PRESET", "auto", None),
+            ("dlss_preset", "LARP_DLSS_PRESET", "E", None),
+        ] {
+            let before = std::env::var_os(var);
+            // SAFETY: no other test of this program reads or sets these variables.
+            unsafe { std::env::remove_var(var) };
+            std::fs::write(dir.join("menu_style.ini"), format!("{key} = {kept}\n")).expect("the menu's file");
+            let _ = super::menu_choices_from_settings(&dir.join("settings.ini"), None, None);
+            let after = std::env::var(var).ok();
+            // SAFETY: as above.
+            unsafe {
+                match before {
+                    Some(value) => std::env::set_var(var, value),
+                    None => std::env::remove_var(var),
+                }
+            }
+            assert_eq!(after.as_deref(), given, "{key} = {kept}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

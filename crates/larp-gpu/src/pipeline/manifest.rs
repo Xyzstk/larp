@@ -453,6 +453,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_DS_HAPTICS",
     "LARP_HAPTICS_GAIN_DB",
+    // The model DLSS asks of NGX (`dlss`), another start option of the menu:
+    // it reaches NGX's own feature only, no pipeline of the title.
+    "LARP_DLSS_PRESET",
     // Host-runtime fast-path optimizations and fence-wait detours (`perf_flags`):
     // they alter host list scheduling, view mirroring, copy batching and heap
     // table lookup caching, never a pipeline's description or translation.

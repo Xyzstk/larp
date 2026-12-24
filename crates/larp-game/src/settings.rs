@@ -386,8 +386,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
         page: Page::Picture,
-        label: "Language",
-        about: "Display language for the menu, performance overlay and advisor. Takes effect immediately.",
+        label: "Menu language",
+        about: "Language of this menu, the performance overlay and the advisor, not of the game itself. Takes effect immediately.",
         target: Target::Language,
         choices: &[
             c("en", 0.0),
@@ -877,8 +877,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "sync_interval",
         page: Page::Picture,
-        label: "Sync interval",
-        about: "Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.",
+        label: "VSync interval",
+        about: "How many display refreshes each frame of the game lasts: 1 is every refresh, 2 every second one. It sets the frame rate only while the frame-rate cap is 0, and it does not stop tearing.",
         // video.vSync: frame_settings_target_fps.
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
