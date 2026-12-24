@@ -48,10 +48,22 @@ unsafe extern "C" fn selecting(regs: *mut Regs) {
     regs.ret = AFTER.load(Ordering::Acquire) as u64;
 }
 
-fn candidate(native_selected: bool, enabled: bool, slots: &[Option<usize>], connected: &[bool; FALLBACK + 1]) -> Option<usize> {
+fn candidate(
+    native_selected: bool,
+    enabled: bool,
+    slots: impl Iterator<Item = Option<usize>>,
+    connected: &[bool; FALLBACK + 1],
+) -> Option<(usize, bool)> {
     if native_selected || !enabled { return None; }
-    slots.iter().position(|slot| slot.is_some_and(|index| index < PADS && connected[index]))
-        .or_else(|| slots.iter().position(|slot| *slot == Some(FALLBACK) && connected[FALLBACK]))
+    let mut fallback = None;
+    for (position, index) in slots.enumerate() {
+        match index {
+            Some(index) if index < PADS && connected[index] => return Some((position, false)),
+            Some(FALLBACK) if connected[FALLBACK] => { fallback.get_or_insert((position, true)); }
+            _ => {}
+        }
+    }
+    fallback
 }
 
 unsafe extern "C" fn selected(_: u64, slot: *mut u64) {
@@ -63,15 +75,18 @@ unsafe extern "C" fn selected(_: u64, slot: *mut u64) {
     // SAFETY: the original selector just initialised its caller-provided DeviceRef output.
     let selected = unsafe { (*context.out).id.iter().any(|&byte| byte != 0) };
     if selected { return; }
-    let (slots, connected) = {
+    // SAFETY: these are the same native array and count the original selector just traversed.
+    let devices = unsafe { std::slice::from_raw_parts(context.devices, context.count) };
+    let connected = {
         let state = HUB.state();
-        let connected = std::array::from_fn(|index| state.slots[index].connected);
-        // SAFETY: these are the same native array and count the original selector just traversed.
-        let slots = unsafe { std::slice::from_raw_parts(context.devices, context.count) }.iter()
-            .map(|reference| HUB.index(reference.device)).collect::<Vec<_>>();
-        (slots, connected)
+        std::array::from_fn(|index| state.slots[index].connected)
     };
-    let Some(index) = candidate(selected, enabled, &slots, &connected) else { return };
+    let Some((index, fallback)) = candidate(
+        selected,
+        enabled,
+        devices.iter().map(|reference| HUB.index(reference.device)),
+        &connected,
+    ) else { return };
     // The native caller only requests a selection for an unclaimed role, so existing ownership is left alone.
     // SAFETY: the hash-identified native copy constructor retains the SDK device and initialises its DeviceRef lock.
     unsafe {
@@ -79,7 +94,7 @@ unsafe extern "C" fn selected(_: u64, slot: *mut u64) {
         copy(context.out, context.devices.add(index));
     }
     if !REPORTED.swap(true, Ordering::Relaxed) {
-        tracing::info!(fallback = slots[index] == Some(FALLBACK), "input: direct keyboard claimed a connected controller");
+        tracing::info!(fallback = fallback, "input: direct keyboard claimed a connected controller");
     }
 }
 
@@ -92,14 +107,14 @@ mod tests {
         let mut connected = [false; FALLBACK + 1];
         connected[FALLBACK] = true;
         let slots = [Some(super::super::KEYBOARD), Some(FALLBACK), Some(1)];
-        assert_eq!(candidate(false, true, &slots, &connected), Some(1));
+        assert_eq!(candidate(false, true, slots.iter().copied(), &connected), Some((1, true)));
         connected[1] = true;
-        assert_eq!(candidate(false, true, &slots, &connected), Some(2));
-        assert_eq!(candidate(true, true, &slots, &connected), None);
-        assert_eq!(candidate(false, false, &slots, &connected), None);
+        assert_eq!(candidate(false, true, slots.iter().copied(), &connected), Some((2, false)));
+        assert_eq!(candidate(true, true, slots.iter().copied(), &connected), None);
+        assert_eq!(candidate(false, false, slots.iter().copied(), &connected), None);
         connected[1] = false;
         connected[FALLBACK] = false;
-        assert_eq!(candidate(false, true, &slots, &connected), None);
+        assert_eq!(candidate(false, true, slots.iter().copied(), &connected), None);
     }
 
     #[test]
@@ -108,10 +123,10 @@ mod tests {
         connected[0] = true;
         connected[FALLBACK] = true;
         let slots = [None, Some(1), Some(FALLBACK), Some(0)];
-        assert_eq!(candidate(false, true, &slots, &connected), Some(3));
+        assert_eq!(candidate(false, true, slots.iter().copied(), &connected), Some((3, false)));
         connected[0] = false;
-        assert_eq!(candidate(false, true, &slots, &connected), Some(2));
-        assert_eq!(candidate(true, true, &slots, &connected), None);
-        assert_eq!(candidate(false, false, &slots, &connected), None);
+        assert_eq!(candidate(false, true, slots.iter().copied(), &connected), Some((2, true)));
+        assert_eq!(candidate(true, true, slots.iter().copied(), &connected), None);
+        assert_eq!(candidate(false, false, slots.iter().copied(), &connected), None);
     }
 }
