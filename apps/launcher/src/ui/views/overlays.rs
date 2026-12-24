@@ -82,6 +82,11 @@ pub fn confirm(ctx: &egui::Context, app: &mut App, p: &Palette) {
             ),
             "Restore",
         ),
+        Confirm::CarryCache(plan) => (
+            "Copy this shader cache?",
+            crate::ui::app::carry::question(plan),
+            "Copy it",
+        ),
         Confirm::BringInSaves(found) => (
             "Bring in these saves?",
             format!(

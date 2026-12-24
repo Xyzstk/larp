@@ -1120,6 +1120,56 @@ fn browse_mods_links_each_have_a_name() {
 }
 
 #[test]
+fn home_offers_an_old_shader_cache_until_told_no() {
+    let mut app = demo_app("ui-old-cache");
+    let old = app.larp_root().with_file_name("Larp rc.1");
+    for (rel, text) in [
+        ("bin/larp.exe", "never run"),
+        ("linux/run.sh", "never run"),
+        ("BUILD.txt", "LarpCity v1.4-rc.1 - fixture\r\n"),
+        ("cache/shaders/ab/cdef", "shader"),
+        ("cache/pipelines/drawn-pipelines.txt", "0123456789abcdef0123456789abcdef\n"),
+    ] {
+        std::fs::create_dir_all(old.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(old.join(rel), text).unwrap();
+    }
+    let until = Instant::now() + Duration::from_secs(60);
+    while app.carry.offer.is_none() {
+        assert!(Instant::now() < until, "the old folder was not found");
+        app.poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let dirs = app.dirs.clone();
+    let mut h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, "shader cache of v1.4-rc.1 in"));
+    tab_to(&mut h, "Copy the old shader cache");
+    press(&mut h, Key::Enter);
+    let until = Instant::now() + Duration::from_secs(60);
+    while h.state().app.confirm.is_none() {
+        assert!(Instant::now() < until, "the size was not counted");
+        std::thread::sleep(Duration::from_millis(10));
+        h.run_steps(1);
+    }
+    h.run_steps(3);
+    assert!(has(&h, "Copy this shader cache?") && has(&h, "The old folder is only read"));
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(h.state().app.task.is_none());
+
+    click_in_view(&mut h, "No thanks");
+    assert!(!has(&h, "Copy the old shader cache"));
+    let root = h.state().app.larp_root();
+    assert_eq!(
+        Config::load(&dirs).cache_offer_declined,
+        root.to_string_lossy()
+    );
+    // Settings still has it.
+    h.state_mut().app.page = Page::Settings;
+    h.run_steps(3);
+    assert!(has(&h, "Copy an old shader cache"));
+}
+
+#[test]
 fn home_fits_its_row_at_every_size() {
     for (size, scale) in [
         ([1400.0, 800.0], 1.0),

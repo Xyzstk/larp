@@ -49,6 +49,10 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(rename = "cache_dir", skip_serializing_if = "Option::is_none")]
     pub previous_cache_dir: Option<String>,
+    /// Larp folders used before this one, newest first: an old cache may be there.
+    pub earlier_roots: Vec<String>,
+    /// The Larp folder for which the player did not want an older cache copied.
+    pub cache_offer_declined: String,
     pub profile: ConsoleProfile,
     /// The player said no to the small graphics card profile, so Home offers it no more.
     pub small_card_declined: bool,
@@ -92,6 +96,8 @@ impl Default for Config {
             larp_root: String::new(),
             previous_saves_dir: None,
             previous_cache_dir: None,
+            earlier_roots: Vec::new(),
+            cache_offer_declined: String::new(),
             profile: ConsoleProfile::SeriesX,
             small_card_declined: false,
             keep_intro: false,

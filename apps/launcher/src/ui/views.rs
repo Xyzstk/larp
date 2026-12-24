@@ -7,6 +7,7 @@
 //! This file holds the window's frame (bars, messages) and what the pages share;
 //! the pages are in the modules below.
 
+mod carry;
 mod home;
 mod onboarding;
 mod overlays;

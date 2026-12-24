@@ -75,6 +75,8 @@ pub enum Pick {
     Game,
     Saves,
     Cache,
+    /// An older Larp folder, or its cache folder.
+    OldCache,
     /// A folder with saves to copy in.
     OldSaves,
     LarpRoot,
@@ -86,6 +88,7 @@ pub enum Pick {
 pub enum Msg {
     Releases(Result<(ReleaseCache, Freshness), String>),
     Installed(Result<String, String>),
+    Carry(carry::Done),
     Report(Result<logs::Bundle, String>),
     Files(verify::Done),
     Update(Result<Option<update::UpdateInfo>, String>),
@@ -94,6 +97,8 @@ pub enum Msg {
     /// not opened, a file dialog that could not be shown.
     Problem(String),
 }
+
+pub mod carry;
 
 /// A long job shown with a progress bar and a Cancel button.
 pub struct Task {
@@ -119,6 +124,7 @@ pub enum ModsTab {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirm {
     RestoreSaves(PathBuf),
+    CarryCache(crate::core::carry::Plan),
     BringInSaves(saves::Found),
     Rollback,
     ResetSettings,
@@ -133,6 +139,7 @@ pub enum Action {
     Stop,
     CollectLogs,
     BackupSaves,
+    CarryCache,
     BringInSaves,
     OpenSaves,
     OpenLogs,
@@ -173,6 +180,8 @@ pub struct App {
     pub releases: Option<ReleaseCache>,
     pub releases_note: String,
     pub task: Option<Task>,
+    /// The shader cache of an older version.
+    pub carry: carry::State,
     pub running: Option<Running>,
     /// What the last "Check game files" found.
     pub checked: Option<verify::Checked>,
@@ -331,6 +340,7 @@ impl App {
             releases,
             releases_note: String::new(),
             task: None,
+            carry: Default::default(),
             running: None,
             checked: None,
             console: ConsoleBuffer::default(),
@@ -555,6 +565,7 @@ impl App {
         self.load_achievements(&at.data);
         self.backups = saves::list(&self.dirs.save_backups());
         self.edits.clear();
+        self.look_for_old_cache_again();
     }
 
     pub fn save_cfg(&mut self) {
@@ -691,6 +702,7 @@ impl App {
         if self.cfg.remember_previous_folders(&self.folder_display) {
             self.save_cfg();
         }
+        self.look_for_old_cache_again();
     }
 
     pub fn finish_onboarding(&mut self) {
@@ -1712,6 +1724,7 @@ impl App {
     /// Handles finished background work and the running game. Returns true while
     /// something is in flight (the caller then repaints once a second).
     pub fn poll(&mut self) -> bool {
+        self.look_for_old_cache();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Releases(Ok((cache, fresh))) => {
@@ -1740,6 +1753,7 @@ impl App {
                     }
                     self.reload_files();
                 }
+                Msg::Carry(done) => self.carry_done(done),
                 Msg::Report(result) => {
                     if let Some(bundle) = self.report(result, |b| format!("Report written: {} ({} files, personal paths replaced). Check it before you share it.", b.path.display(), b.files.len())) {
                         if let Some(dir) = bundle.path.parent() {
@@ -1799,6 +1813,10 @@ impl App {
             Pick::Banner => {
                 self.cfg.banner = dir;
                 self.save_cfg();
+            }
+            Pick::OldCache => {
+                self.carry.input = dir.clone();
+                self.look_for_cache_in(&dir);
             }
             Pick::OldSaves => {
                 self.old_saves_input = dir.clone();
@@ -1881,6 +1899,12 @@ impl App {
                 "backup save game progress",
                 "Action",
                 Action::BackupSaves,
+            ),
+            e(
+                "Copy an old shader cache",
+                "import pipeline stutter compile transfer migrate update older version",
+                "Action",
+                Action::CarryCache,
             ),
             e(
                 "Use recommended settings",
@@ -1989,6 +2013,12 @@ impl App {
                 self.page = Page::Mods;
                 self.mods_tab = ModsTab::Browse;
             }
+            Action::CarryCache => {
+                self.page = Page::Settings;
+                self.jump_to = Some(FOLDERS_SECTION);
+                self.jump_asked = std::time::Instant::now();
+                self.section_pick = Some(FOLDERS_SECTION);
+            }
             Action::OpenLarp => self.open_folder(&self.larp_root()),
             Action::CheckFiles => {
                 self.page = Page::Settings;
@@ -2026,6 +2056,7 @@ impl App {
     pub fn confirmed(&mut self, what: Confirm) {
         match what {
             Confirm::RestoreSaves(path) => self.restore_saves(&path),
+            Confirm::CarryCache(plan) => self.carry_cache(plan),
             Confirm::BringInSaves(found) => self.bring_in_saves(&found),
             Confirm::Rollback => self.rollback(),
             Confirm::ResetSettings => self.reset_settings(),

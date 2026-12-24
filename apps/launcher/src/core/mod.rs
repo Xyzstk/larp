@@ -4,6 +4,7 @@
 //! see README for credits.
 
 pub mod achievements;
+pub mod carry;
 pub mod catalog;
 pub mod config;
 pub mod discord;

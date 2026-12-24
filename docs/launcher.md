@@ -44,6 +44,27 @@ With a built-in and a separate card in one PC, the separate card decides. If no 
 - An install or a **Go back** that fails partway is undone as a whole: the files, the version shown and the earlier **Go back** stay as they were. If the launcher or the PC stops in the middle, the launcher settles it at its next start and before it installs, goes back or starts the game.
 - **Use an existing Larp folder** points the launcher at a copy you unpacked yourself.
 
+### Copying the shader cache of an older version
+
+A new version unpacked into a new folder starts with an empty `cache`. The game then compiles its shaders and pipelines again, and because it also lacks the list of the pipelines used before, much of that happens while you play, as long stutters.
+
+When the Larp folder in use has no cache to speak of, the launcher looks for an older one: in the Larp folders it was used with before, its own download folder, and the folders beside this Larp folder or beside the folder that one is in. It looks at no other place and never searches a drive. If it finds one, Home names its version and folder, with **Copy the old shader cache…**, **Choose another folder…** and **No thanks**. The same is always in Settings, under **Game and folders**, as **Copy an old shader cache**; there the path can also be typed. A Larp folder or a cache folder will do.
+
+- You see the version, the number of files, their size and the free space first. Nothing is copied before you agree. A copy that would leave less than 1 GB free is refused.
+- The old folder is only read. It keeps its cache.
+- Files that are in the cache already are never replaced. The lists of pipelines used before are joined.
+- The files are copied to a folder named `carry-over.tmp` beside their place and moved in when all are there. **Cancel** or an error before that leaves the cache as it was. After a power cut the launcher removes that folder at its next start. An empty file named `carry-over.lock` stays in both cache folders: it keeps a second launcher from copying to the same cache at the same time.
+- It is refused while the game is open, from either folder, and the game cannot be started from the launcher until the copy is done.
+
+| Copied | Left behind |
+|---|---|
+| `shaders` | `safe-mode.marker`, `safe-pipelines` |
+| `pipelines\blobs*`, `warm-manifest-v2*.bin` | `pipelines\warm-bad.txt` (pipelines the driver failed on) |
+| `created-pipelines.bin` and `created-shaders.bin`, unless the game has begun its own | `images`, `dstorage` (no shaders; the game fills them again) |
+| `drawn-pipelines.txt`, `dispatched-pipelines.txt`, `quad-pipelines.txt`, `static-samplers.txt` | the card drivers' own caches, everything else |
+
+Every part that is copied is stored under a key of what it was made from, so an entry that does not fit the new version is not used and only takes space. The first start still compiles what the new version changed. Saves, settings and logs are not copied; for saves see **Bring in existing saves** below, and `update-from-old-folder.cmd` in the Windows package brings all of it at once.
+
 The release list is cached; the launcher asks the server only whether anything changed.
 
 ## Settings
@@ -151,7 +172,7 @@ LARP on Linux is the Windows `larp.exe` run under Proton by `linux/run.sh`, and 
 | Saves, cache, play log | `~/.local/share/larp/data`, `~/.cache/larp` and `~/.local/share/larp/play.log`, or where `LARP_HOME`, the `LARP_LINUX_*` variables, the `XDG_*` folders or `linux.env` put them. |
 | Mods | `Larp/mods`, `Larp/bin/mods`, and `AppData/Local/larp/mods` inside the Proton prefix. |
 
-**PLAY** runs `bash linux/run.sh <game> -- --console series-x` (or `series-s`), and adds `-- -skipToIIS` unless **Keep the game's intro video** is on. **STOP** asks the whole process group to end, gives `run.sh` up to five seconds to tidy up, then ends what is left. **Find it for me** looks in the `XboxGames` folder of each drive mounted under `/mnt`, `/media/<user>` and `/run/media/<user>`, and in `~/Games`.
+**PLAY** runs `bash linux/run.sh <game> -- --console series-x` (or `series-s`), and adds `-- -skipToIIS` unless **Keep the game's intro video** is on. **STOP** asks the whole process group to end, gives `run.sh` up to five seconds to tidy up, then ends what is left. Every version uses the one cache in `~/.cache/larp`, so there is nothing to copy after an update unless a variable moved it or an older Larp folder has a `cache` of its own; the launcher then offers it as on Windows. **Find it for me** looks in the `XboxGames` folder of each drive mounted under `/mnt`, `/media/<user>` and `/run/media/<user>`, and in `~/Games`.
 
 The launcher needs `libxkbcommon-x11` on X11 (it says so before opening its window if it is missing), `zenity` or `kdialog` for the folder dialog (the path can always be typed), and `xdg-open` to open links and folders.
 

@@ -708,6 +708,8 @@ fn a_new_version_in_its_own_folder_is_taken_up_with_settings_and_saves() {
     assert_eq!(app.larp_root(), new);
     assert_eq!(app.own_folder.offer, None);
     assert_eq!(app.larp_version().as_deref(), Some("v1.5"));
+    // Its shader cache can be offered later.
+    assert_eq!(app.cfg.earlier_roots, [d.larp_root.to_string_lossy()]);
     assert_eq!(read(&new.join("user.env")), env);
     assert_eq!(app.env.get("LARP_REFLEX").as_deref(), Some("boost"));
     assert_eq!(
@@ -1391,6 +1393,65 @@ fn windows_app(tag: &str) -> (demo::Demo, TestApp) {
 
 fn setting(key: &str) -> &'static larpcity_launcher::core::settings_schema::Setting {
     larpcity_launcher::core::settings_schema::Setting::by_key(key).unwrap()
+}
+
+/// A new version in a new folder: the launcher finds the old folder beside it.
+#[test]
+fn an_old_shader_cache_is_copied_after_asking() {
+    use larpcity_launcher::ui::app::{Confirm, Pick};
+    let (d, mut app) = windows_app("old-cache");
+    app.cfg.onboarded = true;
+    let old = d.home.join("Larp rc.1");
+    std::fs::create_dir_all(old.join("bin")).unwrap();
+    std::fs::create_dir_all(old.join("linux")).unwrap();
+    std::fs::write(old.join("bin/larp.exe"), "never run").unwrap();
+    std::fs::write(old.join("linux/run.sh"), "never run").unwrap();
+    std::fs::write(old.join("BUILD.txt"), "LarpCity v1.4-rc.1 - fixture\r\n").unwrap();
+    let theirs = old.join("cache");
+    let key = "0123456789abcdef0123456789abcdef\n";
+    for (rel, text) in [
+        ("shaders/ab/cdef", "shader"),
+        ("pipelines/blobs-x/0a/bcde", "blob"),
+        ("pipelines/drawn-pipelines.txt", key),
+        ("safe-mode.marker", "of the old folder"),
+    ] {
+        std::fs::create_dir_all(theirs.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(theirs.join(rel), text).unwrap();
+    }
+    let cache = app.places().cache;
+    let drawn = cache.join("pipelines").join("drawn-pipelines.txt");
+    let _ = std::fs::remove_file(cache.join("safe-mode.marker"));
+
+    wait(&mut app, "the offer", |a| a.carry.offer.is_some());
+    let offer = app.carry.offer.clone().unwrap();
+    assert_eq!(offer.folder, old);
+    assert_eq!(offer.version.as_deref(), Some("v1.4-rc.1"));
+    app.measure_cache(offer);
+    wait(&mut app, "the question", |a| a.confirm.is_some());
+    assert!(!drawn.exists(), "nothing happens before the answer");
+    let Some(Confirm::CarryCache(plan)) = app.confirm.take() else {
+        panic!("another question");
+    };
+    assert_eq!((plan.files, plan.pipelines), (2, 1));
+    app.confirmed(Confirm::CarryCache(plan));
+    assert!(app.can_play().is_err(), "no start while the cache is copied");
+    wait(&mut app, "the copy", |a| a.task.is_none());
+    assert_eq!(last_kind(&app), NoticeKind::Success, "{:?}", app.notices);
+    assert_eq!(read(&drawn), key);
+    assert_eq!(read(&cache.join("shaders/ab/cdef")), "shader");
+    assert!(!cache.join("safe-mode.marker").exists());
+    assert_eq!(read(&theirs.join("safe-mode.marker")), "of the old folder");
+    assert!(app.carry.offer.is_none());
+
+    // By hand: the folder in use is refused, and one with no cache too.
+    for wrong in [cache, d.home.join("mods")] {
+        app.confirm = None;
+        app.notices.clear();
+        app.folder_picked(Pick::OldCache, wrong.to_string_lossy().into_owned());
+        wait(&mut app, "the refusal", |a| !a.notices.is_empty());
+        assert_eq!(last_kind(&app), NoticeKind::Error, "{:?}", app.notices);
+        assert!(app.confirm.is_none());
+    }
 }
 
 /// The report: frame generation chosen in the launcher could not be changed in F10,

@@ -83,6 +83,7 @@ impl App {
         cfg.larp_root = root.to_owned();
         self.own_folder
             .remember_choice(path, &mut cfg.own_folder_declined);
+        self.remember_root(path, &mut cfg);
 
         let commit = || {
             // The new folder could disappear while settings are being carried.
