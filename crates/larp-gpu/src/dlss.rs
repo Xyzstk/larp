@@ -77,6 +77,22 @@ fn wanted_for(value: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
+mod waits_for_start_tests {
+    use super::waits_for_start_on;
+
+    #[test]
+    fn a_change_waits_on_amd_cards_under_windows_unless_asked() {
+        assert!(waits_for_start_on(None, true, false));
+        assert!(!waits_for_start_on(None, true, true), "Wine's driver is another");
+        assert!(!waits_for_start_on(None, false, false));
+        for (amd, wine) in [(true, false), (true, true), (false, false)] {
+            assert!(!waits_for_start_on(Some(true), amd, wine));
+            assert!(waits_for_start_on(Some(false), amd, wine));
+        }
+    }
+}
+
+#[cfg(test)]
 mod wanted_tests {
     use super::wanted_for;
 
@@ -214,6 +230,21 @@ pub fn not_used(why: &str) {
 /// What is asked for is taken while the title runs.
 pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
+}
+
+/// Whether an upscaler or render size chosen while playing waits for the next
+/// start (`LARP_UPSCALER_LIVE`): unless said otherwise on AMD cards under
+/// Windows, where every run on record that changed one lost the device two to
+/// five seconds after the title's frame reset.
+pub fn waits_for_start() -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_UPSCALER_LIVE"));
+    let amd = crate::host::host_if_initialized().is_some_and(|h| h.is_amd());
+    waits_for_start_on(asked, amd, crate::host::on_wine())
+}
+
+fn waits_for_start_on(live: Option<bool>, amd: bool, wine: bool) -> bool {
+    !live.unwrap_or(!amd || wine)
 }
 
 /// For the settings menu: how the upscaler stands against what was asked

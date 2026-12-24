@@ -719,6 +719,7 @@
         "setting.start_reason.hdr_output": "der HDR-Zustand des Displays wird dem Titel mitgeteilt und der Farbraum der Swapchain einmalig beim Start gewählt",
         "setting.start_reason.hdr_peak_nits": "die Spitzenhelligkeit des Displays wird dem Titel einmalig beim Start mitgeteilt",
         "setting.start_reason.hud_reset": "der experimentelle HUD-Frame-Reset ist nicht verfügbar",
+        "setting.start_reason.loses_device": "eine Änderung im laufenden Spiel kann auf AMD-Karten zum Verlust des Grafikgeräts führen",
         "setting.start_reason.no_update_hook": "kein Hook für die Update-Bedingung des Einstellungs-Managers",
         "setting.start_reason.no_upscaler_or_reset": "weder DLSS noch FSR aktiv, oder kein Hook für den Frame-Reset",
         "setting.start_reason.resolution": "der Titel erstellt Fenster und Backbuffer einmalig beim Start in dieser Größe",

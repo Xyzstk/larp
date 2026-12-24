@@ -715,6 +715,7 @@
         "setting.start_reason.hdr_output": "o estado HDR da tela é informado ao título e o espaço de cor da swap chain é escolhido uma vez na inicialização",
         "setting.start_reason.hdr_peak_nits": "o brilho máximo da tela é informado ao título uma vez na inicialização",
         "setting.start_reason.hud_reset": "o reinício de quadros do HUD experimental não está disponível",
+        "setting.start_reason.loses_device": "alterar durante o jogo pode causar a perda do dispositivo gráfico em placas AMD",
         "setting.start_reason.no_update_hook": "sem hook da condição de atualização do gerenciador de configurações",
         "setting.start_reason.no_upscaler_or_reset": "não há DLSS nem FSR, ou não há hook da reinicialização de quadros do jogo",
         "setting.start_reason.resolution": "o jogo cria a janela e os back buffers neste tamanho uma vez, na inicialização",

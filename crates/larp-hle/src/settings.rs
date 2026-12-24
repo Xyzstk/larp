@@ -65,6 +65,10 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+/// Why an upscaler change waits for the next start on AMD cards
+/// (`larp_gpu::dlss::waits_for_start`).
+const LOSES_THE_DEVICE: &str = "changing it while playing can lose the graphics device on AMD cards";
+
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -92,6 +96,11 @@ impl Opt {
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+            }
+            When::Reset
+                if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && larp_gpu::dlss::waits_for_start() =>
+            {
+                When::Start(LOSES_THE_DEVICE)
             }
             w => w,
         }

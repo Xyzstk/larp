@@ -230,6 +230,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         },
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        super::LOSES_THE_DEVICE => "setting.start_reason.loses_device",
         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
         "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
         _ => return None,
@@ -478,6 +479,7 @@ mod tests {
                 "the experimental HUD frame reset is unavailable",
                 "setting.start_reason.hud_reset",
             ),
+            (crate::settings::LOSES_THE_DEVICE, "setting.start_reason.loses_device"),
         ] {
             assert!(
                 larp_core::i18n::lookup(key).is_some(),

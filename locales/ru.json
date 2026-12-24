@@ -713,6 +713,7 @@
     "setting.start_reason.hdr_output": "состояние HDR дисплея передаётся приложению, а цветовое пространство swap chain выбирается один раз при запуске",
     "setting.start_reason.hdr_peak_nits": "пиковая яркость дисплея передаётся приложению один раз при запуске",
     "setting.start_reason.hud_reset": "экспериментальный сброс кадра HUD недоступен",
+    "setting.start_reason.loses_device": "смена во время игры может привести к потере графического устройства на картах AMD",
     "setting.start_reason.no_update_hook": "изменение этой настройки на ходу недоступно",
     "setting.start_reason.no_upscaler_or_reset": "масштабирование или обновление графики на ходу недоступно",
     "setting.start_reason.resolution": "окно и буферы вывода создаются при запуске",
