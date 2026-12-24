@@ -292,6 +292,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Opt-in direct-list compute buffer copy (`direct_stream_ops`, `list`, `barriers`):
     // runtime copy dispatch only, never alters shader translation or PSO descriptions.
     "LARP_COMPUTE_COPY_DIRECT",
+    // Where prebuilt ray-tracing structures lie and how large they are (`rt::compact`).
+    "LARP_RT_COMPACT_PREBUILT",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
@@ -1159,6 +1161,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("root.rs", include_str!("../root.rs")),
     ("rootsize.rs", include_str!("../rootsize.rs")),
     ("rt.rs", include_str!("../rt.rs")),
+    ("rt/compact.rs", include_str!("../rt/compact.rs")),
     ("sampler.rs", include_str!("../sampler.rs")),
     ("shader_cache.rs", include_str!("../shader_cache.rs")),
     ("shader_replace.rs", include_str!("../shader_replace.rs")),

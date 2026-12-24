@@ -47,7 +47,8 @@
 //! streamed resource) are the one kind named by a title address, an address of streamed
 //! memory. Each lies in a range on 256 bytes of a buffer of the layer's that several share
 //! ([`Slab`], [`Lease`]); a rehydrate at a mapped address builds into the same range when it
-//! is large enough, else into a new one. One ends when the streamed memory its address lies
+//! is large enough, else into a new one (always into a new one where [`compact`] may copy the
+//! one that stands there). One ends when the streamed memory its address lies
 //! in is taken back ([`released`]), as on the console, where it is bytes of that memory; its
 //! range is free again once no top level built while it was alive can name it ([`Lease`]).
 //! No buffer of the layer's that holds structures has a card range that meets streamed
@@ -112,6 +113,8 @@ use windows::core::{Interface, PCSTR, s};
 use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition, uav_barrier_for};
 use crate::sparse::{Class, Span, Sparse};
+
+mod compact;
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
@@ -2493,6 +2496,9 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// A rehydrate's: built with `ALLOW_COMPACTION`, which the title did not ask for, for the
+    /// layer to compact ([`compact`]).
+    compacts: bool,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -2864,6 +2870,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = (i, d);
         if let Some(mut job) = job_with_header(dest, hdr) {
             job.flags &= !0x20;
+            if compact::on() && compact::takes(job.top, job.count, job.flags) {
+                job.flags |= ALLOW_COMPACTION;
+                job.compacts = true;
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2936,7 +2946,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         };
         // A replacement may need a larger destination or a different
         // source interval. A compact destination cannot hold a full clone.
-        if (from.gpu, from.size, from.top) != source_layout
+        // (its compacted copy may have taken a prebuilt one's place since: smaller, so a clone
+        // of it fits as well)
+        let compacted_since = compact.is_none()
+            && from.lease.is_some()
+            && compact::stands_in(compact::on(), (from.size, from.top), (source_layout.1, source_layout.2));
+        if ((from.gpu, from.size, from.top) != source_layout && !compacted_since)
             || (compact.is_some()
                 && (!from.compactable || keeps_whole(from.updatable) || from.compacted_size() != compact))
         {
@@ -4586,6 +4601,7 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
                 &mut batch_scratch,
             );
         }
+        compact::step(l);
         SCRATCH_MOST.fetch_max(batch_scratch, Ordering::Relaxed);
         passes
     });
@@ -5069,6 +5085,8 @@ fn record_jobs(
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
     let mut pending = PendingBuilds::<Structure>::new();
+    // The structures the layer is to compact (job, name, range, compacted size's qword).
+    let mut to_compact: Vec<(usize, u64, Arc<Lease>, (Arc<PostBuild>, u32))> = Vec::new();
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(usize, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
     {
@@ -5107,7 +5125,9 @@ fn record_jobs(
                         let m = map_read();
                         prior.or_else(|| m.as_ref().and_then(|m| m.get(&job.dest))).and_then(|s| {
                             let lease = s.lease.as_ref()?;
-                            (s.top == job.top && s.size >= info.ResultDataMaxSizeInBytes)
+                            (s.top == job.top
+                                && s.size >= info.ResultDataMaxSizeInBytes
+                                && compact::in_place(compact::on(), s.updatable))
                                 .then(|| (s.resource.clone(), s.gpu, Some(lease.clone())))
                         })
                     };
@@ -5289,6 +5309,9 @@ fn record_jobs(
             if let (true, Some((_, s))) = (sized_here(slot.is_some(), flags, keeps_whole), &slot) {
                 cpu_sizes.push((k, *s, info.ResultDataMaxSizeInBytes));
             }
+            if job.compacts && let (Some(lease), Some(slot)) = (&lease, &slot) {
+                to_compact.push((k, job.dest, lease.clone(), slot.clone()));
+            }
             if job.top {
                 tops.push((k, resource.clone(), gpu, span.clone(), holds.clone()));
             }
@@ -5297,8 +5320,12 @@ fn record_jobs(
             if updating && current.is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let (compacted, updated) =
-                if updating { (current.and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let (compacted, updated) = if updating {
+                (current.and_then(|s| s.compacted.clone()), slot)
+            } else {
+                // (the title did not ask for a structure it can compact)
+                (slot.filter(|_| !job.compacts), None)
+            };
             if scoped_rt {
                 dest_resources.push(resource.clone());
             }
@@ -5315,7 +5342,7 @@ fn record_jobs(
                 holds,
                 range,
                 ranges,
-                compactable,
+                compactable: compactable && !job.compacts,
                 compacted,
                 updated,
                 indices: job.kept.clone(),
@@ -5361,6 +5388,7 @@ fn record_jobs(
             }
             drop_unallocated_scratch(&mut descs, &mut scratch_at, &mut writes, &mut cpu_sizes, &failed);
             tops.retain(|(k, ..)| failed.binary_search(k).is_err());
+            to_compact.retain(|(k, ..)| failed.binary_search(k).is_err());
             if descs.is_empty() {
                 return passes;
             }
@@ -5540,6 +5568,7 @@ fn record_jobs(
         shown_built(l, jobs[*k].dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), jobs, &descs);
+    compact::built(l, to_compact.into_iter().map(|(_, name, range, slot)| (name, range, slot)).collect());
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
