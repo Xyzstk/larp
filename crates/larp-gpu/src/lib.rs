@@ -206,7 +206,7 @@ pub use host::{
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
-pub use drivercache::shutdown as shutdown_driver_cache_trim;
+pub use drivercache::{feed_watchdog_at as feed_watchdog_in_driver_at, shutdown as shutdown_driver_cache_trim};
 pub use titleviews::title_memory_view;
 
 /// Starts the periodic memory diagnostics worker before title/present threads begin.

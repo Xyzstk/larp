@@ -522,6 +522,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Whether the NVIDIA driver's mapped DXCache views are trimmed from our
     // working set (`crate::drivercache`): memory only.
     "LARP_DRIVER_CACHE_TRIM",
+    // When the driver opens its cache file.
+    "LARP_DRIVER_CACHE_EARLY",
     // The card's memory reserved for the process on a small card, opt-in
     // (`crate::cardmem`): what the system keeps for it, not how a pipeline
     // is made.

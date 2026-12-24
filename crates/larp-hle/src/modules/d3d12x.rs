@@ -58,8 +58,9 @@ pub fn set_default_present_cap(width: u32, height: u32) {
 }
 
 /// The title's watchdog heartbeat is at `at`: it is fed while the title's
-/// threads wait for pipelines.
+/// threads wait for pipelines, or NVIDIA's driver reads its shader cache.
 pub fn feed_watchdog_at(at: usize) {
+    larp_gpu::feed_watchdog_in_driver_at(at);
     larp_gpu::pipeline::feed_watchdog_at(at);
 }
 

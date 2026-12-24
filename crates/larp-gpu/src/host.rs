@@ -172,6 +172,11 @@ pub(crate) fn is_intel_vendor() -> bool {
     host_vendor() == INTEL
 }
 
+/// Whether the host is an NVIDIA card on NVIDIA's own Windows driver (not under Wine).
+pub(crate) fn is_nvidia_on_windows() -> bool {
+    nvidia_driver_for_host(on_wine(), Some(host_vendor()), None)
+}
+
 /// [`is_intel`] and [`is_intel_vendor`] of an adapter's vendor id, under Wine or not.
 fn intel_for(vendor: u32, wine: bool) -> (bool, bool) {
     (vendor == INTEL && !wine, vendor == INTEL)
@@ -6406,7 +6411,7 @@ fn early_feed_skips_without_host() {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
+    HOST.get_or_init(|| match crate::drivercache::watched(create) {
         Ok(mut host) => {
             // Shader capabilities first: a card refused for them is not
             // told that `LARP_ALLOW_NO_RT` bypasses the ray-tracing check.
@@ -6420,6 +6425,7 @@ pub(crate) fn host() -> Option<&'static Host> {
                     Ok(()) => {
                         host.ahead_owner = crate::ahead::claim_host_owner();
                         crate::drivercache::start();
+                        crate::drivercache::check_early();
                         crate::driverthreads::start(background_work_off(
                             std::env::var("LARP_D3D12_BACKGROUND").ok().as_deref(),
                             is_intel(),
@@ -9100,10 +9106,13 @@ impl PlanePass {
     }
 
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
-        use windows::core::s;
         let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+        Self::make_from(device, if steps { PLANE_STEPS } else { PLANE_FLOATS }, format)
+    }
+
+    fn make_from(device: &ID3D12Device, source: &str, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
+        use windows::core::s;
         let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
-        let source = if steps { PLANE_STEPS } else { PLANE_FLOATS };
         let ps = compile(source, s!("plane"), s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
@@ -9159,6 +9168,93 @@ impl PlanePass {
             let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
             Ok((root, pipeline))
         }
+    }
+}
+
+/// The first pipeline of a run that no cache holds, made in play, must not be
+/// what has NVIDIA's driver open its cache file
+/// ([`crate::drivercache::check_early`]). Whether it did shows in the views of
+/// that file mapped before and after, so no time is measured and a small file
+/// does.
+///
+/// A program's first start in a folder makes the driver open the file with the
+/// device already: run each test alone, in a new folder, twice, and judge the
+/// second start. The control says whether the driver still works this way.
+#[cfg(test)]
+mod driver_cache_in_play_test {
+    use super::*;
+    use crate::drivercache::{in_tests, views};
+    use std::sync::atomic::Ordering;
+
+    type Views = Vec<(usize, usize)>;
+
+    /// The driver cache's views before and after a new pipeline made in play,
+    /// with the early check or without; `None` where there is nothing to test.
+    fn around_a_new_pipeline(check_early: bool) -> Option<(Views, Views)> {
+        in_tests::ASKED.store(check_early, Ordering::Relaxed);
+        let host = host().filter(|_| is_nvidia_on_windows());
+        let Some(host) = host else {
+            println!("skipped: no NVIDIA card with its Windows driver");
+            return None;
+        };
+        // Bounded: a check that never ends fails here and does not hang.
+        for _ in 0..1_800 {
+            if !check_early || in_tests::DONE.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(in_tests::DONE.load(Ordering::Acquire), check_early, "the early check's end, in 180 s");
+        let before = views();
+        let now = std::time::UNIX_EPOCH.elapsed().expect("a clock past 1970");
+        make_unseen_pipeline(&host.device, now.as_nanos() as u32).expect("a new pipeline");
+        let after = views();
+        println!("driver cache views before {before:x?}, after {after:x?}");
+        assert!(!after.is_empty(), "no driver cache seen: is its folder NVIDIA\\DXCache?");
+        Some((before, after))
+    }
+
+    #[test]
+    #[ignore = "needs an NVIDIA card and a process of its own, run twice: see above"]
+    fn a_new_pipeline_in_play_opens_no_driver_cache() {
+        if let Some((before, after)) = around_a_new_pipeline(true) {
+            assert_eq!(before, after, "a pipeline made in play had the driver open its cache file");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs an NVIDIA card and a process of its own, run twice: see above"]
+    fn control_without_the_early_check_it_does() {
+        if let Some((before, after)) = around_a_new_pipeline(false) {
+            assert_ne!(before, after, "the driver opened its cache file earlier: is this the second start?");
+        }
+    }
+}
+
+/// Makes, and lets go, a pipeline no cache holds: the plane pass's with the
+/// number `salt` in its pixel shader. For `crate::drivercache::check_early`;
+/// nothing is drawn with it.
+pub(crate) fn make_unseen_pipeline(device: &ID3D12Device, salt: u32) -> windows::core::Result<()> {
+    PlanePass::make_from(device, &unseen_source(salt), DXGI_FORMAT(40)).map(drop)
+}
+
+/// [`PLANE_FLOATS`] with `salt` in it as an integer, so that every bit of it is
+/// in the compiled code: as a float, near salts round to one shader, which the
+/// runtime's cache may already hold.
+fn unseen_source(salt: u32) -> String {
+    PLANE_FLOATS.replace("0, 0));", &format!("0, 0)) + (uint(p.y) == {salt}u ? 1.0 : 0.0);"))
+}
+
+#[cfg(test)]
+mod unseen_source_tests {
+    #[test]
+    fn every_salt_is_another_shader() {
+        use windows::core::s;
+        let code = |source: &str| super::compile(source, s!("plane"), s!("ps_5_1")).expect("compiles");
+        // Neighbours, the size of the seconds since 1970: compiled, not only as text.
+        let (a, b) = (code(&super::unseen_source(1_797_958_594)), code(&super::unseen_source(1_797_958_595)));
+        assert_ne!(a, b);
+        assert_ne!(a, code(super::PLANE_FLOATS));
     }
 }
 

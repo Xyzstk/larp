@@ -35,14 +35,21 @@
 //! eviction until a 16–24 GiB native Windows NVIDIA soak confirms a net
 //! benefit without frame-time regression. Runtime-only: does not affect
 //! shader translation or pipeline cache keys (`Cache: NONE`).
+//!
+//! Whatever that switch says, [`check_early`] has the driver open its cache file
+//! as soon as the host device exists (`LARP_DRIVER_CACHE_EARLY=0` leaves that out).
+//! The pages read stay in the working set as after the same read in play; the
+//! trimmer, where it is on, takes them out.
 
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Environment variable controlling NVIDIA driver cache working-set trimming.
 const SWITCH: &str = "LARP_DRIVER_CACHE_TRIM";
+/// Environment variable that turns [`check_early`] off.
+const EARLY: &str = "LARP_DRIVER_CACHE_EARLY";
 /// Periodic address-space walk interval, in milliseconds.
 const PERIOD_MS: u64 = 60_000;
 /// Quiet time after a burst of newly created pipelines before walking, in ms.
@@ -448,6 +455,140 @@ pub(crate) fn start() {
     });
 }
 
+/// How often the title's watchdog is fed while the driver works ([`Feed`]).
+const FEED_EVERY: Duration = Duration::from_millis(500);
+/// How many times at most: 180 s. Past them a stall is a hang.
+const FEEDS_MOST: u32 = 360;
+/// The title's watchdog heartbeat (0: not known for this build).
+static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`).
+/// `crate::pipeline::feed_watchdog_at` has it too, for the title's own waits;
+/// the driver's stretches are fed from here, as `pipeline/make.rs` is one of
+/// the warm manifest's sources and an edit there rebuilds every player's.
+pub fn feed_watchdog_at(at: usize) {
+    HEARTBEAT.store(at, Ordering::Relaxed);
+}
+
+/// Feeds the title's 30-second watchdog from a thread of its own until dropped,
+/// [`FEEDS_MOST`] times at most.
+struct Feed(Arc<(Mutex<bool>, Condvar)>);
+
+impl Feed {
+    fn start() -> Self {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let seen = Arc::clone(&stop);
+        let spawned = std::thread::Builder::new().name("larp-driver-watchdog-feed".into()).spawn(move || {
+            feed_until(&seen, FEED_EVERY, FEEDS_MOST, || {
+                let at = HEARTBEAT.load(Ordering::Relaxed);
+                if at != 0 {
+                    // SAFETY: the heartbeat of this build of the title
+                    // (`larp_loader::watchdog_heartbeat`), an aligned 8-byte
+                    // value in its mapped data; the title only stores times
+                    // there and compares them.
+                    unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+                }
+            });
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "driver shader cache: no thread to feed the title's watchdog");
+        }
+        Self(stop)
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0.1.notify_all();
+    }
+}
+
+/// Calls `feed` once every `every`, `most` times or until `stop` is set.
+fn feed_until(stop: &(Mutex<bool>, Condvar), every: Duration, most: u32, mut feed: impl FnMut()) {
+    for _ in 0..most {
+        let stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (stopped, _) = stop.1.wait_timeout_while(stopped, every, |s| !*s).unwrap_or_else(|e| e.into_inner());
+        if *stopped {
+            return;
+        }
+        drop(stopped);
+        feed();
+    }
+}
+
+/// Runs `make`, which makes the host device, with the title's watchdog fed:
+/// the driver may read its whole cache file there already.
+pub(crate) fn watched<T>(make: impl FnOnce() -> T) -> T {
+    let _feed = Feed::start();
+    make()
+}
+
+/// Has NVIDIA's driver open its shader cache now, while the title loads.
+///
+/// The driver opens the file (`.nvph`) once a run, at the first pipeline of any
+/// kind it has to look up itself, and reads all of it; every other pipeline
+/// waits meanwhile. With a large file on a slow disk that can take longer than
+/// the title's watchdog allows. The title's own pipelines mostly come with
+/// blobs, so without this the first such pipeline may be made in play.
+///
+/// So one no cache holds is made here, on a thread of its own, with the
+/// watchdog fed. A pipeline of the title's that comes before the read has ended
+/// waits for it as it would have anyway, but while the title loads.
+pub(crate) fn check_early() {
+    if !crate::host::is_nvidia_on_windows() {
+        return;
+    }
+    // The test program's many tests that make a host need none of this.
+    #[cfg(test)]
+    if !in_tests::ASKED.load(Ordering::Relaxed) {
+        return;
+    }
+    if larp_core::switch::asked_in(EARLY, std::env::var_os(EARLY).as_deref()) == Some(false) {
+        tracing::info!("driver shader cache: not opened ahead (LARP_DRIVER_CACHE_EARLY=0)");
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp-driver-cache-check".into()).spawn(|| {
+        // (Waits for the host being made, which started this thread.)
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let feed = Feed::start();
+        let began = Instant::now();
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u32);
+        let made = crate::host::make_unseen_pipeline(&host.device, salt);
+        let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match made {
+            Ok(()) if ms >= 5_000 => tracing::warn!(
+                ms,
+                "driver shader cache: NVIDIA's driver read its whole cache file before the first pipeline; a smaller \
+                 file or a faster disk makes this shorter (larp nv-profile --dxcache-dir)"
+            ),
+            Ok(()) => tracing::info!(ms, "driver shader cache: opened ahead of the title's first frame"),
+            Err(error) => tracing::warn!(%error, ms, "driver shader cache: not opened ahead"),
+        }
+        drop(feed);
+        #[cfg(test)]
+        in_tests::DONE.store(true, Ordering::Release);
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "driver shader cache: no thread to open it ahead");
+    }
+}
+
+/// For the test of [`check_early`] in `crate::host`.
+#[cfg(test)]
+pub(crate) mod in_tests {
+    use super::AtomicBool;
+
+    /// Set before the host is made: check the cache in this test program.
+    pub(crate) static ASKED: AtomicBool = AtomicBool::new(false);
+    /// The check has ended. Its Release store pairs with the test's Acquire load.
+    pub(crate) static DONE: AtomicBool = AtomicBool::new(false);
+}
+
 /// Notifies the trimmer that a host pipeline was just created, scheduling a
 /// post-burst walk once pipeline creation goes quiet.
 pub(crate) fn pipeline_made() {
@@ -495,7 +636,7 @@ fn set_idle_priority() {
 
 /// Walks our process address space and returns `(base, size)` for committed,
 /// clean mapped file views whose backing file lies in the NVIDIA driver cache.
-fn views() -> Vec<(usize, usize)> {
+pub(crate) fn views() -> Vec<(usize, usize)> {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -746,6 +887,7 @@ mod tests {
             r"\Device\HarddiskVolume3\Users\me\AppData\Local\Intel\ShaderCache\x.bin",
             r"\Device\HarddiskVolume3\Windows\System32\nvidia\nvgpucomp64.dll",
             r"\Device\HarddiskVolume3\Games\NVIDIADXCache\x.nvph",
+            r"\Device\HarddiskVolume5\caches\shaders\x.nvph",
         ] {
             assert!(!is_driver_cache_path(&wide(no)), "expected no match for {no}");
         }
@@ -1262,5 +1404,22 @@ mod tests {
         // Decoy mapped view and private buffer remain untouched and readable.
         assert_eq!(private_decoy[0], 9);
         assert_eq!(decoy_view.touch_all_pages(), 3 * (decoy_len / PAGE) as u64);
+    }
+
+    #[test]
+    fn the_watchdog_is_fed_until_told_to_stop_and_not_for_a_hang() {
+        let stop = (Mutex::new(false), Condvar::new());
+        let mut fed = 0;
+        feed_until(&stop, Duration::ZERO, 7, || fed += 1);
+        assert_eq!(fed, 7, "a stretch that never ends is fed no longer than the most");
+        let mut fed = 0;
+        feed_until(&stop, Duration::ZERO, 7, || {
+            fed += 1;
+            if fed == 3 {
+                *stop.0.lock().unwrap() = true;
+            }
+        });
+        assert_eq!(fed, 3, "not fed after the stop");
+        assert_eq!(FEED_EVERY * FEEDS_MOST, Duration::from_secs(180));
     }
 }
