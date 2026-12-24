@@ -5355,17 +5355,22 @@ pub(super) mod gpu {
     /// holds the first view's descriptor, then `body` runs. Translated as `emit` does, and
     /// validated where `dxil.dll` is.
     fn build_two_view_cs(body: &[u32]) -> HostShader {
+        build_two_view_cs_with(body, 4)
+    }
+
+    /// [`build_two_view_cs`], the second view's descriptor of `second` dwords: 8 for an image.
+    fn build_two_view_cs_with(body: &[u32], second: u8) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         words.extend_from_slice(body);
         words.push(S_ENDPGM);
-        let used = |at: u32| UsedResource {
+        let used = |at: u32, dwords: u8| UsedResource {
             kind: ResourceType::Uav,
             root: RootType::Table,
             table_offset_dwords: at,
             lower_bound: at / 8,
             stride: 0,
-            dwords: 4,
+            dwords,
             user_data: 4,
             slot: 1,
         };
@@ -5377,7 +5382,7 @@ pub(super) mod gpu {
                 RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
                 RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
             ],
-            used: vec![used(0), used(8)],
+            used: vec![used(0, 4), used(8, second)],
             io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -5456,6 +5461,12 @@ pub(super) mod gpu {
     /// second that of bytes 256..512 (slot 1); the table's list (t252) names them. The buffer's
     /// 128 dwords after the run.
     fn run_two_views(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
+        run_two_views_with(host, shader, None)
+    }
+
+    /// [`run_two_views`]; with `texture`, the second view is an unordered view in that 32-bit
+    /// format of a texture of 4 by 1 texels, which follow the buffer's 128 dwords in the result.
+    fn run_two_views_with(host: &Host, shader: &HostShader, texture: Option<DXGI_FORMAT>) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
@@ -5470,7 +5481,7 @@ pub(super) mod gpu {
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
             let target = buffer(device, 512, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-            let back = buffer(device, 512, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let back = buffer(device, 1024, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -5506,6 +5517,31 @@ pub(super) mod gpu {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k as usize * step };
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
             }
+            let texture = match texture {
+                Some(format) => {
+                    let desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 4,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    };
+                    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                    let mut made: Option<ID3D12Resource> = None;
+                    device
+                        .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut made)
+                        .map_err(|e| e.to_string())?;
+                    let made = made.ok_or("no texture")?;
+                    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step };
+                    device.CreateUnorderedAccessView(&made, None, None, at);
+                    Some((made, format))
+                }
+                None => None,
+            };
             // the table's list: the descriptor at table byte b is the view at the slot in dword b / 32
             const LIST: [u32; 2] = [0, 1];
             let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -5542,11 +5578,19 @@ pub(super) mod gpu {
                 }
             }
             let dwords = shader.user_data_dwords().max(1) as usize;
+            // As the host tells it (`larp-gpu` `draw.rs`): the address of the buffer view at the
+            // start of the table entry at `dword`, 0 for a view of a texture.
+            let view_address = |dword: u32| match dword / 8 {
+                1 if texture.is_some() => 0,
+                k => target.GetGPUVirtualAddress() + 256 * u64::from(k),
+            };
             let mut ud = vec![0u32; dwords];
             for u in &shader.user_data {
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) | (RootType::Table, 1) => 0,
                     (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                    (RootType::Other(crate::emit::USER_VIEW_ADDRESS), 1) => view_address(u.dword) as u32,
+                    (RootType::Other(code), 1) if code == crate::emit::USER_VIEW_ADDRESS + 1 => (view_address(u.dword) >> 32) as u32,
                     (RootType::Other(crate::emit::USER_TABLE_WORD), 1) => super::list_word(&LIST, 0, u.dword),
                     other => return Err(format!("unexpected user data {other:?}")),
                 };
@@ -5555,6 +5599,26 @@ pub(super) mod gpu {
             list.Dispatch(1, 1, 1);
             list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyBufferRegion(&back, 0, &target, 0, 512);
+            if let Some((texture, format)) = &texture {
+                list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: borrowed pointers the locations never release.
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 512,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: *format, Width: 4, Height: 1, Depth: 1, RowPitch: 256 },
+                        },
+                    },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
             list.Close().map_err(|e| e.to_string())?;
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
@@ -5571,10 +5635,97 @@ pub(super) mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), 128).to_vec();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), if texture.is_some() { 132 } else { 128 }).to_vec();
             back.Unmap(0, None);
             Ok(out)
         }
+    }
+
+    /// An `image_store` reaches a view of its channels' class with its bits kept: integer data,
+    /// and the bits of 1.0 on a texture the program also does integer atomics on or that
+    /// `by_hash` names (which are read back as a float too), through R32_UINT; the same 1.0
+    /// otherwise through R32_FLOAT. With `LARP_TEST_GBV` the hardware backend must run and the
+    /// debug layer must report nothing. This checks the bits, not the handle's class: an RTX
+    /// 3070 Ti and WARP keep them through a float handle too, and the debug layer did not report
+    /// one there. The translation tests (`lower.rs`, `int_image_load_tests`) check the class.
+    #[test]
+    fn image_stores_keep_their_bits_in_integer_and_float_views() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
+        // Image instructions of a 2D view in s[16:23] at the texel (v1, v2).
+        let image = |op: u32, dmask: u32, data: u32, at: u32| {
+            [0x3C << 26 | op << 18 | dmask << 8 | 1 << 3, (16 >> 2) << 16 | data << 8 | at]
+        };
+        // s_load_dwordx8 s[16:23], s[4:5], 32 (the table's second descriptor); v1 = v2 = 0
+        let start = vec![0x3D << 26 | 0x03 << 18 | 16 << 6 | 4 >> 1, 125 << 25 | 32, vop1(0x001, 1, 128), vop1(0x001, 2, 128)];
+        let ones: Vec<u32> = (3..7).map(|v| vop1(0x001, v, 242)).collect();
+        // v_mov_b32 v7, 0x12345678; v_lshlrev_b32 v3..v6, 4, v7
+        let mut integers = [start.clone(), vec![vop1(0x001, 7, 255), 0x1234_5678]].concat();
+        integers.extend((3..7u32).map(|v| 0x1A << 25 | v << 17 | 7 << 9 | (128 + 4)));
+        integers.extend(image(8, 0xF, 3, 1));
+        // the store of 1.0, then v7 = the texel, v7 = 1.0 + v7 (v_add_f32), stored to the buffer
+        let mut floats = [start, ones].concat();
+        floats.extend(image(8, 0xF, 3, 1));
+        floats.extend(image(0, 1, 7, 1));
+        floats.push(0x03 << 25 | 7 << 17 | 7 << 9 | 242);
+        floats.extend(buffer_store_dword(7, 8, 0));
+        // image_atomic_umin of the texel (1, 0)
+        let mut atomics = floats.clone();
+        atomics.push(vop1(0x001, 1, 129));
+        atomics.extend(image(21, 1, 3, 1));
+
+        let named = Lowering { uint_image: Some((4, 8)), ..Lowering::default() };
+        let (one, two) = (1.0f32.to_bits(), 2.0f32.to_bits());
+        let cases = [
+            ("integer data", &integers, Lowering::default(), DXGI_FORMAT_R32_UINT, 0x2345_6780, 0),
+            ("a texture with atomics", &atomics, Lowering::default(), DXGI_FORMAT_R32_UINT, one, two),
+            ("a texture by hash", &floats, named, DXGI_FORMAT_R32_UINT, one, two),
+            ("float data", &floats, Lowering::default(), DXGI_FORMAT_R32_FLOAT, one, two),
+        ];
+        let mut wrong = Vec::new();
+        let mut ran = false;
+        for (what, body, lowering, format, texel, dword) in cases {
+            let shader = {
+                let _lowering = enter_lowering(lowering);
+                build_two_view_cs_with(body, 8)
+            };
+            for (backend, warp) in [("hardware", false), ("WARP", true)] {
+                let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let host = match checked_device(warp) {
+                    Ok(host) => host,
+                    Err(e) => {
+                        eprintln!("{backend}: no device: {e}");
+                        continue;
+                    }
+                };
+                clear_debug_messages(&host);
+                // (WARP may refuse the console's wave size)
+                if let Err(e) = host.compute_pipeline(&shader) {
+                    eprintln!("{backend}: no pipeline: {e}");
+                    continue;
+                }
+                let words = run_two_views_with(&host, &shader, Some(format)).unwrap_or_else(|e| panic!("{backend}, {what}: {e}"));
+                let messages = match debug_messages(&host) {
+                    Ok(messages) => messages,
+                    Err(e) if gbv => panic!("{backend}: LARP_TEST_GBV: {e}"),
+                    Err(_) => Vec::new(),
+                };
+                for (severity, m) in messages {
+                    eprintln!("{backend}, {what}: debug layer ({severity}): {m}");
+                    if gbv && severity <= 2 {
+                        wrong.push(format!("{backend}, {what}: {m}"));
+                    }
+                }
+                ran |= !warp;
+                eprintln!("{backend}, {what}: texel {:#x}, dword {:#x}", words[128], words[0]);
+                if (words[128], words[0]) != (texel, dword) {
+                    wrong.push(format!("{backend}, {what}: texel {:#x}, dword {:#x}", words[128], words[0]));
+                }
+            }
+        }
+        assert!(ran || !gbv, "LARP_TEST_GBV: the hardware backend did not run");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Lanes 0..7 of a wave of 32 load the table's second descriptor in a region the others

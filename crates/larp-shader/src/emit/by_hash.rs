@@ -440,6 +440,9 @@ pub(super) struct Lowering {
     pub fenced_meetings: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// Table view containing an unsigned image UAV accessed as bitcast floats:
+    /// user-data index and table dword.
+    pub uint_image: Option<(u8, u32)>,
 }
 
 #[cfg(test)]
@@ -475,6 +478,14 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        // Water polygon clipping LUT baker accesses its R32_UINT atomic working
+        // texture through bitcast float stores/loads (asuint(1.0f) reset and
+        // asfloat() blit), which cannot be distinguished from float views by ISA.
+        uint_image: match h {
+            0x6daa342503914b24 => Some((4, 0)),
+            0x2dc300328b06cea3 => Some((4, 8)),
+            _ => None,
+        },
     }
 }
 
@@ -494,6 +505,7 @@ thread_local! {
             rounded_points: false,
             fenced_meetings: false,
             uint_buffer: None,
+            uint_image: None,
         }) };
 }
 
@@ -863,7 +875,7 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, fenced_meetings, uint_buffer,
+            bounded_scalar_reads, rounded_points, fenced_meetings, uint_buffer, uint_image,
         } = l;
         tag(f, 4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -895,6 +907,11 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
         }
         if fenced_meetings {
             f.u64(11);
+        }
+        if let Some((user_data, dword)) = uint_image {
+            f.u64(12);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
         }
         any = true;
     }
@@ -1624,6 +1641,7 @@ mod tests {
             .chain(FENCED_MEETINGS.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
+            .chain([0x6daa342503914b24, 0x2dc300328b06cea3])
             .chain(super::super::sites::table_hashes())
             .collect();
         all_hashes.sort_unstable();
@@ -1801,6 +1819,13 @@ mod tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    #[test]
+    fn uint_image_names_water_distance_baker_slots_only() {
+        assert_eq!(lowering_of(0x6daa_3425_0391_4b24).uint_image, Some((4, 0)));
+        assert_eq!(lowering_of(0x2dc3_0032_8b06_cea3).uint_image, Some((4, 8)));
+        assert_eq!(lowering_of(0x6daa_3425_0391_4b25).uint_image, None);
     }
 }
 

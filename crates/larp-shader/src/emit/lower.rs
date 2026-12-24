@@ -20186,11 +20186,19 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked image")?;
         let store = name.starts_with("image_store");
-        let uav = store
-            || self
-                .used_kind(src)
-                .is_some_and(|u| u.kind == ResourceType::Uav);
+        let used = self.used_kind(src);
+        let uav = store || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        let uint_image = uav
+            && !*d16
+            && (used.is_some_and(|u| {
+                u.kind == ResourceType::Uav
+                    && super::by_hash::current_lowering().uint_image
+                        == Some((u.user_data, u.table_offset_dwords))
+                    && self
+                        .table_place(src)
+                        .is_some_and(|(_, dword)| dword == u.table_offset_dwords)
+            }) || self.has_image_atomic_on(src));
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -20311,6 +20319,7 @@ impl<'a> Lower<'a> {
             let Operand::Vector { reg, .. } = *data else {
                 return Err("image store data");
             };
+            let int_store = !*d16 && (uint_image || self.image_store_written_as_int(inst, (b, i)));
             let mut vals = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
@@ -20323,25 +20332,30 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     self.f16_to_f32(x)
+                } else if int_store {
+                    self.i32_of(v)?
                 } else {
                     self.float_of(v)?
                 });
             }
-            let h = self.handle(site, src, false, props)?;
+            let store_props = if int_store {
+                (kind | 0x1000, 0x405)
+            } else {
+                props
+            };
+            let h = self.handle(site, src, false, store_props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
             args.push(self.s.m.i8(0xF));
             let void = self.s.t.void;
-            self.s.op(
-                self.cur,
-                "textureStore.f32",
-                Attr::NoUnwind,
-                void,
-                67,
-                &args,
-            );
+            let store_op = if int_store {
+                "textureStore.i32"
+            } else {
+                "textureStore.f32"
+            };
+            self.s.op(self.cur, store_op, Attr::NoUnwind, void, 67, &args);
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -20398,7 +20412,7 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        let int_load = !sample && !*d16 && self.image_load_read_as_int(inst);
+        let int_load = !sample && !*d16 && (uint_image || self.image_load_read_as_int(inst));
         let load_props = if int_load {
             (kind | if uav { 0x1000 } else { 0 }, 0x405)
         } else {
@@ -21058,6 +21072,153 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Whether this program executes any `image_atomic_*` instruction on the
+    /// same image descriptor `src` (directly or via the same fixed table slot).
+    /// Image atomics require an integer (`R32_UINT`/`R32_SINT`/`R32G32_UINT`)
+    /// UAV, so non-d16 loads and stores on the same UAV must use integer DXIL
+    /// handles too. All but the exchange (`image_atomic_swap`), which an
+    /// `R32_FLOAT` UAV takes as well: it says nothing of the view.
+    fn has_image_atomic_on(&self, src: &Source) -> bool {
+        let place = self.table_place(src);
+        for (b, block) in self.x.p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.name().starts_with("image_atomic_") || inst.name() == "image_atomic_swap" {
+                    continue;
+                }
+                let Some(&other) = self.descriptors.get(&((b, i), false)) else {
+                    continue;
+                };
+                if other == src || (place.is_some() && self.table_place(other) == place) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `inst` is an `image_store` (non-d16) whose stored channels are
+    /// produced exclusively by integer operations or integer constants.
+    ///
+    /// Declaring integer UAV textures (`R32_UINT`, `R16_UINT`, `R8_UINT`, ...)
+    /// with `ElementType::F32` (`0x409`) and `textureStore.f32` compiles under
+    /// Vulkan (`vkd3d-proton`) to `OpTypeImage %float` + `OpImageWrite` against
+    /// a `VK_FORMAT_*_UINT` view (`VUID-vkCmd*-None-08611`). On AMD RADV, ACO
+    /// can legally pack FP16-representable float stores into `image_store d16`,
+    /// which `NUM_FORMAT=UINT` descriptors zero-extend as `UINT16` instead of
+    /// unpacking from `FP16`. When every producer of the stored channels is
+    /// integer-only (after following type-neutral moves, selects, phis, and
+    /// bitwise ops), lower the store with `ElementType::U32` (`0x405`) and
+    /// `textureStore.i32` instead.
+    fn image_store_written_as_int(&self, inst: &Inst, store: (usize, usize)) -> bool {
+        let Fields::Image {
+            data: Operand::Vector { reg, .. },
+            dmask,
+            d16,
+            ..
+        } = &inst.fields
+        else {
+            return false;
+        };
+        if *d16 || inst.name() != "image_store" || *dmask != 0xF {
+            return false;
+        }
+        let p = self.x.p;
+        let mut seen = HashSet::new();
+        let mut work = Vec::new();
+        for k in 0..4u8 {
+            let Some(v) = inst.read(Reg::V(reg + k)) else {
+                return false;
+            };
+            if seen.insert((v, true)) {
+                work.push((v, true));
+            }
+        }
+        let mut saw_int = false;
+        while let Some((val, local)) = work.pop() {
+            if let Some(&(b, pi)) = self.phi_at.get(&val) {
+                let phi = &p.blocks[b].phis[pi];
+                if phi.args.is_empty() {
+                    return false;
+                }
+                for &arg in &phi.args {
+                    if seen.insert((arg, false)) {
+                        work.push((arg, false));
+                    }
+                }
+                continue;
+            }
+            let Some(&b) = self.fixed.def_block.get(&val) else {
+                return false;
+            };
+            let Some((di, def)) = p.blocks[b]
+                .insts
+                .iter()
+                .enumerate()
+                .find(|(_, ins)| ins.writes.iter().any(|&(_, w)| w == val))
+            else {
+                return false;
+            };
+            // Only a same-block, earlier producer can prove its guarded
+            // lanes are the lanes this store consumes. The guard names SSA
+            // values, which are stable within this execution of the block.
+            let local = local && b == store.0 && di < store.1;
+            if def.writes.iter().any(|&(r, w)| w == val && matches!(r, Reg::V(_)))
+                && let Some(g) = self.x.st.guards[b][di]
+                && !(local && self.x.st.guards[store.0][store.1] == Some(g))
+            {
+                return false;
+            }
+            if is_int_only_producer(def) {
+                saw_int = true;
+                continue;
+            }
+            let Some((srcs, is_bitwise)) = type_neutral_producer_sources(def) else {
+                return false;
+            };
+            // A shuffle, lane read or scalar operation can take its input
+            // from a lane outside the store mask. Do not propagate the
+            // lane-local proof across such edges (nor through a phi above).
+            let local = local && matches!(def.name(),
+                "v_mov_b32" | "v_cndmask_b32" | "v_and_b32" | "v_or_b32"
+                | "v_xor_b32" | "v_not_b32" | "v_or3_b32" | "v_xor3_b32"
+                | "v_and_or_b32" | "v_bfi_b32");
+            for op in srcs {
+                match op {
+                    Operand::Const(128) => {}
+                    Operand::Const(129..=208) => {
+                        if !is_bitwise {
+                            saw_int = true;
+                        }
+                    }
+                    Operand::Const(_) => return false,
+                    // A raw literal can be either an integer or a float bit pattern.
+                    // In particular, 0x00000001..0x007fffff are valid f32 subnormals;
+                    // a type-neutral move does not resolve that ambiguity.
+                    Operand::Literal(_) if !is_bitwise => return false,
+                    Operand::Literal(_) => {}
+                    Operand::Vector { reg: sr, .. } => {
+                        let Some(sv) = def.read(Reg::V(sr)) else {
+                            return false;
+                        };
+                        if seen.insert((sv, local)) {
+                            work.push((sv, local));
+                        }
+                    }
+                    Operand::Scalar { code, .. } => {
+                        let Some(sv) = def.read(Reg::S(code)) else {
+                            return false;
+                        };
+                        if seen.insert((sv, false)) {
+                            work.push((sv, false));
+                        }
+                    }
+                    Operand::Attr { .. } => return false,
+                }
+            }
+        }
+        saw_int
     }
 
     /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose
@@ -22980,6 +23141,120 @@ fn operand_has_reg(op: Operand, r: Reg) -> bool {
     }
 }
 
+/// Data operands of a type-neutral producer (`v_mov_b32`, `v_cndmask_b32`,
+/// bitwise ops, lane shuffles), plus whether the op is bitwise (where literal
+/// or inline operands are masks rather than typed data).
+fn type_neutral_producer_sources(u: &Inst) -> Option<(Vec<Operand>, bool)> {
+    let name = u.name();
+    match &u.fields {
+        Fields::Valu(v) => {
+            if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
+                return None;
+            }
+            match name {
+                "v_mov_b32"
+                | "v_readfirstlane_b32"
+                | "v_readlane_b32"
+                | "v_permlane16_b32"
+                | "v_permlanex16_b32" => v.src.first().map(|&s0| (vec![s0], false)),
+                "v_cndmask_b32" if v.src.len() >= 2 => Some((vec![v.src[0], v.src[1]], false)),
+                "v_and_b32" | "v_or_b32" | "v_xor_b32" | "v_not_b32" | "v_or3_b32"
+                | "v_xor3_b32" | "v_and_or_b32" => Some((v.src.to_vec(), true)),
+                "v_bfi_b32" if v.src.len() >= 3 => Some((vec![v.src[1], v.src[2]], true)),
+                _ => None,
+            }
+        }
+        Fields::Sop { src, .. } => match name {
+            "s_mov_b32" | "s_cmov_b32" => src.first().map(|&s0| (vec![s0], false)),
+            "s_cselect_b32" if src.len() >= 2 => Some((vec![src[0], src[1]], false)),
+            "s_and_b32" | "s_andn2_b32" | "s_or_b32" | "s_orn2_b32" | "s_xor_b32"
+            | "s_xnor_b32" | "s_nand_b32" | "s_nor_b32" | "s_not_b32" => {
+                Some((src.to_vec(), true))
+            }
+            _ => None,
+        },
+        Fields::Ds { data, .. } if matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32") => {
+            Some((data.to_vec(), false))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `u` produces unambiguously integer data (integer ALU, float-to-int
+/// conversion, bit shift/extract/count, or image/buffer atomic).
+fn is_int_only_producer(u: &Inst) -> bool {
+    let name = u.name();
+    match &u.fields {
+        Fields::Valu(v) => {
+            if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
+                return false;
+            }
+            if name.starts_with("v_cvt_") {
+                return name.starts_with("v_cvt_u32_")
+                    || name.starts_with("v_cvt_i32_")
+                    || name.starts_with("v_cvt_u16_")
+                    || name.starts_with("v_cvt_i16_")
+                    || name.starts_with("v_cvt_pk_u16_")
+                    || name.starts_with("v_cvt_pk_i16_")
+                    || name.starts_with("v_cvt_pk_u8_");
+            }
+            const INT_SUFFIXES: &[&str] = &[
+                "_u32", "_i32", "_u16", "_i16", "_u24", "_i24", "_u8", "_i8", "_u64", "_i64",
+            ];
+            if INT_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+                return true;
+            }
+            matches!(
+                name,
+                "v_lshlrev_b32"
+                    | "v_lshlrev_b16"
+                    | "v_lshlrev_b64"
+                    | "v_lshrrev_b32"
+                    | "v_lshrrev_b16"
+                    | "v_lshrrev_b64"
+                    | "v_lshl_or_b32"
+                    | "v_bfm_b32"
+                    | "v_bfrev_b32"
+                    | "v_ffbl_b32"
+                    | "v_bcnt_u32_b32"
+                    | "v_mbcnt_lo_u32_b32"
+                    | "v_mbcnt_hi_u32_b32"
+                    | "v_alignbit_b32"
+                    | "v_alignbyte_b32"
+                    | "v_perm_b32"
+            )
+        }
+        Fields::Sop { .. } => {
+            if name.starts_with("s_cmp_") {
+                return false;
+            }
+            const SOP_INT_SUFFIXES: &[&str] = &["_u32", "_i32", "_u64", "_i64"];
+            if SOP_INT_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+                return true;
+            }
+            matches!(
+                name,
+                "s_lshl_b32"
+                    | "s_lshr_b32"
+                    | "s_lshl_b64"
+                    | "s_lshr_b64"
+                    | "s_bcnt0_i32_b32"
+                    | "s_bcnt1_i32_b32"
+                    | "s_ff0_i32_b32"
+                    | "s_ff1_i32_b32"
+                    | "s_flbit_i32_b32"
+                    | "s_bitreplicate_b64_b32"
+                    | "s_pack_ll_b32_b16"
+                    | "s_pack_lh_b32_b16"
+                    | "s_pack_hh_b32_b16"
+            )
+        }
+        Fields::Image { .. } => name.starts_with("image_atomic_") && name != "image_atomic_swap",
+        Fields::Buffer { .. } => name.starts_with("buffer_atomic_"),
+        _ => false,
+    }
+}
+
 /// Whether `u` copies, selects, or applies type-neutral bitwise/lane-shuffle
 /// ops to `regs` without implying either float or integer interpretation on its
 /// own.
@@ -23534,9 +23809,26 @@ pub(in crate::emit) mod int_image_load_tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+    const VCC_LO: u32 = 106;
+    const EXEC_LO: u32 = 126;
 
     const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
         0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    /// VOPC `v_cmp_eq_u32 vcc_lo, 0, v0` (selects lane zero).
+    const fn v_cmp_eq_v0(k: u32) -> u32 {
+        0x7C00_0000 | 0xC2 << 17 | (128 + k)
+    }
+
+    /// SOP1 `s_and_saveexec_b32 s<sdst>, vcc_lo`.
+    const fn s_and_saveexec_vcc(sdst: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | 0x3C << 8 | VCC_LO
+    }
+
+    /// SOP2 `s_or_b32 exec_lo, exec_lo, s<s>`.
+    const fn s_or_exec(s: u32) -> u32 {
+        0x8000_0000 | 0x10 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
     }
 
     const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
@@ -26022,6 +26314,413 @@ pub(in crate::emit) mod int_image_load_tests {
         let names = dxil_names(&emit_image_load_cs(&and_or_body));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    const fn image_store_2d(vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | 8 << 18 | 1 << 12 | 0xF << 8 | 1 << 3,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    const fn image_atomic_umin_2d(vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+        image_atomic_2d(21, vdata, vaddr, srsrc)
+    }
+
+    const fn image_atomic_2d(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | (op as u32) << 18 | 1 << 12 | 0x1 << 8 | 1 << 3,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    /// Minimal compute shader with two 2D UAV image descriptors loaded from root
+    /// table `user_data = 6` at table dwords `0` (`s[16:23]`) and `8` (`s[24:31]`).
+    fn emit_image_uav_cs(body: &[u32]) -> Vec<u8> {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        // s_load_dwordx8 s[24:31], s[6:7], 0x20 (table dword 8)
+        words.extend_from_slice(&[0xF40C_0603, 0xFA00_0020]);
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, i as u16));
+        }
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 12,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 6,
+                    stride: 4,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 2,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 7,
+                    stride: 4,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        lower_image_program(&native, &p).dxil
+    }
+
+    #[test]
+    fn int_image_store_from_int_alu_and_const_emits_texture_store_i32() {
+        // v_cvt_u32_f32 v5, v1; broadcast v5 -> v[5:8]; image_store v[5:8], v[1:2], s[16:23]
+        let mut body = vec![
+            vop1(0x007, 5, 256 + 1), // v_cvt_u32_f32 v5, v1
+            vop1(0x001, 6, 256 + 5),
+            vop1(0x001, 7, 256 + 5),
+            vop1(0x001, 8, 256 + 5),
+        ];
+        body.extend_from_slice(&image_store_2d(5, 1, 16));
+        let names = dxil_names(&emit_image_uav_cs(&body));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+
+        // Pure integer constant 1 (inline 129) stored to UAV.
+        let mut const_body = vec![
+            vop1(0x001, 5, 129),
+            vop1(0x001, 6, 129),
+            vop1(0x001, 7, 129),
+            vop1(0x001, 8, 129),
+        ];
+        const_body.extend_from_slice(&image_store_2d(5, 1, 16));
+        let names = dxil_names(&emit_image_uav_cs(&const_body));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn float_and_cvt_to_f32_image_stores_stay_texture_store_f32() {
+        // v_cvt_f32_u32 v5, v1 produces a float despite its `_u32` source suffix.
+        let mut cvt_body = vec![
+            vop1(0x006, 5, 256 + 1), // v_cvt_f32_u32 v5, v1
+            vop1(0x001, 6, 256 + 5),
+            vop1(0x001, 7, 256 + 5),
+            vop1(0x001, 8, 256 + 5),
+        ];
+        cvt_body.extend_from_slice(&image_store_2d(5, 1, 16));
+        let names = dxil_names(&emit_image_uav_cs(&cvt_body));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+
+        // Float abs bit-hack: v_add_f32 v5, v1, v2; v_and_b32 v5, 0x7fffffff, v5
+        let mut abs_body = vec![
+            vop2(0x03, 5, 2, 256 + 1),
+            vop2(0x1b, 5, 5, 255),
+            0x7fff_ffff,
+            vop1(0x001, 6, 256 + 5),
+            vop1(0x001, 7, 256 + 5),
+            vop1(0x001, 8, 256 + 5),
+        ];
+        abs_body.extend_from_slice(&image_store_2d(5, 1, 16));
+        let names = dxil_names(&emit_image_uav_cs(&abs_body));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+
+        // Inline float 1.0 (242) without atomic or uint_image stays f32.
+        let mut one_body = vec![
+            vop1(0x001, 5, 242),
+            vop1(0x001, 6, 242),
+            vop1(0x001, 7, 242),
+            vop1(0x001, 8, 242),
+        ];
+        one_body.extend_from_slice(&image_store_2d(5, 1, 16));
+        let names = dxil_names(&emit_image_uav_cs(&one_body));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+
+        // A raw literal in the positive f32 subnormal range is still a float bit pattern.
+        let mut subnormal_body = vec![
+            vop1(0x001, 5, 255),
+            0x0000_0001,
+            vop1(0x001, 6, 256 + 5),
+            vop1(0x001, 7, 256 + 5),
+            vop1(0x001, 8, 256 + 5),
+        ];
+        subnormal_body.extend_from_slice(&image_store_2d(5, 1, 16));
+        let names = dxil_names(&emit_image_uav_cs(&subnormal_body));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn same_uav_atomic_forces_int_store_even_for_float_bits() {
+        // image_atomic_umin on s[16:23] proves s[16:23] is an integer UAV, so
+        // storing inline 1.0 (0x3f800000) to s[16:23] emits textureStore.i32,
+        // while a sibling store to s[24:31] stays textureStore.f32.
+        let mut body = vec![
+            vop1(0x001, 5, 242),
+            vop1(0x001, 6, 242),
+            vop1(0x001, 7, 242),
+            vop1(0x001, 8, 242),
+        ];
+        body.extend_from_slice(&image_atomic_umin_2d(5, 1, 16));
+        body.extend_from_slice(&image_store_2d(5, 1, 16));
+        let names = dxil_names(&emit_image_uav_cs(&body));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+
+        // Decoy UAV s[24:31] is NOT affected by atomic on s[16:23].
+        let mut decoy = vec![
+            vop1(0x001, 5, 242),
+            vop1(0x001, 6, 242),
+            vop1(0x001, 7, 242),
+            vop1(0x001, 8, 242),
+        ];
+        decoy.extend_from_slice(&image_atomic_umin_2d(5, 1, 16));
+        decoy.extend_from_slice(&image_store_2d(5, 1, 24));
+        let names = dxil_names(&emit_image_uav_cs(&decoy));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn float_image_atomic_swap_result_stays_texture_store_f32() {
+        // image_atomic_swap returns the old R32_FLOAT texel in v5. Broadcast
+        // that result to all four store channels; it is not an integer producer.
+        let mut body: Vec<u32> = (5..9).map(|v| vop1(0x001, v, 242)).collect();
+        body.extend_from_slice(&image_atomic_2d(0x0f, 5, 1, 16));
+        for v in 6..9 {
+            body.push(vop1(0x001, v, 256 + 5));
+        }
+        body.extend_from_slice(&image_store_2d(5, 1, 16));
+
+        let names = dxil_names(&emit_image_uav_cs(&body));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn masked_integer_write_keeps_old_float_lanes_as_float_store() {
+        // All lanes first hold a float sum. Only lane zero then replaces v5
+        // with an integer conversion; inactive lanes retain the old float.
+        // The later broadcasts make that mixed per-lane value the store data.
+        let mut body = vec![
+            vop2(0x03, 5, 2, 256 + 1), // v_add_f32 v5, v2, v1
+            vop1(0x001, 6, 256 + 5),
+            vop1(0x001, 7, 256 + 5),
+            vop1(0x001, 8, 256 + 5),
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(32),
+            vop1(0x007, 5, 256 + 1), // v_cvt_u32_f32 v5, v1 (lane zero only)
+            s_or_exec(32),
+            vop1(0x001, 6, 256 + 5),
+            vop1(0x001, 7, 256 + 5),
+            vop1(0x001, 8, 256 + 5),
+        ];
+        body.extend_from_slice(&image_store_2d(5, 1, 16));
+
+        let names = dxil_names(&emit_image_uav_cs(&body));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+    }
+
+    // Float in every lane, then an integer in lane zero only.
+    fn masked_store_prefix() -> Vec<u32> {
+        vec![
+            vop2(0x03, 5, 2, 256 + 1),
+            vop1(0x001, 6, 256 + 5),
+            vop1(0x001, 7, 256 + 5),
+            vop1(0x001, 8, 256 + 5),
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(32),
+            vop1(0x007, 5, 256 + 1),
+        ]
+    }
+
+    fn check_masked_store(mut body: Vec<u32>, int: bool) {
+        body.extend_from_slice(&image_store_2d(5, 1, 16));
+        body.push(s_or_exec(32));
+        let names = dxil_names(&emit_image_uav_cs(&body));
+        assert_eq!(names.iter().any(|n| n == "dx.op.textureStore.i32"), int, "{names:?}");
+        assert_eq!(names.iter().any(|n| n == "dx.op.textureStore.f32"), !int, "{names:?}");
+    }
+
+    #[test]
+    fn same_guard_lane_local_integer_write_stays_integer_store() {
+        let mut body = masked_store_prefix();
+        body.extend([
+            vop1(0x001, 6, 256 + 5),
+            vop1(0x001, 7, 256 + 6),
+            vop1(0x001, 8, 256 + 7),
+        ]);
+        check_masked_store(body, true);
+    }
+
+    #[test]
+    fn same_guard_cross_lane_shuffle_stays_float_store() {
+        let mut body = masked_store_prefix();
+        // Permute from the other half of the wave: the selected source
+        // lane can still hold the old float under this store mask.
+        body.extend_from_slice(&vop3(0x378, 6, 256 + 5, 128, 128));
+        body.extend([vop1(0x001, 7, 256 + 5), vop1(0x001, 8, 256 + 5)]);
+        check_masked_store(body, false);
+    }
+
+    #[test]
+    fn same_guard_scalar_lane_read_stays_float_store() {
+        let mut body = masked_store_prefix();
+        // v_readlane_b32 s2, v5, 1 reads a lane outside the store mask.
+        body.extend_from_slice(&vop3(0x360, 2, 256 + 5, 129, 0));
+        body.extend([vop1(0x001, 6, 2), vop1(0x001, 7, 256 + 5), vop1(0x001, 8, 256 + 5)]);
+        check_masked_store(body, false);
+    }
+
+    #[test]
+    fn same_guard_through_phi_stays_conservative() {
+        let mut body = masked_store_prefix();
+        // A uniform branch yields another integer producer and a phi;
+        // the same-block lane proof is intentionally not carried across it.
+        body.extend([s_cmp_eq_u32(0, 128), s_cbranch_scc0(1), vop1(0x007, 5, 256 + 2)]);
+        body.extend([vop1(0x001, 6, 256 + 5), vop1(0x001, 7, 256 + 5), vop1(0x001, 8, 256 + 5)]);
+        check_masked_store(body, false);
+    }
+
+    #[test]
+    fn select_with_ambiguous_subnormal_literal_stays_float_store() {
+        // One arm is a typed float-to-int conversion; the other is a plain
+        // move of 0x00000001, which is also a valid f32 subnormal bit pattern.
+        // The select must preserve that ambiguity instead of proving an i32 store.
+        let mut body = vec![
+            vop1(0x007, 1, 256 + 3), // v_cvt_u32_f32 v1, v3
+            vop1(0x001, 2, 255),     // v_mov_b32 v2, literal
+            1,                       // 0x00000001 (ambiguous integer/float bits)
+            v_cmp_eq_v0(0),
+        ];
+        body.extend(vop3(0x101, 5, 256 + 1, 256 + 2, VCC_LO as u16)); // v_cndmask_b32
+        body.extend([
+            vop1(0x001, 6, 256 + 5),
+            vop1(0x001, 7, 256 + 5),
+            vop1(0x001, 8, 256 + 5),
+        ]);
+        body.extend_from_slice(&image_store_2d(5, 1, 16));
+
+        let names = dxil_names(&emit_image_uav_cs(&body));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+    }
+
+    /// An exchange is the one image atomic an `R32_FLOAT` view takes too, so it does not make
+    /// the stores and loads beside it integer ones.
+    #[test]
+    fn same_uav_exchange_leaves_float_stores_and_loads_as_they_are() {
+        let mut body: Vec<u32> = (5..9).map(|v| vop1(0x001, v, 242)).collect();
+        body.extend_from_slice(&image_atomic_2d(0x0f, 5, 1, 16));
+        body.extend_from_slice(&image_store_2d(5, 1, 16));
+        body.extend_from_slice(&image_load_2d(5, 1, 16, 1));
+        body.push(vop2(0x03, 0, 3, 256 + 5));
+        let names = dxil_names(&emit_image_uav_cs(&body));
+        for name in ["dx.op.atomicBinOp.i32", "dx.op.textureStore.f32", "dx.op.textureLoad.f32"] {
+            assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+        }
+        for name in ["dx.op.textureStore.i32", "dx.op.textureLoad.i32"] {
+            assert!(!names.iter().any(|n| n == name), "{name}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn uint_image_lowering_switches_only_its_named_table_slot() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        // Store inline 1.0 to s[16:23] (slot (6, 0)) and load+fsub from s[24:31] (slot (6, 8)).
+        let mut store_body = vec![
+            vop1(0x001, 5, 242),
+            vop1(0x001, 6, 242),
+            vop1(0x001, 7, 242),
+            vop1(0x001, 8, 242),
+        ];
+        store_body.extend_from_slice(&image_store_2d(5, 1, 16));
+
+        // Matching slot (6, 0) -> textureStore.i32
+        {
+            let _l = enter_lowering(Lowering { uint_image: Some((6, 0)), ..Lowering::default() });
+            let names = dxil_names(&emit_image_uav_cs(&store_body));
+            assert!(names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+            assert!(!names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+        }
+        // Decoy slot (6, 8) -> store to (6, 0) stays textureStore.f32
+        {
+            let _l = enter_lowering(Lowering { uint_image: Some((6, 8)), ..Lowering::default() });
+            let names = dxil_names(&emit_image_uav_cs(&store_body));
+            assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+            assert!(!names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+        }
+
+        // Load from s[24:31] (6, 8) consumed by v_add_f32 (bitcast float in R32_UINT):
+        let mut load_body = Vec::new();
+        load_body.extend_from_slice(&image_load_2d(5, 1, 24, 1));
+        load_body.push(vop2(0x03, 0, 3, 256 + 5));
+        {
+            let _l = enter_lowering(Lowering { uint_image: Some((6, 8)), ..Lowering::default() });
+            let names = dxil_names(&emit_image_uav_cs(&load_body));
+            assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+            assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        }
+        {
+            let _l = enter_lowering(Lowering { uint_image: Some((6, 0)), ..Lowering::default() });
+            let names = dxil_names(&emit_image_uav_cs(&load_body));
+            assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+            assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        }
     }
 
     #[test]
