@@ -776,7 +776,7 @@ fn record_hudless(
 /// ([`UI`]). Its alpha needs more than R10G10B10A2's 2 bits and DLSS-G takes
 /// no FP16, so 8 bits a channel, holding the colours the window's picture is
 /// made of (HDR10's PQ codes under HDR), as #1971 found.
-const UI_FORMAT: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT =
+pub(crate) const UI_FORMAT: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT =
     windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
 /// Draws the interface alone for DLSS-G ([`UI`]) after
@@ -785,18 +785,19 @@ const UI_FORMAT: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT =
 /// none was drawn). Only where the frame without the interface was drawn
 /// from the title's picture with the interface in planes of its own (not
 /// a capture, whose interface the title drew into the picture), and not
-/// while a panel of the layer's own is shown (`overlay`: drawn into the
-/// back buffer alone, it would be in neither texture and missing from the
-/// generated frames). `LARP_SL_UI=0` leaves it out.
+/// while a panel of the layer's own cannot be drawn into the UI target
+/// (`overlay_blocks_ui`: drawn into the back buffer alone, it would be in
+/// neither texture and missing from the generated frames). `LARP_SL_UI=0`
+/// leaves it out.
 pub(crate) fn draw_ui(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     size: [u32; 2],
-    overlay: bool,
+    overlay_blocks_ui: bool,
     draw: impl FnOnce(&ID3D12Resource, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool,
 ) {
     clear_and_age_unlocked(&UI);
-    if overlay || !ui_wanted() {
+    if overlay_blocks_ui || !ui_wanted() {
         return;
     }
     let bare = {

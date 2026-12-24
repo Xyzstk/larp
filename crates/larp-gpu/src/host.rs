@@ -35154,10 +35154,26 @@ impl Host {
                 // The interface alone, drawn by the same planes pass as over
                 // the picture above, into a texture of its own, for DLSS-G to
                 // lay over the generated frames (`crate::slfg::draw_ui`).
-                crate::slfg::draw_ui(self, list, [width, height], overlay_shown, |target, ui_format| {
+                // When overlays (e.g. F9 perfmon or F10 menu) are active,
+                // re-draw or copy their already-uploaded panels into the UI
+                // texture with alpha so DLSS-G UI recomposition stays enabled
+                // instead of falling back to HUD ghosting.
+                let overlay_blocks_ui = !crate::overlay::can_record_into_ui(
+                    overlay_shown,
+                    overlay.as_deref(),
+                    crate::slfg::UI_FORMAT,
+                );
+                let ui_pq = p.format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active();
+                crate::slfg::draw_ui(self, list, [width, height], overlay_blocks_ui, |target, ui_format| {
                     let mut any = false;
                     for plane in &over {
                         any |= crate::planes::record(self, list, target, [width, height], ui_format, &plane.0.texture, plane.1, true);
+                    }
+                    if let Some(items) = overlay.as_deref() {
+                        if !crate::overlay::record_into_ui(items, self, list, target, ui_format, width, height, ui_pq) {
+                            return false;
+                        }
+                        any = true;
                     }
                     any
                 });

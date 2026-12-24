@@ -929,7 +929,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::{record, sent};
+pub(crate) use copy::{can_record_into_ui, record, record_into_ui, sent};
 pub use copy::{request_stop, shutdown};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
@@ -985,12 +985,26 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         root: ID3D12RootSignature,
         vs: Vec<u8>,
         ps: Vec<u8>,
-        made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+        made: Mutex<Vec<((i32, bool), Option<ID3D12PipelineState>)>>,
     }
     // SAFETY: D3D12 objects are free-threaded.
     unsafe impl Send for Pass {}
     // SAFETY: as above.
     unsafe impl Sync for Pass {}
+
+    pub(super) fn blend_target_desc(write_alpha: bool) -> D3D12_RENDER_TARGET_BLEND_DESC {
+        D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D12_BLEND_SRC_ALPHA,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: if write_alpha { D3D12_BLEND_ONE } else { D3D12_BLEND_ZERO },
+            DestBlendAlpha: if write_alpha { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ONE },
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            RenderTargetWriteMask: if write_alpha { 0xF } else { 0x7 },
+            ..Default::default()
+        }
+    }
 
     fn pass(host: &Host) -> Option<&'static Pass> {
         static PASS: OnceLock<Option<Pass>> = OnceLock::new();
@@ -1007,24 +1021,15 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         .as_ref()
     }
 
-    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT, write_alpha: bool) -> Option<ID3D12PipelineState> {
+        let key = (format.0, write_alpha);
         let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
+        if let Some((_, p)) = made.iter().find(|m| m.0 == key) {
             return p.clone();
         }
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blend = D3D12_BLEND_DESC::default();
-        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: true.into(),
-            SrcBlend: D3D12_BLEND_SRC_ALPHA,
-            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
-            BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ZERO,
-            DestBlendAlpha: D3D12_BLEND_ONE,
-            BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            RenderTargetWriteMask: 0x7,
-            ..Default::default()
-        };
+        blend.RenderTarget[0] = blend_target_desc(write_alpha);
         let mut formats = [DXGI_FORMAT(0); 8];
         formats[0] = format;
         // SAFETY: the description points at live data and never releases its pointer.
@@ -1049,9 +1054,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             };
             host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
         }
-        .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
+        .inspect_err(|e| tracing::warn!(error = %e, format = format.0, write_alpha, "overlay: no blend pipeline for this format"))
         .ok();
-        made.push((format.0, p.clone()));
+        made.push((key, p.clone()));
         p
     }
 
@@ -1062,7 +1067,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
     /// Whether a picture can be blended over a back buffer of `format`.
     pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
-        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
+        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format, false).is_some())
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
@@ -1079,15 +1084,46 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         at: (u32, u32),
         size: (u32, u32),
     ) -> bool {
+        let pq = format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active();
+        draw_ex(host, list, back, format, (width, height), picture, pitch, at, size, false, pq, true)
+    }
+
+    /// Records `picture` blended over `target`. When `write_alpha` is set (for
+    /// Streamline's premultiplied `BUFFER_UI_COLOR_AND_ALPHA`), writes alpha
+    /// with Porter-Duff Source-Over (`ONE` / `INV_SRC_ALPHA`, write mask `0xF`).
+    /// When `transition_target` is false, `target` is already in `RENDER_TARGET`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_ex(
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        target: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+        picture: &ID3D12Resource,
+        pitch: u32,
+        at: (u32, u32),
+        size: (u32, u32),
+        write_alpha: bool,
+        pq: bool,
+        transition_target: bool,
+    ) -> bool {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return false;
         }
         let Some(pass) = pass(host) else { return false };
-        let Some(pipeline) = pipeline(host, pass, format) else { return false };
-        let rtv = host.rtv(0, Some(back), None);
+        let Some(pipeline) = pipeline(host, pass, format, write_alpha) else { return false };
+        let rtv = host.rtv(0, Some(target), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let words = [
+            at.0,
+            at.1,
+            pitch,
+            linear,
+            size.0.max(1),
+            size.1.max(1),
+            u32::from(pq),
+            crate::hdr::paper_white().to_bits(),
+        ];
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
@@ -1096,7 +1132,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         };
         // SAFETY: an open list; live resources; the pass lives as long as the process.
         unsafe {
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            if transition_target {
+                list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            }
             list.SetGraphicsRootSignature(&pass.root);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
@@ -1113,7 +1151,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.RSSetScissorRects(&[rect]);
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
             list.DrawInstanced(3, 1, 0, 0);
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            if transition_target {
+                list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
         }
         true
     }
@@ -2205,6 +2245,21 @@ mod copy {
     unsafe impl Send for UploadSlot {}
     unsafe impl Sync for UploadSlot {}
 
+    /// Placement parameters needed to re-draw or copy a recorded panel into
+    /// Streamline's `BUFFER_UI_COLOR_AND_ALPHA` target on the same command list.
+    #[derive(Clone, Copy)]
+    pub(super) enum UiDraw {
+        /// Already uploaded as RGBA8 bytes for `blend::draw_ex(..., write_alpha=true, ...)`.
+        Blend { pitch: u32, at: (u32, u32), size: (u32, u32) },
+        /// Already uploaded as opaque texels (`alpha = 255`) in `format` for `CopyTextureRegion`.
+        Copy {
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            x: u32,
+            y: u32,
+            format: DXGI_FORMAT,
+        },
+    }
+
     /// Token returned to callers (`host.rs`, `dlssfg.rs`) so their retire
     /// queues keep the upload buffer alive until the GPU finishes reading it.
     pub(crate) struct Held {
@@ -2213,6 +2268,10 @@ mod copy {
         fills: bool,
         /// The list went to a queue ([`sent`]).
         sent: bool,
+        /// The list reads the picture from the card's copy.
+        card: bool,
+        /// How the panel was put over the back buffer; none if it was not.
+        ui_draw: Option<UiDraw>,
     }
 
     impl Drop for Held {
@@ -2799,10 +2858,10 @@ mod copy {
                 (at.x, at.y)
             },
         };
-        let held = hold(host, list, snap.slot, f);
+        let mut held = hold(host, list, snap.slot, f);
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(held.0.picture(held.1)) },
+            pResource: unsafe { std::mem::transmute_copy(held.picture()) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: snap.footprint },
         };
@@ -2816,7 +2875,8 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some((held.0, Some(Rect { x, y, width: f.Width, height: f.Height })))
+        held.ui_draw = Some(UiDraw::Copy { footprint: snap.footprint, x, y, format: snap.output.format });
+        Some((held, Some(Rect { x, y, width: f.Width, height: f.Height })))
     }
 
     /// Blends a painted picture over the middle or the selected corner.
@@ -2838,49 +2898,160 @@ mod copy {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), margin),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        let (held, card) = hold(host, list, snap.slot, f);
-        let picture = held.picture(card);
-        let drawn =
-            super::blend::draw(host, list, back, format, (width, height), picture, f.RowPitch, at, (f.Width, f.Height));
+        let mut held = hold(host, list, snap.slot, f);
+        let size = (f.Width, f.Height);
+        let drawn = super::blend::draw(host, list, back, format, (width, height), held.picture(), f.RowPitch, at, size);
+        held.ui_draw = drawn.then_some(UiDraw::Blend { pitch: f.RowPitch, at, size });
         let rect = drawn.then_some(Rect { x: at.0, y: at.1, width: f.Width, height: f.Height });
         // A copy to the card stands in the list even where nothing was drawn.
         (drawn || held.fills).then_some((held, rect))
     }
 
     impl Held {
-        /// What the list reads the picture from: the card's copy (`card`) or the
-        /// upload buffer.
-        fn picture(&self, card: bool) -> &ID3D12Resource {
-            if card { self.slot.card.buffer().unwrap_or(&self.slot.resource) } else { &self.slot.resource }
+        /// What the list reads the picture from: the card's copy or the upload buffer.
+        fn picture(&self) -> &ID3D12Resource {
+            if self.card { self.slot.card.buffer().unwrap_or(&self.slot.resource) } else { &self.slot.resource }
         }
     }
 
-    /// Takes `slot` for a draw in `list` of the picture laid out as `f`, and
-    /// whether the draw reads the card's copy. Records that copy where it is due.
+    /// Takes `slot` for the draws in `list` of the picture laid out as `f`.
+    /// Records the card's copy where it is due.
     fn hold(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         slot: Arc<UploadSlot>,
         f: D3D12_SUBRESOURCE_FOOTPRINT,
-    ) -> (Held, bool) {
-        let mut held = Held { slot, fills: false, sent: false };
+    ) -> Held {
+        let mut held = Held { slot, fills: false, sent: false, card: false, ui_draw: None };
         if !super::card::wanted() {
-            return (held, false);
+            return held;
         }
         let slot = &held.slot;
         let bytes = u64::from(f.RowPitch) * u64::from(f.Height);
         match slot.card.next(bytes) {
-            Read::Upload => (held, false),
-            Read::Card => (held, true),
+            Read::Upload => {}
+            Read::Card => held.card = true,
             Read::Fill => {
                 let recorded = slot.card.record(host, list, &slot.resource, bytes, slot.capacity);
                 if !recorded {
                     slot.card.refused();
                 }
                 held.fills = recorded;
-                (held, false)
             }
         }
+        held
+    }
+
+    /// Whether a non-empty set of recorded panels can all be emitted into
+    /// Streamline's `BUFFER_UI_COLOR_AND_ALPHA` target of format `ui_format`.
+    pub(super) fn can_record_ui_draws(
+        draws: impl IntoIterator<Item = UiDraw>,
+        ui_format: DXGI_FORMAT,
+    ) -> bool {
+        let mut any = false;
+        for draw in draws {
+            any = true;
+            match draw {
+                UiDraw::Blend { .. } => {}
+                UiDraw::Copy { format, .. } if format == ui_format => {}
+                UiDraw::Copy { .. } => return false,
+            }
+        }
+        any
+    }
+
+    /// Whether every currently visible overlay recorded this frame can be
+    /// re-drawn or copied into Streamline's `BUFFER_UI_COLOR_AND_ALPHA` target.
+    pub(crate) fn can_record_into_ui(
+        overlay_shown: bool,
+        recorded: Option<&[Held]>,
+        ui_format: DXGI_FORMAT,
+    ) -> bool {
+        if !overlay_shown {
+            return true;
+        }
+        recorded.is_some_and(|items| {
+            can_record_ui_draws(items.iter().filter_map(|h| h.ui_draw), ui_format)
+        })
+    }
+
+    /// Re-records already-uploaded overlay panels (blended, as the F9 panel and
+    /// the F10 menu are where the back buffer can be blended, or copied solid, as
+    /// messages are, in the target's format) into Streamline's premultiplied
+    /// `BUFFER_UI_COLOR_AND_ALPHA` render target (already in `RENDER_TARGET`
+    /// state) so UI recomposition stays active with F9/F10 open.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_into_ui(
+        held: &[Held],
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        target: &ID3D12Resource,
+        ui_format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+        pq: bool,
+    ) -> bool {
+        if !can_record_ui_draws(held.iter().filter_map(|h| h.ui_draw), ui_format) {
+            return false;
+        }
+        for item in held {
+            let Some(draw) = item.ui_draw else { continue };
+            match draw {
+                UiDraw::Blend { pitch, at, size } => {
+                    if !super::blend::draw_ex(
+                        host,
+                        list,
+                        target,
+                        ui_format,
+                        (width, height),
+                        item.picture(),
+                        pitch,
+                        at,
+                        size,
+                        true,
+                        pq,
+                        false,
+                    ) {
+                        return false;
+                    }
+                }
+                UiDraw::Copy { footprint, x, y, format } => {
+                    let f = footprint.Footprint;
+                    if format != ui_format || x + f.Width > width || y + f.Height > height {
+                        return false;
+                    }
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        // SAFETY: a borrowed pointer the location never releases.
+                        pResource: unsafe { std::mem::transmute_copy(item.picture()) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    };
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        // SAFETY: as above.
+                        pResource: unsafe { std::mem::transmute_copy(target) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    // SAFETY: `target` enters and exits `record_into_ui` in `RENDER_TARGET`;
+                    // `item.picture()` holds opaque RGBA8 texels (`alpha = 255`) matching
+                    // `ui_format` and stays alive via `Held` until GPU completion.
+                    unsafe {
+                        list.ResourceBarrier(&[crate::host::transition(
+                            target,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        list.CopyTextureRegion(&to, x, y, 0, &from, None);
+                        list.ResourceBarrier(&[crate::host::transition(
+                            target,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        )]);
+                    }
+                }
+            }
+        }
+        true
     }
 
 }
@@ -2929,6 +3100,93 @@ mod tests {
         let long = super::note_panel("Keys", "On", Some("twenty columns wide."));
         assert_eq!((long.columns, columns(&long.rows[0])), (20, vec![0, 18]));
         assert_eq!(columns(&long.rows[1]), vec![0]);
+    }
+
+    #[test]
+    fn blend_target_desc_writes_premultiplied_alpha_for_ui_only() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let back = super::blend::blend_target_desc(false);
+        assert_eq!(back.SrcBlend, D3D12_BLEND_SRC_ALPHA);
+        assert_eq!(back.DestBlend, D3D12_BLEND_INV_SRC_ALPHA);
+        assert_eq!(back.SrcBlendAlpha, D3D12_BLEND_ZERO);
+        assert_eq!(back.DestBlendAlpha, D3D12_BLEND_ONE);
+        assert_eq!(back.RenderTargetWriteMask, 0x7);
+
+        let ui = super::blend::blend_target_desc(true);
+        assert_eq!(ui.SrcBlend, D3D12_BLEND_SRC_ALPHA);
+        assert_eq!(ui.DestBlend, D3D12_BLEND_INV_SRC_ALPHA);
+        assert_eq!(ui.SrcBlendAlpha, D3D12_BLEND_ONE);
+        assert_eq!(ui.DestBlendAlpha, D3D12_BLEND_INV_SRC_ALPHA);
+        assert_eq!(ui.RenderTargetWriteMask, 0xF);
+    }
+
+    /// What DLSS-G lays over a generated frame gives the picture of the back buffer: the
+    /// frame without the interface, and over it the interface texture (premultiplied).
+    #[test]
+    fn a_panel_in_the_interface_texture_gives_the_back_buffers_picture() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        // One channel and alpha through the fixed-function blend of `desc`.
+        fn blend(desc: &D3D12_RENDER_TARGET_BLEND_DESC, [c, a]: [f32; 2], [to_c, to_a]: [f32; 2]) -> [f32; 2] {
+            let factor = |f: D3D12_BLEND| match f {
+                D3D12_BLEND_ZERO => 0.0,
+                D3D12_BLEND_ONE => 1.0,
+                D3D12_BLEND_SRC_ALPHA => a,
+                D3D12_BLEND_INV_SRC_ALPHA => 1.0 - a,
+                other => panic!("{other:?}"),
+            };
+            let colour = c * factor(desc.SrcBlend) + to_c * factor(desc.DestBlend);
+            let alpha = a * factor(desc.SrcBlendAlpha) + to_a * factor(desc.DestBlendAlpha);
+            [colour, if desc.RenderTargetWriteMask & 8 != 0 { alpha } else { to_a }]
+        }
+        let [back, ui] = [false, true].map(super::blend::blend_target_desc);
+        let steps = [0.0f32, 0.3, 0.5, 1.0];
+        for bare in steps {
+            for hud in steps.iter().flat_map(|&c| steps.map(|a| [c, a])) {
+                for panel in steps.iter().flat_map(|&c| steps.map(|a| [c, a])) {
+                    let window = blend(&back, panel, blend(&back, hud, [bare, 1.0]))[0];
+                    let [colour, alpha] = blend(&ui, panel, blend(&ui, hud, [0.0, 0.0]));
+                    let laid = colour + bare * (1.0 - alpha);
+                    assert!((laid - window).abs() < 1e-5, "bare={bare} hud={hud:?} panel={panel:?}: {laid} {window}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn can_record_into_ui_accepts_blended_and_matching_format_copy_panels() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        let ui_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert!(super::can_record_into_ui(false, None, ui_fmt));
+        assert!(super::can_record_into_ui(false, Some(&[]), ui_fmt));
+        assert!(!super::can_record_into_ui(true, None, ui_fmt));
+        assert!(!super::can_record_into_ui(true, Some(&[]), ui_fmt));
+
+        let blended = super::copy::UiDraw::Blend { pitch: 4, at: (0, 0), size: (1, 1) };
+        let copy_ok = super::copy::UiDraw::Copy {
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+            x: 0,
+            y: 0,
+            format: ui_fmt,
+        };
+        let copy_hdr = super::copy::UiDraw::Copy {
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+            x: 0,
+            y: 0,
+            format: DXGI_FORMAT_R10G10B10A2_UNORM,
+        };
+
+        assert!(super::copy::can_record_ui_draws([blended], ui_fmt));
+        assert!(super::copy::can_record_ui_draws([copy_ok], ui_fmt));
+        assert!(super::copy::can_record_ui_draws([blended, copy_ok], ui_fmt));
+        assert!(super::copy::can_record_ui_draws([copy_ok, blended], ui_fmt));
+        assert!(!super::copy::can_record_ui_draws([copy_hdr], ui_fmt));
+        assert!(!super::copy::can_record_ui_draws([blended, copy_hdr], ui_fmt));
+        assert!(!super::copy::can_record_ui_draws([copy_hdr, blended], ui_fmt));
+        assert!(!super::copy::can_record_ui_draws(std::iter::empty::<super::copy::UiDraw>(), ui_fmt));
     }
 
     #[test]
