@@ -112,7 +112,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -945,6 +945,37 @@ fn fill_piece_upload(
     false
 }
 
+/// Whether system copies are read where they are (`LARP_PIECES_IN_PLACE`,
+/// on unless turned off).
+fn reads_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_PIECES_IN_PLACE") != Some(false))
+}
+
+/// Reads `into.len()` bytes of a system copy: with `in_place` (the range
+/// lies in the pager's arena) where they are, with no call into the system,
+/// else through `kernel`. The arena's memory is readable or not committed,
+/// and the pager may take it back at any time: the copy then faults (the
+/// pager's own fault handler leaves these copies alone), and `kernel` reads
+/// the whole range again or says it cannot be read.
+fn read_system_copy(
+    system: *const u8,
+    into: &mut [u8],
+    in_place: bool,
+    kernel: impl FnOnce(*const u8, &mut [u8]) -> bool,
+) -> bool {
+    if in_place {
+        if crate::safecopy::copy_known(system, into.as_mut_ptr(), into.len()) {
+            #[cfg(feature = "diagnostics")]
+            crate::regions::read_any(system as usize, into.len());
+            add(IN_PLACE, 1);
+            return true;
+        }
+        add(IN_PLACE_FAULTED, 1);
+    }
+    kernel(system, into)
+}
+
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then.
@@ -961,9 +992,10 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(cut.data, len) };
+    let in_place = reads_in_place() && crate::pager::in_arena(system, len);
     if !fill_piece_upload(
         into,
-        |buf| crate::host::read_title(system as *const u8, buf),
+        |buf| read_system_copy(system as *const u8, buf, in_place, crate::host::read_title),
         |buf| crate::host::copy_mapped(buf.as_mut_ptr(), system as *const u8, len, false),
     ) {
         add(UNREADABLE, 1);
@@ -1425,7 +1457,9 @@ mod at {
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
     pub(super) const RECTS_GONE: usize = 54;
-    pub(super) const COUNTS: usize = 55;
+    pub(super) const IN_PLACE: usize = 55;
+    pub(super) const IN_PLACE_FAULTED: usize = 56;
+    pub(super) const COUNTS: usize = 57;
 }
 use at::*;
 
@@ -1624,7 +1658,7 @@ pub(crate) fn report(frames: f64) {
          buffers made {:.3}, own buffers made {:.3}; now \
          {live} pieces ({} MB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {:.1} MB up \
          waiting; refused (served from title memory) {}: no slot {}, no buffer {}; upload memory refused {}, reads \
-         not all there {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
+         in place {:.2} (faulted and read through the kernel {:.2}), not all there {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
         per(MADE),
         per(MADE + 1),
         per(MADE + 2),
@@ -1650,6 +1684,8 @@ pub(crate) fn report(frames: f64) {
         c[NO_SLOT],
         c[NO_BUFFER],
         c[NO_UPLOAD],
+        per(IN_PLACE),
+        per(IN_PLACE_FAULTED),
         c[UNREADABLE],
         per(WAITS),
         per(WAIT_TIMEOUTS),
@@ -2326,6 +2362,58 @@ mod tests {
         assert_eq!(piece.with_source(from, 49, || Some(())), None);
         released(from, 1);
         assert_eq!(piece.with_source(from, 48, || Some(())), None);
+    }
+
+    #[test]
+    fn a_system_copy_is_read_in_place_and_through_the_kernel_once_it_faults() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        const LEN: usize = PAGE + 512;
+        // SAFETY: two pages of this test's own, freed at its end.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let system = base.cast::<u8>().cast_const();
+        // SAFETY: the two committed pages; the borrow ends in this statement.
+        unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>(), 2 * PAGE) }
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, b)| *b = (i % 251) as u8);
+        let expected: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        let mut dst = vec![0xAA; LEN];
+        // There: no kernel call.
+        assert!(read_system_copy(system, &mut dst, true, |_, _| panic!("the copy in place must do")));
+        assert_eq!(dst, expected);
+        // Outside the arena, or switched off: the kernel alone.
+        dst.fill(0xAA);
+        let mut calls = 0;
+        assert!(read_system_copy(system, &mut dst, false, |from, into| {
+            calls += 1;
+            assert!(from == system && into.iter().all(|&b| b == 0xAA));
+            into.fill(1);
+            true
+        }));
+        assert_eq!((calls, dst[0], dst[LEN - 1]), (1, 1, 1));
+        // The pager takes the second page back: the first page's bytes are
+        // copied, the second faults, and the kernel is asked for the whole.
+        // SAFETY: the second page of the allocation above.
+        assert_ne!(unsafe { VirtualFree(base.cast::<u8>().add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
+        for readable in [true, false] {
+            let mut calls = 0;
+            let read = read_system_copy(system, &mut dst, true, |from, into| {
+                calls += 1;
+                assert!(from == system && into.len() == LEN);
+                into.fill(2);
+                readable
+            });
+            assert_eq!((read, calls), (readable, 1));
+            assert!(dst.iter().all(|&b| b == 2));
+        }
+        // With the kernel's own reader the answer is that it is not all there.
+        assert!(!read_system_copy(system, &mut dst, true, crate::host::read_title));
+        // SAFETY: the allocation above, whole.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
     }
 
     #[test]

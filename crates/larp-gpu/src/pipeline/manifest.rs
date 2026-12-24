@@ -271,6 +271,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_TEXTURES_IN_HEAPS",
     // Eviction of CPU-backed buffer copies is independent of pipeline identity.
     "LARP_SHED_UPLOADED_COPIES",
+    // How a piece's system copy is read (`crate::pieces`).
+    "LARP_PIECES_IN_PLACE",
     // Alias-pool sharing selects resource backing memory, independent of the PSO description.
     "LARP_ALIAS_SHARE",
     // Copy-list submission strategy only; it changes no pipeline description or translation.
