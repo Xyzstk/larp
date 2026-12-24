@@ -3019,6 +3019,15 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
     hosted(this, false).map(|made| made.0)
 }
 
+/// Which host copy a title texture has, if it is made, only to compare:
+/// nothing holds it.
+pub(crate) fn host_copy_at(this: This) -> Option<*const HostTexture> {
+    if this.is_null() {
+        return None;
+    }
+    resource(this).host.made.get().and_then(Option::as_ref).map(|(copy, _)| std::sync::Arc::as_ptr(copy))
+}
+
 /// Whether `this` is one of our resources (a pointer the title hands back).
 pub(crate) fn is_resource(this: This) -> bool {
     // SAFETY: the caller's pointer is an object of ours or null.

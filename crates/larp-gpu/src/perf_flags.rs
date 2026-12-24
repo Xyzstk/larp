@@ -110,6 +110,19 @@ fn opt_draw_bind_value(value: Option<&std::ffi::OsStr>) -> bool {
     larp_core::switch::asked_in("LARP_OPT_DRAW_BIND", value).unwrap_or(false)
 }
 
+/// Whether a bind of the render targets the list has already is left out
+/// (`LARP_SKIP_REPEATED_TARGETS`, opt-in; `crate::draw`).
+#[inline]
+pub(crate) fn skip_repeated_targets() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "LARP_SKIP_REPEATED_TARGETS";
+        let on = larp_core::switch::asked_in(name, std::env::var_os(name).as_deref()).unwrap_or(false);
+        tracing::info!(on, "perf: repeated render target binds left out ({name})");
+        on
+    })
+}
+
 /// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
 /// `on`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
 /// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every

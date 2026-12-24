@@ -834,7 +834,7 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
 /// What our render target views hold: the resource and the view
 /// description, turned into a host view when a command uses them.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RtvRecord {
     tag: u32,
     described: u32,
@@ -849,6 +849,12 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// A 2D view of no resource, in DXGI format `format`.
+    #[cfg(test)]
+    pub(crate) fn null_for_test(format: u32) -> Self {
+        Self { tag: RTV_TAG, described: 1, resource: std::ptr::null_mut(), desc: [format, 4, 0, 0, 0, 0] }
+    }
+
     /// The view description in the host's type (the same layout).
     pub(crate) fn desc(
         &self,

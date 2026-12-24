@@ -1594,7 +1594,11 @@ pub(crate) mod drawstat {
     /// Acquired stripe holds for title writes.
     pub(crate) const WRITE_LOCK_HOLDS: usize = WRITE_LOCK_WAIT_T + 1;
     pub(crate) const WRITE_LOCK_HOLD_T: usize = WRITE_LOCK_HOLDS + 1;
-    const N: usize = WRITE_LOCK_HOLD_T + 1;
+    /// Binds of render targets recorded, and those left out as repeats of
+    /// the last (`LARP_SKIP_REPEATED_TARGETS`; both 0 with it off).
+    pub(crate) const BINDS_RECORDED: usize = WRITE_LOCK_HOLD_T + 1;
+    pub(crate) const BINDS_REPEATED: usize = BINDS_RECORDED + 1;
+    const N: usize = BINDS_REPEATED + 1;
 
     /// The bucket for a call to `readable`: empty views return before any
     /// other classification; otherwise keep the classification found.
@@ -1791,6 +1795,13 @@ pub(crate) mod drawstat {
             v[TARGETS_COMPARED],
             v[TARGETS_DIFFERENT],
         );
+        if v[BINDS_RECORDED] + v[BINDS_REPEATED] > 0.0 {
+            tracing::debug!(
+                "  render target binds per frame: {:.0} recorded, {:.0} left out as repeats of the last",
+                v[BINDS_RECORDED],
+                v[BINDS_REPEATED],
+            );
+        }
         let fewest = match FEWEST_FREE.swap(u64::MAX, Relaxed) {
             u64::MAX => "none were taken".to_owned(),
             free => format!("the fewest free were {free}"),

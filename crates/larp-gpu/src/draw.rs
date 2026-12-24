@@ -8,6 +8,8 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+mod bound_targets;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -183,6 +185,29 @@ pub(crate) struct IndexView {
 /// (`crate::host::HostList::uses`).
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
+
+/// The host copies that views of the title's name now, the depth view's last,
+/// without making one.
+struct TargetCopies<'a> {
+    views: std::slice::Iter<'a, crate::descriptor::RtvRecord>,
+    depth: Option<&'a crate::descriptor::RtvRecord>,
+}
+
+impl Iterator for TargetCopies<'_> {
+    type Item = Option<*const crate::resource::HostTexture>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let record = self.views.next().or_else(|| self.depth.take())?;
+        Some(crate::resource::host_copy_at(record.resource))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.views.len() + usize::from(self.depth.is_some());
+        (left, Some(left))
+    }
+}
+
+impl ExactSizeIterator for TargetCopies<'_> {}
 
 thread_local! {
     /// Only a storing table walk may evict on descriptor creation.
@@ -545,6 +570,9 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// Which host copies of them the host list has, with
+    /// `LARP_SKIP_REPEATED_TARGETS` ([`State::targets_repeat`]).
+    targets_bound: bound_targets::Bound<crate::resource::HostTexture>,
     viewports: Vec<D3D12_VIEWPORT>,
     viewports_set: bool,
     scissors: Vec<RECT>,
@@ -5152,6 +5180,7 @@ impl State {
             targets_set: _,
             target_views,
             depth_view: _,
+            targets_bound,
             viewports,
             viewports_set: _,
             scissors,
@@ -5204,6 +5233,7 @@ impl State {
             .saturating_add(retained_vec_payload_bytes(targets))
             .saturating_add(retained_vec_payload_bytes(target_handles))
             .saturating_add(retained_vec_payload_bytes(target_views))
+            .saturating_add(targets_bound.retained_bytes())
             .saturating_add(retained_vec_payload_bytes(viewports))
             .saturating_add(retained_vec_payload_bytes(scissors))
             .saturating_add(retained_vec_payload_bytes(hud_scissors))
@@ -5308,6 +5338,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            targets_bound,
             viewports,
             viewports_set,
             scissors,
@@ -5374,6 +5405,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        targets_bound.forget();
         viewports.reuse();
         *viewports_set = false;
         scissors.reuse();
@@ -5719,6 +5751,10 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        if crate::perf_flags::skip_repeated_targets() && self.targets_repeat(list, handles, depth) {
+            self.targets_kept(list, handles, depth);
+            return;
+        }
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -5738,6 +5774,48 @@ impl State {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
         self.targets_viewed(list, true);
+    }
+
+    /// Whether the title sets the very targets `list` has: the handles name
+    /// the same views of the same host copies as at its last bind, in this
+    /// recording, with no pass of the layer's since that left targets of its
+    /// own. Setting them again would change nothing.
+    ///
+    /// Never for a bind that may be the G-buffer pass: ray reconstruction
+    /// gathers its targets at each one ([`State::gbuffer_bound`]).
+    fn targets_repeat(&self, list: &HostList, handles: &[u64], depth: u64) -> bool {
+        use crate::descriptor::{dsv_record, rtv_record};
+        self.targets_set
+            && !list.pass_state_waits()
+            && !crate::rr::gbuffer::wants(handles.len(), depth != 0)
+            && handles.len() == self.target_views.len()
+            && handles.iter().zip(&self.target_views).all(|(&h, set)| rtv_record(h).as_ref() == Some(set))
+            && if depth == 0 { self.depth_view.is_none() } else { self.depth_view.is_some() && dsv_record(depth) == self.depth_view }
+            && self.targets_bound.stand(
+                list.id(),
+                TargetCopies { views: self.target_views.iter(), depth: self.depth_view.as_ref() },
+            )
+    }
+
+    /// A bind [`State::targets_repeat`] found to repeat the last: what else a
+    /// bind of the title's does.
+    fn targets_kept(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        // The same views may stand at other handles.
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+            crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+        }
+        self.gbuffer_bound(list, None);
+        #[cfg(feature = "diagnostics")]
+        {
+            CELLS_READ.with(|c| c.set((0, 0, 0)));
+            for &target in self.targets.iter().chain((self.depth != 0).then_some(&self.depth)) {
+                crate::capture::note_target(target as This);
+            }
+            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::BINDS_REPEATED, 1);
+        }
     }
 
     /// The title bound targets in `list`: `bind`, where they may be its
@@ -5773,6 +5851,7 @@ impl State {
     /// not where they are set again behind work of the layer's, which is no
     /// bind of the title's and leaves the G-buffer pass it bound as it is.
     fn targets_viewed(&mut self, list: &HostList, title_bind: bool) {
+        self.targets_bound.forget();
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -5780,6 +5859,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        let note_bound = crate::perf_flags::skip_repeated_targets();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         // One atomic load while ray reconstruction is off; else only a bind
@@ -5802,10 +5882,18 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
+                    // (A texture without a host copy may get one: not noted,
+                    // so the next bind is recorded.)
+                    if note_bound && record.resource.is_null() {
+                        self.targets_bound.push(bound_targets::Seen::Null);
+                    }
                     rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
                 }
                 continue;
             };
+            if note_bound && let Some(copy) = crate::resource::host_copy(record.resource) {
+                self.targets_bound.push(bound_targets::Seen::copy(&copy));
+            }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -5815,6 +5903,9 @@ impl State {
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
+            if note_bound && let Some(copy) = crate::resource::host_copy(record.resource) {
+                self.targets_bound.push(bound_targets::Seen::copy(&copy));
+            }
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
@@ -5834,6 +5925,14 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        if note_bound {
+            // The handles, not the views: one that names no view is no
+            // complete bind.
+            let views = self.target_handles.len() + usize::from(self.depth_handle != 0);
+            self.targets_bound.set_on(list.id(), views);
+            #[cfg(feature = "diagnostics")]
+            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::BINDS_RECORDED, 1);
+        }
         self.scratch.rtvs = rtvs;
     }
 
@@ -12456,6 +12555,47 @@ mod tests {
         state.clear();
         state.gbuffer_drawn(&list, true);
         assert!(!gbuffer_at(&list), "the draw is in another recording");
+    }
+
+    #[test]
+    fn a_bind_repeats_the_last_one_only_with_nothing_between() {
+        use crate::descriptor::RtvRecord;
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        // Two slots with the same typed null view, and one with another.
+        let slots = [RtvRecord::null_for_test(28), RtvRecord::null_for_test(28), RtvRecord::null_for_test(10)];
+        let at = |i: usize| std::ptr::from_ref(&slots[i]) as u64;
+        let bound = || {
+            let mut state = State::default();
+            state.targets_set = true;
+            state.target_views.push(slots[0]);
+            state.targets_bound.push(bound_targets::Seen::Null);
+            state.targets_bound.set_on(list.id(), 1);
+            state
+        };
+        let mut state = bound();
+        assert!(state.targets_repeat(&list, &[at(0)], 0));
+        assert!(state.targets_repeat(&list, &[at(1)], 0), "the same view at another handle");
+        assert!(!state.targets_repeat(&list, &[at(2)], 0), "another view");
+        assert!(!state.targets_repeat(&list, &[at(0), at(0)], 0), "one more target");
+        assert!(!state.targets_repeat(&list, &[], 0), "none");
+        assert!(!state.targets_repeat(&list, &[at(0)], at(0)), "a depth handle that names no depth view");
+        // A repeated bind is still a bind: the pass bound before it is over.
+        state.pending_gbuffer = Some(crate::rr::gbuffer::candidate_for_test(GBUFFER));
+        state.targets_kept(&list, &[at(1)], 0);
+        assert!(state.pending_gbuffer.is_none());
+        assert_eq!(state.target_handles, [at(1)]);
+        state.clear();
+        assert!(!state.targets_repeat(&list, &[at(0)], 0), "the list was reset");
+        // The layer set targets again and could not note them (no host here).
+        let mut state = bound();
+        state.after_foreign(&list);
+        assert!(!state.targets_repeat(&list, &[at(0)], 0));
+        // A pass of the layer's left its own targets on the list.
+        let state = bound();
+        list.leave_pass_state_for_test();
+        assert!(!state.targets_repeat(&list, &[at(0)], 0));
+        assert!(list.pass_state_left(), "asking leaves the word for the next draw");
+        assert!(state.targets_repeat(&list, &[at(0)], 0));
     }
 
     #[test]

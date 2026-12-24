@@ -24713,6 +24713,17 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
 
+    /// [`HostList::pass_state_left`], leaving the word for the draw that
+    /// sets the title's state again.
+    pub(crate) fn pass_state_waits(&self) -> bool {
+        self.pass_state.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leave_pass_state_for_test(&self) {
+        self.pass_state.store(true, Ordering::Relaxed);
+    }
+
     /// A mesh pipeline was just bound on this list (`crate::mesh_rest`).
     pub(crate) fn mesh_bound(&self) {
         crate::mesh_rest::note_mesh_bind();

@@ -467,6 +467,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_RELEASE_HELD",
     "LARP_OPT_FENCE_WAIT",
     "LARP_OPT_DRAW_BIND",
+    "LARP_SKIP_REPEATED_TARGETS",
     "LARP_FAST_HEAP_TABLES",
     // How the heap buffer views pass has its list hold the copies it only
     // holds (`draw`): one set or each copy alone. No pipeline's description
@@ -1133,6 +1134,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("descriptor/host/stripes.rs", include_str!("../descriptor/host/stripes.rs")),
     ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
     ("draw.rs", include_str!("../draw.rs")),
+    ("draw/bound_targets.rs", include_str!("../draw/bound_targets.rs")),
     ("formatviews.rs", include_str!("../formatviews.rs")),
     ("halves.rs", include_str!("../halves.rs")),
     ("indirect.rs", include_str!("../indirect.rs")),
@@ -1645,6 +1647,7 @@ mod tests {
             ("LARP_OPT_DRAW_BIND", "1"),
             ("LARP_DIRTY_UPLOAD", "0"),
             ("LARP_DIRTY_UPLOAD", "1"),
+            ("LARP_SKIP_REPEATED_TARGETS", "1"),
             ("LARP_FAST_HEAP_TABLES", "0"),
             ("LARP_FAST_HEAP_TABLES", "1"),
             ("LARP_H3_HELD_SET", "0"),
