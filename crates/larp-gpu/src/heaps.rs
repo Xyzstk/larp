@@ -761,6 +761,8 @@ struct MakerState {
 /// (one same-kind creation at a time, `MAKE_LOCK -> POOLS` ordering) is
 /// adapted from topangag's upstream PR 3571.
 struct MakerGate {
+    /// How long a caller waits before it may start the fallback maker: [`MAKER_WAIT`], but in tests.
+    wait: Duration,
     state: Mutex<MakerState>,
     maker_active: AtomicBool,
     changed: Condvar,
@@ -770,7 +772,12 @@ struct MakerGate {
 
 impl MakerGate {
     const fn new() -> Self {
+        Self::with_wait(MAKER_WAIT)
+    }
+
+    const fn with_wait(wait: Duration) -> Self {
         Self {
+            wait,
             state: Mutex::new(MakerState {
                 active: 0,
                 fallback_used: false,
@@ -935,7 +942,7 @@ where
     T: Clone,
     Guard: std::ops::DerefMut<Target = Pool<T, R>>,
 {
-    let deadline = Instant::now() + MAKER_WAIT;
+    let deadline = Instant::now() + gate.wait;
     let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
 
     loop {
@@ -2530,6 +2537,14 @@ mod tests {
         );
     }
 
+    /// A wait that no test reaches, for a [`MakerGate`] or an [`crate::ahead::Gate`]. On a loaded
+    /// machine any thread of a test can be off the processor for longer than [`MAKER_WAIT`], and a
+    /// waiter then rightly starts the fallback maker. Only the test of the fallback uses that wait.
+    const NO_FALLBACK: Duration = Duration::from_secs(600);
+    /// How long a test waits for a thread that should answer: far above the delays of a loaded
+    /// machine, and below [`NO_FALLBACK`], so that a caller nobody wakes is noticed.
+    const HANGS: Duration = Duration::from_secs(60);
+
     /// Deterministically proves the calling thread does NOT hold `mutex` by
     /// acquiring it on a probe thread with a bounded timeout (avoids racy `try_lock`).
     fn assert_mutex_unlocked<T: Send + 'static>(mutex: &std::sync::Arc<Mutex<T>>, context: &str) {
@@ -2541,7 +2556,7 @@ mod tests {
             let _ = tx.send(());
         });
         assert!(
-            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            rx.recv_timeout(HANGS).is_ok(),
             "pool mutex was held by caller during {context}"
         );
         probe.join().unwrap();
@@ -2557,7 +2572,7 @@ mod tests {
             let _ = tx.send(());
         });
         assert!(
-            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            rx.recv_timeout(HANGS).is_ok(),
             "maker gate state was held during {context}"
         );
     }
@@ -2715,7 +2730,7 @@ mod tests {
 
         const THREADS: usize = 6;
         let pool = Arc::new(Mutex::new(Pool::<u32, ()>::new()));
-        let maker_gate = Arc::new(MakerGate::new());
+        let maker_gate = Arc::new(MakerGate::with_wait(NO_FALLBACK));
         let created = Arc::new(AtomicUsize::new(0));
         let start = Arc::new(Barrier::new(THREADS));
         let all_missed = Arc::new(Barrier::new(THREADS));
@@ -2755,9 +2770,6 @@ mod tests {
             .into_iter()
             .map(|thread| thread.join().unwrap())
             .collect();
-        // One creation, unless the maker thread is descheduled for more than
-        // MAKER_WAIT between `begin` and install on a loaded runner: a waiter
-        // then starts the fallback maker and this is 2.
         assert_eq!(created.load(Ordering::Relaxed), 1);
         assert!(
             results
@@ -2782,7 +2794,7 @@ mod tests {
             free: Free::first_taken(HEAP, HEAP),
             ahead: None,
         }));
-        let maker_gate = Arc::new(MakerGate::new());
+        let maker_gate = Arc::new(MakerGate::with_wait(NO_FALLBACK));
         let (maker_started_tx, maker_started_rx) = mpsc::channel();
         let (release_maker_tx, release_maker_rx) = mpsc::channel();
 
@@ -2797,7 +2809,7 @@ mod tests {
                 |_attempt| {
                     maker_started_tx.send(()).unwrap();
                     release_maker_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(HANGS)
                         .expect("test releases the stalled maker");
                     Some((2u32, HEAP))
                 },
@@ -2809,7 +2821,7 @@ mod tests {
             .expect("first maker succeeds")
         });
         maker_started_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANGS)
             .expect("first maker starts");
 
         let second_pool = Arc::clone(&pool);
@@ -2830,7 +2842,7 @@ mod tests {
             .map(|taken| (taken.heap, taken.number, taken.at));
             second_tx.send(result).unwrap();
         });
-        assert!(maker_gate.wait_until_waiting(1, Duration::from_secs(2)));
+        assert!(maker_gate.wait_until_waiting(1, HANGS));
 
         {
             let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -2838,7 +2850,7 @@ mod tests {
         }
         maker_gate.notify_return();
         assert_eq!(
-            second_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            second_rx.recv_timeout(HANGS).unwrap(),
             Some((1, 0, 0))
         );
         second.join().unwrap();
@@ -2854,7 +2866,7 @@ mod tests {
 
         const OOM: HRESULT = HRESULT(0x8007000E_u32 as i32);
         let pool = Arc::new(Mutex::new(Pool::<u32, ()>::new()));
-        let maker_gate = Arc::new(MakerGate::new());
+        let maker_gate = Arc::new(MakerGate::with_wait(NO_FALLBACK));
         let attempts = Arc::new(AtomicUsize::new(0));
         let (maker_started_tx, maker_started_rx) = mpsc::channel();
         let (fail_maker_tx, fail_maker_rx) = mpsc::channel();
@@ -2872,13 +2884,14 @@ mod tests {
                     first_attempts.fetch_add(1, Ordering::Relaxed);
                     maker_started_tx.send(()).unwrap();
                     fail_maker_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(HANGS)
                         .expect("test releases failed maker");
                     first_pool
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .creation
-                        .failed(attempt, Some(OOM), Instant::now);
+                        // A cooldown that lasts as long as the test, however late a waiter wakes.
+                        .failed(attempt, Some(OOM), || Instant::now() + NO_FALLBACK);
                     None
                 },
                 |_| false,
@@ -2888,7 +2901,7 @@ mod tests {
             )
         });
         maker_started_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANGS)
             .expect("first maker starts");
 
         let mut waiters = Vec::new();
@@ -2913,7 +2926,7 @@ mod tests {
                 )
             }));
         }
-        assert!(maker_gate.wait_until_waiting(2, Duration::from_secs(2)));
+        assert!(maker_gate.wait_until_waiting(2, HANGS));
         fail_maker_tx.send(()).unwrap();
 
         assert!(first.join().unwrap().is_none());
@@ -2947,7 +2960,7 @@ mod tests {
                     first_attempts.fetch_add(1, Ordering::Relaxed);
                     first_started_tx.send(()).unwrap();
                     release_first_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(HANGS)
                         .expect("test releases primary maker");
                     Some((1u32, HEAP))
                 },
@@ -2959,7 +2972,7 @@ mod tests {
             .map(|taken| (taken.heap, taken.number, taken.at))
         });
         first_started_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANGS)
             .expect("primary maker starts");
 
         let (fallback_started_tx, fallback_started_rx) = mpsc::channel();
@@ -2967,6 +2980,7 @@ mod tests {
         let fallback_release = Arc::new(Mutex::new(release_fallback_rx));
         let (results_tx, results_rx) = mpsc::channel();
         let mut waiters = Vec::new();
+        let asked = Instant::now();
         for _ in 0..2 {
             let waiter_pool = Arc::clone(&pool);
             let waiter_gate = Arc::clone(&maker_gate);
@@ -2986,7 +3000,7 @@ mod tests {
                         fallback_release
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .recv_timeout(Duration::from_secs(5))
+                            .recv_timeout(HANGS)
                             .expect("test releases fallback maker");
                         Some((2u32, HEAP))
                     },
@@ -3002,13 +3016,15 @@ mod tests {
         }
         drop(fallback_started_tx);
         drop(results_tx);
-        assert!(maker_gate.wait_until_waiting(2, Duration::from_secs(2)));
         fallback_started_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(HANGS)
             .expect("one bounded fallback maker starts");
+        assert!(asked.elapsed() >= MAKER_WAIT, "the fallback must not start before the wait is over");
 
-        // The third caller is past its deadline with both makers busy: it
-        // keeps waiting instead of failing, and no third maker starts.
+        // The third caller waits, and `MAKER_WAIT * 2` later it is past its
+        // deadline with both makers busy: it keeps waiting instead of failing,
+        // and no third maker starts.
+        assert!(maker_gate.wait_until_waiting(1, HANGS));
         assert!(
             results_rx.recv_timeout(MAKER_WAIT * 2).is_err(),
             "the third caller must wait for a maker, not fail"
@@ -3020,13 +3036,13 @@ mod tests {
         release_first_tx.send(()).unwrap();
         assert_eq!(first.join().unwrap(), Some((1, 0, 0)));
         assert_eq!(
-            results_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            results_rx.recv_timeout(HANGS).unwrap(),
             Some((1, 0, STEP))
         );
 
         release_fallback_tx.send(()).unwrap();
         assert_eq!(
-            results_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            results_rx.recv_timeout(HANGS).unwrap(),
             Some((2, 1, 0))
         );
         for waiter in waiters {
@@ -3040,7 +3056,7 @@ mod tests {
         use std::sync::{Arc, mpsc};
 
         let pool = Arc::new(Mutex::new(Pool::<u32, ()>::new()));
-        let maker_gate = Arc::new(MakerGate::new());
+        let maker_gate = Arc::new(MakerGate::with_wait(NO_FALLBACK));
         let (maker_started_tx, maker_started_rx) = mpsc::channel();
         let (panic_tx, panic_rx) = mpsc::channel::<()>();
 
@@ -3055,7 +3071,7 @@ mod tests {
                     || crate::ahead::Turn::Again,
                     |_attempt| -> Option<(u32, u64)> {
                         maker_started_tx.send(()).unwrap();
-                        let _ = panic_rx.recv_timeout(Duration::from_secs(5));
+                        let _ = panic_rx.recv_timeout(HANGS);
                         panic!("the maker panics");
                     },
                     |_| false,
@@ -3067,7 +3083,7 @@ mod tests {
             }))
         });
         maker_started_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANGS)
             .expect("first maker starts");
 
         let waiter_pool = Arc::clone(&pool);
@@ -3087,7 +3103,7 @@ mod tests {
             );
             result_tx.send(result.map(|taken| taken.heap)).unwrap();
         });
-        assert!(maker_gate.wait_until_waiting(1, Duration::from_secs(2)));
+        assert!(maker_gate.wait_until_waiting(1, HANGS));
 
         panic_tx.send(()).unwrap();
         assert!(first.join().unwrap().is_err(), "the maker panicked");
@@ -3095,7 +3111,7 @@ mod tests {
         // the primary maker. Without that drop it would wait for its deadline,
         // make it as the fallback, and leave the panicked maker's slot taken.
         assert_eq!(
-            result_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            result_rx.recv_timeout(HANGS).unwrap(),
             Some(7)
         );
         waiter.join().unwrap();
@@ -3148,11 +3164,11 @@ mod tests {
                         STEP,
                         true,
                         || pool.lock().unwrap(),
-                        || gate.turn_with("test-upload-pool", Duration::from_secs(10), |_| {}),
+                        || gate.turn_with("test-upload-pool", NO_FALLBACK, |_| {}),
                         |_attempt| {
                             // Deterministically wait for every sibling to coalesce on `gate`.
                             assert!(
-                                gate.wait_until_waiting(THREADS - 1, Duration::from_secs(5)),
+                                gate.wait_until_waiting(THREADS - 1, HANGS),
                                 "all sibling threads must park on coalescing gate"
                             );
                             assert_mutex_unlocked(&pool, "heap creation");
