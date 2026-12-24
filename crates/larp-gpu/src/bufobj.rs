@@ -1297,6 +1297,14 @@ pub(crate) mod check {
         if !crate::copystat::deep_checks() {
             return;
         }
+        if bytes.len() != object.len {
+            if object.lock_open() {
+                *object.check.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            } else {
+                now(object);
+            }
+            return;
+        }
         let events = object.events.load(Relaxed);
         *object.check.lock().unwrap_or_else(|e| e.into_inner()) = Some((events, Some(hash(bytes))));
     }

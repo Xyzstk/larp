@@ -442,6 +442,28 @@ impl OwnedIndex {
             .collect()
     }
 
+    fn taken_spans_meeting(&self, at: usize, len: usize) -> Vec<(usize, usize)> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let end = at.saturating_add(len);
+        if end <= at {
+            return Vec::new();
+        }
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
+                return Vec::new();
+            }
+            if snap.taken_count == 1 {
+                return vec![(snap.taken_min, snap.taken_max)];
+            }
+        }
+        meeting(&self.read().map, at, end)
+            .filter(|r| r.2 == Owner::Taken)
+            .map(|(s, e, _)| (s, e))
+            .collect()
+    }
+
     fn pool_ranges(&self) -> Vec<(usize, usize)> {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 {
@@ -1049,6 +1071,14 @@ pub(crate) fn clamp_outside_taken(
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     OWNED.taken_meeting(at, len)
+}
+
+/// The full `(start, end)` spans of taken buffers sharing a byte with `[at, at + len)`.
+pub(crate) fn taken_spans_meeting(at: usize, len: usize) -> Vec<(usize, usize)> {
+    if !ANY_TAKEN.load(Relaxed) || len == 0 {
+        return Vec::new();
+    }
+    OWNED.taken_spans_meeting(at, len)
 }
 
 /// The buffer at `[start, start + len)` of the write-combined heap is the
@@ -2878,5 +2908,34 @@ mod clamp_tests {
             ),
             Some((start, usize::MAX - start))
         );
+    }
+
+    #[test]
+    fn taken_spans_meeting_returns_full_taken_bounds_for_single_and_multiple_entries() {
+        let index = OwnedIndex::new();
+        assert!(index.taken_spans_meeting(0x1000, 0x40).is_empty());
+
+        {
+            let mut table = index.write();
+            assert!(table.insert_taken(0x1000, 0x1040));
+            index.fast.publish(&table);
+        }
+        assert!(index.taken_spans_meeting(0x1000, 0).is_empty());
+        assert!(index.taken_spans_meeting(0x0F00, 0x100).is_empty());
+        assert!(index.taken_spans_meeting(0x1040, 0x20).is_empty());
+        assert_eq!(index.taken_spans_meeting(0x1008, 0x10), vec![(0x1000, 0x1040)]);
+
+        {
+            let mut table = index.write();
+            assert!(table.insert_taken(0x1060, 0x10A0));
+            table.map.insert(0x2000, (0x2100, Owner::Pool));
+            table.recompute_bounds();
+            index.fast.publish(&table);
+        }
+        let mut hits = index.taken_spans_meeting(0x1030, 0x40);
+        hits.sort_unstable();
+        assert_eq!(hits, vec![(0x1000, 0x1040), (0x1060, 0x10A0)]);
+        assert!(index.taken_spans_meeting(0x1040, 0x20).is_empty());
+        assert!(index.taken_spans_meeting(0x2010, 0x20).is_empty());
     }
 }

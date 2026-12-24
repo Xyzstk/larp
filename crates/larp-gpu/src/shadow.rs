@@ -180,6 +180,7 @@ pub(crate) struct Shadow {
     // Every load and store runs under OWNED_SENDS, using Release/Acquire so
     // invalidation in no_upload() and read_upload() is published to later closes.
     upload_ready: AtomicBool,
+    mirror: Option<crate::dirty_upload::Mirror>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2521,166 +2522,11 @@ pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
-/// The runs of bytes where `now` differs from `was` (of one length), as
-/// (offset, bytes) in order: every differing byte is in a run and no equal
-/// byte is.
-fn for_each_change_scalar(now: &[u8], was: &[u8], mut emit: impl FnMut(usize, usize)) {
-    let n = now.len().min(was.len());
-    let mut i = 0;
-    while i < n {
-        // Equal bytes, eight at a time while they last.
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        emit(first, i - first);
-    }
-}
-
-/// # Safety
-/// The caller must ensure the processor supports AVX2.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn for_each_change_avx2(now: &[u8], was: &[u8], mut emit: impl FnMut(usize, usize)) {
-    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
-
-    let n = now.len().min(was.len());
-    let now_ptr = now.as_ptr();
-    let was_ptr = was.as_ptr();
-    let mut i = 0;
-    while i < n {
-        // Skip equal bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len(), and _mm256_loadu_si256
-            // permits arbitrary byte alignment.
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
-            };
-            if eq == u32::MAX {
-                i += 32;
-            } else {
-                i += (!eq).trailing_zeros() as usize;
-                break;
-            }
-        }
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        // Skip differing bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len().
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
-            };
-            if eq == 0 {
-                i += 32;
-            } else {
-                i += eq.trailing_zeros() as usize;
-                break;
-            }
-        }
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        emit(first, i - first);
-    }
-}
-
-/// # Safety
-/// The caller must ensure the processor supports SSE2.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn for_each_change_sse2(now: &[u8], was: &[u8], mut emit: impl FnMut(usize, usize)) {
-    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
-
-    let n = now.len().min(was.len());
-    let now_ptr = now.as_ptr();
-    let was_ptr = was.as_ptr();
-    let mut i = 0;
-    while i < n {
-        // Skip equal bytes 16 at a time using SSE2 unaligned loads.
-        while i + 16 <= n {
-            // SAFETY: i + 16 <= n <= now.len(), was.len(), and _mm_loadu_si128
-            // permits arbitrary byte alignment.
-            let eq = unsafe {
-                let a = _mm_loadu_si128(now_ptr.add(i) as *const __m128i);
-                let b = _mm_loadu_si128(was_ptr.add(i) as *const __m128i);
-                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u16
-            };
-            if eq == u16::MAX {
-                i += 16;
-            } else {
-                i += (!eq).trailing_zeros() as usize;
-                break;
-            }
-        }
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        // Skip differing bytes 16 at a time using SSE2 unaligned loads.
-        while i + 16 <= n {
-            // SAFETY: i + 16 <= n <= now.len(), was.len().
-            let eq = unsafe {
-                let a = _mm_loadu_si128(now_ptr.add(i) as *const __m128i);
-                let b = _mm_loadu_si128(was_ptr.add(i) as *const __m128i);
-                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u16
-            };
-            if eq == 0 {
-                i += 16;
-            } else {
-                i += eq.trailing_zeros() as usize;
-                break;
-            }
-        }
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        emit(first, i - first);
-    }
-}
-
-fn for_each_change(now: &[u8], was: &[u8], emit: impl FnMut(usize, usize)) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let n = now.len().min(was.len());
-        if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: runtime AVX2 feature check succeeded above.
-            return unsafe { for_each_change_avx2(now, was, emit) };
-        }
-        if n >= 16 {
-            // SAFETY: SSE2 is guaranteed on x86_64.
-            return unsafe { for_each_change_sse2(now, was, emit) };
-        }
-    }
-    for_each_change_scalar(now, was, emit)
-}
+use crate::dirty_upload::for_each_change;
+#[cfg(test)]
+use crate::dirty_upload::for_each_change_scalar;
+#[cfg(all(test, target_arch = "x86_64"))]
+use crate::dirty_upload::for_each_change_sse2;
 
 /// Callers that update an input slice need the complete list before writing.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
@@ -3809,6 +3655,7 @@ impl Shadow {
             unzeroed: false,
             tail_zeroed: AtomicBool::new(false),
             upload_ready: AtomicBool::new(false),
+            mirror: None,
             readback: None,
             exclusive_readback: false,
             aliased_pool: false,
@@ -3938,6 +3785,9 @@ impl Shadow {
             // have their own storage. Pool placements can have other writers.
             shadow.exclusive_readback = exclusive;
             shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            if exclusive && shadow.readback.is_none() {
+                shadow.mirror = crate::dirty_upload::new();
+            }
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -4196,6 +4046,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.mirror = crate::dirty_upload::new();
         shadow.shed_uploaded = shed_uploaded;
         shadow.unzeroed = !made_zeroed;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4231,6 +4082,9 @@ impl Shadow {
         list.invalidate_reads();
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.note_last_write();
+        if let Some(mirror) = &self.mirror {
+            mirror.lock().unwrap_or_else(|e| e.into_inner()).gpu_written(self.inside(address as usize, len as usize));
+        }
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
@@ -5749,6 +5603,124 @@ pub(crate) fn register_taken_for_test(resource: usize, start: u64, len: u64) {
     insert(resource, start, len, Registered::Taken(false));
 }
 
+/// Test fixture that registers a mock taken `Shadow` and test staging arena so
+/// end-to-end `wcheap::unlocking` -> `shadow::taken_lock_written` -> `OWNED_SENDS`
+/// tests can run without a GPU device.
+#[cfg(test)]
+pub(crate) struct MockTakenForTest {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    base: usize,
+    key: (u64, usize),
+    copy: Arc<Shadow>,
+    staging_backing: Vec<u8>,
+    prev_staging: Option<crate::staging::Staging>,
+}
+
+#[cfg(test)]
+impl MockTakenForTest {
+    pub(crate) fn new(base: usize, len: usize) -> Self {
+        use crate::host::pix_test_support::mock_resource;
+
+        let lock = pending_and_shed_tests::GLOBAL_SHED_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(crate::regions::take(base, len));
+
+        let mut copy = Shadow::new(mock_resource(), std::ptr::null_mut(), 0, base as u64, len as u64);
+        copy.taken = true;
+        copy.owned = true;
+        copy.upload_ready.store(true, Ordering::Release);
+        copy.mirror = crate::dirty_upload::new();
+        let copy = Arc::new(copy);
+
+        let key = (base as u64, 0usize);
+        buffers_mut().insert(
+            key,
+            Entry {
+                end: (base + len) as u64,
+                shadow: Some(copy.clone()),
+                taken: true,
+                upload: false,
+                object: None,
+                hot_write_frame: u64::MAX,
+            },
+        );
+
+        let mut staging_backing = vec![0xFFu8; 4096];
+        let staging_ptr = staging_backing.as_mut_ptr();
+        let prev_staging = {
+            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            sends.staging.swap_test_arena(mock_resource(), staging_ptr, staging_backing.len() as u64)
+        };
+
+        Self {
+            _lock: lock,
+            base,
+            key,
+            copy,
+            staging_backing,
+            prev_staging: Some(prev_staging),
+        }
+    }
+
+    pub(crate) fn queued(&self) -> bool {
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        sends.pending.as_ref().is_some_and(|p| Arc::ptr_eq(&p.send.copy, &self.copy))
+            || sends.sends.iter().any(|s| Arc::ptr_eq(&s.copy, &self.copy))
+    }
+
+    pub(crate) fn drain_into(&self, dst: &mut [u8]) {
+        let sends: Vec<OwnedSend> = {
+            let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            if s.pending.as_ref().is_some_and(|p| Arc::ptr_eq(&p.send.copy, &self.copy)) {
+                s.finish_ranges();
+            }
+            let mut ours = Vec::new();
+            let mut rest = Vec::new();
+            for send in std::mem::take(&mut s.sends) {
+                if Arc::ptr_eq(&send.copy, &self.copy) {
+                    ours.push(send);
+                } else {
+                    rest.push(send);
+                }
+            }
+            s.sends = rest;
+            if s.pending.is_none() && s.sends.is_empty() {
+                OWNED_WAITING.store(false, Ordering::Release);
+            }
+            ours
+        };
+        assert!(!sends.is_empty(), "expected at least one queued send for mock taken buffer");
+        for send in &sends {
+            let at = send.at as usize;
+            let src = send.offset as usize;
+            let n = send.len as usize;
+            dst[at..at + n].copy_from_slice(&self.staging_backing[src..src + n]);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for MockTakenForTest {
+    fn drop(&mut self) {
+        {
+            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            if sends.pending.as_ref().is_some_and(|p| Arc::ptr_eq(&p.send.copy, &self.copy)) {
+                sends.pending = None;
+            }
+            sends.sends.retain(|s| !Arc::ptr_eq(&s.copy, &self.copy));
+            if sends.pending.is_none() && sends.sends.is_empty() {
+                OWNED_WAITING.store(false, Ordering::Release);
+            }
+            if let Some(prev) = self.prev_staging.take() {
+                sends.staging = prev;
+            }
+        }
+        buffers_mut().remove(&self.key);
+        let _ = crate::regions::untake(self.base);
+    }
+}
+
 fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     let end = start + len;
     let take = match class {
@@ -5987,6 +5959,7 @@ pub(crate) struct OwnedSend {
     pub(crate) at: u64,
     // Only the first range from a shared staging cut balances its waiting count.
     first_range: bool,
+    cut_len: u64,
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
@@ -6003,8 +5976,7 @@ pub(crate) struct OwnedSend {
 impl OwnedSend {
     /// Dedicated upload bytes charged to the COM reaper for this send.
     pub(crate) fn reaper_bytes(&self) -> usize {
-        // Each cut reserves the whole shadow even when only dirty ranges are copied.
-        if self.first_range { self.copy.len as usize } else { 0 }
+        if self.first_range { self.cut_len as usize } else { 0 }
     }
 
     /// Whether `upload` is a buffer of its own (retired by the caller).
@@ -6034,6 +6006,12 @@ struct DirtyCopy {
 }
 
 impl Dirty {
+    // At capacity, start a new cut rather than expanding into GPU-owned
+    // gaps. Preserve the legacy overflow policy when mirrors are off.
+    fn can_append(&self, preserve_gaps: bool) -> bool {
+        !preserve_gaps || self.count < MAX_DIRTY
+    }
+
     fn copies(&self, base: u64) -> impl Iterator<Item = DirtyCopy> + '_ {
         self.spans[..self.count].iter().enumerate().map(move |(i, &(at, end))| {
             let offset = base.checked_add(at).expect("range inside staging cut");
@@ -6071,23 +6049,32 @@ impl Dirty {
     }
 }
 
-fn read_upload(ready: &AtomicBool, src: *const u8, into: &mut [u8], full: bool) {
+fn read_upload(ready: &AtomicBool, src: *const u8, into: &mut [u8], full: bool) -> bool {
     if !crate::host::read_title(src, into) {
         into.fill(0);
         // Release: pairs with the Acquire load in owned_upload() under OWNED_SENDS.
         ready.store(false, Ordering::Release);
+        return false;
     } else if full {
         // Release: pairs with the Acquire load in owned_upload() under OWNED_SENDS.
         ready.store(true, Ordering::Release);
     }
+    true
 }
 
-fn partial_window(start: u64, len: u64, ready: bool, window: Option<(usize, usize)>) -> Option<(u64, u64)> {
+// CopyBufferRegion takes byte offsets. When a sibling lock is open or
+// GPU bytes must survive, even an unaligned close must stay exact.
+fn closed_bytes(start: u64, len: u64, window: Option<(usize, usize)>) -> Option<(u64, u64)> {
     let (ptr, size) = window?;
     let at = (ptr as u64).checked_sub(start)?;
     let end = at.checked_add(size as u64)?;
     start.checked_add(len)?;
-    (ready && size != 0 && end <= len && size as u64 != len && (at | end) % 4 == 0).then_some((at, end))
+    (size != 0 && end <= len).then_some((at, end))
+}
+
+fn partial_window(start: u64, len: u64, ready: bool, window: Option<(usize, usize)>) -> Option<(u64, u64)> {
+    let (at, end) = closed_bytes(start, len, window)?;
+    (ready && end - at != len && (at | end) % 4 == 0).then_some((at, end))
 }
 
 // Consecutive closes share one full-sized reservation. Snapshot immediately:
@@ -6099,16 +6086,16 @@ struct PendingRanges {
 }
 
 impl PendingRanges {
-    fn snapshot(&mut self, span: (u64, u64)) {
+    fn snapshot(&mut self, span: (u64, u64)) -> bool {
         let shadow = &self.send.copy;
         let (at, end) = self.dirty.record(span, shadow.len);
         let len = end - at;
         // SAFETY: OWNED_SENDS exclusively owns this mapped shadow.len cut until
-        // finish_ranges. partial_window checked both bounds and title address.
+        // finish_ranges. closed_bytes checked both bounds and title address.
         let into = unsafe {
             std::slice::from_raw_parts_mut((self.mapping as *mut u8).add(at as usize), len as usize)
         };
-        read_upload(&shadow.upload_ready, (shadow.start + at) as *const u8, into, false);
+        let ok = read_upload(&shadow.upload_ready, (shadow.start + at) as *const u8, into, false);
         if let Some(object) = &shadow.uploaded {
             crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
         } else {
@@ -6116,12 +6103,50 @@ impl PendingRanges {
             OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
             OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
         }
+        ok
     }
 }
 
 impl Sends {
     fn finish_ranges(&mut self) {
         let Some(p) = self.pending.take() else { return };
+        self.append_ranges(&p);
+    }
+
+    fn snapshot_exact(&mut self, mut p: PendingRanges, span: (u64, u64), mirror: Option<&mut crate::dirty_upload::DirtyMirror>) {
+        if let Some(m) = mirror {
+            // Recover only the closed bytes, then let newer windows win.
+            m.recover(|a, saved| {
+                let b = a + saved.len();
+                p.dirty.record((a as u64, b as u64), p.send.copy.len);
+                // SAFETY: the saved interval was checked by closed_bytes
+                // for this immutable shadow and p owns the full mapped cut.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(saved.as_ptr(), (p.mapping as *mut u8).add(a), saved.len());
+                }
+                if !p.dirty.can_append(true) {
+                    self.append_ranges(&p);
+                    p.send.first_range = false;
+                    p.dirty = Dirty::default();
+                }
+            });
+            for other in std::mem::take(&mut m.waiting) {
+                if *other == span { continue; }
+                m.record_read(*other, p.snapshot(*other));
+                if !p.dirty.can_append(true) {
+                    self.append_ranges(&p);
+                    p.send.first_range = false;
+                    p.dirty = Dirty::default();
+                }
+            }
+            m.record_read(span, p.snapshot(span));
+        } else {
+            p.snapshot(span);
+        }
+        self.pending = Some(p);
+    }
+
+    fn append_ranges(&mut self, p: &PendingRanges) {
         for DirtyCopy { at, offset, len, first_range } in p.dirty.copies(p.send.offset) {
             self.sends.push(OwnedSend {
                 copy: p.send.copy.clone(),
@@ -6130,7 +6155,8 @@ impl Sends {
                 at,
                 len,
                 arena: p.send.arena,
-                first_range,
+                first_range: first_range && p.send.first_range,
+                cut_len: p.send.cut_len,
                 tail: 0,
             });
         }
@@ -6212,53 +6238,324 @@ fn first_sends(
     Ok((sends, piece))
 }
 
+impl Sends {
+    fn compact(&mut self, shadow: &Arc<Shadow>, piece: crate::staging::Piece, diff: &crate::dirty_upload::Diff, now: &[u8]) {
+        let crate::staging::Piece { buffer, offset, arena, data } = piece;
+        // SAFETY: cut_from reserved exactly diff.len writable bytes. The cut
+        // belongs to this queue until taken and retired by the submission.
+        let into = unsafe { std::slice::from_raw_parts_mut(data, diff.len) };
+        self.finish_ranges();
+        let mut pos = 0;
+        for &(a, b) in diff.spans() {
+            let len = b - a;
+            into[pos..pos + len].copy_from_slice(&now[a..b]);
+            self.sends.push(OwnedSend {
+                copy: shadow.clone(), upload: buffer.clone(), arena,
+                offset: offset.checked_add(pos as u64).expect("span inside reserved staging cut"),
+                at: a as u64, len: len as u64, tail: 0, first_range: pos == 0, cut_len: diff.len as u64,
+            });
+            pos += len;
+        }
+        debug_assert_eq!(pos, diff.len);
+    }
+
+    fn publish_compact(&self, shadow: &Arc<Shadow>, diff: &crate::dirty_upload::Diff, now: &[u8]) {
+        if let Some(object) = &shadow.uploaded {
+            // Deep hashing disables this path. Only the byte count is used.
+            crate::bufobj::sent(object, crate::bufobj::Sent::Close, &now[..diff.len]);
+        } else {
+            let i = Upload::Written as usize * 2;
+            OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+            OWNED_UPLOADS[i + 1].fetch_add(diff.len as u64, Ordering::Relaxed);
+        }
+        // Release publishes every range to owned_sends_waiting.
+        OWNED_WAITING.store(true, Ordering::Release);
+    }
+}
+
+// A taken copy can have GPU output without ever receiving initial CPU
+// data. A trusted write window must not overwrite those surrounding bytes.
+// This does not make the CPU mirror valid for diffing.
+fn exact_ready(ready: bool, taken: bool, mirror: Option<&crate::dirty_upload::DirtyMirror>) -> bool {
+    ready || (taken && mirror.is_some_and(|m| m.has_gpu_writes()))
+}
+
+fn cancel_exact(shadow: &Shadow, owner: &crate::dirty_upload::Mirror, request: &Arc<(u64, u64)>) -> bool {
+    let mut m = owner.lock().unwrap_or_else(|e| e.into_inner());
+    if !m.cancel(request) { return false; }
+    let (a, b) = **request;
+    if m.save_close(owner, shadow.len as usize, (a as usize, b as usize), |dst| {
+        crate::host::read_title((shadow.start + a) as *const u8, dst)
+    }) {
+        return true;
+    }
+    // Mirror then queue, as at enqueue. Force a full recovery for CPU
+    // buffers. GPU-owned gaps remain protected by exact_ready.
+    let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    // Release pairs with the next close's Acquire.
+    shadow.upload_ready.store(false, Ordering::Release);
+    true
+}
+
+fn mirror_eligible(shadow: &Shadow, window: Option<(usize, usize)>, open: bool, restore: bool) -> bool {
+    !open
+        && window.is_none_or(|(ptr, size)| ptr as u64 == shadow.start && size as u64 == shadow.len)
+        // Acquire pairs with the successful full read in read_upload.
+        && (restore || shadow.upload_ready.load(Ordering::Acquire))
+}
+
+enum OwnedUploadStep {
+    Done,
+    RetryExact {
+        want: crate::staging::Want,
+        request: Arc<(u64, u64)>,
+    },
+    Retry {
+        want: crate::staging::Want,
+        sends: std::sync::MutexGuard<'static, Sends>,
+        retry: Option<Arc<()>>,
+    },
+}
+
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`];
-/// `Host::small_send`). The piece is cut, the bytes read and the upload
-/// queued in one section of [`OWNED_SENDS`]: a later upload holds later
-/// bytes, whichever threads make them. Upload memory is made with the lock
+/// `Host::small_send`). A mirror serializes closes of the same copy
+/// through enqueue. Without one, the read and enqueue both take place
+/// under [`OWNED_SENDS`]. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)>) {
     let mut made: Option<crate::staging::Made> = None;
+    let mut retry = None;
+    let mut allocating_span = None;
     loop {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        // Deep diagnostics hash the entire object, including untouched bytes.
-        #[cfg(feature = "diagnostics")]
-        let window = window.filter(|_| !crate::copystat::deep_checks());
-        // Acquire: pairs with the Release stores in read_upload() and no_upload().
-        let range = partial_window(shadow.start, shadow.len, shadow.upload_ready.load(Ordering::Acquire), window);
-        if let Some(span) = range
-            && let Some(p) = sends.pending.as_mut()
-            && Arc::ptr_eq(&p.send.copy, shadow)
+        // Lock order: mirror, then OWNED_SENDS. First-use publication can
+        // only race an unseeded mirror. Release both for host allocation.
+        let mut guard = shadow.mirror.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        if let (Some(request), Some(m)) = (&allocating_span, guard.as_ref())
+            && !m.waiting.iter().any(|r| Arc::ptr_eq(r, request))
         {
-            p.snapshot(span);
+            // Another close already queued this range while we allocated.
             return;
         }
-        match sends.staging.cut_from(shadow.len, &mut made) {
-            Ok(piece) => {
-                if let Some(span) = range {
-                    sends.finish_ranges();
-                    let crate::staging::Piece { buffer: upload, offset, arena, data } = piece;
-                    let mut p = PendingRanges {
-                        send: OwnedSend { copy: shadow.clone(), upload, offset, arena, at: 0,
-                            len: shadow.len, tail: 0, first_range: true },
-                        mapping: data as usize,
-                        dirty: Dirty::default(),
-                    };
-                    p.snapshot(span);
-                    sends.pending = Some(p);
-                    // Release publishes the pending cut to owned_sends_waiting.
-                    OWNED_WAITING.store(true, Ordering::Release);
-                    drop(sends);
-                } else {
-                    owned_upload_held(sends, piece, shadow, why);
+        let restore = guard.as_mut().is_some_and(|m| m.begin_close(retry.take()));
+        #[cfg(feature = "diagnostics")]
+        let deep = crate::copystat::deep_checks();
+        #[cfg(not(feature = "diagnostics"))]
+        let deep = false;
+        let mut window = window.filter(|_| !deep || guard.is_some());
+        let step = {
+            let mut enqueue = |mirror_pair: Option<(&crate::dirty_upload::Mirror, &mut crate::dirty_upload::DirtyMirror)>,
+                               mut snap: Option<(&crate::dirty_upload::Diff, &[u8])>,
+                               open: bool,
+                               window: Option<(usize, usize)>|
+             -> OwnedUploadStep {
+                let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                let (owner_opt, mut mirror_opt) = match mirror_pair {
+                    Some((o, m)) => (Some(o), Some(m)),
+                    None => (None, None),
+                };
+                if restore {
+                    // No other close intervened while allocating. The fresh
+                    // snapshot was compared to the last queued bytes.
+                    // Release pairs with the next close's Acquire.
+                    shadow.upload_ready.store(true, Ordering::Release);
                 }
+                // A failed allocation can invalidate the baseline while we scanned.
+                // Acquire pairs with no_upload's Release under this queue lock.
+                if snap.is_some() && !shadow.upload_ready.load(Ordering::Acquire) {
+                    if let Some(m) = mirror_opt.as_deref_mut() {
+                        m.invalidate();
+                    }
+                    snap = None;
+                }
+                if snap.is_some_and(|(d, _)| d.len == 0) {
+                    if let Some(m) = mirror_opt.as_deref_mut() {
+                        m.commit_noop();
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    crate::dirty_upload::note(shadow.len, 0);
+                    return OwnedUploadStep::Done;
+                }
+                // Acquire: pairs with the Release stores in read_upload() and no_upload().
+                let ready = open
+                    || exact_ready(
+                        shadow.upload_ready.load(Ordering::Acquire),
+                        shadow.taken,
+                        mirror_opt.as_deref(),
+                    );
+                let protected = open
+                    || mirror_opt
+                        .as_deref()
+                        .is_some_and(|m| m.has_gpu_writes() || m.recovering());
+                let range = if protected {
+                    closed_bytes(shadow.start, shadow.len, window)
+                        .filter(|&(a, b)| open || b - a != shadow.len)
+                } else {
+                    partial_window(shadow.start, shadow.len, ready, window)
+                };
+                if let Some(span) = range
+                    && let Some(p) = sends.pending.as_mut()
+                    && Arc::ptr_eq(&p.send.copy, shadow)
+                    && mirror_opt
+                        .as_deref()
+                        .is_none_or(|m| m.waiting.is_empty() && !m.recovering())
+                    && p.dirty.can_append(mirror_opt.is_some())
+                {
+                    let ok = p.snapshot(span);
+                    if let Some(m) = mirror_opt.as_deref_mut() {
+                        m.record_read(span, ok);
+                    }
+                    return OwnedUploadStep::Done;
+                }
+                let cut = snap.map_or(shadow.len, |(d, _)| d.len as u64);
+                match sends.staging.cut_from(cut, &mut made) {
+                    Ok(piece) => {
+                        #[cfg(feature = "diagnostics")]
+                        if mirror_opt.is_some() && range.is_none() {
+                            crate::dirty_upload::note(shadow.len, cut);
+                        }
+                        if range.is_none()
+                            && let Some(m) = mirror_opt.as_deref_mut()
+                        {
+                            // A full close following an exact one invalidated the
+                            // mirror and includes every outstanding range.
+                            m.waiting.clear();
+                        }
+                        if let (Some((diff, now)), Some(owner), Some(mirror)) =
+                            (snap, owner_opt, mirror_opt.as_deref_mut())
+                        {
+                            #[cfg(feature = "diagnostics")]
+                            if cut == shadow.len {
+                                FULL_CLOSES.fetch_add(1, Ordering::Relaxed);
+                            }
+                            sends.compact(shadow, piece, diff, now);
+                            sends.publish_compact(shadow, diff, now);
+                            // Release OWNED_SENDS before updating the mirror's 1x baseline.
+                            drop(sends);
+                            mirror.commit_snapshot(owner, diff, now);
+                        } else if let Some(span) = range {
+                            sends.finish_ranges();
+                            let crate::staging::Piece { buffer: upload, offset, arena, data } = piece;
+                            let p = PendingRanges {
+                                send: OwnedSend {
+                                    copy: shadow.clone(),
+                                    upload,
+                                    offset,
+                                    arena,
+                                    at: 0,
+                                    len: shadow.len,
+                                    cut_len: shadow.len,
+                                    tail: 0,
+                                    first_range: true,
+                                },
+                                mapping: data as usize,
+                                dirty: Dirty::default(),
+                            };
+                            sends.snapshot_exact(p, span, mirror_opt);
+                            // Release publishes the pending cut to owned_sends_waiting.
+                            OWNED_WAITING.store(true, Ordering::Release);
+                            drop(sends);
+                        } else {
+                            owned_upload_held(sends, piece, shadow, why);
+                            if let Some(m) = mirror_opt.as_deref_mut() {
+                                // This mirror still serializes closes. Acquire pairs
+                                // with read_upload publishing the full read result.
+                                m.full_close(shadow.len, shadow.upload_ready.load(Ordering::Acquire));
+                            }
+                        }
+                        OwnedUploadStep::Done
+                    }
+                    Err(want) => {
+                        let mut next_retry = None;
+                        if let Some(m) = mirror_opt.as_deref_mut() {
+                            // A newer whole write supersedes failed ranges, even
+                            // if allocation fails again. Keep it as a pending close.
+                            let pending = range.or_else(|| protected.then_some((0, shadow.len)));
+                            if let Some(span) = pending {
+                                let request = allocating_span
+                                    .get_or_insert_with(|| {
+                                        let request = Arc::new(span);
+                                        m.waiting.push(request.clone());
+                                        request
+                                    })
+                                    .clone();
+                                // Keep the baseline ready: another exact close can
+                                // include our pending window without touching gaps.
+                                drop(sends);
+                                return OwnedUploadStep::RetryExact { want, request };
+                            }
+                            if snap.is_some() {
+                                m.rollback_snapshot();
+                                next_retry = Some(m.reserve_retry());
+                            }
+                        }
+                        OwnedUploadStep::Retry { want, sends, retry: next_retry }
+                    }
+                }
+            };
+
+            if let (Some(owner), Some(mirror)) = (&shadow.mirror, guard.as_deref_mut()) {
+                let open = match &shadow.uploaded {
+                    Some(object) => object.lock_open(),
+                    None => crate::wcheap::write_open(shadow.start as usize, shadow.len as usize),
+                };
+                if open && closed_bytes(shadow.start, shadow.len, window).is_none() {
+                    // No reliable extent. Wait for the last writer to close.
+                    mirror.deferred = true;
+                    mirror.invalidate();
+                    return;
+                }
+                if !open && mirror.recovering() {
+                    mirror.retry_reads(owner, shadow.len as usize, |a, dst| {
+                        crate::host::read_title((shadow.start + a as u64) as *const u8, dst)
+                    });
+                }
+                if !open && std::mem::take(&mut mirror.deferred) {
+                    window = None;
+                }
+                // An open sibling forbids diffing, but an exact close must
+                // still preserve GPU data outside its own window.
+                let eligible = !deep
+                    && matches!(why, Upload::Written)
+                    && mirror_eligible(shadow, window, open, restore);
+                mirror.with_snapshot(
+                    owner,
+                    shadow.len as usize,
+                    eligible,
+                    |dst| crate::host::read_title(shadow.start as *const u8, dst),
+                    |mirror, snap| enqueue(Some((owner, mirror)), snap, open, window),
+                )
+            } else {
+                enqueue(None, None, false, window)
+            }
+        };
+
+        // Both TLS_NOW borrows and the mirror guard are released before
+        // performing host staging allocation.
+        drop(guard);
+        match step {
+            OwnedUploadStep::Done => {
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
             }
-            Err(want) => {
+            OwnedUploadStep::RetryExact { want, request } => {
+                drop(made.take());
+                made = want.make();
+                if made.is_none() {
+                    // Once this close returns, the title may reopen
+                    // the range. Never replay it from mutable memory.
+                    if let Some(owner) = &shadow.mirror
+                        && cancel_exact(shadow, owner, &request)
+                    {
+                        note_upload_failure(shadow);
+                    }
+                    return;
+                }
+            }
+            OwnedUploadStep::Retry { want, sends, retry: next_retry } => {
+                retry = next_retry;
                 match unlock_for_upload_alloc(shadow, sends, made.take(), || want.make()) {
                     Some(m) => made = Some(m),
                     None => {
@@ -6292,10 +6589,19 @@ fn unlock_for_upload_alloc<T>(
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
     {
+        let mut guard = shadow.mirror.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(m) = guard.as_mut() {
+            m.begin_close(None);
+            m.invalidate();
+        }
         let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         // Release: pairs with the Acquire load in owned_upload() under OWNED_SENDS.
         shadow.upload_ready.store(false, Ordering::Release);
     }
+    note_upload_failure(shadow);
+}
+
+fn note_upload_failure(shadow: &Shadow) {
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
@@ -6421,7 +6727,7 @@ fn owned_upload_held(
         FULL_CLOSES.fetch_add(1, Ordering::Relaxed);
     }
     sends.finish_ranges();
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena, at: 0, first_range: true });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, cut_len: len, tail, arena, at: 0, first_range: true });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -7252,6 +7558,7 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
             let map = buffers_mut();
             let matched_key = holding(&map, address, end).filter(|&k| k == key);
             let has_card = copy.card.is_some();
+            let owner = copy.mirror.clone();
             match try_publish_in(
                 hot_guard,
                 map,
@@ -7273,6 +7580,11 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
                     // submission, queued before another thread can find the copy
                     // ([`first_sends`]).
                     let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+                    // The winning copy is still private. Serialize its first
+                    // read with closes and GPU writes before taking OWNED_SENDS.
+                    // An allocation retry drops this guard before host work.
+                    let first_guard = owner.as_ref().filter(|_| first)
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                     let sends = if first && !no_memory {
                         match first_sends(copy.len, &mut upload) {
                             Ok(sends) => Some(sends),
@@ -7293,7 +7605,7 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
                     if stale {
                         crate::descriptor::stage::changed(key.0, entry.end);
                     }
-                    Ok((first, sends))
+                    Ok((first, sends, first_guard))
                 },
                 lost,
             ) {
@@ -7333,13 +7645,20 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
                 PublishOutcome::Published {
                     copy,
                     old,
-                    extra: (first, sends),
+                    extra: (first, sends, mut first_guard),
                 } => {
                     match sends {
                         Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                        // Newly created copies start with upload_ready false.
+                        None if first && first_guard.is_some() => note_upload_failure(&copy),
                         None if first => no_upload(&copy),
                         None => {}
                     }
+                    if let Some(m) = first_guard.as_mut() {
+                        // Acquire pairs with the Release in read_upload.
+                        m.full_close(copy.len, copy.upload_ready.load(Ordering::Acquire));
+                    }
+                    drop(first_guard);
                     if let Some(old) = old {
                         retire_copy(old);
                     }
@@ -8346,6 +8665,14 @@ mod tests {
     }
 
     #[test]
+    fn protected_closes_preserve_unaligned_byte_windows() {
+        assert_eq!(closed_bytes(1024, 64, Some((1029, 3))), Some((5, 8)));
+        assert_eq!(closed_bytes(1024, 64, Some((1087, 2))), None);
+        assert_eq!(closed_bytes(1024, 64, Some((1024, 64))), Some((0, 64)));
+        assert_eq!(closed_bytes(1024, 64, None), None);
+    }
+
+    #[test]
     fn owned_windows_require_a_baseline_and_checked_aligned_extent() {
         let span = Some((0x1010, 12));
         assert_eq!(partial_window(0x1000, 64, true, span), Some((16, 28)));
@@ -8378,6 +8705,280 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_allocation_retry_reseeds_from_fresh_bytes() {
+        use crate::host::pix_test_support::mock_resource;
+        let len = 5 << 20;
+        let copy = Shadow::new(mock_resource(), std::ptr::null_mut(), 0, 0, len as u64);
+        let owner = crate::dirty_upload::Mirror::default();
+        let mut m = owner.lock().unwrap();
+        for _ in 0..3 {
+            assert!(!m.with_snapshot(&owner, len, true, |_| false, |_, s| s.is_some()));
+        }
+        let initial_len = m.with_snapshot(
+            &owner,
+            len,
+            true,
+            |dst| { dst.fill(1); true },
+            |m, s| {
+                let (diff, _) = s.unwrap();
+                m.rollback_snapshot();
+                diff.len
+            },
+        );
+        assert_eq!(initial_len, len);
+        let retry = m.reserve_retry();
+        assert!(!mirror_eligible(&copy, None, false, false));
+        let restore = m.begin_close(Some(retry));
+        let eligible = mirror_eligible(&copy, None, false, restore);
+        let fresh = |dst: &mut [u8]| { dst.fill(2); true };
+        let seeded_len = m.with_snapshot(&owner, len, eligible, fresh, |m, s| {
+            let (diff, now) = s.unwrap();
+            m.commit_snapshot(&owner, diff, now);
+            diff.len
+        });
+        assert_eq!(seeded_len, len);
+        assert_eq!(m.baseline()[len - 1], 2);
+        let noop_len = m.with_snapshot(&owner, len, true, fresh, |m, s| {
+            let (diff, _) = s.unwrap();
+            m.commit_noop();
+            diff.len
+        });
+        assert_eq!(noop_len, 0);
+        let sparse = |dst: &mut [u8]| { dst.fill(2); dst[5] = 9; true };
+        let rolled_len = m.with_snapshot(&owner, len, true, sparse, |m, s| {
+            let (diff, _) = s.unwrap();
+            m.rollback_snapshot();
+            diff.len
+        });
+        assert_eq!(rolled_len, 4);
+        let committed_len = m.with_snapshot(&owner, len, true, sparse, |m, s| {
+            let (diff, now) = s.unwrap();
+            m.commit_snapshot(&owner, diff, now);
+            diff.len
+        });
+        assert_eq!(committed_len, 4);
+        let final_len = m.with_snapshot(&owner, len, true, sparse, |m, s| {
+            let (diff, _) = s.unwrap();
+            m.commit_noop();
+            diff.len
+        });
+        assert_eq!(final_len, 0);
+    }
+
+    #[test]
+    fn diff_retry_requires_uninterrupted_allocation() {
+        let mut mirror = crate::dirty_upload::DirtyMirror::default();
+        let token = mirror.reserve_retry();
+        assert!(mirror.begin_close(Some(token)));
+        let token = mirror.reserve_retry();
+        assert!(!mirror.begin_close(None));
+        let next = mirror.reserve_retry();
+        assert!(!mirror.begin_close(Some(token)));
+        assert!(!mirror.begin_close(Some(next)));
+    }
+
+    #[test]
+    fn failed_exact_close_forces_cpu_recovery_but_preserves_gpu_output() {
+        use crate::host::pix_test_support::mock_resource;
+        let copy = Shadow::new(mock_resource(), std::ptr::null_mut(), 0, 0x1000, 64);
+        let owner = crate::dirty_upload::Mirror::default();
+        let request = Arc::new((4, 12));
+        owner.lock().unwrap().waiting.push(request.clone());
+        copy.upload_ready.store(true, Ordering::Relaxed);
+        assert!(cancel_exact(&copy, &owner, &request));
+        let ready = copy.upload_ready.load(Ordering::Relaxed);
+        let mut m = owner.lock().unwrap();
+        let next = |taken, m: &crate::dirty_upload::DirtyMirror| {
+            partial_window(copy.start, copy.len, exact_ready(ready, taken, Some(m)), Some((0x1020, 8)))
+        };
+        assert_eq!(next(false, &m), None);
+        assert_eq!(next(true, &m), None);
+        m.gpu_written((0, 64));
+        assert_eq!(next(true, &m), Some((32, 40)));
+        assert_eq!(next(false, &m), None);
+        assert!(!exact_ready(false, true, None));
+        assert!(!mirror_eligible(&copy, None, false, false));
+    }
+
+    #[test]
+    fn failed_close_replays_saved_bytes_excluding_later_gpu_writes() {
+        use crate::host::pix_test_support::mock_resource;
+        let mut title = [3u8; 64];
+        let copy = Arc::new(Shadow::new(mock_resource(), std::ptr::null_mut(), 0, title.as_ptr() as u64, 64));
+        let owner = crate::dirty_upload::Mirror::default();
+        let request = Arc::new((4, 20));
+        owner.lock().unwrap().gpu_written((24, 32));
+        owner.lock().unwrap().waiting.push(request.clone());
+        assert!(cancel_exact(&copy, &owner, &request));
+        title[4..20].fill(7);
+        title[40..44].fill(5);
+        let mut m = owner.lock().unwrap();
+        m.gpu_written((8, 12));
+        let mut staging = [0xffu8; 64];
+        let p = PendingRanges {
+            send: OwnedSend {
+                copy, upload: mock_resource(), offset: 0, arena: None,
+                at: 0, len: 64, cut_len: 64, tail: 0, first_range: true,
+            },
+            mapping: staging.as_mut_ptr() as usize,
+            dirty: Dirty::default(),
+        };
+        let mut sends = Sends {
+            pending: None,
+            sends: Vec::new(),
+            staging: crate::staging::Staging::new(
+                "test uploads", crate::staging::RingHeap::CardMappedOnWine, crate::bufobj::upload_memory,
+            ),
+        };
+        sends.snapshot_exact(p, (40,44), Some(&mut m));
+        sends.finish_ranges();
+        assert!(!m.recovering());
+        assert_eq!(sends.sends.iter().map(|s| (s.at,s.len)).collect::<Vec<_>>(), [(4,4),(12,8),(40,4)]);
+        assert_eq!(&staging[4..8], &[3;4]);
+        assert_eq!(&staging[8..12], &[0xff;4]);
+        assert_eq!(&staging[12..20], &[3;8]);
+        assert_eq!(&staging[24..32], &[0xff;8]);
+        assert_eq!(&staging[40..44], &[5;4]);
+    }
+
+    #[test]
+    fn cancelling_an_exact_request_keeps_an_identical_concurrent_close() {
+        let mut mirror = crate::dirty_upload::DirtyMirror::default();
+        let first = Arc::new((8, 24));
+        let other = Arc::new((8, 24));
+        mirror.waiting.extend([first.clone(), other.clone()]);
+        assert!(mirror.cancel(&first));
+        assert_eq!(mirror.waiting.len(), 1);
+        assert!(Arc::ptr_eq(&mirror.waiting[0], &other));
+    }
+
+    #[test]
+    fn exact_allocation_in_progress_is_drained_by_another_close_without_copying_gpu_gaps() {
+        use crate::host::pix_test_support::mock_resource;
+        let mut title = [0u8; 144];
+        let mut staging = [0xffu8; 144];
+        let copy = Arc::new(Shadow::new(mock_resource(), std::ptr::null_mut(), 0, title.as_ptr() as u64, 144));
+        copy.upload_ready.store(true, Ordering::Relaxed);
+        let mut mirror = crate::dirty_upload::DirtyMirror::default();
+        for i in 0..16 {
+            title[8*i..8*i+4].fill(1);
+            mirror.waiting.push(Arc::new(((8*i) as u64, (8*i+4) as u64)));
+        }
+        // The last eight bytes belonged to a failed close. The title
+        // reopens them while the GPU has newer data there.
+        let failed = Arc::new((136, 144));
+        mirror.waiting.push(failed.clone());
+        assert!(mirror.cancel(&failed));
+        assert!(!mirror.cancel(&failed));
+        mirror.gpu_written((136, 144));
+        title[136..].fill(7);
+        title[128..132].fill(2);
+        let mut sends = Sends {
+            pending: None,
+            sends: Vec::new(),
+            staging: crate::staging::Staging::new(
+                "test uploads", crate::staging::RingHeap::CardMappedOnWine, crate::bufobj::upload_memory,
+            ),
+        };
+        let p = PendingRanges {
+            send: OwnedSend {
+                copy, upload: mock_resource(), offset: 0, arena: None,
+                at: 0, len: 144, cut_len: 144, tail: 0, first_range: true,
+            },
+            mapping: staging.as_mut_ptr() as usize,
+            dirty: Dirty::default(),
+        };
+        sends.snapshot_exact(p, (128,132), Some(&mut mirror));
+        sends.finish_ranges();
+        assert!(mirror.waiting.is_empty());
+        assert_eq!(sends.sends.len(), 17);
+        assert_eq!(sends.sends.iter().map(OwnedSend::reaper_bytes).sum::<usize>(), 144);
+        let mut gpu = [9; 144];
+        for send in sends.sends {
+            let at = send.at as usize;
+            let src = send.offset as usize;
+            let n = send.len as usize;
+            gpu[at..at+n].copy_from_slice(&staging[src..src+n]);
+        }
+        for span in gpu[..128].chunks_exact(8) {
+            assert_eq!(span, &[1,1,1,1,9,9,9,9]);
+        }
+        assert_eq!(&gpu[128..132], &[2;4]);
+        assert_eq!(&gpu[132..], &[9;12]);
+    }
+
+    #[test]
+    fn seventeenth_exact_close_starts_another_cut_and_preserves_gpu_gaps() {
+        let mut dirty = Dirty::default();
+        let mut gpu = [9; 144];
+        let mut cuts = 0;
+        let mut flush = |dirty: &Dirty| {
+            cuts += 1;
+            for c in dirty.copies(0) {
+                gpu[c.at as usize..(c.at + c.len) as usize].fill(1);
+            }
+        };
+        for i in 0..17 {
+            if !dirty.can_append(true) {
+                assert!(dirty.can_append(false));
+                flush(&dirty);
+                dirty = Dirty::default();
+            }
+            dirty.record((8*i, 8*i+4), 144);
+        }
+        flush(&dirty);
+        assert_eq!(cuts, 2);
+        for span in gpu[..136].chunks_exact(8) {
+            assert_eq!(span, &[1,1,1,1,9,9,9,9]);
+        }
+        assert_eq!(&gpu[136..], &[9; 8]);
+    }
+
+    #[test]
+    fn closing_one_of_two_windows_preserves_gpu_bytes_outside_the_close() {
+        use crate::host::pix_test_support::mock_resource;
+        let copy = Shadow::new(mock_resource(), std::ptr::null_mut(), 0, 0x1000, 64);
+        copy.upload_ready.store(true, Ordering::Relaxed);
+        let windows = [(0x1004, 8), (0x1020, 12)];
+        let mut gpu = [9; 64];
+        for (i, &window) in windows.iter().enumerate() {
+            let open = i == 0;
+            assert!(!mirror_eligible(&copy, Some(window), open, false));
+            assert_eq!(mirror_eligible(&copy, None, open, false), !open);
+            let (at, end) = partial_window(copy.start, copy.len, true, Some(window)).unwrap();
+            gpu[at as usize..end as usize].fill(i as u8);
+            if open { assert_eq!(&gpu[12..], &[9; 52]); }
+        }
+        assert_eq!(&gpu[..], [vec![9; 4], vec![0; 8], vec![9; 20], vec![1; 12], vec![9; 20]].concat());
+    }
+
+    #[test]
+    fn compact_upload_places_separate_spans_in_one_cut() {
+        use crate::host::pix_test_support::mock_resource;
+        let copy = Arc::new(Shadow::new(mock_resource(), std::ptr::null_mut(), 0, 0, 1024));
+        let mut sends = Sends {
+            pending: None,
+            sends: Vec::new(),
+            staging: crate::staging::Staging::new(
+                "test uploads", crate::staging::RingHeap::CardMappedOnWine, crate::bufobj::upload_memory,
+            ),
+        };
+        let mut now = [0; 1024];
+        now[5] = 11;
+        now[1022] = 33;
+        let diff = crate::dirty_upload::Diff::between(&now, &[0; 1024]);
+        let mut staging = [0xff; 8];
+        assert_eq!(diff.len, staging.len());
+        let piece = crate::staging::Piece {
+            buffer: mock_resource(), offset: 64, data: staging.as_mut_ptr(), arena: None,
+        };
+        sends.compact(&copy, piece, &diff, &now);
+        assert_eq!(staging, [0,11,0,0,0,0,33,0]);
+        assert_eq!(sends.sends.iter().map(|s| (s.at, s.offset, s.len, s.reaper_bytes())).collect::<Vec<_>>(),
+            [(4,64,4,8), (1020,68,4,0)]);
+    }
+
+    #[test]
     fn dedicated_dirty_ranges_charge_one_full_cut() {
         use crate::host::pix_test_support::mock_resource;
 
@@ -8390,7 +8991,7 @@ mod tests {
             pending: Some(PendingRanges {
                 send: OwnedSend {
                     copy, upload: mock_resource(), offset: 0, arena: None,
-                    at: 0, len: size, tail: 0, first_range: true,
+                    at: 0, len: size, cut_len: size, tail: 0, first_range: true,
                 },
                 mapping: 0,
                 dirty,
@@ -8411,6 +9012,140 @@ mod tests {
         assert_eq!(ranges.iter().map(|s| s.first_range).collect::<Vec<_>>(), [true, false]);
         assert_eq!(ranges.iter().filter(|s| s.own_buffer()).map(OwnedSend::reaper_bytes)
             .collect::<Vec<_>>(), [16 << 20, 0]);
+    }
+
+    #[test]
+    fn different_start_overlapping_taken_locks_defer_and_upload_all_bytes() {
+        if !*crate::dirty_upload::ENABLED {
+            // Overlapping-lock deferral is only active when LARP_DIRTY_UPLOAD is enabled;
+            // default-OFF immediate uploads are covered in `wcheap::tests`.
+            return;
+        }
+        use crate::host::pix_test_support::mock_resource;
+
+        let _lock = super::pending_and_shed_tests::GLOBAL_SHED_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut title = Box::new([0x11u8; 64]);
+        let base = title.as_ptr() as usize;
+        let len = title.len();
+        crate::regions::reserved(base, len, 0x2000_3000, 0x283, 0x2404, false);
+        assert!(crate::regions::take(base, len));
+
+        let mut copy = Shadow::new(mock_resource(), std::ptr::null_mut(), 0, base as u64, len as u64);
+        copy.taken = true;
+        copy.owned = true;
+        copy.upload_ready.store(true, Ordering::Release);
+        copy.mirror = Some(crate::dirty_upload::Mirror::default());
+        let copy = Arc::new(copy);
+
+        let key = (base as u64, 0usize);
+        buffers_mut().insert(
+            key,
+            Entry {
+                end: (base + len) as u64,
+                shadow: Some(copy.clone()),
+                taken: true,
+                upload: false,
+                object: None,
+                hot_write_frame: u64::MAX,
+            },
+        );
+
+        let mut staging_backing = vec![0xFFu8; 4096];
+        let staging_ptr = staging_backing.as_mut_ptr();
+        let prev_staging = {
+            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            sends.staging.swap_test_arena(mock_resource(), staging_ptr, staging_backing.len() as u64)
+        };
+
+        struct Cleanup {
+            base: usize,
+            key: (u64, usize),
+            copy: Arc<Shadow>,
+            prev_staging: Option<crate::staging::Staging>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                {
+                    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                    if sends.pending.as_ref().is_some_and(|p| Arc::ptr_eq(&p.send.copy, &self.copy)) {
+                        sends.pending = None;
+                    }
+                    sends.sends.retain(|s| !Arc::ptr_eq(&s.copy, &self.copy));
+                    if sends.pending.is_none() && sends.sends.is_empty() {
+                        OWNED_WAITING.store(false, Ordering::Release);
+                    }
+                    if let Some(prev) = self.prev_staging.take() {
+                        sends.staging = prev;
+                    }
+                }
+                buffers_mut().remove(&self.key);
+                let _ = crate::regions::untake(self.base);
+            }
+        }
+        let _cleanup = Cleanup { base, key, copy: copy.clone(), prev_staging: Some(prev_staging) };
+
+        let resource = crate::wcheap::Resource {
+            mem_flags: 4,
+            bind: 0x80,
+            memory: base,
+            len,
+        };
+        let lock_a = crate::wcheap::Lock { ptr: base, size: 16, mode: 2, resource: Some(resource) };
+        let lock_b = crate::wcheap::Lock { ptr: base + 8, size: 16, mode: 2, resource: None };
+
+        let queued_for_copy = || {
+            let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            sends.pending.as_ref().is_some_and(|p| Arc::ptr_eq(&p.send.copy, &copy))
+                || sends.sends.iter().any(|s| Arc::ptr_eq(&s.copy, &copy))
+        };
+
+        // Open A [0..16) with resource and write bytes, open B [8..24) with resource: None.
+        crate::wcheap::locked(lock_a);
+        title[0..16].copy_from_slice(&(1u8..=16u8).collect::<Vec<_>>());
+        crate::wcheap::locked(lock_b);
+
+        // Unlock A while B is still open: must NOT queue any early send.
+        crate::wcheap::unlocking(lock_a);
+        assert!(!queued_for_copy(), "unlocking A while different-start sibling B is open must not send early");
+
+        // B writes both overlapping [8..16) and tail [16..24), then unlocks.
+        title[8..24].copy_from_slice(&(0xA0u8..0xB0u8).collect::<Vec<_>>());
+        crate::wcheap::unlocking(lock_b);
+
+        let sends: Vec<OwnedSend> = {
+            let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            if s.pending.as_ref().is_some_and(|p| Arc::ptr_eq(&p.send.copy, &copy)) {
+                s.finish_ranges();
+            }
+            let mut ours = Vec::new();
+            let mut rest = Vec::new();
+            for send in std::mem::take(&mut s.sends) {
+                if Arc::ptr_eq(&send.copy, &copy) {
+                    ours.push(send);
+                } else {
+                    rest.push(send);
+                }
+            }
+            s.sends = rest;
+            ours
+        };
+        assert!(!sends.is_empty(), "final close of B must emit deferred upload for taken buffer");
+
+        let mut gpu = [0xEEu8; 64];
+        for send in &sends {
+            let at = send.at as usize;
+            let src = send.offset as usize;
+            let n = send.len as usize;
+            gpu[at..at + n].copy_from_slice(&staging_backing[src..src + n]);
+        }
+
+        let mut expected = [0xEEu8; 64];
+        expected[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        expected[8..24].copy_from_slice(&(0xA0u8..0xB0u8).collect::<Vec<_>>());
+        assert_eq!(&gpu[..24], &expected[..24], "all 24 bytes [0..24) must reflect final A+B writes");
+        assert_eq!(&gpu[24..], &[0xEEu8; 40], "unwritten GPU tail [24..64) must be preserved");
     }
 
     #[test]
@@ -9994,7 +10729,7 @@ mod pending_and_shed_tests {
 
     use super::*;
 
-    static GLOBAL_SHED_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static GLOBAL_SHED_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// Reference linear `Vec`-based model matching `390b460b`'s original `Pending`
     /// semantics for differential parity verification.

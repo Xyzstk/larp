@@ -669,6 +669,21 @@ impl Staging {
         self.heap
     }
 
+    /// Temporarily installs an in-memory test arena backed by `data` of `bytes`
+    /// length, returning the previous `Staging` for restoration on drop.
+    #[cfg(test)]
+    pub(crate) fn swap_test_arena(&mut self, buffer: ID3D12Resource, data: *mut u8, bytes: u64) -> Staging {
+        let mut test = Staging {
+            core: RingCore::new(bytes, bytes, 16),
+            heap: self.heap,
+            name: self.name,
+            made: self.made,
+        };
+        test.core.arenas.push(Some(Arena::new(buffer, data)));
+        test.core.current = Some(0);
+        std::mem::replace(self, test)
+    }
+
     /// Cuts `len` bytes from an arena, or requests an allocation ([`Want`])
     /// to be made with the user's lock released and installed via
     /// [`Staging::cut_with`].

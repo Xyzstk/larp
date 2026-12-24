@@ -228,6 +228,7 @@ fn prune_manifests(dir: &Path, own: &Path, max_kept: usize) {
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_DIRTY_UPLOAD",
     "LARP_DSTORAGE_CACHE_ZLIB",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -1610,6 +1611,8 @@ mod tests {
             ("LARP_OPT_FENCE_WAIT", "1"),
             ("LARP_OPT_DRAW_BIND", "0"),
             ("LARP_OPT_DRAW_BIND", "1"),
+            ("LARP_DIRTY_UPLOAD", "0"),
+            ("LARP_DIRTY_UPLOAD", "1"),
             ("LARP_FAST_HEAP_TABLES", "0"),
             ("LARP_FAST_HEAP_TABLES", "1"),
             ("LARP_OWNED_COPY_STATS", "0"),
@@ -2022,6 +2025,8 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_RECORD_POOL"));
         assert!(!affects_blobs(OsStr::new("larp_record_pool")));
         assert!(!affects_blobs(OsStr::new("LARP_SHED_UPLOADED_COPIES")));
+        assert!(RUNTIME_ONLY.contains(&"LARP_DIRTY_UPLOAD"));
+        assert!(!affects_blobs(OsStr::new("LARP_DIRTY_UPLOAD")));
         assert!(!affects_blobs(OsStr::new("LARP_CLEAN_EXIT")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_SCOPED_RT_BARRIERS"));

@@ -112,6 +112,7 @@ mod copystat;
 pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
+mod dirty_upload;
 mod draw;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;

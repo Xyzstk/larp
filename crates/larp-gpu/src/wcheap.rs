@@ -357,6 +357,7 @@ pub fn create_ended(ok: bool) {
             if !ok {
                 crate::copyback::readbacks::released(start);
                 let end = crate::regions::untake(start);
+                clear_deferred(start);
                 crate::shadow::let_go_taken(start as u64, end);
             }
             let _ = len;
@@ -375,6 +376,7 @@ pub fn create_ended(ok: bool) {
             let _ = len;
         } else {
             let end = crate::regions::untake(start);
+            clear_deferred(start);
             crate::shadow::let_go_taken(start as u64, end);
             #[cfg(feature = "diagnostics")]
             counts::add(counts::FAILED, 1);
@@ -637,12 +639,227 @@ struct Open {
     end: usize,
     /// Locks opened on the range and not yet unlocked.
     openers: u32,
+    /// Any lock opened or closed on this entry had a discard or ambiguous mode.
+    ambiguous: bool,
 }
 
-static OPEN: Mutex<BTreeMap<usize, Open>> = Mutex::new(BTreeMap::new());
+/// Deferred taken-buffer closes waiting for all overlapping write locks to close.
+struct DeferredTaken {
+    end: usize,
+    resource: Option<Resource>,
+    /// Sorted, merged half-open `[start, end)` ranges clipped to `[buf_start, buf_end)`,
+    /// or `None` when any touching close was non-exact, discard, ambiguous, or out-of-range.
+    windows: Option<Vec<(usize, usize)>>,
+}
 
-fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
+enum TakenWindows {
+    Full,
+    One(usize, usize),
+    Many(Vec<(usize, usize)>),
+}
+
+struct OpenState {
+    locks: BTreeMap<usize, Open>,
+    deferred: BTreeMap<usize, DeferredTaken>,
+}
+
+impl OpenState {
+    const fn new() -> Self {
+        Self { locks: BTreeMap::new(), deferred: BTreeMap::new() }
+    }
+
+    fn record_open(&mut self, lock: Lock, end: usize) {
+        let entry = self.locks.entry(lock.ptr).or_insert(Open { end, openers: 0, ambiguous: false });
+        entry.end = entry.end.max(end);
+        if !matches!(lock.mode, 2 | 5) {
+            entry.ambiguous = true;
+        }
+        entry.openers += 1;
+    }
+
+    /// Updates open-lock tracking for a write unlock and returns `(seen_last, ready_sends)`.
+    ///
+    /// Callers must query `regions::taken_spans_meeting` and `is_taken` BEFORE acquiring `OPEN`
+    /// so `OPEN` is never held while reading `OWNED`.
+    fn unlock_lock(
+        &mut self,
+        lock: Lock,
+        lock_end: usize,
+        taken_resource: Option<Resource>,
+        taken_spans: &[(usize, usize)],
+        defer_overlaps: bool,
+    ) -> (Option<bool>, smallvec::SmallVec<[(Resource, TakenWindows); 1]>) {
+        let mut exact = false;
+        let mut cover_end = lock_end;
+        let seen = match self.locks.get_mut(&lock.ptr) {
+            None => None,
+            Some(entry) => {
+                if !matches!(lock.mode, 2 | 5) {
+                    entry.ambiguous = true;
+                }
+                cover_end = lock_end.max(entry.end);
+                exact = !entry.ambiguous
+                    && lock_end == entry.end
+                    && matches!(lock.mode, 2 | 5);
+                entry.openers -= 1;
+                let last = entry.openers == 0;
+                if last {
+                    self.locks.remove(&lock.ptr);
+                }
+                Some(last)
+            }
+        };
+
+        let mut ready = smallvec::SmallVec::new();
+        if !defer_overlaps {
+            if let (Some(last), Some(res)) = (seen, taken_resource) {
+                let windows = if last
+                    && exact
+                    && lock.ptr >= res.memory
+                    && res.memory.checked_add(res.len).is_some_and(|buf_end| lock_end <= buf_end)
+                {
+                    TakenWindows::One(lock.ptr, lock_end)
+                } else {
+                    TakenWindows::Full
+                };
+                ready.push((res, windows));
+            }
+            return (seen, ready);
+        }
+
+        if seen.is_none()
+            || (taken_resource.is_none() && taken_spans.is_empty() && self.deferred.is_empty())
+        {
+            return (seen, ready);
+        }
+
+        // Common single-lock non-deferred fast path: zero heap allocations under `OPEN`.
+        if self.deferred.is_empty()
+            && let Some(res) = taken_resource
+            && let Some(buf_end) = res.memory.checked_add(res.len)
+            && taken_spans.iter().all(|&(s, _)| s == res.memory)
+            && !has_open_overlap(&self.locks, res.memory, buf_end)
+        {
+            let windows = if exact && lock.ptr >= res.memory && lock_end <= buf_end {
+                TakenWindows::One(lock.ptr, lock_end)
+            } else {
+                TakenWindows::Full
+            };
+            ready.push((res, windows));
+            return (seen, ready);
+        }
+
+        // Collect all affected taken buffers `(buf_start, buf_end)` in deterministic address order.
+        let mut affected: smallvec::SmallVec<[(usize, usize); 2]> = smallvec::SmallVec::new();
+        let mut add_affected = |start: usize, end: usize| {
+            if let Err(idx) = affected.binary_search_by_key(&start, |&(s, _)| s) {
+                affected.insert(idx, (start, end));
+            }
+        };
+
+        if let Some(res) = taken_resource
+            && let Some(buf_end) = res.memory.checked_add(res.len)
+        {
+            add_affected(res.memory, buf_end);
+        }
+        for &(buf_start, buf_end) in taken_spans {
+            add_affected(buf_start, buf_end);
+        }
+        for (&buf_start, entry) in self.deferred.range(..cover_end) {
+            if entry.end > lock.ptr {
+                add_affected(buf_start, entry.end);
+            }
+        }
+
+        for (buf_start, buf_end) in affected {
+            let res_for_buf = taken_resource.filter(|r| r.memory == buf_start);
+            let still_open = has_open_overlap(&self.locks, buf_start, buf_end);
+            if still_open {
+                let entry = self.deferred.entry(buf_start).or_insert_with(|| DeferredTaken {
+                    end: buf_end,
+                    resource: None,
+                    windows: Some(Vec::new()),
+                });
+                entry.end = entry.end.max(buf_end);
+                entry.record_close(buf_start, lock, lock_end, exact, res_for_buf);
+            } else {
+                let mut entry = self.deferred.remove(&buf_start).unwrap_or_else(|| DeferredTaken {
+                    end: buf_end,
+                    resource: None,
+                    windows: Some(Vec::new()),
+                });
+                entry.end = entry.end.max(buf_end);
+                entry.record_close(buf_start, lock, lock_end, exact, res_for_buf);
+                if let Some(res) = entry.resource {
+                    let windows = match entry.windows {
+                        None => TakenWindows::Full,
+                        Some(spans) if spans.is_empty() => TakenWindows::Full,
+                        Some(spans) => TakenWindows::Many(spans),
+                    };
+                    ready.push((res, windows));
+                }
+            }
+        }
+
+        (seen, ready)
+    }
+}
+
+fn merge_window(windows: &mut Vec<(usize, usize)>, mut start: usize, mut end: usize) {
+    debug_assert!(start < end);
+    let first = windows.partition_point(|&(_, e)| e < start);
+    let last = windows.partition_point(|&(s, _)| s <= end);
+    if first < last {
+        start = start.min(windows[first].0);
+        end = end.max(windows[last - 1].1);
+        windows.splice(first..last, [(start, end)]);
+    } else {
+        windows.insert(first, (start, end));
+    }
+}
+
+impl DeferredTaken {
+    fn record_close(
+        &mut self,
+        buf_start: usize,
+        lock: Lock,
+        lock_end: usize,
+        exact: bool,
+        resource: Option<Resource>,
+    ) {
+        if let Some(res) = resource {
+            self.resource = Some(res);
+        }
+        let own_out_of_range =
+            resource.is_some() && (lock.ptr < buf_start || lock_end > self.end);
+        let clipped_start = lock.ptr.max(buf_start);
+        let clipped_end = lock_end.min(self.end);
+        if !exact || own_out_of_range || clipped_start >= clipped_end {
+            self.windows = None;
+        } else if let Some(windows) = self.windows.as_mut() {
+            merge_window(windows, clipped_start, clipped_end);
+        }
+    }
+}
+
+static OPEN: Mutex<OpenState> = Mutex::new(OpenState::new());
+
+fn open() -> std::sync::MutexGuard<'static, OpenState> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear_deferred(memory: usize) {
+    open().deferred.remove(&memory);
+}
+
+fn has_open_overlap(locks: &BTreeMap<usize, Open>, start: usize, end: usize) -> bool {
+    locks.range(..end).any(|(_, lock)| lock.end > start)
+}
+
+/// Any outstanding write window intersecting a taken buffer.
+pub(crate) fn write_open(start: usize, len: usize) -> bool {
+    let Some(end) = start.checked_add(len) else { return true };
+    has_open_overlap(&open().locks, start, end)
 }
 
 /// `tex_lock` returned true for `lock`: a lock that may write (any mode
@@ -707,10 +924,7 @@ pub fn locked(lock: Lock) {
             counts::add(counts::TAKEN_LOCKS, 1);
         }
     }
-    let mut open = open();
-    let entry = open.entry(lock.ptr).or_insert(Open { end, openers: 0 });
-    entry.end = entry.end.max(end);
-    entry.openers += 1;
+    open().record_open(lock, end);
 }
 
 /// The registered buffer object of `crate::bufobj` that `lock` is on, whether
@@ -754,6 +968,22 @@ fn tracked_write(lock: Lock, seen: bool) -> Option<(usize, usize)> {
     (seen && matches!(lock.mode, 2 | 5)).then_some((lock.ptr, lock.size))
 }
 
+fn send_taken(resource: Resource, window: Option<(usize, usize)>) {
+    let now = crate::shadow::taken_lock_written(resource.memory as u64, window);
+    if registry_on()
+        && let Some(b) = registry().get_mut(&resource.memory)
+    {
+        b.lock_uploads += 1;
+    }
+    // The member's bytes as the close leaves them (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    if !write_open(resource.memory, resource.len) { check::now(resource.memory); }
+    #[cfg(feature = "diagnostics")]
+    counts::add(if now.is_some() { counts::TAKEN_UNLOCKS } else { counts::TAKEN_UNLOCKS_LOST }, 1);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = now;
+}
+
 /// `tex_unlock(lock)` is about to run: the end of a write window. The
 /// locked part of the buffer becomes final with a new generation if
 /// nothing says otherwise ([`NotFinal`]).
@@ -779,7 +1009,7 @@ pub fn unlocking(lock: Lock) {
     if let Some(object) = lock_object_any(&lock) {
         if object.in_class() {
             let seen = crate::bufobj::lock_closing(&object);
-            let how = crate::shadow::object_lock_written(&object, tracked_write(lock, seen && !object.lock_open()));
+            let how = crate::shadow::object_lock_written(&object, tracked_write(lock, seen && (!object.lock_open() || *crate::dirty_upload::ENABLED)));
             crate::bufobj::closed(&object, how);
             return;
         }
@@ -787,46 +1017,36 @@ pub fn unlocking(lock: Lock) {
             return;
         }
     }
-    if lock.ptr.checked_add(lock.size).is_none() || !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
+    let Some(lock_end) = lock.ptr.checked_add(lock.size) else { return };
+    if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
-    // Balance `OPEN` before requiring `lock.resource`: `locked()` inserts into
-    // `OPEN` even when `lock.resource` is `None`, so returning early on a null
-    // resource would leak the open entry and block later locks at `lock.ptr`
-    // from finalizing.
-    let mut exact = false;
-    let seen = {
-        let mut open = open();
-        match open.get_mut(&lock.ptr) {
-            None => None,
-            Some(entry) => {
-                exact = entry.openers == 1 && lock.ptr.checked_add(lock.size) == Some(entry.end);
-                entry.openers -= 1;
-                let last = entry.openers == 0;
-                if last {
-                    open.remove(&lock.ptr);
+    // Query `OWNED` before acquiring `OPEN` so `OPEN` is never held while
+    // reading `OWNED`. Balance `OPEN` before requiring `lock.resource`:
+    // `locked()` inserts into `OPEN` even when `lock.resource` is `None`, so
+    // returning early on a null resource would leak the open entry and block
+    // later locks at `lock.ptr` from finalizing.
+    let defer_overlaps = *crate::dirty_upload::ENABLED;
+    let taken_resource = lock.resource.filter(is_taken);
+    let taken_spans = if defer_overlaps {
+        crate::regions::taken_spans_meeting(lock.ptr, lock.size)
+    } else {
+        Vec::new()
+    };
+    let (seen, ready_sends) = open().unlock_lock(lock, lock_end, taken_resource, &taken_spans, defer_overlaps);
+    for (resource, windows) in ready_sends {
+        match windows {
+            TakenWindows::Full => send_taken(resource, None),
+            TakenWindows::One(start, end) => send_taken(resource, Some((start, end - start))),
+            TakenWindows::Many(spans) => {
+                for (start, end) in spans {
+                    send_taken(resource, Some((start, end - start)));
                 }
-                Some(last)
             }
         }
-    };
+    }
     let Some(resource) = lock.resource else { return };
-    // A taken buffer: no final range; the locked bytes go up from title
-    // memory to its copy ahead of the next submission.
-    if seen.is_some() && is_taken(&resource) {
-        let now = crate::shadow::taken_lock_written(resource.memory as u64, tracked_write(lock, exact));
-        if registry_on()
-            && let Some(b) = registry().get_mut(&resource.memory)
-        {
-            b.lock_uploads += 1;
-        }
-        // The member's bytes as the close leaves them (diagnostics).
-        #[cfg(feature = "diagnostics")]
-        check::now(resource.memory);
-        #[cfg(feature = "diagnostics")]
-        counts::add(if now.is_some() { counts::TAKEN_UNLOCKS } else { counts::TAKEN_UNLOCKS_LOST }, 1);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = now;
+    if seen.is_some() && taken_resource.is_some() {
         return;
     }
     let (start, end) = (
@@ -947,6 +1167,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
     // A readback object (either heap): no longer the GPU's.
     if crate::copyback::readbacks::released(memory) {
         let end = crate::regions::untake(memory);
+        clear_deferred(memory);
         crate::shadow::let_go_taken(memory as u64, end);
         if registry_on() {
             registry().remove(&memory);
@@ -957,6 +1178,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
         return;
     }
     if let Some(end) = crate::regions::untake(memory) {
+        clear_deferred(memory);
         crate::shadow::let_go_taken(memory as u64, Some(end));
         #[cfg(feature = "diagnostics")]
         counts::add(counts::TAKEN_RELEASED, 1);
@@ -999,6 +1221,7 @@ fn stale_takes(resource: &Resource) -> Option<usize> {
         // A readback object's entry goes with its take, as at its release.
         crate::copyback::readbacks::released(start);
         let end = crate::regions::untake(start);
+        clear_deferred(start);
         crate::shadow::let_go_taken(start as u64, end);
         if STALE_TAKES.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
@@ -1071,7 +1294,7 @@ pub(crate) fn states(pieces: &[(usize, usize)]) -> Vec<[usize; 3]> {
     let ended = ended_notes();
     pieces
         .iter()
-        .map(|&(a, b)| [inside(&finals, a, b, |&e| e), inside(&open, a, b, |v| v.end), inside(&ended, a, b, |v| v.0)])
+        .map(|&(a, b)| [inside(&finals, a, b, |&e| e), inside(&open.locks, a, b, |v| v.end), inside(&ended, a, b, |v| v.0)])
         .collect()
 }
 
@@ -1111,7 +1334,7 @@ pub(crate) fn refresh(held: &crate::finals::Held, gaps: &[(usize, usize)]) {
             let open = open();
             let ended = ended_notes();
             for (x, y, holder) in parts {
-                let o = inside(&open, x, y, |v| v.end);
+                let o = inside(&open.locks, x, y, |v| v.end);
                 let e = inside(&ended, x, y, |v| v.0);
                 let n = (y - x).saturating_sub(o + e);
                 bytes[2] += o;
@@ -1271,7 +1494,7 @@ pub(crate) fn report(frames: f64) {
     let wper = |i: usize| w[i] as f64 / frames;
     let wmb = |i: usize| w[i] as f64 / 1e6 / frames;
     let (now, now_bytes) = now(Class::WcHeap);
-    let open = open().len();
+    let open = open().locks.len();
     tracing::debug!(
         "  write-combined heap: now {} final ranges, {:.1} MB, {} write locks open; per frame \
          made final: by an unlock {:.1} ({:.2} MB), by a creation with initial data {:.1} ({:.2} MB); {:.1} write \
@@ -1370,6 +1593,7 @@ pub(crate) fn report(frames: f64) {
             ever(Class::WcHeap, EVER_UNREADABLE),
         );
     }
+    crate::dirty_upload::report();
     report_taken(frames, &w);
     crate::bufobj::report(frames);
 }
@@ -1504,7 +1728,7 @@ pub(crate) mod check {
 
     /// Whether a write lock open now shares a byte with `[memory, memory + len)`.
     fn locked(memory: usize, len: usize) -> bool {
-        inside(&open(), memory, memory + len, |v| v.end) > 0
+        inside(&open().locks, memory, memory + len, |v| v.end) > 0
     }
 
     /// The taken ring member at `memory` holds the bytes of its last event:
@@ -1603,6 +1827,334 @@ pub(crate) mod check {
 mod tests {
     use super::*;
 
+    fn flatten_sends(
+        ready: smallvec::SmallVec<[(Resource, TakenWindows); 1]>,
+    ) -> Vec<(usize, Option<Vec<(usize, usize)>>)> {
+        ready
+            .into_iter()
+            .map(|(res, windows)| {
+                let spans = match windows {
+                    TakenWindows::Full => None,
+                    TakenWindows::One(s, e) => Some(vec![(s, e)]),
+                    TakenWindows::Many(v) => Some(v),
+                };
+                (res.memory, spans)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nested_writes_at_one_address_close_the_union_once() {
+        let resource = Resource { memory: 100, len: 64, mem_flags: 4, bind: 0 };
+        let lock = Lock { ptr: 100, size: 4, mode: 2, resource: Some(resource) };
+        let null = Lock { resource: None, ..lock };
+        let taken = [(100, 164)];
+        for (first, last) in [(lock, null), (null, lock)] {
+            let mut state = OpenState::new();
+            state.record_open(first, first.ptr + first.size);
+            state.record_open(last, last.ptr + last.size);
+            let (_, early) = state.unlock_lock(first, first.ptr + first.size, first.resource, &taken, true);
+            assert!(early.is_empty());
+            let (_, ready) = state.unlock_lock(last, last.ptr + last.size, last.resource, &taken, true);
+            assert_eq!(flatten_sends(ready), vec![(100, Some(vec![(100, 104)]))]);
+            assert!(state.locks.is_empty());
+            assert!(state.deferred.is_empty());
+        }
+    }
+
+    #[test]
+    fn wider_or_discard_sibling_at_one_address_forces_full_taken_upload() {
+        let resource = Resource { memory: 100, len: 64, mem_flags: 4, bind: 0 };
+        let taken_lock = Lock { ptr: 100, size: 4, mode: 2, resource: Some(resource) };
+        let wider_null = Lock { ptr: 100, size: 8, mode: 2, resource: None };
+        let discard_null = Lock { ptr: 100, size: 4, mode: 4, resource: None };
+        let taken = [(100, 164)];
+        for sibling in [wider_null, discard_null] {
+            for (first, last) in [(taken_lock, sibling), (sibling, taken_lock)] {
+                let mut state = OpenState::new();
+                state.record_open(first, first.ptr + first.size);
+                state.record_open(last, last.ptr + last.size);
+                let (_, early) = state.unlock_lock(first, first.ptr + first.size, first.resource, &taken, true);
+                assert!(early.is_empty());
+                let (_, ready) = state.unlock_lock(last, last.ptr + last.size, last.resource, &taken, true);
+                assert_eq!(flatten_sends(ready), vec![(100, None)]);
+                assert!(state.locks.is_empty());
+                assert!(state.deferred.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn different_start_overlapping_taken_locks_defer_and_merge_in_both_orders() {
+        let resource = Resource { memory: 0x1000, len: 0x40, mem_flags: 4, bind: 0x80 };
+        let lock_a = Lock { ptr: 0x1000, size: 0x10, mode: 2, resource: Some(resource) };
+        let lock_b = Lock { ptr: 0x1008, size: 0x10, mode: 2, resource: None };
+        let taken = [(0x1000, 0x1040)];
+
+        // Forward close order: A (with resource) closes while B (resource: None) is open, then B closes.
+        {
+            let mut state = OpenState::new();
+            state.record_open(lock_a, 0x1010);
+            state.record_open(lock_b, 0x1018);
+
+            let (_, early) = state.unlock_lock(lock_a, 0x1010, lock_a.resource, &taken, true);
+            assert!(early.is_empty(), "unlocking A while B is open must not emit an early send");
+            assert!(state.deferred.contains_key(&0x1000));
+
+            let (_, ready) = state.unlock_lock(lock_b, 0x1018, None, &taken, true);
+            assert_eq!(flatten_sends(ready), vec![(0x1000, Some(vec![(0x1000, 0x1018)]))]);
+            assert!(state.locks.is_empty());
+            assert!(state.deferred.is_empty());
+        }
+
+        // Reverse close order: B (resource: None) closes while A (with resource) is open, then A closes.
+        {
+            let mut state = OpenState::new();
+            state.record_open(lock_a, 0x1010);
+            state.record_open(lock_b, 0x1018);
+
+            let (_, early) = state.unlock_lock(lock_b, 0x1018, None, &taken, true);
+            assert!(early.is_empty(), "unlocking B while A is open must not emit an early send");
+            assert!(state.deferred.contains_key(&0x1000));
+
+            let (_, ready) = state.unlock_lock(lock_a, 0x1010, lock_a.resource, &taken, true);
+            assert_eq!(flatten_sends(ready), vec![(0x1000, Some(vec![(0x1000, 0x1018)]))]);
+            assert!(state.locks.is_empty());
+            assert!(state.deferred.is_empty());
+        }
+
+        // Disjoint different-start locks on one taken buffer stay separate without overwriting the gap.
+        {
+            let lock_c = Lock { ptr: 0x1020, size: 0x10, mode: 2, resource: None };
+            let mut state = OpenState::new();
+            state.record_open(lock_a, 0x1010);
+            state.record_open(lock_c, 0x1030);
+
+            let (_, early) = state.unlock_lock(lock_a, 0x1010, lock_a.resource, &taken, true);
+            assert!(early.is_empty());
+
+            let (_, ready) = state.unlock_lock(lock_c, 0x1030, None, &taken, true);
+            assert_eq!(flatten_sends(ready), vec![(0x1000, Some(vec![(0x1000, 0x1010), (0x1020, 0x1030)]))]);
+            assert!(state.deferred.is_empty());
+        }
+    }
+
+    #[test]
+    fn different_start_discard_ambiguous_or_wider_sibling_collapses_to_full_upload() {
+        let resource = Resource { memory: 0x1000, len: 0x40, mem_flags: 4, bind: 0x80 };
+        let lock_a = Lock { ptr: 0x1000, size: 0x10, mode: 2, resource: Some(resource) };
+        let taken = [(0x1000, 0x1040)];
+
+        // Discard (mode 4) and ambiguous read-write (mode 3) different-start siblings, in both close orders.
+        for mode in [3u8, 4u8] {
+            let sibling = Lock { ptr: 0x1008, size: 0x10, mode, resource: None };
+            for (first, last) in [(lock_a, sibling), (sibling, lock_a)] {
+                let mut state = OpenState::new();
+                state.record_open(first, first.ptr + first.size);
+                state.record_open(last, last.ptr + last.size);
+
+                let (_, early) = state.unlock_lock(first, first.ptr + first.size, first.resource, &taken, true);
+                assert!(early.is_empty());
+
+                let (_, ready) = state.unlock_lock(last, last.ptr + last.size, last.resource, &taken, true);
+                assert_eq!(flatten_sends(ready), vec![(0x1000, None)]);
+                assert!(state.locks.is_empty());
+                assert!(state.deferred.is_empty());
+            }
+        }
+
+        // Non-exact (wider opener at different start) collapses to full upload without leaking deferred state.
+        {
+            let lock_b_small = Lock { ptr: 0x1008, size: 0x10, mode: 2, resource: None };
+            let lock_b_wide = Lock { ptr: 0x1008, size: 0x20, mode: 2, resource: None };
+            let mut state = OpenState::new();
+            state.record_open(lock_a, 0x1010);
+            state.record_open(lock_b_small, 0x1018);
+            state.record_open(lock_b_wide, 0x1028);
+
+            let (_, r1) = state.unlock_lock(lock_a, 0x1010, lock_a.resource, &taken, true);
+            assert!(r1.is_empty());
+            let (_, r2) = state.unlock_lock(lock_b_wide, 0x1028, None, &taken, true);
+            assert!(r2.is_empty());
+            let (_, r3) = state.unlock_lock(lock_b_small, 0x1018, None, &taken, true);
+            assert_eq!(flatten_sends(r3), vec![(0x1000, None)]);
+            assert!(state.locks.is_empty());
+            assert!(state.deferred.is_empty());
+        }
+
+        // A wider entry removed by a smaller unlock still flushes an adjacent deferred taken buffer.
+        {
+            let buf2 = Resource { memory: 0x1020, len: 0x20, mem_flags: 4, bind: 0x80 };
+            let lock_wide = Lock { ptr: 0x1000, size: 0x30, mode: 2, resource: None };
+            let lock_small = Lock { ptr: 0x1000, size: 0x10, mode: 2, resource: None };
+            let lock_buf2 = Lock { ptr: 0x1020, size: 0x10, mode: 2, resource: Some(buf2) };
+            let mut state = OpenState::new();
+            state.record_open(lock_wide, 0x1030);
+            state.record_open(lock_small, 0x1010);
+            state.record_open(lock_buf2, 0x1030);
+
+            let (_, r1) = state.unlock_lock(lock_buf2, 0x1030, Some(buf2), &[(0x1020, 0x1040)], true);
+            assert!(r1.is_empty());
+            let (_, r2) = state.unlock_lock(lock_wide, 0x1030, None, &[(0x1020, 0x1040)], true);
+            assert!(r2.is_empty());
+            let (_, r3) = state.unlock_lock(lock_small, 0x1010, None, &[], true);
+            assert_eq!(flatten_sends(r3), vec![(0x1020, None)]);
+            assert!(state.locks.is_empty());
+            assert!(state.deferred.is_empty());
+        }
+
+        // Null-only overlapping locks discard deferred state on final close without leaking.
+        {
+            let null_a = Lock { ptr: 0x1000, size: 0x10, mode: 2, resource: None };
+            let null_b = Lock { ptr: 0x1008, size: 0x10, mode: 2, resource: None };
+            let mut state = OpenState::new();
+            state.record_open(null_a, 0x1010);
+            state.record_open(null_b, 0x1018);
+
+            let (_, r1) = state.unlock_lock(null_a, 0x1010, None, &taken, true);
+            assert!(r1.is_empty());
+            assert!(state.deferred.contains_key(&0x1000));
+
+            let (_, r2) = state.unlock_lock(null_b, 0x1018, None, &taken, true);
+            assert!(r2.is_empty());
+            assert!(state.locks.is_empty());
+            assert!(state.deferred.is_empty());
+        }
+    }
+
+    #[test]
+    fn default_off_empty_taken_spans_still_emits_taken_sends() {
+        let resource = Resource { memory: 0x2000, len: 0x40, mem_flags: 4, bind: 0x80 };
+        let exact_lock = Lock { ptr: 0x2000, size: 0x10, mode: 2, resource: Some(resource) };
+        let discard_lock = Lock { ptr: 0x2000, size: 0x10, mode: 4, resource: Some(resource) };
+        let plain_lock = Lock { ptr: 0x3000, size: 0x10, mode: 2, resource: None };
+
+        // Exact taken-buffer close with empty `taken_spans` (default-OFF path)
+        // takes the immediate fast path and emits the locked window.
+        let mut state = OpenState::new();
+        state.record_open(exact_lock, 0x2010);
+        let (seen, ready) = state.unlock_lock(exact_lock, 0x2010, Some(resource), &[], false);
+        assert_eq!(seen, Some(true));
+        assert_eq!(flatten_sends(ready), vec![(0x2000, Some(vec![(0x2000, 0x2010)]))]);
+        assert!(state.locks.is_empty());
+        assert!(state.deferred.is_empty());
+
+        // Discard close with empty `taken_spans` emits a full taken upload.
+        state.record_open(discard_lock, 0x2010);
+        let (seen, ready) = state.unlock_lock(discard_lock, 0x2010, Some(resource), &[], false);
+        assert_eq!(seen, Some(true));
+        assert_eq!(flatten_sends(ready), vec![(0x2000, None)]);
+        assert!(state.locks.is_empty());
+        assert!(state.deferred.is_empty());
+
+        // Non-taken close with empty `taken_spans` returns no sends and leaves no deferred state.
+        state.record_open(plain_lock, 0x3010);
+        let (seen, ready) = state.unlock_lock(plain_lock, 0x3010, None, &[], false);
+        assert_eq!(seen, Some(true));
+        assert!(ready.is_empty());
+        assert!(state.locks.is_empty());
+        assert!(state.deferred.is_empty());
+    }
+
+    #[test]
+    fn default_off_uploads_closed_lock_while_other_lock_open() {
+        let base = 0x4000usize;
+        let resource = Resource { memory: base, len: 0x40, mem_flags: 4, bind: 0x80 };
+        let lock_a = Lock { ptr: base, size: 16, mode: 2, resource: Some(resource) };
+        let lock_b = Lock { ptr: base + 32, size: 16, mode: 2, resource: Some(resource) };
+
+        let mut state = OpenState::new();
+        state.record_open(lock_b, base + 48);
+        state.record_open(lock_a, base + 16);
+
+        // Closing lock A while lock B is still open must immediately emit A's
+        // window and never populate `deferred`.
+        let (seen_a, ready_a) = state.unlock_lock(lock_a, base + 16, Some(resource), &[], false);
+        assert_eq!(seen_a, Some(true));
+        assert_eq!(flatten_sends(ready_a), vec![(base, Some(vec![(base, base + 16)]))]);
+        assert!(state.deferred.is_empty());
+        assert!(state.locks.contains_key(&(base + 32)));
+
+        // Closing lock B emits B's window and empties `locks`.
+        let (seen_b, ready_b) = state.unlock_lock(lock_b, base + 48, Some(resource), &[], false);
+        assert_eq!(seen_b, Some(true));
+        assert_eq!(flatten_sends(ready_b), vec![(base, Some(vec![(base + 32, base + 48)]))]);
+        assert!(state.locks.is_empty());
+        assert!(state.deferred.is_empty());
+
+        // Nested same-pointer close (`seen == Some(false)`) emits `TakenWindows::Full`
+        // immediately, matching main.
+        state.record_open(lock_a, base + 16);
+        state.record_open(lock_a, base + 16);
+        let (seen_nested, ready_nested) = state.unlock_lock(lock_a, base + 16, Some(resource), &[], false);
+        assert_eq!(seen_nested, Some(false));
+        assert_eq!(flatten_sends(ready_nested), vec![(base, None)]);
+        assert!(state.deferred.is_empty());
+        assert_eq!(state.locks.get(&base).map(|e| e.openers), Some(1));
+
+        let (seen_last, ready_last) = state.unlock_lock(lock_a, base + 16, Some(resource), &[], false);
+        assert_eq!(seen_last, Some(true));
+        assert_eq!(flatten_sends(ready_last), vec![(base, Some(vec![(base, base + 16)]))]);
+        assert!(state.locks.is_empty());
+        assert!(state.deferred.is_empty());
+    }
+
+    #[test]
+    fn unlocking_taken_lock_while_other_lock_open_queues_upload_when_default_off() {
+        let mut title = Box::new([0x11u8; 64]);
+        let base = title.as_ptr() as usize;
+        let len = title.len();
+        crate::regions::reserved(base, len, 0x2000_3000, 0x283, 0x2404, false);
+        let mock = crate::shadow::MockTakenForTest::new(base, len);
+
+        let resource = Resource {
+            mem_flags: 4,
+            bind: 0x80,
+            memory: base,
+            len,
+        };
+        let lock_a = Lock { ptr: base, size: 16, mode: 2, resource: Some(resource) };
+        let lock_b = Lock { ptr: base + 32, size: 16, mode: 2, resource: Some(resource) };
+
+        // Open B [32..48), then open A [0..16), write A's bytes, and close A while B is still open.
+        locked(lock_b);
+        locked(lock_a);
+        let bytes_a: Vec<u8> = (1u8..=16u8).collect();
+        title[0..16].copy_from_slice(&bytes_a);
+        unlocking(lock_a);
+
+        if !*crate::dirty_upload::ENABLED {
+            assert!(
+                mock.queued(),
+                "default-OFF close of A must immediately queue an upload while B is still open"
+            );
+            assert!(open().deferred.is_empty());
+            let mut gpu = [0xEEu8; 64];
+            mock.drain_into(&mut gpu);
+            assert_eq!(&gpu[0..16], bytes_a.as_slice());
+
+            let bytes_b: Vec<u8> = (0xA0u8..0xB0u8).collect();
+            title[32..48].copy_from_slice(&bytes_b);
+            unlocking(lock_b);
+            assert!(mock.queued(), "closing B must queue B's upload");
+            mock.drain_into(&mut gpu);
+            assert_eq!(&gpu[32..48], bytes_b.as_slice());
+        } else {
+            assert!(
+                !mock.queued(),
+                "with LARP_DIRTY_UPLOAD enabled, closing A while B is open defers until B closes"
+            );
+            let bytes_b: Vec<u8> = (0xA0u8..0xB0u8).collect();
+            title[32..48].copy_from_slice(&bytes_b);
+            unlocking(lock_b);
+            assert!(mock.queued(), "closing the last open lock B must emit the deferred upload");
+            let mut gpu = [0xEEu8; 64];
+            mock.drain_into(&mut gpu);
+            assert_eq!(&gpu[0..16], bytes_a.as_slice());
+            assert_eq!(&gpu[32..48], bytes_b.as_slice());
+        }
+    }
+
     #[test]
     fn only_observed_non_discard_writes_have_a_range() {
         let lock = Lock { ptr: 64, size: 32, mode: 2, resource: None };
@@ -1635,38 +2187,38 @@ mod tests {
 
         // A standalone read lock/unlock leaves `OPEN` and `finals` untouched.
         locked(read_lock);
-        assert!(!open().contains_key(&BASE));
+        assert!(!open().locks.contains_key(&BASE));
         unlocking(read_lock);
-        assert!(!open().contains_key(&BASE));
+        assert!(!open().locks.contains_key(&BASE));
         assert!(!has_wcheap_final(BASE, BASE + 256));
 
         // An overlapping read lock/unlock while a write lock is open must not
         // decrement or remove the write lock's `OPEN` entry.
         locked(write_lock);
-        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        assert_eq!(open().locks.get(&BASE).map(|e| e.openers), Some(1));
 
         locked(read_lock);
         unlocking(read_lock);
-        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        assert_eq!(open().locks.get(&BASE).map(|e| e.openers), Some(1));
         assert!(!has_wcheap_final(BASE, BASE + 256));
 
         // Closing the real write lock now observes its open entry and marks the
         // written range final.
         unlocking(write_lock);
-        assert!(!open().contains_key(&BASE));
+        assert!(!open().locks.contains_key(&BASE));
         assert!(has_wcheap_final(BASE, BASE + 256));
 
         // Nested write locks stay balanced across an interleaved read unlock.
         locked(write_lock);
         locked(write_lock);
-        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(2));
+        assert_eq!(open().locks.get(&BASE).map(|e| e.openers), Some(2));
         unlocking(read_lock);
-        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(2));
+        assert_eq!(open().locks.get(&BASE).map(|e| e.openers), Some(2));
         unlocking(write_lock);
-        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        assert_eq!(open().locks.get(&BASE).map(|e| e.openers), Some(1));
         assert!(!has_wcheap_final(BASE, BASE + 256));
         unlocking(write_lock);
-        assert!(!open().contains_key(&BASE));
+        assert!(!open().locks.contains_key(&BASE));
         assert!(has_wcheap_final(BASE, BASE + 256));
 
         crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
@@ -1690,21 +2242,21 @@ mod tests {
         // Opening and unlocking a write lock with a null resource must remove
         // its `OPEN` entry instead of leaking `openers == 1`.
         locked(null_res_write);
-        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        assert_eq!(open().locks.get(&BASE).map(|e| e.openers), Some(1));
         unlocking(null_res_write);
-        assert!(!open().contains_key(&BASE));
+        assert!(!open().locks.contains_key(&BASE));
 
         // An overflowing unlock size (which `locked()` ignores) must not
         // disturb an active write lock at the same pointer.
         locked(write_lock);
-        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        assert_eq!(open().locks.get(&BASE).map(|e| e.openers), Some(1));
         unlocking(Lock { ptr: BASE, size: usize::MAX, mode: 2, resource: Some(resource) });
-        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        assert_eq!(open().locks.get(&BASE).map(|e| e.openers), Some(1));
 
         // Closing the real write lock now reaches `openers == 0` and marks the
         // range final.
         unlocking(write_lock);
-        assert!(!open().contains_key(&BASE));
+        assert!(!open().locks.contains_key(&BASE));
         assert!(has_wcheap_final(BASE, BASE + 256));
 
         crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
@@ -1741,7 +2293,7 @@ mod tests {
         locked(write_lock);
         assert!(object.in_class());
         assert!(object.lock_open());
-        assert!(!open().contains_key(&BASE));
+        assert!(!open().locks.contains_key(&BASE));
 
         locked(read_lock);
         assert!(!object.in_class());
@@ -1752,7 +2304,7 @@ mod tests {
         // Closing the write lock must still decrement `object.open` back to 0.
         unlocking(write_lock);
         assert!(!object.lock_open());
-        assert!(!open().contains_key(&BASE));
+        assert!(!open().locks.contains_key(&BASE));
 
         // Mixed pre-leave and post-leave write locks stay balanced: the first
         // unlock closes the pre-leave `bufobj` lock without prematurely
@@ -1782,15 +2334,15 @@ mod tests {
         assert!(!object2.in_class());
 
         locked(write_lock2);
-        assert_eq!(open().get(&BASE2).map(|e| e.openers), Some(1));
+        assert_eq!(open().locks.get(&BASE2).map(|e| e.openers), Some(1));
 
         unlocking(write_lock2);
         assert!(!object2.lock_open());
-        assert_eq!(open().get(&BASE2).map(|e| e.openers), Some(1));
+        assert_eq!(open().locks.get(&BASE2).map(|e| e.openers), Some(1));
         assert!(!has_wcheap_final(BASE2, BASE2 + 256));
 
         unlocking(write_lock2);
-        assert!(!open().contains_key(&BASE2));
+        assert!(!open().locks.contains_key(&BASE2));
         assert!(has_wcheap_final(BASE2, BASE2 + 256));
 
         let _ = crate::bufobj::released(BASE);
