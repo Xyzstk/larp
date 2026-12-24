@@ -723,6 +723,22 @@ jobs:
             # Point samples at lod 0.5: lavapipe reads another level than a GPU.
             emit::buffer_tests::gpu::point_samples_on_a_texel_edge_read_the_texel_after_it
           )
+          # Called after a time limit ran out: what the stopped program started
+          # (windows, child processes) must not reach the next binary. `-k` also
+          # fails when no server is left, which is fine: only a request that
+          # hangs is an error.
+          stop_wine() {
+            timeout --kill-after=5s 10s wineserver -k
+            local kill_code=$?
+            if [ "$kill_code" -eq 124 ] || [ "$kill_code" -eq 137 ]; then
+              echo "::error::Wine server shutdown request timed out after $1"
+              exit 1
+            fi
+            if ! timeout --kill-after=5s 60s wineserver -w; then
+              echo "::error::Wine server did not stop within 60 seconds after $1"
+              exit 1
+            fi
+          }
           while IFS=$'\t' read -r manifest exe; do
             name="$(basename "$exe")"
             log="$RUNNER_TEMP/$name.log"
@@ -744,9 +760,32 @@ jobs:
               device=(VK_LOADER_DRIVERS_DISABLE='*')
               args=()
             fi
+            # The slowest binary takes a few minutes. One that hangs is stopped
+            # here (exit 124 or 137) and its unfinished tests are named, instead
+            # of holding the runner until the job's own limit, which shows no log.
             (cd "$(dirname "$manifest")" &&
-              env "${device[@]}" "${required[@]}" CARGO_MANIFEST_DIR="$PWD" wine "$exe" "${args[@]}") > "$log" 2>&1
+              env "${device[@]}" "${required[@]}" CARGO_MANIFEST_DIR="$PWD" \
+                timeout --kill-after=30s 15m wine "$exe" "${args[@]}") > "$log" 2>&1
             code=$?
+            if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+              stop_wine "a timed-out test binary"
+              timeout --kill-after=30s 2m wine "$exe" --list --format terse "${args[@]}" > "$RUNNER_TEMP/all-tests.raw" 2> /dev/null
+              list_code=$?
+              if [ "$list_code" -eq 124 ] || [ "$list_code" -eq 137 ]; then
+                stop_wine "a timed-out test listing"
+              fi
+              {
+                if [ "$list_code" -eq 0 ]; then
+                  echo "Stopped after 15 minutes. Tests without a result:"
+                  tr -d '\r' < "$RUNNER_TEMP/all-tests.raw" | sed -n 's/: test$//p' | sort > "$RUNNER_TEMP/all-tests"
+                  tr -d '\r' < "$log" | sed -n 's/ - should panic \.\.\. / ... /; s/^test \(.*\) \.\.\. .*/\1/p' |
+                    sort | comm -23 "$RUNNER_TEMP/all-tests" - | sed 's/^/  /'
+                else
+                  echo "Stopped after 15 minutes. The tests could not be listed (exit $list_code), so the unfinished ones are not named."
+                fi
+              } > "$log.unfinished"
+              cat "$log.unfinished" >> "$log"
+            fi
             # A test binary's output is untrusted text: stop workflow-command
             # processing while it is replayed (the token is unguessable).
             token="$(openssl rand -hex 16)"
@@ -771,8 +810,13 @@ jobs:
               helper_log="$RUNNER_TEMP/$name-rt-helper.log"
               echo "::group::$name (RT helper on lavapipe)"
               (cd "$(dirname "$manifest")" &&
-                env REQUIRE_RT_HELPER_GPU_TEST=1 CARGO_MANIFEST_DIR="$PWD" wine "$exe" --exact rt::helper_shader_gpu_tests::rt_helper_shaders_dispatch_and_read_back_on_gpu) > "$helper_log" 2>&1
+                env REQUIRE_RT_HELPER_GPU_TEST=1 CARGO_MANIFEST_DIR="$PWD" \
+                  timeout --kill-after=30s 15m wine "$exe" --exact rt::helper_shader_gpu_tests::rt_helper_shaders_dispatch_and_read_back_on_gpu) > "$helper_log" 2>&1
               helper_code=$?
+              if [ "$helper_code" -eq 124 ] || [ "$helper_code" -eq 137 ]; then
+                stop_wine "the RT helper test"
+                echo "Stopped after 15 minutes; RT helper test did not produce a result." >> "$helper_log"
+              fi
               token="$(openssl rand -hex 16)"
               echo "::stop-commands::$token"
               cat "$helper_log"
