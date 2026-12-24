@@ -4541,6 +4541,8 @@ struct ClockState {
     idle: [Option<std::time::Instant>; 2],
     /// While both are idle: since when, and what [`worked`] said then.
     none: Option<(std::time::Instant, u64)>,
+    /// How long both were idle together in the stretches that ended, since the clock was made.
+    none_for: std::time::Duration,
     /// Per queue, the waits for the other queue put on it and not yet
     /// watched, oldest first: the value of its own host fence sent before
     /// the wait, and the value of the other queue's it waits for.
@@ -4566,6 +4568,7 @@ impl ClockState {
             sends: [0; 2],
             idle: [Some(std::time::Instant::now()); 2],
             none: None,
+            none_for: std::time::Duration::ZERO,
             waits: Default::default(),
             held: [None; 2],
             both: None,
@@ -4606,11 +4609,18 @@ impl ClockState {
             return false;
         }
         if let Some((since, worked_then)) = self.none.take() {
-            self.us[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let idle = since.elapsed();
+            self.none_for += idle;
+            self.us[0].fetch_add(idle.as_micros() as u64, Ordering::Relaxed);
             self.us[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
         }
         self.note_both();
         true
+    }
+
+    /// How long both queues were idle together until `now`, the stretch under way included.
+    fn idle_until(&self, now: std::time::Instant) -> std::time::Duration {
+        self.none_for + self.none.map_or(std::time::Duration::ZERO, |(since, _)| now.saturating_duration_since(since))
     }
 
     /// Marks `queue` unwatched (watcher thread or event creation failed) and
@@ -4698,6 +4708,28 @@ mod clock_state_tests {
         assert!(s.none.is_some());
         assert!(s.sent_at(COMPUTE, 2));
         assert!(s.none.is_none() && s.both.is_none(), "graphics still idle");
+    }
+
+    #[test]
+    fn the_idle_time_so_far_counts_the_stretch_under_way_once() {
+        let mut s = state();
+        s.sent_at(GRAPHICS, 1);
+        s.sent_at(COMPUTE, 1);
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        assert_eq!(s.idle_until(later), std::time::Duration::ZERO, "both run");
+        s.reached(GRAPHICS, 1);
+        s.reached(COMPUTE, 1);
+        let (since, _) = s.none.expect("both idle");
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(s.idle_until(since + hour), hour);
+        s.sent_at(COMPUTE, 2);
+        // The stretch has ended: what is counted no longer grows.
+        let ended = s.none_for;
+        assert_eq!(s.idle_until(since + hour), ended);
+        assert!(ended < hour);
+        s.reached(COMPUTE, 2);
+        let (since, _) = s.none.expect("idle again");
+        assert_eq!(s.idle_until(since + hour), ended + hour);
     }
 
     #[test]
@@ -18507,6 +18539,16 @@ impl Host {
         }
     }
 
+    /// How long neither host queue has had anything of ours so far, the stretch under way included;
+    /// `None` while the clock's threads do not watch both queues ([`CARD_CLOCK_WATCHED`]).
+    fn card_idle(&self) -> Option<std::time::Duration> {
+        if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
+            return None;
+        }
+        let state = self.card_clock().state.lock().unwrap_or_else(|e| e.into_inner());
+        Some(state.idle_until(std::time::Instant::now()))
+    }
+
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
     fn card_clock(&self) -> &'static CardClock {
         static CLOCK: OnceLock<CardClock> = OnceLock::new();
@@ -28417,6 +28459,7 @@ impl Meter {
         self.frames += 1;
         self.line_frames += 1;
         crate::list::thin_frame(now);
+        crate::lod_governor::frame(now, || host()?.card_idle());
         self.plots.frame();
         crate::overlay::perf::frame(proxy_chain);
         crate::cardzones::frame();

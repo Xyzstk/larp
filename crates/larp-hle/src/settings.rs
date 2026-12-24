@@ -1378,6 +1378,48 @@ fn lod_hold(want: u32, at: usize) -> Option<u32> {
     Some(was)
 }
 
+/// What the governor's hold knows of the title's world LOD scale, as f32 bits: the title's own last
+/// value, and the one the hold wrote last (0: none).
+#[derive(Debug, Default)]
+struct LodPut {
+    own: u32,
+    wrote: u32,
+}
+
+/// The value to write over `found` so that the title uses the player's scale (`want`, or its own
+/// where that is 0) times `factor`; `None` for no write. Anything found that the hold did not write
+/// is the title's own. A scale of 0, which the title holds between its subsystem's init and its LOD
+/// start-up, is left alone: there is nothing to multiply.
+fn lod_governed(put: &mut LodPut, want: u32, factor: f32, found: u32) -> Option<u32> {
+    if found != put.wrote {
+        *put = LodPut { own: found, wrote: 0 };
+    }
+    let base = if want != 0 { want } else { put.own };
+    let scale = f32::from_bits(base);
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let to = (scale * factor).to_bits();
+    if to == found {
+        return None;
+    }
+    put.wrote = to;
+    Some(to)
+}
+
+/// [`lod_hold`] with the governor on.
+fn lod_govern(put: &mut LodPut, want: u32, factor: f32, at: usize) {
+    if at == 0 {
+        return;
+    }
+    // SAFETY: as in `lod_hold`: the global the table names, an aligned f32 of the image.
+    let found = unsafe { (at as *const u32).read_volatile() };
+    if let Some(to) = lod_governed(put, want, factor, found) {
+        // SAFETY: as above.
+        unsafe { (at as *mut u32).write_volatile(to) };
+    }
+}
+
 /// Whether a correction may be said: sixteen lines a run, then silence.
 fn lod_say(said: &AtomicU8) -> bool {
     let n = said.load(Ordering::Relaxed);
@@ -1397,8 +1439,17 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// the title asks every frame in the world, so the correction lands before
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
+///
+/// With `LARP_LOD_GOVERNOR` the value held is that one, or the title's own where nothing is asked
+/// for, times the governor's factor ([`lod_governed`]).
 pub fn lod_scale_once() {
     let want = LOD_WANT.load(Ordering::Relaxed);
+    if let Some(factor) = larp_gpu::lod_governor::factor(crate::vehicle::playing()) {
+        static PUT: Mutex<LodPut> = Mutex::new(LodPut { own: 0, wrote: 0 });
+        let mut put = PUT.lock().unwrap_or_else(|e| e.into_inner());
+        lod_govern(&mut put, want, factor, LOD_SCALE_AT.load(Ordering::Relaxed));
+        return;
+    }
     let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
         return;
     };
@@ -1947,7 +1998,7 @@ mod tests {
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
-        env_values, env_with, file, get, hand_over, legacy_ui_size, lod_hold, lod_say, menu, parse, put,
+        LodPut, env_values, env_with, file, get, hand_over, legacy_ui_size, lod_govern, lod_hold, lod_say, menu, parse, put,
         apply_draw_scale, lod_want_value, render_scale, scaled_draw_value, state, test_globals,
     };
 
@@ -2104,6 +2155,48 @@ mod tests {
     fn legacy_ui_size_only_uses_active_virtual_hud() {
         assert_eq!(legacy_ui_size(None), (3840, 2160));
         assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
+    }
+
+    /// The governor multiplies the player's own scale, or the title's where the player set none, and
+    /// gives it back whole.
+    #[test]
+    fn the_governed_lod_scale_is_the_players_own_times_the_factor() {
+        let mut cell = 1.0f32;
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        let read = || unsafe { (at as *const f32).read_volatile() };
+        let store = |v: f32| unsafe { (at as *mut f32).write_volatile(v) };
+        for own in [0.5f32, 1.0, 2.0] {
+            let mut put = LodPut::default();
+            store(1.0);
+            for (factor, expected) in [(1.0, own), (0.75, own * 0.75), (0.75, own * 0.75), (1.0, own)] {
+                lod_govern(&mut put, own.to_bits(), factor, at);
+                assert_eq!(read(), expected, "own {own}, factor {factor}");
+            }
+        }
+        // Nothing asked for: the title's own, also after the title stored another.
+        let mut put = LodPut::default();
+        store(1.5);
+        for (factor, expected) in [(1.0, 1.5), (0.5, 0.75), (0.5, 0.75), (1.0, 1.5)] {
+            lod_govern(&mut put, 0, factor, at);
+            assert_eq!(read(), expected, "factor {factor}");
+        }
+        lod_govern(&mut put, 0, 0.5, at);
+        store(1.0);
+        lod_govern(&mut put, 0, 0.5, at);
+        assert_eq!(read(), 0.5);
+        // The player's option taken back while the governor is at work.
+        lod_govern(&mut put, 2.0f32.to_bits(), 0.75, at);
+        assert_eq!(read(), 1.5);
+        lod_govern(&mut put, 0, 0.75, at);
+        assert_eq!(read(), 0.75);
+        // The title's 0 is no scale: it stays until the title stores one, and none is ever written.
+        store(0.0);
+        lod_govern(&mut put, 0, 0.75, at);
+        assert_eq!(read(), 0.0);
+        lod_govern(&mut put, 2.0f32.to_bits(), 0.75, at);
+        assert_eq!(read(), 1.5, "the player's scale replaces it as without the governor");
+        // No global known: nothing.
+        lod_govern(&mut put, 0, 0.75, 0);
     }
 
     /// The hold writes only when the title's value differs from what was

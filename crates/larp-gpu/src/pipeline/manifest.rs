@@ -252,6 +252,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SHADOW_HYBRID_WORKERS",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    // A distance of the title's own (`lod_governor`).
+    "LARP_LOD_GOVERNOR",
     "LARP_CARD_SPLIT",
     "LARP_GEOMETRY_HEAPS",
     // Only sizes the host's own indirect clamp and command sequence.

@@ -3721,6 +3721,10 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
         return;
     };
     larp_hle::settings::lod_scale_at(base + r.scale);
+    if larp_gpu::lod_governor::enabled() && blake3_hex == RETAIL_BUILD {
+        // SAFETY: the image of the build compared here, mapped at `base` (the caller).
+        unsafe { larp_hle::vehicle::know_image(base) };
+    }
     if larp_hle::settings::live() {
         return;
     }
