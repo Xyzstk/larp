@@ -24,9 +24,17 @@
 //! mark. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
+//!
+//! On an AMD card under Wine an allocator is also let go after [`RETIRE_AFTER_RADV`] resets
+//! (`LARP_ALLOCATOR_RESETS`), at most one a frame, and made again at the next
+//! need. vkd3d-proton keeps an allocator's Vulkan command buffers over its
+//! reset, and Mesa's RADV keeps each one's largest size, in card memory where
+//! all of it is CPU-visible: every buffer meets a heavy list sooner or later
+//! and stays that size, so the card fills up over a session with memory no
+//! pool of ours counts. Only releasing the allocator gives it back.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -189,6 +197,8 @@ struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     home: Weak<Home<Arc<Pooled>>>,
+    /// Its resets since it was made ([`due`]).
+    resets: AtomicU32,
     state: Mutex<State>,
 }
 
@@ -254,6 +264,68 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The resets after which an allocator is let go on an AMD card under Wine: about
+/// fifteen seconds for one reset in every frame at 40 fps. Other cards keep theirs
+/// unless asked: the growth was measured with RADV only.
+const RETIRE_AFTER_RADV: u32 = 600;
+
+/// [`retire_after`] from `LARP_ALLOCATOR_RESETS` (`asked`), whether the host is an AMD
+/// card under Wine (`radv`) and whether command memory is never released (`keep_all`,
+/// `crate::list::keep_command_memory`, which wins: a release is what it is there to
+/// prevent). 0: never.
+fn retire_after_for(asked: Option<u32>, radv: bool, keep_all: bool) -> u32 {
+    if keep_all {
+        return 0;
+    }
+    asked.unwrap_or(if radv { RETIRE_AFTER_RADV } else { 0 })
+}
+
+/// After how many resets an allocator is let go; 0: never. Not kept before the host is
+/// made, as the card is not known until then.
+fn retire_after() -> u32 {
+    static AFTER: OnceLock<u32> = OnceLock::new();
+    let Some(host) = crate::host::host_if_initialized() else {
+        return AFTER.get().copied().unwrap_or(0);
+    };
+    *AFTER.get_or_init(|| {
+        let after = retire_after_for(
+            larp_core::switch::number("LARP_ALLOCATOR_RESETS"),
+            // (By name too: DXVK gives a card it hides AMD's vendor id.)
+            crate::host::on_wine() && host.is_amd(),
+            crate::list::keep_command_memory(),
+        );
+        if after != 0 {
+            tracing::info!(
+                "command allocators: each is let go after {after} resets, one a frame at most, so that the driver gives \
+                 back the command memory it keeps for it (LARP_ALLOCATOR_RESETS=0: kept)"
+            );
+        }
+        after
+    })
+}
+
+/// The frame an allocator was last let go in for its age, plus one (0: none
+/// yet): one a frame at most, as each release frees its command buffers.
+static RETIRED_IN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether an allocator reset `resets` times before is let go now, in `frame`,
+/// instead of being reset once more: it is due after `after` resets (0:
+/// never), and the first one due in a frame goes. One that is due and misses
+/// the frame's place stays due.
+fn due(resets: &AtomicU32, after: u32, last: &AtomicU64, frame: u64) -> bool {
+    if after == 0 {
+        return false;
+    }
+    // (Only [`free`] counts, and it has the allocator to itself.)
+    let before = resets.load(Relaxed);
+    if before < after {
+        resets.store(before + 1, Relaxed);
+        return false;
+    }
+    // A thread late with an older frame takes no second place in this one.
+    last.fetch_update(Relaxed, Relaxed, |last| (last <= frame).then_some(frame + 1)).is_ok()
+}
+
 /// Resets an allocator no lease and no thread holds and returns it to its
 /// owning thread's [`Home`] pool (or to [`shared`]), or drops it if that thread
 /// has ended or the pool keeps its most of the kind already; where command
@@ -271,6 +343,11 @@ fn give_back(pooled: Arc<Pooled>, keep: bool) {
         None if keep => shared().clone(),
         None => return,
     };
+    if due(&pooled.resets, retire_after(), &RETIRED_IN, crate::queue::presented()) {
+        // Released with `pooled` here, or with the lease that is being dropped.
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -302,6 +379,52 @@ struct Taken {
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
     for item in items.drain(..) {
         consume(item);
+    }
+}
+
+#[cfg(test)]
+mod age_tests {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+    use super::{RETIRE_AFTER_RADV, due, retire_after_for};
+
+    #[test]
+    fn allocators_are_let_go_for_their_age_on_amd_under_wine_or_where_asked() {
+        assert_eq!(retire_after_for(None, true, false), RETIRE_AFTER_RADV);
+        assert_eq!(retire_after_for(None, false, false), 0, "Windows and other cards keep them");
+        assert_eq!(retire_after_for(Some(0), true, false), 0);
+        assert_eq!(retire_after_for(Some(12), false, false), 12);
+        assert_eq!(retire_after_for(Some(12), true, true), 0, "command memory is never released");
+        // As a shell or a file hands it over: quoted, with spaces, or not a number.
+        let read = |text: &str| larp_core::switch::number_in("LARP_ALLOCATOR_RESETS", Some(text.as_ref()));
+        assert_eq!(retire_after_for(read("\" 0 \""), true, false), 0);
+        assert_eq!(retire_after_for(read("many"), true, false), RETIRE_AFTER_RADV);
+    }
+
+    #[test]
+    fn an_allocator_is_due_after_its_resets_and_one_goes_a_frame() {
+        let last = AtomicU64::new(0);
+        let (a, b) = (AtomicU32::new(0), AtomicU32::new(0));
+        for frame in 0..3 {
+            assert!(!due(&a, 3, &last, frame) && !due(&b, 3, &last, frame), "too young in frame {frame}");
+        }
+        assert!(due(&a, 3, &last, 3));
+        assert!(!due(&b, 3, &last, 3), "one a frame");
+        assert!(!due(&b, 3, &last, 2), "a late thread's older frame");
+        assert!(due(&b, 3, &last, 4), "still due in the next frame");
+        assert_eq!(b.load(Relaxed), 3, "waiting for its place adds no resets");
+        // The very first frame has a place too, and a limit of 0 lets none go.
+        assert!(due(&a, 3, &AtomicU64::new(0), 0));
+        assert!(!due(&a, 0, &AtomicU64::new(0), 9));
+    }
+
+    /// Where the age is asked for: before the reset, so that an allocator that
+    /// is due never goes back to a pool.
+    #[test]
+    fn the_age_is_asked_for_before_the_reset() {
+        let source = include_str!("allocators.rs");
+        let asked = source.find("due(&pooled.resets, retire_after()").expect("the age is asked for");
+        assert!(asked < source.find("pooled.allocator.Reset()").expect("an allocator is reset"));
     }
 }
 
@@ -697,6 +820,7 @@ fn take(
                 allocator,
                 kind,
                 home: home.map(Arc::downgrade).unwrap_or_default(),
+                resets: AtomicU32::new(0),
                 state: Mutex::default(),
             })
         }
@@ -735,12 +859,14 @@ const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
 const DROPPED: usize = 5;
+const RETIRED: usize = 6;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]), reset allocators dropped as their thread's pool kept
-/// [`HOME_MOST`] of their kind ([`free`]); and allocators alive.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// [`HOME_MOST`] of their kind ([`free`]), allocators let go for their age
+/// ([`due`]); and allocators alive.
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -763,8 +889,8 @@ pub(crate) fn skipped_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
-    let [used, reset, lists, skipped, dropped] =
-        [USED, RESET, LISTS, SKIPPED, DROPPED].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [used, reset, lists, skipped, dropped, retired] =
+        [USED, RESET, LISTS, SKIPPED, DROPPED, RETIRED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE_COUNT.load(Relaxed);
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
@@ -776,13 +902,14 @@ pub(crate) fn log(frames: f64) {
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
          {} alive, {free} of them reset and free, {:.1} reset and dropped as their thread kept {HOME_MOST} of their \
-         kind; host lists not sent as they held nothing {:.1}{untouched}",
+         kind, {:.2} let go for their age; host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
         dropped as f64 / frames,
+        retired as f64 / frames,
         skipped as f64 / frames,
     );
 }

@@ -379,6 +379,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_RECORD_PRIORITY",
     // Which threads translate recorded lists; scheduling only, not a PSO input.
     "LARP_DEFER_LISTS",
+    // How long a command allocator lives.
+    "LARP_ALLOCATOR_RESETS",
     // Upload batching, submission timing and cross-queue waits leave PSOs unchanged.
     "LARP_HEAPFEED_GAP",
     "LARP_HEAPFEED_BRIDGE_CAP",
@@ -2128,6 +2130,7 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_COMPUTE_COPY_DIRECT"));
         assert!(!affects_blobs(OsStr::new("LARP_COMPUTE_COPY_DIRECT")));
         assert!(!affects_blobs(OsStr::new("LARP_DEFER_LISTS")));
+        assert!(!affects_blobs(OsStr::new("LARP_ALLOCATOR_RESETS")));
         for knob in ["LARP_THIN_THREADS", "LARP_THIN_CAP_16T", "LARP_SHADOW_HYBRID_WORKERS"] {
             assert!(RUNTIME_ONLY.contains(&knob));
             assert!(!affects_blobs(OsStr::new(knob)));
