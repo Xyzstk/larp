@@ -130,6 +130,13 @@ const UPSCALER_SHIFT: u32 = 32;
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 
+/// NGX refused to make super resolution's feature ([`refused_for_run`]):
+/// DLSS answers no more in this run, and [`MISSING`] has why.
+static DLSS_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// NGX made super resolution's feature at least once in this run.
+static SR_MADE: AtomicBool = AtomicBool::new(false);
+
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
 /// later than the start is then for the next start.
@@ -145,7 +152,7 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        DLSS => NGX.get().is_some() && !DLSS_REFUSED.load(Relaxed),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
         _ => true,
@@ -170,7 +177,11 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
+    answering(ASKED_UPSCALER.load(Relaxed), ready)
+}
+
+fn answering(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
@@ -195,6 +206,48 @@ pub fn ask_upscaler(which: Option<u32>) {
 pub fn missing(upscaler: u32, why: &str) {
     if let Some(slot) = upscaler.checked_sub(1).and_then(|i| MISSING.get(i as usize)) {
         let _ = slot.set(why.to_owned());
+    }
+}
+
+/// Whether NGX's `result` for the making of a feature of `kind` ends DLSS for
+/// this run: the picture of a dispatch it refuses is not written at all, so
+/// the upscaler asked for next takes over ([`answering`]) at the title's frame
+/// reset, which [`render_frame_begins`] raises.
+///
+/// Only the results whose meaning ([`result_name`]) is the system, the driver or
+/// the feature library, which no other request changes. Any other may be of this
+/// request alone (its sizes, its mode, the card memory of the moment): the slot
+/// keeps that shape as refused ([`find_or_make`]) and the next shape asks NGX
+/// again. `made`: super resolution was made in this run, so its library is there
+/// and a failed initialisation is of the request too. Super resolution answers
+/// where ray reconstruction is refused.
+fn refused_for_run(kind: FeatureKind, result: u32, made: bool) -> bool {
+    const FEATURE_NOT_SUPPORTED: u32 = 0xBAD0_0001;
+    const UNABLE_TO_INITIALIZE_FEATURE: u32 = 0xBAD0_000B;
+    const OUT_OF_DATE: u32 = 0xBAD0_000C;
+    const DENIED: u32 = 0xBAD0_0011;
+    const NOT_IMPLEMENTED: u32 = 0xBAD0_0012;
+    kind == FeatureKind::SuperResolution
+        && match result {
+            FEATURE_NOT_SUPPORTED | OUT_OF_DATE | DENIED | NOT_IMPLEMENTED => true,
+            UNABLE_TO_INITIALIZE_FEATURE => !made,
+            _ => false,
+        }
+}
+
+/// NGX refused super resolution with `result`: [`ready`] says so from here
+/// on.
+fn dlss_refused(result: u32) {
+    // (The reason first: `status` reads it once the other is set.)
+    missing(DLSS, &result_text(result));
+    if !DLSS_REFUSED.swap(true, Relaxed) {
+        tracing::warn!(
+            result = %result_text(result),
+            instead = name(asked_upscaler()),
+            live = live(),
+            "DLSS: NGX refuses the feature; another upscaler answers from the title's next frame reset \
+             (not live: DLSS stays until the end of this run)"
+        );
     }
 }
 
@@ -255,7 +308,12 @@ pub fn status() -> String {
         return larp_core::i18n::format("status.not_there", &[why]);
     }
     let mut said = Vec::new();
-    let asked = ASKED_UPSCALER.load(Relaxed);
+    let refused = DLSS_REFUSED.load(Relaxed);
+    let asked = match ASKED_UPSCALER.load(Relaxed) {
+        // (The default is DLSS until it is refused.)
+        DEFAULT if refused => DLSS,
+        asked => asked,
+    };
     if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
@@ -264,6 +322,8 @@ pub fn status() -> String {
         said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
     }
     match TAKEN.load(Relaxed) {
+        // (The next start asks NGX again, so nothing is taken there.)
+        taken if refused && !live() && taken != NOT_TAKEN && upscaler_of(taken) == DLSS => {}
         taken if taken != NOT_TAKEN && taken != asked_for() => {
             let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
             said.push(larp_core::i18n::text(key).to_owned());
@@ -2078,9 +2138,15 @@ fn make_feature(ngx: &Ngx, ctx: &Context, list: *mut c_void, shape: Shape) -> Op
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
         failed("creating the feature", result);
+        if refused_for_run(kind, result, SR_MADE.load(Relaxed)) {
+            dlss_refused(result);
+        }
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    if kind == FeatureKind::SuperResolution {
+        SR_MADE.store(true, Relaxed);
+    }
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -3555,6 +3621,7 @@ mod tests {
             static CREATED: RefCell<Vec<i32>> = RefCell::default();
             static EVALUATED: Cell<u32> = const { Cell::new(0) };
             static REFUSES: Cell<bool> = const { Cell::new(false) };
+            static REFUSED_WIDTH: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
         }
 
         fn set(name: *const u8, value: u64) {
@@ -3592,6 +3659,11 @@ mod tests {
             CREATED.with_borrow_mut(|c| c.push(feature));
             if REFUSES.get() {
                 return 0xBAD0_0001;
+            }
+            if let Some((width, result)) = REFUSED_WIDTH.get()
+                && given("Width") == Some(u64::from(width))
+            {
+                return result;
             }
             // SAFETY: the caller's slot for the handle.
             unsafe { handle.write(std::ptr::without_provenance_mut(0x10)) };
@@ -3646,6 +3718,10 @@ mod tests {
         }
         pub(super) fn refuse(yes: bool) {
             REFUSES.set(yes);
+        }
+        /// Refuses features of this render width with this result.
+        pub(super) fn refuse_width(what: Option<(u32, u32)>) {
+            REFUSED_WIDTH.set(what);
         }
     }
 
@@ -3954,6 +4030,62 @@ mod tests {
         // Super resolution, positive control: the same mask, the same parameter.
         assert!(super::super_resolve(&pass, &mut state, &readable).reset.is_some());
         assert_eq!(mask(), Some(0x77), "super resolution is given the mask");
+    }
+
+    /// A result that names the system, the driver or the feature library ends
+    /// DLSS for the run; one that may be of the request does not, nor anything
+    /// of ray reconstruction's.
+    #[test]
+    fn only_a_refusal_no_other_request_changes_ends_dlss_for_the_run() {
+        use super::{FeatureKind::*, refused_for_run, result_name};
+        let lasting = ["FeatureNotSupported", "OutOfDate", "Denied", "NotImplemented"];
+        for code in 0xBAD0_0000..=0xBAD0_0012 {
+            let name = result_name(code).expect("a named failure").name;
+            let ends = lasting.contains(&name);
+            assert_eq!(refused_for_run(SuperResolution, code, true), ends, "{name}, made before");
+            let first = ends || name == "UnableToInitializeFeature";
+            assert_eq!(refused_for_run(SuperResolution, code, false), first, "{name}, never made");
+            assert!(!refused_for_run(RayReconstruction, code, false), "{name}");
+        }
+        assert!(!refused_for_run(SuperResolution, 1, false), "Success with no handle");
+    }
+
+    /// One size NGX does not take leaves DLSS as it is: that size is not asked
+    /// again, and the next one is made.
+    #[test]
+    fn a_size_refused_as_an_invalid_parameter_leaves_the_next_size_to_dlss() {
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let mut ask = |render| {
+            let asked = shape(render, MAX_PERF, true);
+            let (feature, made_here) = ensure_feature(&ngx, &ctx, &ctx.sr, &list, &mut state, asked);
+            (feature.is_some(), made_here)
+        };
+        const ODD: [u32; 2] = [1281, 721];
+        fake::refuse_width(Some((ODD[0], 0xBAD0_0005)));
+        assert_eq!(ask([1280, 720]), (true, true));
+        assert_eq!(ask(ODD), (false, true));
+        assert_eq!(ask(ODD), (false, false), "asked again for the size it refused");
+        assert_eq!(ask([1280, 720]), (true, true));
+        assert_eq!(fake::created(), [SR, SR, SR]);
+        assert!(!super::DLSS_REFUSED.load(Relaxed), "one size ended DLSS for the run");
+        fake::refuse_width(None);
+    }
+
+    #[test]
+    fn the_default_goes_on_to_fsr_and_dlss_asked_by_name_to_the_titles_own() {
+        use super::{DEFAULT, DITTO, DLSS, FSR, OWN, answering};
+        let all = |_| true;
+        let refused = |u| u != DLSS;
+        assert_eq!(answering(DEFAULT, all), DLSS);
+        assert_eq!(answering(DEFAULT, refused), FSR);
+        assert_eq!(answering(DEFAULT, |u| !matches!(u, DLSS | FSR)), OWN);
+        assert_eq!(answering(DLSS, all), DLSS);
+        assert_eq!(answering(DLSS, refused), OWN);
+        for other in [OWN, FSR, DITTO] {
+            assert_eq!(answering(other, refused), other);
+        }
     }
 
     #[test]
