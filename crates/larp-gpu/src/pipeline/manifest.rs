@@ -252,6 +252,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LOG",
     "LARP_CARD_TIMES",
     "LARP_CARD_SPLIT",
+    "LARP_GEOMETRY_HEAPS",
     // Only sizes the host's own indirect clamp and command sequence.
     "LARP_INDIRECT_PARTS",
     // Diagnostics-only invariant checks, allocation tracking, and capture
@@ -1841,6 +1842,7 @@ mod tests {
         base.env.clear();
         for value in ["0", "1"] {
             assert_eq!(identity("LARP_CARD_SPLIT", value), base.identity());
+            assert_eq!(identity("LARP_GEOMETRY_HEAPS", value), base.identity());
         }
         assert_ne!(identity("LARP_CARD_SPLIT_EXTRA", "1"), base.identity());
     }
