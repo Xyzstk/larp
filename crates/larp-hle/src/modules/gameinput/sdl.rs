@@ -323,20 +323,21 @@ impl Api {
         unsafe { text((self.get_error)()) }
     }
 
-    /// The pads SDL lists now, in the order they connected; `None` when SDL
-    /// fails to say.
-    fn gamepads(&self) -> Option<Vec<u32>> {
+    /// Replaces `out` with SDL's current pad list; false when SDL cannot list devices.
+    fn gamepads(&self, out: &mut Vec<u32>) -> bool {
         let mut count = 0;
         // SAFETY: room for the count.
         let list = unsafe { (self.get_gamepads)(&mut count) };
         if list.is_null() {
-            return None;
+            return false;
         }
         // SAFETY: SDL's array of `count` ids, freed with SDL_free.
-        let ids = unsafe { std::slice::from_raw_parts(list, count.max(0) as usize) }.to_vec();
+        let ids = unsafe { std::slice::from_raw_parts(list, count.max(0) as usize) };
+        out.clear();
+        out.extend_from_slice(ids);
         // SAFETY: as above.
         unsafe { (self.free)(list.cast()) };
-        Some(ids)
+        true
     }
 }
 
@@ -683,6 +684,8 @@ struct Thread<'a> {
     hotplug_events_enabled: bool,
     shared: &'a Shared,
     pads: [Option<Pad>; PADS],
+    /// IDs from the last successful enumeration; retain capacity across scans.
+    listed: Vec<u32>,
     /// Per slot, the changes of its state seen, a pad coming counting as
     /// one: it only rises, whichever pad is in the slot.
     changes: [u32; PADS],
@@ -709,6 +712,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         hotplug_events_enabled,
         shared,
         pads: [const { None }; PADS],
+        listed: Vec::with_capacity(PADS),
         changes: [0; PADS],
         last_plug_scan: None,
         refused: Refused::default(),
@@ -764,15 +768,16 @@ impl Thread<'_> {
 
     /// Closes the pads that went, opens those that came.
     fn plug(&mut self) -> bool {
-        let Some(listed) = self.api.gamepads() else {
+        if !self.api.gamepads(&mut self.listed) {
             return false;
-        };
+        }
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
                 continue;
             };
             // SAFETY: an open gamepad.
-            if listed.contains(&pad.id) && unsafe { (self.api.gamepad_connected)(pad.gamepad) } {
+            if self.listed.contains(&pad.id) && unsafe { (self.api.gamepad_connected)(pad.gamepad) }
+            {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
@@ -781,9 +786,9 @@ impl Thread<'_> {
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
         }
-        self.refused.forget_unlisted(&listed);
+        self.refused.forget_unlisted(&self.listed);
         let now = Instant::now();
-        for id in listed {
+        for &id in &self.listed {
             if self.refused.waiting(id, now) || self.pads.iter().flatten().any(|p| p.id == id) {
                 continue;
             }
@@ -1037,6 +1042,34 @@ mod tests {
         assert_eq!(
             flushed,
             [(SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMAPPED)]
+        );
+    }
+
+    /// Compare the old per-scan `to_vec` copy with a retained buffer.
+    /// This isolates the caller-side Vec; SDL's own device-list allocation is unchanged.
+    /// Run three times: `cargo test --release --locked -p larp-hle --lib gamepad_list_copy_allocation_benchmark -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual gamepad-list allocation microbenchmark"]
+    fn gamepad_list_copy_allocation_benchmark() {
+        const SAMPLES: usize = 200_000;
+        let ids = [1_u32, 2, 3, 4];
+        let started = Instant::now();
+        for _ in 0..SAMPLES {
+            let copied = ids.to_vec();
+            std::hint::black_box(&copied);
+        }
+        let allocating = started.elapsed();
+        let mut reused = Vec::with_capacity(ids.len());
+        let started = Instant::now();
+        for _ in 0..SAMPLES {
+            reused.clear();
+            reused.extend_from_slice(&ids);
+            std::hint::black_box(&reused);
+        }
+        let reuse = started.elapsed();
+        assert!(reused.capacity() >= ids.len());
+        println!(
+            "four IDs x {SAMPLES}: to_vec={allocating:?} ({SAMPLES} allocations), retained buffer={reuse:?} (0 loop allocations; capacity reserved before timing)"
         );
     }
 
@@ -1306,9 +1339,15 @@ mod tests {
         };
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
-            api, hotplug_events_enabled: false, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
+            api,
+            hotplug_events_enabled: false,
+            shared: &shared,
+            pads: [const { None }; PADS],
+            listed: Vec::with_capacity(PADS),
+            changes: [0; PADS],
             last_plug_scan: None,
-            refused: Refused::default(), rumble_refused: false,
+            refused: Refused::default(),
+            rumble_refused: false,
         };
         CONNECTED.with_borrow_mut(|v| *v = vec![21]);
         thread.tick();
@@ -1414,18 +1453,39 @@ mod tests {
         };
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
-            api, hotplug_events_enabled: true, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
+            api,
+            hotplug_events_enabled: true,
+            shared: &shared,
+            pads: [const { None }; PADS],
+            listed: Vec::with_capacity(PADS),
+            changes: [0; PADS],
             last_plug_scan: None,
-            refused: Refused::default(), rumble_refused: false,
+            refused: Refused::default(),
+            rumble_refused: false,
         };
         let connect = |ids: &[u32]| {
             CONNECTED.with_borrow_mut(|v| *v = ids.to_vec());
             HOTPLUG.set(true);
         };
         let start = Instant::now();
+        let listed_capacity = thread.listed.capacity();
+        assert!(
+            listed_capacity >= PADS,
+            "the SDL thread reserves the common pad count before its first scan"
+        );
         connect(&[20, 21]); // Switch Pro alongside Xbox
         thread.tick_with_clock(|| start);
         assert_eq!(SCANS.get(), 1);
+        assert_eq!(
+            thread.listed,
+            [20, 21],
+            "the first scan copies the current SDL IDs"
+        );
+        assert_eq!(
+            thread.listed.capacity(),
+            listed_capacity,
+            "the first scan uses the preallocated ID buffer"
+        );
         assert_eq!(EVENT_CHECKS.get(), 1, "the initial scan checks queued device events");
         let connection_checks = CONNECTION_CHECKS.get();
         let event_checks = EVENT_CHECKS.get();
@@ -1449,6 +1509,16 @@ mod tests {
         connect(&[21]);
         thread.tick_with_clock(|| start + TICK * 2);
         assert_eq!(SCANS.get(), 2, "device removal notification forces a scan");
+        assert_eq!(
+            thread.listed,
+            [21],
+            "the next scan replaces removed IDs in the reused buffer"
+        );
+        assert_eq!(
+            thread.listed.capacity(),
+            listed_capacity,
+            "repeated enumeration reuses the thread-owned ID buffer"
+        );
         assert_eq!(
             CONNECTION_CHECKS.get(),
             checks_before_disconnect + 1,
