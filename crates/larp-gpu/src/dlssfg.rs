@@ -2581,6 +2581,8 @@ struct Presenting {
     /// to the feature.
     anew: bool,
     dlss_history: DlssHistory,
+    /// What the generator was given last ([`say_given`]).
+    given: Option<Given>,
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
@@ -3443,6 +3445,7 @@ impl Presenting {
             earlier: None,
             anew: true,
             dlss_history: DlssHistory::default(),
+            given: None,
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
@@ -4771,6 +4774,183 @@ fn ditto_fsr_only_receives_hudless_when_the_interface_pass_can_restore_it() {
     assert_eq!(fsr_hudless_input(false, Some(&hudless), None), Some(&hudless));
 }
 
+/// How a generator gets the picture without the interface (`crate::hudless`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WithoutInterface {
+    No,
+    /// Besides the title's picture, which it generates from.
+    Beside,
+    /// In place of the title's picture; the interface is put back over its frames.
+    Instead,
+}
+
+impl WithoutInterface {
+    /// From what the generator's frame holds: the picture named besides the
+    /// title's (`beside`), and the one given in its place (`bare`).
+    fn of(beside: bool, bare: bool) -> Self {
+        match (bare, beside) {
+            (true, _) => WithoutInterface::Instead,
+            (false, true) => WithoutInterface::Beside,
+            (false, false) => WithoutInterface::No,
+        }
+    }
+}
+
+/// What a generator was given for a frame, apart from the pictures themselves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Given {
+    generator: Generator,
+    /// The picture's width, height and format.
+    picture: (u32, u32, i32),
+    render: [u32; 2],
+    vectors: [u32; 2],
+    vectors_scale: [f32; 2],
+    /// Planes laid over the generated pictures (the interface's own among them).
+    planes_over: usize,
+    /// Whether there was a picture without the interface to give.
+    available: bool,
+    without_interface: WithoutInterface,
+}
+
+/// The kinds of [`Given`] said so far.
+struct GivenSaid {
+    kinds: Mutex<Vec<Given>>,
+    /// [`Self::MOST`] were said. Never taken back: from then on a size that
+    /// changes with every frame takes no lock.
+    full: AtomicBool,
+}
+
+impl GivenSaid {
+    const MOST: usize = 16;
+
+    const fn new() -> Self {
+        Self { kinds: Mutex::new(Vec::new()), full: AtomicBool::new(false) }
+    }
+
+    /// Whether `given` is to be said: each kind once, the first [`Self::MOST`].
+    fn is_new(&self, given: Given) -> bool {
+        // (Relaxed: whoever misses the flag finds the list full.)
+        if self.full.load(Relaxed) {
+            return false;
+        }
+        let mut kinds = held(&self.kinds);
+        let new = kinds.len() < Self::MOST && !kinds.contains(&given);
+        if new {
+            kinds.push(given);
+            self.full.store(kinds.len() == Self::MOST, Relaxed);
+        }
+        new
+    }
+}
+
+/// Says what the generator was given, once for each kind. `last` is what the
+/// presenting side was given before: a frame like it takes no lock.
+fn say_given(last: &mut Option<Given>, given: Given) {
+    static SAID: GivenSaid = GivenSaid::new();
+    if last.replace(given) == Some(given) || !SAID.is_new(given) {
+        return;
+    }
+    tracing::info!(
+        generator = ?given.generator,
+        picture = format_args!("{}x{} format {}", given.picture.0, given.picture.1, given.picture.2),
+        render = format_args!("{}x{}", given.render[0], given.render[1]),
+        motion_vectors = format_args!("{}x{}", given.vectors[0], given.vectors[1]),
+        motion_scale = format_args!("{} {}", given.vectors_scale[0], given.vectors_scale[1]),
+        planes_over = given.planes_over,
+        without_interface_available = given.available,
+        without_interface = ?given.without_interface,
+        "frame generation: what the generator was given (each kind said once, the first 16)"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn what_a_generator_is_given_is_said_once_for_each_kind() {
+    let given = Given {
+        generator: Generator::Dlss,
+        picture: (3840, 2160, 87),
+        render: [2560, 1440],
+        vectors: [2560, 1440],
+        vectors_scale: [1.0, 1.0],
+        planes_over: 1,
+        available: false,
+        without_interface: WithoutInterface::No,
+    };
+    let beside = Given { planes_over: 0, available: true, without_interface: WithoutInterface::Beside, ..given };
+    let said = GivenSaid::new();
+    assert!(said.is_new(given));
+    assert!(!said.is_new(given));
+    assert!(said.is_new(beside));
+    // Going back to a kind already said adds no line.
+    assert!(!said.is_new(given));
+    // A size that changes all the time stops at the bound.
+    let more = (0..100).filter(|&n| said.is_new(Given { render: [n, n], ..given })).count();
+    assert_eq!(more, GivenSaid::MOST - 2);
+}
+
+#[cfg(test)]
+#[test]
+fn once_all_kinds_are_said_a_changing_size_takes_no_lock() {
+    let of = |n: u32| Given {
+        generator: Generator::Fsr,
+        picture: (n, n, 87),
+        render: [n; 2],
+        vectors: [n; 2],
+        vectors_scale: [1.0, 1.0],
+        planes_over: 0,
+        available: false,
+        without_interface: WithoutInterface::No,
+    };
+    let said = &GivenSaid::new();
+    // Whether a new kind is answered while another thread has the list.
+    let answered = |n: u32| {
+        std::thread::scope(|scope| {
+            let list = held(&said.kinds);
+            let (answer, got) = std::sync::mpsc::channel();
+            scope.spawn(move || answer.send(said.is_new(of(n))));
+            // (The first can never answer, the last always does.)
+            let free = got.recv_timeout(Duration::from_millis(if n == 0 { 50 } else { 60_000 })).is_ok();
+            drop(list);
+            free
+        })
+    };
+    assert!(!answered(0), "the first kind is written into the list");
+    for n in 1..GivenSaid::MOST as u32 {
+        assert!(said.is_new(of(n)), "{n}");
+    }
+    assert!(answered(100));
+    assert!(!said.is_new(of(101)));
+}
+
+#[cfg(test)]
+#[test]
+fn a_picture_without_the_interface_that_is_turned_down_is_not_said_to_be_given() {
+    let there = 1u8;
+    let of = |ditto, bare: Option<&u8>| {
+        WithoutInterface::of(fsr_hudless_input(ditto, Some(&there), bare).is_some(), bare.is_some())
+    };
+    // DittoSR without a free table or a ready pass gets the title's picture alone.
+    assert_eq!(of(true, None), WithoutInterface::No);
+    assert_eq!(of(true, Some(&there)), WithoutInterface::Instead);
+    // FSR gets it besides.
+    assert_eq!(of(false, None), WithoutInterface::Beside);
+
+    // The later frame that does get it is a kind of its own.
+    let refused = Given {
+        generator: Generator::Ditto,
+        picture: (3840, 2160, 87),
+        render: [2560, 1440],
+        vectors: [2560, 1440],
+        vectors_scale: [1.0, 1.0],
+        planes_over: 0,
+        available: true,
+        without_interface: of(true, None),
+    };
+    let said = GivenSaid::new();
+    assert!(said.is_new(refused));
+    assert!(said.is_new(Given { without_interface: of(true, Some(&there)), ..refused }));
+}
+
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
@@ -5006,6 +5186,8 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
+    // Set where a generator is given a frame; stays empty if none is.
+    let mut without_interface = None;
     let mut replaced_history = None;
     // MVFG's descriptor tables free beside those lists of ours not yet run
     // still name ([`crate::mvfg::Ledger`]), and those this list takes.
@@ -5048,6 +5230,7 @@ pub(crate) fn present(
                     jitter: inputs.jitter, vectors_scale: inputs.vectors_scale, planes: inputs.planes,
                     fov: inputs.fov, frame_ms, reset, position, up, right, forward, hudless: None,
                 };
+                without_interface = Some(WithoutInterface::No);
                 failure = proxy.prepare(list, &frame, wanted.flags).err();
                 return Some(crate::reflex::FrameWork::Start(reflex));
             }
@@ -5086,6 +5269,7 @@ pub(crate) fn present(
                             count: each,
                             hudless: hudless.as_ref(),
                         };
+                        without_interface = Some(WithoutInterface::of(evaluation.hudless.is_some(), false));
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
@@ -5134,6 +5318,7 @@ pub(crate) fn present(
                             forward,
                             hudless: fsr_hudless_input(ditto, hudless.as_ref(), bare),
                         };
+                        without_interface = Some(WithoutInterface::of(frame.hudless.is_some(), bare.is_some()));
                         failure = bare_failure(context.generate(list, &frame), bare, |bare| {
                             crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated[..1], size, format)
                         });
@@ -5174,6 +5359,7 @@ pub(crate) fn present(
                                 reset,
                                 bare: bare.is_some(),
                             };
+                            without_interface = Some(WithoutInterface::of(false, frame.bare));
                             let generated = context.generate(list, &frame).map(|old| {
                                 replaced_history = old;
                             });
@@ -5204,6 +5390,21 @@ pub(crate) fn present(
     if ran {
         let sent = p.sent;
         p.mvfg_tables.hold(sent, tables_taken);
+        if let Some(without_interface) = without_interface {
+            say_given(
+                &mut p.given,
+                Given {
+                    generator,
+                    picture,
+                    render: inputs.render,
+                    vectors: inputs.vectors_size,
+                    vectors_scale: inputs.vectors_scale,
+                    planes_over: over.len(),
+                    available: hudless.is_some(),
+                    without_interface,
+                },
+            );
+        }
     }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
