@@ -598,14 +598,19 @@ fn proxy_enabled(is_amd: bool, on_wine: bool) -> bool {
     parse_proxy_setting(setting.as_deref(), is_amd, on_wine)
 }
 
+/// On unless the value is a switch off word: unset, empty and unknown
+/// values keep it on.
+fn parse_proxy_ui_setting(setting: Option<&str>) -> bool {
+    setting.and_then(larp_core::switch::on_off).unwrap_or(true)
+}
+
 /// Whether `LARP_FSR_PROXY_UI` uses AMD's separate UI composition pass when the
 /// title presents separate overlay planes (on unless `0`/`off`/`false`/`no`).
 pub(crate) fn proxy_ui_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_FSR_PROXY_UI")
-            .ok()
-            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        let setting = std::env::var("LARP_FSR_PROXY_UI").ok();
+        parse_proxy_ui_setting(setting.as_deref())
     })
 }
 
@@ -1031,6 +1036,17 @@ mod tests {
             assert!(!parse_proxy_setting(Some(on), false, false), "non-amd={on:?}");
             assert!(!parse_proxy_setting(Some(on), true, true), "wine-amd={on:?}");
             assert!(!parse_proxy_setting(Some(on), false, true), "wine-other={on:?}");
+        }
+    }
+
+    #[test]
+    fn proxy_ui_is_default_on_and_only_explicit_off_words_disable() {
+        assert!(parse_proxy_ui_setting(None));
+        for on in ["", " ", "1", "on", "ON", "true", "yes", "maybe"] {
+            assert!(parse_proxy_ui_setting(Some(on)), "on={on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!parse_proxy_ui_setting(Some(off)), "off={off:?}");
         }
     }
 

@@ -40,7 +40,7 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 
 ## Verification
 
-The contribution guide specifies these workspace checks:
+CI's Windows job runs these workspace checks (`.github/workflows/ci.yml`, with `--locked`); the contribution guide asks contributors for the focused tests that cover their change rather than all of them on every PR:
 
 ```text
 cargo test --workspace

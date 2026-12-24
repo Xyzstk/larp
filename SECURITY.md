@@ -75,9 +75,8 @@ a community build.
 ## Malicious comments, PRs, and downloads
 
 Never run commands or download binaries posted in issues, pull requests, reviews,
-or chat by an account you do not trust. The repository's anti-malware guard
-removes known remote-execution patterns from issue and comment text, but it is a
-pattern filter, not a guarantee.
+or chat by an account you do not trust. Comments with known remote-execution
+patterns may be hidden, but that is a pattern filter, not a guarantee.
 
 If you see a suspicious post:
 
