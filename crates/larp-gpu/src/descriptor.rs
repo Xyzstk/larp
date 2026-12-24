@@ -74,8 +74,86 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
+    /// Set only once a make succeeded: a failed one is tried again
+    /// ([`FailedMakes`]).
     host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
+    failed: FailedMakes,
     pending: std::sync::Mutex<Vec<u32>>,
+}
+
+/// The failed makes in a row of a heap's host heap, and when the last one
+/// ended ([`crate::host::now_ms`], 0: none failed). The next try waits as long
+/// as the placed textures' allocator does (`crate::texheap::retry_due`: 1 s,
+/// doubled at each failure up to a minute): a draw asks for its heaps several
+/// times, and a heap that can never be made must not be tried at each.
+#[derive(Default)]
+struct FailedMakes {
+    count: std::sync::atomic::AtomicU32,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl FailedMakes {
+    fn due(&self, now_ms: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::texheap::retry_due(self.last_ms.load(Relaxed), self.count.load(Relaxed), now_ms)
+    }
+
+    fn note(&self, now_ms: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.count.store(self.count.load(Relaxed).saturating_add(1), Relaxed);
+        // (At least 1: 0 says that none failed.)
+        self.last_ms.store(now_ms.max(1), Relaxed);
+    }
+}
+
+/// The value of `cell`, made if it is not there and no failed make still
+/// rests. `make` runs under `pending`'s lock and fills the value from the
+/// slots waiting there; the cell is set before the lock is let go, so a
+/// writer that found it empty either queued its slot before the make or finds
+/// the value under the lock. A make that fails sets nothing and leaves the
+/// waiting slots for the next one. `now` is asked again after a failure: the
+/// rest runs from the end of a slow make.
+fn made_or_retried<'a, T>(
+    cell: &'a std::sync::OnceLock<Option<T>>,
+    failed: &FailedMakes,
+    pending: &std::sync::Mutex<Vec<u32>>,
+    now: impl Fn() -> u64,
+    make: impl FnOnce(&mut Vec<u32>) -> Option<T>,
+) -> Option<&'a T> {
+    // Before the lock: while a failure rests, draws ask at every turn and
+    // the title's writes queue under it.
+    if !failed.due(now()) {
+        return None;
+    }
+    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(made) = cell.get() {
+        return made.as_ref();
+    }
+    // Another thread's make may have failed while this one waited.
+    if !failed.due(now()) {
+        return None;
+    }
+    match make(&mut pending) {
+        Some(made) => cell.get_or_init(|| Some(made)).as_ref(),
+        None => {
+            failed.note(now());
+            None
+        }
+    }
+}
+
+/// Notes slot `index` of a heap of `count` for the making of its host heap.
+/// The making reads the slots' records as they are then, so a slot noted twice
+/// is made once too often and nothing else. While makes fail the title goes on
+/// writing, so past twice the heap's slots the doubles go: the list stays
+/// bounded, and as at least `count` writes lie between two such passes, a
+/// write costs little.
+fn note_pending(pending: &mut Vec<u32>, count: u32, index: u32) {
+    pending.push(index);
+    if pending.len() as u64 > 2 * u64::from(count) {
+        pending.sort_unstable();
+        pending.dedup();
+    }
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -89,6 +167,13 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
+    /// Whether this heap gets a host heap ([`Heap::host`]): a shader-visible
+    /// view or sampler heap. Where it does and has none, its making failed
+    /// and is tried again, so a later call may return one.
+    pub(crate) fn takes_host(&self) -> bool {
+        self.desc.flags & SHADER_VISIBLE != 0 && matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
+    }
+
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
@@ -96,23 +181,29 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_deref();
         }
-        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
-        {
+        if !self.takes_host() {
             return None;
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let step = u64::from(increment(self.desc.kind)?);
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(std::sync::Arc::new(h))
-            })
-            .as_deref()
+        let tried_before = self.failed.count.load(std::sync::atomic::Ordering::Relaxed);
+        let made = made_or_retried(&self.host, &self.failed, &self.pending, crate::host::now_ms, |pending| {
+            let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+            for i in pending.drain(..) {
+                h.mirror(i, self.start + u64::from(i) * step, false);
+            }
+            if tried_before != 0 {
+                tracing::info!(
+                    count = self.desc.count,
+                    sampler = self.samplers(),
+                    failed = tried_before,
+                    "host descriptor heap: made after failed tries"
+                );
+            }
+            Some(std::sync::Arc::new(h))
+        });
+        made.map(|h| &**h)
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -148,7 +239,7 @@ const SHADER_VISIBLE: u32 = 1;
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, memory: None, host: Default::default(), failed: Default::default(), pending: Default::default() })
 }
 
 /// A private, registered view heap for submission tests. Drop unregisters it.
@@ -218,7 +309,7 @@ fn mirror(handle: u64, by: host::By) {
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => note_pending(&mut pending, heap.desc.count, index),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
@@ -2522,6 +2613,7 @@ pub(crate) extern "system" fn create_heap(
         start,
         memory,
         host: std::sync::OnceLock::new(),
+        failed: Default::default(),
         pending: Default::default(),
     });
     if visible {
@@ -2762,8 +2854,76 @@ mod upkeep_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        ENDED_LOG, SHAPES, View, Views, due, ended_from, fill_text, log_ended, normalize_placed_desc, shape_of,
+        ENDED_LOG, SHAPES, FailedMakes, View, Views, due, ended_from, fill_text, log_ended, made_or_retried,
+        normalize_placed_desc, note_pending, shape_of,
     };
+
+    /// A failed make is not kept: it rests a second from its end (then two),
+    /// the slots written meanwhile wait, and the make that works fills the
+    /// heap from all of them. Once made it is never made again.
+    #[test]
+    fn a_host_heap_that_failed_is_made_later_from_every_waiting_slot() {
+        let cell = std::sync::OnceLock::<Option<Vec<u32>>>::new();
+        let (failed, pending) = (FailedMakes::default(), std::sync::Mutex::new(vec![3, 7]));
+        let (clock, tries) = (std::cell::Cell::new(100u64), std::cell::Cell::new(0));
+        // Every make takes 5 s.
+        let ask = |works: bool| {
+            made_or_retried(&cell, &failed, &pending, || clock.get(), |waiting| {
+                tries.set(tries.get() + 1);
+                clock.set(clock.get() + 5_000);
+                works.then(|| std::mem::take(waiting))
+            })
+            .cloned()
+        };
+        assert_eq!(ask(false), None);
+        assert!(cell.get().is_none(), "a failure is not kept");
+        // It ended at 5,100: nothing is tried before 6,100.
+        for at in [5_100, 6_099] {
+            clock.set(at);
+            assert_eq!((ask(true), tries.get()), (None, 1), "at {at}");
+        }
+        note_pending(&mut pending.lock().unwrap(), 32, 9);
+        clock.set(6_100);
+        assert_eq!((ask(false), tries.get()), (None, 2));
+        // The second in a row rests two seconds from 11,100.
+        clock.set(13_099);
+        assert_eq!((ask(true), tries.get()), (None, 2));
+        clock.set(13_100);
+        assert_eq!(ask(true), Some(vec![3, 7, 9]));
+        assert!(pending.lock().unwrap().is_empty());
+        clock.set(100_000);
+        assert_eq!((ask(false), tries.get()), (Some(vec![3, 7, 9]), 3), "made once");
+    }
+
+    /// [`super::Heap::host`] goes that way: a sampler heap of more slots than
+    /// any D3D12 takes stays not made, with nothing kept and its writes there.
+    #[test]
+    fn a_heap_whose_host_heap_cannot_be_made_keeps_its_writes_and_no_failure() {
+        let mut heap = super::test_view_heap();
+        heap.desc = super::HeapDesc { kind: super::SAMPLERS, count: u32::MAX, flags: super::SHADER_VISIBLE, nodes: 0 };
+        heap.pending.lock().unwrap().push(42);
+        assert!(heap.host().is_none());
+        assert!(heap.takes_host(), "a draw with it bound is dropped until it is made");
+        assert!(heap.host.get().is_none(), "the failure is not kept");
+        assert_eq!(heap.failed.count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // The retry delay and boundary are covered by the fake-clock test above.
+        // A second real-clock call could legitimately retry after descheduling.
+        assert_eq!(*heap.pending.lock().unwrap(), [42]);
+    }
+
+    /// The slots waiting for a heap that is not made stay bounded, and none
+    /// is lost.
+    #[test]
+    fn slots_waiting_for_a_heap_are_kept_once_past_twice_its_size() {
+        let mut pending = Vec::new();
+        for write in 0..1_000u32 {
+            note_pending(&mut pending, 8, write % 8);
+            assert!(pending.len() <= 16, "{}", pending.len());
+        }
+        pending.sort_unstable();
+        pending.dedup();
+        assert_eq!(pending, (0..8).collect::<Vec<_>>());
+    }
 
     /// The releases of one heavy frame are all in the log (it kept 16,384,
     /// and more meant a pass over every slot), each asked window gives exactly

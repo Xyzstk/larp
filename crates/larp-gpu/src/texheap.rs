@@ -566,7 +566,7 @@ fn retry_delay_ms(failures: u32) -> u64 {
 
 /// Whether a make may be tried at now_ms, the last failure at last_fail_ms
 /// (0: never failed).
-fn retry_due(last_fail_ms: u64, failures: u32, now_ms: u64) -> bool {
+pub(crate) fn retry_due(last_fail_ms: u64, failures: u32, now_ms: u64) -> bool {
     last_fail_ms == 0 || now_ms.saturating_sub(last_fail_ms) >= retry_delay_ms(failures)
 }
 

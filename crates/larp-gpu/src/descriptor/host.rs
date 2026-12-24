@@ -8635,6 +8635,7 @@ mod tests {
             start: s.start,
             memory: None,
             host: std::sync::OnceLock::from(HostHeap::new(false, 64).map(Arc::new)),
+            failed: Default::default(),
             pending: Default::default(),
         });
         let entry = (heap.start, heap.end(), std::ptr::from_ref::<Heap>(&heap) as usize);
@@ -8864,6 +8865,7 @@ mod tests {
             start,
             memory: None,
             host: std::sync::OnceLock::from(Some(Arc::clone(&host_arc))),
+            failed: Default::default(),
             pending: Default::default(),
         });
         let entry = (heap.start, heap.end(), std::ptr::from_ref::<Heap>(&heap) as usize);
@@ -8995,6 +8997,7 @@ mod tests {
             start: ret_start,
             memory: None,
             host: std::sync::OnceLock::from(Some(Arc::clone(&host_arc))),
+            failed: Default::default(),
             pending: Default::default(),
         });
         let ret_entry = (ret_heap.start, ret_heap.end(), std::ptr::from_ref::<Heap>(&ret_heap) as usize);
