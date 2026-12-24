@@ -1173,7 +1173,8 @@ fn readable(
 /// first level.
 #[derive(Clone, Copy, Debug)]
 struct Seen {
-    /// Its memory is the alias pool's.
+    /// The title has it in its alias pool, whether or not the host's copy
+    /// shares memory there.
     alias: bool,
     /// Its layout by the list's own barriers so far.
     own: Option<u32>,

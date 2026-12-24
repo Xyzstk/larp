@@ -2891,9 +2891,10 @@ pub(crate) struct HeldTexture {
     pub(crate) format: u32,
     /// It was made without shader access: no shader view of it is legal.
     pub(crate) deny_shader_resource: bool,
-    /// It lies in the alias pool's heap ([`HostTexture::pooled`]): other
-    /// textures share its memory, so what it holds lasts only between the
-    /// title's barriers that hand that memory from one to another.
+    /// It is the title's alias pool's ([`handed_on`]), whether or not its
+    /// host copy shares memory there ([`HostTexture::pooled`]): the title
+    /// hands its memory from one texture to another by barriers, so what it
+    /// holds lasts only between those.
     pub(crate) alias: bool,
     _title: TitleRef,
 }
@@ -2962,10 +2963,18 @@ pub(crate) fn held_texture(address: usize) -> Option<HeldTexture> {
         mip_levels: desc.MipLevels,
         format: desc.Format.0 as u32,
         deny_shader_resource: desc.Flags.0 & deny.0 != 0,
-        alias: host.pooled(),
+        alias: handed_on(title.0, host.pooled()),
         host,
         _title: title,
     })
+}
+
+/// Whether the title hands the memory of `this` from one texture to another
+/// ([`HeldTexture::alias`]): it lies in the title's alias pool, whether or not
+/// its host copy lies in the pool's heap too (`pooled`), which
+/// `LARP_ALIAS_SHARE` and the card decide. `this` is a live resource.
+fn handed_on(this: This, pooled: bool) -> bool {
+    pooled || matches!(resource(this).backing, Backing::Address(at) if crate::regions::pool_range_of(at as usize).is_some())
 }
 
 /// A reference to the title texture at `address` if `all`, the table of
@@ -6345,6 +6354,32 @@ mod held_texture_tests {
         assert!(!textures().contains(&key));
         assert!(!listed());
         assert_eq!(heap_release(caller), 0);
+    }
+
+    /// A texture the title has in its alias pool is handed on with a host copy
+    /// of its own memory too (`LARP_ALIAS_SHARE=0`); one beside the pool or in
+    /// a heap is not.
+    #[test]
+    fn a_texture_in_the_titles_pool_is_handed_on_without_shared_host_memory() {
+        let _alone = alone();
+        // Addresses no other test has, never read or written.
+        let (pool, len) = (0x7900_0000_0000usize, 0x10_0000usize);
+        let (kind, flags, protect) = crate::regions::POOL;
+        crate::regions::reserved(pool, len, kind, flags, protect, false);
+        let desc = ResourceDesc1::from_desc(copyable_footprints_tests::tex2d_desc(28, 64, 16, 1, 1));
+        for (at, there) in [(pool, true), (pool + len - 0x1_0000, true), (pool + len, false), (pool - 0x1_0000, false)] {
+            let mut this = std::ptr::null();
+            let made = create_at_address(std::ptr::null(), at as u64, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this);
+            assert_eq!(made, S_OK);
+            assert_eq!(handed_on(this, false), there, "{at:#x}");
+            assert!(handed_on(this, true), "{at:#x}: its host copy shares memory");
+            assert_eq!(resource_release(this), 0);
+        }
+        let heap = heap();
+        let placed = title_texture(heap, 64);
+        assert!(!handed_on(placed, false), "in a heap of the title's");
+        assert_eq!(resource_release(placed), 0);
+        assert_eq!(heap_release(heap), 0);
     }
 
     /// The order the aliasing rules ask for: a texture is out of the tables
