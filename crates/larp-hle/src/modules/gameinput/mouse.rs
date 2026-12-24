@@ -8741,6 +8741,8 @@ mod tests {
             LAST_MAP_POLL_US.store(0, Ordering::Relaxed);
             FOCUS_RELEASED.store(false, Ordering::Relaxed);
             PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
+            // A pad test that ended less than 0.3 s ago would still hold the keyboard back.
+            (0..super::super::PADS).for_each(|slot| super::super::ACTIVITY.gone(slot));
             UNCAPTURED_MOUSE_XY_VALID.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -9700,6 +9702,20 @@ mod tests {
             0,
         ));
         assert_eq!(raw_input_hwnd(), 0);
+    }
+
+    /// A pad test just before a mouse test must not make its clicks fail.
+    #[cfg(windows)]
+    #[test]
+    fn the_reset_forgets_a_pad_that_was_just_used() {
+        use super::super::{ACTIVITY, maps_keys, now};
+        let _guard = test_lock();
+        ACTIVITY.observe(0, now().saturating_add(60_000_000));
+        if controls_mode() == ControlsMode::Auto {
+            assert!(!maps_keys(), "an active pad holds the keyboard back");
+        }
+        let _reset = CaptureStateReset::save_and_reset(false);
+        assert!(maps_keys());
     }
 
     #[cfg(windows)]

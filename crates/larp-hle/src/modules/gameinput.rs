@@ -3351,8 +3351,9 @@ mod playstation_source_tests {
     }
 
     /// Tests that mutate global PlayStation slot assignments (`PS_SLOT_IDS`),
-    /// routing state, or `ACTIVITY` must hold this lock.
-    static PS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// routing state, or `ACTIVITY` must hold this lock: the mouse tests' own, since a
+    /// click is not taken for the camera while a pad is active.
+    use super::mouse::INPUT_TEST_LOCK as PS_TEST_LOCK;
 
     #[test]
     fn playstation_source_routes_hid_beside_inner_and_releases_on_takeover() {

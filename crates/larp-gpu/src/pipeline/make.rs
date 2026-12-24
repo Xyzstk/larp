@@ -3194,7 +3194,11 @@ fn progress() {
             if DXIL_EVICTION_ASKED.swap(false, Ordering::Relaxed) {
                 super::evict_dxil();
             }
-            super::blobs::report_writer_warnings();
+            // Not in tests: they say each warning once for the whole process, and one of them
+            // (`blobs::writer_tests`) waits for its own.
+            if !cfg!(test) {
+                super::blobs::report_writer_warnings();
+            }
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);
