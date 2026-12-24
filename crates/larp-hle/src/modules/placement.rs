@@ -232,6 +232,8 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
 
 struct Placement {
     title: u64,
+    // Logical processors of strictly lower efficiency classes, not other CCDs.
+    hybrid_background: u64,
     // One sibling per physical core on the larger-L3 X3D domain, then the smaller-L3 domain.
     preload_large: u64,
     preload_small: u64,
@@ -250,7 +252,8 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode) -> Option<Plac
     let under = largest_cache_mask(caches, fast, mode == Mode::Ccd);
     let title = if under != 0 { under } else { fast };
     let (preload_large, preload_small) = preload_cores(cores, caches).unwrap_or_default();
-    Some(Placement { title, preload_large, preload_small })
+    let hybrid_background = cores.iter().fold(0, |all, &(_, mask)| all | mask) & !fast;
+    Some(Placement { title, hybrid_background, preload_large, preload_small })
 }
 
 // Only asymmetric two-domain L3 layouts (dual-CCD X3D). During startup warmup
@@ -347,6 +350,10 @@ fn from_description(
         placement.preload_large = 0;
         placement.preload_small = 0;
     }
+    // A partial/overlapping topology must not be used to decide worker affinity.
+    if count.is_none() {
+        placement.hybrid_background = 0;
+    }
     Some((placement, count))
 }
 
@@ -402,10 +409,56 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    if let Some(bound) = bound_to() {
         larp_gpu::on_frame_thread(frame_thread);
+        if larp_core::switch::asked("LARP_SHADOW_HYBRID_WORKERS") == Some(true)
+            && let Some(host) = topology()
+            && let Some(frame) = hybrid_shadow_frame_cpus(
+                mode(), host.allowed, bound, host.placement.hybrid_background as usize,
+            )
+        {
+            larp_gpu::set_shadow_frame_cpus(frame);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
+    }
+}
+
+/// Only a real lower-efficiency class visible to the process justifies
+/// leaving extra wide workers unbound. An explicit CCD preference, unknown
+/// topology, or a homogeneous SMT part keeps the original placement.
+fn hybrid_shadow_frame_cpus(mode: Mode, allowed: usize, bound: usize, background: usize) -> Option<usize> {
+    (mode == Mode::Fast
+        && bound != 0
+        && bound & !allowed == 0
+        && background & allowed != 0
+        && bound == (allowed & !background))
+        .then_some(bound.count_ones() as usize)
+}
+
+#[cfg(test)]
+#[test]
+fn hybrid_shadow_worker_budget_requires_a_real_separate_allowed_class() {
+    let hybrid = [(2, 0x03u64), (2, 0x0c), (1, 0x10), (1, 0x20)];
+    assert_eq!(select(&hybrid, &[], Mode::Fast).unwrap().hybrid_background, 0x30);
+    assert_eq!(from_description(&hybrid, None, 0x3f, 0x3f, Mode::Fast)
+        .unwrap().0.hybrid_background, 0, "incomplete topology retains original policy");
+    let homogeneous = [(2, 0x03u64), (2, 0x0c), (2, 0x30)];
+    assert_eq!(select(&homogeneous, &[], Mode::Fast).unwrap().hybrid_background, 0);
+    for (mode, allowed, bound, background, expected) in [
+        (Mode::Fast, 0x00ff_ffff, 0x0000_00ff, 0x00ff_ff00, Some(8)),
+        (Mode::Fast, 0x0000_0f0f, 0x0000_000f, 0x0000_ff00, Some(4)),
+        (Mode::Fast, 0x0000_00ff, 0x0000_00ff, 0x0000_ff00, None),
+        (Mode::Fast, 0x0000_ffff, 0x0000_00ff, 0, None),
+        (Mode::Fast, 0x0000_ffff, 0x0000_01ff, 0x0000_ff00, None),
+        (Mode::Fast, 0x0000_ffff, 0x0000_000f, 0x0000_ff00, None), // smaller cache domain
+        (Mode::Fast, 0x0000_0fff, 0x0000_ffff, 0x0000_ff00, None),
+        (Mode::Fast, 0x0000_ffff, 0, 0x0000_ff00, None),
+        (Mode::Ccd, 0x0000_ffff, 0x0000_00ff, 0x0000_ff00, None),
+        (Mode::Title, 0x0000_ffff, 0x0000_00ff, 0x0000_ff00, None),
+        (Mode::Free, 0x0000_ffff, 0x0000_00ff, 0x0000_ff00, None),
+    ] {
+        assert_eq!(hybrid_shadow_frame_cpus(mode, allowed, bound, background), expected);
     }
 }
 

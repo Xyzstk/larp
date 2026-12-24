@@ -245,6 +245,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RELEASE_SHADER_CODE",
     "LARP_TITLE_COMPILE_LIMIT",
     "LARP_WORKER_STACK_MB",
+    // Host worker count/affinity only. No shader or PSO description changes.
+    "LARP_THIN_THREADS",
+    "LARP_THIN_CAP_16T",
+    "LARP_SHADOW_HYBRID_WORKERS",
     "LARP_LOG",
     "LARP_CARD_TIMES",
     "LARP_CARD_SPLIT",
@@ -2015,6 +2019,11 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_SCOPED_RT_BARRIERS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_BARRIER_COMPILER"));
         assert!(!affects_blobs(OsStr::new("LARP_DEFER_LISTS")));
+        for knob in ["LARP_THIN_THREADS", "LARP_THIN_CAP_16T", "LARP_SHADOW_HYBRID_WORKERS"] {
+            assert!(RUNTIME_ONLY.contains(&knob));
+            assert!(!affects_blobs(OsStr::new(knob)));
+            assert!(affects_blobs(OsStr::new(&format!("{knob}_EXTRA"))));
+        }
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");

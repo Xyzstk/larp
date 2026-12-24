@@ -160,6 +160,7 @@ pub mod stabilise;
 mod memory;
 mod memdiag;
 mod shadow;
+pub use shadow::set_shadow_frame_cpus;
 mod safecopy;
 mod staging;
 #[cfg(feature = "diagnostics")]

@@ -876,14 +876,47 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn threads() -> usize {
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+fn threads_for(cpus: usize, explicit: Option<usize>, cap_16t: bool) -> usize {
+    if let Some(n) = explicit.filter(|&n| n != 0) {
+        return n.min(MOST_THREADS);
+    }
     // All but two, at most 8 (the best of 4, 8, 16 and 32 at a heavy spot
     // on 36 logical CPUs, round 7; more contend inside translation). Up to 12
     // logical CPUs all but two: on 6 cores / 12 threads 10 beat 8 in every
     // pair and 12 tied 10, and 4 lost the whole gain (larpcity/larp#2837).
     let most = if cpus <= 12 { 10 } else { 8 };
-    cpus.saturating_sub(2).clamp(1, most)
+    let default = cpus.saturating_sub(2).clamp(1, most);
+    // Adapt the six-translator experiment from Vodka: leave room for frame
+    // recording on 14–16 logical processors, only by explicit opt-in.
+    // These workers are unbound in larp; use the full available count,
+    // not the faster-core mask. Do not disturb our measured 12T default.
+    if cap_16t && (14..=16).contains(&cpus) { default.min(6) } else { default }
+}
+
+fn threads() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let explicit = larp_core::switch::number::<usize>("LARP_THIN_THREADS");
+    let cap_16t = larp_core::switch::asked("LARP_THIN_CAP_16T") == Some(true);
+    threads_for(cpus, explicit, cap_16t)
+}
+
+#[cfg(test)]
+#[test]
+fn thin_worker_sizing_preserves_defaults_and_only_caps_requested_cpu_range() {
+    // Default and explicit zero are exactly the previous sizing function.
+    for cpus in 0..=128usize {
+        let most = if cpus <= 12 { 10 } else { 8 };
+        let old = cpus.saturating_sub(2).clamp(1, most);
+        assert_eq!(threads_for(cpus, None, false), old);
+        assert_eq!(threads_for(cpus, Some(0), false), old);
+        assert_eq!(threads_for(cpus, None, true),
+            if (14..=16).contains(&cpus) { 6 } else { old });
+        for cap in [false, true] {
+            for n in [1, 6, 8, 12, MOST_THREADS, usize::MAX] {
+                assert_eq!(threads_for(cpus, Some(n), cap), n.min(MOST_THREADS));
+            }
+        }
+    }
 }
 
 fn start() {

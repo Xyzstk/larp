@@ -1947,7 +1947,9 @@ fn spawn_wide_worker(workers: &'static Workers, index: usize) {
     let spawned = std::thread::Builder::new()
         .name(format!("larp-wide-{index}"))
         .spawn(move || {
-            crate::host::frame_thread();
+            if index < wide_worker_split().0 {
+                crate::host::frame_thread();
+            }
             #[cfg(test)]
             WIDE_WORKER_STARTS.fetch_add(1, Ordering::Relaxed);
             loop {
@@ -2003,9 +2005,59 @@ fn wide_chunk_size(total: usize) -> usize {
 }
 
 fn wide_worker_target() -> usize {
-    std::thread::available_parallelism()
-        .map_or(4, |n| n.get() / 4)
-        .clamp(2, 6)
+    wide_worker_split().1
+}
+
+/// [`wide_worker_counts`] on this machine. A worker started again after a panic asks too, so it
+/// gets the placement of the one it replaces.
+fn wide_worker_split() -> (usize, usize) {
+    let available = std::thread::available_parallelism().ok().map(|n| n.get());
+    wide_worker_counts(available, SHADOW_FRAME_CPUS.get().copied())
+}
+
+/// Filled at placement startup only by the explicit hybrid-worker opt-in.
+static SHADOW_FRAME_CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Reports the logical processors of the selected frame mask, once before
+/// the wide pool starts. Placement calls this only for a complete hybrid
+/// topology with a distinct allowed background class.
+pub fn set_shadow_frame_cpus(frame: usize) {
+    if frame != 0 {
+        let _ = SHADOW_FRAME_CPUS.set(frame);
+    }
+}
+
+/// Keep the existing worker count; on an opted-in hybrid only the share
+/// sized to the frame mask is bound. Additional workers keep their process
+/// mask. Unknown or incompatible counts keep the original policy.
+fn wide_worker_counts(available: Option<usize>, frame: Option<usize>) -> (usize, usize) {
+    let count = |logical: usize| (logical / 4).clamp(2, 6);
+    let total = available.map_or(4, count);
+    let bound = match (available, frame) {
+        (Some(all), Some(frame)) if frame != 0 && frame < all => count(frame).min(total),
+        _ => total,
+    };
+    (bound, total)
+}
+
+#[cfg(test)]
+#[test]
+fn wide_worker_affinity_split_preserves_worker_count_and_default() {
+    for available in 1..=128 {
+        let old = (available / 4usize).clamp(2, 6);
+        assert_eq!(wide_worker_counts(Some(available), None), (old, old));
+        assert_eq!(wide_worker_counts(Some(available), Some(available)), (old, old));
+        assert_eq!(wide_worker_counts(Some(available), Some(available + 1)), (old, old));
+        assert_eq!(wide_worker_counts(Some(available), Some(0)), (old, old));
+    }
+    for (available, frame, bound, total) in [
+        (24, 8, 2, 6), (12, 8, 2, 3), (20, 12, 3, 5),
+        (24, 16, 4, 6), (16, 8, 2, 4), (8, 4, 2, 2),
+    ] {
+        assert_eq!(wide_worker_counts(Some(available), Some(frame)), (bound, total));
+    }
+    assert_eq!(wide_worker_counts(None, Some(8)), (4, 4));
+    assert_eq!(wide_worker_counts(None, None), (4, 4));
 }
 
 fn workers() -> &'static Workers {
@@ -2019,7 +2071,12 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        for i in 0..wide_worker_target() {
+        let (bound, n) = wide_worker_split();
+        if bound < n {
+            tracing::info!(frame_bound = bound, unbound = n - bound,
+                "shadow workers: hybrid placement (LARP_SHADOW_HYBRID_WORKERS)");
+        }
+        for i in 0..n {
             spawn_wide_worker(workers, i);
         }
     });
@@ -11864,7 +11921,7 @@ mod wide_dispatch_tests {
                 Box::new(move || {
                     seen[i].fetch_add(1, Ordering::Relaxed);
                     if should_panic {
-                        panic!("injected wide worker panic");
+                        fail("injected wide worker panic");
                     }
                 }) as Job
             })
@@ -11937,7 +11994,7 @@ mod wide_dispatch_tests {
                 Box::new(move || {
                     seen[i].fetch_add(1, Ordering::Relaxed);
                     if should_panic {
-                        panic!("injected submitting-thread panic");
+                        fail("injected submitting-thread panic");
                     }
                 }) as Job
             })
@@ -12065,8 +12122,10 @@ mod wide_dispatch_tests {
         rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{what} did not finish"))
     }
 
-    fn fail() {
-        panic!("injected panic in call A");
+    /// Unwinds without the panic hook: a backtrace for each of them can take
+    /// longer than the tests wait under Wine.
+    fn fail(what: &'static str) {
+        std::panic::resume_unwind(Box::new(what));
     }
 
     #[test]
@@ -12089,7 +12148,7 @@ mod wide_dispatch_tests {
                 let start = start.clone();
                 std::thread::spawn(move || {
                     let jobs: Vec<Job> = (0..16)
-                        .map(|_| Box::new(fail) as Job)
+                        .map(|_| Box::new(|| fail("injected panic in call A")) as Job)
                         .collect();
                     start.wait();
                     wide_with_workers(jobs, workers);
@@ -12138,7 +12197,7 @@ mod wide_dispatch_tests {
                 Box::new(move || {
                     seen[i].fetch_add(1, Ordering::Relaxed);
                     if i == 5 {
-                        panic!("injected panic on the last kept thread");
+                        fail("injected panic on the last kept thread");
                     }
                 }) as Job
             })
@@ -12189,7 +12248,7 @@ mod wide_dispatch_tests {
                 Box::new(move || {
                     seen[i].fetch_add(1, Ordering::Relaxed);
                     if i == 9 || i == 2 {
-                        panic!("injected panic on the submitter");
+                        fail("injected panic on the submitter");
                     }
                 }) as Job
             })
