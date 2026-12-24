@@ -76,9 +76,13 @@
 //! 1.0.2.1, with `al` = 2 (the pause byte) at the break (#1523). So in that
 //! pause a hand-out the lowered budget refuses raises the budget instead
 //! (a loan, [`Locked::lend`]): by what the hand-out needs and [`LOAN_STEP`]
-//! more, up to a ceiling of the pool's use and the card's room under its
-//! target, at most the title's own budget ([`loan_ceiling`]), which every
-//! new look at the card in the pause may lower ([`Locked::pause_ceiling`]).
+//! more, up to a ceiling of the pool's use and the card's room, at most the
+//! title's own budget ([`loan_ceiling`]). The room is what is free under the
+//! card's target and a bounded spill past it, which the system places in the
+//! PC's memory (`crate::cardmem::pause_room`): a full card would leave the
+//! pool refused, and that ends the run at the break above. Every
+//! new look at the card in the pause may lower the ceiling
+//! ([`Locked::pause_ceiling`]).
 //! The ceiling bounds all the pool's growth in the pause: the budget the
 //! title sees stands at most at it, never under the use ([`Locked::settle`]),
 //! so a hand-out under the lowered budget and the title's own reservations
@@ -2285,12 +2289,13 @@ impl Locked {
             tracing::info!(
                 budget_mb = mb(self.budget()),
                 own_mb = mb(OWN.load(Relaxed)),
-                card_room_mb = mb(room),
+                pause_room_mb = mb(room),
                 "streamed memory: the title holds the game for the streaming around a point and its pool is full at \
                  {} MB: hand-outs past the budget are lent in this pause up to {} MB, its use and the card's room \
-                 (so that it does not take the pool for deadlocked)",
+                 with up to {} MB of it in the PC's memory (so that it does not take the pool for deadlocked)",
                 mb(self.used()),
-                mb(ceiling)
+                mb(ceiling),
+                mb(crate::cardmem::PAUSE_SPILL)
             );
         }
         self.set_budget(to);
@@ -2300,7 +2305,7 @@ impl Locked {
 
     /// The most the pool may hold in the title's streaming pause
     /// ([`loan_ceiling`]), by the card's `room` at the `look` a settle took
-    /// ([`crate::cardmem::room`]): set at the pause's first hand-out or
+    /// ([`crate::cardmem::pause_room`]): set at the pause's first hand-out or
     /// release with figures of the card, then at every new look lowered to
     /// what that look gives with the use then, never raised and never under
     /// the use. A ceiling of one look would not see the room fall as the
@@ -2391,7 +2396,7 @@ impl Locked {
             }
             return Pause::Off;
         }
-        let (look, room) = crate::cardmem::room();
+        let (look, room) = crate::cardmem::pause_room();
         let Some(room) = room else {
             return Pause::Blind;
         };
@@ -2403,7 +2408,7 @@ impl Locked {
             self.set_budget(held);
             if held < lowered && PAUSE_SAID.fetch_or(SAID_HELD, Relaxed) & SAID_HELD == 0 {
                 tracing::info!(
-                    card_room_mb = mb(room),
+                    pause_room_mb = mb(room),
                     "streamed memory: the title holds the game for the streaming around a point with {} MB of its \
                      pool in use: its budget stands at {} MB in this pause, under the {} MB asked for, so that the \
                      pool does not grow past the card's room",
@@ -2447,7 +2452,7 @@ fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
 /// The most the pool may hold in a streaming pause, at a look at the card:
 /// what it holds (`used`, the title's count of all its pages, of the CPU's
 /// chunks and of the GPU's) and as much more as the card has `room` for
-/// under its target, at most the title's `own` budget; never under `used`,
+/// (`crate::cardmem::pause_room`), at most the title's `own` budget; never under `used`,
 /// so no page held is taken from the pool. The room is the card's free
 /// memory past everything on it, the GPU-backed part of the pool included,
 /// so it is added to the use. Never to the budget: the part of the budget
@@ -6924,6 +6929,42 @@ mod tests {
         t.settle();
         assert_eq!(CEILING.load(Relaxed), 0);
         assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MIB);
+    }
+
+    /// The figures of a player's 8 GB card at the break (title+0x2279daa): a
+    /// budget of 2500 MB asked for and full, 6526 MB of the card's 6764 in
+    /// use, so 26 MB of room under its target, and no free space in the
+    /// textures' heaps. The pause before it in the same run took 325 MB, which
+    /// a full card lends for too, and with it on the card nothing is lent
+    /// past the spill.
+    #[test]
+    fn a_full_card_still_lends_for_a_streaming_pause() {
+        use crate::cardmem::{Snapshot, pause_room_of, set_room};
+        use crate::commit_pressure::CommitPressure::Normal;
+        let look = |used: u64| {
+            let card = [6764, used, 15485, 982].map(|mb| mb * MIB);
+            set_room(Some(pause_room_of(Snapshot::from_video_memory(card, 0, Some(false)), 0, 0, Some(Normal))));
+        };
+        let _serial = title_of_statics(2500 * MIB, 2500 * MIB);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        look(6526);
+        let t = Locked::take();
+        assert!(t.lend(325 * MIB), "the pause's streaming comes in");
+        let ceiling = CEILING.load(Relaxed);
+        assert_eq!(ceiling / MIB, 2500 + 26 + 512);
+        TEST_USED.store(2825 * MIB, Relaxed);
+        look(6526 + 325);
+        assert!(t.lend(200 * MIB));
+        assert_eq!(CEILING.load(Relaxed), ceiling, "what came in is counted once");
+        TEST_USED.store(3025 * MIB, Relaxed);
+        look(6526 + 525);
+        assert!(!t.lend(100 * MIB), "the spill is bounded");
+
+        // Over: back to the budget asked for as the use falls.
+        T_PAUSE.store(0, Relaxed);
+        TEST_USED.store(2400 * MIB, Relaxed);
+        t.settle();
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2500 * MIB);
     }
 
     /// With no figures of the card's memory, nothing is lent in the pause

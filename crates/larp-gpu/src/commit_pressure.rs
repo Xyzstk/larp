@@ -128,7 +128,10 @@ impl CommitPressure {
 /// The level ([`CommitPressure`] as its `u8`). Written by [`note`] alone,
 /// from the pipelines' progress thread; `Relaxed`: a hint read on its own,
 /// it publishes no other data.
-static LEVEL: AtomicU8 = AtomicU8::new(CommitPressure::Normal as u8);
+static LEVEL: AtomicU8 = AtomicU8::new(UNREAD);
+/// [`LEVEL`] before the first reading, and for good where the commit is not
+/// read ([`enabled`]): normal for what gives memory back.
+const UNREAD: u8 = u8::MAX;
 /// The levels already said as a warning, a bit each: a level entered again
 /// is said at the info level.
 static WARNED: AtomicU8 = AtomicU8::new(0);
@@ -136,6 +139,17 @@ static WARNED: AtomicU8 = AtomicU8::new(0);
 /// The level now: one relaxed load.
 pub(crate) fn current() -> CommitPressure {
     CommitPressure::from_stored(LEVEL.load(Ordering::Relaxed))
+}
+
+/// [`current`], or `None` where the commit has not been read: for what uses
+/// more memory because there is enough, which "not known" does not say.
+pub(crate) fn measured() -> Option<CommitPressure> {
+    measured_in(&LEVEL)
+}
+
+fn measured_in(level: &AtomicU8) -> Option<CommitPressure> {
+    let stored = level.load(Ordering::Relaxed);
+    (stored != UNREAD).then(|| CommitPressure::from_stored(stored))
 }
 
 /// One reading of the system's commit, in bytes.
@@ -208,6 +222,10 @@ pub(crate) fn note(reading: Reading) {
     };
     let was = CommitPressure::from_stored(stored);
     let now = reading.level_after(was);
+    if now == was {
+        // The first reading, and it is normal.
+        return;
+    }
     let bit = 1u8 << (now as u8);
     let first = now > was && WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0;
     if first {
@@ -242,7 +260,8 @@ pub(crate) fn note(reading: Reading) {
 #[cfg(test)]
 mod tests {
     use super::CommitPressure::{self, Critical, Normal, Tight};
-    use super::{CRITICAL_BELOW, NORMAL_FROM, TIGHT_BELOW, TIGHT_FROM, enabled_for};
+    use super::{CRITICAL_BELOW, NORMAL_FROM, TIGHT_BELOW, TIGHT_FROM, UNREAD, enabled_for, measured_in};
+    use std::sync::atomic::AtomicU8;
 
     const GIB: u64 = 1 << 30;
 
@@ -361,6 +380,11 @@ mod tests {
         }
         assert_eq!(CommitPressure::from_stored(3), Normal);
         assert_eq!(CommitPressure::from_stored(u8::MAX), Normal);
+        // Before a reading, and where none is ever made, nobody is told that
+        // the commit is fine.
+        assert_eq!(measured_in(&AtomicU8::new(UNREAD)), None);
+        assert_eq!(measured_in(&AtomicU8::new(Normal as u8)), Some(Normal));
+        assert_eq!(measured_in(&AtomicU8::new(Critical as u8)), Some(Critical));
     }
 }
 

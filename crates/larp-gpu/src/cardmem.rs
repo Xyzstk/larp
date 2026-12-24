@@ -296,10 +296,52 @@ fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
 /// `None` where the system reports no figures, with the count of looks it
 /// is from: without a look, for a caller under a lock of the title's, which
 /// a look (this module's lock, the system's figures, the heaps' count)
-/// must not be taken under (`crate::pager`'s loan). The room is what the
-/// title's streamed memory may still grow by ([`pool_room`]).
+/// must not be taken under. The room is what the title's streamed memory may
+/// still grow by ([`pool_room`]).
 pub(crate) fn room() -> (u64, Option<u64>) {
     read_room(&ROOM_LOOK)
+}
+
+/// [`room`] for the title's streaming pause ([`pause_room_of`]), in a word
+/// of its own as [`ROOM_LOOK`] is.
+static PAUSE_ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+
+/// What the pool may still grow by in the title's streaming pause as of the
+/// last look, with the count of looks it is from: read as [`room`], for
+/// `crate::pager`'s loan.
+pub(crate) fn pause_room() -> (u64, Option<u64>) {
+    read_room(&PAUSE_ROOM_LOOK)
+}
+
+/// The most the pool may put on the card past its target in the title's
+/// streaming pause. A pool refused there ends the run (`crate::pager` **The
+/// loan**), while some hundreds of MB past the target are what the system
+/// moves to the PC's memory, as with the least automatic stream budget. A
+/// pause of an 8 GB card took 325 MB; the card is lost some GB past its
+/// budget (module comment), so it is not more than needed.
+pub(crate) const PAUSE_SPILL: u64 = 512 << 20;
+
+/// What the pool may grow by in the title's streaming pause: its room
+/// ([`pool_room`]) and [`PAUSE_SPILL`], as far as the memory shared with the
+/// card has that free under its last 5%. A card past its target already has
+/// used that much of it. Nothing is added on UMA, where both are one memory,
+/// with no figures of the shared memory, or with the system's `commit`
+/// nearly out or not known (`None`: `LARP_COMMIT_PRESSURE` off, as under
+/// Wine, or not read yet): the shared memory is the PC's own.
+pub(crate) fn pause_room_of(
+    s: Snapshot,
+    pending: u64,
+    free: u64,
+    commit: Option<crate::commit_pressure::CommitPressure>,
+) -> u64 {
+    let enough = commit.is_some_and(|c| c != crate::commit_pressure::CommitPressure::Critical);
+    let spill = if s.discrete && enough {
+        let most = s.non_local_budget - s.non_local_budget / NON_LOCAL_MARGIN_DIVISOR;
+        PAUSE_SPILL.min(most.saturating_sub(s.non_local_used))
+    } else {
+        0
+    };
+    pool_room(s.local, pending, free.saturating_add(spill))
 }
 
 /// What the title's streamed memory may grow by with the card's use kept at
@@ -322,6 +364,7 @@ fn pool_room(f: Figures, pending: u64, free: u64) -> u64 {
 #[cfg(test)]
 pub(crate) fn set_room(room: Option<u64>) {
     publish_room(&ROOM_LOOK, room);
+    publish_room(&PAUSE_ROOM_LOOK, room);
 }
 
 /// The frame's look state (sample, heap bytes, and look generations).
@@ -358,6 +401,11 @@ fn look_state() -> Look {
     l.room_look = publish_room(
         &ROOM_LOOK,
         l.figures.map(|s| pool_room(s.local, pending_card, heaps.saturating_sub(taken))),
+    );
+    let commit = crate::commit_pressure::measured();
+    publish_room(
+        &PAUSE_ROOM_LOOK,
+        l.figures.map(|s| pause_room_of(s, pending_card, heaps.saturating_sub(taken), commit)),
     );
     l.sample_gen = sample_gen;
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -2356,6 +2404,40 @@ mod tests {
         assert_eq!(ceiling(pool, 500 * MB), 2500 * MB);
         assert_eq!(ceiling(pool + moved, 500 * MB - moved), 2500 * MB);
         assert_eq!(ceiling(pool - moved, 500 * MB + moved), 2500 * MB);
+    }
+
+    /// In the title's streaming pause a full card still has the spill for
+    /// room, less what it is past its target by, and only as far as the
+    /// memory shared with the card has it free.
+    #[test]
+    fn the_streaming_pause_has_a_spill_past_a_full_cards_target() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        const MB: u64 = 1 << 20;
+        let budget = 6764 * MB;
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        let at = |used, shared: [u64; 2], uma| {
+            Snapshot::from_video_memory([budget, used, shared[0], shared[1]], 0, Some(uma))
+        };
+        let shared = [16000 * MB, 1000 * MB];
+        let room = |used, free| pause_room_of(at(used, shared, false), 0, free, Some(Normal));
+        assert_eq!(room(target, 0), PAUSE_SPILL);
+        assert_eq!(room(target - 100 * MB, 0), 100 * MB + PAUSE_SPILL);
+        assert_eq!(room(target, 400 * MB), 400 * MB + PAUSE_SPILL);
+        // What the card is past its target by is taken from it, to nothing.
+        assert_eq!(room(target + 200 * MB, 0), PAUSE_SPILL - 200 * MB);
+        assert_eq!(room(target + PAUSE_SPILL + MB, 0), 0);
+        // The shared memory's last 5% is not for it.
+        assert_eq!(pause_room_of(at(target, [16000 * MB, 15100 * MB], false), 0, 0, Some(Normal)), 100 * MB);
+        assert_eq!(pause_room_of(at(target, [16000 * MB, 15900 * MB], false), 0, 0, Some(Normal)), 0);
+        // Nor is there any on UMA, with no figures of it, or with commit
+        // nearly out; a tight commit still has it.
+        assert_eq!(pause_room_of(at(target, shared, true), 0, 0, Some(Normal)), 0);
+        assert_eq!(pause_room_of(at(target, [0, 0], false), 0, 0, Some(Normal)), 0);
+        assert_eq!(pause_room_of(at(target, shared, false), 0, 0, Some(Critical)), 0);
+        assert_eq!(pause_room_of(at(target, shared, false), 0, 0, Some(Tight)), PAUSE_SPILL);
+        // A commit nobody reads is not one that is fine: only the card's own room.
+        assert_eq!(pause_room_of(at(target, shared, false), 0, 0, None), 0);
+        assert_eq!(pause_room_of(at(target - 100 * MB, shared, false), 0, 0, None), 100 * MB);
     }
 
     /// Figures that are not there, or with no budget, are no full card.
