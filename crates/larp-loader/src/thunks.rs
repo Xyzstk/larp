@@ -12,7 +12,7 @@
 //! returns straight to the caller. Bring-up then shows exactly which API to
 //! implement next, rather than failing at load time.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -40,15 +40,26 @@ pub struct ImportSite {
     pub dll: String,
     pub symbol: String,
     pub policy: UnimplementedPolicy,
-    pub calls: AtomicU64,
+    pub warned: AtomicBool,
+}
+
+impl ImportSite {
+    /// Returns true only for the caller that owns the one-time warning.
+    fn should_warn(&self) -> bool {
+        if self.warned.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.warned
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
 }
 
 extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
-    let previous = site.calls.fetch_add(1, Ordering::Relaxed);
     match site.policy {
         UnimplementedPolicy::ReturnZero => {
-            if previous == 0 {
-                tracing::warn!(dll = %site.dll, symbol = %site.symbol, "unimplemented import: called, returning 0");
+            if site.should_warn() {
+                tracing::warn!(dll = %site.dll, symbol = %site.symbol, "unimplemented import: called, returning 0 (said once)");
             }
             0
         }
@@ -146,7 +157,8 @@ impl ThunkBlock {
             );
         }
         // SAFETY: flushing our own process's instruction cache for our own block.
-        let flushed = unsafe { FlushInstructionCache(GetCurrentProcess(), self.base as _, self.len) };
+        let flushed =
+            unsafe { FlushInstructionCache(GetCurrentProcess(), self.base as _, self.len) };
         check_instruction_cache_flush(flushed)?;
         Ok(())
     }
@@ -154,11 +166,140 @@ impl ThunkBlock {
 
 #[cfg(test)]
 mod tests {
-    use super::check_instruction_cache_flush;
+    use super::{ImportSite, UnimplementedPolicy, check_instruction_cache_flush};
+    use std::hint::black_box;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+
+    fn measure_parallel_old(counter: &AtomicU64, calls_per_thread: usize) -> f64 {
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..calls_per_thread {
+                            black_box(counter.fetch_add(1, Ordering::Relaxed));
+                        }
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().expect("benchmark worker panicked");
+            }
+        });
+        start.elapsed().as_secs_f64() * 1e9 / (calls_per_thread * 4) as f64
+    }
+
+    fn measure_parallel_new(site: &ImportSite, calls_per_thread: usize) -> f64 {
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..calls_per_thread {
+                            black_box(site.should_warn());
+                        }
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().expect("benchmark worker panicked");
+            }
+        });
+        start.elapsed().as_secs_f64() * 1e9 / (calls_per_thread * 4) as f64
+    }
 
     #[test]
     fn import_stub_seal_reports_instruction_cache_flush_failure() {
         assert!(check_instruction_cache_flush(0).is_err());
         assert!(check_instruction_cache_flush(1).is_ok());
+    }
+
+    #[test]
+    fn return_zero_warning_is_claimed_once_under_contention() {
+        let site = ImportSite {
+            dll: "missing.dll".to_owned(),
+            symbol: "missing".to_owned(),
+            policy: UnimplementedPolicy::ReturnZero,
+            warned: AtomicBool::new(false),
+        };
+        let winners = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| (0..256).filter(|_| site.should_warn()).count()))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("warning worker panicked"))
+                .sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert!(!site.should_warn());
+    }
+
+    /// Run with cargo test -p larp-loader --release --lib return_zero_warning_cost -- --ignored --nocapture.
+    #[test]
+    #[ignore = "CPU microbenchmark; run on an idle machine"]
+    fn return_zero_warning_cost() {
+        const CALLS: usize = 1_000_000;
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 7;
+        let counter = AtomicU64::new(0);
+        let site = ImportSite {
+            dll: "bench.dll".to_owned(),
+            symbol: "missing".to_owned(),
+            policy: UnimplementedPolicy::ReturnZero,
+            warned: AtomicBool::new(true),
+        };
+        let site = black_box(&site);
+        let mut old_single = Vec::with_capacity(ROUNDS);
+        let mut new_single = Vec::with_capacity(ROUNDS);
+        let mut old_parallel = Vec::with_capacity(ROUNDS);
+        let mut new_parallel = Vec::with_capacity(ROUNDS);
+        for round in 0..ROUNDS {
+            if round % 2 == 0 {
+                let start = Instant::now();
+                for _ in 0..CALLS {
+                    black_box(counter.fetch_add(1, Ordering::Relaxed));
+                }
+                old_single.push(start.elapsed().as_secs_f64() * 1e9 / CALLS as f64);
+
+                let start = Instant::now();
+                for _ in 0..CALLS {
+                    black_box(site.should_warn());
+                }
+                new_single.push(start.elapsed().as_secs_f64() * 1e9 / CALLS as f64);
+
+                old_parallel.push(measure_parallel_old(&counter, CALLS / THREADS));
+                new_parallel.push(measure_parallel_new(site, CALLS / THREADS));
+            } else {
+                let start = Instant::now();
+                for _ in 0..CALLS {
+                    black_box(site.should_warn());
+                }
+                new_single.push(start.elapsed().as_secs_f64() * 1e9 / CALLS as f64);
+
+                let start = Instant::now();
+                for _ in 0..CALLS {
+                    black_box(counter.fetch_add(1, Ordering::Relaxed));
+                }
+                old_single.push(start.elapsed().as_secs_f64() * 1e9 / CALLS as f64);
+
+                new_parallel.push(measure_parallel_new(site, CALLS / THREADS));
+                old_parallel.push(measure_parallel_old(&counter, CALLS / THREADS));
+            }
+        }
+        old_single.sort_by(f64::total_cmp);
+        new_single.sort_by(f64::total_cmp);
+        old_parallel.sort_by(f64::total_cmp);
+        new_parallel.sort_by(f64::total_cmp);
+        let old_single = old_single[ROUNDS / 2];
+        let new_single = new_single[ROUNDS / 2];
+        let old_parallel = old_parallel[ROUNDS / 2];
+        let new_parallel = new_parallel[ROUNDS / 2];
+        println!(
+            "single-thread: fetch_add {old_single:.2} ns/call, load {new_single:.2} ns/call ({:.2}x); 4-thread: fetch_add {old_parallel:.2} ns/call, load {new_parallel:.2} ns/call ({:.2}x)",
+            old_single / new_single,
+            old_parallel / new_parallel,
+        );
     }
 }

@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
 use larp_pe::{ImageInfo, ImportSymbol};
@@ -466,7 +466,7 @@ impl LoadedImage {
                     dll: dll.to_owned(),
                     symbol: symbol.to_string(),
                     policy,
-                    calls: AtomicU64::new(0),
+                    warned: AtomicBool::new(false),
                 }));
                 slots.push((slot, block.emit(site)?));
                 report.missing.push(MissingImport {
