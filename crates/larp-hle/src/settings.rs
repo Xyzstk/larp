@@ -2223,7 +2223,17 @@ mod tests {
                 if attempts <= failures {
                     return Err(std::io::Error::from_raw_os_error(code));
                 }
-                std::fs::rename(temp, destination)
+                // A scanner can hold the real file for a moment. That is waited out here,
+                // as only the refusals made above are counted.
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    match std::fs::rename(temp, destination) {
+                        Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) && std::time::Instant::now() < until => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        done => return done,
+                    }
+                }
             });
             assert_eq!(attempts, expected);
             assert!(!staged.unwrap().exists());
