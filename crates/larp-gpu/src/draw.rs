@@ -6350,7 +6350,7 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            p.first_bind.run(|| unsafe { l.SetPipelineState(&p.pso) });
             self.host_pipeline = p.pso.as_raw() as usize;
             if p.mesh {
                 list.mesh_bound();

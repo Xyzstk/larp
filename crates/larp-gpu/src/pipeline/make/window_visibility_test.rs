@@ -152,6 +152,7 @@ fn window_visibility_dispatch_records_its_wait() {
         plan,
     }];
     let made = HostPipeline {
+        first_bind: Default::default(),
         compute: true,
         group_base: None,
         mesh: false,

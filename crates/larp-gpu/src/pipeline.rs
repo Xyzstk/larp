@@ -1950,6 +1950,7 @@ pub(crate) fn test_ready_pipeline(
         plan,
     };
     let host_pipeline = host::HostPipeline {
+        first_bind: Default::default(),
         compute,
         group_base: None,
         mesh: false,

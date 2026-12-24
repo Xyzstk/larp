@@ -971,6 +971,38 @@ fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
     if quad { s.quad_translated() } else { s.translated() }
 }
 
+/// Keeps the first bind of a host pipeline from running on two threads at once.
+///
+/// The title records on several threads, so two of them can be the first to
+/// bind the same new pipeline together. Direct3D allows that. On NVIDIA cards
+/// the driver has been seen to read through a null pointer with two threads at
+/// the same instruction and the same driver object: it seems to finish a
+/// pipeline at its first bind without a guard. The first bind here holds a lock
+/// that others of the same pipeline wait for; a later one costs one load.
+#[derive(Default)]
+pub(crate) struct FirstBind {
+    done: std::sync::atomic::AtomicBool,
+    first: std::sync::Mutex<()>,
+    /// Binds that found no first bind finished and went on to the lock.
+    #[cfg(test)]
+    arrived: std::sync::atomic::AtomicU32,
+}
+
+impl FirstBind {
+    pub(crate) fn run(&self, bind: impl FnOnce()) {
+        use std::sync::atomic::Ordering;
+        // Acquire: what the finished first bind did happens before this one.
+        if self.done.load(Ordering::Acquire) {
+            return bind();
+        }
+        #[cfg(test)]
+        self.arrived.fetch_add(1, Ordering::Relaxed);
+        let _first = self.first.lock().unwrap_or_else(|e| e.into_inner());
+        bind();
+        self.done.store(true, Ordering::Release);
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -1008,6 +1040,7 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    pub(crate) first_bind: FirstBind,
 }
 
 /// Group-base binding of a compute stage whose user data are the root constants at
@@ -1488,6 +1521,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let group_base = bound.first().and_then(|stage| group_base_in(stage.user_data, &stage.translated().host));
             return Ok(HostPipeline {
+                first_bind: FirstBind::default(),
                 compute: true,
                 group_base,
                 mesh: false,
@@ -1566,6 +1600,7 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Ok(HostPipeline {
+                first_bind: FirstBind::default(),
                 compute: false,
                 group_base: None,
                 mesh: true,
@@ -1730,6 +1765,7 @@ impl HostPipeline {
             "host pipeline: graphics state"
         );
         Ok(HostPipeline {
+            first_bind: FirstBind::default(),
             compute: false,
             group_base: None,
             mesh: false,
@@ -2403,6 +2439,63 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
     // takes the one kept first.
     let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
     Ok(kept.0.clone())
+}
+
+#[cfg(test)]
+mod first_bind_tests {
+    use super::FirstBind;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    /// The first bind is held open until four others have passed the check for
+    /// a finished one, so each of them has to wait. A bind that does not wait
+    /// runs before the first is over, or without the lock.
+    #[test]
+    fn others_wait_for_the_first_bind_and_later_ones_do_not_wait() {
+        const OTHERS: u32 = 4;
+        const LONG: Duration = Duration::from_secs(30);
+        let (first, over) = (FirstBind::default(), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let (entered, inside) = channel();
+            let (leave, go) = channel::<()>();
+            let (first, over) = (&first, &over);
+            scope.spawn(move || {
+                first.run(|| {
+                    entered.send(()).unwrap();
+                    go.recv().unwrap();
+                    over.store(true, Ordering::Release);
+                });
+            });
+            inside.recv_timeout(LONG).unwrap();
+            let (bound, binds) = channel();
+            for _ in 0..OTHERS {
+                let bound = bound.clone();
+                scope.spawn(move || {
+                    first.run(|| {
+                        let locked = first.first.try_lock().is_err();
+                        bound.send((over.load(Ordering::Acquire), locked)).unwrap();
+                    });
+                });
+            }
+            // These bounds only end a broken run; nothing is concluded from time.
+            let since = Instant::now();
+            while first.arrived.load(Ordering::Relaxed) != 1 + OTHERS {
+                assert!(binds.try_recv().is_err(), "a bind ran before the first was over");
+                assert!(since.elapsed() < LONG, "the others never came to the lock");
+                std::thread::yield_now();
+            }
+            leave.send(()).unwrap();
+            for _ in 0..OTHERS {
+                assert_eq!(binds.recv_timeout(LONG), Ok((true, true)), "(first bind over, lock held)");
+            }
+        });
+        // Afterwards one bind may run inside another's time.
+        let mut nested = false;
+        first.run(|| first.run(|| nested = true));
+        assert!(nested);
+        assert_eq!(first.arrived.load(Ordering::Relaxed), 1 + 4, "a later bind took the lock");
+    }
 }
 
 #[cfg(test)]
