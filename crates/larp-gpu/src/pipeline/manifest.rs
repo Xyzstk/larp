@@ -279,6 +279,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Opt-in barrier scope compiler (`barrier_compiler`, `barriers`, `draw`, `host`, `rt`):
     // runtime synchronization only, never alters shader translation or PSO descriptions.
     "LARP_BARRIER_COMPILER",
+    // Opt-in direct-list compute buffer copy (`direct_stream_ops`, `list`, `barriers`):
+    // runtime copy dispatch only, never alters shader translation or PSO descriptions.
+    "LARP_COMPUTE_COPY_DIRECT",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
@@ -2018,6 +2021,8 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_SCOPED_RT_BARRIERS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_BARRIER_COMPILER"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_COMPUTE_COPY_DIRECT"));
+        assert!(!affects_blobs(OsStr::new("LARP_COMPUTE_COPY_DIRECT")));
         assert!(!affects_blobs(OsStr::new("LARP_DEFER_LISTS")));
         for knob in ["LARP_THIN_THREADS", "LARP_THIN_CAP_16T", "LARP_SHADOW_HYBRID_WORKERS"] {
             assert!(RUNTIME_ONLY.contains(&knob));

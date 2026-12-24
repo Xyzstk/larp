@@ -1569,6 +1569,7 @@ fn rt_post_global(is_compute_list: bool) -> Global {
 #[derive(Default)]
 pub(crate) struct Pending {
     pub(crate) compiler: bool,
+    pub(crate) compute_copy: bool,
     enabled: bool,
     active: std::sync::atomic::AtomicBool,
     batch: std::sync::Mutex<RtBatch>,
@@ -1614,7 +1615,7 @@ impl CopySide {
         Some(Self { ranges: Some(ranges), ..Self::whole(resource) })
     }
 
-    fn meets(&self, other: &Self) -> bool {
+    pub(crate) fn meets(&self, other: &Self) -> bool {
         self.resource == other.resource || self.ranges.zip(other.ranges).is_some_and(|(a, b)| {
             crate::rt::ranges_overlap(a[0], b[0]) || crate::rt::ranges_overlap(a[1], b[1])
         })
@@ -1636,8 +1637,10 @@ impl Pending {
         static COPIES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let rt = *ENABLED.get_or_init(|| larp_core::switch::on("LARP_D3D12_DEFERRED_RT_BARRIERS"));
         let copies = *COPIES.get_or_init(|| larp_core::switch::on("LARP_BATCH_COPY_BARRIERS"));
+        static COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         Self {
             compiler: crate::barrier_compiler::enabled(),
+            compute_copy: *COMPUTE.get_or_init(|| larp_core::switch::on("LARP_COMPUTE_COPY_DIRECT")),
             ..Self::with_copies(rt, copies)
         }
     }
@@ -2369,6 +2372,41 @@ fn copy_scopes(wait: Wait, same: bool) -> Option<(Global, Option<Global>)> {
         _ => return None,
     }
     Some((src, (!same).then_some(dst)))
+}
+
+fn compute_scopes() -> [Global; 2] {
+    [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS].map(|access| Global {
+        sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_COMMON, access],
+    })
+}
+
+/// Whether both buffers satisfy the non-aliased default-heap and resource-flag
+/// requirements for a direct compute copy.
+pub(crate) fn compute_allowed(src: &crate::shadow::Shadow, dst: &crate::shadow::Shadow) -> bool {
+    let [a, b] = compute_scopes();
+    copy_allows(src, a) && copy_allows(dst, b)
+}
+
+/// Compute copies are separate from pending COPY runs. Order both WAR and RAW.
+pub(crate) fn compute_edge(list: &HostList, src: &ID3D12Resource, dst: &ID3D12Resource, after: bool) {
+    if !after {
+        flush(list);
+        list.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
+        list.keep(src);
+        list.keep(dst);
+    }
+    let [a, b] = compute_scopes().map(|mut g| {
+        if after {
+            g.sync.reverse();
+            g.access.reverse();
+        }
+        g
+    });
+    list.noted_barrier();
+    record_with_buffers(&list.list7, &[], &[buffer_barrier(src, a), buffer_barrier(dst, b)], &[]);
+    #[cfg(feature = "diagnostics")]
+    other_barrier(list);
 }
 
 fn copy_allows(copy: &crate::shadow::Shadow, g: Global) -> bool {
@@ -7159,5 +7197,21 @@ mod tests {
     fn transition_runs_are_empty_without_transitions() {
         let mut seen = crate::host::FastSet::default();
         assert_eq!(transition_runs(&[], &mut seen).count(), 0);
+    }
+
+    #[test]
+    fn compute_copy_scopes_are_valid_buffer_barriers_and_default_off() {
+        assert!(!Pending::default().compute_copy);
+        assert!(!Pending::with_deferred(true).compute_copy);
+        let [before_src, before_dst] = compute_scopes();
+        assert_eq!(before_src, Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE] });
+        assert_eq!(before_dst, Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS] });
+        for g in [before_src, before_dst] {
+            assert!(buffer_access(g));
+            let mut after = g;
+            after.sync.reverse();
+            after.access.reverse();
+            assert!(buffer_access(after));
+        }
     }
 }

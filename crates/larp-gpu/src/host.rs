@@ -23893,6 +23893,11 @@ impl HostList {
         self.pass_state.store(true, Ordering::Relaxed);
     }
 
+    /// Internal passes replace the bound PSO and compute root signature.
+    pub(crate) fn internal_pass_bound(&self) {
+        self.pass_state.store(true, Ordering::Relaxed);
+    }
+
     /// Before a draw or dispatch sets anything on the list: whether the
     /// list holds the state of the pass that draws a depth plane's twin
     /// into the plane ([`HostList::twin_out`]), which the caller replaces

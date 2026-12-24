@@ -411,7 +411,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     Ok(Clamp { root, pso, single: None })
 }
 
-fn compile_pipeline(
+pub(crate) fn compile_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     source: &str,
@@ -423,7 +423,7 @@ fn compile_pipeline(
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
-            s!("clamp"),
+            s!("internal compute"),
             None,
             None,
             s!("main"),
@@ -443,7 +443,7 @@ fn compile_pipeline(
                     errors.GetBufferSize(),
                 )
             };
-            tracing::warn!("argument clamp: its shader did not compile: {}", String::from_utf8_lossy(text));
+            tracing::warn!("internal compute: shader did not compile: {}", String::from_utf8_lossy(text));
         }
         return Err(e);
     }

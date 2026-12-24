@@ -2336,7 +2336,7 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 
 // Only independent allocations can use resource identity as a storage
 // key. Different GPU addresses alone do not rule out a shared heap page.
-fn buffer_side(copy: &crate::shadow::Shadow, address: u64, len: u64) -> Option<crate::barriers::CopySide> {
+pub(crate) fn buffer_side(copy: &crate::shadow::Shadow, address: u64, len: u64) -> Option<crate::barriers::CopySide> {
     use windows::core::Interface;
     let base = copy.span().0;
     if copy.pieces_buffer() || crate::regions::pool_range_of(base as usize).is_some()
@@ -2426,6 +2426,11 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, memory the GPU owns"));
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
+    }
+    if list.pending_barriers.compute_copy && list.is_direct && !list.compute_list
+        && crate::direct_stream_ops::ComputeCopyEngine::record(list, host, (&from, src), (&to, dst), len)
+    {
+        return true;
     }
     let sides = if list.pending_barriers.batch_copies() && !std::sync::Arc::ptr_eq(&from, &to) {
         buffer_side(&from, src, len).zip(buffer_side(&to, dst, len))
