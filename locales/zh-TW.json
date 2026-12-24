@@ -408,6 +408,8 @@
         "look.start.graphics_preset.label": "效能預設",
         "look.start.haptics_gain.about": "DualSense USB PadHaptics 致動器的即時增益（dB）。預設 +8 dB。",
         "look.start.haptics_gain.label": "DualSense 觸覺增益",
+        "look.start.heat_haze.about": "炙熱地面以及遠處島嶼和樹木上方的空氣扭曲，依遊戲原樣繪製。關閉即移除，畫面其餘部分不變。需要重新啟動遊戲。",
+        "look.start.heat_haze.label": "熱浪扭曲",
         "look.start.invert_y.about": "向前移動滑鼠會向下看。",
         "look.start.invert_y.label": "反轉滑鼠 Y 軸",
         "look.start.lamp_contact_shadows.about": "燈光在草、碎石和物體底部投下的細小陰影，每幀隨機取樣。使用 DLSS 或 FSR 時會在地面上顯示為閃爍的顆粒。「自動」在使用 DLSS、FSR 和 DittoSR 時將其關閉，使用遊戲內建的放大器時保留。以遊戲啟動時所選的放大器為準。需要重新啟動遊戲。",

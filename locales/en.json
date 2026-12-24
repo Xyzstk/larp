@@ -406,6 +406,8 @@
         "look.start.graphics_preset.label": "Performance preset",
         "look.start.haptics_gain.about": "Live actuator gain (in dB) for USB DualSense PadHaptics. Default is +8 dB.",
         "look.start.haptics_gain.label": "DualSense haptics gain",
+        "look.start.heat_haze.about": "The air shimmering over hot ground and over far islands and trees, as the game draws it. Off leaves it out; the rest of the picture stays. Needs a restart of the game.",
+        "look.start.heat_haze.label": "Heat haze",
         "look.start.invert_y.about": "Moving the mouse forward looks down.",
         "look.start.invert_y.label": "Invert mouse Y axis",
         "look.start.lamp_contact_shadows.about": "The tiny shadows lamps cast at grass, pebbles and the feet of things, sampled at random every frame. With DLSS or FSR they show as flickering grain on the ground. Auto leaves them out with DLSS, FSR and DittoSR and keeps them with the title’s own upscaler. It goes by the upscaler chosen when the game starts. Needs a restart of the game.",

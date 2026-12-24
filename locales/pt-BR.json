@@ -405,6 +405,8 @@
         "look.start.graphics_preset.label": "Perfil de desempenho",
         "look.start.haptics_gain.about": "Ganho ao vivo (em dB) para a háptica USB PadHaptics do DualSense. Padrão +8 dB.",
         "look.start.haptics_gain.label": "Ganho háptico DualSense",
+        "look.start.heat_haze.about": "O tremor do ar sobre o chão quente e sobre ilhas e árvores distantes, como o jogo o desenha. Desligado o remove; o resto da imagem fica. Requer reiniciar o jogo.",
+        "look.start.heat_haze.label": "Distorção de calor",
         "look.start.invert_y.about": "Mover o mouse para frente olha para baixo.",
         "look.start.invert_y.label": "Inverter eixo Y do mouse",
         "look.start.lamp_contact_shadows.about": "As sombras minúsculas das lâmpadas na grama, nas pedrinhas e na base dos objetos, amostradas ao acaso a cada quadro. Com DLSS ou FSR aparecem como granulação tremulante no chão. Auto as remove com DLSS, FSR e DittoSR e as mantém com o upscaler do jogo. Vale o upscaler escolhido ao iniciar o jogo. Requer reiniciar o jogo.",

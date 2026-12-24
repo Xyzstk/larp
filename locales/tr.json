@@ -406,6 +406,8 @@
         "look.start.graphics_preset.label": "Performans profili",
         "look.start.haptics_gain.about": "USB DualSense PadHaptics aktüatörleri için canlı ses kazancı (dB). Varsayılan +8 dB’dir.",
         "look.start.haptics_gain.label": "DualSense haptics kazancı",
+        "look.start.heat_haze.about": "Sıcak zeminin ve uzak ada ile ağaçların üzerindeki hava titremesi, oyunun çizdiği gibi. Kapalı onu kaldırır; görüntünün geri kalanı aynı kalır. Oyunun yeniden başlatılması gerekir.",
+        "look.start.heat_haze.label": "Isı titremesi",
         "look.start.invert_y.about": "Fareyi ileri itmek aşağı bakar.",
         "look.start.invert_y.label": "Fare Y eksenini ters çevir",
         "look.start.lamp_contact_shadows.about": "Lambaların çimen, çakıl ve nesne diplerindeki küçük gölgeleri; her karede rastgele örneklenir. DLSS veya FSR ile yerde titreyen gren olarak görünür. Otomatik, bunları DLSS, FSR ve DittoSR ile kaldırır, oyunun kendi ölçekleyicisiyle korur. Oyun başlarken seçili olan ölçekleyici esas alınır. Oyunun yeniden başlatılması gerekir.",

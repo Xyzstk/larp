@@ -406,6 +406,8 @@
         "look.start.graphics_preset.label": "Preset prestazioni",
         "look.start.haptics_gain.about": "Guadagno degli attuatori in tempo reale (in dB) per il feedback aptico PadHaptics del DualSense via USB. Il valore predefinito è +8 dB.",
         "look.start.haptics_gain.label": "Guadagno del feedback aptico DualSense",
+        "look.start.heat_haze.about": "Il tremolio dell’aria sopra il terreno caldo e sopra isole e alberi lontani, come lo disegna il gioco. Disattivato lo toglie; il resto dell’immagine resta. Richiede il riavvio del gioco.",
+        "look.start.heat_haze.label": "Foschia da calore",
         "look.start.invert_y.about": "Muovendo il mouse in avanti si guarda in basso.",
         "look.start.invert_y.label": "Inverti l'asse Y del mouse",
         "look.start.lamp_contact_shadows.about": "Le minuscole ombre delle lampade su erba, sassolini e base degli oggetti, campionate a caso a ogni fotogramma. Con DLSS o FSR appaiono come grana tremolante sul terreno. Auto le toglie con DLSS, FSR e DittoSR e le mantiene con l’upscaler del gioco. Conta l’upscaler scelto all’avvio del gioco. Richiede il riavvio del gioco.",

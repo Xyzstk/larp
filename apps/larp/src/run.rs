@@ -1186,7 +1186,7 @@ pub(crate) fn menu_choices_from_settings(
     card: Option<u64>,
 ) -> (Option<u64>, Option<u64>) {
     let value = larp_hle::settings::menu_reader(settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 20] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "direct" => Some("direct"),
@@ -1235,6 +1235,7 @@ pub(crate) fn menu_choices_from_settings(
             "14" => Some("14"),
             _ => None,
         }),
+        ("heat_haze", "LARP_HEAT_HAZE", |v| (v == "0").then_some("0")),
         ("lamp_contact_shadows", LAMP_CONTACT_SHADOWS, |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),

@@ -407,6 +407,8 @@
         "look.start.graphics_preset.label": "Perfil de rendimiento",
         "look.start.haptics_gain.about": "Ganancia en vivo (en dB) para la háptica USB PadHaptics del DualSense. Por defecto +8 dB.",
         "look.start.haptics_gain.label": "Ganancia háptica DualSense",
+        "look.start.heat_haze.about": "El temblor del aire sobre el suelo caliente y sobre islas y árboles lejanos, tal como lo dibuja el juego. Desactivado lo quita; el resto de la imagen no cambia. Requiere reiniciar el juego.",
+        "look.start.heat_haze.label": "Calima",
         "look.start.invert_y.about": "Mover el ratón hacia delante mira hacia abajo.",
         "look.start.invert_y.label": "Invertir el eje Y del ratón",
         "look.start.lamp_contact_shadows.about": "Las sombras diminutas de las lámparas en la hierba, las piedras y la base de los objetos, muestreadas al azar en cada fotograma. Con DLSS o FSR se ven como grano parpadeante en el suelo. Auto las quita con DLSS, FSR y DittoSR y las deja con el escalador del juego. Se guía por el escalador elegido al iniciar el juego. Requiere reiniciar el juego.",

@@ -52,6 +52,16 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// The heat haze left out ([`heat_haze_left_out`]): its programs take their own "no haze" path.
+const HEAT_HAZE: &[Code] = include!("by_hash/heat_haze.rs");
+
+/// Whether `LARP_HEAT_HAZE` is an off word: the programs of [`HEAT_HAZE`], and no other, are
+/// translated without the haze.
+fn heat_haze_left_out() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| larp_core::switch::asked("LARP_HEAT_HAZE") == Some(false))
+}
+
 /// The lamps' contact shadows left out ([`lamp_contact_shadows_left_out`]): the branch past the
 /// march through the screen's depth of each `CS_GenerateShadowMasks*` program, taken always.
 const LAMP_CONTACT: &[Code] = include!("by_hash/lamp_contact.rs");
@@ -77,14 +87,16 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 
 /// [`code_rules`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
 fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
-    code_rules_with(len, fnv, lamp_contact_shadows_left_out())
+    code_rules_with(len, fnv, lamp_contact_shadows_left_out(), heat_haze_left_out())
 }
 
-/// [`code_rules_for_key`], with those of [`LAMP_CONTACT`] if `no_contact`.
-fn code_rules_with(len: usize, fnv: u64, no_contact: bool) -> impl Iterator<Item = &'static Code> {
+/// [`code_rules_for_key`], with those of [`LAMP_CONTACT`] if `no_contact` and those of
+/// [`HEAT_HAZE`] if `no_haze`.
+fn code_rules_with(len: usize, fnv: u64, no_contact: bool, no_haze: bool) -> impl Iterator<Item = &'static Code> {
     let wave32 = super::host_uses_wave32();
     CODE.iter()
         .chain(if no_contact { LAMP_CONTACT } else { &[] })
+        .chain(if no_haze { HEAT_HAZE } else { &[] })
         .filter(move |r| r.every_host || wave32)
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -109,11 +121,11 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Whether `code` matches any entry in [`CODE`] or [`LAMP_CONTACT`] (on either wave width,
-/// whether the switch is off or not).
+/// Whether `code` matches any entry in [`CODE`], [`LAMP_CONTACT`] or [`HEAT_HAZE`] (on either
+/// wave width, whether the switches are off or not).
 pub fn has_code_rule(code: Option<CodeKey>) -> bool {
     let Some((len, fnv)) = code else { return false };
-    CODE.iter().chain(LAMP_CONTACT).any(|r| r.len == len as usize && r.fnv == fnv)
+    CODE.iter().chain(LAMP_CONTACT).chain(HEAT_HAZE).any(|r| r.len == len as usize && r.fnv == fnv)
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -1653,6 +1665,53 @@ mod tests {
         crate::emit::lower::with_forced_wave32(check);
     }
 
+    /// The word that keeps every lane in the scattering writes what the title's own writes
+    /// there: the saved mask, EXEC and SCC, so nothing after it reads an older SCC.
+    #[test]
+    fn heat_haze_split_writes_what_the_titles_does() {
+        let written = |word: u32| {
+            let code: Vec<u8> = [word, 0xbf81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let program = crate::ir::build(&code, true, 16).expect("ir::build");
+            let inst = &program.blocks[0].insts[0];
+            (inst.name().to_owned(), inst.writes.iter().map(|w| w.0).collect::<Vec<_>>())
+        };
+        let (title, title_writes) = written(0xbeca_246a);
+        let (ours, our_writes) = written(0xbeca_257e);
+        assert_eq!((title.as_str(), ours.as_str()), ("s_and_saveexec_b64", "s_or_saveexec_b64"));
+        assert!(title_writes.contains(&crate::ir::Reg::Scc));
+        assert_eq!(our_writes, title_writes);
+        // The plain move this could be mistaken for leaves SCC as it was.
+        assert!(!written(0xbeca_047e).1.contains(&crate::ir::Reg::Scc));
+        assert!(HEAT_HAZE.iter().any(|r| r.words == [0xbeca_257e]));
+    }
+
+    /// The switch adds one rule of one word to each of its programs and nothing to any other:
+    /// a conditional branch made unconditional over the same distance, or the compute
+    /// programs' split into lanes with and without haze sending every lane the first way.
+    #[test]
+    fn heat_haze_rules_only_take_the_programs_own_path() {
+        assert_eq!(HEAT_HAZE.len(), 6);
+        for (n, rule) in HEAT_HAZE.iter().enumerate() {
+            assert!(rule.every_host && rule.to == rule.from + 4 && rule.to < rule.len);
+            let &[word] = rule.words else { panic!("one word") };
+            assert!(
+                word >> 16 == 0xbf82 || word == 0xbeca_257e || word == S_NOP,
+                "{word:#010x}: s_branch, s_or_saveexec_b64 s[74:75], exec or s_nop"
+            );
+            assert!(HEAT_HAZE[..n].iter().all(|r| r.fnv != rule.fnv));
+            assert!(CODE.iter().all(|r| (r.len, r.fnv) != (rule.len, rule.fnv)));
+            assert!(has_code_rule(Some((rule.len as u32, rule.fnv))));
+            assert_eq!(code_rules_with(rule.len, rule.fnv, false, false).count(), 0);
+            assert_eq!(code_rules_with(rule.len, rule.fnv, false, true).count(), 1);
+        }
+        for rule in CODE {
+            assert_eq!(
+                code_rules_with(rule.len, rule.fnv, false, true).count(),
+                code_rules_with(rule.len, rule.fnv, false, false).count()
+            );
+        }
+    }
+
     /// The switch adds one rule to each of its programs, a branch made one that is always taken
     /// over the same distance, and nothing to any other.
     #[test]
@@ -1667,14 +1726,27 @@ mod tests {
             assert!(LAMP_CONTACT[..n].iter().all(|r| r.fnv != rule.fnv));
             assert!(CODE.iter().all(|r| (r.len, r.fnv) != (rule.len, rule.fnv)));
             assert!(has_code_rule(Some((rule.len as u32, rule.fnv))));
-            assert_eq!(code_rules_with(rule.len, rule.fnv, false).count(), 0);
-            assert_eq!(code_rules_with(rule.len, rule.fnv, true).count(), 1);
+            assert_eq!(code_rules_with(rule.len, rule.fnv, false, false).count(), 0);
+            assert_eq!(code_rules_with(rule.len, rule.fnv, true, false).count(), 1);
         }
         for rule in CODE {
             assert_eq!(
-                code_rules_with(rule.len, rule.fnv, true).count(),
-                code_rules_with(rule.len, rule.fnv, false).count()
+                code_rules_with(rule.len, rule.fnv, true, false).count(),
+                code_rules_with(rule.len, rule.fnv, false, false).count()
             );
+        }
+    }
+
+    /// The two switches are independent: each adds only its own rules, whatever the other says.
+    #[test]
+    fn lamp_contact_and_heat_haze_rules_do_not_touch_each_other() {
+        for (n, table) in [LAMP_CONTACT, HEAT_HAZE].into_iter().enumerate() {
+            for rule in table {
+                let count = |contact, haze| code_rules_with(rule.len, rule.fnv, contact, haze).count();
+                let own = [count(true, false), count(false, true)];
+                assert_eq!((own[n], own[1 - n]), (1, 0));
+                assert_eq!((count(false, false), count(true, true)), (0, 1));
+            }
         }
     }
 

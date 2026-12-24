@@ -409,6 +409,8 @@
         "look.start.graphics_preset.label": "Préréglage de performances",
         "look.start.haptics_gain.about": "Gain en direct (en dB) pour l’haptique USB PadHaptics de la DualSense. Par défaut +8 dB.",
         "look.start.haptics_gain.label": "Gain haptique DualSense",
+        "look.start.heat_haze.about": "Le scintillement de l’air au-dessus du sol chaud et des îles et arbres lointains, tel que le jeu le dessine. Désactivé le retire ; le reste de l’image ne change pas. Nécessite un redémarrage du jeu.",
+        "look.start.heat_haze.label": "Brume de chaleur",
         "look.start.invert_y.about": "Pousser la souris vers l’avant regarde vers le bas.",
         "look.start.invert_y.label": "Inverser l’axe Y de la souris",
         "look.start.lamp_contact_shadows.about": "Les minuscules ombres des lampes au pied de l’herbe, des cailloux et des objets, échantillonnées au hasard à chaque image. Avec DLSS ou FSR, elles forment un grain scintillant au sol. Auto les retire avec DLSS, FSR et DittoSR et les garde avec l’upscaler du jeu. Le choix suit l’upscaler sélectionné au démarrage du jeu. Nécessite un redémarrage du jeu.",

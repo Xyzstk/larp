@@ -409,6 +409,8 @@
         "look.start.graphics_preset.label": "Leistungsprofil",
         "look.start.haptics_gain.about": "Sofortige Verstärkung (in dB) für USB-DualSense-PadHaptics. Standard ist +8 dB.",
         "look.start.haptics_gain.label": "DualSense-Haptik-Pegel",
+        "look.start.heat_haze.about": "Das Flimmern der Luft über heißem Boden und über fernen Inseln und Bäumen, wie das Spiel es zeichnet. Aus lässt es weg; der Rest des Bildes bleibt. Erfordert einen Neustart des Spiels.",
+        "look.start.heat_haze.label": "Hitzeflimmern",
         "look.start.invert_y.about": "Maus nach vorn bewegen blickt nach unten.",
         "look.start.invert_y.label": "Maus-Y-Achse umkehren",
         "look.start.lamp_contact_shadows.about": "Winzige Lampenschatten an Gras, Kieseln und den Füßen von Dingen, jedes Bild zufällig abgetastet. Mit DLSS oder FSR erscheinen sie als flackerndes Korn am Boden. Auto lässt sie mit DLSS, FSR und DittoSR weg und behält sie mit dem eigenen Upscaler des Spiels. Maßgeblich ist der beim Spielstart gewählte Upscaler. Erfordert einen Neustart des Spiels.",

@@ -405,6 +405,8 @@
         "look.start.graphics_preset.label": "Profil wydajności",
         "look.start.haptics_gain.about": "Wzmocnienie na żywo (w dB) dla haptyki USB PadHaptics w DualSense. Domyślnie +8 dB.",
         "look.start.haptics_gain.label": "Wzmocnienie haptyki DualSense",
+        "look.start.heat_haze.about": "Falowanie powietrza nad gorącym podłożem oraz nad dalekimi wyspami i drzewami, tak jak rysuje je gra. Wyłączenie je usuwa, reszta obrazu zostaje. Wymaga ponownego uruchomienia gry.",
+        "look.start.heat_haze.label": "Drganie gorącego powietrza",
         "look.start.invert_y.about": "Ruch myszy do przodu kieruje widok w dół.",
         "look.start.invert_y.label": "Odwróć oś Y myszy",
         "look.start.lamp_contact_shadows.about": "Drobne cienie lamp przy trawie, kamykach i podstawach przedmiotów, losowane co klatkę. Przy DLSS i FSR widać je jako migoczące ziarno na ziemi. Auto wyłącza je przy DLSS, FSR i DittoSR, a zostawia przy skalerze gry. Liczy się skaler wybrany przy uruchomieniu gry. Wymaga ponownego uruchomienia gry.",
