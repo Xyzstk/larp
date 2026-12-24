@@ -172,6 +172,29 @@ fn hook_return_lost_text(hook: &str, thread: Option<&str>) -> String {
     )
 }
 
+/// Wine gives each thread that uses the keyboard or a window an X connection
+/// and closes it when the thread ends. In libXi up to 1.8.4, closing the
+/// last one frees a record that another thread may just be using
+/// (libXi issue 20). That thread can then crash inside Xlib with its global
+/// lock held, and the test run stops for good. Tests run on short threads,
+/// so the main thread, which outlives them all, opens a connection first.
+#[cfg(all(test, windows))]
+mod keep_x_connection_for_tests {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW};
+
+    extern "C" fn open() {
+        // SAFETY: plain layout query. On Wine it opens this thread's connection.
+        unsafe { MapVirtualKeyW(0x41, MAPVK_VK_TO_VSC_EX) };
+    }
+
+    /// Run by the C runtime on the main thread before `main`.
+    // SAFETY: the C runtime calls each entry of this section as a function
+    // with this signature.
+    #[used]
+    #[unsafe(link_section = ".CRT$XCU")]
+    static OPEN: extern "C" fn() = open;
+}
+
 #[cfg(test)]
 mod hook_return_lost_tests {
     #[test]
