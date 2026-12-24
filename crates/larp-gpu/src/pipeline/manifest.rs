@@ -525,6 +525,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Background upload heap/arena pre-creation and single-maker coalescing
     // (`ahead`): changes when upload memory is created, never pipeline descriptions.
     "LARP_UPLOAD_AHEAD",
+    // The title's cache write-back loop left out while its graphics heap is
+    // fed (`apps/larp` `heap_events`): CPU code only.
+    "LARP_SKIP_WRITEBACK",
     // Whether ray tracing keeps the device's structure sizes by their inputs (`rt`
     // `host_sizes`): the same sizes either way, asked of the device once or at every ask; no
     // pipeline's description or translation follows from it, so an A/B keeps the manifest.
