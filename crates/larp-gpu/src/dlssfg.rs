@@ -3627,7 +3627,10 @@ impl Presenting {
             }
             display
         });
-        if let Some(panel) = panel {
+        if let Some(mut panel) = panel {
+            if ran {
+                crate::overlay::sent(&mut panel);
+            }
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
@@ -3769,7 +3772,10 @@ impl Presenting {
                     list.ResourceBarrier(&[transition(&ui_tex, ui_state, PROXY_UI_REST)]);
                     display.map(crate::reflex::FrameWork::Finish)
                 });
-                if let Some(panel) = panel {
+                if let Some(mut panel) = panel {
+                    if ran {
+                        crate::overlay::sent(&mut panel);
+                    }
                     self.presenting.retire(Box::new(panel));
                 }
                 ran.then_some(drew_ui)

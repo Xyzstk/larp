@@ -1075,6 +1075,38 @@ fn reserve_committed_card_with<'a, W: PlacedWord>(
     None
 }
 
+/// [`reserve_committed_card`] for what an optional feature can do without: only
+/// under the target ([`headroom`]), never by moving other memory out. `None`:
+/// no room, with everything reserved or made since the last look counted.
+pub(crate) fn reserve_card_under_target(size: u64) -> Option<crate::admission::Reservation<'static>> {
+    let bytes = crate::admission::committed_buffer_bytes(size)?;
+    reserve_card_under_target_with(crate::admission::tracker(), &PLACED_SINCE, figures_with_looks, bytes)
+}
+
+fn reserve_card_under_target_with<'a, W: PlacedWord>(
+    tracker: &'a crate::admission::Tracker,
+    placed: &W,
+    mut snapshot: impl FnMut() -> (Option<Snapshot>, u64, u64),
+    bytes: u64,
+) -> Option<crate::admission::Reservation<'a>> {
+    for _ in 0..8 {
+        let (figures, expected_look, expected_sample_gen) = snapshot();
+        let Some(placed_bytes) = current_placed_bytes(placed, expected_look) else {
+            continue;
+        };
+        // (A budget of 0 is no figure, as in `headroom`.)
+        let fits = |s: Snapshot, used: u64, _: u64, bytes: u64| {
+            s.local.budget == 0 || used.checked_add(bytes).is_some_and(|total| total <= s.local.target())
+        };
+        match tracker.try_reserve_card_with(expected_sample_gen, figures, placed_bytes, bytes, fits) {
+            crate::admission::ReserveAttempt::Reserved(res) => return Some(res),
+            crate::admission::ReserveAttempt::OverBudget => return None,
+            crate::admission::ReserveAttempt::StaleLook => {}
+        }
+    }
+    None
+}
+
 /// Reserves both the committed pre-driver footprint (`admission::Tracker`) and
 /// the combined cold copy cap (`COPY_BYTES`) for a cold placeable copy of
 /// `size` bytes, respecting pressure and pending non-local spill headroom.
@@ -3492,6 +3524,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two panels of 24 MiB want a buffer on the card while one look says that
+    /// 32 MiB are free.
+    #[test]
+    fn two_optional_buffers_under_one_look_do_not_share_the_same_room() {
+        let tracker = crate::admission::Tracker::new();
+        let placed = AtomicU64::new(0);
+        let used = target(10 * GB) - 32 * MB;
+        let generation = tracker.begin_sample().finish(true);
+        let look = reset_placed_word(&placed);
+        let s = local_sample(10 * GB, used);
+        let reserve = |bytes| reserve_card_under_target_with(&tracker, &placed, || (Some(s), look, generation), bytes);
+
+        assert!(reserve(33 * MB).is_none(), "one alone past the target");
+        let first = reserve(24 * MB).expect("24 of 32 MiB");
+        assert!(reserve(24 * MB).is_none(), "while the first is being made");
+        first.commit();
+        assert!(reserve(24 * MB).is_none(), "made, and not in the look yet");
+        assert_eq!(tracker.pending_pair().0, 24 * MB, "a refusal keeps nothing");
+        assert!(reserve(8 * MB).is_some(), "the rest is still free");
+
+        // Seen by the next look, it counts once.
+        let generation = tracker.begin_sample().finish(true);
+        let look = reset_placed_word(&placed);
+        let s = local_sample(10 * GB, used + 24 * MB);
+        let reserve = |bytes| reserve_card_under_target_with(&tracker, &placed, || (Some(s), look, generation), bytes);
+        assert!(reserve(24 * MB).is_none());
+        assert!(reserve(8 * MB).is_some());
+        // Without figures nothing says that the card is full.
+        assert!(reserve_card_under_target_with(&tracker, &placed, || (None, look, generation), 24 * MB).is_some());
     }
 
     #[test]

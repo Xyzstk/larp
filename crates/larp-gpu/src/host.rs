@@ -34243,7 +34243,8 @@ impl Host {
             let computed = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
-            if let Some(panel) = overlay {
+            if let Some(mut panel) = overlay {
+                crate::overlay::sent(&mut panel);
                 // Until the list that copies from it has run.
                 retire(panel);
             }

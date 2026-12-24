@@ -378,6 +378,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // Where the layer's own panels are read from (`overlay::card`).
+    "LARP_OVERLAY_CARD_COPY",
     // Shader dump output only; the saved containers are not inputs to a pipeline.
     "LARP_SHADER_SAVE",
     // Where some render targets' memory comes from (#3285, `placedrt`): a

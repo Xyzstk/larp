@@ -14,6 +14,7 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod card;
 mod font;
 pub mod perf;
 mod painted;
@@ -168,6 +169,10 @@ impl Slot {
     const fn empty() -> Self {
         Self { epoch: AtomicU64::new(0), panel: Mutex::new(None) }
     }
+
+    fn hidden(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == 0
+    }
 }
 
 #[derive(Clone)]
@@ -230,6 +235,9 @@ fn take_away(place: Place) {
     SHOWN.store(SLOTS.iter().any(|s| s.epoch.load(Ordering::Acquire) != 0), Ordering::Release);
     drop(changing);
     drop(old);
+    if card::wanted() {
+        copy::let_go(place);
+    }
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -872,12 +880,12 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{record, sent};
 pub use copy::{request_stop, shutdown};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
-/// one triangle whose pixel shader reads the picture from an upload
-/// buffer (after Darner's see-through pass, host/overlay.rs).
+/// one triangle whose pixel shader reads the picture from an upload buffer
+/// or its copy on the card (after Darner's see-through pass, host/overlay.rs).
 mod blend {
     use std::sync::{Mutex, OnceLock};
 
@@ -1143,6 +1151,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
+    use super::card::{CardCopy, Read};
     use super::{
         Content, Look, PLACES, Panel, Picture, Place, SLOTS, Slot, Texel, encode, raster, raster_shaded, scale, size, squeeze,
         squeeze_of, use_system_font,
@@ -2139,6 +2148,8 @@ mod copy {
         resource: ID3D12Resource,
         data: *mut u8,
         capacity: u64,
+        /// The picture's copy on the card, if one is made ([`super::card`]).
+        card: CardCopy,
     }
     // SAFETY: D3D12 resources and persistent upload mappings are free-threaded;
     // only the presenter owning the pool writes, when `strong_count == 1`.
@@ -2147,8 +2158,46 @@ mod copy {
 
     /// Token returned to callers (`host.rs`, `dlssfg.rs`) so their retire
     /// queues keep the upload buffer alive until the GPU finishes reading it.
-    #[allow(dead_code)]
-    pub(crate) struct Held(Arc<UploadSlot>);
+    pub(crate) struct Held {
+        slot: Arc<UploadSlot>,
+        /// The list copies the picture to the card.
+        fills: bool,
+        /// The list went to a queue ([`sent`]).
+        sent: bool,
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            // Before the slot's reference goes: whoever takes the slot for
+            // another picture sees the copy settled.
+            if self.fills {
+                self.slot.card.filled(self.sent);
+            }
+        }
+    }
+
+    /// The list `panels` were recorded into went to its queue. The caller lets
+    /// go of them only behind that list's fence; panels let go without this
+    /// count as never drawn.
+    pub(crate) fn sent(panels: &mut [Held]) {
+        for held in panels {
+            held.sent = true;
+        }
+    }
+
+    /// `place` was hidden: its buffers go once no list reads them. A presenter
+    /// that has them out lets them go itself ([`Restore`]).
+    pub(super) fn let_go(place: Place) {
+        let old = {
+            let mut guard = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *guard {
+                // Shown again already: they are the new panel's.
+                Cache::Available(drawn) if SLOTS[place as usize].hidden() => drawn.take(),
+                _ => None,
+            }
+        };
+        drop(old);
+    }
 
     /// Immutable upload state needed by [`record_drawn`] / [`blended`].
     /// Kept in [`Cache::Busy`] while one presenter owns [`Drawn`] so a concurrent
@@ -2276,11 +2325,14 @@ mod copy {
             if self.pool.len() > 4 {
                 self.pool.truncate(4);
             }
-            if let Some(slot) = reused {
+            if let Some(mut slot) = reused
+                && let Some(own) = Arc::get_mut(&mut slot)
+            {
+                own.card.rewritten();
                 return Some(slot);
             }
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, need)?;
-            Some(Arc::new(UploadSlot { resource, data, capacity: need }))
+            Some(Arc::new(UploadSlot { resource, data, capacity: need, card: CardCopy::new() }))
         }
     }
 
@@ -2442,7 +2494,7 @@ mod copy {
                 continue;
             }
             if let Some((held, rect)) = record_one(host, list, back, format, width, height, place, &drawn) {
-                drawn[place as usize] = Some(rect);
+                drawn[place as usize] = rect;
                 buffers.push(held);
             }
         }
@@ -2493,6 +2545,7 @@ mod copy {
 
     struct Restore<'a, S> {
         cache: &'a Mutex<Cache<S>>,
+        slot: &'a Slot,
         drawn: Option<Drawn<S>>,
     }
 
@@ -2500,7 +2553,10 @@ mod copy {
         fn drop(&mut self) {
             let previous = {
                 let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::replace(&mut *guard, Cache::Available(self.drawn.take()))
+                // Hidden while they were out: `let_go` found them gone. (What
+                // stays in `drawn` is dropped after this body.)
+                let keep = !super::card::wanted() || !self.slot.hidden();
+                std::mem::replace(&mut *guard, Cache::Available(if keep { self.drawn.take() } else { None }))
             };
             // Drop any replaced `Cache::Busy` snapshot (and COM ref) outside the lock.
             drop(previous);
@@ -2548,7 +2604,7 @@ mod copy {
                 emit(snapshot)
             }
             Checkout::Owned(drawn) => {
-                let mut restore = Restore { cache, drawn };
+                let mut restore = Restore { cache, slot, drawn };
                 let shown = match slot.panel.try_lock() {
                     Ok(guard) => Some(guard.clone()?),
                     Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner().clone()?),
@@ -2622,7 +2678,7 @@ mod copy {
         height: u32,
         place: Place,
         drawn: &[Option<Rect>; PLACES.len()],
-    ) -> Option<(Held, Rect)> {
+    ) -> Option<(Held, Option<Rect>)> {
         let target = Target {
             width,
             height,
@@ -2675,12 +2731,11 @@ mod copy {
         snap: Snapshot,
         place: Place,
         drawn: &[Option<Rect>; PLACES.len()],
-    ) -> Option<(Held, Rect)> {
+    ) -> Option<(Held, Option<Rect>)> {
         let Output { width, height, .. } = snap.output;
         if snap.blend {
             return blended(host, list, back, snap, place);
         }
-        let buffer = &snap.slot.resource;
         let f = snap.footprint.Footprint;
         let inset = snap.inset;
         if f.Width + inset > width || f.Height + inset > height {
@@ -2695,9 +2750,10 @@ mod copy {
                 (at.x, at.y)
             },
         };
+        let held = hold(host, list, snap.slot, f);
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            pResource: unsafe { std::mem::transmute_copy(held.0.picture(held.1)) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: snap.footprint },
         };
@@ -2711,7 +2767,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some((Held(snap.slot), Rect { x, y, width: f.Width, height: f.Height }))
+        Some((held.0, Some(Rect { x, y, width: f.Width, height: f.Height })))
     }
 
     /// Blends a painted picture over the middle or the selected corner.
@@ -2721,7 +2777,7 @@ mod copy {
         back: &ID3D12Resource,
         snap: Snapshot,
         place: Place,
-    ) -> Option<(Held, Rect)> {
+    ) -> Option<(Held, Option<Rect>)> {
         let Output { width, height, format, .. } = snap.output;
         let f = snap.footprint.Footprint;
         if f.Width > width || f.Height > height {
@@ -2733,8 +2789,49 @@ mod copy {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), margin),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), &snap.slot.resource, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| (Held(snap.slot), Rect { x: at.0, y: at.1, width: f.Width, height: f.Height }))
+        let (held, card) = hold(host, list, snap.slot, f);
+        let picture = held.picture(card);
+        let drawn =
+            super::blend::draw(host, list, back, format, (width, height), picture, f.RowPitch, at, (f.Width, f.Height));
+        let rect = drawn.then_some(Rect { x: at.0, y: at.1, width: f.Width, height: f.Height });
+        // A copy to the card stands in the list even where nothing was drawn.
+        (drawn || held.fills).then_some((held, rect))
+    }
+
+    impl Held {
+        /// What the list reads the picture from: the card's copy (`card`) or the
+        /// upload buffer.
+        fn picture(&self, card: bool) -> &ID3D12Resource {
+            if card { self.slot.card.buffer().unwrap_or(&self.slot.resource) } else { &self.slot.resource }
+        }
+    }
+
+    /// Takes `slot` for a draw in `list` of the picture laid out as `f`, and
+    /// whether the draw reads the card's copy. Records that copy where it is due.
+    fn hold(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        slot: Arc<UploadSlot>,
+        f: D3D12_SUBRESOURCE_FOOTPRINT,
+    ) -> (Held, bool) {
+        let mut held = Held { slot, fills: false, sent: false };
+        if !super::card::wanted() {
+            return (held, false);
+        }
+        let slot = &held.slot;
+        let bytes = u64::from(f.RowPitch) * u64::from(f.Height);
+        match slot.card.next(bytes) {
+            Read::Upload => (held, false),
+            Read::Card => (held, true),
+            Read::Fill => {
+                let recorded = slot.card.record(host, list, &slot.resource, bytes, slot.capacity);
+                if !recorded {
+                    slot.card.refused();
+                }
+                held.fills = recorded;
+                (held, false)
+            }
+        }
     }
 
 }
