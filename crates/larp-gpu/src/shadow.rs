@@ -3667,6 +3667,21 @@ impl Shadow {
         }
     }
 
+    /// A copy whose card buffer is the layer's ([`Shadow::only_held`]), the
+    /// fed heap's or not, over a buffer that is only an identity: no device.
+    #[cfg(test)]
+    pub(crate) fn test_owned(start: u64, len: u64, fed: bool) -> Arc<Shadow> {
+        let mut copy = Self::new(crate::host::pix_test_support::mock_resource(), std::ptr::null_mut(), 0, start, len);
+        copy.owned = true;
+        copy.fed = fed;
+        if !fed {
+            // (What the drop takes back.)
+            OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_add(len.next_multiple_of(1 << 16), Ordering::Relaxed);
+        }
+        Arc::new(copy)
+    }
+
     /// A lightweight shadow for exercising the production `Step::GpuWrite` classifier in tests.
     #[cfg(test)]
     pub(crate) fn gpu_write_test(start: u64, len: u64) -> std::sync::Arc<Self> {
@@ -3976,9 +3991,9 @@ impl Shadow {
         self.uploaded.is_some()
     }
 
-    /// Diagnostics (the bind path's repeat check, `crate::draw`): the buffer
-    /// object this is the copy of.
-    #[cfg(feature = "diagnostics")]
+    /// The buffer object this is the copy of (`crate::draw`: the heap
+    /// pass's copies held as one object, and in a diagnostics build the bind
+    /// path's repeat check).
     pub(crate) fn object(&self) -> Option<&Arc<crate::bufobj::Object>> {
         self.uploaded.as_ref()
     }

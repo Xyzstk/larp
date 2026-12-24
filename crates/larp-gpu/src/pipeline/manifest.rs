@@ -457,6 +457,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_FENCE_WAIT",
     "LARP_OPT_DRAW_BIND",
     "LARP_FAST_HEAP_TABLES",
+    // How the heap buffer views pass has its list hold the copies it only
+    // holds (`draw`): one set or each copy alone. No pipeline's description
+    // or translation follows from it.
+    "LARP_H3_HELD_SET",
     // Telemetry counters and periodic diagnostics (`shadow`, `sessionwatch`).
     "LARP_OWNED_COPY_STATS",
     "LARP_OWNED_SLAB_SMALL_BINS",
@@ -1627,6 +1631,8 @@ mod tests {
             ("LARP_DIRTY_UPLOAD", "1"),
             ("LARP_FAST_HEAP_TABLES", "0"),
             ("LARP_FAST_HEAP_TABLES", "1"),
+            ("LARP_H3_HELD_SET", "0"),
+            ("LARP_H3_HELD_SET", "1"),
             ("LARP_OWNED_COPY_STATS", "0"),
             ("LARP_OWNED_COPY_STATS", "1"),
              ("LARP_OWNED_SLAB_SMALL_BINS", "0"),

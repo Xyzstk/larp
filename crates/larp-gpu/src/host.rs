@@ -1863,7 +1863,7 @@ impl CopyBatch {
 
     fn overlaps(&self, t: &Touch) -> bool {
         (self.fed_heap && t.fed_heap) || ((self.taken || self.pieces) && !t.no_buffer_access())
-            || self.objects.iter().any(|key| t.buffers.contains(key))
+            || self.objects.iter().any(|&key| t.names_buffer(key))
     }
 }
 
@@ -13140,6 +13140,75 @@ pub(crate) fn recorded_gpu_write_for_test(
     Step::GpuWrite(shadow, address, len)
 }
 
+/// Host copies whose card buffer is the layer's, held by a list as one
+/// object ([`HostList::hold_set`]) where [`HostList::hold_copy`] holds them
+/// one by one: the copies a pass over a heap's buffer views finds the same
+/// from frame to frame (`crate::draw`, `LARP_H3_HELD_SET`). A hold of each
+/// alone takes the list's lock, writes its map and counts the copy up, and
+/// the list's reset counts it down again.
+pub(crate) struct HeldSet<T = crate::shadow::Shadow> {
+    /// The copies, each once: alive while a list holds the set.
+    copies: Box<[std::sync::Arc<T>]>,
+    /// What a [`Touch`] names of them. A [`Touch`] keeps this alone, so it
+    /// holds no copy past its lists' reset.
+    names: std::sync::Arc<HeldNames>,
+    /// The buffer objects (`crate::bufobj`) the copies are of, each once: a
+    /// list that takes the set notes its use of those with a write lock open
+    /// ([`HostList::note_open_use`]), as a hold of each copy alone does
+    /// (`crate::shadow::Shadow::owned_use`).
+    objects: Box<[std::sync::Arc<crate::bufobj::Object>]>,
+}
+
+/// The copies of a [`HeldSet`] as a submission names them: by the copy's
+/// address (`Touch::held`) and by the identity of its card buffer
+/// (`Touch::buffers`).
+struct HeldNames {
+    copies: FastSet<usize>,
+    buffers: FastSet<usize>,
+}
+
+impl<T> HeldSet<T> {
+    /// The set of `copies`, each named once; `buffers`: the identities of
+    /// their card buffers; `objects`: the buffer objects they are of, each
+    /// once. None of the copies is the fed heap's: a list notes what it reads
+    /// of that ([`HostList::fed_view`]), which no set does.
+    pub(crate) fn new(
+        copies: Vec<std::sync::Arc<T>>,
+        buffers: Vec<usize>,
+        objects: Vec<std::sync::Arc<crate::bufobj::Object>>,
+    ) -> std::sync::Arc<Self> {
+        let names = HeldNames {
+            copies: copies.iter().map(|copy| std::sync::Arc::as_ptr(copy) as usize).collect(),
+            buffers: buffers.into_iter().collect(),
+        };
+        std::sync::Arc::new(HeldSet {
+            copies: copies.into_boxed_slice(),
+            names: std::sync::Arc::new(names),
+            objects: objects.into_boxed_slice(),
+        })
+    }
+
+    /// How many copies it holds.
+    pub(crate) fn len(&self) -> usize {
+        self.copies.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.copies.is_empty()
+    }
+
+    /// The buffer objects its copies are of.
+    pub(crate) fn objects(&self) -> &[std::sync::Arc<crate::bufobj::Object>] {
+        &self.objects
+    }
+
+    /// Whether the copy at address `copy` is one of them.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, copy: usize) -> bool {
+        self.names.copies.contains(&copy)
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -13173,6 +13242,10 @@ struct Deferred {
     /// GPU-owned copies acquired while appending this execution's heap reads.
     /// A late submission moves the list, including these holds, into Flight.
     refresh_holds: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// More copies as `copies_held`'s, held as one object each
+    /// ([`HostList::hold_set`]): those of a pass over a heap's buffer views
+    /// (`crate::draw`).
+    held_sets: Vec<std::sync::Arc<HeldSet>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -13266,6 +13339,7 @@ impl Deferred {
             bound_pipelines,
             copies_held,
             refresh_holds,
+            held_sets,
             held,
             buffer_reads,
             feed_steps,
@@ -13303,6 +13377,7 @@ impl Deferred {
         bound_pipelines.reuse();
         copies_held.reuse();
         refresh_holds.reuse();
+        held_sets.reuse();
         held.reuse();
         buffer_reads.reuse();
         *feed_steps = FeedSteps::default();
@@ -14944,6 +15019,10 @@ struct Touch {
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
+    /// More of those, and more of `buffers`: the ones a list holds as one
+    /// object ([`HeldSet`]), each set once and none of them empty
+    /// ([`Touch::held_keys`] for all).
+    held_sets: Vec<std::sync::Arc<HeldNames>>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
@@ -14996,7 +15075,8 @@ impl Touch {
             drop(recording);
             {
                 let deferred = list.deferred();
-                let mut enumerated = known || !deferred.copies_held.is_empty() || !deferred.refresh_holds.is_empty();
+                let mut enumerated = known || !deferred.copies_held.is_empty() || !deferred.refresh_holds.is_empty()
+                    || !deferred.held_sets.is_empty();
                 for step in &deferred.copies {
                     let (ranges, shadow, address, len) = match step {
                         Step::Refresh(s, a, n, _) | Step::Exact(s, a, n, _) => (&mut t.reads, s, *a, *n),
@@ -15032,6 +15112,11 @@ impl Touch {
                     }
                     t.buffers.insert(shadow.buffer.as_raw() as usize);
                 }
+                for set in &deferred.held_sets {
+                    if !t.held_sets.iter().any(|names| Arc::ptr_eq(names, &set.names)) {
+                        t.held_sets.push(set.names.clone());
+                    }
+                }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 t.unknown_buffers = true;
@@ -15064,14 +15149,14 @@ impl Touch {
     }
 
     fn no_buffer_access(&self) -> bool {
-        self.excludes_fed_heap() && self.held.is_empty() && self.buffers.is_empty()
+        self.excludes_fed_heap() && self.held.is_empty() && self.held_sets.is_empty() && self.buffers.is_empty()
     }
 
     fn buffers_known(&self) -> bool {
         !self.unknown_buffers && !self.heap_buffers && !self.rt_read && !self.rt_write
             && self.steps.is_empty() && self.card.is_empty() && self.fills.is_empty()
             && (self.binding_only || self.texture_tables || self.dynamic_heap_texture_reads || self.dynamic_heap_texture_writes
-                || !self.textures.is_empty() || !self.buffers.is_empty() || self.fed_heap)
+                || !self.textures.is_empty() || !self.buffers.is_empty() || !self.held_sets.is_empty() || self.fed_heap)
     }
 
     fn excludes_fed_heap(&self) -> bool {
@@ -15093,9 +15178,21 @@ impl Touch {
         sent || !self.binding_only
     }
 
+    /// The copies of memory the GPU owns and the buffer objects the lists
+    /// name: `held`, and those of `held_sets`.
+    fn held_keys(&self) -> impl Iterator<Item = usize> {
+        self.held.iter().copied().chain(self.held_sets.iter().flat_map(|names| names.copies.iter().copied()))
+    }
+
+    /// Whether the lists name the card buffer of identity `buffer`.
+    fn names_buffer(&self, buffer: usize) -> bool {
+        self.buffers.contains(&buffer) || self.held_sets.iter().any(|names| names.buffers.contains(&buffer))
+    }
+
     /// Whether the submission names host copy `shadow` at all.
     fn names(&self, shadow: usize) -> bool {
         self.held.contains(&shadow)
+            || self.held_sets.iter().any(|names| names.copies.contains(&shadow))
             || self.reads.contains_key(&shadow)
             || self.writes.contains_key(&shadow)
             || self.steps.contains_key(&shadow)
@@ -15306,7 +15403,7 @@ fn meet_with_order(a: &Touch, b: &Touch, dynamic_order: bool) -> Shared {
         s.reason = SharedReason::Rt;
         s.order = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
+    s.held = a.held_keys().any(|k| b.names(k)) || b.held_keys().any(|k| a.names(k));
     s
 }
 
@@ -19834,7 +19931,8 @@ impl Host {
                     }
                     match (t, named.as_mut()) {
                         (Some(t), Some(n)) => n.extend(
-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
+                            t.held_keys()
+                                .chain(t.reads.keys().chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied()),
                         ),
                         _ => named = None,
                     }
@@ -24729,6 +24827,7 @@ impl HostList {
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.refresh_holds.is_empty()
+                && deferred.held_sets.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.directory.unused()
@@ -25642,7 +25741,8 @@ impl HostList {
     /// the list's first hold of it. A copy asked again while it is at its
     /// place in `held_lately` takes no lock (a table's entries ask once per
     /// list and view, `crate::draw`'s `Seen`; root views, vertex buffers
-    /// and the heap pass ask at their every use).
+    /// and the heap pass ask at their every use, the heap pass with
+    /// `LARP_H3_HELD_SET` as one set instead, [`HostList::hold_set`]).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         // Only owned_use supplies a matching interval. A bare hold (in
@@ -25681,6 +25781,21 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    /// Holds every copy of `set` until the list is reset, as
+    /// [`HostList::hold_copy`] of each would (the submission's plan counts
+    /// them as read by the list), with one count taken for all of them. A
+    /// set of no copies is not held: the list stays untouched by it
+    /// ([`HostList::untouched`]), as it does with no copy held.
+    pub(crate) fn hold_set(&self, set: &std::sync::Arc<HeldSet>) {
+        if set.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if !deferred.held_sets.iter().any(|held| std::sync::Arc::ptr_eq(held, set)) {
+            deferred.held_sets.push(set.clone());
+        }
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
@@ -25748,7 +25863,7 @@ impl HostList {
     /// The GPU-owned copies visible to cross-queue planning in this execution.
     #[cfg(test)]
     pub(crate) fn held_copies_for_test(&self) -> FastSet<usize> {
-        Touch::of(&[self], None, &PreludeNotes::default(), 0).held
+        Touch::of(&[self], None, &PreludeNotes::default(), 0).held_keys().collect()
     }
 
     /// Enqueue before planning: the plan keys steps by address and must
@@ -25862,12 +25977,13 @@ impl HostList {
         let had_deferred = {
             let mut deferred = self.deferred();
             *feed = deferred.feed_steps;
-            feed.enumerated |= !deferred.copies_held.is_empty() || !deferred.refresh_holds.is_empty();
+            feed.enumerated |= !deferred.copies_held.is_empty() || !deferred.refresh_holds.is_empty() || !deferred.held_sets.is_empty();
             let had_work = !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.refresh_holds.is_empty()
+                && deferred.held_sets.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.directory.unused()
@@ -28534,6 +28650,7 @@ impl Meter {
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
             );
+            crate::draw::held_set_line(line_frames);
             tracing::debug!(
                 "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
                  {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
@@ -30049,6 +30166,122 @@ mod present_back_transitions_tests {
         let disjoint = meet(&present, &compute_writes_other);
         assert!(!disjoint.order);
         assert!(!disjoint.textures);
+    }
+
+    /// Copies a list holds as one object are named by its submission as
+    /// those it holds one by one are: by address, counted where the other
+    /// queue's flight names one of them, and never a reason for an order.
+    #[test]
+    fn copies_held_as_a_set_are_named_as_those_held_one_by_one() {
+        use std::sync::Arc;
+        let mut by_set = Touch::default();
+        by_set.held_sets.push(Arc::new(HeldNames {
+            copies: [0x1000, 0x2000].into_iter().collect(),
+            buffers: [0x10, 0x20].into_iter().collect(),
+        }));
+        let mut one_by_one = Touch::default();
+        one_by_one.held.extend([0x1000, 0x2000]);
+        one_by_one.buffers.extend([0x10, 0x20]);
+        let mut reads_one = Touch::default();
+        reads_one.reads.insert(0x2000, vec![(0, 16)]);
+        let mut reads_another = Touch::default();
+        reads_another.reads.insert(0x3000, vec![(0, 16)]);
+        for t in [&by_set, &one_by_one] {
+            assert_eq!([0x1000, 0x2000, 0x3000].map(|copy| t.names(copy)), [true, true, false]);
+            assert_eq!([0x10, 0x20, 0x30].map(|buffer| t.names_buffer(buffer)), [true, true, false]);
+            assert!(t.buffers_known() && !t.no_buffer_access());
+            let mut keys: Vec<usize> = t.held_keys().collect();
+            keys.sort_unstable();
+            assert_eq!(keys, [0x1000, 0x2000]);
+            for (a, b) in [(t, &reads_one), (&reads_one, t)] {
+                let shared = meet(a, b);
+                assert!(shared.held);
+                assert!(!shared.order);
+            }
+            assert!(!meet(t, &reads_another).held);
+            assert!(!meet(&reads_another, t).held);
+        }
+        // Both hold the same copies, each its own way.
+        assert!(meet(&by_set, &one_by_one).held);
+        assert!(meet(&by_set, &by_set).held);
+    }
+
+    /// A list that holds a set, alone or twice, is told from an untouched one
+    /// and has work at its submission, and the submission names the set's
+    /// copies and buffers, as with the same copy held alone. A set of no
+    /// copies leaves the list as it was.
+    #[test]
+    fn a_list_holds_a_set_as_it_holds_its_copies() {
+        let copy = crate::shadow::Shadow::test_owned(0x10_0000, 4096, false);
+        let buffer = copy.buffer.as_raw() as usize;
+        let address = std::sync::Arc::as_ptr(&copy) as usize;
+        let of = |list: &HostList| Touch::of(&[list], None, &PreludeNotes::default(), 0);
+        let work = |list: &HostList| {
+            let mut feed = FeedSteps::default();
+            let worked = list.run_deferred(&mut Batch::default(), &mut feed);
+            (worked, feed.enumerated)
+        };
+
+        let (none, _log) = pix_test_support::mock_host_list();
+        none.hold_set(&HeldSet::new(Vec::new(), Vec::new(), Vec::new()));
+        assert!(none.untouched());
+        assert!(of(&none).held_sets.is_empty() && !of(&none).buffers_known());
+        assert_eq!(work(&none), (false, false));
+
+        let set = HeldSet::new(vec![copy.clone()], vec![buffer], Vec::new());
+        let (by_set, _log) = pix_test_support::mock_host_list();
+        by_set.hold_set(&set);
+        by_set.hold_set(&set);
+        assert_eq!(by_set.deferred().held_sets.len(), 1);
+        let (alone, _log) = pix_test_support::mock_host_list();
+        alone.hold_copy(&copy);
+        for list in [&by_set, &alone] {
+            assert!(!list.untouched());
+            assert_eq!(work(list), (true, true));
+            let touch = of(list);
+            assert_eq!(touch.held_keys().collect::<Vec<_>>(), [address]);
+            assert!(touch.names(address) && touch.names_buffer(buffer));
+            assert!(touch.buffers_known() && !touch.no_buffer_access() && !touch.fed_heap);
+        }
+        // Two lists of a submission with the same set: named once.
+        let (other, _log) = pix_test_support::mock_host_list();
+        other.hold_set(&set);
+        assert_eq!(Touch::of(&[&by_set, &other], None, &PreludeNotes::default(), 0).held_sets.len(), 1);
+        for list in [&none, &by_set, &alone, &other] {
+            list.deferred().clear();
+        }
+        drop(set);
+        assert_eq!(std::sync::Arc::strong_count(&copy), 1, "a cleared list still holds the copy");
+    }
+
+    /// A set names its copies by address and holds each once; a list's
+    /// deferred work holds the set, and with it what the set holds, until it
+    /// is cleared.
+    #[test]
+    fn a_held_set_is_let_go_when_the_lists_work_is_cleared() {
+        use std::sync::Arc;
+        let copies = [Arc::new(7u32), Arc::new(8u32)];
+        let set = HeldSet::new(copies.to_vec(), vec![1, 2], Vec::new());
+        assert_eq!((set.len(), set.is_empty()), (2, false));
+        assert_eq!(copies.each_ref().map(|copy| set.holds(Arc::as_ptr(copy) as usize)), [true, true]);
+        let other = Arc::new(7u32);
+        assert!(!set.holds(Arc::as_ptr(&other) as usize));
+        assert!(set.objects().is_empty());
+        assert_eq!(copies.each_ref().map(Arc::strong_count), [2, 2]);
+        drop(set);
+        assert_eq!(copies.each_ref().map(Arc::strong_count), [1, 1]);
+        let none = HeldSet::<u32>::new(Vec::new(), Vec::new(), Vec::new());
+        assert_eq!((none.len(), none.is_empty()), (0, true));
+
+        let object = crate::bufobj::Object::new(0x1000, 64, 0, 0, crate::bufobj::Heap::Coherent, false, false);
+        let set: Arc<HeldSet> = HeldSet::new(Vec::new(), Vec::new(), vec![object.clone()]);
+        assert!(Arc::ptr_eq(&set.objects()[0], &object));
+        let mut deferred = Deferred::default();
+        deferred.held_sets.push(set);
+        assert_eq!(Arc::strong_count(&object), 2);
+        deferred.clear();
+        assert!(deferred.held_sets.is_empty());
+        assert_eq!(Arc::strong_count(&object), 1);
     }
 }
 

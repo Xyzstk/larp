@@ -2269,7 +2269,8 @@ static HEAP_DECISIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
-/// Buffer views the pass looked at, and the host copies it refreshed.
+/// Buffer views the pass looked at, and the host copies it refreshed (those
+/// it held as a set, `LARP_H3_HELD_SET`, among them).
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Of the views looked at, by what named them: the slot was written; a
 /// release ended its view; the host copies of its memory changed; a pass
@@ -2292,6 +2293,91 @@ pub(crate) static HEAP_SWEEP_FOUND: [AtomicU64; 5] = [const { AtomicU64::new(0) 
 /// once.
 #[cfg(feature = "diagnostics")]
 const SWEEP_PASSES: usize = 16;
+
+/// The switch of the heap pass's set of held copies ([`Picks::pass_copies`]).
+const HELD_SET: &str = "LARP_H3_HELD_SET";
+
+/// [`HELD_SET`], read once ([`held_set_reading`]).
+fn held_set_switch() -> (bool, bool) {
+    static READ: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *READ.get_or_init(|| {
+        let (on, said) = held_set_reading(std::env::var_os(HELD_SET).as_deref());
+        if on {
+            tracing::info!("perf: the heap pass's held copies go to its list as one object ({HELD_SET})");
+        }
+        (on, said)
+    })
+}
+
+/// What a value of [`HELD_SET`] asks: whether a pass has its list hold the
+/// copies it only holds as one object ([`Picks::pass_copies`]; off when
+/// unset), and whether it is a switch word at all. A run that sets it to
+/// either word says the pass's figures in every build ([`held_set_line`]),
+/// so that one build measures both paths.
+fn held_set_reading(value: Option<&std::ffi::OsStr>) -> (bool, bool) {
+    let asked = larp_core::switch::asked_in(HELD_SET, value);
+    (asked == Some(true), asked.is_some())
+}
+
+/// Since the last [`held_set_line`], in a run that sets [`HELD_SET`]: the
+/// passes, their microseconds, the sets of held copies made anew
+/// ([`Picks::held_set`]) and the copies the passes' lists held as a set.
+/// Passes run one at a time, so one thread writes them.
+static HELD_SET_PASSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The line of a run that sets [`HELD_SET`], to either word, over the
+/// `frames` since the last one (`crate::host`'s line every 5 s).
+pub(crate) fn held_set_line(frames: f64) {
+    let (on, said) = held_set_switch();
+    if !said {
+        return;
+    }
+    let [passes, micros, made, held]: [f64; 4] =
+        std::array::from_fn(|i| HELD_SET_PASSES[i].swap(0, Ordering::Relaxed) as f64);
+    let frames = frames.max(1.0);
+    tracing::info!(
+        "heap pass ({HELD_SET} {}), per frame: {:.2} passes, {:.3} ms, {:.2} sets of held copies made anew; \
+         {:.0} copies a pass's list held as a set",
+        if on { "on" } else { "off" },
+        passes / frames,
+        micros / 1e3 / frames,
+        made / frames,
+        held / passes.max(1.0),
+    );
+}
+
+/// What a pass needs of a host copy its slots' views read ([`Picks`]).
+trait PickedCopy {
+    /// Whether the pass only has its list hold the copy
+    /// (`crate::shadow::Shadow::only_held`), with nothing of it to bring up
+    /// to date and nothing noted of the range it reads: the ends of its span
+    /// are then read by nobody.
+    fn held_whole(&self) -> bool;
+    /// The buffer object a copy only held is the copy of, if it is one's
+    /// (`crate::bufobj`): a list that holds the copy notes its use of the
+    /// object while a write lock on it is open.
+    fn held_object(&self) -> Option<&std::sync::Arc<crate::bufobj::Object>>;
+    /// The identity of its card buffer, as a submission names buffers
+    /// (`crate::host::HeldSet`).
+    fn card_buffer(&self) -> usize;
+}
+
+impl PickedCopy for crate::shadow::Shadow {
+    fn held_whole(&self) -> bool {
+        // The list notes the range it reads of the fed heap at every hold
+        // (`Shadow::owned_use`, `HostList::fed_view`), and a diagnostics
+        // build that of every copy: those are held one by one.
+        cfg!(not(feature = "diagnostics")) && self.only_held() && !self.fed()
+    }
+
+    fn held_object(&self) -> Option<&std::sync::Arc<crate::bufobj::Object>> {
+        self.object()
+    }
+
+    fn card_buffer(&self) -> usize {
+        self.buffer.as_raw() as usize
+    }
+}
 
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
@@ -2496,10 +2582,8 @@ struct Picks<T = crate::shadow::Shadow> {
     spans: Spans<T>,
     /// The slots whose view reads a copy.
     views: u32,
-    /// Cached snapshot of `(shadow, min_from, max_to)` for every entry in
-    /// `spans`. Adding/removing a copy or moving an outer endpoint clears
-    /// the cache immediately. A pass already using the old slice owns its own reference.
-    published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// What is kept of `spans` between the changes of them.
+    kept: Kept<T>,
 }
 
 impl<T> Default for Picks<T> {
@@ -2516,7 +2600,7 @@ impl<T> Default for Picks<T> {
             retry: Vec::new(),
             spans: Default::default(),
             views: 0,
-            published: None,
+            kept: Default::default(),
         }
     }
 }
@@ -2536,6 +2620,9 @@ enum SpanCounts {
 /// they cover is from the lowest beginning to the highest end.
 struct Span<T = crate::shadow::Shadow> {
     shadow: std::sync::Arc<T>,
+    /// [`PickedCopy::held_whole`], asked once: a walk of the spans reads no
+    /// copy for it.
+    held: bool,
     counts: SpanCounts,
     min_from: u64,
     max_to: u64,
@@ -2544,6 +2631,11 @@ struct Span<T = crate::shadow::Shadow> {
 impl<T> Span<T> {
     fn covers(&self) -> (u64, u64) {
         (self.min_from, self.max_to)
+    }
+
+    /// What changed of the span, which covered `before`.
+    fn moved(&self, before: (u64, u64)) -> Change {
+        if self.covers() == before { Change::Nothing } else { Change::Moved { held: self.held } }
     }
 
     fn add(&mut self, from: u64, to: u64) {
@@ -2607,39 +2699,90 @@ impl<T> Span<T> {
 /// By the address of the copy ([`Picks::spans`]).
 type Spans<T> = crate::host::FastMap<usize, Span<T>>;
 
-/// One more view reads `[from, to)` of `shadow`; whether what
-/// [`Picks::published`] holds of the copy is no longer so.
-fn join_span<T>(spans: &mut Spans<T>, (shadow, from, to): &(std::sync::Arc<T>, u64, u64)) -> bool {
+/// What a view coming or going changed of its copy's span, for what is kept
+/// of the spans ([`Kept::changed`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Nothing,
+    /// An outer end of the span moved; `held`, the span's.
+    Moved { held: bool },
+    /// The copy came or went; `held`, the span's.
+    CameOrWent { held: bool },
+}
+
+/// What is kept of a heap's spans from pass to pass, each made anew when
+/// asked for after a change of what it holds.
+struct Kept<T> {
+    /// `(shadow, min_from, max_to)` of every span. A pass already using the
+    /// old slice owns its own reference.
+    published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// With [`HELD_SET`], in `published`'s place: the same of the spans
+    /// whose copy a pass brings up to date (those not
+    /// [`PickedCopy::held_whole`]).
+    mirrored: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// With [`HELD_SET`]: the other spans' copies as the one object a pass's
+    /// list holds ([`Picks::held_set`]). It goes with the heap's entry
+    /// ([`forget_heap_at`]): no set outlives the picks it was made from but
+    /// in the lists that hold it.
+    held_set: Option<std::sync::Arc<crate::host::HeldSet<T>>>,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self { published: None, mirrored: None, held_set: None }
+    }
+}
+
+impl<T> Kept<T> {
+    /// Drops what `change` made stale: told by the change itself, never by
+    /// comparing two snapshots.
+    fn changed(&mut self, change: Change) {
+        match change {
+            Change::Nothing => return,
+            // (A set holds whole copies: the ends of their spans are not in it.)
+            Change::Moved { held: true } => {}
+            Change::CameOrWent { held: true } => self.held_set = None,
+            Change::Moved { held: false } | Change::CameOrWent { held: false } => self.mirrored = None,
+        }
+        self.published = None;
+    }
+}
+
+/// One more view reads `[from, to)` of `shadow`: what that changed.
+fn join_span<T: PickedCopy>(spans: &mut Spans<T>, (shadow, from, to): &(std::sync::Arc<T>, u64, u64)) -> Change {
     use std::collections::hash_map::Entry;
     match spans.entry(std::sync::Arc::as_ptr(shadow) as usize) {
         Entry::Occupied(span) => {
             let span = span.into_mut();
             let before = span.covers();
             span.add(*from, *to);
-            span.covers() != before
+            span.moved(before)
         }
         Entry::Vacant(none) => {
+            let held = shadow.held_whole();
             none.insert(Span {
                 shadow: shadow.clone(),
+                held,
                 counts: SpanCounts::Same(1),
                 min_from: *from,
                 max_to: *to,
             });
-            true
+            Change::CameOrWent { held }
         }
     }
 }
 
 /// One view of `[from, to)` of `shadow` fewer; as [`join_span`].
-fn leave_span<T>(spans: &mut Spans<T>, (shadow, from, to): &(std::sync::Arc<T>, u64, u64)) -> bool {
+fn leave_span<T>(spans: &mut Spans<T>, (shadow, from, to): &(std::sync::Arc<T>, u64, u64)) -> Change {
     let key = std::sync::Arc::as_ptr(shadow) as usize;
-    let Some(span) = spans.get_mut(&key) else { return false };
+    let Some(span) = spans.get_mut(&key) else { return Change::Nothing };
     let before = span.covers();
     if span.remove(*from, *to) {
+        let held = span.held;
         spans.remove(&key);
-        return true;
+        return Change::CameOrWent { held };
     }
-    span.covers() != before
+    span.moved(before)
 }
 
 /// Returns true when a heap-pass slot was NOT written since the last pass,
@@ -3846,7 +3989,7 @@ impl Picks {
     }
 }
 
-impl<T> Picks<T> {
+impl<T: PickedCopy> Picks<T> {
     /// An untouched placed view over GPU-owned memory keeps its watch for the next
     /// change or release, but no copy for the heap pass to refresh.
     fn defer_taken(
@@ -3892,9 +4035,7 @@ impl<T> Picks<T> {
             self.by_entry.remove(&(entry, slot));
         }
         if let Some(copy) = &was.copy {
-            if leave_span(&mut self.spans, copy) {
-                self.published = None;
-            }
+            self.kept.changed(leave_span(&mut self.spans, copy));
             self.views -= 1;
         }
         self.by_watch.of(was.window).remove(was.watch, slot);
@@ -3906,9 +4047,7 @@ impl<T> Picks<T> {
             self.by_entry.insert((entry, slot));
         }
         if let Some(copy) = &picked.copy {
-            if join_span(&mut self.spans, copy) {
-                self.published = None;
-            }
+            self.kept.changed(join_span(&mut self.spans, copy));
             self.views += 1;
         }
         self.by_watch.of(picked.window).insert(picked.watch, slot);
@@ -3923,7 +4062,7 @@ impl<T> Picks<T> {
             self.take(slot);
             return;
         };
-        let Self { slots, by_entry, by_watch, spans, views, published, .. } = self;
+        let Self { slots, by_entry, by_watch, spans, views, kept, .. } = self;
         let Some(was) = slots.get_mut(&slot) else {
             self.put(slot, now);
             return;
@@ -3943,7 +4082,6 @@ impl<T> Picks<T> {
             by_watch.of(was.window).remove(was.watch, slot);
             by_watch.of(now.window).insert(now.watch, slot);
         }
-        let mut moved = false;
         match (&was.copy, &now.copy) {
             (Some(a), Some(b)) if std::sync::Arc::ptr_eq(&a.0, &b.0) => {
                 if (a.1, a.2) != (b.1, b.2)
@@ -3952,22 +4090,19 @@ impl<T> Picks<T> {
                     let before = span.covers();
                     span.add(b.1, b.2);
                     span.remove(a.1, a.2);
-                    moved = span.covers() != before;
+                    kept.changed(span.moved(before));
                 }
             }
             (before, after) => {
                 if let Some(copy) = before {
-                    moved |= leave_span(spans, copy);
+                    kept.changed(leave_span(spans, copy));
                     *views -= 1;
                 }
                 if let Some(copy) = after {
-                    moved |= join_span(spans, copy);
+                    kept.changed(join_span(spans, copy));
                     *views += 1;
                 }
             }
-        }
-        if moved {
-            *published = None;
         }
         *was = now;
     }
@@ -3976,7 +4111,7 @@ impl<T> Picks<T> {
     /// copy in `spans`, rebuilding only when a span was added, removed, or
     /// changed its outer endpoints.
     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
-        let snapshot = self.published.get_or_insert_with(|| {
+        let snapshot = self.kept.published.get_or_insert_with(|| {
             // A range gives Arc's collector a trusted length, so it can fill
             // the slice directly under HEAP_PICKS. Collecting map values
             // directly still stages through a Vec on the pinned toolchain.
@@ -3989,6 +4124,65 @@ impl<T> Picks<T> {
                 .collect()
         });
         snapshot.clone()
+    }
+
+    /// [`Picks::published_spans`] of the copies a pass brings up to date
+    /// alone (`mirrored`): made anew only when one of those came, went or
+    /// moved an outer endpoint.
+    fn mirrored_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
+        let snapshot = self.kept.mirrored.get_or_insert_with(|| {
+            let built: Vec<_> = self
+                .spans
+                .values()
+                .filter(|span| !span.held)
+                .map(|span| (span.shadow.clone(), span.min_from, span.max_to))
+                .collect();
+            std::sync::Arc::from(built)
+        });
+        snapshot.clone()
+    }
+
+    /// The copies a pass only has its list hold, as one object
+    /// (`held_set`), and whether it was made anew: only when one of those
+    /// came or went since the last ask. A pass between two such changes
+    /// counts no copy up and reads none.
+    fn held_set(&mut self) -> (std::sync::Arc<crate::host::HeldSet<T>>, bool) {
+        let made = self.kept.held_set.is_none();
+        let set = self.kept.held_set.get_or_insert_with(|| {
+            let mut copies = Vec::new();
+            let mut buffers = Vec::new();
+            let mut objects = Vec::new();
+            let mut seen = crate::host::FastSet::default();
+            for span in self.spans.values().filter(|span| span.held) {
+                if let Some(object) = span.shadow.held_object()
+                    && seen.insert(std::sync::Arc::as_ptr(object) as usize)
+                {
+                    objects.push(object.clone());
+                }
+                buffers.push(span.shadow.card_buffer());
+                copies.push(span.shadow.clone());
+            }
+            crate::host::HeldSet::new(copies, buffers, objects)
+        });
+        (set.clone(), made)
+    }
+
+    /// What a pass brings up to date and what its list holds. With
+    /// `held_as_set` ([`HELD_SET`]): the spans of the copies it brings up to
+    /// date ([`Picks::mirrored_spans`]) and the copies it only holds as one
+    /// set ([`Picks::held_set`]), with whether the set was made anew; else
+    /// every span ([`Picks::published_spans`]) and no set.
+    fn pass_copies(
+        &mut self,
+        held_as_set: bool,
+    ) -> (std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>, Option<(std::sync::Arc<crate::host::HeldSet<T>>, bool)>)
+    {
+        if held_as_set {
+            let held = self.held_set();
+            (self.mirrored_spans(), Some(held))
+        } else {
+            (self.published_spans(), None)
+        }
     }
 
     /// What a look at a slot no event named found changed, as an index of
@@ -6991,6 +7185,7 @@ impl State {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
+        let (held_as_set, said) = held_set_switch();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
         let setup_zone = larp_tracy::zone_fine!("draw: heap buffer views, slots named");
@@ -7197,11 +7392,26 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans = picks.published_spans();
+        // With `held_as_set` the copies the pass only has the list hold come
+        // as one object, kept from pass to pass, and the spans are those of
+        // the other copies alone.
+        let (spans, held) = picks.pass_copies(held_as_set);
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
         drop(kept);
         drop(slots_zone);
+        // What `Shadow::owned_use` does for each of the set's copies in a
+        // build without diagnostics (no other build has a copy in the set,
+        // `PickedCopy::held_whole`): the list holds it, and notes its use of
+        // a buffer object that a write lock is open on now.
+        if let Some((set, _)) = &held {
+            list.hold_set(set);
+            for object in set.objects() {
+                if object.lock_open() {
+                    list.note_open_use(object);
+                }
+            }
+        }
         let refresh_zone = larp_tracy::zone_fine!("draw: heap buffer views, copies asked to refresh");
         // Memory that is not write-watched is copied whole by every refresh
         // (and must be refreshed every frame so streamed geometry is never
@@ -7217,10 +7427,18 @@ impl State {
         }
         drop(refresh_zone);
         pass.finish();
+        let copies = spans.len() + held.as_ref().map_or(0, |(set, _)| set.len());
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(copies as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        HEAP_BUFFER_MICROS.fetch_add(micros, Ordering::Relaxed);
+        if said {
+            let (made, in_set) = held.as_ref().map_or((0, 0), |(set, made)| (u64::from(*made), set.len() as u64));
+            for (count, n) in HELD_SET_PASSES.iter().zip([1, micros, made, in_set]) {
+                count.fetch_add(n, Ordering::Relaxed);
+            }
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -7229,7 +7447,9 @@ impl State {
             tracing::debug!(
                 slots = slots.len(),
                 views,
-                copies = spans.len(),
+                copies,
+                // (Of the copies brought up to date alone, where the others
+                // are held as a set.)
                 mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
@@ -13503,7 +13723,303 @@ mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{HeapPass, Mutex, Picked, Picks};
+    use super::{HeapPass, Mutex, Picked, PickedCopy, Picks};
+
+    /// A copy the pass brings up to date.
+    impl PickedCopy for u32 {
+        fn held_whole(&self) -> bool {
+            false
+        }
+
+        fn held_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+            None
+        }
+
+        fn card_buffer(&self) -> usize {
+            0
+        }
+    }
+
+    /// A copy of either kind: its number, whether the pass only has the list
+    /// hold it, and the buffer object it is the copy of.
+    struct Probe {
+        id: u32,
+        held: bool,
+        object: Option<Arc<crate::bufobj::Object>>,
+    }
+
+    impl PickedCopy for Probe {
+        fn held_whole(&self) -> bool {
+            self.held
+        }
+
+        fn held_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+            self.object.as_ref()
+        }
+
+        fn card_buffer(&self) -> usize {
+            self.id as usize
+        }
+    }
+
+    fn probe(id: u32, held: bool) -> Arc<Probe> {
+        Arc::new(Probe { id, held, object: None })
+    }
+
+    /// A slot whose view reads `[from, to)` of `copy`.
+    fn at(copy: &Arc<Probe>, from: u64, to: u64) -> Option<Picked<Probe>> {
+        Some(Picked { window: false, copy: Some((copy.clone(), from, to)), watch: (from, to), entry: None })
+    }
+
+    fn ids(spans: &[(Arc<Probe>, u64, u64)]) -> Vec<(u32, u64, u64)> {
+        let mut out: Vec<(u32, u64, u64)> = spans.iter().map(|(copy, from, to)| (copy.id, *from, *to)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn mirrored_sorted(picks: &mut Picks<Probe>) -> Vec<(u32, u64, u64)> {
+        ids(&picks.mirrored_spans())
+    }
+
+    /// Which of `copies` `set` holds.
+    fn holds(set: &crate::host::HeldSet<Probe>, copies: &[&Arc<Probe>]) -> Vec<bool> {
+        copies.iter().map(|&copy| set.holds(Arc::as_ptr(copy) as usize)).collect()
+    }
+
+    /// The switch's words: off unset, blank, for an off word and for a word
+    /// that is none, the pass's line for an on or off word alone
+    /// (`larp_core::switch`'s words).
+    #[test]
+    fn the_held_set_switch_is_off_unless_set_to_an_on_word() {
+        let read = |value: Option<&str>| super::held_set_reading(value.map(std::ffi::OsStr::new));
+        for none in [None, Some(""), Some("  "), Some("maybe")] {
+            assert_eq!(read(none), (false, false), "{none:?}");
+        }
+        for off in ["0", "off", "FALSE", " no "] {
+            assert_eq!(read(Some(off)), (false, true), "{off:?}");
+        }
+        for on in ["1", "on", "True", "yes "] {
+            assert_eq!(read(Some(on)), (true, true), "{on:?}");
+        }
+    }
+
+    /// Without the switch a pass takes the snapshot of every span, held
+    /// copies' too, and makes neither the mirrored snapshot nor a set; with
+    /// it, the spans of the copies it brings up to date and a set of the
+    /// others.
+    #[test]
+    fn only_the_switch_splits_a_pass_into_mirrored_spans_and_a_held_set() {
+        let mut picks = Picks::<Probe>::default();
+        let (m1, h1) = (probe(1, false), probe(2, true));
+        picks.update(0, at(&m1, 100, 200));
+        picks.update(1, at(&h1, 0, 64));
+        let (spans, held) = picks.pass_copies(false);
+        assert!(held.is_none());
+        assert_eq!(ids(&spans), [(1u32, 100u64, 200u64), (2, 0, 64)]);
+        assert!(Arc::ptr_eq(&spans, &picks.published_spans()));
+        assert!(picks.kept.mirrored.is_none() && picks.kept.held_set.is_none());
+
+        let (spans, held) = picks.pass_copies(true);
+        assert_eq!(ids(&spans), [(1u32, 100u64, 200u64)]);
+        let (set, made) = held.expect("a set with the switch");
+        assert!(made);
+        assert_eq!((set.len(), holds(&set, &[&m1, &h1])), (1, vec![false, true]));
+        let (_, again) = picks.pass_copies(true);
+        let (same, made) = again.expect("a set with the switch");
+        assert!(Arc::ptr_eq(&set, &same));
+        assert!(!made);
+    }
+
+    #[test]
+    fn a_pass_splits_its_copies_into_those_it_brings_up_to_date_and_those_only_held() {
+        let mut picks = Picks::<Probe>::default();
+        let (m1, m2, h1, h2) = (probe(1, false), probe(2, false), probe(3, true), probe(4, true));
+        // Nothing picked yet: a set of no copies, made once.
+        let (none, made) = picks.held_set();
+        assert_eq!((none.len(), none.is_empty(), made), (0, true, true));
+        assert!(!picks.held_set().1);
+        assert!(picks.mirrored_spans().is_empty());
+
+        picks.update(0, at(&m1, 100, 200));
+        picks.update(1, at(&m1, 150, 300));
+        picks.update(2, at(&h1, 0, 64));
+        picks.update(3, at(&h1, 32, 96));
+        picks.update(4, at(&h2, 8, 16));
+        picks.update(5, at(&m2, 500, 600));
+        assert_eq!(mirrored_sorted(&mut picks), [(1u32, 100u64, 300u64), (2, 500, 600)]);
+        let (set, made) = picks.held_set();
+        assert!(made);
+        assert_eq!((set.len(), set.is_empty()), (2, false));
+        assert_eq!(holds(&set, &[&m1, &m2, &h1, &h2]), [false, false, true, true]);
+        assert!(set.objects().is_empty());
+        // (The snapshot of every span, which a pass without the switch
+        // takes, has all four.)
+        assert_eq!(ids(&picks.published_spans()), [(1u32, 100u64, 300u64), (2, 500, 600), (3, 0, 96), (4, 8, 16)]);
+    }
+
+    #[test]
+    fn the_held_set_stands_until_a_held_copy_comes_or_goes() {
+        let mut picks = Picks::<Probe>::default();
+        let (m1, m2, h1, h2) = (probe(1, false), probe(2, false), probe(3, true), probe(4, true));
+        picks.update(0, at(&h1, 100, 200));
+        picks.update(1, at(&m1, 0, 10));
+        let (first, made) = picks.held_set();
+        assert!(made);
+        // What leaves it as it is: another view of a held copy, the ends of
+        // its span moving out and in again, and copies the pass brings up to
+        // date coming, moving and going.
+        picks.update(2, at(&h1, 50, 900));
+        picks.update(2, at(&h1, 120, 130));
+        picks.update(2, None);
+        picks.update(3, at(&m2, 0, 10));
+        picks.update(1, at(&m1, 0, 99));
+        picks.update(1, None);
+        let (same, made) = picks.held_set();
+        assert!(Arc::ptr_eq(&first, &same));
+        assert!(!made);
+        // A held copy comes: another set, and the one before holds what it
+        // held (a list may hold it still).
+        picks.update(4, at(&h2, 0, 8));
+        let (second, made) = picks.held_set();
+        assert!(made);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!((second.len(), holds(&second, &[&h1, &h2, &m2])), (2, vec![true, true, false]));
+        assert_eq!((first.len(), holds(&first, &[&h1, &h2])), (1, vec![true, false]));
+        // A held copy goes: the next set does not hold it, and once the
+        // sets made before are let go nothing does.
+        picks.update(0, None);
+        let (third, made) = picks.held_set();
+        assert!(made);
+        assert_eq!((third.len(), holds(&third, &[&h1, &h2])), (1, vec![false, true]));
+        drop((first, same, second));
+        assert_eq!(Arc::strong_count(&h1), 1, "the picks still own a held copy that went");
+    }
+
+    /// The snapshot of the copies a pass brings up to date is made anew when
+    /// one of them comes, goes or moves an outer end. One that goes while
+    /// another comes leaves as many spans as before: the snapshot is told
+    /// stale by the change, never by its place or length.
+    #[test]
+    fn the_mirrored_snapshot_follows_every_change_of_a_mirrored_span() {
+        let mut picks = Picks::<Probe>::default();
+        let (m1, m2, h1) = (probe(1, false), probe(2, false), probe(3, true));
+        picks.update(0, at(&m1, 100, 200));
+        picks.update(1, at(&h1, 0, 64));
+        let first = picks.mirrored_spans();
+        assert_eq!(mirrored_sorted(&mut picks), [(1u32, 100u64, 200u64)]);
+        // What leaves it standing: a held copy moving, going and coming,
+        // and an inner end of a mirrored span.
+        picks.update(1, at(&h1, 0, 640));
+        picks.update(1, None);
+        picks.update(1, at(&h1, 0, 64));
+        picks.update(2, at(&m1, 120, 180));
+        assert!(Arc::ptr_eq(&first, &picks.mirrored_spans()));
+        drop(first);
+        picks.update(0, None);
+        picks.update(2, None);
+        picks.update(3, at(&m2, 100, 200));
+        assert_eq!(mirrored_sorted(&mut picks), [(2u32, 100u64, 200u64)]);
+        assert_eq!(Arc::strong_count(&m1), 1, "the picks still own a mirrored copy that went");
+        // Each outer end, out and in again.
+        for (slot, now, spans) in [
+            (4, at(&m2, 50, 150), [(2u32, 50u64, 200u64)]),
+            (5, at(&m2, 150, 300), [(2, 50, 300)]),
+            (4, None, [(2, 100, 300)]),
+            (5, None, [(2, 100, 200)]),
+        ] {
+            let before = picks.mirrored_spans();
+            picks.update(slot, now);
+            assert!(!Arc::ptr_eq(&before, &picks.mirrored_spans()), "slot {slot}");
+            assert_eq!(mirrored_sorted(&mut picks), spans, "slot {slot}");
+        }
+    }
+
+    /// A mirrored copy that goes with no other change of the slots is not in
+    /// the next snapshot, and nothing kept owns it.
+    #[test]
+    fn a_mirrored_copy_that_goes_alone_leaves_the_snapshot() {
+        let mut picks = Picks::<Probe>::default();
+        let (m1, m2, h1) = (probe(1, false), probe(2, false), probe(3, true));
+        for (slot, copy) in [(0, &m1), (1, &m2), (2, &h1)] {
+            picks.update(slot, at(copy, 0, 64));
+        }
+        assert_eq!(mirrored_sorted(&mut picks), [(1u32, 0u64, 64u64), (2, 0, 64)]);
+        picks.update(1, None);
+        assert_eq!(mirrored_sorted(&mut picks), [(1u32, 0u64, 64u64)]);
+        assert_eq!(Arc::strong_count(&m2), 1);
+        // The same slot taking a held copy in a mirrored one's place: both
+        // are made anew.
+        let (set, _) = picks.held_set();
+        picks.update(0, at(&h1, 0, 64));
+        assert!(picks.mirrored_spans().is_empty());
+        assert!(Arc::ptr_eq(&set, &picks.held_set().0), "the held copy was there already");
+        picks.update(2, at(&m1, 0, 64));
+        picks.update(0, None);
+        assert_eq!(mirrored_sorted(&mut picks), [(1u32, 0u64, 64u64)]);
+        assert!(picks.held_set().0.is_empty());
+    }
+
+    /// The pass holds as a set the copies whose card buffer is the layer's,
+    /// but not the fed heap's: a list notes what it reads of that heap where
+    /// it holds the copy, and a set would leave the note out. A diagnostics
+    /// build holds every copy alone.
+    #[test]
+    fn the_fed_heaps_copy_is_not_held_in_a_set() {
+        let owned = crate::shadow::Shadow::test_owned(0x10_0000, 4096, false);
+        let fed = crate::shadow::Shadow::test_owned(0x20_0000, 4096, true);
+        assert!(owned.only_held() && fed.only_held());
+        assert_eq!(owned.held_whole(), cfg!(not(feature = "diagnostics")));
+        assert!(!fed.held_whole());
+        assert_ne!(owned.card_buffer(), fed.card_buffer());
+    }
+
+    /// The set names each buffer object its copies are of once, and none of
+    /// a copy the pass brings up to date.
+    #[test]
+    fn a_held_set_names_the_buffer_objects_of_its_copies_once() {
+        let object =
+            |start| crate::bufobj::Object::new(start, 64, 0, 0, crate::bufobj::Heap::Coherent, false, false);
+        let (a, b, c) = (object(0x1000), object(0x2000), object(0x3000));
+        let copy_of = |id, held, object: &Arc<crate::bufobj::Object>| {
+            Arc::new(Probe { id, held, object: Some(object.clone()) })
+        };
+        let copies =
+            [copy_of(1, true, &a), copy_of(2, true, &a), copy_of(3, true, &b), copy_of(4, false, &c), probe(5, true)];
+        let mut picks = Picks::<Probe>::default();
+        for (slot, copy) in (0u32..).zip(&copies) {
+            picks.update(slot, at(copy, 0, 16));
+        }
+        let (set, _) = picks.held_set();
+        assert_eq!(set.len(), 4);
+        let named =
+            |object: &Arc<crate::bufobj::Object>| set.objects().iter().filter(|&o| Arc::ptr_eq(o, object)).count();
+        assert_eq!([named(&a), named(&b), named(&c)], [1, 1, 0]);
+        assert_eq!(set.objects().len(), 2);
+    }
+
+    /// The set goes with its heap's picks, and the picks of a heap made at
+    /// the same address later make a set of their own.
+    #[test]
+    fn a_forgotten_heaps_set_is_not_kept_for_the_next_heap_at_its_address() {
+        let heap = usize::MAX - 3;
+        let set_of = |heap: usize| {
+            let mut guard = super::HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get_or_insert_with(Default::default).entry(heap).or_default().held_set()
+        };
+        let (first, made) = set_of(heap);
+        assert!(made);
+        assert_eq!(Arc::strong_count(&first), 2);
+        let (again, made) = set_of(heap);
+        assert!(!made);
+        assert!(Arc::ptr_eq(&first, &again));
+        drop(again);
+        super::forget_heap_at(heap);
+        assert_eq!(Arc::strong_count(&first), 1, "a forgotten heap's picks still own its set");
+        let (next, made) = set_of(heap);
+        assert!(made);
+        assert!(!Arc::ptr_eq(&first, &next));
+        super::forget_heap_at(heap);
+    }
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
@@ -13562,7 +14078,7 @@ mod picks_tests {
         for _ in 0..16 {
             let start = std::time::Instant::now();
             for _ in 0..16 {
-                picks.published = None;
+                picks.kept.published = None;
                 std::hint::black_box(picks.published_spans());
             }
             times.push(start.elapsed().as_nanos() / 16);
@@ -14132,24 +14648,24 @@ mod picks_tests {
 
     #[test]
     fn span_counts_keep_duplicates_when_one_endpoint_changes() {
-        use super::{SpanCounts, Spans, join_span, leave_span};
+        use super::{Change, SpanCounts, Spans, join_span, leave_span};
 
         let mut spans = Spans::default();
         let view = (Arc::new(1u32), 8, 24);
         let key = Arc::as_ptr(&view.0) as usize;
-        assert!(join_span(&mut spans, &view));
-        assert!(!join_span(&mut spans, &view));
+        assert!(join_span(&mut spans, &view) != Change::Nothing);
+        assert!(join_span(&mut spans, &view) == Change::Nothing);
         assert!(matches!(spans[&key].counts, SpanCounts::Same(2)));
         let inner = (view.0.clone(), 12, 24);
-        assert!(!join_span(&mut spans, &inner));
-        assert!(!leave_span(&mut spans, &view));
+        assert!(join_span(&mut spans, &inner) == Change::Nothing);
+        assert!(leave_span(&mut spans, &view) == Change::Nothing);
         assert_eq!(spans[&key].covers(), (8, 24));
-        assert!(leave_span(&mut spans, &view));
+        assert!(leave_span(&mut spans, &view) != Change::Nothing);
         assert_eq!(spans[&key].covers(), (12, 24));
-        assert!(leave_span(&mut spans, &inner));
+        assert!(leave_span(&mut spans, &inner) != Change::Nothing);
         assert!(spans.is_empty());
-        assert!(join_span(&mut spans, &inner));
-        assert!(leave_span(&mut spans, &inner));
+        assert!(join_span(&mut spans, &inner) != Change::Nothing);
+        assert!(leave_span(&mut spans, &inner) != Change::Nothing);
         assert!(spans.is_empty());
     }
 
