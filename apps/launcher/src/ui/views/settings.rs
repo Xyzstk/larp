@@ -2,7 +2,7 @@
 //! Settings, as one grid: a label column with the explanation under each label, and
 //! the control to its right. Jump links at the top lead to the sections.
 
-use super::folder_rows;
+use super::{folder_rows, recommend};
 use crate::core::config::Theme;
 use crate::core::larp::InputPreset;
 use crate::core::settings_schema::{self, Kind, Setting};
@@ -254,6 +254,7 @@ pub fn links(ui: &mut Ui, app: &mut App, p: &Palette) {
 pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
     let groups = settings_schema::groups();
 
+    recommend::row(ui, app, p);
     section(ui, app, p, LOOK);
     w::field(ui, p, "Look", "", "", "", |ui, _| {
         ui.horizontal(|ui| {

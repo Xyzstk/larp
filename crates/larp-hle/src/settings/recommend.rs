@@ -2,10 +2,10 @@
 //! best on a card of its kind and memory (`docs/recommended-settings.md` has
 //! the table and its sources), offered and never applied unasked.
 //!
-//! [`propose`] is the table as a function: this PC (`larp_gpu::hwinfo`) to
-//! lines of `key = value`, each with its reason, and to advice about what
-//! the layer does not set itself (the driver's shader heap, tools the player
-//! installs). [`changes`] keeps the lines that differ from what is set now.
+//! The table itself is `larp_recommend`, which the launcher uses too:
+//! [`propose`] takes this PC (`larp_gpu::hwinfo`) to lines of `key = value`,
+//! each with its reason, and [`changes`] keeps those that differ from what
+//! is set now.
 //! The menu shows them (current, proposed, reason) and applies them on the
 //! player's yes; `larp recommend` prints them and writes them with
 //! `--apply`. A line only ever names an option of the F10 menu.
@@ -14,340 +14,30 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use larp_game::settings::SETTINGS;
-use larp_gpu::hwinfo::{Hardware, Os, Vendor};
+use larp_gpu::hwinfo::Hardware;
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+pub use larp_recommend::{Advice, Change, Place, Proposal, changes, propose};
 
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, RIGHT, UP};
 use super::{State, extra, file};
 
-/// The card's kind, by its name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-    Rtx20,
-    Rtx30,
-    Rtx40,
-    Rtx50,
-    /// An NVIDIA card without ray tracing (GTX): release builds do not start on it.
-    NvidiaOld,
-    /// Radeon RX 6000.
-    Rdna2,
-    /// Radeon RX 7000.
-    Rdna3,
-    /// Radeon RX 9000.
-    Rdna4,
-    /// A Radeon before the RX 6000 (no ray tracing) or one built into a processor.
-    AmdOther,
-    /// Arc B-series.
-    ArcB,
-    /// Arc A-series: lacks a D3D12 feature the layer needs.
-    ArcA,
-    IntelOther,
-    Unknown,
-}
-
-/// The card's own memory, as the table groups it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Tier {
-    /// Under 6 GB.
-    Small,
-    Gb6,
-    Gb8,
-    /// 10 to 12 GB.
-    Gb12,
-    /// 16 GB and more.
-    Gb16,
-}
-
-pub fn family(hw: &Hardware) -> Family {
-    let name = hw.gpu.to_ascii_uppercase();
-    // The digits after `tag`, as a number ("RX 6700 XT" -> 6700).
-    let number_after = |tag: &str| -> Option<u32> {
-        let rest = &name[name.find(tag)? + tag.len()..];
-        let digits: String = rest.trim_start().chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok()
-    };
-    match hw.vendor {
-        Vendor::Nvidia => {
-            let ada = name.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ADA");
-            match number_after("RTX") {
-                _ if ada => Family::Rtx40,
-                Some(n) if (5000..6000).contains(&n) && !name.contains("QUADRO") => Family::Rtx50,
-                Some(n) if (4000..5000).contains(&n) && !name.contains("QUADRO") => Family::Rtx40,
-                Some(n) if (3000..4000).contains(&n) => Family::Rtx30,
-                Some(n) if (2000..3000).contains(&n) => Family::Rtx20,
-                // RTX A2000 and the like, Quadro RTX, Titan RTX: as the layer's
-                // own frame generation takes them (`larp_gpu::mfg`).
-                _ if name.contains("RTX") => Family::Rtx30,
-                _ => Family::NvidiaOld,
-            }
-        }
-        Vendor::Amd => match number_after("RX") {
-            Some(n) if n >= 9000 => Family::Rdna4,
-            Some(n) if n >= 7000 => Family::Rdna3,
-            Some(n) if n >= 6000 => Family::Rdna2,
-            _ => Family::AmdOther,
-        },
-        Vendor::Intel => match name.find("ARC").map(|i| &name[i..]) {
-            Some(arc) if arc.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.len() >= 4 && w.starts_with('B') && w[1..].chars().all(|c| c.is_ascii_digit())) => Family::ArcB,
-            Some(arc) if arc.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.len() >= 4 && w.starts_with('A') && w[1..4].chars().all(|c| c.is_ascii_digit())) => Family::ArcA,
-            _ => Family::IntelOther,
-        },
-        Vendor::Other => Family::Unknown,
+/// What a piece of advice says, in the player's language.
+pub fn advice_text(advice: &Advice) -> String {
+    let t = larp_core::i18n::text;
+    match advice {
+        Advice::Heap(mb) => larp_core::i18n::format("recommend.advice.heap", &[mb]),
+        Advice::ThirdPartyFrameGeneration => t("recommend.advice.fg_third_party").to_owned(),
+        Advice::OptiScalerOnAmd => t("recommend.advice.optiscaler_amd").to_owned(),
+        Advice::AmdMenus => t("recommend.advice.amd_menus").to_owned(),
+        Advice::ArcA => t("recommend.advice.arc_a").to_owned(),
+        Advice::ArcB => t("recommend.advice.arc_b").to_owned(),
+        Advice::NoRayTracing => t("recommend.advice.no_rt").to_owned(),
+        Advice::Integrated => t("recommend.advice.igpu").to_owned(),
+        Advice::LowMemory => t("recommend.advice.ram16").to_owned(),
+        Advice::FewThreads => t("recommend.advice.cpu").to_owned(),
+        Advice::SteamDeck => t("recommend.advice.deck").to_owned(),
+        Advice::Launcher(cmd) => larp_core::i18n::format("recommend.advice.launcher", &[cmd]),
     }
-}
-
-/// The tier of a card's memory in MiB. Drivers report a little under the
-/// nominal size (an 8 GB card as 8031), so each bound is well under it.
-pub const fn tier(vram_mb: u64) -> Tier {
-    match vram_mb {
-        0..5500 => Tier::Small,
-        5500..7000 => Tier::Gb6,
-        7000..9000 => Tier::Gb8,
-        9000..13500 => Tier::Gb12,
-        _ => Tier::Gb16,
-    }
-}
-
-/// The stream budget the layer takes when none is set: a third of the card's
-/// memory (`larp_gpu::pager`), in MiB.
-pub const fn auto_stream_mb(vram_mb: u64) -> u64 {
-    vram_mb / 3
-}
-
-/// Where a line's key is kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Place {
-    /// `settings.ini`, an option of `larp_game::settings::SETTINGS`.
-    Settings,
-    /// The menu's own file (`menu_style.ini`): the console and the budgets.
-    Menu,
-}
-
-/// When a line applies, by what is set now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Guard {
-    /// Whenever the value differs.
-    Always,
-    /// Only while a number of MiB above this is set.
-    AboveMb(u64),
-    /// Only while this value is set.
-    Is(&'static str),
-    /// Only while this value is not set.
-    Not(&'static str),
-}
-
-/// One recommended `key = value`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Line {
-    pub place: Place,
-    pub key: &'static str,
-    pub value: &'static str,
-    pub guard: Guard,
-    /// The message key of its reason.
-    pub why: &'static str,
-    /// Where it comes from and how many independent reports carry it.
-    pub evidence: &'static str,
-}
-
-/// What the layer does not set itself: said, never done.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Advice {
-    /// NVIDIA's shader heap is at the driver's default: `larp nv-profile --mb`.
-    Heap(u32),
-    /// Multi frame generation tools are the player's to install.
-    ThirdPartyFrameGeneration,
-    /// OptiScaler on Radeon: known crashes.
-    OptiScalerOnAmd,
-    /// Radeon: menus that close by themselves.
-    AmdMenus,
-    ArcA,
-    ArcB,
-    /// No ray tracing: release builds do not start.
-    NoRayTracing,
-    /// A processor's own graphics picked instead of the card.
-    Integrated,
-    /// 16 GB of memory or less.
-    LowMemory,
-    /// Eight logical processors or fewer.
-    FewThreads,
-    /// No reports from a Steam Deck.
-    SteamDeck,
-    /// The launcher fixes the console: start the other launcher.
-    Launcher(&'static str),
-}
-
-impl Advice {
-    pub fn text(&self) -> String {
-        let t = larp_core::i18n::text;
-        match self {
-            Advice::Heap(mb) => larp_core::i18n::format("recommend.advice.heap", &[mb]),
-            Advice::ThirdPartyFrameGeneration => t("recommend.advice.fg_third_party").to_owned(),
-            Advice::OptiScalerOnAmd => t("recommend.advice.optiscaler_amd").to_owned(),
-            Advice::AmdMenus => t("recommend.advice.amd_menus").to_owned(),
-            Advice::ArcA => t("recommend.advice.arc_a").to_owned(),
-            Advice::ArcB => t("recommend.advice.arc_b").to_owned(),
-            Advice::NoRayTracing => t("recommend.advice.no_rt").to_owned(),
-            Advice::Integrated => t("recommend.advice.igpu").to_owned(),
-            Advice::LowMemory => t("recommend.advice.ram16").to_owned(),
-            Advice::FewThreads => t("recommend.advice.cpu").to_owned(),
-            Advice::SteamDeck => t("recommend.advice.deck").to_owned(),
-            Advice::Launcher(cmd) => larp_core::i18n::format("recommend.advice.launcher", &[cmd]),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Proposal {
-    pub family: Family,
-    pub tier: Tier,
-    pub lines: Vec<Line>,
-    pub advice: Vec<Advice>,
-}
-
-const fn line(place: Place, key: &'static str, value: &'static str, guard: Guard, why: &'static str, evidence: &'static str) -> Line {
-    Line { place, key, value, guard, why, evidence }
-}
-
-/// The table: this PC to its recommended settings. `heap` is NVIDIA's shader
-/// heap as read (`None`: not read; `Some(None)`: the driver's default).
-///
-/// Pure: the same PC gives the same lines, and nothing is read or changed.
-pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
-    use Guard::{AboveMb, Always, Is, Not};
-    use Place::{Menu, Settings};
-    let (family, tier) = (family(hw), tier(hw.vram_mb));
-    let mut lines = Vec::new();
-    let mut advice = Vec::new();
-    // Cards the release builds do not run on get advice, and no settings.
-    let unsupported = match family {
-        Family::NvidiaOld | Family::AmdOther if hw.os != Os::SteamDeck => {
-            advice.push(if hw.vram_mb < 3000 { Advice::Integrated } else { Advice::NoRayTracing });
-            true
-        }
-        Family::ArcA => {
-            advice.push(Advice::ArcA);
-            true
-        }
-        Family::IntelOther | Family::Unknown => {
-            advice.push(Advice::Integrated);
-            true
-        }
-        _ => false,
-    };
-    if hw.os == Os::SteamDeck {
-        advice.push(Advice::SteamDeck);
-    }
-    if !unsupported && hw.os != Os::SteamDeck {
-        if family == Family::ArcB {
-            advice.push(Advice::ArcB);
-        }
-        // The console: Series S renders to 1080p with smaller pools.
-        if tier <= Tier::Gb12 {
-            lines.push(line(
-                Menu,
-                "console",
-                "series-s",
-                Always,
-                "recommend.why.console_s",
-                match tier {
-                    Tier::Gb12 => "settings-by-spec: 5 reports on 10-12 GB cards (RTX 3080, 3080 Ti, 3060, RX 6700/6700 XT); 2 run Series X at 1440p on an RTX 4070",
-                    Tier::Gb8 => "settings-by-spec: 10+ reports on 8 GB cards (Series X: 2 to 12 fps); docs/setup-and-quickstart.md",
-                    _ => "docs/setup-and-quickstart.md; settings-by-spec: 3 reports on 6 GB cards",
-                },
-            ));
-        }
-        // The output size: 4K down on small cards, 1440p where the card and the display carry it.
-        let wide = hw.display.is_some_and(|d| d.height >= 1440 && d.width * 9 == d.height * 16);
-        if tier <= Tier::Gb8 {
-            lines.push(line(Settings, "resolution", "1920x1080", Is("3840x2160"), "recommend.why.resolution_1080", "settings-by-spec: Series X at 4K on 8-12 GB cards gives 2 to 12 fps (4 reports)"));
-        } else if wide {
-            let guard = if tier >= Tier::Gb16 && hw.display.is_some_and(|d| d.height >= 2160) {
-                Not("3840x2160")
-            } else {
-                Always
-            };
-            lines.push(line(Settings, "resolution", "2560x1440", guard, "recommend.why.resolution_1440", "settings-by-spec: 7 reports (RTX 3080, 4070, 4070 Super, 4070 Ti, 4070 Ti Super, RX 6700, RX 9060 XT 16 GB)"));
-        }
-        // The upscaler's mode: it barely moves the frame rate (the processor
-        // is the limit), so it follows the card's memory.
-        match tier {
-            Tier::Gb8 => lines.push(line(Settings, "upscaler_mode", "balanced", Always, "recommend.why.mode_balanced", "settings-by-spec: pinned RTX 4060 preset with 6 confirmations, 4 more reports on RTX 3060 Ti/3070")),
-            Tier::Gb12 | Tier::Gb16 => lines.push(line(Settings, "upscaler_mode", "quality", Always, "recommend.why.mode_quality", "settings-by-spec: 8 reports (RTX 3080, 4070 family, 4090, RX 6700/6700 XT); 4 reports that the mode does not change the frame rate")),
-            _ => {}
-        }
-        // Texture detail: memory on the card.
-        match tier {
-            Tier::Small | Tier::Gb6 => lines.push(line(Settings, "texture_detail", "2 levels down", Always, "recommend.why.tex_2", "docs/setup-and-quickstart.md; settings-by-spec: 2 reports (low confidence)")),
-            Tier::Gb8 => lines.push(line(Settings, "texture_detail", "1 level down", Always, "recommend.why.tex_1", "settings-by-spec: pinned RTX 4060 preset with 6 confirmations, 3 more reports")),
-            _ => {}
-        }
-        // Frame generation, the built-in one, where the base rate carries it.
-        if tier >= Tier::Gb12 && matches!(family, Family::Rtx40 | Family::Rtx50 | Family::Rdna2 | Family::Rdna3 | Family::Rdna4) {
-            lines.push(line(Settings, "frame_generation", "2x", Is("default"), "recommend.why.fg_2x", "settings-by-spec: 6 reports (RTX 4070, 4070 Super, 4070 Ti Super, 4090, RX 6700, RX 9070 XT); on 8 GB cards 2 reports of a lower base rate, so not there"));
-        }
-        // The budgets: never above what the card has.
-        if tier <= Tier::Gb8 {
-            lines.push(line(Menu, "stream_budget", "default", Always, "recommend.why.stream_default", "larp findings (stream budget above the card's share ends in eviction and a frame-rate collapse; one under the title's pool starves streaming, #4320); settings-by-spec values from 2000 to 4500 disagree"));
-        } else {
-            lines.push(line(Menu, "stream_budget", "default", AboveMb(hw.vram_mb / 2), "recommend.why.stream_default", "larp findings: a stream budget near the card's memory ends in eviction"));
-        }
-        if hw.vram_mb > 0 {
-            lines.push(line(Menu, "card_budget", "default", AboveMb(hw.vram_mb), "recommend.why.card_default", "a VRAM limit above the card's memory limits nothing; v1.3.0 release notes (AMD)"));
-        }
-        if family == Family::Rdna4 {
-            lines.push(line(Settings, "global_illumination_quality", "high", Is("ultra"), "recommend.why.gi_high", "v1.3.0 release notes: triangle artifacts on cars at ultra on the RX 9070 XT"));
-        }
-        // Advice: what the layer does not set.
-        if hw.vendor == Vendor::Nvidia && heap.is_some_and(|h| h.is_none_or(|mb| mb < 1024)) {
-            advice.push(Advice::Heap(if hw.vram_mb < 11000 { 1024 } else { 2048 }));
-        }
-        if matches!(family, Family::Rtx20 | Family::Rtx30) {
-            advice.push(Advice::ThirdPartyFrameGeneration);
-        }
-        if hw.vendor == Vendor::Amd {
-            advice.push(Advice::OptiScalerOnAmd);
-            if tier >= Tier::Gb12 {
-                advice.push(Advice::AmdMenus);
-            }
-        }
-    }
-    if (1..=16).contains(&hw.ram_gb) {
-        advice.push(Advice::LowMemory);
-    }
-    if (1..=8).contains(&hw.threads) {
-        advice.push(Advice::FewThreads);
-    }
-    Proposal { family, tier, lines, advice }
-}
-
-/// A line that differs from what is set now.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Change {
-    pub line: Line,
-    /// What is set now, as the file has it (`default` when it has nothing).
-    pub from: String,
-    /// What fixes the option elsewhere (a variable, the command line), if
-    /// anything: shown, not changed.
-    pub fixed: Option<String>,
-}
-
-/// The lines of `p` that would change something, given each key's value now
-/// (`default` when none is set).
-pub fn changes(p: &Proposal, current: &dyn Fn(Place, &str) -> String) -> Vec<Change> {
-    p.lines
-        .iter()
-        .filter_map(|&line| {
-            let from = current(line.place, line.key);
-            let from = if from.trim().is_empty() { "default".to_owned() } else { from.trim().to_owned() };
-            let applies = match line.guard {
-                Guard::Always => true,
-                Guard::AboveMb(mb) => from.parse::<u64>().is_ok_and(|now| now > mb),
-                Guard::Is(v) => from.eq_ignore_ascii_case(v),
-                Guard::Not(v) => !from.eq_ignore_ascii_case(v),
-            };
-            (applies && !from.eq_ignore_ascii_case(line.value)).then_some(Change { line, from, fixed: None })
-        })
-        .collect()
 }
 
 /// This PC in one line: "GeForce RTX 3070, 8 GB · 32 GB RAM · 16 threads · Windows 11 · 2560x1440 144 Hz".
@@ -561,7 +251,7 @@ fn review(s: &State, hw: &Hardware, p: &Proposal, first: bool) -> Review {
         body.push((1, String::new(), Tone::Dim));
         body.push((1, larp_core::i18n::text("recommend.advice").to_owned(), Tone::Later));
         for a in &advice {
-            for (i, line) in menu::wrap(&a.text(), width - 2).into_iter().enumerate() {
+            for (i, line) in menu::wrap(&advice_text(a), width - 2).into_iter().enumerate() {
                 body.push((if i == 0 { 1 } else { 3 }, if i == 0 { format!("- {line}") } else { line }, Tone::Text));
             }
         }
@@ -729,7 +419,7 @@ pub fn offer() {
 mod tests {
     use super::*;
     use larp_game::settings::Page;
-    use larp_gpu::hwinfo::Display;
+    use larp_gpu::hwinfo::{Display, Os, Vendor};
 
     fn pc(gpu: &str, vendor: Vendor, vram_mb: u64) -> Hardware {
         Hardware {
@@ -740,140 +430,6 @@ mod tests {
             threads: 16,
             os: Os::Windows11,
             display: Some(Display { width: 2560, height: 1440, refresh_hz: 144, hdr: false }),
-        }
-    }
-
-    fn value<'a>(p: &'a Proposal, key: &str) -> Option<&'a str> {
-        p.lines.iter().find(|l| l.key == key).map(|l| l.value)
-    }
-
-    fn nothing_set(_: Place, key: &str) -> String {
-        if key == "console" { "series-x".to_owned() } else { String::new() }
-    }
-
-    #[test]
-    fn cards_are_told_by_their_names() {
-        let f = |name: &str, v| family(&pc(name, v, 8192));
-        assert_eq!(f("NVIDIA GeForce RTX 2070 SUPER", Vendor::Nvidia), Family::Rtx20);
-        assert_eq!(f("NVIDIA GeForce RTX 3060 Ti", Vendor::Nvidia), Family::Rtx30);
-        assert_eq!(f("NVIDIA GeForce RTX 4060 Laptop GPU", Vendor::Nvidia), Family::Rtx40);
-        assert_eq!(f("NVIDIA GeForce RTX 5070 Ti", Vendor::Nvidia), Family::Rtx50);
-        assert_eq!(f("NVIDIA RTX 2000 Ada Generation", Vendor::Nvidia), Family::Rtx40);
-        assert_eq!(f("NVIDIA RTX A2000", Vendor::Nvidia), Family::Rtx30);
-        assert_eq!(f("NVIDIA GeForce GTX 1660 SUPER", Vendor::Nvidia), Family::NvidiaOld);
-        assert_eq!(f("AMD Radeon RX 6700 XT", Vendor::Amd), Family::Rdna2);
-        assert_eq!(f("AMD Radeon RX 7800 XT", Vendor::Amd), Family::Rdna3);
-        assert_eq!(f("AMD Radeon RX 9070 XT", Vendor::Amd), Family::Rdna4);
-        assert_eq!(f("AMD Radeon RX 5700 XT", Vendor::Amd), Family::AmdOther);
-        assert_eq!(f("AMD Radeon RX 580 Series", Vendor::Amd), Family::AmdOther);
-        assert_eq!(f("AMD Radeon(TM) Graphics", Vendor::Amd), Family::AmdOther);
-        assert_eq!(f("Intel(R) Arc(TM) B580 Graphics", Vendor::Intel), Family::ArcB);
-        assert_eq!(f("Intel(R) Arc(TM) A770 Graphics", Vendor::Intel), Family::ArcA);
-        assert_eq!(f("Intel(R) UHD Graphics 770", Vendor::Intel), Family::IntelOther);
-    }
-
-    /// The memory a driver reports for a card of each nominal size.
-    #[test]
-    fn memory_tiers_take_what_drivers_report() {
-        assert_eq!(tier(4096), Tier::Small);
-        assert_eq!(tier(5980), Tier::Gb6);
-        assert_eq!(tier(8031), Tier::Gb8);
-        assert_eq!(tier(8192), Tier::Gb8);
-        assert_eq!(tier(10053), Tier::Gb12);
-        assert_eq!(tier(11264), Tier::Gb12);
-        assert_eq!(tier(12282), Tier::Gb12);
-        assert_eq!(tier(16200), Tier::Gb16);
-        assert_eq!(tier(24576), Tier::Gb16);
-    }
-
-    /// The table's 8 GB row (docs/recommended-settings.md): Series S, DLSS or
-    /// FSR balanced, textures one level down, the stream budget the layer's
-    /// own, and frame generation left alone.
-    #[test]
-    fn an_8_gb_card_gets_the_tables_row() {
-        for (name, vendor) in [("NVIDIA GeForce RTX 3070", Vendor::Nvidia), ("NVIDIA GeForce RTX 4060", Vendor::Nvidia), ("NVIDIA GeForce RTX 5060 Ti", Vendor::Nvidia), ("AMD Radeon RX 9060 XT", Vendor::Amd)] {
-            let p = propose(&pc(name, vendor, 8192), None);
-            assert_eq!(p.tier, Tier::Gb8, "{name}");
-            assert_eq!(value(&p, "console"), Some("series-s"), "{name}");
-            assert_eq!(value(&p, "upscaler_mode"), Some("balanced"), "{name}");
-            assert_eq!(value(&p, "texture_detail"), Some("1 level down"), "{name}");
-            assert_eq!(value(&p, "stream_budget"), Some("default"), "{name}");
-            assert_eq!(value(&p, "frame_generation"), None, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_6_gb_card_gets_series_s_and_the_coarsest_textures() {
-        let p = propose(&pc("NVIDIA GeForce RTX 2060", Vendor::Nvidia, 6144), None);
-        assert_eq!(value(&p, "console"), Some("series-s"));
-        assert_eq!(value(&p, "texture_detail"), Some("2 levels down"));
-        // The layer's default mode is performance already.
-        assert_eq!(value(&p, "upscaler_mode"), None);
-        assert_eq!(value(&p, "frame_generation"), None);
-    }
-
-    #[test]
-    fn a_12_gb_card_gets_series_s_quality_and_1440p_on_a_1440p_display() {
-        let p = propose(&pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282), None);
-        assert_eq!(value(&p, "console"), Some("series-s"));
-        assert_eq!(value(&p, "upscaler_mode"), Some("quality"));
-        assert_eq!(value(&p, "resolution"), Some("2560x1440"));
-        assert_eq!(value(&p, "frame_generation"), Some("2x"));
-        assert_eq!(value(&p, "texture_detail"), None);
-        // A 1080p display, an ultrawide one and one not known: the size is left alone.
-        for display in [Some(Display { width: 1920, height: 1080, refresh_hz: 60, hdr: false }), Some(Display { width: 3440, height: 1440, refresh_hz: 165, hdr: false }), None] {
-            let mut hw = pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282);
-            hw.display = display;
-            assert_eq!(value(&propose(&hw, None), "resolution"), None, "{display:?}");
-        }
-    }
-
-    /// RTX 20 and 30 have no DLSS frame generation of their own: none is
-    /// turned on, and the tools that add it are advice, never an action.
-    #[test]
-    fn rtx_30_gets_no_frame_generation_but_the_advice() {
-        let p = propose(&pc("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053), None);
-        assert_eq!(value(&p, "frame_generation"), None);
-        assert!(p.advice.contains(&Advice::ThirdPartyFrameGeneration));
-        assert_eq!(value(&p, "console"), Some("series-s"));
-        assert_eq!(value(&p, "upscaler_mode"), Some("quality"));
-    }
-
-    #[test]
-    fn a_16_gb_card_keeps_its_console_and_gets_quality_with_frame_generation() {
-        for (name, vendor) in [("NVIDIA GeForce RTX 4070 Ti SUPER", Vendor::Nvidia), ("AMD Radeon RX 7800 XT", Vendor::Amd), ("AMD Radeon RX 9070 XT", Vendor::Amd)] {
-            let p = propose(&pc(name, vendor, 16200), None);
-            assert_eq!(value(&p, "console"), None, "{name}");
-            assert_eq!(value(&p, "upscaler_mode"), Some("quality"), "{name}");
-            assert_eq!(value(&p, "frame_generation"), Some("2x"), "{name}");
-            assert_eq!(value(&p, "resolution"), Some("2560x1440"), "{name}");
-        }
-    }
-
-    /// Nothing known to harm is ever proposed: no stream budget or VRAM limit
-    /// but the layer's own, and OptiScaler on Radeon only as a warning.
-    #[test]
-    fn nothing_harmful_is_proposed_for_any_card() {
-        let cards = [
-            ("NVIDIA GeForce RTX 2060", Vendor::Nvidia, 6144),
-            ("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192),
-            ("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053),
-            ("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282),
-            ("NVIDIA GeForce RTX 5080", Vendor::Nvidia, 16200),
-            ("AMD Radeon RX 6600", Vendor::Amd, 8176),
-            ("AMD Radeon RX 6700 XT", Vendor::Amd, 12272),
-            ("AMD Radeon RX 9070 XT", Vendor::Amd, 16300),
-            ("Intel(R) Arc(TM) B580 Graphics", Vendor::Intel, 12216),
-        ];
-        for (name, vendor, vram) in cards {
-            let p = propose(&pc(name, vendor, vram), Some(None));
-            for l in &p.lines {
-                if matches!(l.key, "stream_budget" | "card_budget") {
-                    assert_eq!(l.value, "default", "{name}: {}", l.key);
-                }
-                assert_ne!((l.key, l.value), ("global_illumination_quality", "ultra"), "{name}");
-            }
-            assert_eq!(p.advice.contains(&Advice::OptiScalerOnAmd), vendor == Vendor::Amd, "{name}");
         }
     }
 
@@ -906,89 +462,6 @@ mod tests {
                 assert!(!l.evidence.is_empty());
             }
         }
-    }
-
-    /// Cards the release builds do not run on get advice and no settings.
-    #[test]
-    fn unsupported_cards_get_advice_and_no_settings() {
-        for (name, vendor, vram, advice) in [
-            ("NVIDIA GeForce GTX 1660 SUPER", Vendor::Nvidia, 6144, Advice::NoRayTracing),
-            ("AMD Radeon RX 5700 XT", Vendor::Amd, 8176, Advice::NoRayTracing),
-            ("Intel(R) Arc(TM) A770 Graphics", Vendor::Intel, 16256, Advice::ArcA),
-            ("Intel(R) UHD Graphics 770", Vendor::Intel, 128, Advice::Integrated),
-            ("AMD Radeon(TM) Graphics", Vendor::Amd, 512, Advice::Integrated),
-            ("", Vendor::Other, 0, Advice::Integrated),
-        ] {
-            let p = propose(&pc(name, vendor, vram), None);
-            assert!(p.lines.is_empty(), "{name}: {:?}", p.lines);
-            assert!(p.advice.contains(&advice), "{name}: {:?}", p.advice);
-        }
-        let mut deck = pc("AMD Custom GPU 0405", Vendor::Amd, 1024);
-        deck.os = Os::SteamDeck;
-        let p = propose(&deck, None);
-        assert!(p.lines.is_empty());
-        assert_eq!(p.advice.first(), Some(&Advice::SteamDeck));
-    }
-
-    /// The shader heap is advice (it needs Administrator), by the card's
-    /// memory, and only while the driver's default or less is set.
-    #[test]
-    fn the_shader_heap_is_advice_by_the_cards_memory() {
-        let eight = pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192);
-        let twelve = pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282);
-        assert!(propose(&eight, Some(None)).advice.contains(&Advice::Heap(1024)));
-        assert!(propose(&eight, Some(Some(512))).advice.contains(&Advice::Heap(1024)));
-        assert!(propose(&twelve, Some(None)).advice.contains(&Advice::Heap(2048)));
-        for read in [None, Some(Some(1024)), Some(Some(2048))] {
-            assert!(!propose(&eight, read).advice.iter().any(|a| matches!(a, Advice::Heap(_))), "{read:?}");
-        }
-        let amd = pc("AMD Radeon RX 6600", Vendor::Amd, 8176);
-        assert!(!propose(&amd, Some(None)).advice.iter().any(|a| matches!(a, Advice::Heap(_))));
-    }
-
-    #[test]
-    fn little_memory_and_few_threads_are_advice() {
-        let mut hw = pc("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 8192);
-        hw.ram_gb = 16;
-        hw.threads = 8;
-        let p = propose(&hw, None);
-        assert!(p.advice.contains(&Advice::LowMemory) && p.advice.contains(&Advice::FewThreads));
-        let p = propose(&pc("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 8192), None);
-        assert!(!p.advice.contains(&Advice::LowMemory) && !p.advice.contains(&Advice::FewThreads));
-    }
-
-    /// Only what differs is a change, and a guarded line only where its
-    /// guard holds: a stream budget above the card's share, 4K on a small
-    /// card, ultra global illumination on an RX 9000.
-    #[test]
-    fn changes_are_what_differs_and_guards_hold() {
-        let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None);
-        let keys = |list: &[Change]| list.iter().map(|c| c.line.key).collect::<Vec<_>>();
-        assert_eq!(keys(&changes(&p, &nothing_set)), ["console", "upscaler_mode", "texture_detail"]);
-        let set = |place: Place, key: &str| match (place, key) {
-            (Place::Menu, "console") => "series-s".to_owned(),
-            (_, "upscaler_mode") => "Balanced".to_owned(),
-            (_, "texture_detail") => "1 level down".to_owned(),
-            (_, "stream_budget") => "4000".to_owned(),
-            (_, "resolution") => "3840x2160".to_owned(),
-            _ => String::new(),
-        };
-        let list = changes(&p, &set);
-        assert_eq!(keys(&list), ["resolution", "stream_budget"]);
-        assert_eq!(list[1].from, "4000");
-        // A 12 GB card keeps a budget under half its memory, loses one above.
-        let p = propose(&pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282), None);
-        let with = |mb: &'static str| move |_: Place, key: &str| if key == "stream_budget" { mb.to_owned() } else { String::new() };
-        assert!(!keys(&changes(&p, &with("4000"))).contains(&"stream_budget"));
-        assert!(keys(&changes(&p, &with("7000"))).contains(&"stream_budget"));
-        // Frame generation the player turned off stays off.
-        let off = |_: Place, key: &str| if key == "frame_generation" { "off".to_owned() } else { String::new() };
-        assert!(!keys(&changes(&p, &off)).contains(&"frame_generation"));
-        assert!(keys(&changes(&p, &nothing_set)).contains(&"frame_generation"));
-        let p = propose(&pc("AMD Radeon RX 9070 XT", Vendor::Amd, 16300), None);
-        let ultra = |_: Place, key: &str| if key == "global_illumination_quality" { "ultra".to_owned() } else { String::new() };
-        assert!(keys(&changes(&p, &ultra)).contains(&"global_illumination_quality"));
-        assert!(!keys(&changes(&p, &nothing_set)).contains(&"global_illumination_quality"));
     }
 
     /// `larp recommend --apply`: the changes reach the two files, the other
@@ -1033,40 +506,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_16_gb_card_on_4k_keeps_explicit_4k_resolution() {
-        let mut hw = pc("NVIDIA GeForce RTX 5080", Vendor::Nvidia, 15977);
-        hw.display = Some(Display {
-            width: 3840,
-            height: 2160,
-            refresh_hz: 160,
-            hdr: false,
-        });
-        let p = propose(&hw, Some(Some(2048)));
-        let fresh = changes(&p, &nothing_set);
-        assert!(
-            fresh.iter().any(|c| c.line.key == "resolution" && c.line.value == "2560x1440")
-        );
-        let kept = changes(&p, &|place, key| match (place, key) {
-            (Place::Settings, "resolution") => "3840x2160".to_owned(),
-            _ => nothing_set(place, key),
-        });
-        assert!(
-            kept.iter().all(|c| c.line.key != "resolution"),
-            "{kept:?}"
-        );
-
-        let mut hw12 = pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282);
-        hw12.display = hw.display;
-        let p12 = propose(&hw12, Some(Some(2048)));
-        let down = changes(&p12, &|place, key| match (place, key) {
-            (Place::Settings, "resolution") => "3840x2160".to_owned(),
-            _ => nothing_set(place, key),
-        });
-        assert!(
-            down.iter().any(|c| c.line.key == "resolution" && c.line.value == "2560x1440")
-        );
-    }
     /// The question changes nothing by itself: the cursor starts on "Not
     /// now", Enter there and Escape leave every setting as it was, and only
     /// Apply writes. "Never ask" is remembered.

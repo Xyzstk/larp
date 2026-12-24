@@ -1579,6 +1579,10 @@ name = "larp-archives"
 version = "0.1.0"
 
 [[package]]
+name = "larp-recommend"
+version = "0.1.0"
+
+[[package]]
 name = "larpcity-launcher"
 version = "0.1.0"
 dependencies = [
@@ -1586,6 +1590,7 @@ dependencies = [
  "egui_kittest",
  "image",
  "larp-archives",
+ "larp-recommend",
  "libc",
  "rfd",
  "roxmltree",

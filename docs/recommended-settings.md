@@ -10,6 +10,7 @@ larp can look at your PC and propose the settings that players with the same kin
   - *Never ask* changes nothing and is remembered (`recommend_prompt = never` in `menu_style.ini` beside `settings.ini`). Writing that line yourself before the first start turns the question off; there is no environment variable for it.
 - **Any time:** F10 > **Recommend settings for my PC** (Display tab of the new look, end of the Picture page of the classic panel). It shows the same review with **Apply** and **Cancel**.
 - **Command line:** `larp.exe recommend [<game exe or folder>]` prints the proposal with the source of each line and changes nothing; `larp.exe recommend --apply` writes it.
+- **In the launcher:** Settings > **Use recommended settings** shows the same lines for your card. You can untick any of them before you choose **Set these**, and **Put my settings back** undoes it. See [the launcher](launcher.md#recommended-settings).
 
 An option that an environment variable or the command line fixes (`LARP_UPSCALER_SCALE`, `--stream-budget`, the `--console` the `series-s.cmd` / `series-x.cmd` launchers pass) is shown as fixed and left alone; for the console the advice names the launcher to start instead.
 

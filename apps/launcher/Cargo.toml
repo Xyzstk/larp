@@ -38,6 +38,7 @@ serde_json = "1"
 sha2 = "0.10"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 roxmltree = "0.20"
+larp-recommend = { path = "../../crates/larp-recommend" }
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }

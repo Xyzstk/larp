@@ -104,6 +104,11 @@ pub fn confirm(ctx: &egui::Context, app: &mut App, p: &Palette) {
             "Every setting on this page returns to LARP's default. What is set in the F10 menu for these goes back too. Everything else in the files is kept.".to_owned(),
             "Reset",
         ),
+        Confirm::PutSettingsBack => (
+            "Go back to the other console too?",
+            "The recommended settings changed the console, and you have saves. The two consoles do not share all they keep. If you go on, the console goes back with the other settings.".to_owned(),
+            "Put all back",
+        ),
     };
     let mut choice = None;
     let modal = egui::Modal::new(egui::Id::new("confirm")).show(ctx, |ui| {

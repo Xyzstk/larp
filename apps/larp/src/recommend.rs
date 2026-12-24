@@ -80,7 +80,7 @@ pub fn run(exe: Option<&Path>, apply: bool, heap: Option<HeapRead>) -> Result<()
     if !proposal.advice.is_empty() {
         println!("\n{}", larp_core::i18n::text("recommend.advice"));
         for a in &proposal.advice {
-            println!("  - {}", a.text());
+            println!("  - {}", recommend::advice_text(a));
             // The command for this executable, as the advisor gives it at the start.
             if let (Advice::Heap(mb), Some(read)) = (a, &heap) {
                 for line in crate::advisor::heap_fix_for(None, &read.target, *mb) {

@@ -4,6 +4,7 @@
 //! touched are written back byte for byte: comments, blank lines, spacing, the BOM
 //! and each line's own line ending (CRLF or LF) are kept.
 
+use super::replaced::KeptLine;
 use std::collections::BTreeMap;
 
 /// How a file treats comments and values.
@@ -182,6 +183,21 @@ impl KeyValueFile {
             let (k, v, _) = self.split_line(body)?;
             self.same_key(k, key).then(|| self.decode(v))
         })
+    }
+
+    /// Every active line for `key` as it is, with its place.
+    pub(crate) fn lines_of(&self, key: &str) -> Vec<KeptLine> {
+        KeptLine::find(&self.lines, |line| {
+            self.split_line(split_ending(line).0)
+                .is_some_and(|(k, _, _)| self.same_key(k, key))
+        })
+    }
+
+    /// Makes `kept` the active lines for `key`.
+    pub(crate) fn put_lines(&mut self, key: &str, kept: &[KeptLine]) {
+        let now = self.lines_of(key);
+        let nl = self.newline();
+        KeptLine::put(&mut self.lines, &now, kept, nl);
     }
 
     pub fn keys(&self) -> Vec<String> {

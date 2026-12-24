@@ -1344,3 +1344,153 @@ fn old_saves_are_brought_in_after_asking() {
     assert!(app.confirm.is_none());
     assert_eq!(last_kind(&app), NoticeKind::Error);
 }
+
+/// A card of 8 GB, for which the table changes the most.
+fn card_8_gb() -> GpuInfo {
+    GpuInfo::from_adapters(vec![Adapter {
+        name: "NVIDIA GeForce RTX 3070".into(),
+        vendor: Vendor::Nvidia,
+        vram: 8 << 30,
+        driver: String::new(),
+    }])
+}
+
+fn reviewed(app: &mut App) -> larpcity_launcher::core::recommend::Review {
+    app.review_recommended();
+    app.recommended.take().expect("there is something to change")
+}
+
+#[test]
+fn recommended_settings_are_shown_first_then_set_and_can_be_undone() {
+    let (d, mut app) = windows_app("recommended");
+    app.gpu = card_8_gb();
+    let own = d.larp_root.join("data").join(demo::PROFILE).join("settings.ini");
+    let menu = own.with_file_name("menu_style.ini");
+    let options = d.larp_root.join("options.ini");
+    let env = d.larp_root.join("user.env");
+    let settings = "; mine\n[picture]\nresolution = 3840x2160 ; big\nupscaler_mode = quality\nhdr = on\n";
+    std::fs::write(&own, settings).unwrap();
+    std::fs::write(&menu, "stream_budget = 6000\nstyle = new\n").unwrap();
+    std::fs::write(&options, "frame_rate = 60\nstream_budget = 5000\n").unwrap();
+    app.reload_files();
+    let variables = read(&env);
+
+    let mut review = reviewed(&mut app);
+    let keys: Vec<&str> = review.items.iter().map(|i| i.change.line.key).collect();
+    assert_eq!(
+        keys,
+        ["console", "resolution", "upscaler_mode", "texture_detail", "stream_budget"]
+    );
+    assert!(review.items.iter().all(|i| i.left.is_none()));
+    // There are saves, so the player decides about the console. All else is ticked.
+    for item in &review.items {
+        let console = item.change.line.key == "console";
+        assert_eq!((item.on, item.note.is_some()), (!console, console));
+    }
+    review.items[0].on = true;
+    assert_eq!(read(&own), settings, "looking changes nothing");
+    assert_eq!(app.cfg.profile, ConsoleProfile::SeriesX);
+
+    app.apply_recommended(&review);
+    assert_eq!(last_kind(&app), NoticeKind::Success);
+    assert_eq!(app.cfg.profile, ConsoleProfile::SeriesS);
+    assert_eq!(
+        read(&own),
+        "; mine\n[picture]\nresolution = 1920x1080 ; big\nupscaler_mode = balanced\nhdr = on\ntexture_detail = 1 level down\n"
+    );
+    assert_eq!(read(&menu), "style = new\nrecommend_prompt = done\n");
+    assert_eq!(read(&options), "frame_rate = 60\n");
+    assert_eq!(read(&env), variables);
+    app.review_recommended();
+    assert!(app.recommended.is_none(), "nothing is left to change");
+
+    // The player picks another mode, closes the launcher, and wants the rest back.
+    app.set_setting(setting("LARP_UPSCALER_SCALE"), Some("performance"));
+    let saved = larpcity_launcher::core::config::Config::load(&d.dirs);
+    assert_eq!(saved.recommended_undo, app.cfg.recommended_undo);
+    app.cfg = saved;
+    app.undo_recommended();
+    // The console goes back too, and there are saves.
+    let asked = app.confirm.take().expect("a question");
+    app.confirmed(asked);
+    assert_eq!(app.cfg.profile, ConsoleProfile::SeriesX);
+    assert_eq!(
+        read(&own),
+        "; mine\n[picture]\nresolution = 3840x2160 ; big\nupscaler_mode = performance\nhdr = on\n"
+    );
+    assert_eq!(read(&menu), "stream_budget = 6000\nstyle = new\n");
+    assert_eq!(read(&options), "frame_rate = 60\nstream_budget = 5000\n");
+    assert!(app.cfg.recommended_undo.is_empty());
+    assert!(app.notices.last().unwrap().text.contains("left as they are"));
+}
+
+#[test]
+fn the_console_is_ticked_for_a_player_without_saves() {
+    let (d, mut app) = windows_app("recommended-new");
+    app.gpu = card_8_gb();
+    let profile = d.larp_root.join("data").join(demo::PROFILE);
+    for part in ["saves", "storage"] {
+        std::fs::remove_dir_all(profile.join(part)).unwrap();
+    }
+    let review = reviewed(&mut app);
+    assert_eq!(review.items[0].change.line.key, "console");
+    assert!(review.items.iter().all(|i| i.on && i.note.is_none()));
+    app.apply_recommended(&review);
+    assert_eq!(app.cfg.profile, ConsoleProfile::SeriesS);
+}
+
+#[test]
+fn recommended_settings_leave_alone_what_is_unticked_or_fixed() {
+    let (d, mut app) = windows_app("recommended-fixed");
+    app.gpu = card_8_gb();
+    std::fs::write(
+        d.larp_root.join("user.ps1"),
+        "$env:LARP_UPSCALER_SCALE = 'quality'\n",
+    )
+    .unwrap();
+    let env = d.larp_root.join("user.env");
+    std::fs::write(&env, "LARP_TEXTURE_DETAIL=full\n").unwrap();
+    app.reload_files();
+    let mut review = reviewed(&mut app);
+    let left = |r: &larpcity_launcher::core::recommend::Review, key: &str| {
+        let item = r.items.iter().find(|i| i.change.line.key == key);
+        item.unwrap().left.clone()
+    };
+    assert!(left(&review, "upscaler_mode").unwrap().contains("user.ps1"));
+    assert!(left(&review, "texture_detail").unwrap().contains("user.env"));
+    assert_eq!(left(&review, "console"), None);
+    for item in &mut review.items {
+        item.on = item.change.line.key != "console";
+    }
+    app.apply_recommended(&review);
+    assert_eq!(app.cfg.profile, ConsoleProfile::SeriesX);
+    assert!(app.cfg.recommended_undo.is_empty(), "nothing was changed");
+    assert_eq!(read(&env), "LARP_TEXTURE_DETAIL=full\n");
+    // Positive control: the console alone, ticked again.
+    for item in &mut review.items {
+        item.on = true;
+    }
+    app.apply_recommended(&review);
+    assert_eq!(app.cfg.profile, ConsoleProfile::SeriesS);
+}
+
+#[test]
+fn a_second_recommendation_still_goes_back_to_the_players_own_values() {
+    let (d, mut app) = windows_app("recommended-twice");
+    let own = d.larp_root.join("data").join(demo::PROFILE).join("settings.ini");
+    std::fs::write(&own, "[picture]\nupscaler_mode = performance\n").unwrap();
+    for (name, gb, mode) in [("3070", 8, "balanced"), ("4080", 16, "quality")] {
+        app.gpu = GpuInfo::from_adapters(vec![Adapter {
+            name: format!("NVIDIA GeForce RTX {name}"),
+            vendor: Vendor::Nvidia,
+            vram: gb << 30,
+            driver: String::new(),
+        }]);
+        let review = reviewed(&mut app);
+        app.apply_recommended(&review);
+        assert!(read(&own).contains(&format!("upscaler_mode = {mode}\n")));
+    }
+    app.undo_recommended();
+    assert!(read(&own).contains("upscaler_mode = performance\n"));
+    assert_eq!(app.cfg.profile, ConsoleProfile::SeriesX);
+}

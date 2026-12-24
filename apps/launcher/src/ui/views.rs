@@ -11,6 +11,7 @@ mod home;
 mod onboarding;
 mod overlays;
 mod pages;
+mod recommend;
 mod settings;
 mod verify;
 
@@ -101,6 +102,10 @@ impl Shell {
             self.app.search_selected = 0;
             self.app.focus_search = true;
         }
+        let scale = ctx.pixels_per_point();
+        self.app.monitor = ctx
+            .input(|i| i.viewport().monitor_size)
+            .map(|s| ((s.x * scale).round() as u32, (s.y * scale).round() as u32));
         let p = theme::palette(self.app.cfg.theme);
         let art = self.art.get_or_insert_with(|| Art::load(ctx));
         let app = &mut self.app;
@@ -152,6 +157,7 @@ impl Shell {
             toasts(ctx, app, &p, footer_rect.height() + 28.0);
             overlays::search(ctx, app, &p);
             overlays::confirm(ctx, app, &p);
+            recommend::review(ctx, app, &p);
         } else {
             self.shown = None;
             onboarding::show(ctx, app, art, &p);

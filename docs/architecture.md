@@ -19,6 +19,7 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 | [`larp-formats`](../crates/larp-formats/src/lib.rs) | Pure platform data-format transformations: texture layouts in [`texture.rs`](../crates/larp-formats/src/texture.rs), BCPack in [`bcpack.rs`](../crates/larp-formats/src/bcpack.rs), and XMA in [`xma.rs`](../crates/larp-formats/src/xma.rs). |
 | [`larp-pipeline`](../crates/larp-pipeline/src/lib.rs) | Deterministic offline converters and content-addressed caching of their outputs. |
 | [`larp-game`](../crates/larp-game/src/lib.rs) | Title-specific build identification, container formats, settings and hook definitions. |
+| [`larp-recommend`](../crates/larp-recommend/src/lib.rs) | The recommended settings for a graphics card, as a table without dependencies; used by the F10 menu, `larp recommend` and the launcher. |
 | [`larp-tracy`](../crates/larp-tracy/src/lib.rs) | Optional profiling instrumentation shared across subsystems. |
 
 ## How the pieces fit together

@@ -11,6 +11,7 @@
 //! case-sensitive, and a key left at the game's default says `default`.
 
 use super::Os;
+use super::replaced::KeptLine;
 use super::settings_schema::{Kind, Setting};
 use std::path::{Path, PathBuf};
 
@@ -184,6 +185,13 @@ impl Shared {
         })
     }
 
+    /// `value` as F10's file has it, or why it cannot be written.
+    pub fn written(&self, value: &str) -> Result<String, String> {
+        self.listed(value)
+            .map(|v| self.in_file(v))
+            .ok_or_else(|| format!("{value:?} is not a value of {}.", self.key))
+    }
+
     /// `value` (one of the list) as F10 writes it into its file.
     fn in_file(&self, value: &str) -> String {
         match (self.key, value) {
@@ -249,6 +257,10 @@ impl GameFile {
         }
     }
 
+    pub fn store(&self) -> Store {
+        self.store
+    }
+
     /// A file that is not there is an empty one. One in another encoding is not
     /// guessed at: the game reads it, and the launcher leaves it alone.
     pub fn load(path: &Path, store: Store) -> std::io::Result<Self> {
@@ -310,6 +322,18 @@ impl GameFile {
         (!value.is_empty() && !value.eq_ignore_ascii_case("default")).then_some(value)
     }
 
+    /// Every line for `key` as it is, with its place.
+    pub(crate) fn lines_of(&self, key: &str) -> Vec<KeptLine> {
+        KeptLine::find(&self.lines, |l| self.entry(l).is_some_and(|(k, _)| k == key))
+    }
+
+    /// Makes `kept` the lines for `key`.
+    pub(crate) fn put_lines(&mut self, key: &str, kept: &[KeptLine]) {
+        let now = self.lines_of(key);
+        let nl = self.newline();
+        KeptLine::put(&mut self.lines, &now, kept, nl);
+    }
+
     fn newline(&self) -> &'static str {
         let crlf = self.lines.iter().filter(|l| l.ends_with("\r\n")).count();
         let all = self.lines.iter().filter(|l| l.ends_with('\n')).count();
@@ -329,7 +353,7 @@ impl GameFile {
     }
 
     /// Sets `key`, or puts it back to the game's default for `None`.
-    fn set(&mut self, key: &str, value: Option<&str>) {
+    pub(crate) fn set(&mut self, key: &str, value: Option<&str>) {
         let text = match (value, self.store) {
             (Some(v), _) => v,
             (None, Store::Settings) => "default",
@@ -471,20 +495,17 @@ impl GameSettings {
         Some(entry.listed(raw).unwrap_or(raw).to_owned())
     }
 
+    /// The line for `key`, for those that have no row in the launcher.
+    pub fn line(&self, store: Store, key: &str) -> Option<String> {
+        self.file(store).as_ref().ok()?.get(key).map(str::to_owned)
+    }
+
     /// Changes one choice (`None`: the game's default). The file is read again first,
     /// so what F10 wrote since stays.
     pub fn write(&mut self, entry: &Shared, value: Option<&str>) -> Result<(), String> {
         let mut file = load(&self.dir, entry.store)?;
         let before = file.clone();
-        let text = match value {
-            Some(v) => Some(
-                entry
-                    .listed(v)
-                    .map(|v| entry.in_file(v))
-                    .ok_or_else(|| format!("{v:?} is not a value of {}.", entry.key))?,
-            ),
-            None => None,
-        };
+        let text = value.map(|v| entry.written(v)).transpose()?;
         file.set(entry.key, text.as_deref());
         if file != before {
             let path = self.dir.join(entry.store.file_name());

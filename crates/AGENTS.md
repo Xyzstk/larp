@@ -3,6 +3,8 @@
 - `larp-pe` reads PE structures. `larp-loader` prepares and maps images and
   binds imports. `larp-hle` supplies the console services behind those imports.
   Per-build compatibility adapters and detection live in `larp-game`.
+- `larp-recommend` is the table of recommended settings, without dependencies:
+  F10, `larp recommend` and the launcher (`apps/launcher`) all take it from there.
 - `larp-pipeline` reads pipeline descriptions. `larp-shader` translates shader
   containers through decoding, lowering, and DXIL emission. `larp-gpu` handles
   the resulting shaders, pipelines, resources, and presentation.

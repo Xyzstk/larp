@@ -15,6 +15,7 @@ publish = false
 larp-core = { path = "crates/larp-core" }
 larp-archives = { path = "crates/larp-archives" }
 larp-pe = { path = "crates/larp-pe" }
+larp-recommend = { path = "crates/larp-recommend" }
 larp-loader = { path = "crates/larp-loader" }
 larp-hle = { path = "crates/larp-hle" }
 larp-gpu = { path = "crates/larp-gpu" }

@@ -75,6 +75,8 @@ pub struct Config {
     pub banner: String,
     /// Which of LARP's three mods folders a file dropped on the Mods page goes to.
     pub mods_drop: super::mods::Place,
+    /// What the recommended settings replaced, for putting it back.
+    pub recommended_undo: Vec<super::replaced::Record>,
 }
 
 impl Default for Config {
@@ -103,6 +105,7 @@ impl Default for Config {
             include_dumps_in_reports: false,
             banner: String::new(),
             mods_drop: super::mods::Place::Larp,
+            recommended_undo: Vec::new(),
         }
     }
 }

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Launcher state and everything the screens can ask it to do. No drawing here.
 
+mod recommend;
+
 use crate::core::config::{AppDirs, Config, ConsoleProfile, Theme};
 use crate::core::gamesettings::{self, GameSettings, Shared};
 use crate::core::inifile::{Dialect, KeyValueFile};
 use crate::core::larp::{ConsoleBuffer, Ended, Running, Wake};
+use crate::core::recommend::Review;
 use crate::core::releases::{Flavor, Freshness, Kind, Release, ReleaseCache};
+use crate::core::replaced::Folders;
 use crate::core::search::Entry;
 use crate::core::settings_schema::{self, Setting, Target};
 use crate::core::stats::{Session, Stats};
@@ -117,6 +121,8 @@ pub enum Confirm {
     BringInSaves(saves::Found),
     Rollback,
     ResetSettings,
+    /// Put back what the recommended settings replaced, the console with them.
+    PutSettingsBack,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +143,7 @@ pub enum Action {
     RefreshReleases,
     ToggleTheme,
     OpenUrl(String),
+    Recommended,
     Setting(&'static str),
 }
 
@@ -169,6 +176,10 @@ pub struct App {
     pub console: ConsoleBuffer,
     pub notices: Vec<Notice>,
     pub confirm: Option<Confirm>,
+    /// The recommended settings, while the player looks at them.
+    pub recommended: Option<Review>,
+    /// The size in pixels of the display the window is on.
+    pub monitor: Option<(u32, u32)>,
     pub search_open: bool,
     pub search_query: String,
     pub search_selected: usize,
@@ -185,6 +196,8 @@ pub struct App {
     pub game_settings: Option<GameSettings>,
     /// The installed LARP version when they were read: an older one may lack a key.
     game_settings_version: Option<String>,
+    /// The folders those files and LARP's own are in, when `game_settings` is known.
+    settings_folders: Option<Folders>,
     /// When they were last read: F10 can change them at any time.
     game_settings_read: std::time::Instant,
     /// Settings that something the launcher does not write to sets, and what.
@@ -316,6 +329,8 @@ impl App {
             console: ConsoleBuffer::default(),
             notices: Vec::new(),
             confirm: None,
+            recommended: None,
+            monitor: None,
             search_open: false,
             search_query: String::new(),
             search_selected: 0,
@@ -327,6 +342,7 @@ impl App {
             controls_exists: false,
             game_settings: None,
             game_settings_version: None,
+            settings_folders: None,
             game_settings_read: std::time::Instant::now(),
             set_elsewhere: Vec::new(),
             safe_mode: None,
@@ -388,6 +404,7 @@ impl App {
             }
         }
         app.reload_files();
+        app.say_if_cut_short();
         app
     }
 
@@ -885,6 +902,10 @@ impl App {
         self.game_settings = self
             .profile()
             .map(|profile| GameSettings::load(self.data_dir().join(profile)));
+        self.settings_folders = self
+            .game_settings
+            .as_ref()
+            .map(|g| Folders::of(&self.larp_root(), &g.dir, &self.places().env_file));
     }
     /// What sets a variable in a place the launcher only reads. It wins over F10's file.
     fn find_set_elsewhere(&self) -> Vec<(&'static str, &'static str)> {
@@ -896,19 +917,21 @@ impl App {
         };
         gamesettings::SHARED
             .iter()
-            .filter_map(|s| {
+            .map(|s| s.var)
+            .chain([recommend::TEXTURE_DETAIL])
+            .filter_map(|var| {
                 let named = script.lines().any(|l| {
                     let l = l.trim_start();
                     !l.starts_with('#')
                         && l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                            .any(|word| word.eq_ignore_ascii_case(s.var))
+                            .any(|word| word.eq_ignore_ascii_case(var))
                 });
                 if named {
-                    Some((s.var, "user.ps1"))
-                } else if self.os == Os::Linux && self.linux_env.get(s.var).is_some() {
-                    Some((s.var, "linux.env"))
-                } else if self.os == Os::Linux && self.user.get(s.var).is_some() {
-                    Some((s.var, "the environment the launcher was started in"))
+                    Some((var, "user.ps1"))
+                } else if self.os == Os::Linux && self.linux_env.get(var).is_some() {
+                    Some((var, "linux.env"))
+                } else if self.os == Os::Linux && self.user.get(var).is_some() {
+                    Some((var, "the environment the launcher was started in"))
                 } else {
                     None
                 }
@@ -1815,6 +1838,12 @@ impl App {
                 Action::BackupSaves,
             ),
             e(
+                "Use recommended settings",
+                "best preset optimal graphics card performance",
+                "Action",
+                Action::Recommended,
+            ),
+            e(
                 "Bring in existing saves",
                 "import old save copy transfer migrate move connect",
                 "Action",
@@ -1937,6 +1966,10 @@ impl App {
                 self.save_cfg();
             }
             Action::OpenUrl(url) => self.open_url(&url),
+            Action::Recommended => {
+                self.page = Page::Settings;
+                self.review_recommended();
+            }
             Action::Setting(key) => {
                 self.page = Page::Settings;
                 self.scroll_to = Some(key);
@@ -1951,6 +1984,7 @@ impl App {
             Confirm::BringInSaves(found) => self.bring_in_saves(&found),
             Confirm::Rollback => self.rollback(),
             Confirm::ResetSettings => self.reset_settings(),
+            Confirm::PutSettingsBack => self.put_settings_back(),
         }
     }
 }

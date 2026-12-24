@@ -56,6 +56,10 @@ pub struct Adapter {
 }
 
 impl Adapter {
+    /// Whether the name says which card it is; from sysfs only its number is known.
+    pub fn model_known(&self) -> bool {
+        !self.name.contains("(0x")
+    }
     /// A card of its own, as opposed to graphics built into the processor.
     pub fn is_discrete(&self) -> bool {
         let n = self.name.to_ascii_lowercase();
@@ -219,12 +223,10 @@ fn read_adapters() -> Vec<Adapter> {
             let key = class.open_subkey(k).ok()?;
             let name: String = key.get_value("DriverDesc").ok()?;
             let id: String = key.get_value("MatchingDeviceId").unwrap_or_default();
+            // Not `HardwareInformation.MemorySize`: its 32 bits cannot say 4 GB or more,
+            // so a large card would pass for a small one.
             let vram = key
                 .get_value::<u64, _>("HardwareInformation.qwMemorySize")
-                .or_else(|_| {
-                    key.get_value::<u32, _>("HardwareInformation.MemorySize")
-                        .map(u64::from)
-                })
                 .unwrap_or(0);
             Some(Adapter {
                 name,

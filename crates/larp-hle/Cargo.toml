@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 larp-core.workspace = true
+larp-recommend.workspace = true
 larp-gpu.workspace = true
 larp-loader.workspace = true
 larp-pe.workspace = true

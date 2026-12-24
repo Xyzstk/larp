@@ -1174,3 +1174,44 @@ fn settings_links_mark_the_section_in_view() {
     h.run_steps(40);
     assert!(marked(&h, "Discord") && !marked(&h, "Display"));
 }
+
+/// The whole way by its controls, in a low window: the buttons of the review stay in
+/// reach whatever the list needs.
+#[test]
+fn the_recommended_settings_are_reviewed_before_they_are_set() {
+    let mut app = demo_app("ui-recommended");
+    app.gpu = GpuInfo::from_adapters(vec![Adapter {
+        name: "NVIDIA GeForce RTX 3070".into(),
+        vendor: Vendor::Nvidia,
+        vram: 8 << 30,
+        driver: String::new(),
+    }]);
+    app.page = Page::Settings;
+    let mut h = harness(app, [900.0, 520.0]);
+    assert!(h.query_by_label("Put my settings back").is_none());
+    click_in_view(&mut h, "Use recommended settings");
+    assert!(has(&h, "Recommended settings for this PC") && has(&h, "Console: Series S"));
+    assert!(has(&h, "Now: Series X."));
+    let window = h.ctx.content_rect();
+    for button in ["Cancel", "Set these"] {
+        assert!(window.contains_rect(h.get_by_label(button).rect()), "{button}");
+    }
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(h.state().app.recommended.is_none());
+    assert_eq!(h.state().app.cfg.profile, ConsoleProfile::SeriesX);
+
+    click_in_view(&mut h, "Use recommended settings");
+    // Not ticked by itself, because the demo folder has saves.
+    click_in_view(&mut h, "Console: Series S");
+    h.get_by_label("Set these").click();
+    h.run_steps(3);
+    assert_eq!(h.state().app.cfg.profile, ConsoleProfile::SeriesS);
+    click_in_view(&mut h, "Put my settings back");
+    // The demo folder has saves, so the console does not go back unasked.
+    assert_eq!(h.state().app.cfg.profile, ConsoleProfile::SeriesS);
+    h.get_by_label("Put all back").click();
+    h.run_steps(3);
+    assert_eq!(h.state().app.cfg.profile, ConsoleProfile::SeriesX);
+    assert!(h.query_by_label("Put my settings back").is_none());
+}

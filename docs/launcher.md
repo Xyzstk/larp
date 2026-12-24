@@ -53,6 +53,19 @@ Each switch of [Environment variables](environment-variables.md) that players us
 
 Your comments, the order of your lines and the file's line endings are kept. **Default** removes a line so LARP's own default applies, and **Reset LARP settings to defaults** does that for every row while leaving lines the launcher does not manage. Switches that are not in every build are marked **[Experimental]**.
 
+### Recommended settings
+
+**Use recommended settings**, at the top of the page, looks up your card in the same table as **Recommend settings for my PC** in the F10 menu (see [Recommended settings](recommended-settings.md)). A window lists every change: what it will be, what it is now, and why. Untick a line to keep your own choice. The console is not ticked when you already have saves. Nothing is written before you choose **Set these**.
+
+- The files are read again at that moment. If a setting, a folder or the saves are not as the list showed them, nothing is written and the new list is shown with the reason.
+- **Put my settings back** returns the replaced lines, also after the launcher was closed, and also when setting them was cut short. A setting you changed since then keeps your newer choice, also when you only edited the comment on its line, and also when it is the value an earlier recommendation had set. The button belongs to one LARP folder and its data folder: with another one in use it is not there. Records from earlier test builds without the written lines are still read, but groups with ambiguous non-menu lines are left alone because an edit to the same value or its comment cannot be distinguished.
+- Going back to the other console when there are saves is asked first. There is one console for all your LARP folders, so it stays as it is when a later recommendation in another folder has set it.
+- The console stays the launcher's own choice (**Console** on Home): it names the console at every start, so F10 cannot change it. The other settings can be changed in F10 afterwards.
+- What is to be put back is saved in the launcher's own settings before the first file changes. If those cannot be saved, nothing is changed.
+- A line that `user.ps1` or a value set by hand fixes is listed as not changed, with the reason.
+- The game must be closed, and the game folder chosen.
+- A card that LARP does not run on gets the reason instead of settings. When the system does not say which model the card is or how much memory it has, as on Linux, there is no recommendation here: use F10.
+
 ### Settings that the F10 menu has too
 
 The launcher and the F10 menu write the same line, so a choice made in the launcher counts at the next start, F10 can change it afterwards, and the launcher then shows the new value.
