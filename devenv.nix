@@ -30,16 +30,16 @@
       exec = ''exec "$DEVENV_ROOT/linux/run.sh" "$@"'';
     };
     larp-check = {
-      description = "Lint Linux scripts and print local setup status";
+      description = "Lint and test Linux scripts and print local setup status";
       exec = ''
-        bash -n "$DEVENV_ROOT"/linux/*.sh "$DEVENV_ROOT"/linux/tests/*.sh
-        shellcheck -s bash "$DEVENV_ROOT"/linux/*.sh "$DEVENV_ROOT"/linux/tests/*.sh
-        "$DEVENV_ROOT/linux/tests/reexec-in-nix.sh"
-        "$DEVENV_ROOT/linux/tests/proton-selection.sh"
-        "$DEVENV_ROOT/linux/tests/rt-helper-compiler.sh"
-        "$DEVENV_ROOT/linux/tests/upscaler-env.sh"
-        "$DEVENV_ROOT/linux/tests/protonpath-config-priority.sh"
-        "$DEVENV_ROOT/linux/setup.sh" --check
+        failed=0
+        bash -n "$DEVENV_ROOT"/linux/*.sh "$DEVENV_ROOT"/linux/tests/*.sh || { echo "FAILED: bash syntax check" >&2; failed=1; }
+        shellcheck -s bash "$DEVENV_ROOT"/linux/*.sh "$DEVENV_ROOT"/linux/tests/*.sh || { echo "FAILED: ShellCheck" >&2; failed=1; }
+        for t in "$DEVENV_ROOT"/linux/tests/*.sh; do
+          bash "$t" || { echo "FAILED: $t" >&2; failed=1; }
+        done
+        "$DEVENV_ROOT/linux/setup.sh" --check || { echo "FAILED: local setup check" >&2; failed=1; }
+        exit "$failed"
       '';
     };
   };

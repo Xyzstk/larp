@@ -313,6 +313,36 @@ larp_icd_manifest_is_non_radv_amd() {
   [[ -f "$file" && -r "$file" ]] && grep -Eqi 'amdvlk|amdgpu-pro' "$file" 2>/dev/null
 }
 
+# The folders the Vulkan loader looks for driver manifests in, one a line
+# (LARP_VULKAN_ICD_DIRS, a `:` list, replaces them for the tests).
+larp_vulkan_icd_dirs() {
+  local -a icd_dirs=()
+  if [[ -n "${LARP_VULKAN_ICD_DIRS+x}" ]]; then
+    if [[ -n "$LARP_VULKAN_ICD_DIRS" ]]; then
+      IFS=':' read -r -a icd_dirs <<< "$LARP_VULKAN_ICD_DIRS" || true
+    fi
+  else
+    icd_dirs=(
+      "${XDG_CONFIG_HOME:-$HOME/.config}/vulkan/icd.d"
+      "/etc/vulkan/icd.d"
+      "${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/icd.d"
+      "/usr/local/share/vulkan/icd.d"
+      "/usr/share/vulkan/icd.d"
+      "/run/opengl-driver/share/vulkan/icd.d"
+      "/opt/amdgpu-pro/etc/vulkan/icd.d"
+    )
+    if [[ -n "${XDG_DATA_DIRS:-}" ]]; then
+      local -a xdg_dirs=()
+      local d
+      IFS=':' read -r -a xdg_dirs <<< "$XDG_DATA_DIRS" || true
+      for d in "${xdg_dirs[@]}"; do
+        [[ -n "$d" ]] && icd_dirs+=("$d/vulkan/icd.d")
+      done
+    fi
+  fi
+  [[ "${#icd_dirs[@]}" -eq 0 ]] || printf '%s\n' "${icd_dirs[@]}"
+}
+
 # Whether the active Linux Vulkan setup targets AMD RADV (rather than NVIDIA,
 # AMDVLK, or AMDGPU-PRO).
 larp_using_radv() {
@@ -348,29 +378,7 @@ larp_using_radv() {
   # RADV manifest is present; treat the host as non-RADV when AMDVLK or
   # AMDGPU-PRO manifests exist without any RADV manifest.
   local -a icd_dirs=()
-  if [[ -n "${LARP_VULKAN_ICD_DIRS+x}" ]]; then
-    if [[ -n "$LARP_VULKAN_ICD_DIRS" ]]; then
-      IFS=':' read -r -a icd_dirs <<< "$LARP_VULKAN_ICD_DIRS" || true
-    fi
-  else
-    icd_dirs=(
-      "${XDG_CONFIG_HOME:-$HOME/.config}/vulkan/icd.d"
-      "/etc/vulkan/icd.d"
-      "${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/icd.d"
-      "/usr/local/share/vulkan/icd.d"
-      "/usr/share/vulkan/icd.d"
-      "/run/opengl-driver/share/vulkan/icd.d"
-      "/opt/amdgpu-pro/etc/vulkan/icd.d"
-    )
-    if [[ -n "${XDG_DATA_DIRS:-}" ]]; then
-      local -a xdg_dirs=()
-      local d
-      IFS=':' read -r -a xdg_dirs <<< "$XDG_DATA_DIRS" || true
-      for d in "${xdg_dirs[@]}"; do
-        [[ -n "$d" ]] && icd_dirs+=("$d/vulkan/icd.d")
-      done
-    fi
-  fi
+  mapfile -t icd_dirs < <(larp_vulkan_icd_dirs)
 
   local dir manifest has_radv=0 has_other_amd=0
   for dir in "${icd_dirs[@]}"; do
@@ -393,6 +401,121 @@ larp_using_radv() {
   fi
   # No AMD ICD manifests discoverable (e.g. non-standard container/CI): fall
   # back to RADV since linux/run.sh defaults AMD_VULKAN_ICD=RADV on AMD.
+  return 0
+}
+
+# Mesa's version ("26.2.5") as the installed RADV library carries it (the text
+# it reports as Vulkan driver info), found through the driver manifest the
+# loader would use. Prints nothing and returns 1 where it cannot be told.
+larp_radv_mesa_version() {
+  local -a manifests=()
+  local entry dir manifest library found
+  local driver_files="${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}"
+  if [[ -n "$driver_files" ]]; then
+    local -a entries=()
+    IFS=':' read -r -a entries <<< "$driver_files" || true
+    for entry in "${entries[@]}"; do
+      if [[ -d "$entry" ]]; then
+        manifests+=("$entry"/*.json)
+      elif [[ -n "$entry" ]]; then
+        manifests+=("$entry")
+      fi
+    done
+  else
+    while IFS= read -r dir; do
+      manifests+=("$dir"/*.json)
+    done < <(larp_vulkan_icd_dirs)
+  fi
+  for manifest in "${manifests[@]}"; do
+    [[ -f "$manifest" && -r "$manifest" ]] || continue
+    # The game's process is 64-bit.
+    case "${manifest##*/}" in *i686*|*i386*) continue ;; esac
+    larp_icd_entry_is_radv "$manifest" || continue
+    library="$(sed -n 's/.*"library_path"[^"]*"\([^"]*\)".*/\1/p' "$manifest" 2>/dev/null)"
+    library="${library%%$'\n'*}"
+    case "$library" in
+      '') continue ;;
+      /*) ;;
+      */*) library="${manifest%/*}/$library" ;;
+      *)
+        # With a custom loader path, the first same-named host library is not
+        # necessarily the 64-bit driver Proton will use. Do not guess its version.
+        [[ -z "${LD_LIBRARY_PATH:-}" ]] || return 1
+        local soname="$library"
+        library=""
+        for dir in /usr/lib64 /usr/lib/x86_64-linux-gnu /usr/lib /run/opengl-driver/lib; do
+          if [[ -f "$dir/$soname" ]]; then
+            library="$dir/$soname"
+            break
+          fi
+        done
+        ;;
+    esac
+    [[ -f "$library" && -r "$library" ]] || continue
+    found="$(LC_ALL=C grep -aoE 'Mesa [0-9]+\.[0-9]+\.[0-9]+' "$library" 2>/dev/null || true)"
+    found="${found%%$'\n'*}"
+    if [[ -n "$found" ]]; then
+      printf '%s\n' "${found#Mesa }"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Whether an RDNA 4 card (RX 9000 series: Navi 44 0x7590.., Navi 48 0x7550..)
+# is in this machine.
+larp_has_rdna4() {
+  local drm_dir="${LARP_DRM_SYSFS:-/sys/class/drm}" device vendor id
+  for device in "$drm_dir"/card*/device; do
+    [[ -r "$device/vendor" && -r "$device/device" ]] || continue
+    vendor="$(<"$device/vendor")"
+    id="$(<"$device/device")"
+    [[ "${vendor,,}" == 0x1002 ]] || continue
+    case "${id,,}" in 0x755?|0x759?) return 0 ;; esac
+  done
+  return 1
+}
+
+# Whether RADV is to build ray-tracing structures in the older BVH4 layout
+# (RADV_DEBUG=bvh4), for Mesa $1: LARP_RADV_BVH4 1 or 0 decides; unset, on an
+# RDNA 4 card with Mesa 26.2, whose BVH8 code lacks fixes that are in 26.3 and
+# loses the device within minutes to hours of play (#1761).
+larp_wants_bvh4() {
+  case "${LARP_RADV_BVH4:-auto}" in
+    1|on) return 0 ;;
+    0|off) return 1 ;;
+  esac
+  [[ "$1" == 26.2.* ]] && larp_has_rdna4
+}
+
+# After a run on RADV whose play.log $1 says that the card was lost: what is
+# known to help, for Mesa $2 (may be empty). Nothing after any other run;
+# always status 0.
+larp_radv_device_lost_hint() {
+  local log="$1" mesa="$2"
+  [[ -r "$log" ]] || return 0
+  grep -aqF 'host GPU device removed' "$log" || return 0
+  {
+    printf 'note: the graphics driver lost the card (RADV%s).\n' "${mesa:+, Mesa $mesa}"
+    if larp_has_rdna4 && [[ ",${RADV_DEBUG:-}," != *,bvh4,* ]]; then
+      local mesa_major=0 mesa_minor=0 mesa_patch=0
+      if [[ "$mesa" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+        mesa_major=$((10#${BASH_REMATCH[1]}))
+        mesa_minor=$((10#${BASH_REMATCH[2]}))
+        mesa_patch=$((10#${BASH_REMATCH[3]}))
+      fi
+      if (( mesa_major > 26 || (mesa_major == 26 && mesa_minor > 3) || (mesa_major == 26 && mesa_minor == 3 && mesa_patch >= 1) )); then
+        printf '      Mesa %s already includes the RDNA 4 BVH fixes; if device loss persists, collect kernel logs before trying LARP_RADV_BVH4=1 as a diagnostic override.\n' "$mesa"
+      else
+        printf '      RX 9000 cards: update Mesa to 26.3.1 or newer; until then LARP_RADV_BVH4=1.\n'
+      fi
+    fi
+    if [[ ",${VKD3D_CONFIG:-}," != *,memory_allocator_skip_clear,* ]]; then
+      printf '      If "journalctl -k" has "ring comp_... timeout", try one run with\n'
+      printf '      VKD3D_CONFIG=%smemory_allocator_skip_clear\n' "${VKD3D_CONFIG:+$VKD3D_CONFIG,}"
+    fi
+    printf '      In a report, add the amdgpu lines of "journalctl -k" and linux/run.sh --zip-logs.\n'
+  } >&2
   return 0
 }
 
