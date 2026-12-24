@@ -330,6 +330,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SWEEP_SETTLE",
     "LARP_INLINE_SMALL_COPIES",
     "LARP_UMA_SINGLE_COPY",
+    "LARP_SHADOW_BY_DRAWING",
     // How many unused mip levels are kept (`mips` `kept_cap`) and whether low
     // Windows commit headroom trims them and empty texture heaps
     // (`commit_pressure`): residency ceilings only. A texture is made with the

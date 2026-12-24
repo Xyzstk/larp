@@ -350,6 +350,9 @@ pub fn run(
     // Live Cascade 0 sun shadow sharpness (F10 / LARP_SHADOW_SHARPNESS), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::sunshadow::install(image.base(), image.info().size_of_image as usize) };
+    // The shadow maps made smaller by drawing (LARP_SHADOW_BY_DRAWING), before the title runs.
+    // SAFETY: the mapped title image of this hash; no title thread runs yet.
+    unsafe { crate::shadow_drawing::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

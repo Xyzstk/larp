@@ -49,6 +49,7 @@ mod run;
 mod safe_mode;
 mod saves;
 mod shader;
+mod shadow_drawing;
 mod startup_report;
 mod subrender;
 mod sunshadow;
