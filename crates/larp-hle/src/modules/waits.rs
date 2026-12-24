@@ -25,7 +25,10 @@ use crate::{HleModule, hle_export, runtime};
 const PACER_SAMPLE_AT: u32 = 100;
 const PACER_PROMOTE_AT: u32 = 600;
 const PACER_MAX_BUSY_PERCENT: u64 = 30;
+/// Places in the sound class for pacer threads, unless `LARP_SOUND_PACERS` says another number.
 const MAX_PACER_THREADS: u32 = 3;
+/// The most `LARP_SOUND_PACERS` gives.
+const MOST_PACER_THREADS: u32 = 16;
 
 thread_local! {
     /// This thread's `1..=2 ms` sleep count, CPU time snapshot, and timestamp
@@ -35,8 +38,64 @@ thread_local! {
 }
 
 /// Lifetime count of short-sleep audio pacer threads promoted to `"Pro Audio"`
-/// (capped at [`MAX_PACER_THREADS`] per process).
+/// (capped at [`pacer_threads`] per process).
 static PACERS: AtomicU32 = AtomicU32::new(0);
+
+/// The places for pacer threads: `LARP_SOUND_PACERS`, 1 to 16. More threads than the default's
+/// places ask for one in a usual run, first come, first served.
+fn pacer_threads() -> u32 {
+    static MOST: OnceLock<u32> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = pacer_threads_of(std::env::var_os("LARP_SOUND_PACERS").as_deref());
+        if most != MAX_PACER_THREADS {
+            tracing::info!(most, "audio: places in the sound class for threads that sleep 1 and 2 ms (LARP_SOUND_PACERS)");
+        }
+        most
+    })
+}
+
+fn pacer_threads_of(value: Option<&std::ffi::OsStr>) -> u32 {
+    larp_core::switch::number_in::<u32>("LARP_SOUND_PACERS", value)
+        .map_or(MAX_PACER_THREADS, |n| n.clamp(1, MOST_PACER_THREADS))
+}
+
+/// The calling thread as the pacer line names it: its name (empty: none given), its priority within
+/// the process's class, and the routine it started at, in the title's image as an offset from it.
+#[cfg(windows)]
+fn who() -> (String, i32, String) {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadDescription, GetThreadPriority};
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the calling thread's pseudo handle; the description is the system's string, ended by
+    // a 0 and freed with `LocalFree`.
+    let (name, priority) = unsafe {
+        let thread = GetCurrentThread();
+        let mut name = String::new();
+        if GetThreadDescription(thread, &mut text) >= 0 && !text.is_null() {
+            let len = (0..256).take_while(|&n| *text.add(n) != 0).count();
+            name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+        }
+        (name, GetThreadPriority(thread))
+    };
+    let title = runtime::main_image().map(|base| (base, runtime::image_size(base)));
+    let start = larp_loader::calling_thread_start().map_or_else(String::new, |at| start_text(at, title));
+    (name, priority, start)
+}
+
+#[cfg(not(windows))]
+fn who() -> (String, i32, String) {
+    (String::new(), 0, String::new())
+}
+
+/// `at` as an offset from the title's image (its base and size) where it lies in it. An address
+/// elsewhere is not said: the system puts its libraries in another place at the next start.
+fn start_text(at: usize, title: Option<(usize, usize)>) -> String {
+    match title {
+        Some((base, size)) if (base..base.saturating_add(size)).contains(&at) => format!("title+{:#x}", at - base),
+        _ => "outside the title".to_owned(),
+    }
+}
 
 /// Atomically claims one pacer promotion slot without exceeding `limit`.
 fn try_claim_pacer_slot(counter: &AtomicU32, limit: u32) -> bool {
@@ -76,7 +135,7 @@ fn thread_cpu() -> Option<u64> {
 }
 
 /// Detects low-CPU audio timer threads that repeatedly sleep `1..=2 ms` and
-/// promotes up to [`MAX_PACER_THREADS`] into `"Pro Audio"` MMCSS (`LARP_SOUND_THREADS=0` disables).
+/// promotes up to [`pacer_threads`] into `"Pro Audio"` MMCSS (`LARP_SOUND_THREADS=0` disables).
 fn pacer() {
     let (n, cpu, at) = SHORT.get();
     if n >= PACER_PROMOTE_AT {
@@ -106,8 +165,10 @@ fn pacer() {
     let Some(busy) = pacer_busy_percent(cpu_now.saturating_sub(cpu), wall_100ns) else {
         return;
     };
+    // (before the class, which raises the priority)
+    let (name, priority, start) = who();
     let mut class = false;
-    if busy < PACER_MAX_BUSY_PERCENT && try_claim_pacer_slot(&PACERS, MAX_PACER_THREADS) {
+    if busy < PACER_MAX_BUSY_PERCENT && try_claim_pacer_slot(&PACERS, pacer_threads()) {
         if super::audio::register_sound_thread() {
             class = true;
         } else {
@@ -121,8 +182,12 @@ fn pacer() {
     let thread = 0u32;
     tracing::info!(
         thread,
+        name,
+        start,
+        priority,
         busy_percent = busy,
         class,
+        places = pacer_threads(),
         "a thread of the title sleeps 1 and 2 ms over and over (sound class if `class`)"
     );
 }
@@ -486,6 +551,30 @@ mod tests {
         assert_eq!(pacer_busy_percent(300, 1_000), Some(30));
         assert_eq!(pacer_busy_percent(u64::MAX / 2, u64::MAX), Some(49));
         assert_eq!(pacer_busy_percent(u64::MAX, 1), Some(u64::MAX));
+    }
+
+    #[test]
+    fn the_pacer_places_are_three_unless_one_to_sixteen_is_asked_for() {
+        let of = |v: &str| pacer_threads_of(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(pacer_threads_of(None), 3);
+        for (asked, given) in [("", 3), ("many", 3), ("-1", 3), ("0", 1), ("1", 1), ("8", 8), ("16", 16), ("99", 16)] {
+            assert_eq!(of(asked), given, "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_pacer_is_named_by_its_thread_and_where_it_started() {
+        let (name, priority, start) = std::thread::Builder::new()
+            .name("pacer test".to_owned())
+            .spawn(who)
+            .expect("a thread")
+            .join()
+            .expect("it ends");
+        assert_eq!((name.as_str(), priority), ("pacer test", 0));
+        assert_eq!(start, "outside the title");
+        assert_eq!(start_text(0x1450, Some((0x1000, 0x1000))), "title+0x450");
+        assert_eq!(start_text(0x2000, Some((0x1000, 0x1000))), "outside the title");
+        assert_eq!(start_text(0x2000, None), "outside the title");
     }
 
     #[test]

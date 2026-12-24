@@ -590,6 +590,12 @@ fn started_by_rust() -> bool {
     starts_in(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, c"")
 }
 
+/// The routine the calling thread was started at.
+pub fn calling_thread_start() -> Option<usize> {
+    // SAFETY: the calling thread's pseudo handle.
+    thread_start_address(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() })
+}
+
 fn thread_start_address(thread: windows_sys::Win32::Foundation::HANDLE) -> Option<usize> {
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
