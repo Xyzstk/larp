@@ -448,6 +448,15 @@ impl ConsoleBuffer {
     pub fn snapshot(&self) -> Vec<String> {
         self.lock().iter().cloned().collect()
     }
+    /// Copies only the requested rows. Clamp against the length under the lock:
+    /// the producer may have appended or the buffer may have been cleared
+    /// since the caller measured it. Reversed ranges are empty.
+    pub fn snapshot_range(&self, range: std::ops::Range<usize>) -> Vec<String> {
+        let q = self.lock();
+        let end = range.end.min(q.len());
+        let start = range.start.min(end);
+        q.range(start..end).cloned().collect()
+    }
     pub fn len(&self) -> usize {
         self.lock().len()
     }
@@ -692,6 +701,108 @@ mod win {
 mod tests {
     use super::*;
     use crate::core::ziputil::temp_dir;
+
+    #[test]
+    fn console_snapshot_range_matches_full_snapshot_and_retention() {
+        let console = ConsoleBuffer::default();
+        assert!(console.snapshot_range(0..40).is_empty());
+        for i in 0..ConsoleBuffer::CAP + 37 {
+            console.push(format!("line {i}"));
+        }
+        let full = console.snapshot();
+        assert_eq!(full.len(), ConsoleBuffer::CAP);
+        assert_eq!(full.first().unwrap(), "line 37");
+        assert_eq!(full.last().unwrap(), "line 4036");
+        for (start, end) in [
+            (0, 40),
+            (19, 42),
+            (1999, 2039),
+            (3980, 4020),
+            (4000, 4000),
+            (4001, usize::MAX),
+            (12, 3),
+            (0, usize::MAX),
+        ] {
+            let end_clamped = end.min(full.len());
+            let start_clamped = start.min(end_clamped);
+            assert_eq!(
+                console.snapshot_range(start..end),
+                full[start_clamped..end_clamped]
+            );
+        }
+        assert_eq!(
+            console.snapshot(),
+            full,
+            "range reads do not mutate history"
+        );
+
+        // A producer can append after the UI captures a row count. The current
+        // range stays ordered, and an owned snapshot survives another append.
+        let producer = console.clone();
+        let count = console.len();
+        producer.push("new line");
+        let tail = console.snapshot_range(count - 2..count);
+        assert_eq!(tail, ["line 4036", "new line"]);
+        producer.clear();
+        assert!(console.snapshot_range(count - 2..count).is_empty());
+        assert_eq!(tail, ["line 4036", "new line"]);
+        producer.push("after clear");
+        assert_eq!(console.snapshot_range(0..usize::MAX), ["after clear"]);
+        assert_eq!(console.snapshot(), ["after clear"]);
+    }
+
+    /// Run: cargo test --manifest-path apps/launcher/Cargo.toml --release
+    /// --lib console_snapshot_range_benchmark -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn console_snapshot_range_benchmark() {
+        use std::{hint::black_box, time::Instant};
+
+        let console = ConsoleBuffer::default();
+        for i in 0..ConsoleBuffer::CAP {
+            console.push(format!(
+                "2026-12-24T09:00:00.000Z INFO larp_gpu::pager: frame {i} resource budget 4096 MiB, streamed 2000 MiB, pending {} bytes",
+                i * 64
+            ));
+        }
+        let rows = 3960..4000;
+        for _ in 0..64 {
+            black_box(console.snapshot());
+            black_box(console.snapshot_range(rows.clone()));
+        }
+        let mut baseline = Vec::new();
+        let mut bounded = Vec::new();
+        const ITERS: usize = 512;
+        for round in 0..10 {
+            for new in [round % 2 == 0, round % 2 != 0] {
+                let started = Instant::now();
+                for _ in 0..ITERS {
+                    if new {
+                        let count = black_box(console.len());
+                        let end = rows.end.min(count);
+                        black_box(console.snapshot_range(rows.start..end));
+                    } else {
+                        let all = console.snapshot();
+                        black_box(&all[rows.clone()]);
+                    }
+                }
+                let ns = started.elapsed().as_nanos() as f64 / ITERS as f64;
+                if new {
+                    bounded.push(ns);
+                } else {
+                    baseline.push(ns);
+                }
+            }
+        }
+        baseline.sort_by(f64::total_cmp);
+        bounded.sort_by(f64::total_cmp);
+        let median = |samples: &[f64]| (samples[4] + samples[5]) * 0.5;
+        eprintln!(
+            "4000 lines, 40 visible; median ns/frame: full={:.1} bounded={:.1}, samples full={baseline:?} bounded={bounded:?}",
+            median(&baseline),
+            median(&bounded)
+        );
+    }
 
     #[test]
     fn reads_build_lines() {
