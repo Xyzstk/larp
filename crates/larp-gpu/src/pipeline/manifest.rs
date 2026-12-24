@@ -3219,6 +3219,18 @@ mod tests {
         for value in ["1", "on", "true", "0", "off", "false"] {
             assert_eq!(probe(&[no_loads, (d2, value)], "64", "0"), without_loads, "{d2}={value}");
         }
+
+        let lift = "LARP_SHADER_STRUCT_LIFT";
+        assert!(!RUNTIME_ONLY.contains(&lift));
+        assert!(affects_blobs(OsStr::new(lift)));
+        for value in ["0", "off", "false", "no", "", "invalid"] {
+            check(lift, probe(&[(lift, value)], "64", "0"), true);
+        }
+        let lift_on = probe(&[(lift, "1")], "64", "0");
+        check(lift, lift_on, false);
+        for value in ["on", "true", "yes"] {
+            assert_eq!(probe(&[(lift, value)], "64", "0"), lift_on, "{lift}={value}");
+        }
     }
 
     #[test]

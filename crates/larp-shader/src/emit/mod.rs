@@ -150,6 +150,7 @@ pub use dof::depth_of_field_left_out;
 pub mod fp16_probe;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+mod lift;
 mod lower;
 /// `LARP_LOOP_EXIT`'s stuck flag is each invocation's own, run on the host GPU.
 #[cfg(all(test, windows))]
@@ -405,6 +406,45 @@ pub fn shader_d2() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     shader_opt() & bitcode::opt::LOADS != 0
         && *ENABLED.get_or_init(|| larp_core::switch::asked("LARP_SHADER_D2").unwrap_or(false))
+}
+
+/// Whether structural IR lifting (`LARP_SHADER_STRUCT_LIFT`) is enabled:
+/// general wave-uniformity + uniform load propagation, backward liveness
+/// dead-PHI pruning, and barrier-free SESE `CondBr` recovery inside
+/// stripped skip regions. Default off (`false`); part of the shader cache
+/// and warm manifest keys when enabled.
+pub fn shader_struct_lift() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SHADER_STRUCT_LIFT.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| larp_core::switch::asked("LARP_SHADER_STRUCT_LIFT").unwrap_or(false))
+}
+
+/// BLAKE3 digest of `emit/alike.rs` (`SCOPED_ALIKE`), hashed into the
+/// translation settings key when [`shader_struct_lift`] enables `Alike`
+/// generally across unlisted programs.
+pub fn alike_source_digest() -> &'static [u8; 32] {
+    by_hash::scoped_alike_digest()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_STRUCT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_struct_lift<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_STRUCT_LIFT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_STRUCT_LIFT.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// Whether compute programs lose the group barriers that order nothing (`bitcode/opt/meetings.rs`):
@@ -1650,7 +1690,8 @@ fn forms(
             let Ok(st) = structure::structure(&p) else { continue };
             let Ok(io) = io::raise(&p, native) else { continue };
             let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
-            let again = emit_program(c, hash, native, &p, &st, &io, &res);
+            let again =
+                lower::with_stripped_skips(|| emit_program(c, hash, native, &p, &st, &io, &res));
             if again.is_ok() {
                 return again.map(|(shader, _)| shader);
             }
@@ -1745,7 +1786,8 @@ fn forms(
         for (n, f) in forms.iter_mut().enumerate() {
             *f = form(if n == 0 { ir::without_early_outs(p) } else { ir::without_skips(p, false) });
             if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, hash, native, p, st, io, res);
+                let again =
+                    lower::with_stripped_skips(|| emit_program(c, hash, native, p, st, io, res));
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
                 }
@@ -1764,18 +1806,53 @@ fn forms(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
-                if let Some((p, st, io, res)) = &*deep {
-                    let again = emit_program(c, hash, native, p, st, io, res);
+                {
+                    let deep_form = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
+                    if let Some((dp, st, io, res)) = &*deep_form {
+                        let again = lower::with_stripped_skips(|| {
+                            emit_program(c, hash, native, dp, st, io, res)
+                        });
+                        if done(&again) {
+                            let later = !exact_only
+                                && lower::light_forms()
+                                && by_hash::light_on_asking(hash)
+                                && again.as_ref().is_ok_and(|(shader, _)| {
+                                    too_deep(shader.dxil.len(), ir::left(dp).len())
+                                });
+                            if !later {
+                                return again.map(|(shader, _)| shader);
+                            }
+                            too_deep_form = again.ok().map(|(shader, _)| shader);
+                        }
+                    }
+                }
+                if shader_struct_lift()
+                    && let Some(full_deep) =
+                        form(ir::with_force_strip_all_skips(|| ir::without_skips(p, true)))
+                {
+                    let again = lower::with_stripped_skips(|| {
+                        emit_program(
+                            c,
+                            hash,
+                            native,
+                            &full_deep.0,
+                            &full_deep.1,
+                            &full_deep.2,
+                            &full_deep.3,
+                        )
+                    });
                     if done(&again) {
                         let later = !exact_only
                             && lower::light_forms()
                             && by_hash::light_on_asking(hash)
-                            && again.as_ref().is_ok_and(|(shader, _)| too_deep(shader.dxil.len(), ir::left(p).len()));
+                            && again.as_ref().is_ok_and(|(shader, _)| {
+                                too_deep(shader.dxil.len(), ir::left(&full_deep.0).len())
+                            });
                         if !later {
                             return again.map(|(shader, _)| shader);
                         }
                         too_deep_form = again.ok().map(|(shader, _)| shader);
+                        deep = Some(Some(full_deep));
                     }
                 }
                 // A program named in [`by_hash`]: as the console runs it. The branches around
@@ -1810,7 +1887,9 @@ fn forms(
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
                 {
-                    let local = lower::with_local_waves(|| emit_program(c, hash, native, p, st, io, res));
+                    let local = lower::with_stripped_skips(|| {
+                        lower::with_local_waves(|| emit_program(c, hash, native, p, st, io, res))
+                    });
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
@@ -1820,7 +1899,9 @@ fn forms(
         if !exact_only {
             // Last: every mask and lane read per host wave.
             for (p, st, io, res) in forms.iter().flatten() {
-                let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
+                let local = lower::with_stripped_skips(|| {
+                    lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res))
+                });
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
                 }
@@ -1851,8 +1932,13 @@ fn forms(
             Some(p),
         ];
         if let Some(base) = bases.into_iter().flatten().next() {
-            let first = std::ptr::eq(base, p).then_some((st, io, res));
-            let again = widen(c, hash, native, base, false, first);
+            let is_orig = std::ptr::eq(base, p);
+            let first = is_orig.then_some((st, io, res));
+            let again = if is_orig {
+                widen(c, hash, native, base, false, first)
+            } else {
+                lower::with_stripped_skips(|| widen(c, hash, native, base, false, first))
+            };
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }

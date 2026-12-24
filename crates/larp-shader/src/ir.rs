@@ -1177,6 +1177,47 @@ thread_local! {
     static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`note_still_wide`].
     static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fallback when SESE skip preservation in [`without_skips`] must strip all skips.
+    static FORCE_STRIP_ALL_SKIPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` forcing [`without_skips`] to strip all candidate skips even when
+/// `LARP_SHADER_STRUCT_LIFT=1` is active.
+pub(crate) fn with_force_strip_all_skips<R>(f: impl FnOnce() -> R) -> R {
+    crate::scope::with_cell(&FORCE_STRIP_ALL_SKIPS, true, f)
+}
+
+/// Whether `name` is an `Image` load or explicit-LOD/explicit-gradient sample or gather that has
+/// no implicit quad-derivative dependency, no store/atomic side effects, and no BVH ray traversal.
+pub(crate) fn is_explicit_lod_or_load_image_op(name: &str) -> bool {
+    matches!(
+        name,
+        "image_load"
+            | "image_load_mip"
+            | "image_get_resinfo"
+            | "image_sample_l"
+            | "image_sample_lz"
+            | "image_sample_l_o"
+            | "image_sample_lz_o"
+            | "image_sample_c_l"
+            | "image_sample_c_lz"
+            | "image_sample_c_l_o"
+            | "image_sample_c_lz_o"
+            | "image_sample_d"
+            | "image_sample_d_o"
+            | "image_sample_d_cl"
+            | "image_sample_d_cl_o"
+            | "image_sample_c_d"
+            | "image_sample_c_d_o"
+            | "image_sample_c_d_cl"
+            | "image_sample_c_d_cl_o"
+            | "image_gather4_l"
+            | "image_gather4_lz"
+            | "image_gather4_l_o"
+            | "image_gather4_lz_o"
+            | "image_gather4_c_lz"
+            | "image_gather4_c_lz_o"
+    )
 }
 
 /// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
@@ -1768,12 +1809,233 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         Some(inside)
     };
+    // Under `LARP_SHADER_STRUCT_LIFT=1`, keep pure single-entry single-exit (SESE) skips as real
+    // per-lane `s_cbranch_execz` branches whenever their enclosed subgraph is completely free of
+    // barriers, LDS/swizzle/permute ops, wave/cross-lane ops, stores/atomics, implicit derivatives,
+    // mask-SCC wave tests, and scalar joins at `target`.
+    let mask_sgpr_values: std::collections::HashSet<Value> = if crate::emit::shader_struct_lift()
+        && !FORCE_STRIP_ALL_SKIPS.get()
+    {
+        let mut mv = std::collections::HashSet::new();
+        for blk in &p.blocks {
+            for inst in &blk.insts {
+                let n_op = inst.name();
+                let writes_mask = match &inst.fields {
+                    crate::gfx10::Fields::Valu(_) => {
+                        n_op.starts_with("v_cmp")
+                            || n_op.contains("_co_")
+                            || n_op.contains("div_scale")
+                    }
+                    crate::gfx10::Fields::Sop { .. } => {
+                        n_op.contains("saveexec")
+                            || inst.writes.iter().any(|&(r, _)| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1))
+                    }
+                    _ => false,
+                };
+                if writes_mask {
+                    for &(r, w) in &inst.writes {
+                        if matches!(r, Reg::S(_)) {
+                            mv.insert(w);
+                        }
+                    }
+                }
+            }
+        }
+        let mut changed_mv = true;
+        while changed_mv {
+            changed_mv = false;
+            for blk in &p.blocks {
+                for phi in &blk.phis {
+                    if matches!(phi.reg, Reg::S(_))
+                        && !mv.contains(&phi.value)
+                        && phi.args.iter().any(|a| mv.contains(a))
+                    {
+                        mv.insert(phi.value);
+                        changed_mv = true;
+                    }
+                }
+                for inst in &blk.insts {
+                    if matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
+                        && inst.reads.iter().any(|&(r, rv)| {
+                            matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1 || c == VCC || c == VCC + 1)
+                                || mv.contains(&rv)
+                        })
+                    {
+                        for &(r, w) in &inst.writes {
+                            if matches!(r, Reg::S(_)) && mv.insert(w) {
+                                changed_mv = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mv
+    } else {
+        std::collections::HashSet::new()
+    };
+    let keep_sese_skip = |b: usize, target: usize, inside: &[bool]| -> bool {
+        if !crate::emit::shader_struct_lift() || FORCE_STRIP_ALL_SKIPS.get() {
+            return false;
+        }
+        let join = &p.blocks[target];
+        // Strict single-exit diamond/hammock join: no outside side-edges into `target`, and no
+        // live non-EXEC scalar PHI modified across `inside`.
+        if join.preds.iter().any(|&q| q != b && !inside[q]) {
+            return false;
+        }
+        for phi in &join.phis {
+            let scalar = match phi.reg {
+                Reg::S(c) => c != EXEC && c != EXEC + 1,
+                Reg::Scc | Reg::ModeIeee => true,
+                Reg::V(_) => false,
+            };
+            if scalar && live.contains(&phi.value) {
+                let Some(&first_arg) = phi.args.first() else {
+                    continue;
+                };
+                if phi.args.iter().any(|&a| a != first_arg) {
+                    return false;
+                }
+            }
+        }
+        let mut mem_loads = 0usize;
+        let mut valu_ops = 0usize;
+        let mut region_blocks = 0usize;
+        for (x, &in_reg) in inside.iter().enumerate() {
+            if !in_reg {
+                continue;
+            }
+            region_blocks += 1;
+            for inst in &p.blocks[x].insts {
+                if crate::emit::sites::Synthetic::of(&inst.machine).is_some() {
+                    return false;
+                }
+                let name = inst.name();
+                match &inst.fields {
+                    crate::gfx10::Fields::Sopp { .. } => {
+                        if !matches!(
+                            name,
+                            "s_nop"
+                                | "s_waitcnt"
+                                | "s_waitcnt_vscnt"
+                                | "s_waitcnt_vmcnt"
+                                | "s_waitcnt_expcnt"
+                                | "s_waitcnt_lgkmcnt"
+                                | "s_branch"
+                                | "s_cbranch_execz"
+                                | "s_cbranch_scc0"
+                                | "s_cbranch_scc1"
+                        ) {
+                            return false;
+                        }
+                    }
+                    crate::gfx10::Fields::Sop { .. } => {
+                        if name.starts_with("s_bcnt")
+                            || name.starts_with("s_ff")
+                            || name.starts_with("s_flbit")
+                            || name.starts_with("s_setpc")
+                            || name.starts_with("s_swappc")
+                            || name.starts_with("s_call")
+                            || name.starts_with("s_rfe")
+                            || name.starts_with("s_movrel")
+                            || name.starts_with("s_subvector")
+                            || name.starts_with("s_setreg")
+                            || name.starts_with("s_getreg")
+                            || name.contains("atomic")
+                            || name.contains("store")
+                        {
+                            return false;
+                        }
+                        // Reject any SOP whose live SCC tests a lane mask ("any lane active").
+                        let scc_live = inst
+                            .writes
+                            .iter()
+                            .any(|&(r, w)| r == Reg::Scc && live.contains(&w));
+                        if scc_live
+                            && inst.reads.iter().any(|&(r, rv)| {
+                                matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1 || c == VCC || c == VCC + 1)
+                                    || mask_sgpr_values.contains(&rv)
+                            })
+                        {
+                            return false;
+                        }
+                    }
+                    crate::gfx10::Fields::Smem { cache, .. } => {
+                        if cache.glc
+                            || cache.dlc
+                            || !(name.starts_with("s_load_dword")
+                                || name.starts_with("s_buffer_load_dword"))
+                        {
+                            return false;
+                        }
+                    }
+                    crate::gfx10::Fields::Buffer { lds, .. } => {
+                        if *lds
+                            || !(name.starts_with("buffer_load_")
+                                || name.starts_with("tbuffer_load_format_"))
+                        {
+                            return false;
+                        }
+                        mem_loads += 1;
+                    }
+                    crate::gfx10::Fields::Image { .. } => {
+                        if !is_explicit_lod_or_load_image_op(name) {
+                            return false;
+                        }
+                        mem_loads += 1;
+                    }
+                    crate::gfx10::Fields::Valu(v) => {
+                        if v.dpp.is_some()
+                            // Ordinary saved-mask SGPRs can lower to wave ballots or group exchanges.
+                            || v.src.iter().any(|op| match *op {
+                                crate::gfx10::Operand::Scalar { code, .. } => {
+                                    code == VCC
+                                        || code == VCC + 1
+                                        || inst
+                                            .read(Reg::S(code))
+                                            .is_some_and(|v| mask_sgpr_values.contains(&v))
+                                }
+                                _ => false,
+                            })
+                            || name.contains("lane")
+                            || name.starts_with("v_mbcnt")
+                            || name.starts_with("v_permlane")
+                            || name.starts_with("v_interp")
+                            || name.starts_with("v_movrel")
+                            || name.starts_with("v_swaprel")
+                            || v.src.iter().any(|o| {
+                                matches!(*o, crate::gfx10::Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)
+                                    || matches!(
+                                        *o,
+                                        crate::gfx10::Operand::Const(251 | 252 | 254)
+                                            | crate::gfx10::Operand::Attr { .. }
+                                    )
+                            })
+                        {
+                            return false;
+                        }
+                        valu_ops += 1;
+                    }
+                    crate::gfx10::Fields::Ds { .. }
+                    | crate::gfx10::Fields::Flat { .. }
+                    | crate::gfx10::Fields::Exp { .. }
+                    | crate::gfx10::Fields::Vintrp { .. } => return false,
+                }
+            }
+        }
+        mem_loads > 0 || valu_ops >= 4 || region_blocks >= 2
+    };
     let which = (0..n)
         .filter_map(|b| {
             let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
                 return None;
             };
-            let skip = || is_mark(p, b) && skipped(b, taken, not_taken).is_some();
+            let skip = || {
+                is_mark(p, b)
+                    && skipped(b, taken, not_taken)
+                        .is_some_and(|inside| !keep_sese_skip(b, taken, &inside))
+            };
             let next = early_out_continuation(p, b).or_else(|| skip().then_some(not_taken))?;
             Some((b, next))
         })

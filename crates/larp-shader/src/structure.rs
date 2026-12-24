@@ -269,7 +269,7 @@ impl Bools {
     }
 
     /// A table with the nodes and variables of `self`, without its memo of results.
-    fn same_nodes(&self) -> Self {
+    pub(crate) fn same_nodes(&self) -> Self {
         Bools {
             nodes: self.nodes.clone(),
             unique: self.unique.clone(),
@@ -878,6 +878,17 @@ impl Bools {
     /// Whether more nodes were asked for than the table holds: every result since is wrong.
     pub(crate) fn overflowed(&self) -> bool {
         self.overflow
+    }
+
+    /// Number of ROBDD nodes currently allocated in this table.
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// `b` with every atom born at reverse-postorder index `from` or later
+    /// existentially quantified.
+    pub(crate) fn forget_from(&mut self, b: Bool, from: usize) -> Bool {
+        self.forget(b, from, &mut Map::default())
     }
 
     /// The variable of `atom` as a boolean, if any function so far depends on it.

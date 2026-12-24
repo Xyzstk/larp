@@ -119,6 +119,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         shader_opt: 0x7f,
         fast_buf_addr: false,
         shader_d2: false,
+        shader_struct_lift: false,
         w32_barrier_opt: false,
         loop_report: false,
         mesh_edge_flags: false,
@@ -460,6 +461,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_OPT",
         "LARP_SHADER_D2",
+        "LARP_SHADER_STRUCT_LIFT",
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
         "LARP_LEGACY_MUL_ONE_COMPARE",
@@ -487,6 +489,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_LOOP_LIMIT", OsString::from("1048576")),
             ("LARP_SHADER_OPT", OsString::from("0x7f")),
             ("LARP_SHADER_D2", OsString::from("on")),
+            ("LARP_SHADER_STRUCT_LIFT", OsString::from("on")),
             ("LARP_LOOP_REPORT", OsString::from("0")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("0")),
             ("LARP_HOST_NATIVE16", OsString::from("0")),
@@ -500,6 +503,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_LOOP_LIMIT", OsString::from("0x100000")),
             ("LARP_SHADER_OPT", OsString::from("  127  ")),
             ("LARP_SHADER_D2", OsString::from("off")),
+            ("LARP_SHADER_STRUCT_LIFT", OsString::from("off")),
             ("LARP_LOOP_REPORT", OsString::from("1")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("1")),
             ("LARP_HOST_NATIVE16", OsString::from("1")),
@@ -512,6 +516,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_LOOP_LIMIT", OsString::new()),
             ("LARP_SHADER_OPT", OsString::new()),
             ("LARP_SHADER_D2", OsString::new()),
+            ("LARP_SHADER_STRUCT_LIFT", OsString::new()),
             ("LARP_LOOP_REPORT", OsString::new()),
             ("LARP_MESH_EDGE_FLAGS", OsString::new()),
             ("LARP_HOST_NATIVE16", OsString::new()),
@@ -1727,6 +1732,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { single_return: true, ..base.settings });
     check(SettingsKeyInputs { fast_buf_addr: true, ..base.settings });
     check(SettingsKeyInputs { shader_d2: true, ..base.settings });
+    check(SettingsKeyInputs { shader_struct_lift: true, ..base.settings });
     check(SettingsKeyInputs { w32_barrier_opt: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
     check(SettingsKeyInputs { heap_nonuniform_key: Some("3e28ebd6128bd351"), ..base.settings });

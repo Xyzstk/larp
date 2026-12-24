@@ -28,12 +28,13 @@
 //! bits): a branch on such a scalar counts as one at which lanes may part, so no barrier is
 //! put behind it.
 //!
-//! Only used for the programs `by_hash` names (`by_hash::ALIKE`).
+//! Only used for the programs `by_hash` names (`by_hash::ALIKE`), or generally when
+//! `LARP_SHADER_STRUCT_LIFT=1` supplies an [`super::lower::AlikeLift`] context.
 
 use std::collections::{HashMap, HashSet};
 
 use super::wave::{self, Shape};
-use crate::gfx10::{Fields, Operand};
+use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
@@ -63,6 +64,9 @@ pub(super) struct Alike {
     pub all: Vec<bool>,
     /// The `v_readfirstlane` results that are the lane's own value (`find`'s `own_reads`).
     own: Vec<Value>,
+    /// Found with a [`super::lower::AlikeLift`] context (`LARP_SHADER_STRUCT_LIFT=1`). Without
+    /// one every rule is the one the programs of `by_hash::ALIKE` were listed with.
+    lifted: bool,
 }
 
 impl Alike {
@@ -197,7 +201,7 @@ impl Alike {
                 work.extend(from.into_iter().filter(|&x| !self.holds(x, d)));
                 continue;
             }
-            if alike_nowhere(inst) {
+            if alike_nowhere(inst, self.lifted) {
                 continue;
             }
             match (&inst.fields, inst.name()) {
@@ -261,8 +265,15 @@ thread_local! {
 
 /// The analysis of `p` as `st` structures it. `own_reads`: `v_readfirstlane` results that are
 /// the lane's own value by another rule (a waterfall loop's descriptor dwords), which differ
-/// from lane to lane. `None` with an indirect exit.
-pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<Alike> {
+/// from lane to lane. `lift`: strict stage- and resource-aware uniformity context when enabled
+/// generally under `LARP_SHADER_STRUCT_LIFT=1` (`None` preserves legacy `by_hash::ALIKE` rules).
+/// `None` with an indirect exit.
+pub(super) fn find(
+    p: &Program,
+    st: &Structured,
+    own_reads: &[Value],
+    lift: Option<&super::lower::AlikeLift<'_>>,
+) -> Option<Alike> {
     #[cfg(test)]
     FIND_HITS.set(FIND_HITS.get() + 1);
     let n = p.blocks.len();
@@ -349,9 +360,28 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
     let mut def: HashMap<Value, usize> = HashMap::new();
     let mut same: HashSet<Value> = HashSet::new();
     for &(reg, v) in &p.inputs {
-        // (the wave's scalars on entry; not the lanes' thread ids)
-        if matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1) {
-            same.insert(v);
+        if let Some(l) = lift {
+            match reg {
+                Reg::S(c)
+                    if c != EXEC
+                        && c != EXEC + 1
+                        && !matches!(c, 106 | 107 | 124)
+                        && !is_mask(v)
+                        && !st.scc_some.contains_key(&v)
+                        && !l.non_uniform_inputs.contains(&v) =>
+                {
+                    same.insert(v);
+                }
+                Reg::V(_) if l.uniform_vgpr_inputs.contains(&v) => {
+                    same.insert(v);
+                }
+                _ => {}
+            }
+        } else {
+            // (the wave's scalars on entry; not the lanes' thread ids)
+            if matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1) {
+                same.insert(v);
+            }
         }
     }
     let sections: Vec<HashMap<usize, wave::Section>> = (0..n).map(|b| wave::sections(p, b)).collect();
@@ -374,6 +404,35 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
             }
         }
     }
+    // (only with `lift`: without it `rule` takes no account of the branches a stripped form
+    // left out, as before the switch existed)
+    let left_slice: &[crate::ir::Left] = match lift {
+        Some(l) if !st.left.is_empty() => l.left(),
+        _ => &[],
+    };
+    let mut left_sites: Vec<Vec<usize>> = vec![Vec::new(); n];
+    if !left_slice.is_empty() {
+        let mut inner: Vec<Option<usize>> = vec![None; n];
+        for (k, site) in left_slice.iter().enumerate() {
+            if index[site.block] == usize::MAX {
+                continue;
+            }
+            for b in (0..n).filter(|&b| site.region[b]) {
+                let later = |o: usize| index[left_slice[o].block] < index[site.block];
+                if inner[b].is_none_or(later) {
+                    inner[b] = Some(k);
+                }
+            }
+        }
+        for b in 0..n {
+            let mut cur = inner[b];
+            while let Some(k) = cur {
+                let site = left_slice[k].block;
+                left_sites[b].push(site);
+                cur = inner[site];
+            }
+        }
+    }
     let mut a = Alike {
         same,
         def,
@@ -384,6 +443,7 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         regions,
         all: vec![true; n],
         own: own_reads.to_vec(),
+        lifted: lift.is_some(),
     };
     loop {
         // the branches the whole wave takes one way, and where it stands together
@@ -393,9 +453,19 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                 _ => false,
             })
         };
+        let wave_ops_at = |b: usize, all: &[bool]| match lift {
+            Some(l) => l.wave_ops_at(b, all),
+            None => all.get(b).copied().unwrap_or(false),
+        };
+        let wave_ops_wide_at = |b: usize| match lift {
+            Some(l) => l.wave_ops_wide_at(b),
+            None => true,
+        };
         let together: Vec<bool> = (0..n)
             .map(|b| match st.exits[b] {
-                LaneExit::Branch { when, .. } => st.wide.contains(&b) || bool_alike(&a, when, b),
+                LaneExit::Branch { when, .. } => {
+                    (wave_ops_wide_at(b) && st.wide.contains(&b)) || bool_alike(&a, when, b)
+                }
                 _ => true,
             })
             .collect();
@@ -450,7 +520,9 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                             Some(&Shape::K(_)) => true,
                             Some(&Shape::Value(v)) => a.holds(v, b),
                             // a reduction over the wave: the halves exchange it where both stand
-                            Some(&Shape::Active(..) | &Shape::ActiveF64(..)) => a.all[b],
+                            Some(&Shape::Active(..) | &Shape::ActiveF64(..)) => {
+                                wave_ops_at(b, &a.all)
+                            }
                             _ => false,
                         };
                         if !ok && a.same.contains(&w) {
@@ -459,7 +531,8 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                     }
                     continue;
                 }
-                let (numbers, bits) = rule(p, st, &a, b, i, inst, own_reads, &bool_alike);
+                let (numbers, bits) =
+                    rule(p, st, &a, b, i, inst, own_reads, &left_sites, lift, &bool_alike);
                 for &(reg, w) in &inst.writes {
                     let compare = matches!(inst.fields, Fields::Valu(_)) && matches!(reg, Reg::S(_)) && is_mask(w);
                     let ok = if compare { bits } else { numbers };
@@ -489,9 +562,15 @@ fn rule(
     i: usize,
     inst: &Inst,
     own_reads: &[Value],
+    left_sites: &[Vec<usize>],
+    lift: Option<&super::lower::AlikeLift<'_>>,
     bool_alike: &dyn Fn(&Alike, Bool, usize) -> bool,
 ) -> (bool, bool) {
     let name = inst.name();
+    let wave_ops_at = |blk: usize| match lift {
+        Some(l) => l.wave_ops_at(blk, &a.all),
+        None => a.all.get(blk).copied().unwrap_or(false),
+    };
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
     // a lane mask as an operand: every lane's bit of it alike
@@ -508,44 +587,109 @@ fn rule(
             _ => a.holds(x, b),
         })
     };
-    // lanes outside EXEC keep the old value: alike only if every lane is outside or none is,
-    // and the old value is alike too
-    let guard = || match st.guards[b][i] {
-        None => true,
-        Some(g) => {
-            bool_alike(a, g, b)
-                && inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).all(|w| inst.read(w.0).is_none_or(|old| a.holds(old, b)))
+    // lanes outside EXEC (or gone at an enclosing stripped branch) keep the old value: alike
+    // only if every lane is outside or none is, and the old value is alike too
+    let old_vgprs_alike = || {
+        inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).all(|w| {
+            if lift.is_some() {
+                inst.read(w.0).is_some_and(|old| a.holds(old, b))
+            } else {
+                inst.read(w.0).is_none_or(|old| a.holds(old, b))
+            }
+        })
+    };
+    let guard = || {
+        // (`left_sites` is empty without `lift`: the guard is then the one of `st.guards` alone)
+        let in_left = lift.is_some() && !left_sites[b].is_empty();
+        if in_left {
+            let stays_ok = left_sites[b].iter().all(|&site| {
+                st.left
+                    .get(&site)
+                    .is_some_and(|&lv| bool_alike(a, lv, site) && bool_alike(a, lv, b))
+            });
+            if !stays_ok {
+                return false;
+            }
+        }
+        match st.guards[b][i] {
+            None => !in_left || old_vgprs_alike(),
+            Some(g) => bool_alike(a, g, b) && old_vgprs_alike(),
         }
     };
     match &inst.fields {
-        Fields::Sop { .. } => {
+        Fields::Sop { src, .. } => {
+            if lift.is_some() && !super::lower::is_uniform_scalar_op_for_alike(inst, src) {
+                return (false, false);
+            }
             let masky = inst.writes.iter().any(|&(r, w)| matches!(r, Reg::S(_)) && (is_mask(w) || exec(r)));
             if masky {
                 // SCC of a mask operation as data is "some lane of the wave has it": the halves
                 // exchange it where both stand
-                (a.all[b], false)
+                (wave_ops_at(b), false)
             } else if super::lower::reads_mask_as_data(st, inst) {
+                if !lift.is_none_or(|l| l.wave_ops_at_all()) {
+                    return (false, false);
+                }
                 // a ballot: the halves exchange it where the mask is written, if both stand
-                // there
+                // there (EXEC counts as a mask like any other: where its writer stands). With
+                // `lift` a ballot of EXEC also needs the wave together where it is read.
                 let ok = inst.reads.iter().all(|&(reg, x)| {
                     if exec(reg) || is_mask(x) {
                         let lo = st.highs.get(&x).copied().unwrap_or(x);
-                        a.def.get(&lo).is_none_or(|&d| a.all[d])
+                        a.def.get(&lo).is_none_or(|&d| wave_ops_at(d))
+                            && (lift.is_none() || !exec(reg) || wave_ops_at(b))
                     } else {
                         a.holds(x, b)
                     }
                 });
                 (ok, false)
             } else {
-                (inst.reads.iter().all(|&(_, x)| a.holds(x, b)), false)
+                (
+                    inst.reads.iter().all(|&(reg, x)| {
+                        (lift.is_none() || (!exec(reg) && !is_mask(x))) && a.holds(x, b)
+                    }),
+                    false,
+                )
             }
         }
-        Fields::Smem { .. } => (inst.reads.iter().all(|&(_, x)| a.holds(x, b)), false),
+        Fields::Smem { cache, .. } => {
+            if let Some(l) = lift
+                && !l.smem_is_uniform((b, i), inst, cache, &|v, at| a.holds(v, at), &a.all)
+            {
+                return (false, false);
+            }
+            (inst.reads.iter().all(|&(_, x)| a.holds(x, b)), false)
+        }
         Fields::Valu(v) => {
             match name {
                 "v_readfirstlane_b32" => {
                     if inst.writes.iter().any(|w| own_reads.contains(&w.1)) {
                         return (false, false);
+                    }
+                    if lift.is_some() {
+                        if v.dpp.is_some() || v.sdwa.is_some() {
+                            return (false, false);
+                        }
+                        let src_ok = match v.src.first() {
+                            Some(&Operand::Vector { reg, .. }) => {
+                                inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b))
+                            }
+                            Some(&Operand::Scalar { code, .. }) if code != NULL => {
+                                code != EXEC
+                                    && code != EXEC + 1
+                                    && !matches!(code, 106 | 107 | 124)
+                                    && inst
+                                        .read(Reg::S(code))
+                                        .is_some_and(|x| !is_mask(x) && a.holds(x, b))
+                            }
+                            Some(&Operand::Const(253)) => {
+                                inst.read(Reg::Scc).is_some_and(|x| a.holds(x, b))
+                            }
+                            Some(&Operand::Const(251 | 252 | 254) | &Operand::Attr { .. })
+                            | None => false,
+                            Some(&Operand::Literal(_) | &Operand::Const(_) | &Operand::Scalar { .. }) => true,
+                        };
+                        return (src_ok || wave_ops_at(b), false);
                     }
                     // of a value alike in every lane, the lane's own; else the halves
                     // exchange the first lane's where both stand
@@ -556,17 +700,62 @@ fn rule(
                     return (src.is_some_and(|x| a.holds(x, b)) || a.all[b], false);
                 }
                 // the lane that holds it gives it to both halves where both stand
-                "v_readlane_b32" => return (a.all[b], false),
+                "v_readlane_b32" => {
+                    if lift.is_some() {
+                        if v.dpp.is_some() || v.sdwa.is_some() {
+                            return (false, false);
+                        }
+                        let lane_sel_ok = match v.src.get(1) {
+                            Some(&Operand::Scalar { code, .. }) if code != NULL => {
+                                code != EXEC
+                                    && code != EXEC + 1
+                                    && !matches!(code, 106 | 107 | 124)
+                                    && inst
+                                        .read(Reg::S(code))
+                                        .is_some_and(|x| !is_mask(x) && a.holds(x, b))
+                            }
+                            Some(&Operand::Const(253)) => {
+                                inst.read(Reg::Scc).is_some_and(|x| a.holds(x, b))
+                            }
+                            Some(&Operand::Literal(_)) => true,
+                            Some(&Operand::Const(k)) => crate::resource::inline(k).is_some(),
+                            Some(&Operand::Scalar { .. }) => true,
+                            _ => false,
+                        };
+                        let src0_ok = match v.src.first() {
+                            Some(&Operand::Vector { reg, .. }) => {
+                                inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b))
+                            }
+                            _ => false,
+                        };
+                        return (lane_sel_ok && (src0_ok || wave_ops_at(b)), false);
+                    }
+                    return (a.all[b], false);
+                }
                 _ => {}
             }
-            if alike_nowhere(inst) {
+            if alike_nowhere(inst, lift.is_some()) {
                 return (false, false);
+            }
+            if let Some(l) = lift {
+                let Some((allows_num, allows_bits)) =
+                    l.valu_uniform_kind(inst, v, &|val| a.holds(val, b))
+                else {
+                    return (false, false);
+                };
+                let ops = operands();
+                return (allows_num && ops && guard(), allows_bits && ops);
             }
             let ops = operands();
             (ops && guard(), ops)
         }
         // a load at an address alike in every lane reads one value
-        Fields::Buffer { .. } | Fields::Image { .. } if !alike_nowhere(inst) => {
+        Fields::Buffer { .. } | Fields::Image { .. } if !alike_nowhere(inst, lift.is_some()) => {
+            if let Some(l) = lift
+                && !l.vmem_load_is_uniform((b, i), inst, &|v, at| a.holds(v, at), &a.all)
+            {
+                return (false, false);
+            }
             (operands() && guard(), false)
         }
         _ => (false, false),
@@ -577,8 +766,10 @@ fn rule(
 /// wherever the wave stands: the DPP and SDWA forms, `v_mbcnt`, `v_cmpx`, the lane operations
 /// but the first-lane and lane reads, a VALU that names EXEC as a source (a lane mask read lane
 /// by lane), and the memory instructions but buffer and image loads (LDS loads, stores and
-/// atomics). [`Alike::makers`] neither marks nor follows such a value.
-fn alike_nowhere(inst: &Inst) -> bool {
+/// atomics). [`Alike::makers`] neither marks nor follows such a value. `lifted`: with an
+/// [`super::lower::AlikeLift`] context, which also takes `tbuffer_load_format_*` (and then
+/// checks the view it reads); without one those stay alike nowhere, as they were.
+fn alike_nowhere(inst: &Inst, lifted: bool) -> bool {
     let name = inst.name();
     match &inst.fields {
         Fields::Sop { .. } | Fields::Smem { .. } => false,
@@ -594,7 +785,10 @@ fn alike_nowhere(inst: &Inst) -> bool {
                     || name.contains("lane")
                     || reads_exec)
         }
-        Fields::Buffer { .. } => !name.starts_with("buffer_load_"),
+        Fields::Buffer { .. } => {
+            !(name.starts_with("buffer_load_")
+                || (lifted && name.starts_with("tbuffer_load_format_")))
+        }
         Fields::Image { .. } => !["image_load", "image_sample", "image_gather"]
             .iter()
             .any(|k| name.starts_with(k)),
@@ -667,7 +861,7 @@ mod tests {
         assert_eq!(text, listing);
         let p = crate::ir::build(&code, true, 8).unwrap();
         let st = structure::structure(&p).unwrap();
-        let a = find(&p, &st, &own(&p)).unwrap();
+        let a = find(&p, &st, &own(&p), None).unwrap();
         (p, st, a)
     }
 
@@ -824,6 +1018,258 @@ mod tests {
         assert_eq!(
             makers(&p, &st, &a, written(&p, 0x18, Reg::S(5))),
             Vec::<usize>::new()
+        );
+    }
+
+    /// When `group > 64` in split wave64-on-wave32 compute lowering, `exchange.all` uses
+    /// `whole_blocks` (not `alike.all`). On a block where `a.all[b]` is true (uniform lane-mask
+    /// branch) but `whole_blocks[b]` is false, `AlikeLift` must NOT treat `v_readfirstlane_b32`
+    /// of a per-lane VGPR (`v0`) as wave-uniform, or downstream lowering would elide
+    /// `exchange_halves`.
+    #[test]
+    fn group_over_64_restricts_wave_ops_to_whole_blocks() {
+        let words = [
+            // entry (whole_blocks[entry] == true): readfirstlane of per-lane v0 exchanges halves
+            vop1(V_READFIRSTLANE_B32, 5, v(0)),
+            // uniform VGPR compare -> lane-mask branch (`whole_blocks[inside] == false`, `a.all[inside] == true`)
+            vop1(V_MOV_B32, 1, int(0)),
+            vopc(V_CMP_EQ_U32, int(0), 1),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x10, 0x18),
+            // inside: `v_readfirstlane_b32 s4, v0` where `v0` is per-lane thread ID
+            vop1(V_READFIRSTLANE_B32, 4, v(0)),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            S_ENDPGM,
+        ];
+        let listing = [
+            "v_readfirstlane_b32 s5, v0",
+            "v_mov_b32 v1, 0",
+            "v_cmp_eq_u32 vcc, 0, v1",
+            "s_and_saveexec_b64 s[0:1], vcc",
+            "s_cbranch_execz label_0018",
+            "v_readfirstlane_b32 s4, v0",
+            "s_or_b64 exec, exec, s[0:1]",
+            "s_endpgm",
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = crate::gfx10::decode(&code)
+            .unwrap()
+            .iter()
+            .map(|i| i.text(true))
+            .collect();
+        assert_eq!(text, listing);
+        let p = crate::ir::build(&code, true, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let entry = block_at(&p, 0x00);
+        let inside = block_at(&p, 0x14);
+        let entry_read = written(&p, 0x00, Reg::S(5));
+        let inside_read = written(&p, 0x14, Reg::S(4));
+
+        let (whole_128, a_128) = super::super::lower::with_test_alike_lift_for_cs(
+            &code,
+            &p,
+            &st,
+            128,
+            |whole, lift| (whole.map(<[bool]>::to_vec), find(&p, &st, &[], Some(lift)).unwrap()),
+        );
+        let whole_128 = whole_128.expect("whole_blocks must exist");
+        assert!(whole_128[entry] && !whole_128[inside]);
+        assert!(a_128.all[entry] && a_128.all[inside]);
+        // At `entry`, `whole_blocks[entry]` is true so cross-half exchange runs.
+        assert!(a_128.holds(entry_read, entry));
+        // At `inside`, `a.all[inside] && !whole_blocks[inside]`: must NOT be treated as uniform.
+        assert!(
+            !a_128.holds(inside_read, inside),
+            "group > 64 must not mark v_readfirstlane uniform where whole_blocks is false"
+        );
+
+        // Positive control: when `group <= 64`, `exchange.all` includes `a.all`, so `inside` is uniform.
+        let a_64 = super::super::lower::with_test_alike_lift_for_cs(
+            &code,
+            &p,
+            &st,
+            64,
+            |_, lift| find(&p, &st, &[], Some(lift)).unwrap(),
+        );
+        assert!(a_64.all[inside]);
+        assert!(a_64.holds(inside_read, inside));
+    }
+
+    /// Inside an `ir::left` (`gone`) region (a branch stripped by `ir::without_skips`), `lower`
+    /// guards VGPR writes with `stays` even when `st.guards[b][i]` is `None`. With an
+    /// [`super::super::lower::AlikeLift`] context `alike::rule` must fail closed unless `stays`
+    /// is proven `bool_alike` AND old VGPRs hold `same`. Without one (the programs of
+    /// `by_hash::ALIKE`, whatever the switch says) the rule is the one those programs were
+    /// listed with: the guard of `st.guards` alone.
+    #[test]
+    fn guard_fails_closed_inside_ir_left_region() {
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        // Case 1: non-uniform stripped skip (`v_cmp_gt_u32 vcc, 4, v0`) around a multi-block
+        // region (so `ir::without_skips` leaves `s_cbranch_execz` as `Exit::Jump` and populates
+        // `st.left`) with `s_or_b64 exec` before `v_mov_b32 v1, 7` so `st.guards == None`, while
+        // `stays` is lane-varying.
+        let non_uniform_left = [
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x08, 0x24),
+            S_BARRIER,
+            sopc(S_CMP_EQ_U32, 4, int(0)),
+            sopp_branch(S_CBRANCH_SCC1, 0x14, 0x20),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            vop1(V_MOV_B32, 1, int(7)),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = non_uniform_left.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 8).unwrap();
+        let stripped = crate::ir::with_gone(true, || crate::ir::without_skips(&p, true))
+            .expect("barrier skip must strip");
+        let st = structure::structure(&stripped).unwrap();
+        assert!(!st.left.is_empty(), "stripped skip must populate st.left");
+        let lifted = |code: &[u8], p: &Program, st: &Structured| {
+            crate::ir::with_gone(true, || {
+                super::super::lower::with_test_alike_lift_for_cs(code, p, st, 64, |_, lift| {
+                    assert!(!lift.left().is_empty(), "the context must see the branch left out");
+                    find(p, st, &[], Some(lift)).unwrap()
+                })
+            })
+        };
+        let a = lifted(&code, &stripped, &st);
+        let (body, idx) = stripped
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, blk)| {
+                blk.insts
+                    .iter()
+                    .position(|inst| inst.machine.offset == 0x1c)
+                    .map(|i| (b, i))
+            })
+            .unwrap();
+        assert!(
+            st.guards[body][idx].is_none(),
+            "v_mov_b32 after exec restore must have st.guards == None to exercise ir::left guard"
+        );
+        let v1_written = written(&stripped, 0x1c, Reg::V(1));
+        assert!(
+            !a.holds(v1_written, body),
+            "VGPR write inside non-uniform ir::left region must not be treated as wave-uniform"
+        );
+        // Without a context: as on main, where the unguarded constant move is alike.
+        let legacy = find(&stripped, &st, &[], None).unwrap();
+        assert!(
+            legacy.holds(v1_written, body),
+            "without LARP_SHADER_STRUCT_LIFT the by_hash::ALIKE rules must stay as they were"
+        );
+
+        // Case 2: uniform stripped skip (`v_mov_b32 v2, 0; v_cmp_eq_u32 vcc, 0, v2`) where
+        // `stays` IS `bool_alike`:
+        // - `v0` has a non-uniform old value (the thread id; an input no stage maps, like `v1`,
+        //   is zero in every lane and counts as alike with a context) -> must NOT be uniform.
+        // - `v3` has a uniform old value (`v_mov_b32 v3, 1`) -> IS uniform (positive control).
+        let uniform_left = [
+            vop1(V_MOV_B32, 2, int(0)),
+            vop1(V_MOV_B32, 3, int(1)),
+            vopc(V_CMP_EQ_U32, int(0), 2),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x10, 0x30),
+            S_BARRIER,
+            sopc(S_CMP_EQ_U32, 4, int(0)),
+            sopp_branch(S_CBRANCH_SCC1, 0x1c, 0x2c),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            vop1(V_MOV_B32, 0, int(7)),
+            vop1(V_MOV_B32, 3, int(9)),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            S_ENDPGM,
+        ];
+        let code2: Vec<u8> = uniform_left.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p2 = crate::ir::build(&code2, true, 8).unwrap();
+        let stripped2 = crate::ir::with_gone(true, || crate::ir::without_skips(&p2, true))
+            .expect("barrier skip must strip");
+        let st2 = structure::structure(&stripped2).unwrap();
+        assert!(!st2.left.is_empty());
+        let a2 = lifted(&code2, &stripped2, &st2);
+        let body2 = stripped2
+            .blocks
+            .iter()
+            .position(|blk| blk.insts.iter().any(|inst| inst.machine.offset == 0x24))
+            .unwrap();
+        let v0_nonuniform_old = written(&stripped2, 0x24, Reg::V(0));
+        let v3_uniform_old = written(&stripped2, 0x28, Reg::V(3));
+        assert!(
+            !a2.holds(v0_nonuniform_old, body2),
+            "VGPR write in uniform ir::left region with non-uniform old value must fail closed"
+        );
+        assert!(
+            a2.holds(v3_uniform_old, body2),
+            "VGPR write in uniform ir::left region with uniform old value must remain uniform"
+        );
+    }
+
+    /// Without a context (the programs of `by_hash::ALIKE`, with the switch on or off) a count
+    /// of EXEC is a ballot like that of any other mask: the halves exchange it where EXEC was
+    /// written, so it is alike only if the wave stands together there.
+    #[test]
+    fn ballot_of_exec_without_context_needs_the_wave_together_at_its_writer() {
+        let words = [
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x08, 0x1c),
+            vopc(V_CMP_EQ_U32, int(0), 1),
+            sop1(S_AND_SAVEEXEC_B64, 2, VCC),
+            sop1(S_BCNT1_I32_B64, 4, EXEC_LO),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 2),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            S_ENDPGM,
+        ];
+        let listing = [
+            "v_cmp_gt_u32 vcc, 4, v0",
+            "s_and_saveexec_b64 s[0:1], vcc",
+            "s_cbranch_execz label_001C",
+            "v_cmp_eq_u32 vcc, 0, v1",
+            "s_and_saveexec_b64 s[2:3], vcc",
+            "s_bcnt1_i32_b64 s4, exec",
+            "s_or_b64 exec, exec, s[2:3]",
+            "s_or_b64 exec, exec, s[0:1]",
+            "s_endpgm",
+        ];
+        let (p, st, a) = analysed(&words, &listing, |_| Vec::new());
+        let inside = block_at(&p, 0x0c);
+        assert!(!a.all[inside], "the lanes part at the branch around the count");
+        let count_inst = p.blocks[inside]
+            .insts
+            .iter()
+            .find(|i| i.machine.offset == 0x14)
+            .unwrap();
+        assert!(
+            super::super::lower::reads_mask_as_data(&st, count_inst),
+            "the count must be a ballot of EXEC"
+        );
+        // (EXEC is written in `inside`, by the second `s_and_saveexec_b64`)
+        assert!(
+            !a.holds(written(&p, 0x14, Reg::S(4)), inside),
+            "a ballot of EXEC written where the lanes have parted is not alike"
+        );
+    }
+
+    /// Without a context `tbuffer_load_format_*` stays alike nowhere, as before the switch
+    /// existed; with one it is a load like `buffer_load_*`, judged by the view it reads.
+    #[test]
+    fn tbuffer_loads_are_alike_nowhere_without_context() {
+        // tbuffer_load_format_x v1, s[8:11] (format 8_UNORM), no index or offset register
+        let words = [0x3A << 26 | 1 << 19, 0x80 << 24 | (8 >> 2) << 16 | 1 << 8, S_ENDPGM];
+        let code: Vec<u8> = words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 8).unwrap();
+        let load = &p.blocks[0].insts[0];
+        assert_eq!(load.name(), "tbuffer_load_format_x");
+        assert!(matches!(load.fields, Fields::Buffer { .. }));
+        assert!(alike_nowhere(load, false));
+        assert!(!alike_nowhere(load, true));
+        let st = structure::structure(&p).unwrap();
+        let a = find(&p, &st, &[], None).unwrap();
+        assert!(
+            !a.holds(written(&p, 0, Reg::V(1)), 0),
+            "without LARP_SHADER_STRUCT_LIFT a tbuffer load is alike nowhere"
         );
     }
 }

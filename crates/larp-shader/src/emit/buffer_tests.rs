@@ -6122,7 +6122,14 @@ pub(super) mod gpu {
                         if own_hits > 0 {
                             saw_own_positive = true;
                         }
-                        assert_eq!(alike_hits, 0, "alike ran for unlisted shader");
+                        if super::super::shader_struct_lift() {
+                            assert!(
+                                alike_hits > 0,
+                                "generalized alike did not run under LARP_SHADER_STRUCT_LIFT=1"
+                            );
+                        } else {
+                            assert_eq!(alike_hits, 0, "alike ran for unlisted shader");
+                        }
                         assert_eq!(syn_hits, 0, "synthetic ran for unlisted shader");
                     }
                 }

@@ -111,6 +111,7 @@ struct SettingsKeyInputs<'a> {
     shader_opt: u32,
     fast_buf_addr: bool,
     shader_d2: bool,
+    shader_struct_lift: bool,
     /// Whether group barriers that order nothing are left out
     /// (`larp_shader::emit::w32_barrier_opt`).
     w32_barrier_opt: bool,
@@ -181,12 +182,13 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 }
 
 /// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
-/// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_SHADER_D2`, `LARP_LOOP_REPORT`,
-///   `LARP_HOST_FLOAT`, `LARP_FAST_BUF_ADDR`, `LARP_LEGACY_MUL_ONE_COMPARE`,
+/// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_SHADER_D2`,
+///   `LARP_SHADER_STRUCT_LIFT`, `LARP_LOOP_REPORT`, `LARP_HOST_FLOAT`,
+///   `LARP_FAST_BUF_ADDR`, `LARP_LEGACY_MUL_ONE_COMPARE`,
 ///   `LARP_MESH_EDGE_FLAGS`, `LARP_HOST_NATIVE16`, `LARP_HOST_F32TOF16`,
-///   `LARP_PLAIN_WAVE_COUNTER`, `LARP_USER_DATA_DENSE`, `LARP_USER_TABLE_WORDS` and
-///   `LARP_W32_BARRIER_OPT` are represented by typed
-///   [`SettingsKeyInputs`] fields rather than raw strings.
+///   `LARP_PLAIN_WAVE_COUNTER`, `LARP_USER_DATA_DENSE`,
+///   `LARP_USER_TABLE_WORDS` and `LARP_W32_BARRIER_OPT` are represented by
+///   typed [`SettingsKeyInputs`] fields rather than raw strings.
 /// - `LARP_WIDE_JOINS_ANY_GROUP`, `LARP_HEAT_HAZE`, `LARP_LAMP_CONTACT_SHADOWS` and `LARP_DEPTH_OF_FIELD` are keyed by
 ///   [`emit::static_rules_for`] and
 ///   [`emit::rules_for_with_code`] only for the programs it affects.
@@ -205,6 +207,7 @@ fn collect_extra_switches<'a>(
             | "LARP_FAST_BUF_ADDR"
             | "LARP_SHADER_OPT"
             | "LARP_SHADER_D2"
+            | "LARP_SHADER_STRUCT_LIFT"
             | "LARP_LOOP_REPORT"
             | "LARP_MESH_EDGE_FLAGS"
             | "LARP_LEGACY_MUL_ONE_COMPARE"
@@ -264,6 +267,14 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     }
     if settings.shader_d2 {
         hash_tagged(hash, b"opt", b"shader_d2", &[1]);
+    }
+    if settings.shader_struct_lift {
+        hash_tagged(
+            hash,
+            b"opt",
+            b"shader_struct_lift",
+            larp_shader::emit::alike_source_digest(),
+        );
     }
     if settings.w32_barrier_opt {
         hash_tagged(hash, b"opt", b"w32_barrier_opt", &[1]);
@@ -373,6 +384,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         shader_opt: larp_shader::emit::shader_opt(),
         fast_buf_addr: larp_shader::emit::fast_buf_addr(),
         shader_d2: larp_shader::emit::shader_d2(),
+        shader_struct_lift: larp_shader::emit::shader_struct_lift(),
         w32_barrier_opt: larp_shader::emit::w32_barrier_opt(),
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),

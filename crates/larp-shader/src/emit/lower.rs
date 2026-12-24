@@ -285,7 +285,7 @@ fn is_uniform_valu_op(inst: &Inst) -> bool {
     {
         return false;
     }
-    matches!(
+    let is_base = matches!(
         inst.name(),
         "v_mov_b32"
             | "v_add_f32"
@@ -408,7 +408,516 @@ fn is_uniform_valu_op(inst: &Inst) -> bool {
             | "v_cvt_i32_f64"
             | "v_cvt_u32_f64"
             | "v_cvt_f32_f64"
-    )
+    );
+    if is_base {
+        return true;
+    }
+    super::shader_struct_lift()
+        && matches!(
+            inst.name(),
+            "v_pk_fma_f16"
+                | "v_pk_mul_f16"
+                | "v_pk_add_f16"
+                | "v_pk_sub_f16"
+                | "v_pk_max_f16"
+                | "v_pk_min_f16"
+                | "v_pk_add_u16"
+                | "v_pk_sub_u16"
+                | "v_pk_add_i16"
+                | "v_pk_sub_i16"
+                | "v_pk_mul_lo_u16"
+                | "v_pk_max_i16"
+                | "v_pk_min_i16"
+                | "v_pk_max_u16"
+                | "v_pk_min_u16"
+                | "v_pk_lshlrev_b16"
+                | "v_pk_lshrrev_b16"
+                | "v_pk_ashrrev_i16"
+                | "v_sat_pk_u8_i16"
+                | "v_cubeid_f32"
+                | "v_cubesc_f32"
+                | "v_cubetc_f32"
+                | "v_cubema_f32"
+                | "v_dot4_i32_i8"
+                | "v_dot2_f32_f16"
+                | "v_dot2_i32_i16"
+                | "v_dot2_u32_u16"
+        )
+}
+
+/// Whether `inst` is a non-partial full-dword VMEM read-only load (`buffer_load_*`,
+/// `tbuffer_load_format_*`, or non-implicit-LOD `image_load` / `image_load_mip` /
+/// `image_get_resinfo`) without `glc`/`dlc`/`lds`/`tfe`/`lwe`/`d16`.
+fn is_uniform_vmem_load_op(inst: &Inst) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Buffer { cache, lds, tfe, .. } => {
+            !cache.glc
+                && !cache.dlc
+                && !*lds
+                && !*tfe
+                && matches!(
+                    name,
+                    "buffer_load_dword"
+                        | "buffer_load_dwordx2"
+                        | "buffer_load_dwordx3"
+                        | "buffer_load_dwordx4"
+                        | "buffer_load_ubyte"
+                        | "buffer_load_sbyte"
+                        | "buffer_load_ushort"
+                        | "buffer_load_sshort"
+                        | "buffer_load_format_x"
+                        | "buffer_load_format_xy"
+                        | "buffer_load_format_xyz"
+                        | "buffer_load_format_xyzw"
+                        | "tbuffer_load_format_x"
+                        | "tbuffer_load_format_xy"
+                        | "tbuffer_load_format_xyz"
+                        | "tbuffer_load_format_xyzw"
+                )
+        }
+        Fields::Image {
+            cache,
+            tfe,
+            lwe,
+            d16,
+            ..
+        } => {
+            !cache.glc
+                && !cache.dlc
+                && !*tfe
+                && !*lwe
+                && !*d16
+                && matches!(name, "image_load" | "image_load_mip" | "image_get_resinfo")
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn is_uniform_scalar_op_for_alike(inst: &Inst, src: &[Operand]) -> bool {
+    if !is_uniform_scalar_op(inst) {
+        return false;
+    }
+    src.iter().all(|op| match *op {
+        Operand::Scalar { code, .. } => !matches!(code, 106 | 107 | 124) || code == NULL,
+        Operand::Const(253) | Operand::Literal(_) => true,
+        Operand::Const(k) => crate::resource::inline(k).is_some(),
+        _ => false,
+    })
+}
+
+/// Whether `p` executes any raw virtual-address or scalar memory write (`global_store*`,
+/// `global_atomic*`, `s_store*`, `s_atomic*`) that could alias read-only root/table buffers.
+fn program_has_raw_mem_writes(p: &Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+        let name = inst.name();
+        match &inst.fields {
+            Fields::Flat { .. } => !name.starts_with("global_load_"),
+            Fields::Smem { .. } | Fields::Sop { .. } => {
+                name.contains("store") || name.contains("atomic")
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Strict read-only (`Srv` / `Cbv` / `Constants` / `CODE`, never `Uav` or `MEMORY`) and
+/// wave-uniform check for a descriptor [`Source`] at `use_block`.
+fn source_is_readonly_uniform(
+    x: &Parts<'_>,
+    scalar: &HashMap<Site, Address>,
+    src: &Source,
+    use_block: usize,
+    holds: &dyn Fn(Value, usize) -> bool,
+    all_blocks: Option<&[bool]>,
+) -> bool {
+    match src {
+        Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
+        Source::Constant(_) => true,
+        Source::Select { scc, args } => {
+            !args.is_empty()
+                && holds(*scc, use_block)
+                && args.iter().all(|a| {
+                    source_is_readonly_uniform(x, scalar, a, use_block, holds, all_blocks)
+                })
+        }
+        Source::Phi { block, args } => {
+            let Some(all) = all_blocks else {
+                return false;
+            };
+            if args.is_empty() || !all.get(*block).copied().unwrap_or(false) {
+                return false;
+            }
+            let preds = &x.p.blocks[*block].preds;
+            if preds.len() != args.len() {
+                return false;
+            }
+            // Reject cyclic descriptor PHIs (loop headers) unless every edge resolves identically;
+            // forward acyclic whole-wave joins check each predecessor in its own block.
+            if preds.contains(block) {
+                return false;
+            }
+            preds.iter().zip(args).all(|(&q, arg)| {
+                all.get(q).copied().unwrap_or(false)
+                    && source_is_readonly_uniform(x, scalar, arg, q, holds, all_blocks)
+            })
+        }
+        Source::Built { address, .. } => {
+            if address.param == MEMORY {
+                return false;
+            }
+            if address.dynamic.is_some_and(|d| !holds(d, use_block)) {
+                return false;
+            }
+            if address.param == CODE {
+                return true;
+            }
+            let Some(rp) = x.native.layout.get(address.param) else {
+                return false;
+            };
+            match rp.root {
+                RootType::Constants => true,
+                RootType::Descriptor => {
+                    let has_uav = x.native.used.iter().any(|u| {
+                        u.root == RootType::Descriptor
+                            && u.user_data == rp.user_data
+                            && u.kind == ResourceType::Uav
+                    });
+                    !has_uav
+                        && used_kind_of_leaf(x, scalar, src).is_some_and(|u| {
+                            matches!(u.kind, ResourceType::Srv | ResourceType::Cbv)
+                        })
+                }
+                _ => false,
+            }
+        }
+        Source::Loaded { load, .. } => {
+            if x.res.waterfall.loads.contains(load) {
+                return false;
+            }
+            let Some(a) = scalar.get(load) else {
+                return false;
+            };
+            if a.param == MEMORY {
+                return false;
+            }
+            if a.dynamic
+                .is_some_and(|d| !holds(d, load.0) || !holds(d, use_block))
+            {
+                return false;
+            }
+            let Some(rp) = x.native.layout.get(a.param) else {
+                return false;
+            };
+            if rp.root != RootType::Table {
+                return false;
+            }
+            let Some(u) = used_kind_of_leaf(x, scalar, src) else {
+                return false;
+            };
+            if !matches!(u.kind, ResourceType::Srv | ResourceType::Cbv) {
+                return false;
+            }
+            if a.dynamic.is_some() {
+                // Dynamically indexed table load can reach another offset in the same table at
+                // runtime: only treat as read-only uniform when the entire table contains no UAVs.
+                return !x.native.used.iter().any(|other| {
+                    other.root == RootType::Table
+                        && other.user_data == rp.user_data
+                        && other.kind == ResourceType::Uav
+                });
+            }
+            !x.native.used.iter().any(|other| {
+                other.root == RootType::Table
+                    && other.user_data == rp.user_data
+                    && other.table_offset_dwords == u.table_offset_dwords
+                    && other.kind == ResourceType::Uav
+            })
+        }
+    }
+}
+
+fn split_wave_ops_policy<'a>(
+    group: u32,
+    whole_blocks: Option<&'a [bool]>,
+) -> (bool, Option<&'a [bool]>) {
+    if LOCAL_WAVES.get() || LANE_PAIRS.get() {
+        (false, None)
+    } else if group > 64 {
+        // For `group > 64`, `exchange.all` is `whole_blocks` (not `alike.all`), so cross-half
+        // wave operations only exchange on blocks where `whole_blocks[b]` is true.
+        (whole_blocks.is_some(), whole_blocks)
+    } else {
+        (true, None)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn with_test_alike_lift_for_cs<R>(
+    code: &[u8],
+    p: &Program,
+    st: &Structured,
+    group: u32,
+    f: impl FnOnce(Option<&[bool]>, &AlikeLift<'_>) -> R,
+) -> R {
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 8,
+        layout: Vec::new(),
+        used: Vec::new(),
+        io: StageIo::Cs(crate::native::ComputeIo {
+            rsrc2: 0,
+            threads: [group, 1, 1],
+        }),
+        code: code.to_vec(),
+    };
+    let res = crate::resource::track(p, &native.layout, native.stage, Some(st)).unwrap();
+    let io = crate::io::raise(p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p,
+        st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    let fixed = Fixed::new(&parts);
+    let whole_blocks = fixed.whole_blocks(st);
+    let (wave_ops_at_all, wave_ops_blocks) = split_wave_ops_policy(group, whole_blocks);
+    let lift = AlikeLift::new(&parts, &fixed, wave_ops_at_all, wave_ops_blocks);
+    f(whole_blocks, &lift)
+}
+
+/// Stage- and resource-aware context supplied to [`super::alike::find`] when
+/// `LARP_SHADER_STRUCT_LIFT=1` generalizes wave-uniformity across all stages and wave modes.
+pub(super) struct AlikeLift<'a> {
+    x: &'a Parts<'a>,
+    fixed: &'a Fixed<'a>,
+    wave_ops_at_all: bool,
+    /// When `Some`, cross-half wave operations only exchange on blocks where this mask is `true`
+    /// (e.g. `fixed.whole_blocks` when `group > 64`, where `exchange.all` is `whole_blocks`).
+    wave_ops_blocks: Option<&'a [bool]>,
+    pub non_uniform_inputs: HashSet<Value>,
+    pub uniform_vgpr_inputs: HashSet<Value>,
+    has_raw_mem_writes: bool,
+}
+
+impl<'a> AlikeLift<'a> {
+    fn new(
+        x: &'a Parts<'a>,
+        fixed: &'a Fixed<'a>,
+        wave_ops_at_all: bool,
+        wave_ops_blocks: Option<&'a [bool]>,
+    ) -> Self {
+        let mapped_inputs: HashMap<Value, Input> = x.io.inputs.iter().copied().collect();
+        let mut non_uniform_inputs = HashSet::new();
+        let mut uniform_vgpr_inputs = HashSet::new();
+        for &(reg, v) in &x.p.inputs {
+            match reg {
+                Reg::S(_) => {
+                    if matches!(
+                        mapped_inputs.get(&v),
+                        Some(Input::MergedWaveInfo | Input::GroupInfo)
+                    ) {
+                        non_uniform_inputs.insert(v);
+                    }
+                }
+                Reg::V(_) => match mapped_inputs.get(&v) {
+                    // Unmapped VGPR inputs are initialized to constant `0` in every lane
+                    // (`Lower::inputs`); `Input::MeshGroup` is group-uniform (`groupId * stride`).
+                    None | Some(Input::MeshGroup) => {
+                        uniform_vgpr_inputs.insert(v);
+                    }
+                    Some(_) => {}
+                },
+                _ => {}
+            }
+        }
+        Self {
+            x,
+            fixed,
+            wave_ops_at_all,
+            wave_ops_blocks,
+            non_uniform_inputs,
+            uniform_vgpr_inputs,
+            has_raw_mem_writes: program_has_raw_mem_writes(x.p),
+        }
+    }
+
+    pub(super) fn wave_ops_at_all(&self) -> bool {
+        self.wave_ops_at_all
+    }
+
+    pub(super) fn wave_ops_at(&self, b: usize, all: &[bool]) -> bool {
+        self.wave_ops_at_all
+            && all.get(b).copied().unwrap_or(false)
+            && self
+                .wave_ops_blocks
+                .is_none_or(|blocks| blocks.get(b).copied().unwrap_or(false))
+    }
+
+    pub(super) fn wave_ops_wide_at(&self, b: usize) -> bool {
+        self.wave_ops_at_all
+            && self
+                .wave_ops_blocks
+                .is_none_or(|blocks| blocks.get(b).copied().unwrap_or(false))
+    }
+
+    pub(super) fn left(&self) -> &[crate::ir::Left] {
+        &self.fixed.left
+    }
+
+    pub(super) fn smem_is_uniform(
+        &self,
+        site: Site,
+        inst: &Inst,
+        cache: &crate::gfx10::Cache,
+        holds: &dyn Fn(Value, usize) -> bool,
+        all_blocks: &[bool],
+    ) -> bool {
+        if cache.glc
+            || cache.dlc
+            || !is_uniform_scalar_op(inst)
+            || self.x.res.waterfall.loads.contains(&site)
+        {
+            return false;
+        }
+        let name = inst.name();
+        if name.starts_with("s_buffer_load_") {
+            if self.has_raw_mem_writes {
+                return false;
+            }
+            let Some(&src) = self.fixed.descriptors.get(&(site, false)) else {
+                return false;
+            };
+            return source_is_readonly_uniform(
+                self.x,
+                &self.fixed.scalar,
+                src,
+                site.0,
+                holds,
+                Some(all_blocks),
+            );
+        }
+        let Some(a) = self.fixed.scalar.get(&site) else {
+            return false;
+        };
+        if a.param == MEMORY {
+            return false;
+        }
+        if a.dynamic.is_some_and(|d| !holds(d, site.0)) {
+            return false;
+        }
+        if a.param == CODE {
+            return true;
+        }
+        let Some(rp) = self.x.native.layout.get(a.param) else {
+            return false;
+        };
+        match rp.root {
+            RootType::Descriptor => {
+                !self.has_raw_mem_writes
+                    && !self.x.native.used.iter().any(|u| {
+                        u.root == RootType::Descriptor
+                            && u.user_data == rp.user_data
+                            && u.kind == ResourceType::Uav
+                    })
+            }
+            RootType::Table | RootType::Constants => true,
+            RootType::ImmediateSampler
+            | RootType::ResourceHeap
+            | RootType::SamplerHeap
+            | RootType::Other(_) => false,
+        }
+    }
+
+    pub(super) fn vmem_load_is_uniform(
+        &self,
+        site: Site,
+        inst: &Inst,
+        holds: &dyn Fn(Value, usize) -> bool,
+        all_blocks: &[bool],
+    ) -> bool {
+        if self.has_raw_mem_writes || !is_uniform_vmem_load_op(inst) {
+            return false;
+        }
+        let Some(&src) = self.fixed.descriptors.get(&(site, false)) else {
+            return false;
+        };
+        source_is_readonly_uniform(
+            self.x,
+            &self.fixed.scalar,
+            src,
+            site.0,
+            holds,
+            Some(all_blocks),
+        )
+    }
+
+    /// Returns `Some((allows_numbers, allows_compare_bits))` when `inst` is a full-dword
+    /// lane-independent VALU op safe for `Alike` propagation, or `None` to reject.
+    pub(super) fn valu_uniform_kind(
+        &self,
+        inst: &Inst,
+        v: &crate::gfx10::Valu,
+        holds_here: &dyn Fn(Value) -> bool,
+    ) -> Option<(bool, bool)> {
+        if v.dpp.is_some() || v.sdwa.is_some() {
+            return None;
+        }
+        if v.src.iter().any(|op| match *op {
+            Operand::Const(251 | 252 | 254) | Operand::Attr { .. } => true,
+            Operand::Scalar { code, .. } => code == EXEC || code == EXEC + 1,
+            _ => false,
+        }) {
+            return None;
+        }
+        let name = inst.name();
+        if name.starts_with("v_cmp_") {
+            return Some((false, true));
+        }
+        if (v.opsel & 8) != 0 {
+            return None;
+        }
+        if is_uniform_valu_op(inst) {
+            return Some((true, false));
+        }
+        if matches!(
+            name,
+            "v_cndmask_b32"
+                | "v_add_co_u32"
+                | "v_sub_co_u32"
+                | "v_subrev_co_u32"
+                | "v_add_co_ci_u32"
+                | "v_sub_co_ci_u32"
+                | "v_subrev_co_ci_u32"
+        ) {
+            return Some((true, name != "v_cndmask_b32"));
+        }
+        if matches!(
+            name,
+            "v_fmac_f32"
+                | "v_mac_f32"
+                | "v_fmac_legacy_f32"
+                | "v_mac_legacy_f32"
+                | "v_pk_fmac_f16"
+                | "v_dot4c_i32_i8"
+                | "v_dot2c_f32_f16"
+                | "v_dot2c_i32_i16"
+        ) {
+            let Some(Operand::Vector { reg, dwords: 1 }) = v.dst else {
+                return None;
+            };
+            if inst.read(Reg::V(reg)).is_some_and(holds_here) {
+                return Some((true, false));
+            }
+        }
+        None
+    }
 }
 
 /// The [`UsedResource`] entry for a leaf descriptor [`Source`] (`Built`, `Loaded`, or `Fetched`).
@@ -520,11 +1029,19 @@ impl UniformJoins {
             }
         }
         let mut vgpr_uniform = HashSet::new();
-        for &(_, v) in &p.inputs {
+        let struct_lift = super::shader_struct_lift();
+        let has_raw_mem_writes = struct_lift && program_has_raw_mem_writes(p);
+        let mapped_inputs: HashMap<Value, Input> = if struct_lift {
+            x.io.inputs.iter().copied().collect()
+        } else {
+            HashMap::new()
+        };
+        for &(reg, v) in &p.inputs {
             if x.io
                 .inputs
                 .iter()
                 .any(|&(iv, kind)| iv == v && matches!(kind, Input::MeshGroup))
+                || (struct_lift && matches!(reg, Reg::V(_)) && !mapped_inputs.contains_key(&v))
             {
                 vgpr_uniform.insert(v);
             }
@@ -769,6 +1286,35 @@ impl UniformJoins {
                             Reg::S(106 | 107 | 124) => false,
                             _ => read_is_uniform(reg, rv, &wave_uniform),
                         })
+                    {
+                        for &(_, wv) in &inst.writes {
+                            changed |= vgpr_uniform.insert(wv);
+                        }
+                    } else if struct_lift
+                        && !has_raw_mem_writes
+                        && st.guards[b][i].is_none()
+                        && is_uniform_vmem_load_op(inst)
+                        && !inst.writes.is_empty()
+                        && inst.writes.iter().all(|&(wreg, _)| matches!(wreg, Reg::V(_)))
+                        && descriptors.get(&((b, i), false)).is_some_and(|&src| {
+                            source_is_readonly_uniform(
+                                x,
+                                scalar,
+                                src,
+                                b,
+                                &|val, _| wave_uniform.contains(&val) || vgpr_uniform.contains(&val),
+                                None,
+                            )
+                        })
+                        && crate::ir::operand_reads(p, inst)
+                            .into_iter()
+                            .filter(|&r| !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1))
+                            .all(|r| {
+                                inst.read(r).is_some_and(|rv| match r {
+                                    Reg::V(_) => vgpr_uniform.contains(&rv),
+                                    _ => read_is_uniform(r, rv, &wave_uniform),
+                                })
+                            })
                     {
                         for &(_, wv) in &inst.writes {
                             changed |= vgpr_uniform.insert(wv);
@@ -1067,7 +1613,26 @@ fn rounded_user_dwords(l: &Lowered) -> u32 {
 
 fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
-    let fixed = Fixed::new(parts);
+    let lifted;
+    let lifted_parts;
+    let (parts, lift_plan) = if super::shader_struct_lift() {
+        lifted = super::lift::prepare(parts.native, parts.p, parts.st, parts.io, parts.res);
+        lifted_parts = Parts {
+            native: parts.native,
+            p: &lifted.program,
+            st: parts.st,
+            io: parts.io,
+            res: parts.res,
+            inputs: parts.inputs.clone(),
+            outputs: parts.outputs.clone(),
+            prims: parts.prims.clone(),
+            mesh_stride: parts.mesh_stride,
+        };
+        (&lifted_parts, Some(&lifted.plan))
+    } else {
+        (parts, None)
+    };
+    let fixed = Fixed::with_lift(parts, lift_plan);
     let exact = lower_with_ieee(parts, &fixed, &fixed.ieee);
     if parts.native.stage != HwStage::Cs
         && fixed.ieee.runtime_med3
@@ -1360,6 +1925,7 @@ struct Fixed<'a> {
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     uav_regions: Option<Vec<usize>>,
+    lift: Option<&'a super::lift::LiftPlan>,
 }
 
 /// DXIL signature element for each hardware color export. The full-width
@@ -1433,7 +1999,12 @@ fn uav_regions(p: &Program, st: &Structured) -> Vec<usize> {
 }
 
 impl<'a> Fixed<'a> {
+    #[cfg(test)]
     fn new(x: &'a Parts<'a>) -> Self {
+        Self::with_lift(x, None)
+    }
+
+    fn with_lift(x: &'a Parts<'a>, lift: Option<&'a super::lift::LiftPlan>) -> Self {
         let p = x.p;
         let mut phi_at = FxHashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1506,6 +2077,7 @@ impl<'a> Fixed<'a> {
                     && (i.name().contains("store") || i.name().contains("atomic"))
             }) && p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier"))
                 .then(|| uav_regions(p, x.st)),
+            lift,
         }
     }
 
@@ -1980,6 +2552,8 @@ struct Lower<'a> {
     made_phis: Vec<(V, usize, usize)>,
     /// An instruction is being evaluated for every lane, whatever EXEC ([`Self::make`]).
     unguarded: bool,
+    /// Instructions inside an intra-block SESE `CondBr` active arm (`LARP_SHADER_STRUCT_LIFT=1`).
+    sese_unguarded: bool,
     /// Index of the instruction being lowered in its IR block.
     cur_inst: usize,
     /// With `exchange` and [`with_made`]: the values made of scalars alone and the first-lane
@@ -5116,7 +5690,7 @@ pub(super) fn branches_around_of(
     needs: &[usize],
 ) -> Option<Vec<usize>> {
     if super::by_hash::current_lowering().alike {
-        return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);
+        return super::alike::find(p, st, &res.waterfall.reads, None)?.branches_around(p, st, needs);
     }
     branches_around(st, needs)
 }
@@ -7448,6 +8022,14 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
     static MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while lowering a stripped (`without_early_outs` / `without_skips`) form.
+    static STRIPPED_SKIPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks `f` as lowering a stripped (`without_early_outs` / `without_skips`) form so intra-block
+/// barrier-free SESE `CondBr` recovery can partition stripped guarded regions.
+pub(super) fn with_stripped_skips<R>(f: impl FnOnce() -> R) -> R {
+    crate::scope::with_cell(&STRIPPED_SKIPS, true, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with their first-lane
@@ -8102,12 +8684,25 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
-                    if super::by_hash::current_lowering().alike {
-                        alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
+                    let by_hash_alike = super::by_hash::current_lowering().alike;
+                    let struct_lift = super::shader_struct_lift();
+                    let whole_blocks = fixed.whole_blocks(x.st);
+                    let split_lift = (!by_hash_alike && struct_lift).then(|| {
+                        let (wave_ops_at_all, wave_ops_blocks) =
+                            split_wave_ops_policy(group, whole_blocks);
+                        AlikeLift::new(x, fixed, wave_ops_at_all, wave_ops_blocks)
+                    });
+                    if by_hash_alike || struct_lift {
+                        let lift_ctx = split_lift.as_ref();
+                        alike = super::alike::find(p, x.st, &x.res.waterfall.reads, lift_ctx);
                     }
-                    let every = match &alike {
-                        Some(a) => Some(a.all.clone()),
-                        None => fixed.whole_blocks(x.st).map(<[bool]>::to_vec),
+                    let every = match (&alike, whole_blocks) {
+                        (Some(a), _) if by_hash_alike => Some(a.all.clone()),
+                        (Some(a), Some(whole)) if group <= 64 => {
+                            Some(whole.iter().zip(&a.all).map(|(&w, &al)| w || al).collect())
+                        }
+                        (Some(a), None) if group <= 64 => Some(a.all.clone()),
+                        (_, whole) => whole.map(<[bool]>::to_vec),
                     };
                     if let Some(all) = every {
                         let within = |blocks: &[bool]| {
@@ -8328,9 +8923,29 @@ impl<'a> Lower<'a> {
         // a console wave in two host waves that exchange: the first-lane reads that need no
         // exchange ([`with_made`])
         let scalars = match &exchange {
-            Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
+            Some((_, false, all))
+                if !LOCAL_WAVES.get() && (MADE.get() || super::shader_struct_lift()) =>
+            {
+                super::made::find(p, x.st, all)
+            }
             _ => Default::default(),
         };
+        if super::shader_struct_lift()
+            && !LANE_PAIRS.get()
+            && !LOCAL_WAVES.get()
+            && (alike.is_none() || (x.native.wave64 && host_uses_wave32() && exchange.is_none()))
+        {
+            let split_exchange = x.native.wave64 && host_uses_wave32();
+            let wave_ops_at_all = x.native.stage == HwStage::Cs
+                && (!split_exchange || exchange.as_ref().is_some_and(|e| !e.1));
+            let wave_ops_blocks = if split_exchange {
+                exchange.as_ref().map(|e| e.2.as_slice())
+            } else {
+                None
+            };
+            let alike_lift = AlikeLift::new(x, fixed, wave_ops_at_all, wave_ops_blocks);
+            alike = super::alike::find(p, x.st, &x.res.waterfall.reads, Some(&alike_lift));
+        }
         Lower {
             s,
             fast_buf_addr: fast_buf_addr(),
@@ -8407,7 +9022,13 @@ impl<'a> Lower<'a> {
             },
             joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
             split_join_needed: std::cell::Cell::new(false),
-            alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
+            alike: if (super::shader_struct_lift() && !LANE_PAIRS.get() && !LOCAL_WAVES.get())
+                || (exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get())
+            {
+                alike
+            } else {
+                None
+            },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
             own_bits,
@@ -8445,6 +9066,7 @@ impl<'a> Lower<'a> {
             made: FxHashMap::default(),
             made_phis: Vec::new(),
             unguarded: false,
+            sese_unguarded: false,
             cur_inst: 0,
             scalars,
             free: FxHashMap::default(),
@@ -9326,6 +9948,34 @@ impl<'a> Lower<'a> {
             }
         }
         self.inputs()?;
+        if let Some(plan) = self.fixed.lift {
+            let z_i32 = self.s.m.i32(0);
+            let z_bit = self.s.m.bool(false);
+            for &(v, is_scc) in &plan.pruned_phis {
+                self.vals
+                    .entry(v)
+                    .or_insert(if is_scc { Val::Bit(z_bit) } else { Val::I32(z_i32) });
+            }
+        }
+        let sese_enabled = super::shader_struct_lift()
+            && (STRIPPED_SKIPS.get() || !self.left.is_empty())
+            && !LANE_PAIRS.get();
+        let (sese_interps, sese_exports, sese_excluded_vals, sese_excluded_sites) = if sese_enabled {
+            let interps: HashSet<Site> = self.interps.keys().copied().collect();
+            let exports: HashSet<Site> = self.exports.keys().copied().collect();
+            let mut ex_vals: HashSet<Value> = self.made_of.makes.clone();
+            ex_vals.extend(self.scalars.needed.iter().copied());
+            ex_vals.extend(self.section_out.iter().copied());
+            ex_vals.extend(self.ieee.runtime.iter().copied());
+            let mut ex_sites: HashSet<Site> = self.made_of.evals.clone();
+            ex_sites.extend(self.made_of.reads.iter().copied());
+            ex_sites.extend(self.scalars.compares.iter().copied());
+            ex_sites.extend(self.scalars.reads.iter().copied());
+            ex_sites.extend(self.ieee.reads.iter().copied());
+            (interps, exports, ex_vals, ex_sites)
+        } else {
+            Default::default()
+        };
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
             let mask = self.host_word(RootType::Other(super::shader::USER_QUAD_MASK), 0, 0);
@@ -9389,6 +10039,28 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
+            let sese_runs = if sese_enabled {
+                let mesh_idx = self.mesh_alloc.as_ref().and_then(|plan| {
+                    (plan.alloc_at.0 == b).then_some(plan.alloc_at.1).flatten()
+                });
+                super::lift::sese_runs_in_block(
+                    p,
+                    self.x.st,
+                    self.x.res,
+                    self.scalar,
+                    &sese_interps,
+                    &sese_exports,
+                    self.sections.get(&b),
+                    mesh_idx,
+                    &sese_excluded_vals,
+                    &sese_excluded_sites,
+                    self.readers,
+                    self.fixed.lift,
+                    b,
+                )
+            } else {
+                HashMap::new()
+            };
             let mut i = 0;
             self.float_mode = self.float_modes[b];
             while i < p.blocks[b].insts.len() {
@@ -9402,6 +10074,98 @@ impl<'a> Lower<'a> {
                     let offset = p.blocks[b].insts[i].machine.offset;
                     self.emit_mesh_alloc(&plan)
                         .map_err(|w| unsupported(offset, w))?;
+                }
+                if let Some(sese) = sese_runs.get(&i)
+                    && self.float_atomic_run(b, i) == 1
+                {
+                    // Close any open `Span` before checking `guard` so `cond` dominates `pre_bb`,
+                    // and check `guard` BEFORE lowering `sese.scalar_indices` so a `None` guard
+                    // never duplicates scalar instructions.
+                    self.close_span();
+                    let offset = p.blocks[b].insts[sese.first_vec].machine.offset;
+                    if let Some(cond) = self
+                        .guard(b, sese.first_vec)
+                        .map_err(|w| unsupported(offset, w))?
+                    {
+                        // Pre-lower any interleaved pure scalar `Sop` / `Smem` instructions in the
+                        // parent block (`pre_bb` / `Span`) so scalar values dominate all downstream blocks.
+                        for &sk in &sese.scalar_indices {
+                            self.inst(b, sk, 1)?;
+                            self.float_mode = self.float_mode.after(&p.blocks[b].insts[sk]);
+                        }
+                        self.close_span();
+                        // Evaluate old VGPR values in `pre_bb` before branching so any lazy
+                        // inputs or constants are materialized in `pre_bb`.
+                        let mut pre_olds: Vec<(u8, Value, V)> =
+                            Vec::with_capacity(sese.live_outs.len());
+                        for &(r, last_v, init_old, old_is_dead) in &sese.live_outs {
+                            let old_dxil = if old_is_dead {
+                                self.s.m.i32(0)
+                            } else if let Some(ov) = init_old {
+                                let was_read = self.read_phis.contains(&ov);
+                                let got = self.i32_of(ov).unwrap_or_else(|_| self.s.m.i32(0));
+                                if !was_read {
+                                    self.read_phis.remove(&ov);
+                                }
+                                got
+                            } else {
+                                self.s.m.i32(0)
+                            };
+                            pre_olds.push((r, last_v, old_dxil));
+                        }
+                        let pre_bb = self.cur;
+                        let active_bb = self.s.m.new_block();
+                        let join_bb = self.s.m.new_block();
+                        self.s.m.terminate(pre_bb, Term::CondBr(cond, active_bb, join_bb));
+                        self.cur = active_bb;
+                        self.guard_depth += 1;
+                        self.sese_unguarded = true;
+                        let meets = self.meets.len();
+                        for &vk in &sese.vec_indices {
+                            self.inst(b, vk, 1)?;
+                            self.float_mode = self.float_mode.after(&p.blocks[b].insts[vk]);
+                        }
+                        self.close_span();
+                        self.sese_unguarded = false;
+                        self.guard_depth -= 1;
+                        // Only the lanes under the guard run the arm: a group barrier made
+                        // while it was lowered would not be reached by every thread (as in
+                        // [`Self::spanned`]). `lift::sese_runs_in_block` lets no instruction
+                        // in that is known to make one; this stops the form if one does.
+                        if self.meets.len() != meets {
+                            return Err(unsupported(
+                                offset,
+                                "a meeting inside a run of instructions only some lanes take",
+                            ));
+                        }
+                        let active_end = self.cur;
+                        self.s.m.terminate(active_end, Term::Br(join_bb));
+                        self.cur = join_bb;
+                        let z_dead = self.s.m.i32(0);
+                        for &iv in &sese.internal_only {
+                            if !matches!(self.vals.get(&iv), Some(Val::Missing(_))) {
+                                self.vals.insert(iv, Val::I32(z_dead));
+                            }
+                            self.floats.remove(&iv);
+                        }
+                        for (_, last_v, old_dxil) in pre_olds {
+                            self.floats.remove(&last_v);
+                            match self.vals.get(&last_v).copied() {
+                                Some(Val::I32(in_dxil)) => {
+                                    let phi = self.s.m.phi(join_bb, self.s.t.i32);
+                                    self.s.m.set_phi(
+                                        phi,
+                                        vec![(in_dxil, active_end), (old_dxil, pre_bb)],
+                                    );
+                                    self.vals.insert(last_v, Val::I32(phi));
+                                }
+                                Some(Val::Missing(_)) | None => {}
+                                Some(Val::Bit(_)) => unreachable!("SESE vec op only writes Reg::V"),
+                            }
+                        }
+                        i = sese.end;
+                        continue;
+                    }
                 }
                 let run = self.float_atomic_run(b, i);
                 self.inst(b, i, run)?;
@@ -12354,7 +13118,7 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
-        if self.unguarded {
+        if self.unguarded || self.sese_unguarded {
             return Ok(None);
         }
         let g = match self.x.st.guards[b][i] {
@@ -12755,9 +13519,19 @@ impl<'a> Lower<'a> {
             self.free.insert(new, x);
         }
         let x = match (guard, reg) {
-            (Some(g), Reg::V(_)) => {
-                let old = self.kept(inst, reg, false);
-                self.s.m.select(self.cur, g, x, old)
+            (Some(g), Reg::V(r)) => {
+                if !free
+                    && self.span.is_none()
+                    && self
+                        .fixed
+                        .lift
+                        .is_some_and(|pl| pl.dead_old_vgpr.contains(&(self.cur_ir, self.cur_inst, r)))
+                {
+                    x
+                } else {
+                    let old = self.kept(inst, reg, false);
+                    self.s.m.select(self.cur, g, x, old)
+                }
             }
             _ => x,
         };
@@ -12871,8 +13645,18 @@ impl<'a> Lower<'a> {
                     let x = self.as_int(f);
                     self.free.insert(new, x);
                 }
-                let old = self.kept(inst, reg, true);
-                let picked = self.s.m.select(self.cur, g, f, old);
+                let Reg::V(r_idx) = reg else { unreachable!() };
+                let picked = if !free
+                    && self.span.is_none()
+                    && self.fixed.lift.is_some_and(|pl| {
+                        pl.dead_old_vgpr
+                            .contains(&(self.cur_ir, self.cur_inst, r_idx))
+                    }) {
+                    f
+                } else {
+                    let old = self.kept(inst, reg, true);
+                    self.s.m.select(self.cur, g, f, old)
+                };
                 let x = self.as_int(picked);
                 self.free_on = free;
                 self.vals.insert(new, Val::I32(x));
@@ -14522,6 +15306,7 @@ impl<'a> Lower<'a> {
         // lane left (`gone`), runs of them together. Stores and atomics are held off by
         // their guard; lane shuffles through the LDS instructions touch no memory.
         let load = !self.left.is_empty()
+            && !self.sese_unguarded
             && !effect
             && match &inst.fields {
                 Fields::Smem { .. } | Fields::Buffer { .. } | Fields::Image { .. } => true,
@@ -15987,7 +16772,12 @@ impl<'a> Lower<'a> {
                 let writes = |i: &Inst| i.writes.iter().any(|w| w.1 == value && matches!(w.0, Reg::V(_)));
                 self.x.p.blocks[b].insts.iter().any(writes)
             });
-            if per_lane {
+            let is_alike = super::shader_struct_lift()
+                && self
+                    .alike
+                    .as_ref()
+                    .is_some_and(|al| al.holds(value, self.cur_ir));
+            if per_lane && !is_alike {
                 self.s.flags |= flags::WAVE_OPS;
                 let i32t = self.s.t.i32;
                 d = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
@@ -18881,6 +19671,28 @@ impl<'a> Lower<'a> {
                         Some(al) => al.holds(x, self.cur_ir),
                         None => self.uniform.contains(&x),
                     }),
+                    Some(&Operand::Scalar { code, .. }) if super::shader_struct_lift() && code != NULL => {
+                        code != EXEC
+                            && code != EXEC + 1
+                            && !matches!(code, 106 | 107 | 124)
+                            && inst.read(Reg::S(code)).is_some_and(|x| {
+                                !self.x.st.masks.contains_key(&x)
+                                    && !self.x.st.highs.contains_key(&x)
+                                    && self
+                                        .alike
+                                        .as_ref()
+                                        .is_some_and(|al| al.holds(x, self.cur_ir))
+                            })
+                    }
+                    Some(&Operand::Const(253)) if super::shader_struct_lift() => inst
+                        .read(Reg::Scc)
+                        .is_some_and(|x| self.alike.as_ref().is_some_and(|al| al.holds(x, self.cur_ir))),
+                    Some(&Operand::Const(251 | 252 | 254) | &Operand::Attr { .. })
+                        if super::shader_struct_lift() =>
+                    {
+                        false
+                    }
+                    None if super::shader_struct_lift() => false,
                     _ => true,
                 };
                 if alike && self.alike.is_some() {

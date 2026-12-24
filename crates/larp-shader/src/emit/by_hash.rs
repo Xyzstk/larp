@@ -603,7 +603,7 @@ fn scoped_rayquery_digest() -> &'static [u8; 32] {
     scoped_digest(&DIGEST, crate::SCOPED_RAYQUERY)
 }
 
-fn scoped_alike_digest() -> &'static [u8; 32] {
+pub(super) fn scoped_alike_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     scoped_digest(&DIGEST, crate::SCOPED_ALIKE)
 }
