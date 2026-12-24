@@ -6033,12 +6033,19 @@ fn uncovered(_why: Uncovered) -> bool {
 
 impl FeedState {
     fn current() -> Self {
-        Self {
-            started: started(),
-            finished: finished(),
-            // Pair with synchronous submitters publishing their registration.
-            registering: REGISTERING.load(Ordering::SeqCst),
-        }
+        Self::current_with(|| {})
+    }
+
+    /// The registrations are read ahead of the count, the other way round
+    /// than [`ActiveGuard::advance_started`] moves a submitter from one to the
+    /// other: a late submission does so with the submission mutex let go
+    /// ([`SubmissionGuard::reserve`]), and read in its order it could be in
+    /// neither. `between` runs between the two reads, for the test.
+    fn current_with(between: impl FnOnce()) -> Self {
+        // Pair with synchronous submitters publishing their registration.
+        let registering = REGISTERING.load(Ordering::SeqCst);
+        between();
+        Self { started: started(), finished: finished(), registering }
     }
 
     fn live(self) -> bool {
@@ -14329,6 +14336,26 @@ mod retirement_tests {
             layers: Vec::new(),
             sent_at: Default::default(),
         })
+    }
+
+    /// A submission that is counted while an early feed reads its state is
+    /// seen: as registered still, or in the count.
+    #[test]
+    fn a_submission_counted_during_the_read_is_seen() {
+        alone_in_process::alone(module_path!(), "a_submission_counted_during_the_read_is_seen", &[], || {
+            let before = FeedState::current();
+            assert!(!before.live());
+            let guard = enter_submit_guard();
+            let mut number = 0;
+            let state = FeedState::current_with(|| number = guard.advance_started());
+            assert_eq!(number, before.started + 1);
+            assert!(reg_count(state.registering) != 0 || state.started == number, "the feed saw no submission");
+            assert!(state.live());
+            assert!(!state.covered(&[], [0, 0], 0));
+            let after = FeedState::current();
+            assert_eq!((after.started, reg_count(after.registering)), (number, 0));
+            FINISHED.store(number, Ordering::SeqCst);
+        });
     }
 
     #[test]
