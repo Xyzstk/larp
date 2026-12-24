@@ -8404,6 +8404,29 @@ struct IncomingRead {
     before: (u32, u32),
 }
 
+/// A host resource as the order of ray-tracing work between the host queues
+/// names it ([`meet_rt`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub(crate) enum RtResource {
+    /// A host buffer, by its `ID3D12Resource` pointer (`as_raw() as usize`).
+    /// The list that notes one keeps the buffer until it is reset
+    /// ([`HostList::keep`], [`HostList::hold`]; the positions' pool and the
+    /// counters live as long as the process), which is after its last
+    /// submission finished: while two submissions are compared, equal
+    /// pointers are one buffer. A pointer the host gave a new buffer after
+    /// a flight's list was reset can only match by mistake, which orders
+    /// more, never less.
+    Buffer(usize),
+    /// The bottom levels a trace reaches, whichever they are. A trace runs
+    /// with the bottom levels its top level names when the list runs, not
+    /// those it named when the list was recorded: a top level is rebuilt in
+    /// place, also by a list sent between the two, and can then name a
+    /// bottom level in a buffer the recording never saw. No set of buffers
+    /// taken at the bind bounds them, so every list that traces reads this
+    /// and every list that writes a bottom level writes it.
+    BottomLevels,
+}
+
 /// Metadata accumulated during recording and read back at submission.
 /// When both are needed, take deferred before recording; never call back
 /// into a list method holding the recording guard.
@@ -8415,6 +8438,12 @@ struct Recording {
     texture_tables: bool,
     // Proven by the entire thin stream. Reset invalidates the proof.
     binding_only: bool,
+    /// The host ray-tracing resources the list reads and writes, where its
+    /// recording named them ([`HostList::note_rt_resources`]). What a
+    /// recording could not name is in the list's `rt_read_unknown` and
+    /// `rt_write_unknown`.
+    rt_reads: FastSet<RtResource>,
+    rt_writes: FastSet<RtResource>,
     /// The title textures the list names, by host copy: by a use of a
     /// command of the title's ([`HostList::uses`]) or by a barrier of the
     /// title's ([`HostList::stated_batch`]). The list moves none of them itself
@@ -8455,6 +8484,8 @@ struct Recording {
 impl Recording {
     fn clear(&mut self) {
         self.binding_only = false;
+        self.rt_reads.clear();
+        self.rt_writes.clear();
         self.dynamic_heap_texture_reads = false;
         self.dynamic_heap_texture_writes = false;
         self.heap_buffers = false;
@@ -8605,6 +8636,12 @@ pub(crate) struct HostList {
     /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`].
     rt_read: std::sync::atomic::AtomicBool,
     rt_write: std::sync::atomic::AtomicBool,
+    /// Of those, whether a recording did not name the resources
+    /// ([`HostList::note_rt_read`], [`HostList::note_rt_write`]): the list is
+    /// then ordered as one that may touch every ray-tracing resource. The
+    /// named ones are in [`Recording`].
+    rt_read_unknown: std::sync::atomic::AtomicBool,
+    rt_write_unknown: std::sync::atomic::AtomicBool,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -16109,6 +16146,13 @@ struct Touch {
     /// acceleration structures / positions pools.
     rt_read: bool,
     rt_write: bool,
+    /// True when any RT read/write lacked exact resource identities, forcing
+    /// conservative cross-queue RT ordering.
+    rt_read_unknown: bool,
+    rt_write_unknown: bool,
+    /// Exact RT resources read or written by this submission.
+    rt_reads: FastSet<RtResource>,
+    rt_writes: FastSet<RtResource>,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -16136,7 +16180,11 @@ impl Touch {
             let rt_write = list.rt_write.load(Ordering::Relaxed);
             t.rt_read |= rt_read;
             t.rt_write |= rt_write;
+            t.rt_read_unknown |= list.rt_read_unknown.load(Ordering::Relaxed);
+            t.rt_write_unknown |= list.rt_write_unknown.load(Ordering::Relaxed);
             let recording = list.recording();
+            t.rt_reads.extend(recording.rt_reads.iter().copied());
+            t.rt_writes.extend(recording.rt_writes.iter().copied());
             // RT work can resolve descriptors outside the translated stage plan.
             t.dynamic_heap_texture_reads |= recording.dynamic_heap_texture_reads || rt_read || rt_write;
             t.dynamic_heap_texture_writes |= recording.dynamic_heap_texture_writes;
@@ -16409,6 +16457,40 @@ struct Shared {
     held: bool,
 }
 
+/// `LARP_FAST_BIND_DIRTY` enables the dirty-bit fast path in `draw::State::bind_work`
+/// (default: on).
+/// Set `LARP_FAST_BIND_DIRTY=0` to disable. Runtime-only (`Cache: NONE`).
+#[inline]
+pub(crate) fn fast_bind_dirty() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fast_bind_dirty_from(std::env::var_os("LARP_FAST_BIND_DIRTY").as_deref()))
+}
+
+#[inline]
+pub(crate) fn fast_bind_dirty_from(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_FAST_BIND_DIRTY", value).unwrap_or(true)
+}
+
+/// Whether ray-tracing work on the two host queues is ordered only where the
+/// submissions name a common resource ([`meet_rt`]), and the recordings of
+/// `crate::rt` name the resources they read and write for it:
+/// `LARP_NARROW_RT_ORDER`, on unless it is an off word, read once. Off, a
+/// recording notes what it noted before the resources were named
+/// ([`HostList::note_rt_read`], [`HostList::note_rt_write`]) and every
+/// ray-tracing write is ordered against every ray-tracing read or write of
+/// the other queue.
+#[inline]
+pub(crate) fn narrow_rt_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| narrow_rt_order_from(std::env::var_os("LARP_NARROW_RT_ORDER").as_deref()))
+}
+
+/// [`narrow_rt_order`] for the variable's `value`.
+#[inline]
+pub(crate) fn narrow_rt_order_from(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_NARROW_RT_ORDER", value).unwrap_or(true)
+}
+
 /// Whether submission `a` must go behind flight `b` of the other host
 /// queue, by what both touch as the layer tracks it (the rule is the same
 /// either way round):
@@ -16435,10 +16517,74 @@ struct Shared {
 /// the console. They are counted.
 fn meet(a: &Touch, b: &Touch) -> Shared {
     static ORDER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    meet_with_order(a, b, *ORDER.get_or_init(|| larp_core::switch::on("LARP_DYNAMIC_TEX_ORDER")))
+    meet_with_flags(
+        a,
+        b,
+        *ORDER.get_or_init(|| larp_core::switch::on("LARP_DYNAMIC_TEX_ORDER")),
+        narrow_rt_order(),
+    )
 }
 
+#[cfg(test)]
 fn meet_with_order(a: &Touch, b: &Touch, dynamic_order: bool) -> Shared {
+    meet_with_flags(a, b, dynamic_order, narrow_rt_order())
+}
+
+/// Whether the ray-tracing work of `a` and `b`, submissions of the two host
+/// queues, must be ordered. Not narrowed (`narrow_rt` false): whenever one
+/// writes ray-tracing resources and the other reads or writes any. Narrowed:
+/// only where one writes a resource the other reads or writes, or where one
+/// of the two sides compared did not name its resources (an unknown note, or
+/// a flag with no resource), which keeps the order above for that pair.
+///
+/// Narrowing is sound only if a list that carries no unknown note has named
+/// every resource its ray-tracing commands read or write that a list of the
+/// other queue could name too (`crate::rt` says which those are).
+fn meet_rt(a: &Touch, b: &Touch, narrow_rt: bool) -> bool {
+    if !((a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read)) {
+        return false;
+    }
+    if !narrow_rt {
+        return true;
+    }
+    for (writer, other) in [(a, b), (b, a)] {
+        if !writer.rt_write || !(other.rt_read || other.rt_write) {
+            continue;
+        }
+        // Conservative fallback whenever either side lacks exact RT resource
+        // identities (including wildcard view-heap RT reads or bare flags).
+        if writer.rt_write_unknown || writer.rt_writes.is_empty() {
+            return true;
+        }
+        if (other.rt_read && (other.rt_read_unknown || other.rt_reads.is_empty()))
+            || (other.rt_write && (other.rt_write_unknown || other.rt_writes.is_empty()))
+        {
+            return true;
+        }
+        if writer
+            .rt_writes
+            .iter()
+            .any(|res| other.rt_reads.contains(res) || other.rt_writes.contains(res))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`meet_rt`] of a submission of lists `a` and one of lists `b` of the other
+/// host queue, by the notes the lists carry: for the tests of the recordings
+/// that note (`crate::rt`).
+#[cfg(test)]
+pub(crate) fn rt_ordered_for_test(a: &[&HostList], b: &[&HostList], narrow_rt: bool) -> bool {
+    let notes = PreludeNotes::default();
+    let (a, b) = (Touch::of(a, None, &notes, 0), Touch::of(b, None, &notes, 0));
+    let ordered = meet_rt(&a, &b, narrow_rt);
+    assert_eq!(ordered, meet_rt(&b, &a, narrow_rt), "the rule is the same either way round");
+    ordered
+}
+
+fn meet_with_flags(a: &Touch, b: &Touch, dynamic_order: bool, narrow_rt: bool) -> Shared {
     let mut s = Shared::default();
     let conflicts = |x: &Touch, y: &Touch| {
         (x.dynamic_heap_texture_reads && (y.dynamic_heap_texture_writes || y.textures.values().any(|v| v.write)))
@@ -16477,7 +16623,7 @@ fn meet_with_order(a: &Touch, b: &Touch, dynamic_order: bool) -> Shared {
     }
     // Order cross-queue ray-tracing structure/positions writes against any RT
     // read or write on the other queue (non-RT compute still overlaps freely).
-    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
+    if meet_rt(a, b, narrow_rt) {
         s.reason = SharedReason::Rt;
         s.order = true;
     }
@@ -19567,6 +19713,8 @@ impl Host {
                 bind_buffers: ListBindBuffers::new(std::sync::Arc::clone(&self.bind_spares)),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
+                rt_read_unknown: std::sync::atomic::AtomicBool::new(false),
+                rt_write_unknown: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 rr: crate::rr::OnList::default(),
@@ -25092,6 +25240,8 @@ impl HostList {
         self.mesh_bound.store(false, Ordering::Relaxed);
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
+        self.rt_read_unknown.store(false, Ordering::Relaxed);
+        self.rt_write_unknown.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         self.rr.clear();
@@ -25112,18 +25262,80 @@ impl HostList {
         }
     }
 
-    /// Notes that this list recorded a ray-tracing traversal read so cross-queue
-    /// submissions carrying RT structure/positions writes are ordered against it.
+    /// Notes that this list recorded a ray-tracing traversal read with unknown
+    /// resource identity so cross-queue submissions carrying RT writes are
+    /// conservatively ordered against it.
     pub(crate) fn note_rt_read(&self) {
         self.rt_read.store(true, Ordering::Relaxed);
+        self.rt_read_unknown.store(true, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Notes that this list recorded a ray-tracing structure/positions write so
-    /// cross-queue submissions carrying RT reads or writes are ordered against it.
+    /// Notes that this list recorded a ray-tracing read of a specific host
+    /// resource.
+    #[cfg(test)]
+    pub(crate) fn note_rt_read_resource(&self, res: RtResource) {
+        self.note_rt_resources(&[res], &[]);
+    }
+
+    /// Notes that this list recorded a ray-tracing structure/positions write
+    /// with unknown resource identity so cross-queue submissions carrying RT
+    /// reads or writes are conservatively ordered against it.
     pub(crate) fn note_rt_write(&self) {
         self.rt_write.store(true, Ordering::Relaxed);
+        self.rt_write_unknown.store(true, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded a ray-tracing write to a specific host
+    /// resource.
+    #[cfg(test)]
+    pub(crate) fn note_rt_write_resource(&self, res: RtResource) {
+        self.note_rt_resources(&[], &[res]);
+    }
+
+    /// Notes the host ray-tracing resources a recording on this list reads
+    /// (`reads`) and writes (`writes`), under one lock: a cross-queue
+    /// submission is ordered against the list where it writes one of them,
+    /// or reads one the list writes ([`meet_rt`]). The caller keeps each
+    /// buffer until the list is reset ([`RtResource::Buffer`]). A resource
+    /// both read and written needs only be in `writes`.
+    pub(crate) fn note_rt_resources(&self, reads: &[RtResource], writes: &[RtResource]) {
+        if reads.is_empty() && writes.is_empty() {
+            return;
+        }
+        if !reads.is_empty() {
+            self.rt_read.store(true, Ordering::Relaxed);
+        }
+        if !writes.is_empty() {
+            self.rt_write.store(true, Ordering::Relaxed);
+        }
+        self.dirty.store(true, Ordering::Relaxed);
+        let mut recording = self.recording();
+        recording.rt_reads.extend(reads.iter().copied());
+        recording.rt_writes.extend(writes.iter().copied());
+    }
+
+    /// What the list noted of ray-tracing work: (read, write, read unknown,
+    /// write unknown) and the resources named, read and written, sorted.
+    #[cfg(test)]
+    pub(crate) fn rt_notes_for_test(&self) -> ([bool; 4], Vec<RtResource>, Vec<RtResource>) {
+        let sorted = |set: &FastSet<RtResource>| {
+            let mut v: Vec<RtResource> = set.iter().copied().collect();
+            v.sort();
+            v
+        };
+        let recording = self.recording();
+        (
+            [
+                self.rt_read.load(Ordering::Relaxed),
+                self.rt_write.load(Ordering::Relaxed),
+                self.rt_read_unknown.load(Ordering::Relaxed),
+                self.rt_write_unknown.load(Ordering::Relaxed),
+            ],
+            sorted(&recording.rt_reads),
+            sorted(&recording.rt_writes),
+        )
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -39471,6 +39683,155 @@ mod lazy_touch_and_submit_tests {
     }
 
     #[test]
+    fn meet_rt_narrows_disjoint_resources_and_keeps_unknown_conservative() {
+        let mut gfx_read = Touch { rt_read: true, ..Touch::default() };
+        gfx_read.rt_reads.insert(RtResource::Buffer(0x1000));
+        gfx_read.rt_reads.insert(RtResource::Buffer(0x2000));
+
+        let mut cmp_disjoint = Touch { rt_write: true, ..Touch::default() };
+        cmp_disjoint.rt_writes.insert(RtResource::Buffer(0x3000));
+
+        let mut cmp_overlap = Touch { rt_write: true, ..Touch::default() };
+        cmp_overlap.rt_writes.insert(RtResource::Buffer(0x2000));
+
+        let mut gfx_unknown = Touch { rt_read: true, rt_read_unknown: true, ..Touch::default() };
+        gfx_unknown.rt_reads.insert(RtResource::Buffer(0x1000));
+
+        let cmp_unknown = Touch { rt_write: true, rt_write_unknown: true, ..Touch::default() };
+
+        // Coarse mode (LARP_NARROW_RT_ORDER=0): disjoint RT still serializes.
+        assert!(meet_with_flags(&gfx_read, &cmp_disjoint, false, false).order);
+        assert_eq!(meet_with_flags(&gfx_read, &cmp_disjoint, false, false).reason, SharedReason::Rt);
+
+        // Narrow mode (LARP_NARROW_RT_ORDER on): disjoint RT does NOT serialize.
+        assert!(!meet_with_flags(&gfx_read, &cmp_disjoint, false, true).order);
+        assert!(!meet_with_flags(&cmp_disjoint, &gfx_read, false, true).order);
+
+        // Overlapping RT resources MUST serialize in narrow mode.
+        let overlap = meet_with_flags(&gfx_read, &cmp_overlap, false, true);
+        assert!(overlap.order);
+        assert_eq!(overlap.reason, SharedReason::Rt);
+        let overlap_rev = meet_with_flags(&cmp_overlap, &gfx_read, false, true);
+        assert!(overlap_rev.order);
+        assert_eq!(overlap_rev.reason, SharedReason::Rt);
+
+        // Unknown RT identity on either side falls back conservatively.
+        assert!(meet_with_flags(&gfx_unknown, &cmp_disjoint, false, true).order);
+        assert!(meet_with_flags(&gfx_read, &cmp_unknown, false, true).order);
+        assert!(meet_with_flags(&cmp_disjoint, &cmp_unknown, false, true).order);
+
+        // Two disjoint RT writes do not serialize; overlapping RT writes do.
+        assert!(!meet_with_flags(&cmp_disjoint, &cmp_overlap, false, true).order);
+        assert!(meet_with_flags(&cmp_overlap, &cmp_overlap, false, true).order);
+    }
+
+    #[test]
+    fn compute_flight_touch_from_list_avoids_unknown_buffer_and_tracks_rt_resources() {
+        let (gfx_list, _glog) = pix_test_support::mock_host_list();
+        let (cmp_list, _clog) = pix_test_support::mock_host_list();
+        gfx_list.note_rt_read_resource(RtResource::Buffer(0xAAA0));
+        cmp_list.note_rt_write_resource(RtResource::Buffer(0xBBB0));
+
+        let gfx_touch = Touch::of(&[&gfx_list], None, &PreludeNotes::default(), 0);
+        let cmp_touch = Touch::of(&[&cmp_list], None, &PreludeNotes::default(), 0);
+
+        assert!(gfx_touch.rt_read && !gfx_touch.rt_read_unknown);
+        assert!(gfx_touch.rt_reads.contains(&RtResource::Buffer(0xAAA0)));
+        assert!(cmp_touch.rt_write && !cmp_touch.rt_write_unknown);
+        assert!(cmp_touch.rt_writes.contains(&RtResource::Buffer(0xBBB0)));
+
+        // Non-None compute Touch never triggers UnknownBuffer in across().
+        let (shared, _, reason) = across(crate::queues::GRAPHICS, &gfx_touch, &[(5, Some(&cmp_touch))], 0, 0);
+        if narrow_rt_order() {
+            assert_eq!(shared, 0);
+        } else {
+            assert_eq!(shared, 5);
+            assert_eq!(reason, SharedReason::Rt);
+        }
+        // Explicitly verify that missing Touch still conservatively reports UnknownBuffer.
+        assert_eq!(
+            across(crate::queues::GRAPHICS, &gfx_touch, &[(6, None)], 0, 0),
+            (6, None, SharedReason::UnknownBuffer)
+        );
+    }
+
+    #[test]
+    fn fast_bind_dirty_defaults_on_and_respects_zero_off_switch() {
+        use std::ffi::OsStr;
+        assert!(fast_bind_dirty_from(None));
+        assert!(fast_bind_dirty_from(Some(OsStr::new(""))));
+        assert!(fast_bind_dirty_from(Some(OsStr::new("1"))));
+        assert!(fast_bind_dirty_from(Some(OsStr::new("on"))));
+        assert!(fast_bind_dirty_from(Some(OsStr::new("true"))));
+        assert!(fast_bind_dirty_from(Some(OsStr::new("yes"))));
+        assert!(!fast_bind_dirty_from(Some(OsStr::new("0"))));
+        assert!(!fast_bind_dirty_from(Some(OsStr::new(" 0 "))));
+        assert!(!fast_bind_dirty_from(Some(OsStr::new("off"))));
+        assert!(!fast_bind_dirty_from(Some(OsStr::new("false"))));
+        assert!(!fast_bind_dirty_from(Some(OsStr::new("no"))));
+    }
+
+    #[test]
+    fn narrow_rt_order_defaults_on_and_respects_zero_off_switch() {
+        use std::ffi::OsStr;
+        assert!(narrow_rt_order_from(None));
+        assert!(narrow_rt_order_from(Some(OsStr::new(""))));
+        assert!(narrow_rt_order_from(Some(OsStr::new("1"))));
+        assert!(narrow_rt_order_from(Some(OsStr::new("on"))));
+        assert!(!narrow_rt_order_from(Some(OsStr::new("0"))));
+        assert!(!narrow_rt_order_from(Some(OsStr::new(" 0 "))));
+        assert!(!narrow_rt_order_from(Some(OsStr::new("off"))));
+        assert!(!narrow_rt_order_from(Some(OsStr::new("false"))));
+        assert!(!narrow_rt_order_from(Some(OsStr::new("no"))));
+    }
+
+    /// A bare note is the unknown one and names nothing; a note of resources
+    /// sets only the flag of the side it names and is not unknown. Either
+    /// way a submission of the list is one with ray-tracing work.
+    #[test]
+    fn rt_notes_keep_unknown_apart_from_named_resources() {
+        let [(bare, _a), (named, _b), (reads, _c)] = std::array::from_fn(|_| pix_test_support::mock_host_list());
+        bare.note_rt_read();
+        bare.note_rt_write();
+        assert_eq!(bare.rt_notes_for_test(), ([true, true, true, true], vec![], vec![]));
+
+        named.note_rt_resources(&[RtResource::Buffer(0x20), RtResource::Buffer(0x10)], &[RtResource::Buffer(0x30)]);
+        named.note_rt_resources(&[RtResource::Buffer(0x10)], &[]);
+        assert_eq!(
+            named.rt_notes_for_test(),
+            (
+                [true, true, false, false],
+                vec![RtResource::Buffer(0x10), RtResource::Buffer(0x20)],
+                vec![RtResource::Buffer(0x30)],
+            )
+        );
+
+        reads.note_rt_resources(&[], &[]);
+        assert_eq!(reads.rt_notes_for_test(), ([false; 4], vec![], vec![]));
+        reads.note_rt_resources(&[RtResource::Buffer(0x40)], &[]);
+        assert_eq!(reads.rt_notes_for_test(), ([true, false, false, false], vec![RtResource::Buffer(0x40)], vec![]));
+
+        let notes = PreludeNotes::default();
+        let bare_touch = Touch::of(&[&bare], None, &notes, 0);
+        assert!(bare_touch.rt_read_unknown && bare_touch.rt_write_unknown);
+        assert!(bare_touch.rt_reads.is_empty() && bare_touch.rt_writes.is_empty());
+        let named_touch = Touch::of(&[&named], None, &notes, 0);
+        assert!(named_touch.rt_read && named_touch.rt_write);
+        assert!(!named_touch.rt_read_unknown && !named_touch.rt_write_unknown);
+        assert!(!named_touch.binding_only);
+        // One unknown list makes its whole submission unknown.
+        let both = Touch::of(&[&named, &bare], None, &notes, 0);
+        assert!(both.rt_read_unknown && both.rt_write_unknown);
+        assert!(both.rt_writes.contains(&RtResource::Buffer(0x30)));
+
+        // A reset list has noted nothing.
+        for list in [&bare, &named] {
+            list.clear(&mut RecycledBindBuffers::default());
+            assert_eq!(list.rt_notes_for_test(), ([false; 4], vec![], vec![]));
+        }
+    }
+
+    #[test]
     fn static_tables_keep_streamed_texture_dependencies_without_opaque_buffers() {
         let (list, _log) = pix_test_support::mock_host_list();
         list.recording().texture_tables = true;
@@ -40945,6 +41306,8 @@ pub(crate) mod pix_test_support {
             bind_buffers: ListBindBuffers::new(std::sync::Arc::new(BindSpares::new())),
             rt_read: std::sync::atomic::AtomicBool::new(false),
             rt_write: std::sync::atomic::AtomicBool::new(false),
+            rt_read_unknown: std::sync::atomic::AtomicBool::new(false),
+            rt_write_unknown: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             rr: crate::rr::OnList::default(),

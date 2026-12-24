@@ -833,6 +833,12 @@ pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
 
+/// [`MOVED`] counted once, as by a staged slot that stopped being its record's.
+#[cfg(test)]
+pub(crate) fn moved_for_test() {
+    moved_now();
+}
+
 fn count_change(
     log: &mut ChangeLog,
     finds: &AtomicU64,

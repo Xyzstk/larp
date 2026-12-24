@@ -229,6 +229,9 @@ fn prune_manifests(dir: &Path, own: &Path, max_kept: usize) {
 /// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     "LARP_DIRTY_UPLOAD",
+    "LARP_FAST_BIND_DIRTY",
+    // Only which submissions of the two host queues wait for each other.
+    "LARP_NARROW_RT_ORDER",
     "LARP_DSTORAGE_CACHE_ZLIB",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -2207,6 +2210,10 @@ mod tests {
         }
         assert!(RUNTIME_ONLY.contains(&"LARP_COALESCE_COPY_SUBMIT"));
         assert!(!affects_blobs(OsStr::new("LARP_COALESCE_COPY_SUBMIT")));
+        assert!(RUNTIME_ONLY.contains(&"LARP_FAST_BIND_DIRTY"));
+        assert!(!affects_blobs(OsStr::new("LARP_FAST_BIND_DIRTY")));
+        assert!(RUNTIME_ONLY.contains(&"LARP_NARROW_RT_ORDER"));
+        assert!(!affects_blobs(OsStr::new("LARP_NARROW_RT_ORDER")));
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");

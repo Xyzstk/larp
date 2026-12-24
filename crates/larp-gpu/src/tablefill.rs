@@ -476,6 +476,21 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// Diagnostics builds, with the bind shortcut on (`LARP_FAST_BIND_DIRTY`,
+    /// `crate::draw`'s `FastBindMiss`): binds it answered, and the binds it
+    /// did not, by reason.
+    #[cfg(feature = "diagnostics")]
+    FastBindHits,
+    #[cfg(feature = "diagnostics")]
+    FastBindSet,
+    #[cfg(feature = "diagnostics")]
+    FastBindLeftOut,
+    #[cfg(feature = "diagnostics")]
+    FastBindHost,
+    #[cfg(feature = "diagnostics")]
+    FastBindCounts,
+    #[cfg(feature = "diagnostics")]
+    FastBindLists,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -592,10 +607,19 @@ fn carry_check_text(_v: &[f64; COUNTS]) -> String {
     #[cfg(feature = "diagnostics")]
     return format!(
         "; check: {:.0} carried words compared with the word a build finds, {:.3} different, {:.3} more a slot of \
-         an ended set of views of per-frame memory",
+         an ended set of views of per-frame memory; bind shortcut (LARP_FAST_BIND_DIRTY): {:.0} binds answered, not \
+         answered {:.0} with something set since or no bind kept, {:.0} with a stage it leaves out, {:.0} with the \
+         list's pipeline, root signature or heaps set again, {:.0} with a count moved, {:.0} with a table's list not \
+         idle",
         _v[N::CarryCompared as usize],
         _v[N::CarryDifferent as usize],
         _v[N::CarrySetEnded as usize],
+        _v[N::FastBindHits as usize],
+        _v[N::FastBindSet as usize],
+        _v[N::FastBindLeftOut as usize],
+        _v[N::FastBindHost as usize],
+        _v[N::FastBindCounts as usize],
+        _v[N::FastBindLists as usize],
     );
     #[cfg(not(feature = "diagnostics"))]
     String::new()

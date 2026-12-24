@@ -111,7 +111,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
-use crate::host::{HostList, host, transition, uav_barrier_for};
+use crate::host::{HostList, RtResource, host, transition, uav_barrier_for};
 use crate::sparse::{Class, Span, Sparse};
 
 mod compact;
@@ -1389,11 +1389,65 @@ struct Held(#[allow(dead_code)] Arc<Holds>);
 unsafe impl Send for Held {}
 
 /// `list` keeps what a top level holds until it is reset: the set once, whatever its
-/// length.
+/// length. With it the list notes, for the order between the host queues, that it reads the
+/// buffers of the bottom levels ([`keep_holds_noting`]).
 fn keep_holds(list: &HostList, holds: &Arc<Holds>) {
+    keep_holds_noting(list, holds, crate::host::narrow_rt_order());
+}
+
+/// [`keep_holds`]. `narrow` ([`crate::host::narrow_rt_order`]): the list notes the buffers
+/// as read, at its first sight of the set like the hold (both last until the list is reset).
+/// The set is of all the bottom levels alive when the top level's instance pass made its
+/// instances' addresses ([`Live`]; an instance that names any other is given none). For the
+/// top level's build, which reads the bottom levels at those addresses, it is all it reads.
+/// For a trace it is not: the list traces the top level as it is when it runs
+/// ([`RtResource::BottomLevels`], which [`note_top_bound`] names).
+fn keep_holds_noting(list: &HostList, holds: &Arc<Holds>, narrow: bool) {
     if list.first(Arc::as_ptr(holds) as usize) {
         list.hold(Box::new(Held(holds.clone())));
+        if narrow {
+            let mut buffers: Vec<RtResource> =
+                holds.pages.iter().flat_map(|p| p.buffers.iter()).map(rt_id).collect();
+            buffers.sort_unstable();
+            buffers.dedup();
+            list.note_rt_resources(&buffers, &[]);
+        }
     }
+}
+
+/// Notes a bind of the top level in buffer `top` on `list`, for the order between the host
+/// queues. A trace reads the structure and, through the address bound beside it, the pool:
+/// the top level's instance array and its instances' copies of their positions lie there, so
+/// the pool is named for every top level, with or without instances. A program compiled with
+/// counters adds to `counts`, bound with no note of its own: its adds are atomic and need
+/// no order among traces, so the counters are named as read, which orders a trace against
+/// the instance pass that writes them as an order of all ray-tracing work does. The bottom
+/// levels it reaches are those the top level names when the list runs, which what the top
+/// level holds now does not bound: every bottom level is named
+/// ([`RtResource::BottomLevels`]). The top level itself is rebuilt in place, in the buffer
+/// named here. The pool and the counters live as long as the process; the caller has the
+/// list keep `top`.
+fn note_top_bound(list: &HostList, top: &ID3D12Resource, pool: &ID3D12Resource, counts: &ID3D12Resource) {
+    list.note_rt_resources(&[rt_id(top), rt_id(pool), rt_id(counts), RtResource::BottomLevels], &[]);
+}
+
+/// Notes an instance pass dispatched on `l`, for the order between the host queues: it
+/// writes the top level's instance array, a range of the pool, and adds its misses to the
+/// counters. Noted at the dispatch, ahead of every way out of [`record_jobs`]: the pass has
+/// written both when its top level's build is refused afterwards, and when the call ends
+/// with no build at all. Only `narrow` ([`crate::host::narrow_rt_order`]): otherwise the
+/// call's one bare write is noted where its builds are recorded, and a call that ends before
+/// them notes nothing.
+fn note_instance_pass(l: &HostList, narrow: bool, pool: &ID3D12Resource, counts: &ID3D12Resource) {
+    if narrow {
+        l.note_rt_resources(&[], &[rt_id(pool), rt_id(counts)]);
+    }
+}
+
+/// `resource` as the order of ray-tracing work between the host queues names it. Whoever
+/// notes it on a list has the list keep the buffer ([`RtResource::Buffer`]).
+fn rt_id(resource: &ID3D12Resource) -> RtResource {
+    RtResource::Buffer(resource.as_raw() as usize)
 }
 
 /// `list` keeps the span of a structure's bytes (if it has one) until it is reset: once.
@@ -1491,11 +1545,18 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
-    list.note_rt_read();
+    // Not narrowed, a read is noted as one of any ray-tracing resource, whatever is bound.
+    let narrow = crate::host::narrow_rt_order();
+    if !narrow {
+        list.note_rt_read();
+    }
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
+        if narrow {
+            note_top_bound(list, &s.resource, &ready.copies.pool, &ready.counts);
+        }
         list.keep(&s.resource);
         keep_span(list, &s.span);
         if let Some(holds) = &s.holds {
@@ -1513,6 +1574,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         };
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
+    }
+    if narrow {
+        list.note_rt_read();
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
@@ -5287,6 +5351,7 @@ fn record_jobs(
             );
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
+        note_instance_pass(l, crate::host::narrow_rt_order(), &ready.copies.pool, &ready.counts);
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
@@ -5319,6 +5384,8 @@ fn record_jobs(
     let scoped_rt = crate::barriers::scoped_rt_barriers();
     let mut descs = Vec::new();
     let mut dest_resources: Vec<ID3D12Resource> = Vec::new();
+    // What the descriptors write, for the order between the host queues ([`BuildNotes`]).
+    let mut notes = crate::host::narrow_rt_order().then(BuildNotes::default);
     // Each built structure's scratch position (Ok(title_gpu) or Err(layer_offset)),
     // scratch byte size, and destination byte size, paired with `descs`.
     let mut scratch_at: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
@@ -5580,6 +5647,14 @@ fn record_jobs(
             if scoped_rt {
                 dest_resources.push(resource.clone());
             }
+            if let Some(notes) = &mut notes {
+                notes.desc(
+                    rt_id(&resource),
+                    job.kept.as_ref().map(|k| rt_id(&k.resource)),
+                    scratch_pos.is_ok(),
+                    if job.top { Level::Top } else { Level::Bottom { positions: range.is_some() } },
+                );
+            }
             let structure = Structure {
                 resource,
                 gpu,
@@ -5743,7 +5818,10 @@ fn record_jobs(
         ranges.chain(positions),
         pre_targets,
     );
-    l.note_rt_write();
+    match &notes {
+        Some(notes) => notes.note(l, scratch.as_ref().map(rt_id), rt_id(&ready.copies.pool)),
+        None => l.note_rt_write(),
+    }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if copied {
@@ -5824,6 +5902,88 @@ fn record_jobs(
         l.keep(scratch);
     }
     passes
+}
+
+/// What the builds of one [`record_jobs`] call write, as the order between the host queues
+/// names it ([`crate::host::narrow_rt_order`]): taken from each build descriptor where it is
+/// made, never looked up afterwards. The record at a build's name is not what the descriptor
+/// writes: it is staged until the layer's scratch is made, another list or a second job of
+/// the call for the same name can replace it, and a refusal later in the call removes it.
+///
+/// A descriptor dropped afterwards (no scratch for it) stays noted: more order, never less.
+///
+/// What a call's commands touch besides, and why it is not named here:
+/// - the decode and positions passes and the builds read title buffers (indices, vertices,
+///   instance descriptions), which the title orders between its queues and whose host copies
+///   have their own rule; they write the call's decode page, leased to this list alone until
+///   it is reset;
+/// - the instance pass writes an instance buffer and the builds post-build sizes, each into a
+///   buffer made for this call; the pass also writes the pool and the counters, noted where
+///   it is dispatched ([`note_instance_pass`]);
+/// - a top level's build reads its bottom levels: noted with what it holds ([`keep_holds`]);
+/// - an update reads the structure it writes: one buffer, named as written.
+#[derive(Default)]
+struct BuildNotes {
+    /// The buffers written: each destination's (a block of the title's structure memory or a
+    /// slab), and the kept indices a bottom level builds from, which its full build's list
+    /// writes and its updates' lists read (named as written by both: a read counted as a
+    /// write orders more).
+    writes: Vec<RtResource>,
+    /// A descriptor writes scratch of the title's ([`title_scratch`]): ranges of its transient
+    /// buffers, which can overlap at different addresses (the alias pool). None is named: the
+    /// call is then a write of unknown resources.
+    title_scratch: bool,
+    /// A bottom level's copy of its positions is written into the pool.
+    positions: bool,
+    /// A bottom level is built: a write every trace is ordered against, whatever buffers the
+    /// trace's list named ([`RtResource::BottomLevels`]).
+    bottoms: bool,
+}
+
+/// What a build descriptor builds, for [`BuildNotes`].
+#[derive(Clone, Copy)]
+enum Level {
+    Top,
+    /// A bottom level, with a copy of its positions to write into the pool or none (no
+    /// triangles, or no room in the pool).
+    Bottom { positions: bool },
+}
+
+impl BuildNotes {
+    /// A descriptor is made: it builds a `level` into buffer `dest`, from kept indices in
+    /// `indices`, with scratch of the title's (`title_scratch`) or the layer's.
+    fn desc(&mut self, dest: RtResource, indices: Option<RtResource>, title_scratch: bool, level: Level) {
+        // (a call's structures mostly share a block or a slab)
+        for id in [Some(dest), indices].into_iter().flatten() {
+            if self.writes.last() != Some(&id) {
+                self.writes.push(id);
+            }
+        }
+        self.title_scratch |= title_scratch;
+        if let Level::Bottom { positions } = level {
+            self.bottoms = true;
+            self.positions |= positions;
+        }
+    }
+
+    /// Notes the call's builds on `l`, where its first build is recorded: what the
+    /// descriptors write, the layer's scratch buffer of the call (`layer_scratch`) and the
+    /// pool (`pool`) where positions are copied. With the title's scratch in use, or nothing
+    /// named, the bare write that orders the list against all ray-tracing work.
+    fn note(&self, l: &HostList, layer_scratch: Option<RtResource>, pool: RtResource) {
+        l.note_rt_resources(&[], &self.writes);
+        let own = [
+            layer_scratch,
+            self.positions.then_some(pool),
+            self.bottoms.then_some(RtResource::BottomLevels),
+        ];
+        for id in own.into_iter().flatten() {
+            l.note_rt_resources(&[], &[id]);
+        }
+        if self.title_scratch || self.writes.is_empty() {
+            l.note_rt_write();
+        }
+    }
 }
 
 struct PendingBuild<T> {
@@ -6706,6 +6866,35 @@ fn structure_mode(l: &HostList, wine: bool) -> RtBarrierMode {
     }
 }
 
+/// Notes a structure copy on `l` for the order between the host queues: it reads the
+/// structure in `from` and writes the one in `dest`, and where the positions are copied too
+/// (`pool`) the dispatch reads one range of the pool and writes another. These are all a
+/// copy touches (a clone of a top level reads no bottom level), each kept by the list. A
+/// copy of a bottom level (not `top`) is a write of a bottom level besides, which every trace
+/// is ordered against ([`RtResource::BottomLevels`]).
+/// Not `narrow` ([`crate::host::narrow_rt_order`]): a write of no named resource.
+fn note_structure_copy(
+    l: &HostList,
+    narrow: bool,
+    from: &ID3D12Resource,
+    dest: &ID3D12Resource,
+    pool: Option<&ID3D12Resource>,
+    top: bool,
+) {
+    if !narrow {
+        l.note_rt_write();
+        return;
+    }
+    let writes = [Some(rt_id(dest)), pool.map(rt_id), (!top).then_some(RtResource::BottomLevels)];
+    let mut named = [RtResource::BottomLevels; 3];
+    let mut n = 0;
+    for id in writes.into_iter().flatten() {
+        named[n] = id;
+        n += 1;
+    }
+    l.note_rt_resources(&[rt_id(from)], &named[..n]);
+}
+
 fn record_structure_copy_before_with_wine(
     l: &HostList,
     from_resource: &ID3D12Resource,
@@ -6716,7 +6905,14 @@ fn record_structure_copy_before_with_wine(
     ranges: impl Iterator<Item = (u64, u64)> + Clone,
     on_wine: bool,
 ) {
-    l.note_rt_write();
+    note_structure_copy(
+        l,
+        crate::host::narrow_rt_order(),
+        from_resource,
+        dest_resource,
+        copy_positions.then_some(pool),
+        top,
+    );
     match structure_mode(l, on_wine) {
         RtBarrierMode::Legacy => {
             l.noted_barrier();
@@ -11362,6 +11558,258 @@ mod rt_barrier_mode_tests {
         assert!(matches!(on_wine_ops[0], MockListPixOp::Global(_)));
         assert!(matches!(on_wine_ops[1], MockListPixOp::Global(_)));
         assert_eq!(on_wine_ops[2], MockListPixOp::Close);
+    }
+}
+
+/// What the recordings note for the order of ray-tracing work between the host queues
+/// (`crate::host::meet_rt`).
+#[cfg(test)]
+mod queue_order_notes_tests {
+    use std::sync::Arc;
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    use super::{
+        BuildNotes, Holds, Level, PageHolds, keep_holds_noting, note_instance_pass, note_structure_copy,
+        note_top_bound, rt_id,
+    };
+    use crate::host::pix_test_support::{mock_host_list, mock_resource};
+    use crate::host::{RtResource, rt_ordered_for_test};
+
+    /// `resources` as a list's notes name them, in the order `rt_notes_for_test` gives.
+    fn ids(resources: &[&ID3D12Resource]) -> Vec<RtResource> {
+        let mut ids: Vec<RtResource> = resources.iter().map(|r| rt_id(r)).collect();
+        ids.sort();
+        ids
+    }
+
+    /// [`ids`] and the bottom levels, which sort behind every buffer.
+    fn ids_and_bottoms(resources: &[&ID3D12Resource]) -> Vec<RtResource> {
+        let mut ids = ids(resources);
+        ids.push(RtResource::BottomLevels);
+        ids
+    }
+
+    const TOP: Level = Level::Top;
+    const BOTTOM: Level = Level::Bottom { positions: false };
+    const BOTTOM_COPIED: Level = Level::Bottom { positions: true };
+
+    fn holds_of(buffers: &[&ID3D12Resource]) -> Arc<Holds> {
+        Arc::new(Holds {
+            pages: vec![Arc::new(PageHolds {
+                buffers: buffers.iter().map(|b| (*b).clone()).collect(),
+                leases: Vec::new(),
+                spans: Vec::new(),
+            })],
+        })
+    }
+
+    /// Switched off, a structure copy notes the one bare write it noted before resources were
+    /// named, and what a top level holds notes nothing: no flag and no resource more. The
+    /// same calls narrowed name each resource (the control).
+    #[test]
+    fn switched_off_a_copy_notes_a_bare_write_and_holds_note_nothing() {
+        let [from, dest, pool, bottom] = std::array::from_fn(|_| mock_resource());
+        let holds = holds_of(&[&bottom]);
+
+        let (off, _log) = mock_host_list();
+        note_structure_copy(&off, false, &from, &dest, Some(&pool), false);
+        keep_holds_noting(&off, &holds, false);
+        assert_eq!(off.rt_notes_for_test(), ([false, true, false, true], vec![], vec![]));
+
+        let (on, _log) = mock_host_list();
+        note_structure_copy(&on, true, &from, &dest, Some(&pool), false);
+        keep_holds_noting(&on, &holds, true);
+        assert_eq!(
+            on.rt_notes_for_test(),
+            ([true, true, false, false], ids(&[&from, &bottom]), ids_and_bottoms(&[&dest, &pool]))
+        );
+    }
+
+    /// Two builds of one call into different buffers A and B at one name (a second rehydrate
+    /// too large for the first's range of a slab): the record at the name is the second's
+    /// when the builds are noted, so a look-up there names B twice and A never, though the
+    /// first descriptor writes A. The notes come from the descriptors: a trace on the other
+    /// queue through a top level that holds A is ordered against the call.
+    #[test]
+    fn builds_note_the_buffers_their_descriptors_write() {
+        let [a, b, scratch, pool, top, elsewhere] = std::array::from_fn(|_| mock_resource());
+        let (tracing, _log) = mock_host_list();
+        tracing.note_rt_resources(&[rt_id(&top)], &[]);
+        keep_holds_noting(&tracing, &holds_of(&[&a]), true);
+
+        // What the look-up noted (the fault): the trace is not ordered behind the build into A.
+        let (looked_up, _log) = mock_host_list();
+        looked_up.note_rt_resources(&[], &[rt_id(&b), rt_id(&b), rt_id(&scratch)]);
+        assert!(!rt_ordered_for_test(&[&looked_up], &[&tracing], true));
+
+        let mut notes = BuildNotes::default();
+        notes.desc(rt_id(&a), None, false, BOTTOM);
+        notes.desc(rt_id(&b), None, false, BOTTOM);
+        let (built, _log) = mock_host_list();
+        notes.note(&built, Some(rt_id(&scratch)), rt_id(&pool));
+        assert_eq!(
+            built.rt_notes_for_test(),
+            ([false, true, false, false], vec![], ids_and_bottoms(&[&a, &b, &scratch]))
+        );
+        assert!(rt_ordered_for_test(&[&built], &[&tracing], true));
+
+        // The narrowing itself stands: a trace that names none of the call's buffers is not
+        // ordered, and is whenever the order is not narrowed.
+        let (apart, _log) = mock_host_list();
+        apart.note_rt_resources(&[rt_id(&elsewhere)], &[]);
+        assert!(!rt_ordered_for_test(&[&built], &[&apart], true));
+        assert!(rt_ordered_for_test(&[&built], &[&apart], false));
+    }
+
+    /// The title's scratch is not named, so a call that uses it is a write of unknown
+    /// resources: ordered against every trace, as before the narrowing. Kept indices and the
+    /// pool are named with the descriptors that use them.
+    #[test]
+    fn builds_with_title_scratch_stay_unknown_and_indices_and_pool_are_named() {
+        let [block, indices, pool, elsewhere] = std::array::from_fn(|_| mock_resource());
+        let (apart, _log) = mock_host_list();
+        apart.note_rt_resources(&[rt_id(&elsewhere)], &[]);
+
+        let mut title = BuildNotes::default();
+        title.desc(rt_id(&block), Some(rt_id(&indices)), true, BOTTOM_COPIED);
+        title.desc(rt_id(&block), Some(rt_id(&indices)), true, BOTTOM);
+        let (updates, _log) = mock_host_list();
+        title.note(&updates, None, rt_id(&pool));
+        assert_eq!(
+            updates.rt_notes_for_test(),
+            ([false, true, false, true], vec![], ids_and_bottoms(&[&block, &indices, &pool]))
+        );
+        assert!(rt_ordered_for_test(&[&updates], &[&apart], true));
+
+        // A call with the layer's scratch and no positions names neither the pool nor more.
+        let mut own = BuildNotes::default();
+        own.desc(rt_id(&block), None, false, BOTTOM);
+        let (rehydrate, _log) = mock_host_list();
+        own.note(&rehydrate, None, rt_id(&pool));
+        assert_eq!(rehydrate.rt_notes_for_test(), ([false, true, false, false], vec![], ids_and_bottoms(&[&block])));
+        assert!(!rt_ordered_for_test(&[&rehydrate], &[&apart], true));
+    }
+
+    /// A call of top levels only copies no positions, so its builds do not name the pool,
+    /// but its instance passes wrote it. One pass wrote top level A's instance array and A's
+    /// build was refused afterwards; top level B was built. A trace of A recorded on the
+    /// other queue reads that array: it is ordered against the call by the pass's own note,
+    /// also when the call ends after the pass with no build at all. Switched off the pass
+    /// notes nothing, as before the narrowing.
+    #[test]
+    fn an_instance_pass_orders_its_list_against_traces_whatever_follows_it() {
+        let [pool, counts, top_a, top_b, scratch, bottoms] = std::array::from_fn(|_| mock_resource());
+        let (tracing, _log) = mock_host_list();
+        note_top_bound(&tracing, &top_a, &pool, &counts);
+        keep_holds_noting(&tracing, &holds_of(&[&bottoms]), true);
+        assert_eq!(
+            tracing.rt_notes_for_test(),
+            ([true, false, false, false], ids_and_bottoms(&[&top_a, &pool, &counts, &bottoms]), vec![])
+        );
+
+        let mut b_built = BuildNotes::default();
+        b_built.desc(rt_id(&top_b), None, false, TOP);
+
+        // The builds' notes alone (the fault): the trace of A is not ordered behind the pass.
+        let (builds_only, _log) = mock_host_list();
+        b_built.note(&builds_only, Some(rt_id(&scratch)), rt_id(&pool));
+        assert!(!rt_ordered_for_test(&[&builds_only], &[&tracing], true));
+
+        let (call, _log) = mock_host_list();
+        note_instance_pass(&call, true, &pool, &counts);
+        b_built.note(&call, Some(rt_id(&scratch)), rt_id(&pool));
+        assert_eq!(
+            call.rt_notes_for_test(),
+            ([false, true, false, false], vec![], ids(&[&pool, &counts, &top_b, &scratch]))
+        );
+        assert!(rt_ordered_for_test(&[&call], &[&tracing], true));
+
+        // The call ends after the pass: no build is noted, the pass is.
+        let (pass_only, _log) = mock_host_list();
+        note_instance_pass(&pass_only, true, &pool, &counts);
+        assert_eq!(pass_only.rt_notes_for_test(), ([false, true, false, false], vec![], ids(&[&pool, &counts])));
+        assert!(rt_ordered_for_test(&[&pass_only], &[&tracing], true));
+
+        let (off, _log) = mock_host_list();
+        note_instance_pass(&off, false, &pool, &counts);
+        assert_eq!(off.rt_notes_for_test(), ([false; 4], vec![], vec![]));
+    }
+
+    /// A copy with no positions to copy does not name the pool.
+    #[test]
+    fn a_copy_without_positions_leaves_the_pool_out() {
+        let [from, dest] = std::array::from_fn(|_| mock_resource());
+        let (list, _log) = mock_host_list();
+        note_structure_copy(&list, true, &from, &dest, None, true);
+        assert_eq!(list.rt_notes_for_test(), ([true, true, false, false], ids(&[&from]), ids(&[&dest])));
+    }
+
+    /// A list that traces is recorded with the bottom levels its top level held at the bind,
+    /// and runs with those the top level names then: a rebuild in place, by a list sent in
+    /// between, can name a bottom level in a slab made since. A rehydrate into that slab
+    /// that copies no positions (no room in the pool) names no buffer the trace's list named,
+    /// yet the trace may reach it: every bottom-level write is ordered against every trace.
+    /// What writes no bottom level and none of the trace's buffers still runs beside it.
+    #[test]
+    fn a_trace_is_ordered_against_every_bottom_level_write() {
+        let [top, held_slab, new_slab, pool, counts, other_top, other_block] =
+            std::array::from_fn(|_| mock_resource());
+        let (tracing, _log) = mock_host_list();
+        note_top_bound(&tracing, &top, &pool, &counts);
+        keep_holds_noting(&tracing, &holds_of(&[&held_slab]), true);
+
+        // The buffers alone (the fault): the rehydrate is not ordered against the trace.
+        let (buffers_only, _log) = mock_host_list();
+        buffers_only.note_rt_resources(&[], &[rt_id(&new_slab)]);
+        assert!(!rt_ordered_for_test(&[&buffers_only], &[&tracing], true));
+
+        let mut notes = BuildNotes::default();
+        notes.desc(rt_id(&new_slab), None, false, BOTTOM);
+        let (rehydrate, _log) = mock_host_list();
+        notes.note(&rehydrate, None, rt_id(&pool));
+        assert!(rt_ordered_for_test(&[&rehydrate], &[&tracing], true));
+
+        // A copy of a bottom level whose source has no copy of its positions.
+        let (copy, _log) = mock_host_list();
+        note_structure_copy(&copy, true, &new_slab, &other_block, None, false);
+        assert!(rt_ordered_for_test(&[&copy], &[&tracing], true));
+
+        // A clone of another top level, one with no instance array: not ordered against the
+        // trace, nor against the rehydrate.
+        let (clone, _log) = mock_host_list();
+        note_structure_copy(&clone, true, &other_top, &other_block, None, true);
+        assert!(!rt_ordered_for_test(&[&clone], &[&tracing], true));
+        assert!(!rt_ordered_for_test(&[&clone], &[&rehydrate], true));
+        assert!(rt_ordered_for_test(&[&clone], &[&tracing], false));
+    }
+
+    /// The buffers a top level holds are noted at the list's first sight of the set, with the
+    /// hold, and both last until the list is reset: a second bind adds nothing and loses
+    /// nothing.
+    #[test]
+    fn what_a_top_level_holds_is_noted_once_a_list() {
+        let [slab, block, other] = std::array::from_fn(|_| mock_resource());
+        let holds = Arc::new(Holds {
+            pages: vec![
+                Arc::new(PageHolds {
+                    buffers: vec![slab.clone(), block.clone()],
+                    leases: Vec::new(),
+                    spans: Vec::new(),
+                }),
+                Arc::new(PageHolds {
+                    buffers: vec![block.clone(), other.clone()],
+                    leases: Vec::new(),
+                    spans: Vec::new(),
+                }),
+            ],
+        });
+        let (list, _log) = mock_host_list();
+        keep_holds_noting(&list, &holds, true);
+        let first = list.rt_notes_for_test();
+        assert_eq!(first, ([true, false, false, false], ids(&[&slab, &block, &other]), vec![]));
+        keep_holds_noting(&list, &holds, true);
+        assert_eq!(list.rt_notes_for_test(), first);
     }
 }
 

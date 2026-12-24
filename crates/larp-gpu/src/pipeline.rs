@@ -2106,3 +2106,52 @@ pub(crate) fn test_ready_pipeline(
     object::add_ref(std::ptr::from_ref(&*boxed).cast());
     boxed
 }
+
+/// A compute stage for tests of what a bind may skip (`crate::draw`): no
+/// table and no user data, the title's root UAVs at `root_uavs` (title root
+/// parameter, ours), a program that stores to buffers with `stores`.
+#[cfg(test)]
+pub(crate) fn test_stage_with_root_uavs(hash: &str, root_uavs: Vec<(u8, u32)>, stores: bool) -> host::Stage {
+    let mut host_shader = larp_shader::emit::HostShader {
+        stage: larp_shader::HwStage::Cs,
+        dxil: Vec::new(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    let translated = Translated {
+        code: Code::take(&mut host_shader),
+        host: host_shader,
+        used: Vec::new(),
+        stores,
+        stores_by_address: false,
+        stores_images: false,
+        threads: Some([64, 1, 1]),
+        depth_first: false,
+        diag: None,
+        replaced: false,
+        binding_plan: Mutex::default(),
+    };
+    let plan = Arc::new(host::Plan::of(&translated));
+    host::Stage {
+        shader: Shader::for_test("compute", hash, translated, None),
+        user_data: None,
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs,
+        walks_listed: false,
+        heap_structures: false,
+        quad: false,
+        fallback: false,
+        plan,
+    }
+}

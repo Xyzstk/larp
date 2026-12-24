@@ -527,6 +527,210 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// Why [`State::bind`] did not answer a bind with its shortcut
+/// (`LARP_FAST_BIND_DIRTY`), for the diagnostics report's counts
+/// (`crate::tablefill`): the title set something since the last bind of the
+/// stage kind, or no bind was kept; the pipeline has a stage the shortcut
+/// leaves out; the host list has another pipeline, root signature or heaps;
+/// a count the kept bind rests on moved; a table's list does not stand idle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FastBindMiss {
+    Set,
+    LeftOut,
+    Host,
+    Counts,
+    Lists,
+}
+
+/// Counts a bind the shortcut answered (none) or why it did not
+/// (diagnostics builds; nothing otherwise).
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+#[inline]
+fn fast_bind_count(miss: Option<FastBindMiss>) {
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::tablefill::N;
+        let n = match miss {
+            None => N::FastBindHits,
+            Some(FastBindMiss::Set) => N::FastBindSet,
+            Some(FastBindMiss::LeftOut) => N::FastBindLeftOut,
+            Some(FastBindMiss::Host) => N::FastBindHost,
+            Some(FastBindMiss::Counts) => N::FastBindCounts,
+            Some(FastBindMiss::Lists) => N::FastBindLists,
+        };
+        crate::tablefill::add(n, 1);
+    }
+}
+
+/// Snapshot of every invariant a completed [`State::bind_work`] call depended on
+/// for one stage kind (graphics or compute). When `LARP_FAST_BIND_DIRTY` is
+/// active (default: on) and the current bind matches this snapshot — with no
+/// dirty mutation since the last bind and no persistent table write or global
+/// staging/frame/lock epoch change — `bind_work` skips rebuilding `table_lists`,
+/// user-data `values`, and redundant `Set*Root*` calls.
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
+struct FastBindKey {
+    /// `list.read_key()`: the list's number and refresh epoch (a list switch,
+    /// `guest_boundary()`, the refreshes emptied), how often a texture of the
+    /// list went to a use that writes it (`HostList::texture_writes`: the
+    /// full bind makes its textures readable again, `Seen::textures_now`) and
+    /// how often its repeated reads ended (a barrier, a declared shader write:
+    /// the placed views marked ready are resolved again).
+    read_key: (u64, u64, u64, u64),
+    /// `crate::descriptor::stage::moved()`: a staged slot may have moved (a
+    /// count of its own, not `stage::seq`); a standing list is taken again.
+    moved: u64,
+    /// The state's serial in the order of lists (`self.live`): what its
+    /// lists name stands while it is live.
+    live: u64,
+    /// `list.rests()` — invalidates on mesh rest.
+    host_rests: u64,
+    /// `self.part` — invalidates on `replay()`.
+    part: u64,
+    /// Bound host PSO raw pointer.
+    pso: usize,
+    /// Bound host root signature raw pointer.
+    root: usize,
+    /// Bound title descriptor heaps (`self.heaps`).
+    heaps: [usize; 2],
+    /// Active quad sample mask bits (`self.quad_bits`).
+    quad_bits: u32,
+    /// Global copy/staging sequence (`crate::descriptor::stage::seq()`).
+    stage_seq: u64,
+    /// Global buffer-object open-lock counter (`crate::bufobj::opened()`).
+    bufobj_opened: u64,
+    /// Global ended descriptor-set counter (`crate::descriptor::ended_count()`).
+    ended_count: u64,
+    /// Current frame number (`crate::frame::current()`).
+    frame: u64,
+    /// Transient table fill generation (`self.next_table_fill_gen`).
+    table_fill_gen: u64,
+}
+
+/// Per-stage-kind (graphics `[0]`, compute `[1]`) fast-bind cache entry.
+#[derive(Default)]
+struct FastBindSlot {
+    /// Set to `true` on every mutation that can affect this stage kind's bindings.
+    dirty: bool,
+    /// Last completed eligible bind snapshot; `None` when invalidated or ineligible.
+    key: Option<FastBindKey>,
+    /// Persistent table `(index, writes)` pairs referenced by the cached bind,
+    /// each the count its list was built or found under (`Built::writes`, read
+    /// by `State::stand` before the table's records and under the table's read
+    /// guard), verified on every fast-path check so in-place writes invalidate.
+    persistent_writes: smallvec::SmallVec<[(u32, u64); 8]>,
+    /// The last full bind found a stage the shortcut leaves out (for the
+    /// diagnostics counts alone, [`FastBindMiss::LeftOut`]).
+    left_out: bool,
+}
+
+impl FastBindSlot {
+    #[inline]
+    fn invalidate(&mut self) {
+        self.dirty = true;
+        self.key = None;
+        self.persistent_writes.clear();
+        self.left_out = false;
+    }
+
+    #[inline]
+    fn record(
+        &mut self,
+        key: FastBindKey,
+        persistent_writes: smallvec::SmallVec<[(u32, u64); 8]>,
+    ) {
+        self.dirty = false;
+        self.left_out = false;
+        self.key = Some(key);
+        self.persistent_writes = persistent_writes;
+    }
+
+    #[inline]
+    fn matches(&self, candidate: &FastBindKey, writes_of: impl Fn(u32) -> u64) -> bool {
+        if self.dirty {
+            return false;
+        }
+        let Some(cached) = self.key.as_ref() else {
+            return false;
+        };
+        if cached != candidate {
+            return false;
+        }
+        self.persistent_writes
+            .iter()
+            .all(|&(index, writes)| writes_of(index) == writes)
+    }
+}
+
+/// Whether `stage` is eligible for [`FastBindSlot`] caching: excludes ray-tracing,
+/// memory-by-address, single-buffer root-indexed heap lookups, and raw
+/// `USER_VIEW_ADDRESS` lookups that read descriptors outside `tablefill`.
+///
+/// Also left out, as a full bind works for them at every bind whatever the
+/// counts say: a root UAV of the title's (its refresh, and the shader's write
+/// declared for the copy back, `State::root_uav`), a replacement program (its
+/// lists are the stage's own), tables read through half twins (the twins are
+/// found in the live records, `half_twins_into`) and tables an entry of which
+/// is selected by a root constant. What is left: stages that read root
+/// constants, root CBVs and SRVs in host copies, sampler tables and view
+/// tables through their standing lists ([`State::fast_bind_lists_idle`]).
+fn fast_bind_stage_eligible(stage: &crate::pipeline::host::Stage) -> bool {
+    let plan = &stage.plan;
+    if stage.heap_structures
+        || stage.walks_listed
+        || plan.memory
+        || plan.structures
+        || plan.uses_heap_buffers
+        || plan.heap_buffer.is_some()
+    {
+        return false;
+    }
+    if stage.root_srvs.iter().any(|&(slot, _)| {
+        slot == larp_shader::emit::SLOT_MEMORY
+            || slot == larp_shader::emit::SLOT_STRIDES
+            || slot == larp_shader::emit::SLOT_SHIFTS
+            || larp_shader::emit::sites::is_rtas_slot(slot)
+    }) {
+        return false;
+    }
+    // Ours (positions, counters, faults) and the title's alike.
+    if !stage.root_uavs.is_empty() {
+        return false;
+    }
+    let t = stage.translated();
+    if t.replaced || !t.host.half_views.is_empty() {
+        return false;
+    }
+    if plan.tables.iter().any(|table| {
+        !table.indexed.is_empty()
+            || !table.half_dwords.is_empty()
+            || table.halves.last().is_some_and(|&k| k >= LIST_MOST)
+    }) {
+        return false;
+    }
+    if !plan.lists
+        && (!plan.table_used.is_empty()
+            || t.host.user_data.iter().any(|u| {
+                u.root == RootType::Table
+                    || u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD)
+            }))
+    {
+        return false;
+    }
+    if t.host.user_data.iter().any(|u| {
+        matches!(
+            u.root,
+            RootType::Other(
+                larp_shader::emit::USER_VIEW_ADDRESS
+                    | larp_shader::emit::USER_GROUP_BASE
+            )
+        ) || u.root == RootType::Other(larp_shader::emit::USER_VIEW_ADDRESS + 1)
+    }) {
+        return false;
+    }
+    true
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -690,6 +894,11 @@ pub(crate) struct State {
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+    /// Generation counter incremented on transient table fills in [`State::set_table_noted`].
+    next_table_fill_gen: u64,
+    /// Per-stage-kind (graphics `[0]`, compute `[1]`) dirty-bit fast-bind cache
+    /// (default: on; set `LARP_FAST_BIND_DIRTY=0` to disable).
+    fast_bind: [FastBindSlot; 2],
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -1107,6 +1316,7 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.mark_used();
+        self.invalidate_fast_bind_all();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -1347,6 +1557,29 @@ impl Built {
     /// A list built by a read-only stage cannot serve a later storing stage.
     fn store_compatible(&self, stores: bool) -> bool {
         !stores || self.shader_stores
+    }
+
+    /// Whether the list stands where [`State::stand`] is asked for it (the
+    /// same test, for [`State::fast_bind_lists_idle`]): made, for a stage that
+    /// stores or not, in the part of the title's list, the host list, the
+    /// state's serial, the view heap and under the persistent table's writes.
+    fn stands_at(&self, stores: bool, part: u64, list: u64, live: u64, heap: usize, writes: u64) -> bool {
+        self.made
+            && self.store_compatible(stores)
+            && self.part == part
+            && self.list == list
+            && self.live == live
+            && self.heap == heap
+            && self.writes == writes
+    }
+
+    /// Whether a bind by a stage that reads the entries `bits` (by slot) and
+    /// `picks` would leave [`State::stand`] with nothing to do: the list
+    /// stands (`stands`, [`Built::stands_at`]), under the counts `now` (no
+    /// staged slot to take again, no work owed again), and no entry the stage
+    /// reads owes its work.
+    fn idle_for(&self, stands: bool, now: Counts, bits: &[u64], picks: &[u32]) -> bool {
+        stands && self.counts == now && (self.owed == 0 || !self.reads_owed(bits, picks))
     }
 
     /// Empties the built list and drops oversized per-vector capacities so
@@ -4316,12 +4549,25 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
+#[cfg(test)]
 fn root_view(
     list: &HostList,
     cursor: &mut crate::host::ScratchCursor,
     memo: &mut Memo,
     address: u64,
     size: u64,
+) -> Option<u64> {
+    let mut _transient = false;
+    root_view_tracked(list, cursor, memo, address, size, &mut _transient)
+}
+
+fn root_view_tracked(
+    list: &HostList,
+    cursor: &mut crate::host::ScratchCursor,
+    memo: &mut Memo,
+    address: u64,
+    size: u64,
+    used_transient: &mut bool,
 ) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
@@ -4340,6 +4586,9 @@ fn root_view(
         shadow.refresh(list, address, len, ask);
         return Some(gpu);
     }
+    // Unaligned root CBVs copy live bytes into per-draw scratch or card
+    // constants, so they cannot be skipped by the fast-bind cache.
+    *used_transient = true;
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
     let card = if shadow.owned() {
@@ -4411,6 +4660,26 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
 /// view reads. A root view left unset is undefined.
 fn root_source(resolved: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Option<u64> {
     resolved.or_else(zeros)
+}
+
+/// A fallback root address (or a failed preferred upload allocation) is not
+/// a resolved binding. The same list can obtain scratch or a copy on its
+/// next bind without changing any of the fast-bind key's epochs.
+#[inline]
+fn resolved_for_fast_bind<T>(resolved: Option<T>, eligible: &mut bool) -> Option<T> {
+    *eligible &= resolved.is_some();
+    resolved
+}
+
+/// [`resolved_for_fast_bind`] for the root SRV the title set at `address`.
+/// A null address is the title's own answer: zeros are what it reads, no
+/// later bind finds more, and setting the root again ends the kept bind.
+#[inline]
+fn root_srv_for_fast_bind(address: u64, resolved: Option<u64>, eligible: &mut bool) -> Option<u64> {
+    if crate::shadow::in_null_page(address) {
+        return resolved;
+    }
+    resolved_for_fast_bind(resolved, eligible)
 }
 
 /// Binds host address `gpu` as the root view of `kind` (`Arg::Srv` or
@@ -5143,11 +5412,42 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 impl State {
+    #[inline]
+    fn invalidate_fast_bind(&mut self, compute: bool) {
+        self.fast_bind[usize::from(compute)].invalidate();
+    }
+
+    #[inline]
+    fn invalidate_fast_bind_all(&mut self) {
+        self.fast_bind[0].invalidate();
+        self.fast_bind[1].invalidate();
+    }
+
+    fn fast_bind_key(&self, list: &HostList, pso: usize, root: usize) -> FastBindKey {
+        FastBindKey {
+            read_key: list.read_key(),
+            moved: crate::descriptor::stage::moved(),
+            live: self.live.serial(),
+            host_rests: list.rests(),
+            part: self.part,
+            pso,
+            root,
+            heaps: self.heaps,
+            quad_bits: self.quad_bits,
+            stage_seq: crate::descriptor::stage::seq(),
+            bufobj_opened: crate::bufobj::opened(),
+            ended_count: crate::descriptor::ended_count(),
+            frame: crate::frame::current(),
+            table_fill_gen: self.next_table_fill_gen,
+        }
+    }
+
     fn bind_root_if_changed(&mut self, compute: bool, root: usize, set: impl FnOnce()) {
         if self.host_roots[usize::from(compute)] != root {
             set();
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
+            self.invalidate_fast_bind(compute);
         }
     }
 
@@ -5161,6 +5461,7 @@ impl State {
             self.clear();
         }
         self.pipeline = pipeline as usize;
+        self.invalidate_fast_bind_all();
     }
 
     /// Marks this draw state dirty so the next [`Self::reset`] runs a full
@@ -5251,6 +5552,8 @@ impl State {
             recycled_clean: _,
             const_at_cache,
             const_at_cache_misses: _,
+            next_table_fill_gen: _,
+            fast_bind: _,
         } = self;
 
         let mut bytes = std::mem::size_of::<Self>()
@@ -5409,6 +5712,8 @@ impl State {
             input_index,
             input_copies,
             recycled_clean,
+            next_table_fill_gen,
+            fast_bind,
         } = self;
         crate::descriptor::release_dynamic_batch(dynamic);
         *hud_radar_group = 0;
@@ -5480,6 +5785,9 @@ impl State {
             const_at_cache.reuse();
         }
         *const_at_cache_misses = 0;
+        *next_table_fill_gen = 0;
+        fast_bind[0].invalidate();
+        fast_bind[1].invalidate();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -5497,6 +5805,7 @@ impl State {
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         if len > 0 {
             self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
+            self.invalidate_fast_bind_all();
         }
     }
 
@@ -5510,10 +5819,16 @@ impl State {
     /// the offset of `address` there, its host GPU address and the bytes
     /// of the block from there on. The bytes are filled when the list is
     /// submitted, once per block and host list.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
+    fn upload_view(
+        &mut self,
+        list: &HostList,
+        address: u64,
+        fast_bind_eligible: &mut bool,
+    ) -> Option<(ID3D12Resource, u64, u64, u64)> {
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
-            let (buffer, offset, gpu, to) = self.cursor.view(list, block.len)?;
+            let (buffer, offset, gpu, to) =
+                resolved_for_fast_bind(self.cursor.view(list, block.len), fast_bind_eligible)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
         }
@@ -5546,6 +5861,7 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        self.invalidate_fast_bind_all();
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -5565,6 +5881,7 @@ impl State {
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
         self.quad_mask = Some(mask);
         self.quad_classed = None;
+        self.invalidate_fast_bind(false);
         #[cfg(feature = "diagnostics")]
         {
             quad_count(QuadN::Set, 1);
@@ -5684,6 +6001,7 @@ impl State {
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
         self.heap_tables = Default::default();
+        self.invalidate_fast_bind_all();
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -5722,6 +6040,10 @@ impl State {
     /// (`crate::tablefill::noted`, on the thread that filled it: a list
     /// written down is translated on another, `crate::list::thin`).
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
+        self.invalidate_fast_bind(compute);
+        if noted.is_some() {
+            self.next_table_fill_gen = self.next_table_fill_gen.wrapping_add(1);
+        }
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
@@ -5739,10 +6061,12 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        self.invalidate_fast_bind(compute);
         set(self.roots(compute), slot, Root::View(address, size));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        self.invalidate_fast_bind(compute);
         let roots = self.roots(compute);
         let s = slot as usize;
         if roots.len() <= s {
@@ -6065,6 +6389,7 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.invalidate_fast_bind(true);
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -6104,6 +6429,7 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
+        self.invalidate_fast_bind_all();
         self.host_rests = list.rests();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -6588,6 +6914,7 @@ impl State {
         if self.host_rests == rests {
             return;
         }
+        self.invalidate_fast_bind_all();
         self.host_rests = rests;
         self.host_pipeline = 0;
         // Only a rest that draws sets its root signature (`mesh_rest::record`, Arc VI `0801749`).
@@ -6629,6 +6956,26 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
+        let fast_bind_on = crate::host::fast_bind_dirty();
+        let bind_idx = usize::from(compute);
+        let pso_raw = p.pso.as_raw() as usize;
+        let root_raw = p.root.as_raw() as usize;
+        // The counts a kept bind rests on, read before anything they stand
+        // for is read: a count that moves during this bind is found moved at
+        // the end, and the bind is not kept.
+        let fast_bind_before = fast_bind_on.then(|| self.fast_bind_key(list, pso_raw, root_raw));
+        if let Some(candidate) = &fast_bind_before {
+            let miss = self.fast_bind_miss(list, p, compute, candidate);
+            fast_bind_count(miss);
+            if miss.is_none() {
+                return true;
+            }
+            // Invalidate before entering the slow path so any early `return false`
+            // cannot leave a stale snapshot alive for the next bind call.
+            self.invalidate_fast_bind(compute);
+        }
+        let mut fast_bind_eligible = fast_bind_on;
+        let mut fast_bind_persistent: smallvec::SmallVec<[(u32, u64); 8]> = smallvec::SmallVec::new();
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
@@ -6638,6 +6985,8 @@ impl State {
             | "d240837d597ce9d1" | "f7fecc64e2b98ed5" | "0c0380d9ec648626" | "54bcc8478432ba15"
         )) {
             crate::resource::note_hair_tables(|| self.hair_tables());
+            // (Read from the table's live records at every bind.)
+            fast_bind_eligible = false;
         }
         // On an Intel card under Windows (`crate::mesh_rest`), never leave a mesh
         // pipeline bound when switching heaps or leaving mesh for a non-mesh
@@ -6711,6 +7060,9 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
+            if fast_bind_eligible && !fast_bind_stage_eligible(stage) {
+                fast_bind_eligible = false;
+            }
             list.note_stage_bindings(stage, t);
             let strides = if plan.uses_heap_buffers {
                 let single = plan.heap_buffer.and_then(|usage| {
@@ -6783,6 +7135,24 @@ impl State {
                      no free slot)"
                 );
                 return false;
+            }
+            if fast_bind_eligible && plan.lists {
+                // A list of the stage's own (twins, views of bytes named by
+                // their place, entries past the table's end) is made with
+                // work at every bind: left out. (`made` is empty for a stage
+                // that reads no view table here: its one null word.)
+                if !made.is_empty() && self.scratch.starts.iter().any(|placed| matches!(placed.source, Source::Own(_))) {
+                    fast_bind_eligible = false;
+                }
+                // A persistent table's count as its list stands under it:
+                // read by `stand` before the records, under the read guard.
+                for placed in &self.scratch.starts {
+                    if let Source::Table(At::Persistent(i)) = placed.source
+                        && !fast_bind_persistent.iter().any(|&(idx, _)| idx == i)
+                    {
+                        fast_bind_persistent.push((i, self.built_ref(compute, At::Persistent(i)).writes));
+                    }
+                }
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -6946,7 +7316,8 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
-                        let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                        let gpu = self.root_srv(list, address, size, plan.biased(slot), &mut fast_bind_eligible);
+                        let gpu = root_srv_for_fast_bind(address, gpu, &mut fast_bind_eligible);
                         if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                             return false;
                         }
@@ -6957,10 +7328,24 @@ impl State {
                     // A constant buffer view inside a block the list handed
                     // out: the block's bytes (on 256 bytes of it only).
                     let block = self
-                        .upload_view(list, address)
+                        .upload_view(list, address, &mut fast_bind_eligible)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let gpu = block.or_else(|| root_view(list, &mut self.cursor, &mut self.memo, address, size));
+                    let mut used_transient = false;
+                    let gpu = block.or_else(|| {
+                        root_view_tracked(
+                            list,
+                            &mut self.cursor,
+                            &mut self.memo,
+                            address,
+                            size,
+                            &mut used_transient,
+                        )
+                    });
+                    if used_transient {
+                        fast_bind_eligible = false;
+                    }
+                    let gpu = resolved_for_fast_bind(gpu, &mut fast_bind_eligible);
                     if gpu.is_none() {
                         // No host copy of the address, or no scratch memory for its bytes.
                         once!(
@@ -7025,6 +7410,140 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
+        }
+        if let Some(before) = fast_bind_before {
+            // Kept under the counts read before the bind's reads, and only
+            // if none moved meanwhile (this bind's own first use of a
+            // texture, a view made, another thread's change): what was read
+            // is then what those counts stand for.
+            if fast_bind_eligible && self.fast_bind_key(list, pso_raw, root_raw) == before {
+                self.fast_bind[bind_idx].record(before, fast_bind_persistent);
+            } else {
+                self.fast_bind[bind_idx].invalidate();
+                self.fast_bind[bind_idx].left_out = !fast_bind_eligible;
+            }
+        }
+        true
+    }
+
+    /// Whether the shortcut may answer this bind (none), or why not: the
+    /// state as the last full bind of the stage kind left it, the host list
+    /// with the arguments that bind sent, every count it rests on unmoved
+    /// (`candidate`, read just now), and every table's list idle
+    /// ([`State::fast_bind_lists_idle`]).
+    fn fast_bind_miss(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+        candidate: &FastBindKey,
+    ) -> Option<FastBindMiss> {
+        let i = usize::from(compute);
+        let slot = &self.fast_bind[i];
+        if slot.dirty || slot.key.is_none() {
+            return Some(if slot.left_out { FastBindMiss::LeftOut } else { FastBindMiss::Set });
+        }
+        if self.host_pipeline != candidate.pso || self.host_roots[i] != candidate.root || self.host_heaps != self.heaps {
+            return Some(FastBindMiss::Host);
+        }
+        if !slot.matches(candidate, crate::tablefill::writes) {
+            return Some(FastBindMiss::Counts);
+        }
+        if !self.fast_bind_lists_idle(list, p, compute) {
+            return Some(FastBindMiss::Lists);
+        }
+        None
+    }
+
+    /// Whether a full bind of `p` would find every view table's list
+    /// standing with nothing to do, asked of the lists themselves as
+    /// [`State::stand`] asks it (so nothing here is a second record of what
+    /// `stand` knows): the counts are taken as [`State::stage_lists`] takes
+    /// them, before any list is looked at; a persistent table is looked at
+    /// under its read guard (`crate::list::table_reading`: a table the title
+    /// rewrites now is not idle, and the full bind gives the draw up as
+    /// before), with the count its list was built under; and no entry the
+    /// stage reads owes its work ([`Built::idle_for`]: an entry `readable`
+    /// has no steady answer for, as unordered access to a texture or a
+    /// declared buffer write, owes it at every bind). A sampler table's
+    /// entries are mirrored as the full bind mirrors them. Only for stages
+    /// [`fast_bind_stage_eligible`] passes.
+    fn fast_bind_lists_idle(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if !p.stages.iter().any(|stage| stage.plan.lists) {
+            return true;
+        }
+        let heap = match self.heaps[0] {
+            0 => return false,
+            h => crate::descriptor::heap(h as This),
+        };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let live = self.live.serial();
+        if live == 0 {
+            return false;
+        }
+        self.seen.begin(list, live);
+        let now = {
+            let moved = crate::descriptor::stage::moved();
+            self.seen.refreshes_now(list);
+            self.seen.textures_now(list);
+            self.seen.objects_now();
+            Counts {
+                moved,
+                buffers: self.seen.buffers_emptied,
+                textures: self.seen.textures_emptied,
+                placed: self.seen.placed_emptied,
+                objects: self.seen.objects_emptied,
+            }
+        };
+        for stage in &p.stages {
+            let plan = &stage.plan;
+            if !plan.lists {
+                continue;
+            }
+            let stores = stage.translated().stores;
+            for table_plan in &plan.tables {
+                let slot = table_plan.slot;
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                    continue;
+                };
+                if heap.index(table).is_none() {
+                    // A sampler table: its entries' host slots from the
+                    // title's records, as at a full bind. (A table of views
+                    // outside the view heap is made readable there.)
+                    if !self.heap_of(table).is_some_and(|h| h.samplers()) {
+                        return false;
+                    }
+                    for u in &table_plan.used {
+                        if !self.past_host(u, compute) {
+                            self.table_entry(list, u, compute);
+                        }
+                    }
+                    continue;
+                }
+                let described = self.table_slots[usize::from(compute)]
+                    .get(usize::from(slot))
+                    .filter(|s| s.table == table)
+                    .map_or(Described::None, |s| s.described);
+                let (built, _reading, writes) = match described {
+                    Described::None => return false,
+                    Described::Transient(_) => {
+                        (Some(&*self.table_slots[usize::from(compute)][usize::from(slot)].built), None, 0)
+                    }
+                    Described::Persistent(i) => {
+                        let Ok(reading) = crate::list::table_reading(i) else {
+                            return false;
+                        };
+                        (self.persistent.get(&i).map(|built| &**built), reading, crate::tablefill::writes(i))
+                    }
+                };
+                let Some(built) = built else {
+                    return false;
+                };
+                let stands = built.stands_at(stores, self.part, list.id(), live, heap_key, writes);
+                if !built.idle_for(stands, now, &table_plan.named_bits, &table_plan.halves) {
+                    return false;
+                }
+            }
         }
         true
     }
@@ -7132,7 +7651,14 @@ impl State {
     /// streams of a cutscene frame reach further, and what lay past the
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
-    fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Option<u64> {
+    fn root_srv(
+        &mut self,
+        list: &HostList,
+        address: u64,
+        size: u64,
+        biased: bool,
+        fast_bind_eligible: &mut bool,
+    ) -> Option<u64> {
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -7144,7 +7670,7 @@ impl State {
             return None;
         }
         let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((_, offset, gpu, _)) = self.upload_view(list, address) else {
+            let Some((_, offset, gpu, _)) = self.upload_view(list, address, fast_bind_eligible) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
@@ -7842,6 +8368,7 @@ impl State {
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
                 self.sent.forget(true, param);
+                self.invalidate_fast_bind(true);
             }
             // (As an indirect one where `LARP_DISPATCH_OVERLAP` asks, on an Intel card.)
             _ => crate::overlap::dispatch(list, &mut self.cursor, [x, y, z]),
@@ -10829,6 +11356,7 @@ impl State {
             if let Some((base, plan, signature)) = &parts {
                 crate::indirect::execute_split(list, signature, (&bounded, at), *base, *plan);
                 self.sent.forget(true, base.0);
+                self.invalidate_fast_bind(true);
             } else {
                 list.list.ExecuteIndirect(
                     &signature,
@@ -15564,5 +16092,407 @@ mod dense_user_data_tests {
         assert_eq!(next_slot, 2);
         drop(guard);
         assert!(crate::bufobj::at(start).is_none());
+    }
+
+    #[test]
+    fn fast_bind_slot_reuses_unchanged_state_and_invalidates_on_mutations() {
+        use super::{HostList, State, This};
+        let mut state = State::default();
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let (other_list, _other_log) = crate::host::pix_test_support::mock_host_list();
+        let pso = 0x1000usize;
+        let root = 0x2000usize;
+
+        let seed = |state: &mut State, list: &HostList, compute: bool, persistent: &[(u32, u64)]| {
+            state.host_pipeline = pso;
+            state.host_roots[usize::from(compute)] = root;
+            state.host_heaps = state.heaps;
+            let key = state.fast_bind_key(list, pso, root);
+            let mut p = smallvec::SmallVec::new();
+            p.extend_from_slice(persistent);
+            state.fast_bind[usize::from(compute)].record(key, p);
+        };
+        let is_hit = |state: &State, list: &HostList, compute: bool, writes_fn: &dyn Fn(u32) -> u64| {
+            let idx = usize::from(compute);
+            let candidate = state.fast_bind_key(list, pso, root);
+            state.host_pipeline == pso
+                && state.host_roots[idx] == root
+                && state.host_heaps == state.heaps
+                && state.fast_bind[idx].matches(&candidate, writes_fn)
+        };
+
+        // 1. Clean reuse when state is unchanged.
+        seed(&mut state, &list, false, &[(7, 42)]);
+        assert!(is_hit(&state, &list, false, &|i| if i == 7 { 42 } else { 0 }));
+
+        // 2. Persistent table write count change invalidates immediately.
+        assert!(!is_hit(&state, &list, false, &|i| if i == 7 { 43 } else { 0 }));
+
+        // 3. Root constant mutation invalidates graphics only (compute stays clean).
+        seed(&mut state, &list, false, &[]);
+        seed(&mut state, &list, true, &[]);
+        state.set_constants(false, 0, &[1, 2, 3], 0);
+        assert!(!is_hit(&state, &list, false, &|_| 0));
+        assert!(is_hit(&state, &list, true, &|_| 0));
+
+        // 4. Root table / SlotTable transient fill mutation invalidates.
+        seed(&mut state, &list, false, &[]);
+        state.set_table_noted(false, 1, 0xDEAD_0000, Some(0x1234));
+        assert!(!is_hit(&state, &list, false, &|_| 0));
+
+        // 5. Root view mutation invalidates.
+        seed(&mut state, &list, true, &[]);
+        state.set_view(true, 2, 0xBEEF_0000, 256);
+        assert!(!is_hit(&state, &list, true, &|_| 0));
+
+        // 6. Pipeline change invalidates both stages.
+        seed(&mut state, &list, false, &[]);
+        seed(&mut state, &list, true, &[]);
+        state.set_pipeline(0x3000 as This);
+        assert!(!is_hit(&state, &list, false, &|_| 0));
+        assert!(!is_hit(&state, &list, true, &|_| 0));
+
+        // 7. Descriptor heap change invalidates both stages.
+        seed(&mut state, &list, false, &[]);
+        seed(&mut state, &list, true, &[]);
+        state.set_heaps(&[]);
+        assert!(!is_hit(&state, &list, false, &|_| 0));
+        assert!(!is_hit(&state, &list, true, &|_| 0));
+
+        // 8. pass_state_left -> set_again invalidates.
+        seed(&mut state, &list, false, &[]);
+        list.internal_pass_bound();
+        assert!(list.pass_state_left());
+        state.set_again(&list);
+        assert!(!is_hit(&state, &list, false, &|_| 0));
+
+        // 9. guest_boundary() bumps list refresh_epoch and invalidates without touching State.
+        seed(&mut state, &list, false, &[]);
+        assert!(is_hit(&state, &list, false, &|_| 0));
+        list.guest_boundary();
+        assert!(!is_hit(&state, &list, false, &|_| 0));
+
+        // 10. Switching to another HostList (different list_id) invalidates.
+        seed(&mut state, &list, false, &[]);
+        assert!(!is_hit(&state, &other_list, false, &|_| 0));
+
+        // 11. tables_done() and clear() invalidate.
+        seed(&mut state, &list, false, &[]);
+        state.tables_done();
+        assert!(!is_hit(&state, &list, false, &|_| 0));
+
+        seed(&mut state, &list, false, &[]);
+        state.clear();
+        assert!(!is_hit(&state, &list, false, &|_| 0));
+
+        // 12. SlotTable fill_gen bump alone (even if dirty were false) invalidates via key.
+        seed(&mut state, &list, false, &[]);
+        state.next_table_fill_gen += 1;
+        assert!(!is_hit(&state, &list, false, &|_| 0));
+    }
+}
+
+/// What a full bind does besides setting arguments, and the bind shortcut
+/// (`LARP_FAST_BIND_DIRTY`) must not skip: each of these is an event after
+/// which `State::bind` on main works again for the same bindings.
+#[cfg(test)]
+mod fast_bind_gap_tests {
+    use super::{HostList, State};
+
+    const PSO: usize = 0x1000;
+    const ROOT: usize = 0x2000;
+
+    /// As a completed eligible bind leaves the slot.
+    fn seed(state: &mut State, list: &HostList, compute: bool) {
+        state.host_pipeline = PSO;
+        state.host_roots[usize::from(compute)] = ROOT;
+        state.host_heaps = state.heaps;
+        let key = state.fast_bind_key(list, PSO, ROOT);
+        state.fast_bind[usize::from(compute)].record(key, smallvec::SmallVec::new());
+    }
+
+    /// The condition `State::bind` returns early on.
+    fn is_hit(state: &State, list: &HostList, compute: bool) -> bool {
+        let idx = usize::from(compute);
+        let candidate = state.fast_bind_key(list, PSO, ROOT);
+        state.host_pipeline == PSO
+            && state.host_roots[idx] == ROOT
+            && state.host_heaps == state.heaps
+            && state.fast_bind[idx].matches(&candidate, |_| 0)
+    }
+
+    /// A texture of the list goes from a read to a write (a copy into it, a
+    /// clear, a target, unordered access) between two binds of the same
+    /// bindings: `Seen::textures_now` empties the texture bits, `State::stand`
+    /// owes every texture entry again and the full bind notes the read again
+    /// (`HostList::uses`). The shortcut must not answer for that bind.
+    #[test]
+    fn a_texture_written_in_the_list_ends_the_shortcut() {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let texture = crate::resource::copyback_tests::mock_resting_texture(0x8C0, 0x4);
+        let mut state = State::default();
+        for compute in [false, true] {
+            // The bind's read of the texture, then the bind is recorded.
+            list.uses(std::ptr::null(), &texture, list.shader_read_state());
+            seed(&mut state, &list, compute);
+            assert!(is_hit(&state, &list, compute));
+            let writes = list.texture_writes();
+            assert!(list.uses(std::ptr::null(), &texture, UNORDERED_ACCESS));
+            assert_ne!(list.texture_writes(), writes, "the write after a read is counted");
+            assert!(
+                !is_hit(&state, &list, compute),
+                "a texture of the list was written since the bind: main makes its textures readable again"
+            );
+        }
+    }
+
+    /// A buffer or global barrier, or a shader's declared buffer write, ends
+    /// the list's repeated reads (`HostList::read_key`): `Seen::textures_now`
+    /// drops the placed views marked ready and the full bind resolves them
+    /// again. The shortcut must not answer for that bind.
+    #[test]
+    fn a_barrier_or_declared_write_ends_the_shortcut() {
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = State::default();
+        for compute in [false, true] {
+            seed(&mut state, &list, compute);
+            assert!(is_hit(&state, &list, compute));
+            let key = list.read_key();
+            list.noted_barrier();
+            assert_ne!(list.read_key(), key);
+            assert!(!is_hit(&state, &list, compute), "the list's repeated reads ended since the bind");
+
+            seed(&mut state, &list, compute);
+            let key = list.read_key();
+            list.invalidate_reads();
+            assert_ne!(list.read_key(), key);
+            assert!(!is_hit(&state, &list, compute), "a shader write was declared since the bind");
+        }
+    }
+
+    /// A staged slot that may have moved (`stage::moved`, another count than
+    /// `stage::seq`): `State::stand` takes every entry of a standing list
+    /// again. The shortcut must not answer for that bind.
+    #[test]
+    fn a_staged_slot_moved_ends_the_shortcut() {
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = State::default();
+        for compute in [false, true] {
+            seed(&mut state, &list, compute);
+            assert!(is_hit(&state, &list, compute));
+            let (moved, seq) = (crate::descriptor::stage::moved(), crate::descriptor::stage::seq());
+            crate::descriptor::stage::moved_for_test();
+            assert_ne!(crate::descriptor::stage::moved(), moved);
+            // (Other tests may tell changes meanwhile; then the key moved for that reason.)
+            if crate::descriptor::stage::seq() == seq {
+                assert!(!is_hit(&state, &list, compute), "a staged slot may have moved since the bind");
+            }
+        }
+    }
+
+    /// A root UAV of the title's: every full bind asks its refresh and, for
+    /// a program that stores, declares the shader's write for the copy back
+    /// (`State::root_uav`, `Shadow::gpu_writes`: not deduplicated in the
+    /// list). A stage with one cannot be answered by the shortcut.
+    #[test]
+    fn a_stage_with_a_title_root_uav_is_left_out() {
+        for stores in [false, true] {
+            let stage =
+                crate::pipeline::test_stage_with_root_uavs("00000000000fb1d0", vec![(3, 1)], stores);
+            assert!(
+                !super::fast_bind_stage_eligible(&stage),
+                "a title root UAV (stores: {stores}) is bound with work at every bind"
+            );
+        }
+        // Without one the same stage has nothing a bind works for.
+        let plain = crate::pipeline::test_stage_with_root_uavs("00000000000fb1d1", Vec::new(), false);
+        assert!(super::fast_bind_stage_eligible(&plain));
+    }
+}
+
+/// The shortcut asks the lists what `State::stand` would ask them, and a
+/// whole bind on mock lists: answered while nothing moved, full again after.
+#[cfg(test)]
+mod fast_bind_idle_tests {
+    use super::{Built, Counts, FastBindMiss, OWED, State, This};
+
+    fn standing(now: Counts) -> Built {
+        let mut built = Built { made: true, part: 4, list: 9, live: 2, heap: 0x7000, writes: 11, counts: now, ..Default::default() };
+        built.words = vec![0; 70];
+        // Slot 65 owes its work (as unordered access to a texture does at
+        // every bind: `readable` has no steady answer for it), slot 2 does not.
+        built.entries = vec![65 | OWED, 2];
+        built.owe();
+        assert_eq!(built.owed, 1);
+        built
+    }
+
+    #[test]
+    fn a_list_is_idle_only_as_stand_would_find_it() {
+        let now = Counts { moved: 3, buffers: 1, textures: 5, placed: 1, objects: 1 };
+        let built = standing(now);
+        let stands = built.stands_at(false, 4, 9, 2, 0x7000, 11);
+        assert!(stands);
+        // The stage reads slot 2 alone: nothing owed by what it reads.
+        assert!(built.idle_for(stands, now, &[1 << 2], &[]));
+        // It names the owed slot, or picks it: the full bind works for it.
+        assert!(!built.idle_for(stands, now, &[1 << 2, 1 << 1], &[]));
+        assert!(!built.idle_for(stands, now, &[1 << 2], &[65]));
+        // A count moved since the list was walked: a texture written, a
+        // placed view expired, a staged slot moved, a buffer object opened.
+        for moved in [
+            Counts { textures: 6, ..now },
+            Counts { placed: 2, ..now },
+            Counts { moved: 4, ..now },
+            Counts { buffers: 2, ..now },
+            Counts { objects: 2, ..now },
+        ] {
+            assert!(!built.idle_for(stands, moved, &[1 << 2], &[]));
+        }
+        // Not where `stand` is asked for it: the persistent table was written
+        // (the count read under the guard), another part, list, serial or heap,
+        // a stage that stores after one that did not.
+        assert!(!built.stands_at(false, 4, 9, 2, 0x7000, 12));
+        assert!(!built.stands_at(false, 5, 9, 2, 0x7000, 11));
+        assert!(!built.stands_at(false, 4, 8, 2, 0x7000, 11));
+        assert!(!built.stands_at(false, 4, 9, 3, 0x7000, 11));
+        assert!(!built.stands_at(false, 4, 9, 2, 0x7008, 11));
+        assert!(!built.stands_at(true, 4, 9, 2, 0x7000, 11));
+        assert!(!built.idle_for(false, now, &[1 << 2], &[]));
+        // With no entry owed there is nothing to ask of the stage's reads.
+        let mut none = standing(now);
+        none.entries = vec![65, 2];
+        none.owe();
+        assert!(none.idle_for(stands, now, &[1 << 2, 1 << 1], &[65]));
+    }
+
+    /// A root SRV at a null address reads zeros as the title asked and its
+    /// bind can be kept, as a root CBV's there; one at memory with no host
+    /// copy is tried again at the next bind.
+    #[test]
+    fn a_null_root_srv_can_keep_a_bind_and_an_unresolved_one_cannot() {
+        use super::root_srv_for_fast_bind;
+        let mut eligible = true;
+        assert_eq!(root_srv_for_fast_bind(0, None, &mut eligible), None);
+        assert_eq!(root_srv_for_fast_bind(0xFFF0, None, &mut eligible), None);
+        assert!(eligible, "a null address is an answer");
+        assert_eq!(root_srv_for_fast_bind(0x4000_0000, Some(0x2000), &mut eligible), Some(0x2000));
+        assert!(eligible);
+        assert_eq!(root_srv_for_fast_bind(0x4000_0000, None, &mut eligible), None);
+        assert!(!eligible, "zeros for memory that has an address are no answer");
+        // What another root already ended stays ended.
+        assert_eq!(root_srv_for_fast_bind(0, None, &mut eligible), None);
+        assert!(!eligible);
+    }
+
+    /// A resolved address may be kept; the zero fallback or a failed
+    /// preferred upload must not hide a successful retry on the same key.
+    #[test]
+    fn unresolved_root_or_failed_upload_cannot_keep_a_bind() {
+        use super::{FastBindKey, FastBindSlot, resolved_for_fast_bind, root_source};
+        const ZERO: u64 = 0x1000;
+        const REAL: u64 = 0x2000;
+        let key = FastBindKey::default();
+        for (upload_failed, fallback_resolves) in [(false, false), (true, false), (true, true)] {
+            let mut slot = FastBindSlot::default();
+            let mut eligible = true;
+            // A preferred upload allocation failed. An ordinary CBV
+            // lookup may succeed after it; a root SRV can read zeros.
+            if upload_failed {
+                let failed = resolved_for_fast_bind(None::<u64>, &mut eligible);
+                assert_eq!(failed, None);
+            }
+            let resolved = resolved_for_fast_bind(fallback_resolves.then_some(REAL), &mut eligible);
+            assert_eq!(root_source(resolved, || Some(ZERO)), Some(if fallback_resolves { REAL } else { ZERO }));
+            if eligible {
+                slot.record(key.clone(), smallvec::SmallVec::new());
+            }
+            assert!(!slot.matches(&key, |_| 0), "the next identical bind must retry");
+
+            let mut eligible = true;
+            let resolved = resolved_for_fast_bind(Some(REAL), &mut eligible);
+            assert_eq!(root_source(resolved, || Some(ZERO)), Some(REAL));
+            assert!(eligible);
+            slot.record(key.clone(), smallvec::SmallVec::new());
+            assert!(slot.matches(&key, |_| 0), "a resolved binding can stand");
+        }
+        let mut off = false;
+        assert_eq!(resolved_for_fast_bind(Some(REAL), &mut off), Some(REAL));
+        assert!(!off);
+    }
+
+    /// A compute pipeline that reads one root constant, bound on a mock list.
+    fn bound(
+        hash: &str,
+    ) -> (Box<crate::pipeline::Pipeline>, crate::host::HostList, crate::host::pix_test_support::MockListLog, State) {
+        let pipeline = crate::pipeline::test_ready_pipeline(true, hash, 1);
+        let (list, log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = State::default();
+        state.set_pipeline(std::ptr::from_ref(&*pipeline) as This);
+        state.set_constants(true, 0, &[7], 0);
+        (pipeline, list, log, state)
+    }
+
+    fn miss(state: &mut State, list: &crate::host::HostList, p: &crate::pipeline::host::HostPipeline) -> Option<FastBindMiss> {
+        use windows::core::Interface;
+        let key = state.fast_bind_key(list, p.pso.as_raw() as usize, p.root.as_raw() as usize);
+        state.fast_bind_miss(list, p, true, &key)
+    }
+
+    #[test]
+    fn a_bind_is_answered_until_the_title_sets_something_or_a_count_moves() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_bind_is_answered_until_the_title_sets_something_or_a_count_moves",
+            &[("LARP_FAST_BIND_DIRTY", "1")],
+            || {
+                const UNORDERED_ACCESS: u32 = 0x8;
+                let (pipeline, list, _log, mut state) = bound("00000000000fb1d2");
+                let p = crate::pipeline::host_pipeline(std::ptr::from_ref(&*pipeline) as This).expect("a ready pipeline");
+                let texture = crate::resource::copyback_tests::mock_resting_texture(0x8C0, 0x4);
+                list.uses(std::ptr::null(), &texture, list.shader_read_state());
+                // Nothing kept before the first bind.
+                assert_eq!(miss(&mut state, &list, p), Some(FastBindMiss::Set));
+                assert!(state.bind(&list, p, true));
+                assert_eq!(miss(&mut state, &list, p), None);
+                assert!(state.bind(&list, p, true));
+                assert_eq!(miss(&mut state, &list, p), None);
+                // A texture of the list written: the next bind is a full one, and is kept again.
+                assert!(list.uses(std::ptr::null(), &texture, UNORDERED_ACCESS));
+                assert_eq!(miss(&mut state, &list, p), Some(FastBindMiss::Counts));
+                assert!(state.bind(&list, p, true));
+                assert_eq!(miss(&mut state, &list, p), None);
+                // The list's root arguments lost to a pass of the layer's.
+                state.host_compute_lost();
+                assert_eq!(miss(&mut state, &list, p), Some(FastBindMiss::Set));
+                assert!(state.bind(&list, p, true));
+                assert_eq!(miss(&mut state, &list, p), None);
+                // The title sets a constant.
+                state.set_constants(true, 0, &[8], 0);
+                assert_eq!(miss(&mut state, &list, p), Some(FastBindMiss::Set));
+                assert!(state.bind(&list, p, true));
+                assert_eq!(miss(&mut state, &list, p), None);
+                // Another host list.
+                let (other, _other_log) = crate::host::pix_test_support::mock_host_list();
+                assert_eq!(miss(&mut state, &other, p), Some(FastBindMiss::Counts));
+            },
+        );
+    }
+
+    #[test]
+    fn switched_off_no_bind_is_kept() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "switched_off_no_bind_is_kept",
+            &[("LARP_FAST_BIND_DIRTY", "0")],
+            || {
+                let (pipeline, list, _log, mut state) = bound("00000000000fb1d3");
+                let p = crate::pipeline::host_pipeline(std::ptr::from_ref(&*pipeline) as This).expect("a ready pipeline");
+                assert!(state.bind(&list, p, true));
+                assert!(state.bind(&list, p, true));
+                assert!(state.fast_bind[1].key.is_none() && state.fast_bind[0].key.is_none());
+            },
+        );
     }
 }
