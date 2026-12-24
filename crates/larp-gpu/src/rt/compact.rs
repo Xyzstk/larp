@@ -371,9 +371,8 @@ fn name_copies(ran: Vec<Copying<Lease, Slot>>, most: u64) {
             (n, from, to) = (n + 1, from + s.size, to + c.to.len);
             (s.gpu, s.size) = (c.to.gpu, c.to.len);
             old.push((std::mem::replace(&mut s.resource, resource), s.lease.replace(c.to.clone())));
-        }
-        if n > 0 {
-            BOTTOMS.fetch_add(1, Ordering::Relaxed);
+            // Its page of the table is made again, or it keeps the full one's address and range.
+            bottom_changed(c.of.name);
         }
     }
     drop(old);
@@ -573,6 +572,81 @@ mod tests {
         let_go.clear();
         assert!(work.ran(&mut let_go).is_empty());
         assert_eq!(let_go, [Arc::new(400)]);
+    }
+
+    /// The table made after the map names a copy has the copy's address and holds its range, and the
+    /// full one's range goes with the table made before. In a process of its own: the map, the slabs
+    /// and the table are the process's.
+    #[test]
+    fn the_next_table_names_and_holds_the_copy() {
+        use crate::host::pix_test_support::mock_resource;
+
+        crate::host::alone_in_process::alone(module_path!(), "the_next_table_names_and_holds_the_copy", &[], || {
+            const SLAB_GPU: u64 = 1 << 40;
+            const NAME: u64 = 5 * LIVE_PAGE + 256;
+            const OTHER: u64 = 9 * LIVE_PAGE;
+            // `used` counts one range more than is taken, so the slab is never let go.
+            slabs().by_id.insert(
+                0,
+                Slab { resource: mock_resource(), gpu: SLAB_GPU, len: SLAB, free: Runs::new(SLAB), used: 256 },
+            );
+            let range = |len| {
+                let (lease, resource) = Lease::take(len).expect("the slab has room");
+                (Arc::new(lease), resource)
+            };
+            let structure = |(lease, resource): &(Arc<Lease>, ID3D12Resource)| Structure {
+                resource: resource.clone(),
+                gpu: lease.gpu,
+                size: lease.len,
+                lease: Some(lease.clone()),
+                span: None,
+                top: false,
+                updatable: false,
+                build_flags: 0,
+                geom_sig: 0,
+                holds: None,
+                range: None,
+                ranges: None,
+                compactable: false,
+                compacted: None,
+                updated: None,
+                indices: None,
+            };
+            let (full, other) = (range(4096), range(4096));
+            {
+                let mut m = map();
+                let m = m.get_or_insert_with(BTreeMap::new);
+                put(m, NAME, structure(&full));
+                put(m, OTHER, structure(&other));
+            }
+            let before = live();
+            assert_eq!(before.table, [NAME, full.0.gpu, OTHER, other.0.gpu]);
+
+            let words = Box::leak(Box::new([1024u64; 2]));
+            let post = Arc::new(PostBuild { resource: mock_resource(), data: words.as_mut_ptr().cast() });
+            let (to, _) = range(1024);
+            let copy = Copying {
+                of: Built {
+                    name: NAME,
+                    range: Arc::downgrade(&full.0),
+                    list: Weak::new(),
+                    size: Slot(post.clone(), 0),
+                },
+                bytes: 4096,
+                to: to.clone(),
+                list: Weak::new(),
+                ran: Slot(post, 1),
+            };
+            name_copies(vec![copy], 0);
+
+            let after = live();
+            assert_eq!(after.table, [NAME, to.gpu, OTHER, other.0.gpu]);
+            let full_one = Arc::downgrade(&full.0);
+            drop(full);
+            assert!(full_one.strong_count() > 0, "the table made before holds it");
+            drop(before);
+            assert_eq!(full_one.strong_count(), 0, "nothing names the full one any more");
+        });
     }
 
     #[test]
