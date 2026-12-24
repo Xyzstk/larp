@@ -582,6 +582,7 @@ fn land_ready(host: &Host) -> usize {
 
 #[test]
 fn run_own_retires_during_and_after_execution_without_another_submit() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(10, 10);
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
@@ -641,6 +642,7 @@ fn compute_flight(host: &Host) {
 
 #[test]
 fn earlier_and_later_compute_cannot_bury_a_pending_graphics_flight() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(30, 30);
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
@@ -667,6 +669,7 @@ fn earlier_and_later_compute_cannot_bury_a_pending_graphics_flight() {
 
 #[test]
 fn run_own_registers_before_waiting_for_submission_order() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(40, 40);
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
@@ -699,6 +702,7 @@ fn run_own_registers_before_waiting_for_submission_order() {
 
 #[test]
 fn run_own_respects_idle_gate_and_an_aborting_guard() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(20, 20);
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
@@ -733,6 +737,7 @@ fn run_own_respects_idle_gate_and_an_aborting_guard() {
 
 #[test]
 fn run_own_cast_failure_and_synchronous_timing_leave_no_flight() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(55, 55);
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
@@ -749,6 +754,7 @@ fn run_own_cast_failure_and_synchronous_timing_leave_no_flight() {
 
 #[test]
 fn synchronous_frame_generation_waits_for_pending_early_heap_copies() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(55, 55);
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
@@ -766,6 +772,7 @@ fn synchronous_frame_generation_waits_for_pending_early_heap_copies() {
 
 #[test]
 fn early_feed_skips_while_a_submitter_is_registered() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(55, 55);
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
@@ -784,6 +791,7 @@ fn early_feed_skips_while_a_submitter_is_registered() {
 
 #[test]
 fn reflex_synchronous_generation_only_ends_on_a_display_signal() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(55, 55);
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
@@ -806,6 +814,7 @@ fn reflex_synchronous_generation_only_ends_on_a_display_signal() {
 
 #[test]
 fn reflex_send_frame_marks_start_before_execution_for_prep_and_display_not_pacer() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(55, 55);
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
@@ -842,6 +851,7 @@ fn reflex_send_frame_marks_start_before_execution_for_prep_and_display_not_pacer
 
 #[test]
 fn reflex_two_submitters_serialize_start_marker_before_either_execute_and_end_after_display() {
+    alone_in_process::module_alone!();
     use std::sync::Condvar;
     use std::time::Duration;
 
@@ -1014,6 +1024,7 @@ fn reflex_two_submitters_serialize_start_marker_before_either_execute_and_end_af
 
 #[test]
 fn reflex_submit_start_waits_for_held_graphics_turn() {
+    alone_in_process::module_alone!();
     for ahead in [false, true] {
         let _state = StateGuard::enter(56, 56);
         let _line = LineGuard::enter();
@@ -1170,6 +1181,7 @@ fn run_own_caller_signal_failure_stops_before_allocator_reuse() {
 
 #[test]
 fn run_own_retries_host_mark_when_caller_fence_is_pending() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(80, 80);
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
@@ -1186,6 +1198,7 @@ fn run_own_retries_host_mark_when_caller_fence_is_pending() {
 
 #[test]
 fn late_compute_waits_for_fg_flight_while_execute_is_paused() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(20, 20);
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
@@ -1268,6 +1281,7 @@ fn dropping_foreign_mock_host_leaves_active_ahead_worker_running() {
 
 #[test]
 fn line_guard_holds_shared_line_test_lock_and_clears_line_on_drop() {
+    alone_in_process::module_alone!();
     let _state = StateGuard::enter(90, 90);
     {
         let _line = LineGuard::enter();

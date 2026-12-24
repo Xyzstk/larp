@@ -9407,6 +9407,7 @@ mod plane_pass_slot_pool_tests {
 
     #[test]
     fn exhausts_all_256_primary_slots_across_in_flight_lists_then_overflows_with_zero_skips() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(10, 10);
         let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
         assert_eq!(pool.available(), PLANE_VIEWS as usize);
@@ -9566,6 +9567,7 @@ mod plane_pass_slot_pool_tests {
 
     #[test]
     fn reclaims_primary_and_overflow_only_after_fence_completion_and_never_while_held() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(20, 20);
         let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
 
@@ -9620,6 +9622,7 @@ mod plane_pass_slot_pool_tests {
 
     #[test]
     fn reclaims_slots_on_reset_without_submit_and_on_list_drop() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(30, 30);
         let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
 
@@ -9668,6 +9671,7 @@ mod plane_pass_slot_pool_tests {
 
     #[test]
     fn out_of_order_list_completion_reclaims_only_completed_slots_without_aliasing_active_leases() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(40, 40);
         let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
 
@@ -9770,6 +9774,7 @@ mod plane_pass_slot_pool_tests {
 
     #[test]
     fn fast_path_preserves_single_initial_primary_bind_with_zero_overflow() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(50, 50);
         let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
         let (lease, overflow_count, err) = pool.acquire_plan(6, |_| -> Result<MockOverflowHeap, ()> {
@@ -9796,6 +9801,7 @@ mod plane_pass_slot_pool_tests {
 
     #[test]
     fn overflow_heap_creation_failure_returns_cleanly_without_leaking_primary_slots() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(60, 60);
         let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
 
@@ -9848,6 +9854,7 @@ mod plane_pass_slot_pool_tests {
 
     #[test]
     fn pre_started_submit_window_defers_slot_and_overflow_reclaim_until_submission_finishes() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(70, 70);
         let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
         let overflow_dropped = Arc::new(AtomicBool::new(false));
@@ -29695,8 +29702,28 @@ mod preparing_tests {
 /// of the binary also touch.
 #[cfg(test)]
 pub(crate) mod alone_in_process {
-    /// Set, to the test's name, in the process [`start`] starts.
+    use std::collections::BTreeMap;
+    use std::process::{Command, Output};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    /// Set, to the test's name, in the process [`start`] starts, and to the
+    /// module's in the one [`answered_by_module`] starts.
     const MARKER: &str = "TEST_ALONE_OF";
+
+    /// Runs the test binary again with `args`, [`MARKER`] set to `of`, and `envs`.
+    fn again(args: &[&str], of: &str, envs: &[(&str, &str)]) -> Output {
+        Command::new(std::env::current_exe().expect("this test binary"))
+            .args(args)
+            .env(MARKER, of)
+            // Isolated submission tests opt in explicitly, regardless of the parent environment.
+            .env_remove("LARP_ASYNC_UNBLOCK_S0")
+            .env_remove("LARP_EARLY_FEED_RANGE")
+            .env_remove("LARP_EXACT_UNTOLD")
+            .env_remove("LARP_EARLY_PREFIX_SUBMIT")
+            .envs(envs.iter().copied())
+            .output()
+            .expect("the test binary started again")
+    }
 
     /// Where the process is the one [`start`] made for the test `name` of
     /// `module` (a `module_path!()`), runs `body`; where there is no marker,
@@ -29715,17 +29742,12 @@ pub(crate) mod alone_in_process {
     /// `envs` set, and checks it passed.
     pub(super) fn start(module: &str, name: &str, envs: &[(&str, &str)]) {
         let path = module.split_once("::").map_or(module, |(_, rest)| rest);
-        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1", "--include-ignored", "--nocapture"])
-            .env(MARKER, name)
-            // Isolated submission tests opt in explicitly, regardless of the parent environment.
-            .env_remove("LARP_ASYNC_UNBLOCK_S0")
-            .env_remove("LARP_EARLY_FEED_RANGE")
-            .env_remove("LARP_EXACT_UNTOLD")
-            .env_remove("LARP_EARLY_PREFIX_SUBMIT")
-            .envs(envs.iter().copied())
-            .output()
-            .expect("the test binary started again");
+        let exact = format!("{path}::{name}");
+        let out = again(
+            &["--exact", &exact, "--test-threads=1", "--include-ignored", "--nocapture"],
+            name,
+            envs,
+        );
         let said = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -29737,6 +29759,136 @@ pub(crate) mod alone_in_process {
         // One test run: a name that matches none passes with 0.
         assert!(out.status.success() && said.contains("1 passed;"), "{said}");
     }
+
+    struct ModuleRun {
+        owner: String,
+        out: Output,
+    }
+
+    /// The outer libtest run must finish, even if its first tests printed ok.
+    /// A killed Wine process can return 0 without a summary, so check both
+    /// status and the terminal summary against the initial test count.
+    fn module_completed(said: &str, status: Option<i32>) -> bool {
+        let Some(total) = said.lines().find_map(|line| {
+            let (n, unit) = line.strip_prefix("running ")?.split_once(' ')?;
+            matches!(unit, "test" | "tests").then_some(n)?.parse::<usize>().ok()
+        }) else { return false };
+        if total == 0 { return false; }
+        let Some(summary) = said.lines().rev().find(|line| !line.trim().is_empty()) else { return false };
+        let (ok, counts) = if let Some(s) = summary.strip_prefix("test result: ok. ") {
+            (true, s)
+        } else if let Some(s) = summary.strip_prefix("test result: FAILED. ") {
+            (false, s)
+        } else {
+            return false;
+        };
+        let mut fields = counts.split("; ");
+        let mut count = |suffix: &str| fields.next()?.strip_suffix(suffix)?.parse::<usize>().ok();
+        let Some(passed) = count(" passed") else { return false };
+        let Some(failed) = count(" failed") else { return false };
+        let Some(ignored) = count(" ignored") else { return false };
+        let Some(measured) = count(" measured") else { return false };
+        [passed, failed, ignored, measured].into_iter().try_fold(0usize, usize::checked_add) == Some(total)
+            && ok == (failed == 0)
+            && status == Some(if ok { 0 } else { 101 })
+    }
+
+    /// Only the harness status section counts. --show-output prints captured
+    /// stdout afterwards, where an identical text line is not a test result.
+    fn module_test_passed(said: &str, test: &str) -> bool {
+        let passed = format!("test {test} ... ok");
+        said.lines()
+            .take_while(|line| !matches!(*line, "successes:" | "failures:") && !line.starts_with("test result: "))
+            .any(|line| line == passed)
+    }
+
+    #[cfg(test)]
+    mod module_result_tests {
+        use super::{module_completed, module_test_passed};
+
+        const OK: &str = "running 2 tests\ntest m::a ... ok\ntest m::b ... ignored, manual\n\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        const FAILED: &str = "running 2 tests\ntest m::a ... FAILED\ntest m::b ... ok\n\nsuccesses:\n\n---- m::b stdout ----\ntest m::a ... ok\n\nfailures:\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+
+        #[test]
+        fn completed_group_accepts_real_results_not_captured_decoys() {
+            assert!(module_completed(OK, Some(0)));
+            assert!(module_test_passed(OK, "m::a"));
+            assert!(!module_test_passed(OK, "m::b"));
+            assert!(module_completed(FAILED, Some(101)));
+            assert!(!module_test_passed(FAILED, "m::a"), "captured line cannot certify a failure");
+            assert!(module_test_passed(FAILED, "m::b"));
+        }
+
+        #[test]
+        fn partial_or_inconsistent_child_cannot_certify_any_test() {
+            let partial = "running 2 tests\ntest m::a ... ok\ntest m::b ... ";
+            assert!(module_test_passed(partial, "m::a"), "the old predicate alone passes");
+            for status in [None, Some(0), Some(43), Some(101)] {
+                assert!(!module_completed(partial, status));
+            }
+            assert!(!module_completed(OK, Some(101)));
+            assert!(!module_completed(FAILED, Some(0)));
+            assert!(!module_completed(&OK.replace("running 2", "running 3"), Some(0)));
+            assert!(!module_completed(&OK.replace("running 2", "running 0"), Some(0)));
+        }
+    }
+
+    /// For a module whose tests must not meet the binary's other tests but
+    /// can follow each other: one process for all of them, since starting
+    /// one costs far more than most of these tests, above all under Wine.
+    /// The first test to get here starts it, and each answers for its own
+    /// line of that run. True where the test is done with that, false in the
+    /// module's process, where its body has to run. `inside` is the path of
+    /// a function in the test: use [`module_alone`].
+    pub(crate) fn answered_by_module(inside: &str) -> bool {
+        static RUNS: Mutex<BTreeMap<String, Arc<OnceLock<ModuleRun>>>> = Mutex::new(BTreeMap::new());
+        let test = inside.rsplit_once("::").map_or(inside, |(test, _)| test);
+        let test = test.split_once("::").map_or(test, |(_, rest)| rest);
+        let module = test.rsplit_once("::").map_or(test, |(module, _)| module);
+        match std::env::var(MARKER) {
+            Ok(of) if of == module => return false,
+            Ok(of) => panic!("{MARKER} is {of:?} in the process of module {module:?}"),
+            Err(_) => {}
+        }
+        let run = {
+            let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+            runs.entry(module.to_owned()).or_default().clone()
+        };
+        let run = run.get_or_init(|| ModuleRun {
+            owner: test.to_owned(),
+            out: again(&[&format!("{module}::"), "--test-threads=1", "--show-output"], module, &[]),
+        });
+        let out = &run.out;
+        let said = String::from_utf8_lossy(&out.stdout);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(module_completed(&said, out.status.code()), "incomplete module {module}: {:?}\n{said}\n{errors}", out.status);
+        // The first wrapper also accounts for the complete batch. Otherwise
+        // a failure in an unwrapped sibling, or in one not selected by the
+        // parent's test filter, could be invisible in the parent harness.
+        if run.owner == test {
+            assert!(out.status.success(), "module {module} failed: {said}\n{errors}");
+        }
+        // What this test printed or why it failed; all there is where the process broke off before that.
+        let own = said
+            .split_once(&format!("---- {test} stdout ----"))
+            .map(|(_, rest)| rest.split("\n---- ").next().unwrap_or(rest));
+        assert!(module_test_passed(&said, test), "{}\n{errors}", own.unwrap_or(&said));
+        if let Some(own) = own {
+            println!("{own}");
+        }
+        true
+    }
+
+    /// First line of a test that runs in [`answered_by_module`]'s process.
+    macro_rules! module_alone {
+        () => {
+            fn inside() {}
+            if $crate::host::alone_in_process::answered_by_module(std::any::type_name_of_val(&inside)) {
+                return;
+            }
+        };
+    }
+    pub(crate) use module_alone;
 }
 
 #[cfg(test)]
@@ -31041,8 +31193,23 @@ mod execute_own_retirement_tests {
 
     pub(super) static LOCK: Mutex<()> = Mutex::new(());
 
+    /// Why the tests that hold a [`StateGuard`] have a process without the
+    /// binary's other tests: the guard's lock keeps only its own users out.
+    /// Whatever any other test lets go of meanwhile waits for the
+    /// submission the guard pretends is running, and counts here.
+    #[test]
+    fn a_retirement_by_a_test_without_the_guard_is_counted_too() {
+        alone_in_process::module_alone!();
+        let _state = StateGuard::enter(610, 609);
+        retire(());
+        assert_eq!(retired_waiting(), 1);
+        std::thread::spawn(|| retire(())).join().unwrap();
+        assert_eq!(retired_waiting(), 2);
+    }
+
     #[test]
     fn placement_survives_both_bury_and_idle_retirement_under_submitted() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(1, 0);
         let submitted = Arc::new(Mutex::new([0; 2]));
         let (in_flight, flight_refs) = crate::texevents::Hosted::counted_mip();
@@ -31163,6 +31330,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn execute_own_active_guard_defers_retire_until_submission_finishes() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(10, 10);
 
         // Idle: immediate drop when no submit/execute_own is active and STARTED <= FINISHED.
@@ -31214,6 +31382,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn execute_own_active_guard_concurrent_retire_in_pre_started_window() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(20, 20);
         let entered_window = Arc::new(Barrier::new(2));
         let retired_queued = Arc::new(Barrier::new(2));
@@ -31255,6 +31424,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn execute_own_active_guard_covers_multiple_concurrent_submitters_and_barging() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(30, 30);
         let both_entered = Arc::new(Barrier::new(3));
         let release_t1 = Arc::new(Barrier::new(2));
@@ -31325,6 +31495,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn execute_own_retire_synchronizes_with_mid_registration_guard_entry() {
+        alone_in_process::module_alone!();
         fn check_mid_registration_window(
             base: u64,
             stage: GuardHookStage,
@@ -31411,6 +31582,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn idle_fast_path_is_genuinely_lock_free_when_mutexes_are_held() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(120, 120);
         {
             let gate = try_enter_idle_retire_gate();
@@ -31493,6 +31665,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn concurrent_submit_registration_and_retire_stress_never_drops_early() {
+        alone_in_process::module_alone!();
         const MAX_RETIRES: usize = 6000;
 
         struct DropClearsAlive {
@@ -31676,6 +31849,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn retire_defers_when_submitter_enters_after_zero_registering_observation() {
+        alone_in_process::module_alone!();
         fn check_after_zero_reg_race(
             base: u64,
             do_retire: impl FnOnce(FlagOnDrop) + Send + 'static,
@@ -31809,6 +31983,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn submitter_honors_retire_gate_until_idle_drop_completes() {
+        alone_in_process::module_alone!();
         struct PauseInDrop {
             in_drop: Arc<Barrier>,
             release_drop: Arc<Barrier>,
@@ -31923,6 +32098,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn reentrant_idle_retire_inside_drop_does_not_deadlock() {
+        alone_in_process::module_alone!();
         struct Leaf {
             expected_depth: usize,
             dropped: Arc<AtomicBool>,
@@ -32199,6 +32375,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn stamp_ready_retirements_drops_immediately_when_finished_already_caught_up() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(80, 80);
         let dropped_retired = Arc::new(AtomicBool::new(false));
         let dropped_release = Arc::new(AtomicBool::new(false));
@@ -32262,6 +32439,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn bury_retains_in_place_and_preserves_queue_capacity() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(400, 400);
 
         // Verify `drain_ready_in_place` preserves backing pointer/capacity across partial drains.
@@ -32363,6 +32541,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn reaper_tuple_split_preserves_completion_and_drops_tail_outside_lock() {
+        alone_in_process::module_alone!();
         struct Probe(Arc<AtomicUsize>, Arc<AtomicUsize>);
         impl Drop for Probe {
             fn drop(&mut self) {
@@ -32416,6 +32595,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn reaper_grouped_unknown_releases_only_excess_inline_after_completion() {
+        alone_in_process::module_alone!();
         struct Probe(Arc<AtomicUsize>, Arc<AtomicBool>);
         impl Drop for Probe {
             fn drop(&mut self) {
@@ -32463,6 +32643,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn reaper_immediate_burst_queues_only_the_fitting_prefix() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(480, 480);
         wait_for_reaper_drained();
         let entered = Arc::new(Barrier::new(2));
@@ -32501,6 +32682,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn reaper_unknown_batches_offload_until_shared_allowance_is_full() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(490, 490);
         wait_for_reaper_drained();
         let entered = Arc::new(Barrier::new(2));
@@ -32551,6 +32733,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn reaper_zero_byte_batches_enforce_entry_and_byte_bounds() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(500, 500);
         wait_for_reaper_drained();
         reset_reaper_peaks_for_test();
@@ -32652,6 +32835,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn reaper_tracks_peak_entries_bytes_and_oldest_age() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(520, 520);
         wait_for_reaper_drained();
         reset_reaper_peaks_for_test();
@@ -32704,6 +32888,7 @@ mod execute_own_retirement_tests {
 
     #[test]
     fn reaper_channel_full_and_disconnected_rollback_bytes_and_entries() {
+        alone_in_process::module_alone!();
         let _state = StateGuard::enter(540, 540);
         wait_for_reaper_drained();
         reset_reaper_peaks_for_test();
@@ -32782,6 +32967,7 @@ mod execute_own_retirement_tests {
     /// released by the landing, and all of it is gone once the reaper is done.
     #[test]
     fn a_landing_queues_releases_up_to_the_relays_limit_and_drops_only_the_excess() {
+        alone_in_process::module_alone!();
         // The release that holds the reaper up takes a place too.
         const ROOM: usize = REAPER_RELAY_BYTE_LIMIT / UNKNOWN_ENTRY_BYTES - 1;
         const OVER: usize = 3;
@@ -32837,6 +33023,7 @@ mod execute_own_retirement_tests {
     /// frees it, goes to the reaper with the object's size.
     #[test]
     fn a_landing_hands_over_only_the_last_reference_with_the_objects_size() {
+        alone_in_process::module_alone!();
         const SIZE: usize = 8 * 1024 * 1024;
         struct Shared(Arc<CountDrop>);
         impl ReleasePayload for Shared {
@@ -32925,6 +33112,7 @@ mod execute_own_retirement_tests {
     /// only the surviving sole-owner byte total, and triggers zero inline drops.
     #[test]
     fn a_filtered_shared_batch_avoids_reaper_overflow_and_charges_remaining_bytes() {
+        alone_in_process::module_alone!();
         const SHARED: usize = REAPER_RELAY_BYTE_LIMIT / UNKNOWN_ENTRY_BYTES + 44;
         const SOLE_SIZE: usize = 4 * 1024 * 1024;
 
@@ -32975,6 +33163,7 @@ mod execute_own_retirement_tests {
     /// is handed to the reaper with the object's byte size.
     #[test]
     fn duplicate_shared_refs_in_one_batch_drop_earlier_and_forward_final_owner() {
+        alone_in_process::module_alone!();
         const SIZE: usize = 4 * 1024 * 1024;
 
         let _state = StateGuard::enter(564, 564);
@@ -33021,6 +33210,7 @@ mod execute_own_retirement_tests {
     /// batch preserve both the sized total and `UNKNOWN_ENTRY_BYTES` charges.
     #[test]
     fn filtered_batch_mixed_sized_and_unknown_items_charges_combined_bytes() {
+        alone_in_process::module_alone!();
         const SIZE: usize = 4 * 1024 * 1024;
 
         let _state = StateGuard::enter(566, 566);
@@ -33061,6 +33251,7 @@ mod execute_own_retirement_tests {
     /// excess tail inline.
     #[test]
     fn filtered_batch_take_prefix_splits_surviving_items_for_partial_admission() {
+        alone_in_process::module_alone!();
         const PREFIX_CAP: usize = REAPER_ENTRY_BUDGET - 4;
         const SURVIVING: usize = 6;
         const ITEM_SIZE: usize = 64 * 1024;
@@ -33117,6 +33308,7 @@ mod execute_own_retirement_tests {
     /// and per-item `MIN_ENTRY_BYTES` floors.
     #[test]
     fn filtered_batch_preserves_unknown_charge_with_many_tiny_items() {
+        alone_in_process::module_alone!();
         const TINY: usize = 300;
 
         let _state = StateGuard::enter(570, 570);
@@ -33156,6 +33348,7 @@ mod execute_own_retirement_tests {
     /// items preserves both the large resource charge and per-item floors.
     #[test]
     fn filtered_batch_preserves_large_charge_with_many_tiny_items() {
+        alone_in_process::module_alone!();
         const LARGE: usize = 4 * 1024 * 1024;
         const TINY: usize = 1200;
 
@@ -33196,6 +33389,7 @@ mod execute_own_retirement_tests {
     /// reference at landing, and charges nothing to the reaper.
     #[test]
     fn all_shared_filtered_batch_drops_inline_without_charging_reaper() {
+        alone_in_process::module_alone!();
         const SHARED: usize = 32;
 
         let _state = StateGuard::enter(574, 574);
