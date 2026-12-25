@@ -1076,6 +1076,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             value: pipelines_dir(cache_dir).to_string_lossy().into_owned(),
             why: "a separate pipeline cache; stale or corrupt normal caches are not read",
         },
+        Override {
+            var: "LARP_RR_HIT_IDLE_TRIM",
+            value: "0".to_owned(),
+            why: "keep the ordinary ray reconstruction hit snapshot cache policy",
+        },
     ];
     if strict {
         overrides.extend([
@@ -1455,6 +1460,18 @@ mod tests {
         assert_eq!(plan.console, Some(Console::SeriesS));
         assert_eq!(STREAM_BUDGET_MB, 2000);
         assert_eq!(CARD_BUDGET_MB, 4096);
+    }
+
+    #[test]
+    fn safe_recovery_disables_experimental_hit_snapshot_trim() {
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_RR_HIT_IDLE_TRIM"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_RR_HIT_IDLE_TRIM").count(), 1);
+            }
+        }
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RR_HIT_IDLE_TRIM"), None);
     }
 
     #[test]

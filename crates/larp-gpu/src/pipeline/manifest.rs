@@ -237,6 +237,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LAZY_BARRIERS",
     "LARP_PRELOAD",
     "LARP_AB",
+    // Lifetime policy for already captured RR hit tiles; no PSO input.
+    "LARP_RR_HIT_IDLE_TRIM",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
@@ -2400,6 +2402,8 @@ mod tests {
         assert!(affects_blobs(OsStr::new("LARP_RT_DECODE_IDLE_TRIM_EXTRA")));
         // Streamline's interface texture is larp's own: an A/B keeps the manifest.
         assert!(!affects_blobs(OsStr::new("LARP_SL_UI")));
+        assert!(!affects_blobs(OsStr::new("LARP_RR_HIT_IDLE_TRIM")));
+        assert!(affects_blobs(OsStr::new("LARP_RR_HIT_IDLE_TRIM_EXTRA")));
         assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
     }
 

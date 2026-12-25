@@ -3043,6 +3043,7 @@ fn sweep() {
     crate::texevents::trim_uploads(finished, now);
     crate::slfg::reclaim_idle_rings();
     crate::hudless::reclaim_idle_textures();
+    crate::rr::hit::reclaim_idle_snapshots(now);
     crate::sharpen::reclaim_idle();
     crate::stabilise::reclaim_idle();
     crate::rr::reclaim_idle_guides();

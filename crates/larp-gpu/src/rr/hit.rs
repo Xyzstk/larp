@@ -313,7 +313,7 @@ pub(super) struct HitTile {
 }
 
 static SUBMITTED_ROUTES: Mutex<RouteTable> = Mutex::new(RouteTable::new());
-static SNAPSHOTS: Mutex<Vec<Arc<SnapshotPair>>> = Mutex::new(Vec::new());
+static SNAPSHOTS: Mutex<Vec<SnapshotSlot<SnapshotPair>>> = Mutex::new(Vec::new());
 static LAST_NOTED: Mutex<Option<([u32; 2], u64)>> = Mutex::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static LOGGED_FIRST_NOTE: AtomicBool = AtomicBool::new(false);
@@ -325,7 +325,7 @@ fn submitted_routes() -> std::sync::MutexGuard<'static, RouteTable> {
     SUBMITTED_ROUTES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn snapshots() -> std::sync::MutexGuard<'static, Vec<Arc<SnapshotPair>>> {
+fn snapshots() -> std::sync::MutexGuard<'static, Vec<SnapshotSlot<SnapshotPair>>> {
     SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -426,33 +426,112 @@ enum SnapshotSlotAction<T> {
     Full,
 }
 
+/// One retained pair. A sole-cache-owner observation ages until checkout;
+/// no recording, submitted route or conversion can acquire an idle pair
+/// without the pool mutex.
+struct SnapshotSlot<T> {
+    pair: Arc<T>,
+    idle_since: Option<u64>,
+}
+
+impl<T> SnapshotSlot<T> {
+    fn new(pair: Arc<T>) -> Self {
+        Self { pair, idle_since: None }
+    }
+
+    fn idle(&self) -> bool {
+        Arc::strong_count(&self.pair) == 1
+    }
+}
+
 /// Locked selection and capacity decision shared by [`acquire_snapshot`] and
-/// unit tests: discards idle mismatched-grid entries while keeping held ones,
+/// unit tests: extracts idle mismatched-grid entries for off-lock drop,
 /// reuses an idle matching slot (`Arc::strong_count == 1`), or reports full.
 fn select_snapshot_slot<T>(
-    pool: &mut Vec<Arc<T>>,
+    pool: &mut Vec<SnapshotSlot<T>>,
     grid: [u32; 2],
     cap: usize,
     grid_of: impl Fn(&T) -> [u32; 2],
-) -> SnapshotSlotAction<T> {
-    pool.retain(|p| grid_of(p) == grid || Arc::strong_count(p) > 1);
-    if let Some(item) = pool
-        .iter()
-        .find(|p| grid_of(p) == grid && Arc::strong_count(p) == 1)
+) -> (SnapshotSlotAction<T>, Vec<SnapshotSlot<T>>) {
+    let mismatched = pool.extract_if(.., |slot| grid_of(&slot.pair) != grid && slot.idle()).collect();
+    let action = if let Some(slot) = pool
+        .iter_mut()
+        .find(|slot| grid_of(&slot.pair) == grid && slot.idle())
     {
-        return SnapshotSlotAction::Reuse(Arc::clone(item));
+        slot.idle_since = None;
+        SnapshotSlotAction::Reuse(Arc::clone(&slot.pair))
+    } else if pool.len() >= cap {
+        SnapshotSlotAction::Full
+    } else {
+        SnapshotSlotAction::Allocate
+    };
+    (action, mismatched)
+}
+
+const SNAPSHOT_IDLE_MS: u64 = 5000;
+
+fn snapshot_logical_bytes(grid: [u32; 2]) -> u64 {
+    // Two 4-byte formats: R16G16_FLOAT and R32_UINT, single plane and mip.
+    // Budget bound only, not the driver's actual allocation size.
+    (u64::from(grid[0]) * u64::from(grid[1])).saturating_mul(8)
+}
+
+fn snapshot_trim_debt(figures: Option<crate::cardmem::Figures>) -> u64 {
+    figures
+        .filter(|f| f.budget != 0 && f.budget < crate::cardmem::SMALL_CARD)
+        .map_or(0, |f| f.used.saturating_sub(f.target()))
+}
+
+fn trim_snapshot_slots<T>(
+    pool: &Mutex<Vec<SnapshotSlot<T>>>,
+    now: u64,
+    mut debt: u64,
+    grid_of: impl Fn(&T) -> [u32; 2],
+) -> u64 {
+    let Ok(mut slots) = pool.try_lock() else { return 0 };
+    let mut bytes = 0u64;
+    let released: Vec<_> = slots.extract_if(.., |slot| {
+        if !slot.idle() {
+            slot.idle_since = None;
+            return false;
+        }
+        let since = *slot.idle_since.get_or_insert(now);
+        if debt == 0 || now.saturating_sub(since) < SNAPSHOT_IDLE_MS {
+            return false;
+        }
+        let size = snapshot_logical_bytes(grid_of(&slot.pair));
+        bytes = bytes.saturating_add(size);
+        debt = debt.saturating_sub(size);
+        true
+    }).collect();
+    drop(slots);
+    drop(released);
+    bytes
+}
+
+/// On the existing host sweep, release only aged sole-cache-owned hit/owner
+/// snapshots under known positive local debt. Submitted and recorded routes,
+/// their frame watermark and the separate water pool are untouched.
+pub(crate) fn reclaim_idle_snapshots(now: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| larp_core::switch::asked("LARP_RR_HIT_IDLE_TRIM").unwrap_or(false)) {
+        return;
     }
-    if pool.len() >= cap {
-        return SnapshotSlotAction::Full;
+    let bytes = trim_snapshot_slots(&SNAPSHOTS, now, snapshot_trim_debt(crate::cardmem::last_figures()), |p| p.grid);
+    if bytes != 0 {
+        // At a level the release log keeps: how often this line comes is how often they are made again.
+        tracing::info!(
+            mib = bytes >> 20,
+            "ray reconstruction: idle reflection hit snapshots let go, the card holds more than its target"
+        );
     }
-    SnapshotSlotAction::Allocate
 }
 
 /// Acquires or creates a snapshot entry in `pool_lock`, keeping `make` outside
 /// the mutex and rechecking `generation` and `cap` after re-locking.
 #[allow(clippy::too_many_arguments)]
 fn acquire_snapshot_with<T>(
-    pool_lock: &Mutex<Vec<Arc<T>>>,
+    pool_lock: &Mutex<Vec<SnapshotSlot<T>>>,
     generation: &AtomicU64,
     grid: [u32; 2],
     epoch: u64,
@@ -461,29 +540,30 @@ fn acquire_snapshot_with<T>(
     make: impl FnOnce() -> Option<T>,
     on_full: impl FnOnce(),
 ) -> Option<Arc<T>> {
-    {
+    let (selected, mismatched) = {
         let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
         // A recorder may have crossed a reset before taking the lock. Selection
         // can both reuse and retire idle pairs belonging to the new generation.
         if generation.load(Acquire) != epoch {
             return None;
         }
-        match select_snapshot_slot(&mut pool, grid, cap, &grid_of) {
-            SnapshotSlotAction::Reuse(item) => return Some(item),
-            SnapshotSlotAction::Full => {
-                drop(pool);
-                on_full();
-                return None;
-            }
-            SnapshotSlotAction::Allocate => {}
+        select_snapshot_slot(&mut pool, grid, cap, &grid_of)
+    };
+    drop(mismatched);
+    match selected {
+        SnapshotSlotAction::Reuse(item) => return Some(item),
+        SnapshotSlotAction::Full => {
+            on_full();
+            return None;
         }
+        SnapshotSlotAction::Allocate => {}
     }
     let created = Arc::new(make()?);
     let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
     if generation.load(Acquire) != epoch || pool.len() >= cap {
         return None;
     }
-    pool.push(Arc::clone(&created));
+    pool.push(SnapshotSlot::new(Arc::clone(&created)));
     Some(created)
 }
 
@@ -547,7 +627,8 @@ pub(super) fn forget() {
     GENERATION.fetch_add(1, Release);
     table.clear();
     drop(table);
-    snapshots().clear();
+    let old = std::mem::take(&mut *snapshots());
+    drop(old);
     *LAST_NOTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -1069,7 +1150,7 @@ mod tests {
     #[test]
     fn stale_request_leaves_the_new_snapshot_pool_alone() {
         let current = [128, 64];
-        let pool = Mutex::new(vec![Arc::new(current)]);
+        let pool = Mutex::new(vec![SnapshotSlot::new(Arc::new(current))]);
         let generation = AtomicU64::new(8);
         let stale = |grid| {
             acquire_snapshot_with(
@@ -1094,7 +1175,7 @@ mod tests {
             grid: [u32; 2],
             id: usize,
         }
-        let pool: Mutex<Vec<Arc<Fake>>> = Mutex::new(Vec::new());
+        let pool: Mutex<Vec<SnapshotSlot<Fake>>> = Mutex::new(Vec::new());
         let epoch_gen = AtomicU64::new(7);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let full_hits = std::sync::atomic::AtomicUsize::new(0);
@@ -1142,8 +1223,8 @@ mod tests {
         {
             let guard = pool.lock().unwrap();
             assert_eq!(guard.len(), 2, "held [64,32] slot must stay alongside new [128,64] slot");
-            assert!(guard.iter().any(|p| p.id == b.id && p.grid == [64, 32]));
-            assert!(guard.iter().any(|p| p.id == c.id && p.grid == [128, 64]));
+            assert!(guard.iter().any(|p| p.pair.id == b.id && p.pair.grid == [64, 32]));
+            assert!(guard.iter().any(|p| p.pair.id == c.id && p.pair.grid == [128, 64]));
         }
 
         // 5. Stale epoch during unlocked `make` rejects insertion into pool.
@@ -1163,6 +1244,114 @@ mod tests {
         );
         assert!(stale.is_none());
         assert_eq!(pool.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn snapshot_idle_trim_releases_surplus_while_other_pair_is_active() {
+        let pool = Mutex::new(Vec::new());
+        let epoch = AtomicU64::new(1);
+        let grid = [1920, 1080];
+        let size = snapshot_logical_bytes(grid);
+        let acquire = || acquire_snapshot_with(
+            &pool, &epoch, grid, 1, 8, |p: &[u32; 2]| *p,
+            || Some(grid), || panic!("not full"),
+        ).unwrap();
+        let recording = acquire();
+        // Another route can retain the same pair; neither reference is discarded.
+        let route = recording.clone();
+        let reused = acquire();
+        let spare = acquire();
+        let old_reused = Arc::downgrade(&reused);
+        let old_spare = Arc::downgrade(&spare);
+        drop(reused);
+        drop(spare);
+        let sweep = |now, debt| trim_snapshot_slots(&pool, now, debt, |p| *p);
+        assert_eq!(sweep(0, size), 0);
+        // Checkout between sweeps resets age even if it is returned at once.
+        let reused = acquire();
+        assert!(old_reused.ptr_eq(&Arc::downgrade(&reused)));
+        drop(reused);
+        assert_eq!(sweep(4999, size), 0);
+        assert_eq!(sweep(5000, 0), 0);
+        assert_eq!(sweep(5000, 1), size);
+        assert!(old_spare.upgrade().is_none());
+        assert!(old_reused.upgrade().is_some());
+        assert!(Arc::ptr_eq(&recording, &route));
+        assert_eq!(pool.lock().unwrap().len(), 2);
+        // The reused pair starts aging at 4999. Holding an active route is
+        // sufficient to keep its texture alive even after the list returns.
+        drop(recording);
+        assert_eq!(sweep(9998, size), 0);
+        assert_eq!(sweep(9999, size), size);
+        assert_eq!(pool.lock().unwrap().len(), 1);
+        drop(route);
+        assert_eq!(sweep(10000, size), 0);
+        assert_eq!(sweep(15000, size), size);
+        assert!(pool.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn snapshot_idle_trim_bounds_reclaim_to_sampled_logical_debt() {
+        let pool = Mutex::new(Vec::new());
+        let epoch = AtomicU64::new(1);
+        let grid = [1920, 1080];
+        let bytes = snapshot_logical_bytes(grid);
+        assert_eq!(bytes, 16_588_800);
+        assert_eq!(snapshot_logical_bytes([3840, 2160]), 66_355_200);
+        let pairs: Vec<_> = (0..MAX_SNAPSHOT_SLOTS).map(|_| acquire_snapshot_with(
+            &pool, &epoch, grid, 1, MAX_SNAPSHOT_SLOTS, |p: &[u32; 2]| *p,
+            || Some(grid), || panic!("not full"),
+        ).unwrap()).collect();
+        drop(pairs);
+        {
+            let _guard = pool.lock().unwrap();
+            assert_eq!(trim_snapshot_slots(&pool, 0, u64::MAX, |p| *p), 0);
+        }
+        assert_eq!(trim_snapshot_slots(&pool, 0, 0, |p| *p), 0);
+        assert_eq!(trim_snapshot_slots(&pool, 5000, 2 * bytes + 1, |p| *p), 3 * bytes);
+        assert_eq!(pool.lock().unwrap().len(), MAX_SNAPSHOT_SLOTS - 3);
+        assert_eq!(trim_snapshot_slots(&pool, 5001, 0, |p| *p), 0);
+        assert_eq!(trim_snapshot_slots(&pool, 5001, u64::MAX, |p| *p), 5 * bytes);
+    }
+
+    #[test]
+    fn snapshot_idle_and_resize_release_outside_pool_mutex() {
+        use std::sync::Weak;
+        struct Probe {
+            grid: [u32; 2],
+            pool: Weak<Mutex<Vec<SnapshotSlot<Probe>>>>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(pool) = self.pool.upgrade() {
+                    assert!(pool.try_lock().is_ok(), "snapshot destructor under pool mutex");
+                }
+            }
+        }
+        let pool = Arc::new(Mutex::new(Vec::new()));
+        let epoch = AtomicU64::new(1);
+        let acquire = |grid| acquire_snapshot_with(
+            &pool, &epoch, grid, 1, 8, |p: &Probe| p.grid,
+            || Some(Probe { grid, pool: Arc::downgrade(&pool) }), || panic!("not full"),
+        ).unwrap();
+        drop(acquire([64, 32]));
+        drop(acquire([128, 64])); // resize extracts and drops old slot outside lock
+        assert_eq!(pool.lock().unwrap().len(), 1);
+        assert_eq!(trim_snapshot_slots(&pool, 0, u64::MAX, |p| p.grid), 0);
+        assert_eq!(trim_snapshot_slots(&pool, SNAPSHOT_IDLE_MS, u64::MAX, |p| p.grid), 65536);
+        assert!(pool.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn snapshot_idle_trim_requires_known_positive_small_local_debt() {
+        use crate::cardmem::{Figures, SMALL_CARD};
+        let sample = |budget, used| Some(Figures { budget, system: budget, used });
+        let f = sample(4 << 30, 0).unwrap();
+        assert_eq!(snapshot_trim_debt(None), 0);
+        assert_eq!(snapshot_trim_debt(sample(0, 1)), 0);
+        assert_eq!(snapshot_trim_debt(sample(SMALL_CARD, u64::MAX)), 0);
+        assert_eq!(snapshot_trim_debt(sample(f.budget, f.target())), 0);
+        assert_eq!(snapshot_trim_debt(sample(f.budget, f.target() + 1)), 1);
     }
 
     #[test]
