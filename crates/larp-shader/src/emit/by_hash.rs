@@ -493,7 +493,8 @@ pub(super) struct Lowering {
     pub rounded_points: bool,
     /// [`FENCED_MEETINGS`].
     pub fenced_meetings: bool,
-    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword,
+    /// disabled only by an explicit `LARP_CLASSIFIER_UINT=0`.
     pub uint_buffer: Option<(u8, u32)>,
     /// Table view containing an unsigned image UAV accessed as bitcast floats:
     /// user-data index and table dword.
@@ -513,11 +514,24 @@ pub(super) fn set_test_lowering(l: Option<Lowering>) -> Option<Lowering> {
     TEST_LOWERING.replace(l)
 }
 
+fn classifier_uint_from(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_CLASSIFIER_UINT", value).unwrap_or(true)
+}
+
+fn classifier_uint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| classifier_uint_from(std::env::var_os("LARP_CLASSIFIER_UINT").as_deref()))
+}
+
 pub(super) fn lowering_of(h: u64) -> Lowering {
     #[cfg(test)]
     if let Some(l) = TEST_LOWERING.get() {
         return l;
     }
+    lowering_of_with_classifier_uint(h, classifier_uint())
+}
+
+fn lowering_of_with_classifier_uint(h: u64, classifier_uint: bool) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -530,9 +544,14 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         fenced_meetings: FENCED_MEETINGS.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
-            .then_some((4, 480)),
+        // Keep the classifiers' packed tile flags in R32_UINT as main does; allow an
+        // explicit diagnostic opt-out for the reported but unverified tiled-shadow regression.
+        uint_buffer: (classifier_uint
+            && matches!(
+                h,
+                0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272
+            ))
+        .then_some((4, 480)),
         // Water polygon clipping LUT baker accesses its R32_UINT atomic working
         // texture through bitcast float stores/loads (asuint(1.0f) reset and
         // asfloat() blit), which cannot be distinguished from float views by ISA.
@@ -1145,6 +1164,78 @@ mod page_boundary_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifier_uint_switch_uses_shared_switch_words() {
+        use std::ffi::OsStr;
+
+        assert!(classifier_uint_from(None));
+        for (value, expected) in [
+            ("", true),
+            ("   ", true),
+            ("invalid", true),
+            ("OFF ", false),
+            ("\"0\"", false),
+            ("0", false),
+            ("off", false),
+            ("false", false),
+            ("no", false),
+            ("1", true),
+            ("on", true),
+            ("true", true),
+            ("yes", true),
+        ] {
+            assert_eq!(
+                classifier_uint_from(Some(OsStr::new(value))),
+                expected,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifier_uint_views_keep_main_default_and_are_limited_to_classifier_programs() {
+        for h in [0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272] {
+            assert_eq!(lowering_of_with_classifier_uint(h, false).uint_buffer, None);
+            assert_eq!(lowering_of_with_classifier_uint(h, classifier_uint_from(None)).uint_buffer, Some((4, 480)));
+            assert_eq!(
+                lowering_of_with_classifier_uint(h, true).uint_buffer,
+                Some((4, 480))
+            );
+        }
+        assert_eq!(lowering_of_with_classifier_uint(0, false).uint_buffer, None);
+        assert_eq!(lowering_of_with_classifier_uint(0, true).uint_buffer, None);
+        // The separate R32_UINT water LUT image added on main must not
+        // change when the classifier buffer diagnostic is disabled.
+        for (h, slot) in [(0x6daa342503914b24, (4, 0)), (0x2dc300328b06cea3, (4, 8))] {
+            for on in [false, true] {
+                let lowering = lowering_of_with_classifier_uint(h, on);
+                assert_eq!(lowering.uint_buffer, None);
+                assert_eq!(lowering.uint_image, Some(slot));
+            }
+        }
+    }
+
+    #[test]
+    fn classifier_uint_changes_only_named_rule_digests() {
+        let digest = |h, on| {
+            let previous = set_test_lowering(Some(lowering_of_with_classifier_uint(h, on)));
+            let digest = rules_digest(h, None, Rules::default(), false, None);
+            set_test_lowering(previous);
+            digest
+        };
+        for h in [0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272] {
+            assert_ne!(digest(h, false), digest(h, true), "{h:#018x}");
+        }
+        for h in [0, FENCED_MEETINGS[0], 0x6daa342503914b24, 0x2dc300328b06cea3] {
+            assert_eq!(digest(h, false), digest(h, true), "{h:#018x}");
+        }
+    }
+
+    #[test]
+    fn classifier_uint_is_a_shader_cache_switch() {
+        assert!(crate::SWITCHES.contains(&"LARP_CLASSIFIER_UINT"));
+    }
 
     /// Each program [`ROUNDED_POINT_SAMPLES`] names gets the move in its lowering details, and
     /// a program it does not name does not.

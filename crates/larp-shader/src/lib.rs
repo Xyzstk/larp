@@ -176,6 +176,7 @@ pub fn rect_source() -> &'static str {
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
+    "LARP_CLASSIFIER_UINT",
     "LARP_COHERENT_VIEWS",
     "LARP_DEFER_DISCARDS",
     "LARP_DEPTH_OF_FIELD",
