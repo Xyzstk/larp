@@ -1719,6 +1719,13 @@ fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 
+/// Cumulative ended title-thread wait scopes for Present interval plots.
+/// May overlap across threads; not a unique stall or GPU duration.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn blocked_us() -> u64 {
+    BLOCKED_US.load(Ordering::Relaxed)
+}
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it and [`claim`] gives this thread a compile permit, else until a worker
 /// has made it. The watchdog is fed meanwhile ([`feeder`]).

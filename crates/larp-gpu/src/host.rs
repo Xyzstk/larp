@@ -2643,13 +2643,15 @@ mod copy_runs_tests {
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
-pub(crate) fn copy_line(frames: f64) {
+fn copy_line(frames: f64, _plots: &mut Plots) {
     #[cfg(feature = "diagnostics")]
     if crate::staging::copy_retire() {
         let [copy, dual] = crate::staging::take_retired();
         tracing::debug!("staging: {copy} COPY-only arenas and {dual} dual-fence arenas retired since last report");
     }
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
+    #[cfg(feature = "diagnostics")]
+    _plots.copy_taken(&c);
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     let skips = take_early_skips();
@@ -29899,17 +29901,26 @@ struct Plots {
     connected: bool,
     at: Option<std::time::Instant>,
     last: [u64; PLOTTED],
+    // Only the meter takes COPY_COUNTS. Carry its exact swapped totals across
+    // the report boundary; concurrent batch updates stay in the live slots.
+    #[cfg(feature = "diagnostics")]
+    copy_reported: [u64; 2 * COPY_CLASSES],
 }
 
 /// [`Plots::read`]'s figures, and those of them the one-second lines take.
+#[cfg(not(feature = "diagnostics"))]
 const PLOTTED: usize = 17;
+#[cfg(feature = "diagnostics")]
+const PLOTTED: usize = PIPELINE_WAIT_PLOT + 1;
+#[cfg(feature = "diagnostics")]
+const PIPELINE_WAIT_PLOT: usize = 17 + 2 * COPY_CLASSES;
 const TAKEN_EACH_SECOND: [usize; 7] = [2, 4, 5, 6, 7, 8, 9];
 #[cfg(feature = "diagnostics")]
 const TAKEN_BY_LINES: [usize; 7] = [10, 11, 12, 13, 14, 15, 16];
 
 impl Plots {
     fn new() -> Plots {
-        Self::with_initial(larp_tracy::ON && larp_tracy::connected(), Plots::read)
+        Self::with_initial(larp_tracy::ON && larp_tracy::connected(), || Plots::read([0; 2 * COPY_CLASSES]))
     }
 
     fn with_initial(connected: bool, read: impl FnOnce() -> [u64; PLOTTED]) -> Plots {
@@ -29917,10 +29928,12 @@ impl Plots {
             connected,
             at: None,
             last: if connected { read() } else { [0; PLOTTED] },
+            #[cfg(feature = "diagnostics")]
+            copy_reported: [0; 2 * COPY_CLASSES],
         }
     }
 
-    fn read() -> [u64; PLOTTED] {
+    fn read(_copy_reported: [u64; 2 * COPY_CLASSES]) -> [u64; PLOTTED] {
         let mut v = [0; PLOTTED];
         if !larp_tracy::ON {
             return v;
@@ -29945,8 +29958,21 @@ impl Plots {
             {
                 v[10 + i] = count(c);
             }
+            let pending = std::array::from_fn(|i| COPY_COUNTS[i].load(Ordering::Relaxed));
+            v[17..17 + 2 * COPY_CLASSES].copy_from_slice(&Self::copy_totals(_copy_reported, pending));
+            v[PIPELINE_WAIT_PLOT] = crate::pipeline::blocked_us();
         }
         v
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn copy_totals(reported: [u64; 2 * COPY_CLASSES], pending: [u64; 2 * COPY_CLASSES]) -> [u64; 2 * COPY_CLASSES] {
+        std::array::from_fn(|i| reported[i].saturating_add(pending[i]))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn copy_taken(&mut self, counters: &[u64; 2 * COPY_CLASSES + 2]) {
+        self.copy_reported = Self::copy_totals(self.copy_reported, std::array::from_fn(|i| counters[i]));
     }
 
     fn advance(
@@ -29985,7 +30011,11 @@ impl Plots {
             return;
         }
         let connected = larp_tracy::connected();
-        let Some((frame_ms, d)) = self.advance(connected, std::time::Instant::now, Plots::read)
+        #[cfg(feature = "diagnostics")]
+        let copy_reported = self.copy_reported;
+        #[cfg(not(feature = "diagnostics"))]
+        let copy_reported = [0; 2 * COPY_CLASSES];
+        let Some((frame_ms, d)) = self.advance(connected, std::time::Instant::now, || Plots::read(copy_reported))
         else {
             return;
         };
@@ -30012,6 +30042,20 @@ impl Plots {
             larp_tracy::plot!("list calls", d[14]);
             larp_tracy::plot!("list calls ms", d[15] / 1e6);
             larp_tracy::plot!("write-watch askings ms", d[16] / 1e3);
+            // Process-wide encoded commands since the previous counted Present,
+            // not bus traffic or exact attribution to the frame's resource use.
+            // Per-class calls and bytes are independently sampled.
+            larp_tracy::plot!("copy queue logical heap commands", d[17]);
+            larp_tracy::plot!("copy queue logical heap bytes", d[18]);
+            larp_tracy::plot!("copy queue logical object commands", d[19]);
+            larp_tracy::plot!("copy queue logical object bytes", d[20]);
+            larp_tracy::plot!("copy queue logical taken commands", d[21]);
+            larp_tracy::plot!("copy queue logical taken bytes", d[22]);
+            larp_tracy::plot!("copy queue logical pieces commands", d[23]);
+            larp_tracy::plot!("copy queue logical pieces bytes", d[24]);
+            // Sum across title threads, charged when a wait scope ends; not
+            // unique wall-time stall or GPU time. Existing zone spans remain.
+            larp_tracy::plot!("pipeline ended waits thread ms", d[PIPELINE_WAIT_PLOT] / 1e3);
         }
     }
 
@@ -30030,6 +30074,36 @@ mod plots_tests {
 
     fn counters(base: u64) -> [u64; PLOTTED] {
         std::array::from_fn(|i| base + i as u64)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn copy_plot_carries_report_swap_and_late_batch_without_double_count() {
+        use super::COPY_CLASSES;
+        let t0 = Instant::now();
+        let mut plots = Plots::with_initial(true, || [0; PLOTTED]);
+        let to_plot = |reported, pending| {
+            let mut v = [0; PLOTTED];
+            v[17..17 + 2 * COPY_CLASSES].copy_from_slice(&Plots::copy_totals(reported, pending));
+            v
+        };
+        let before = [10; 2 * COPY_CLASSES];
+        let reported = plots.copy_reported;
+        let (_, d) = plots.advance(true, || t0, || to_plot(reported, before)).unwrap();
+        assert_eq!(d[17..17 + 2 * COPY_CLASSES], [10.0; 2 * COPY_CLASSES]);
+        // A batch lands after the Present read but before the report swaps.
+        let mut taken = [13; 2 * COPY_CLASSES + 2];
+        taken[2 * COPY_CLASSES..].fill(u64::MAX); // lists/fences not payload
+        plots.copy_taken(&taken);
+        let reported = plots.copy_reported;
+        let (_, d) = plots.advance(true, || t0 + Duration::from_millis(10), || to_plot(reported, [7; 2 * COPY_CLASSES])).unwrap();
+        assert_eq!(d[17..17 + 2 * COPY_CLASSES], [10.0; 2 * COPY_CLASSES]);
+        assert!(plots.advance(false, || panic!("disconnected"), || panic!("disconnected")).is_none());
+        plots.copy_taken(&[20; 2 * COPY_CLASSES + 2]);
+        let reported = plots.copy_reported;
+        assert!(plots.advance(true, || t0 + Duration::from_millis(20), || to_plot(reported, [4; 2 * COPY_CLASSES])).is_none());
+        let (_, d) = plots.advance(true, || t0 + Duration::from_millis(30), || to_plot(reported, [5; 2 * COPY_CLASSES])).unwrap();
+        assert_eq!(d[17..17 + 2 * COPY_CLASSES], [1.0; 2 * COPY_CLASSES]);
     }
 
     #[test]
@@ -30449,7 +30523,7 @@ impl Meter {
         crate::placedrt::second();
         crate::heaps::second(now);
         crate::heapfeed::line(frames);
-        copy_line(frames);
+        copy_line(frames, &mut self.plots);
         crate::shadow::back_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
