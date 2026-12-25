@@ -2367,7 +2367,12 @@ const TEXHEAP_GROWTH_REFUSED_BYTES: usize = 14;
 /// for the ceiling.
 const KEPT_DROPPED_AGAIN: usize = 15;
 const KEPT_CEILING_AGAIN: usize = 16;
-const COUNTS: usize = 17;
+/// Allocation bytes of the textures asked for again; only diagnostics track these.
+#[cfg(feature = "diagnostics")]
+const KEPT_DROPPED_AGAIN_BYTES: usize = 17;
+#[cfg(feature = "diagnostics")]
+const KEPT_CEILING_AGAIN_BYTES: usize = 18;
+const COUNTS: usize = if cfg!(feature = "diagnostics") { 19 } else { 17 };
 
 /// A failed attempt, separate from a skipped candidate or a cache hit.
 #[derive(Clone, Copy)]
@@ -2453,6 +2458,21 @@ pub(crate) fn kept_asked_again(why: KeptDrop) {
         KeptDrop::Ceiling => KEPT_CEILING_AGAIN,
     };
     add(count, 1);
+}
+
+/// Counts the old allocation's bytes when a texture is asked for again.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn kept_asked_again_bytes(why: KeptDrop, bytes: u64) {
+    count_kept_again_bytes(&COUNT, why, bytes);
+}
+
+#[cfg(feature = "diagnostics")]
+fn count_kept_again_bytes(count: &[AtomicU64; COUNTS], why: KeptDrop, bytes: u64) {
+    let i = match why {
+        KeptDrop::Target => KEPT_DROPPED_AGAIN_BYTES,
+        KeptDrop::Ceiling => KEPT_CEILING_AGAIN_BYTES,
+    };
+    count[i].fetch_add(bytes, Relaxed);
 }
 
 /// Counts a kept texture of `bytes` dropped for `why`.
@@ -2547,7 +2567,7 @@ fn format_budget_line(
 /// The counts `c` of [`line`], taken since the last line.
 fn since_line(c: &[u64; COUNTS]) -> String {
     let mb = |b: u64| b >> 20;
-    format!(
+    let text = format!(
         "since the last line: {} of {} looks over the target, {} kept textures dropped for it ({} MB) and {} for the \
          kept side's ceiling ({} MB), at least {} and {} asked for again within a minute of such a drop, {} textures placed in a heap made past the target, {} given a heap of their own; \
          of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB; {} heap drains rejected, \
@@ -2569,7 +2589,11 @@ fn since_line(c: &[u64; COUNTS]) -> String {
         c[DRIVER_REFUSED],
         c[TEXHEAP_GROWTH_REFUSED],
         mb(c[TEXHEAP_GROWTH_REFUSED_BYTES]),
-    )
+    );
+    #[cfg(feature = "diagnostics")]
+    let text = format!("{text}; old allocation bytes of kept textures asked for again: {} for target, {} for ceiling",
+        c[KEPT_DROPPED_AGAIN_BYTES], c[KEPT_CEILING_AGAIN_BYTES]);
+    text
 }
 
 #[cfg(test)]
@@ -2680,17 +2704,28 @@ mod tests {
         assert_eq!((s.local.system, s.local.budget, s.local.used), (12 * GB, 8 * GB, 6 * GB));
         assert_eq!((s.non_local_budget, s.non_local_used), (10 * GB, 9 * GB));
         assert_eq!(s.local.target(), 7936 * MB);
-        let counts = [17, 4, 5, 6 * MB, 7, 8, 19, 10, 11 * MB, 12, 13 * MB, 14, 15, 16, 17 * MB, 20, 21];
+        let mut counts = [0; COUNTS];
+        counts[..17].copy_from_slice(&[17, 4, 5, 6 * MB, 7, 8, 19, 10, 11 * MB, 12, 13 * MB, 14, 15, 16, 17 * MB, 20, 21]);
+        #[cfg(feature = "diagnostics")]
+        {
+            counts[KEPT_DROPPED_AGAIN_BYTES] = 123;
+            counts[KEPT_CEILING_AGAIN_BYTES] = 456;
+        }
+        let again_bytes = if cfg!(feature = "diagnostics") {
+            "; old allocation bytes of kept textures asked for again: 123 for target, 456 for ceiling"
+        } else {
+            ""
+        };
         assert_eq!(
             format_budget_line(s, "cache 0", "; heaps", counts, [3, 1, 2, 0, 0]),
-            "; the card's budget: target 7936 of a budget of 8192 (--card-budget), the use under it by 1792; \
+            format!("; the card's budget: target 7936 of a budget of 8192 (--card-budget), the use under it by 1792; \
              by class: cache 0 (what no pool names is with the required); heaps; since the last line: \
              4 of 17 looks over the target, 5 kept textures dropped for it (6 MB) and 12 for the kept side's \
              ceiling (13 MB), at least 20 and 21 asked for again within a minute of such a drop, 7 textures placed in a heap made \
              past the target, 8 given a heap of their own; \
              of 19 streamed textures placed 10 on 4 KiB, 11 MB less than at 64 KiB; 14 heap drains rejected, \
-             15 host texture requests refused; 16 texture-heap growth requests refused (17 MB requested); staging placed: 3 card-mapped, \
-             1 upload fallback, 2 upload over-budget; non-local memory: 9216 MB in use of 10240 MB"
+             15 host texture requests refused; 16 texture-heap growth requests refused (17 MB requested){again_bytes}; staging placed: 3 card-mapped, \
+             1 upload fallback, 2 upload over-budget; non-local memory: 9216 MB in use of 10240 MB")
         );
     }
 
@@ -3025,6 +3060,22 @@ mod tests {
         want[KEPT_CEILING] = 2;
         want[KEPT_CEILING_BYTES] = 7 << 20;
         assert_eq!(c, want);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn asked_again_bytes_are_separate_from_drop_bytes_and_counts() {
+        let count: [AtomicU64; COUNTS] = std::array::from_fn(|_| AtomicU64::new(0));
+        count_kept_again_bytes(&count, KeptDrop::Target, 123);
+        count_kept_again_bytes(&count, KeptDrop::Ceiling, 456);
+        count_kept_again_bytes(&count, KeptDrop::Ceiling, 789);
+        let c: [u64; COUNTS] = std::array::from_fn(|i| count[i].load(Relaxed));
+        let mut want = [0u64; COUNTS];
+        want[KEPT_DROPPED_AGAIN_BYTES] = 123;
+        want[KEPT_CEILING_AGAIN_BYTES] = 1245;
+        assert_eq!(c, want);
+        let text = since_line(&c);
+        assert!(text.contains("old allocation bytes of kept textures asked for again: 123 for target, 1245 for ceiling"), "{text}");
     }
 
     #[test]

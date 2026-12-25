@@ -2885,9 +2885,11 @@ impl<T: StoreTexture> Store<T> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
             if !self.dropped.is_empty()
-                && let Some(why) = self.dropped.asked(name, crate::host::now_ms())
+                && let Some(drop) = self.dropped.asked(name, crate::host::now_ms())
             {
-                crate::cardmem::kept_asked_again(why);
+                crate::cardmem::kept_asked_again(drop.why);
+                #[cfg(feature = "diagnostics")]
+                crate::cardmem::kept_asked_again_bytes(drop.why, drop.bytes);
             }
             return None;
         };
@@ -3215,7 +3217,15 @@ impl<T: StoreTexture> Store<T> {
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::kept_dropped(why, s.bytes);
-        self.dropped.note(name, why, crate::host::now_ms());
+        self.dropped.note(
+            name,
+            again::Asked {
+                why,
+                #[cfg(feature = "diagnostics")]
+                bytes: s.bytes,
+            },
+            crate::host::now_ms(),
+        );
         self.deferred.push(s.hosted);
         Some(s.bytes)
     }
