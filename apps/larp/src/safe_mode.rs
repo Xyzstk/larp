@@ -995,6 +995,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "MFG Unlocker off: its loader is not asked",
         },
         Override {
+            var: "LARP_RT_DECODE_IDLE_TRIM",
+            value: "0".to_owned(),
+            why: "keep the ordinary ray-tracing decode page cache policy",
+        },
+        Override {
             var: "LARP_MFG_UNLOCKER_DLL",
             value: String::new(),
             why: "no external MFG Unlocker DLL is named",
@@ -1306,6 +1311,18 @@ mod tests {
         // The one thing strict cannot apply early enough is said.
         assert_eq!(plan.left_alone.len(), 1);
         assert_eq!(plan.left_alone[0].0, "LARP_AGILITY");
+    }
+
+    #[test]
+    fn safe_recovery_disables_experimental_decode_idle_trim() {
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_RT_DECODE_IDLE_TRIM"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_RT_DECODE_IDLE_TRIM").count(), 1);
+            }
+        }
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RT_DECODE_IDLE_TRIM"), None);
     }
 
     #[test]

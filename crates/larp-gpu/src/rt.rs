@@ -165,7 +165,7 @@ const NONE: u32 = u32::MAX;
 /// the empty top level and the counters' buffer.
 struct Ready {
     device: ID3D12Device5,
-    decoded: Mutex<Vec<Arc<DecodePage<ID3D12Resource>>>>,
+    decoded: Mutex<Vec<DecodeSlot<ID3D12Resource>>>,
     decode: Pass,
     positions: Pass,
     /// The empty top level (built and run before anything could bind it),
@@ -5105,8 +5105,78 @@ struct DecodePage<R> {
     resource: R,
 }
 
+/// Cache ownership and the first sweep that found the page solely cache-owned.
+/// Checkout clears the observation while holding the same mutex.
+struct DecodeSlot<R> {
+    page: Arc<DecodePage<R>>,
+    idle_since: Option<u64>,
+}
+
+impl<R> DecodeSlot<R> {
+    fn new(page: Arc<DecodePage<R>>) -> Self {
+        Self { page, idle_since: None }
+    }
+
+    fn idle(&self) -> bool {
+        Arc::strong_count(&self.page) == 1
+    }
+}
+
+const DECODE_IDLE_MS: u64 = 5000;
+
+fn decode_trim_debt(figures: Option<crate::cardmem::Figures>) -> u64 {
+    figures
+        .filter(|f| f.budget != 0 && f.budget < crate::cardmem::SMALL_CARD)
+        .map_or(0, |f| f.used.saturating_sub(f.target()))
+}
+
+fn trim_decode_pages<R>(
+    pool: &Mutex<Vec<DecodeSlot<R>>>,
+    now: u64,
+    mut debt: u64,
+) -> u64 {
+    let Ok(mut slots) = pool.try_lock() else { return 0 };
+    // The slot is the only source of new leases. A sole owner under this lock
+    // implies no recording or submitted list holds this page. Start aging at
+    // the first observation of that condition, not when it was recorded.
+    let mut bytes = 0u64;
+    let released: Vec<_> = slots
+        .extract_if(.., |slot| {
+            if !slot.idle() {
+                slot.idle_since = None;
+                return false;
+            }
+            let since = *slot.idle_since.get_or_insert(now);
+            if debt == 0 || now.saturating_sub(since) < DECODE_IDLE_MS {
+                return false;
+            }
+            bytes = bytes.saturating_add(slot.page.bytes);
+            debt = debt.saturating_sub(slot.page.bytes);
+            true
+        })
+        .collect();
+    drop(slots);
+    // No pool or submission lock covers the final COM release.
+    drop(released);
+    bytes
+}
+
+/// On the existing host sweep, reclaim only idle decoded-input cache pages
+/// after a grace period and under positive sampled local memory debt.
+pub(crate) fn reclaim_idle_decode_pages(now: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| larp_core::switch::asked("LARP_RT_DECODE_IDLE_TRIM").unwrap_or(false)) {
+        return;
+    }
+    let Some(ready) = made() else { return };
+    let bytes = trim_decode_pages(&ready.decoded, now, decode_trim_debt(crate::cardmem::last_figures()));
+    if bytes != 0 {
+        tracing::debug!("ray tracing: idle decoded input cache reclaimed {bytes} bytes");
+    }
+}
+
 fn decode_page<R>(
-    pool: &Mutex<Vec<Arc<DecodePage<R>>>>,
+    pool: &Mutex<Vec<DecodeSlot<R>>>,
     bytes: u64,
     pressure: crate::commit_pressure::CommitPressure,
     mut make: impl FnMut(u64) -> Option<R>,
@@ -5122,15 +5192,18 @@ fn decode_page<R>(
     // Reset drops the list's lease under its deferred mutex. Keep a pool
     // reference to every busy page so reset cannot run its COM destructor.
     let excess = pages.len().saturating_sub(limit);
-    let trimmed: Vec<_> = pages.extract_if(.., |p| Arc::strong_count(p) == 1)
+    let trimmed: Vec<_> = pages.extract_if(.., |slot| slot.idle())
         .take(excess)
         .collect();
     // The pool is the only source of new leases. A recorded list holds its
     // Arc until reset after completion or discard, including on early exits.
-    let hit = pages.iter().take(limit)
-        .filter(|p| p.bytes >= bytes && Arc::strong_count(p) == 1)
-        .min_by_key(|p| p.bytes)
-        .cloned();
+    let hit = pages.iter_mut().take(limit)
+        .filter(|slot| slot.page.bytes >= bytes && slot.idle())
+        .min_by_key(|slot| slot.page.bytes)
+        .map(|slot| {
+            slot.idle_since = None;
+            slot.page.clone()
+        });
     drop(pages);
     drop(trimmed);
     if hit.is_some() {
@@ -5139,7 +5212,7 @@ fn decode_page<R>(
     // The card budget can run out even when system commit is normal.
     let resource = make(bytes).or_else(|| {
         let mut pages = pool.lock().unwrap_or_else(|e| e.into_inner());
-        let evicted: Vec<_> = pages.extract_if(.., |p| Arc::strong_count(p) == 1).collect();
+        let evicted: Vec<_> = pages.extract_if(.., |slot| slot.idle()).collect();
         drop(pages);
         if evicted.is_empty() {
             return None;
@@ -5151,9 +5224,9 @@ fn decode_page<R>(
     if limit != 0 && bytes <= DECODE_PAGE_LIMIT {
         let mut pages = pool.lock().unwrap_or_else(|e| e.into_inner());
         if pages.len() < limit {
-            pages.push(page.clone());
-        } else if let Some(slot) = pages.iter_mut().find(|p| p.bytes < bytes && Arc::strong_count(p) == 1) {
-            let old = std::mem::replace(slot, page.clone());
+            pages.push(DecodeSlot::new(page.clone()));
+        } else if let Some(slot) = pages.iter_mut().find(|slot| slot.page.bytes < bytes && slot.idle()) {
+            let old = std::mem::replace(slot, DecodeSlot::new(page.clone()));
             drop(pages);
             drop(old);
         }
@@ -11105,6 +11178,91 @@ mod rt_barrier_mode_tests {
     }
 
     #[test]
+    fn decode_trim_ages_only_sole_cache_owners_and_forgets_checkout() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        let pool = super::Mutex::new(Vec::new());
+        let busy = super::decode_page(&pool, 256, Normal, |_| Some(1)).unwrap();
+        let other = super::decode_page(&pool, 512, Normal, |_| Some(2)).unwrap();
+        drop(other);
+        assert_eq!(super::trim_decode_pages(&pool, 0, u64::MAX), 0);
+        assert_eq!(super::trim_decode_pages(&pool, 4999, u64::MAX), 0);
+        // Checkout between sweeps must cancel the old idle observation.
+        let reused = super::decode_page(&pool, 512, Normal, |_| None).unwrap();
+        assert_eq!(reused.resource, 2);
+        drop(reused);
+        assert_eq!(super::trim_decode_pages(&pool, 5000, u64::MAX), 0);
+        assert_eq!(super::trim_decode_pages(&pool, 9999, u64::MAX), 0);
+        // Zero debt cannot release, even at sufficient idle age.
+        assert_eq!(super::trim_decode_pages(&pool, 10000, 0), 0);
+        assert_eq!(super::trim_decode_pages(&pool, 10000, 1), 512);
+        assert_eq!(pool.lock().unwrap().len(), 1);
+        assert_eq!(busy.resource, 1);
+        drop(busy);
+        assert_eq!(super::trim_decode_pages(&pool, 10000, u64::MAX), 0);
+        assert_eq!(super::trim_decode_pages(&pool, 15000, u64::MAX), 256);
+        assert!(pool.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn decode_trim_full_cache_releases_only_sampled_logical_debt() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        let pool = super::Mutex::new(Vec::new());
+        let pages: Vec<_> = (0..super::DECODE_SLOTS).map(|id| {
+            super::decode_page(&pool, super::DECODE_PAGE_LIMIT, Normal, |_| Some(id)).unwrap()
+        }).collect();
+        drop(pages);
+        let kept = || pool.lock().unwrap().iter().map(|slot| slot.page.bytes).sum::<u64>();
+        assert_eq!(kept(), 64 << 20);
+        assert_eq!(super::trim_decode_pages(&pool, 0, 17 << 20), 0);
+        assert_eq!(super::trim_decode_pages(&pool, 5000, 17 << 20), 24 << 20);
+        assert_eq!(kept(), 40 << 20);
+        assert_eq!(super::trim_decode_pages(&pool, 5001, 0), 0);
+        assert_eq!(super::trim_decode_pages(&pool, 5002, u64::MAX), 40 << 20);
+        assert_eq!(kept(), 0);
+    }
+
+    #[test]
+    fn decode_trim_is_bounded_and_drops_pages_outside_pool_lock() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        use std::sync::{Arc, Weak};
+        struct Probe {
+            pool: Weak<super::Mutex<Vec<super::DecodeSlot<Probe>>>>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(pool) = self.pool.upgrade() {
+                    assert!(pool.try_lock().is_ok(), "page destructor under pool lock");
+                }
+            }
+        }
+        let pool = Arc::new(super::Mutex::new(Vec::new()));
+        let pages: Vec<_> = [256, 512, 1024].into_iter().map(|size| {
+            super::decode_page(&pool, size, Normal, |_| Some(Probe { pool: Arc::downgrade(&pool) })).unwrap()
+        }).collect();
+        drop(pages);
+        {
+            let _guard = pool.lock().unwrap();
+            assert_eq!(super::trim_decode_pages(&pool, 1, u64::MAX), 0);
+        }
+        assert_eq!(super::trim_decode_pages(&pool, 1, 0), 0);
+        assert_eq!(super::trim_decode_pages(&pool, 5001, 257), 768);
+        assert_eq!(pool.lock().unwrap().len(), 1);
+        assert_eq!(super::trim_decode_pages(&pool, 5001, 1), 1024);
+    }
+
+    #[test]
+    fn decode_trim_uses_known_positive_small_local_debt() {
+        use crate::cardmem::{Figures, SMALL_CARD};
+        let sample = |budget, used| Some(Figures { budget, system: budget, used });
+        let f = sample(4 << 30, 0).unwrap();
+        assert_eq!(super::decode_trim_debt(None), 0);
+        assert_eq!(super::decode_trim_debt(sample(0, 1)), 0);
+        assert_eq!(super::decode_trim_debt(sample(SMALL_CARD, u64::MAX)), 0);
+        assert_eq!(super::decode_trim_debt(sample(f.budget, f.target())), 0);
+        assert_eq!(super::decode_trim_debt(sample(f.budget, f.target() + 1)), 1);
+    }
+
+    #[test]
     fn decode_pages_are_aligned_and_exclusive_until_list_release() {
         use crate::commit_pressure::CommitPressure::Normal;
         let pool = super::Mutex::new(Vec::new());
@@ -11140,7 +11298,7 @@ mod rt_barrier_mode_tests {
             assert!(released.iter().all(|p| p.upgrade().is_none()));
             let pages = pool.try_lock().unwrap();
             assert_eq!(pages.len(), 1);
-            assert!(Arc::ptr_eq(&pages[0], &busy));
+            assert!(Arc::ptr_eq(&pages[0].page, &busy));
             Some(4)
         });
         assert_eq!(calls, 2);
@@ -11161,7 +11319,7 @@ mod rt_barrier_mode_tests {
         assert_eq!(calls, 1);
         let pages = pool.lock().unwrap();
         assert_eq!(pages.len(), 1);
-        assert!(std::sync::Arc::ptr_eq(&pages[0], &busy));
+        assert!(std::sync::Arc::ptr_eq(&pages[0].page, &busy));
     }
 
     #[test]

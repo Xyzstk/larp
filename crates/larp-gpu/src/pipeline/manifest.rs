@@ -642,6 +642,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // `host_sizes`): the same sizes either way, asked of the device once or at every ask; no
     // pipeline's description or translation follows from it, so an A/B keeps the manifest.
     "LARP_RT_SIZES_CACHE",
+    // Lifetime policy for already decoded temporary inputs; no PSO input.
+    "LARP_RT_DECODE_IDLE_TRIM",
     // Which submissions are sent in two parts and how many workers the
     // streaming pools have (`work_queue` `low_cpu_guard`): when work is done
     // and on which thread, never a pipeline's description.
@@ -2375,6 +2377,8 @@ mod tests {
         }
         // Whole names only: a longer name that starts with one still counts.
         assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
+        assert!(!affects_blobs(OsStr::new("LARP_RT_DECODE_IDLE_TRIM")));
+        assert!(affects_blobs(OsStr::new("LARP_RT_DECODE_IDLE_TRIM_EXTRA")));
         // Streamline's interface texture is larp's own: an A/B keeps the manifest.
         assert!(!affects_blobs(OsStr::new("LARP_SL_UI")));
         assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));

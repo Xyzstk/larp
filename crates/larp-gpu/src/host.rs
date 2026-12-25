@@ -3027,6 +3027,7 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::ahead::refresh_headroom(now);
     crate::heaps::reclaim_unused_ahead(now);
+    crate::rt::reclaim_idle_decode_pages(now);
     crate::shadow::let_go_idle();
     crate::ownedslab::trim_idle();
     let shed_target = crate::cardmem::copies_shed_target();
