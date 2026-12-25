@@ -2867,9 +2867,14 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
-/// Presents in a row with frame generation on at which DLSS-G said it showed
-/// no generated frame ([`quiet_step`]).
+/// Presents in a row with frame generation on and the game in front at which
+/// DLSS-G said it showed no generated frame ([`quiet_step`]).
 static QUIET: AtomicU32 = AtomicU32::new(0);
+/// The same with another window in front ([`behind_step`]).
+static BEHIND: AtomicU32 = AtomicU32::new(0);
+/// Of the presents of [`QUIET`], those DLSS-G was told to start its history
+/// anew at.
+static QUIET_RESETS: AtomicU32 = AtomicU32::new(0);
 
 /// So many presents in a row with frame generation on and no generated frame
 /// shown: the generator did not start (about ten seconds of play; DLSS-G
@@ -2879,18 +2884,79 @@ const QUIET_PRESENTS: u32 = 600;
 /// The count of presents in a row without a generated frame after one more
 /// at which `shown` frames were shown for the title's one, and whether this
 /// present is the one at which it is said ([`QUIET_PRESENTS`], once until a
-/// generated frame is shown again).
-fn quiet_step(quiet: u32, shown: u32) -> (u32, bool) {
-    if shown > 1 {
+/// generated frame is shown again). Only presents with the game in front
+/// count: behind another window DLSS-G generates nothing, and says that all is
+/// well (issue #109: 28 seconds of it were told as a generator that did not
+/// start).
+fn quiet_step(quiet: u32, shown: u32, in_front: bool) -> (u32, bool) {
+    if shown > 1 || !in_front {
         return (0, false);
     }
     let quiet = quiet.saturating_add(1);
     (quiet, quiet == QUIET_PRESENTS)
 }
 
-/// Frame generation is on through Streamline, yet no generated frame has
-/// been shown for [`QUIET_PRESENTS`] presents: whatever answers for DLSS-G
-/// accepted the options and generates nothing. That is what MFG Unlocker
+/// The count of presents in a row without a generated frame and with another
+/// window in front of the game, and whether it is said at this one.
+fn behind_step(behind: u32, shown: u32, in_front: bool) -> (u32, bool) {
+    if shown > 1 || in_front {
+        return (0, false);
+    }
+    let behind = behind.saturating_add(1);
+    (behind, behind == STALLED_PRESENTS)
+}
+
+/// What the bits of DLSS-G's status say (`sl::DLSSGStatus`).
+fn status_words(status: u32) -> String {
+    const WORDS: [&str; 5] = [
+        "the picture is too small",
+        "Reflex is not seen",
+        "the HDR format is not supported",
+        "the frame's constants are not valid",
+        "the back buffer's index was not asked for",
+    ];
+    if status == 0 {
+        return "all is well".to_owned();
+    }
+    let mut said: Vec<&str> = (0..WORDS.len()).filter(|bit| status >> bit & 1 != 0).map(|bit| WORDS[bit]).collect();
+    if status >> WORDS.len() != 0 {
+        said.push("something this version of Larp has no words for");
+    }
+    said.join(", ")
+}
+
+/// Why no generated frame was shown at `presents` presents in a row with the
+/// game in front, as far as it can be told: DLSS-G's `status`, the presents
+/// its history was started anew at (`resets`), and whether the frames depend
+/// on an unlocker (`unlocker`: a card DLSS-G does not run on by itself, or one
+/// loaded).
+fn quiet_reason(status: u32, resets: u32, presents: u32, unlocker: bool) -> String {
+    if status != 0 {
+        format!("DLSS-G says: {}", status_words(status))
+    } else if resets > presents / 2 {
+        "its history was started anew at most of the frames, so it had no two frames to generate between".to_owned()
+    } else if unlocker {
+        format!("the generator did not start; {REFUSED_ADVICE}")
+    } else {
+        "DLSS-G says all is well and generates nothing".to_owned()
+    }
+}
+
+/// [`quiet_reason`] of the run that goes on.
+fn quiet_reason_now() -> String {
+    use crate::mfg::Arch;
+    let runs_by_itself = matches!(crate::mfg::arch(), Arch::Ada | Arch::Blackwell);
+    quiet_reason(
+        FG_STATUS.load(Relaxed),
+        QUIET_RESETS.load(Relaxed),
+        QUIET.load(Relaxed),
+        !runs_by_itself || crate::mfg::external_loaded(),
+    )
+}
+
+/// Frame generation is on through Streamline and the game in front, yet no
+/// generated frame has been shown for [`QUIET_PRESENTS`] presents: whatever
+/// answers for DLSS-G accepted the options and generates nothing. That is what MFG Unlocker
 /// does on RTX 20/30 when its own start fails ("DLSS frame generation could
 /// not start on this GPU", #4478): Streamline says supported, the options
 /// are taken, and every present shows the title's frame alone. Never said
@@ -2989,6 +3055,9 @@ pub(crate) fn before_present(device: &ID3D12Device, frame: u64, size: [u32; 2]) 
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             return false;
         }
+        // A run of presents without a generated frame counts its own.
+        let resets = if QUIET.load(Relaxed) == 0 { 0 } else { QUIET_RESETS.load(Relaxed) };
+        QUIET_RESETS.store(resets + u32::from(constants.reset == abi::TRUE), Relaxed);
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
         // Where the picture is in the back buffer: all of it, or the middle
@@ -3500,11 +3569,11 @@ pub(crate) fn after_present(host: &crate::host::Host, own_present: bool, signall
         apply_after_present_state(&FG_PER, None);
         return;
     };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if !on {
+    let generated = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|s| s.on).map(|s| s.generated);
+    let Some(generated) = generated else {
         apply_after_present_state(&FG_PER, None);
         return;
-    }
+    };
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
@@ -3513,35 +3582,55 @@ pub(crate) fn after_present(host: &crate::host::Host, own_present: bool, signall
         apply_after_present_state(&FG_PER, None);
         return;
     }
-    let extra = apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
-    let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
-    QUIET.store(quiet, Relaxed);
-    if say && refused(quiet, crate::mfg::optiscaler().is_some()) {
-        tracing::warn!(
-            presents = quiet,
-            external_unlocker = crate::mfg::external_loaded(),
-            "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {REFUSED_ADVICE}"
-        );
-    }
-    SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
-    crate::overlay::perf::presented_more(u64::from(extra));
+    let shown = state.num_frames_actually_presented;
+    let extra = apply_after_present_state(&FG_PER, Some(shown));
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
             status = format_args!("{:#x}", state.status),
-            "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
+            "Streamline: DLSS Frame Generation status changed: {}",
+            status_words(state.status)
         );
     }
-    let shown = state.num_frames_actually_presented;
-    let counts = shown <= 1 && crate::mfg::optiscaler().is_none() && crate::overlay::perf::in_front();
-    if let Some(s) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && s.watch(state.status, shown, counts)
-    {
+    let optiscaler = crate::mfg::optiscaler().is_some();
+    // Windows is asked only where nothing was generated by DLSS-G itself.
+    let in_front = shown > 1 || optiscaler || crate::overlay::perf::in_front();
+    let (quiet, say) = quiet_step(QUIET.load(Relaxed), shown, in_front);
+    let (behind, left) = behind_step(BEHIND.load(Relaxed), shown, in_front);
+    let silent = QUIET.swap(quiet, Relaxed).max(BEHIND.swap(behind, Relaxed));
+    if say && refused(quiet, optiscaler) {
         tracing::warn!(
-            attempt = s.restarts,
-            most = MOST_RESTARTS,
-            "Streamline: no generated frame shown for {STALLED_PRESENTS} presents: DLSS Frame Generation is turned off for one present and on again"
+            presents = quiet,
+            times = generated + 1,
+            status = format_args!("{:#x}", state.status),
+            history_restarts = QUIET_RESETS.load(Relaxed),
+            external_unlocker = crate::mfg::external_loaded(),
+            "Streamline: DLSS Frame Generation is on and the game is in front, but no generated frame was shown: {}",
+            quiet_reason_now()
         );
+    }
+    if left {
+        tracing::info!(
+            presents = behind,
+            status = format_args!("{:#x}", state.status),
+            "Streamline: no generated frame is shown while the game is not the window in front; DLSS Frame Generation goes on once it is"
+        );
+    }
+    SHOWN.fetch_add(u64::from(shown), Relaxed);
+    crate::overlay::perf::presented_more(u64::from(extra));
+    let counts = shown <= 1 && !optiscaler && in_front;
+    if let Some(s) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if shown > 1 && !optiscaler && (silent >= STALLED_PRESENTS || s.restarts != 0) {
+            tracing::info!(presents_without = silent, restarts = s.restarts, shown, "Streamline: generated frames are shown again");
+        }
+        if s.watch(state.status, shown, counts) {
+            tracing::warn!(
+                attempt = s.restarts,
+                most = MOST_RESTARTS,
+                history_restarts = QUIET_RESETS.load(Relaxed),
+                "Streamline: no generated frame shown for {STALLED_PRESENTS} presents: DLSS Frame Generation is turned off for one present and on again"
+            );
+        }
     }
 }
 
@@ -3616,8 +3705,9 @@ pub(crate) fn status() -> Option<String> {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
         Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler().is_some()) => format!(
-            "DLSS-G through Streamline: {}x asked, but no generated frame is shown (the generator did not start: {REFUSED_ADVICE}).",
-            s.generated + 1
+            "DLSS-G through Streamline: {}x asked, but no generated frame is shown ({}).",
+            s.generated + 1,
+            quiet_reason_now()
         ),
         Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
@@ -3922,7 +4012,7 @@ pub(super) mod tests {
         let mut quiet = 0;
         let mut said = 0;
         for _ in 0..QUIET_PRESENTS * 3 {
-            let (next, say) = quiet_step(quiet, 1);
+            let (next, say) = quiet_step(quiet, 1, true);
             quiet = next;
             said += u32::from(say);
         }
@@ -3931,11 +4021,71 @@ pub(super) mod tests {
         assert!(!refused(quiet, true), "OptiScaler's frames are not in DLSS-G's count");
         assert!(!refused(QUIET_PRESENTS - 1, false));
         // DLSS-G says 0 before its first present: counted like 1.
-        assert_eq!(quiet_step(5, 0), (6, false));
+        assert_eq!(quiet_step(5, 0, true), (6, false));
         // A generated frame shown starts the count anew, and it is said again later.
-        assert_eq!(quiet_step(quiet, 3), (0, false));
-        assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1), (QUIET_PRESENTS, true));
-        assert_eq!(quiet_step(u32::MAX, 1), (u32::MAX, false));
+        assert_eq!(quiet_step(quiet, 3, true), (0, false));
+        assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1, true), (QUIET_PRESENTS, true));
+        assert_eq!(quiet_step(u32::MAX, 1, true), (u32::MAX, false));
+    }
+
+    /// Issue #109's log: 600 presents without a generated frame, the status 0
+    /// and no restart asked for, which only another window in front explains.
+    #[test]
+    fn a_game_behind_another_window_is_no_generator_that_did_not_start() {
+        let mut quiet = 0;
+        for _ in 0..QUIET_PRESENTS * 3 {
+            let say;
+            (quiet, say) = quiet_step(quiet, 1, false);
+            assert!(!say);
+        }
+        assert!(!refused(quiet, false));
+        // Back in front, the count starts there.
+        assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1, false), (0, false));
+    }
+
+    #[test]
+    fn another_window_in_front_is_said_once_each_time_it_comes() {
+        let said = |behind: &mut u32, presents: u32, shown, in_front| {
+            (0..presents)
+                .filter(|_| {
+                    let say;
+                    (*behind, say) = behind_step(*behind, shown, in_front);
+                    say
+                })
+                .count()
+        };
+        let mut behind = 0;
+        assert_eq!(said(&mut behind, STALLED_PRESENTS - 1, 1, false), 0, "a short look elsewhere");
+        assert_eq!(said(&mut behind, 1, 1, true), 0);
+        assert_eq!(said(&mut behind, STALLED_PRESENTS * 5, 1, false), 1);
+        // DLSS-G generates behind it all the same: nothing to say.
+        assert_eq!(said(&mut behind, 1, 4, false), 0);
+        assert_eq!(behind, 0);
+        assert_eq!(said(&mut behind, STALLED_PRESENTS * 5, 1, false), 1);
+        assert_eq!(said(&mut behind, STALLED_PRESENTS * 5, 1, true), 0);
+    }
+
+    #[test]
+    fn dlss_gs_status_is_said_in_words() {
+        assert_eq!(status_words(0), "all is well");
+        assert_eq!(status_words(1), "the picture is too small");
+        assert_eq!(status_words(2), "Reflex is not seen");
+        assert_eq!(status_words(4), "the HDR format is not supported");
+        assert_eq!(status_words(8), "the frame's constants are not valid");
+        assert_eq!(status_words(16), "the back buffer's index was not asked for");
+        assert_eq!(status_words(2 | 8), "Reflex is not seen, the frame's constants are not valid");
+        assert_eq!(status_words(2 | 32), "Reflex is not seen, something this version of Larp has no words for");
+    }
+
+    #[test]
+    fn a_silent_generator_is_given_its_reason() {
+        let of = |status, resets, unlocker| quiet_reason(status, resets, QUIET_PRESENTS, unlocker);
+        // Its own word comes first.
+        assert_eq!(of(2, QUIET_PRESENTS, true), "DLSS-G says: Reflex is not seen");
+        assert!(of(0, QUIET_PRESENTS / 2 + 1, true).contains("history was started anew"));
+        // The advice for the unlocker only where the frames hang on one.
+        assert!(of(0, QUIET_PRESENTS / 2, true).contains(REFUSED_ADVICE));
+        assert_eq!(of(0, 0, false), "DLSS-G says all is well and generates nothing");
     }
 
     #[test]
