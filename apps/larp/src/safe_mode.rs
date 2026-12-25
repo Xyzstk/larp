@@ -1019,6 +1019,12 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             value: "0".to_owned(),
             why: "restore normal device-local heap growth while recovering",
         },
+        // It only saves card memory, so it is off while recovering.
+        Override {
+            var: "LARP_LOCAL_SPARE_PRESSURE_TRIM",
+            value: "0".to_owned(),
+            why: "restore ordinary empty heap retirement while recovering",
+        },
         Override {
             var: "LARP_FRAME_GENERATION",
             value: "off".to_owned(),
@@ -1331,6 +1337,18 @@ mod tests {
     }
 
     #[test]
+    fn safe_mode_forces_local_spare_pressure_trim_off() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_LOCAL_SPARE_PRESSURE_TRIM"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&mode, "LARP_LOCAL_SPARE_PRESSURE_TRIM"), Some("0"));
+        }
+        let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
+        assert_eq!(value(&marker, "LARP_LOCAL_SPARE_PRESSURE_TRIM"), Some("0"));
+    }
+
+    #[test]
     fn strict_adds_no_upscaler_and_no_replacement_shaders() {
         let plan = plan(true, true, &cache(), Given::default());
         assert!(plan.strict);
@@ -1435,6 +1453,7 @@ mod tests {
             "LARP_NO_MODS=1",
             "LARP_MFG_UNLOCKER=0",
             "LARP_ADAPTIVE_CARD_HEAPS=0",
+            "LARP_LOCAL_SPARE_PRESSURE_TRIM=0",
             "LARP_FRAME_GENERATION=off",
             "LARP_FG_PICTURE_REUSE=0",
             "LARP_FG_HUDLESS_LAZY=0",

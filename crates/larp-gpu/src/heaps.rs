@@ -393,6 +393,21 @@ const SPARE_IDLE: Duration = Duration::from_secs(30);
 /// and releasing the same heap every frame.
 const CRITICAL_SPARE_IDLE: Duration = Duration::from_secs(5);
 
+fn local_spare_pressure_trim_in(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_LOCAL_SPARE_PRESSURE_TRIM", value).unwrap_or(false)
+}
+
+fn local_spare_pressure_trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| local_spare_pressure_trim_in(std::env::var_os("LARP_LOCAL_SPARE_PRESSURE_TRIM").as_deref()))
+}
+
+/// Only a known small local budget with a positive shortfall; never host or
+/// shared pressure, an absent sample, or equality with the target.
+fn local_spare_over_target(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.budget < crate::cardmem::SMALL_CARD && f.used > f.target())
+}
+
 fn pressure_idle_limit(pressure: crate::commit_pressure::CommitPressure) -> Option<Duration> {
     use crate::commit_pressure::CommitPressure;
     match pressure {
@@ -1646,21 +1661,39 @@ impl<T, R> Pool<T, R> {
 
 /// Called once a second during presentation (never under a title lock).
 /// Under commit pressure, reclaims all spares idle for [`pressure_idle_limit`].
-/// Otherwise reclaims any sole empty spare heap that has been continuously idle for
+/// Opt-in local pressure reclaims only empty card-backed spares idle for five
+/// seconds on a known small local budget over target; the cached sample is
+/// read before taking POOLS. Otherwise reclaims any sole empty spare heap that has been continuously idle for
 /// at least [`SPARE_IDLE`] and is not retained under `cardmem` (plus the
 /// opt-in `Brief` and `Geometry` spares unconditionally). Inspects only the per-kind `idle_spare`
 /// slots under `POOLS`, sampling `cardmem` only if a budget-sensitive spare is due.
 pub(crate) fn second(now: Instant) {
-    second_in(&POOLS, now, crate::commit_pressure::current(), current_spare_budget, release);
+    let local_pressure = local_spare_pressure_trim_on()
+        && local_spare_over_target(crate::cardmem::last_figures());
+    second_in(&POOLS, now, crate::commit_pressure::current(), local_pressure, current_spare_budget, release);
 }
 
 fn second_in<T, R>(
     table: &Mutex<[Pool<T, R>; KINDS]>,
     now: Instant,
     pressure: crate::commit_pressure::CommitPressure,
+    local_pressure: bool,
     read_budget: impl FnOnce() -> Option<SpareBudget>,
     mut retire: impl FnMut(Kind, Heap<T, R>),
 ) {
+    // The existing critical commit sweep already releases every eligible
+    // kind after five seconds. Otherwise shorten the window only for wholly
+    // empty local spares. Their pieces already returned through the normal
+    // lifetime path, and trim_idle rechecks the empty slot and its own age.
+    if local_pressure && pressure != crate::commit_pressure::CommitPressure::Critical {
+        let released = {
+            let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
+            trim_idle(&mut pools, now, CRITICAL_SPARE_IDLE, |kind| kind.place() != crate::hostmem::Place::Card)
+        };
+        for (kind, heap) in released {
+            retire(kind, heap);
+        }
+    }
     // Under pressure no kind is retained indefinitely, so no DXGI sample
     // or unlocked window is needed. Retire outside POOLS as in sweep_idle.
     if let Some(idle) = pressure_idle_limit(pressure) {
@@ -3688,6 +3721,153 @@ mod tests {
     }
 
     #[test]
+    fn local_spare_pressure_requires_opt_in_and_positive_small_local_shortfall() {
+        let enabled = |value: Option<&str>| local_spare_pressure_trim_in(value.map(std::ffi::OsStr::new));
+        for value in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("typo")] {
+            assert!(!enabled(value), "{value:?}");
+        }
+        for value in ["1", "on", "TRUE", "yes"] {
+            assert!(enabled(Some(value)), "{value:?}");
+        }
+        let figures = |budget, used| Some(crate::cardmem::Figures { budget, system: 12 << 30, used });
+        let small_target = (4 << 30) - (160 << 20);
+        for (f, want) in [
+            (None, false),
+            (figures(0, GIB), false),
+            (figures(4 << 30, small_target - 1), false),
+            (figures(4 << 30, small_target), false),
+            (figures(4 << 30, small_target + 1), true),
+            (figures(10 << 30, 10 << 30), false),
+            (figures(12 << 30, 12 << 30), false),
+        ] {
+            assert_eq!(local_spare_over_target(f), want);
+        }
+    }
+
+    #[test]
+    fn early_local_spare_sweep_never_retires_host_backing_or_live_pieces() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        let start = Instant::now();
+        for level in [Normal, Tight, Critical] {
+            let pools = Mutex::new([const { Pool::<u32, ()>::new() }; KINDS]);
+            {
+                let mut table = pools.lock().unwrap();
+                for kind in ALL_KINDS {
+                    let pool = &mut table[kind as usize];
+                    let size = match kind {
+                        Kind::Brief => 32 << 20,
+                        Kind::Geometry => 16 << 20,
+                        _ => HEAP,
+                    };
+                    pool.heaps.push(Some(Heap { heap: kind as u32, free: Free::first_taken(size, STEP), ahead: None }));
+                    assert!(pool.put_back(0, 0, STEP, || start).is_none());
+                }
+                let card = &mut table[Kind::Card as usize];
+                card.heaps.push(Some(Heap { heap: 99, free: Free::first_taken(HEAP, STEP), ahead: None }));
+            }
+            let sweep = |now, local| {
+                let mut released = Vec::new();
+                second_in(&pools, now, level, local, || panic!("no budget look before 30s"), |kind, heap| {
+                    assert!(pools.try_lock().is_ok(), "retire must run outside POOLS");
+                    assert!(heap.empty());
+                    released.push((kind, heap.free.size));
+                });
+                released
+            };
+            let due = start + CRITICAL_SPARE_IDLE;
+            assert!(sweep(due - Duration::from_millis(1), true).is_empty());
+            if level != Critical {
+                assert!(sweep(due, false).is_empty(), "off/calm keeps the 30s clock");
+            }
+            let released = sweep(due, true);
+            if level == Critical {
+                assert_eq!(released.len(), KINDS, "existing host-commit critical policy is unchanged");
+            } else {
+                assert_eq!(released, [(Kind::Card, HEAP), (Kind::Brief, 32 << 20), (Kind::Geometry, 16 << 20)]);
+                assert_eq!(released.iter().map(|(_, size)| size).sum::<u64>(), 176 << 20);
+            }
+            let table = pools.lock().unwrap();
+            let card = &table[Kind::Card as usize];
+            assert_eq!(card.heaps[1].as_ref().unwrap().heap, 99);
+            assert_eq!(card.heaps[1].as_ref().unwrap().free.bytes, HEAP - STEP);
+            for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+                assert_eq!(table[kind as usize].heaps[0].is_some(), level != Critical);
+            }
+        }
+    }
+
+    #[test]
+    fn early_local_spare_sweep_respects_replacement_and_reuse_clock() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        let start = Instant::now();
+        let pools = Mutex::new([const { Pool::<u32, ()>::new() }; KINDS]);
+        {
+            let mut table = pools.lock().unwrap();
+            let card = &mut table[Kind::Card as usize];
+            card.heaps.push(Some(Heap { heap: 1, free: Free::first_taken(PRESSURED_CARD_HEAP, STEP), ahead: None }));
+            card.heaps.push(Some(Heap { heap: 2, free: Free::first_taken(HEAP, STEP), ahead: None }));
+            assert!(card.put_back_with(0, 0, STEP, || start, || true).is_none());
+            let later = start + Duration::from_secs(4);
+            let dropped = card.put_back_with(1, 0, STEP, || later, || true).unwrap();
+            assert_eq!(dropped.free.size, PRESSURED_CARD_HEAP);
+            assert_eq!(card.idle_spare, Some((1, later)));
+        }
+        let sweep = |now| {
+            let mut released = Vec::new();
+            second_in(&pools, now, Normal, true, || panic!("no due 30s spare"), |kind, heap| {
+                assert!(pools.try_lock().is_ok());
+                released.push((kind, heap.heap, heap.free.size));
+            });
+            released
+        };
+        assert!(sweep(start + Duration::from_secs(5)).is_empty(), "old spare's clock must not transfer");
+        {
+            let mut table = pools.lock().unwrap();
+            let card = &mut table[Kind::Card as usize];
+            assert_eq!(card.cut(STEP).map(|(_, i, at, _, size)| (i, at, size)), Some((1, 0, HEAP)));
+            assert!(card.idle_spare.is_none());
+        }
+        assert!(sweep(start + Duration::from_secs(12)).is_empty(), "live piece cannot retire");
+        let return_at = start + Duration::from_secs(12);
+        {
+            let mut table = pools.lock().unwrap();
+            let card = &mut table[Kind::Card as usize];
+            assert!(card.put_back_with(1, 0, STEP, || return_at, || true).is_none());
+        }
+        assert!(sweep(return_at + CRITICAL_SPARE_IDLE - Duration::from_millis(1)).is_empty());
+        assert_eq!(sweep(return_at + CRITICAL_SPARE_IDLE), [(Kind::Card, 2, HEAP)]);
+    }
+
+    #[test]
+    fn smaller_return_does_not_restart_the_larger_spares_idle_clock() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        let start = Instant::now();
+        let pools = Mutex::new([const { Pool::<u32, ()>::new() }; KINDS]);
+        {
+            let mut table = pools.lock().unwrap();
+            let card = &mut table[Kind::Card as usize];
+            card.heaps.push(Some(Heap { heap: 1, free: Free::first_taken(HEAP, STEP), ahead: None }));
+            card.heaps.push(Some(Heap { heap: 2, free: Free::first_taken(PRESSURED_CARD_HEAP, STEP), ahead: None }));
+            assert!(card.put_back_with(0, 0, STEP, || start, || true).is_none());
+            let later = start + Duration::from_secs(4);
+            let dropped = card.put_back_with(1, 0, STEP, || later, || true).expect("excess smaller spare");
+            assert_eq!(dropped.free.size, PRESSURED_CARD_HEAP);
+            assert_eq!(card.idle_spare, Some((0, start)));
+        }
+        let sweep = |now| {
+            let mut released = Vec::new();
+            second_in(&pools, now, Normal, true, || panic!("no due 30s spare"), |kind, heap| {
+                assert!(pools.try_lock().is_ok());
+                released.push((kind, heap.heap, heap.free.size));
+            });
+            released
+        };
+        assert!(sweep(start + CRITICAL_SPARE_IDLE - Duration::from_millis(1)).is_empty());
+        assert_eq!(sweep(start + CRITICAL_SPARE_IDLE), [(Kind::Card, 1, HEAP)]);
+        assert!(sweep(start + CRITICAL_SPARE_IDLE + Duration::from_secs(4)).is_empty());
+    }
+
+    #[test]
     fn commit_pressure_expires_only_continuously_idle_spares() {
         use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
         assert!(should_retain_spare(Kind::Card, None));
@@ -3706,7 +3886,7 @@ mod tests {
             drop(table);
             let sweep = |at, level| {
                 let mut released = Vec::new();
-                second_in(&pools, at, level, || None, |kind, _| released.push(kind));
+                second_in(&pools, at, level, false, || None, |kind, _| released.push(kind));
                 released
             };
             assert!(sweep(due - Duration::from_millis(1), pressure).is_empty());
