@@ -176,6 +176,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-x86-64-v
 
 It writes `target\x86-64-v3\larp.exe` and `larp-diag.exe`, and keeps the caller's `RUSTFLAGS`. Copy them into `Larp\bin\`.
 
+For a separate native Windows LLVM profile-guided optimization experiment, see [Reproducible PGO candidates](docs/pgo-windows.md). Training and matched control/use artifacts stay outside the normal development target.
+
 ### Running a source build in place
 
 `cargo build --release -p larp` makes `target\release\larp.exe` and compiles the replacement shaders into `target\shader-replace\`, which `target\release\larp.exe` finds on its own. The other runtime files are redistributable SDK files that are not in this repository; they come with the **FULL** release package. Copying `larp.exe` into a FULL package's `Larp\bin\` (above) gives it all of them. To run `target\release\larp.exe` where it was built, give it each piece:
