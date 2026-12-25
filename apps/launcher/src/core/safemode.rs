@@ -41,7 +41,7 @@ impl SafeMode {
 }
 
 /// Whether `path` was last written at or after `since`.
-fn written_since(path: &Path, since: SystemTime) -> bool {
+pub(super) fn written_since(path: &Path, since: SystemTime) -> bool {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .is_ok_and(|t| t >= since)

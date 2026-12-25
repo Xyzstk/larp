@@ -1046,6 +1046,59 @@ fn messages_leave_by_themselves_but_problems_stay() {
     assert!(!has(&h, "Problem:"));
 }
 
+/// A run that fails says why, by the log of that run, and leads to the zip for a report.
+#[test]
+fn a_failed_run_says_why_and_offers_the_logs() {
+    use larpcity_launcher::core::Os;
+    let mut app = demo_app("ui-failed-run");
+    let root = app.larp_root();
+    // The wait keeps the time of the log clear of the start's, whatever the file
+    // system's clock.
+    let error = "Error: no replacement shaders: none of these folders exists:";
+    let (script, text) = match Os::current() {
+        Os::Windows => (
+            root.join("series-x.cmd"),
+            format!(
+                "@echo off\r\nping -n 2 127.0.0.1 >nul\r\necho {error} %~dp0bin\\shader-replace> \"%~dp0logs\\play.log\"\r\nexit /b 1\r\n"
+            ),
+        ),
+        Os::Linux => (
+            root.join("linux/run.sh"),
+            format!(
+                "#!/usr/bin/env bash\nsleep 1\necho '{error} /opt/shader-replace' > '{}'\nexit 1\n",
+                app.places().play_log.display()
+            ),
+        ),
+    };
+    std::fs::create_dir_all(app.places().play_log.parent().unwrap()).unwrap();
+    std::fs::write(script, text).unwrap();
+    app.play();
+    let mut h = harness(app, [1400.0, 800.0]);
+    let wait = |h: &mut H, text: &str| {
+        let start = Instant::now();
+        while !has(h, text) {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "no {text:?}: {:?}",
+                h.state().app.notices
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            h.run_steps(1);
+        }
+    };
+    wait(&mut h, "The game ended with code 1.");
+    assert!(has(&h, "shader-replace is missing") && has(&h, "UPDATE zip"));
+    let console = h.state().app.console.snapshot();
+    assert!(
+        console.iter().any(|l| l.contains("shader-replace is missing")),
+        "the reason is in the Console too: {console:?}"
+    );
+    // A new message is measured in its first frame and moved to the corner in the next.
+    h.run_steps(3);
+    h.get_by_label("Collect logs").click();
+    wait(&mut h, "Report written");
+}
+
 #[test]
 fn find_it_for_me_and_dropped_mods() {
     let home = scratch("ui-find");

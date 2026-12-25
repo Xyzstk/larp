@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod config;
 pub mod discord;
 pub mod download;
+pub mod endreason;
 pub(crate) mod failpoint;
 pub mod game;
 pub mod gamesettings;

@@ -487,6 +487,7 @@ fn toasts(ctx: &egui::Context, app: &mut App, p: &Palette, above: f32) {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
     let mut dismiss = None;
+    let mut run = None;
     let mut focus_inside = false;
     let width = (ctx.content_rect().width() - 32.0).min(440.0);
     let area = egui::Area::new(egui::Id::new("toasts"))
@@ -531,6 +532,18 @@ fn toasts(ctx: &egui::Context, app: &mut App, p: &Palette, above: f32) {
                                         ui.label(theme::strong(format!("{word}:")).color(colour));
                                         ui.label(&n.text);
                                     });
+                                    if let Some(reason) = &n.reason {
+                                        ui.label(reason);
+                                    }
+                                    if let Some((name, action)) = &n.offer {
+                                        let offer = ui.button(*name).on_hover_text(
+                                            "Makes one zip for a bug report, with personal paths replaced",
+                                        );
+                                        focus_inside |= offer.has_focus();
+                                        if offer.clicked() {
+                                            run = Some(action.clone());
+                                        }
+                                    }
                                     ui.add_space(4.0);
                                 },
                             );
@@ -557,5 +570,8 @@ fn toasts(ctx: &egui::Context, app: &mut App, p: &Palette, above: f32) {
     ctx.data_mut(|d| d.insert_temp(hold_id, held));
     if let Some(i) = dismiss {
         app.notices.remove(i);
+    }
+    if let Some(action) = run {
+        app.run_action(action);
     }
 }

@@ -15,8 +15,8 @@ use crate::core::settings_schema::{self, Setting, Target};
 use crate::core::stats::{Session, Stats};
 use crate::core::userenv::UserEnv;
 use crate::core::{
-    Os, achievements, discord, download, game, gpu, install, larp, links, logs, mods, net::Net,
-    releases, safemode, saves, stats, sysinfo, timefmt, update,
+    Os, achievements, discord, download, endreason, game, gpu, install, larp, links, logs, mods,
+    net::Net, releases, safemode, saves, stats, sysinfo, timefmt, update,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -72,6 +72,10 @@ pub enum NoticeKind {
 pub struct Notice {
     pub kind: NoticeKind,
     pub text: String,
+    /// Why, in a line of its own under the text.
+    pub reason: Option<String>,
+    /// A button under the text and what it does.
+    pub offer: Option<(&'static str, Action)>,
     /// When it appeared: notes and confirmations leave by themselves, problems stay.
     pub shown: std::time::Instant,
 }
@@ -473,11 +477,24 @@ impl App {
     }
 
     pub fn notify(&mut self, kind: NoticeKind, text: impl Into<String>) {
-        let text = text.into();
+        self.notify_with(kind, text.into(), None, None);
+    }
+    fn notify_with(
+        &mut self,
+        kind: NoticeKind,
+        text: String,
+        reason: Option<String>,
+        offer: Option<(&'static str, Action)>,
+    ) {
         self.console.push(format!("[launcher] {text}"));
+        if let Some(reason) = &reason {
+            self.console.push(format!("[launcher] {reason}"));
+        }
         self.notices.push(Notice {
             kind,
             text,
+            reason,
+            offer,
             shown: std::time::Instant::now(),
         });
         if self.notices.len() > 4 {
@@ -1520,7 +1537,6 @@ impl App {
         if let Some(mut p) = self.presence.take() {
             let _ = p.clear();
         }
-        const REPORT: &str = "Open Console and choose \"Collect logs for a bug report\" to get a zip for the report.";
         if ended.stopped {
             self.notify(
                 NoticeKind::Info,
@@ -1535,20 +1551,14 @@ impl App {
                 ),
             );
         } else if let Some(signal) = ended.signal {
-            self.notify(
-                NoticeKind::Error,
-                format!("The game was ended by signal {signal}. {REPORT}"),
-            );
+            self.game_failed(format!("The game was ended by signal {signal}."), run.began);
         } else if code == 0 {
             self.notify(
                 NoticeKind::Info,
                 format!("The game closed after {}.", timefmt::span(seconds)),
             );
         } else {
-            self.notify(
-                NoticeKind::Error,
-                format!("The game ended with code {code}. {REPORT}"),
-            );
+            self.game_failed(format!("The game ended with code {code}."), run.began);
         }
         let data = self.data_dir();
         self.load_achievements(&data);
@@ -1556,6 +1566,23 @@ impl App {
         self.reload_game_settings();
         // However the run ended: the saves it made are there.
         self.sync_in(crate::core::savesync::Phase::AfterPlay);
+    }
+
+    /// Says how the run started at `since` failed, why by its log, and offers the zip
+    /// for a bug report.
+    fn game_failed(&mut self, how: String, since: std::time::SystemTime) {
+        let reason = endreason::of_run(
+            &self.places().play_log,
+            since,
+            &self.build_line(),
+            &logs::Redactor::for_this_pc(&self.cfg.game_dir),
+        );
+        self.notify_with(
+            NoticeKind::Error,
+            how,
+            reason,
+            Some(("Collect logs", Action::CollectLogs)),
+        );
     }
 
     // ---------------------------------------------------------------- releases

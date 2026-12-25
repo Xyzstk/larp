@@ -174,6 +174,8 @@ The Console page shows what LARP's launcher prints. **Collect logs for a bug rep
 
 Your user name, home folder, PC name and game folder are replaced in every text file. Saves are never included. Look through the zip before attaching it to an issue.
 
+When the game ends with an error, the message names the exit code and, under it, the reason LARP gave at the end of `play.log`. **Collect logs** in that message makes the same zip.
+
 ## Keyboard and screen readers
 
 | Key | Does |

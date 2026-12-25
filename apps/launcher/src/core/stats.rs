@@ -36,7 +36,7 @@ pub fn parse_frame_report(line: &str) -> Option<FrameReport> {
 
 /// `line` without the colour codes (`ESC [ ... m`) LARP writes between the parts of its
 /// log lines.
-fn without_colours(line: &str) -> Cow<'_, str> {
+pub(super) fn without_colours(line: &str) -> Cow<'_, str> {
     if !line.contains('\u{1b}') {
         return Cow::Borrowed(line);
     }
