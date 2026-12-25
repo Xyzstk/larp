@@ -3260,16 +3260,19 @@ mod tests {
         assert_eq!(scale_from_env("junk"), None);
     }
 
-    /// `s` read from a variable of its own (`LARP_TEST_ENV_<key>`), so no
-    /// other test or the user's environment can race it.
+    /// `def` read from a variable of this call's own (`LARP_TEST_ENV_<key>_<n>`),
+    /// so neither the user's environment nor another test that reads the same
+    /// option at the same time can race it.
     fn own_env(def: &Setting, value: &str) -> Option<(String, f64)> {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CALLS.fetch_add(1, Ordering::Relaxed);
         let var: &'static str =
-            Box::leak(format!("LARP_TEST_ENV_{}", def.key.to_ascii_uppercase()).into_boxed_str());
+            Box::leak(format!("LARP_TEST_ENV_{}_{n}", def.key.to_ascii_uppercase()).into_boxed_str());
         let s = Setting {
             env: Some(var),
             ..*def
         };
-        // SAFETY: only this test reads or writes this variable.
+        // SAFETY: only this call reads or writes this variable.
         unsafe { std::env::set_var(var, value) };
         let got = env(&s, &mut Vec::new());
         // SAFETY: as above.
