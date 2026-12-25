@@ -635,11 +635,13 @@ pub(crate) fn note_dropped(p: &Pending) {
         return;
     }
     *dropped = Some((1, frame, frame));
+    FIRST_DROPPED_PIPELINES.fetch_add(1, Ordering::Relaxed);
     drop(dropped);
     tracing::debug!(
         frame,
         lasting = p.lasting(),
         shaders = %p.named(),
+        first_dropped_pipelines = FIRST_DROPPED_PIPELINES.load(Ordering::Relaxed),
         "pipeline: a draw or dispatch dropped while it is being made (the first with this pipeline)"
     );
 }
@@ -1459,17 +1461,20 @@ fn quad_variant_waits() -> bool {
 /// later frame (`frame > F_max`) escalates to `DefaultPath` (#335). With one
 /// ([`super::grace`]), each later frame's miss is recorded here until the
 /// window is used up.
-fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
+///
+/// Whether this is the pipeline's first miss: true for one of the callers.
+fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) -> bool {
     // Clamp below the sentinel so a pathological `u64::MAX` frame can never
     // re-open `BudgetedWait::Wait`.
     let recorded = frame.min(NO_DROPPED_FRAME - 1);
-    let _ = dropped_frame.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+    let before = dropped_frame.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
         if cur == NO_DROPPED_FRAME || recorded > cur {
             Some(recorded)
         } else {
             None
         }
     });
+    before == Ok(NO_DROPPED_FRAME)
 }
 
 #[cfg(test)]
@@ -1541,7 +1546,9 @@ fn run_budgeted_wait_graced(
         if !is_ready() {
             // The window first: a later frame that sees the miss must find it open, or it waits in full.
             lost(frame, ticket);
-            record_budget_miss(dropped_frame, frame);
+            if record_budget_miss(dropped_frame, frame) {
+                BUDGET_MISSED.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     action
@@ -2075,6 +2082,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 }
                 Claimed::NoPermit => {
                     LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+                    PERMIT_DENIED.fetch_add(1, Ordering::Relaxed);
                 }
                 Claimed::NotQueued => {}
             }
@@ -2457,6 +2465,7 @@ fn make_here_or_bump(p: &Arc<Pending>) -> bool {
                 }
                 Claimed::NoPermit => {
                     LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+                    PERMIT_DENIED.fetch_add(1, Ordering::Relaxed);
                 }
                 Claimed::NotQueued => {}
             }
@@ -4241,6 +4250,16 @@ enum Claimed<'a> {
 /// permit was free ([`claim`]), and compute pipelines a title thread waited
 /// for a worker to make ([`wait_for`]): made on that thread before.
 static LEFT_TO_WORKERS: AtomicU64 = AtomicU64::new(0);
+/// Of [`LEFT_TO_WORKERS`], the graphics ones: a title thread asked for a compile permit and none
+/// was free. Attempts, not pipelines: a wait asks again.
+static PERMIT_DENIED: AtomicU64 = AtomicU64::new(0);
+/// Pipelines whose first use missed the budget of `LARP_PIPELINE_WAIT_MS`, so that its draw was
+/// left out for that frame ([`record_budget_miss`]).
+static BUDGET_MISSED: AtomicU64 = AtomicU64::new(0);
+/// Pipelines with a draw or dispatch dropped for any reason while they were made
+/// ([`note_dropped`]).
+#[cfg(feature = "diagnostics")]
+static FIRST_DROPPED_PIPELINES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct HistoricalGraphics {
@@ -5509,6 +5528,8 @@ fn say_drained() {
             loaded = LOADED.load(Ordering::Relaxed),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             left_to_workers_by_title_threads = LEFT_TO_WORKERS.load(Ordering::Relaxed),
+            permit_denied_attempts = PERMIT_DENIED.load(Ordering::Relaxed),
+            left_out_past_wait_budget = BUDGET_MISSED.load(Ordering::Relaxed),
             created_in_play = from_blob.n + compiled.n,
             created_in_play_from_blob = from_blob.n,
             from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
@@ -7518,6 +7539,40 @@ mod tests {
             unreplaced_quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    #[test]
+    fn a_pipelines_first_budget_miss_is_told_once() {
+        let dropped = AtomicU64::new(NO_DROPPED_FRAME);
+        assert!(record_budget_miss(&dropped, 12), "the first");
+        // Two threads of the same frame, an older frame's and a newer one's.
+        for later in [12, 11, 13, u64::MAX] {
+            assert!(!record_budget_miss(&dropped, later), "{later}");
+        }
+        assert!(record_budget_miss(&AtomicU64::new(NO_DROPPED_FRAME), u64::MAX));
+    }
+
+    #[test]
+    fn of_threads_that_miss_a_budget_together_one_is_the_first() {
+        for round in 0..200u64 {
+            let dropped = AtomicU64::new(NO_DROPPED_FRAME);
+            let start = std::sync::Barrier::new(4);
+            let firsts: usize = std::thread::scope(|s| {
+                let threads: Vec<_> = (0..4u64)
+                    .map(|i| {
+                        let (dropped, start) = (&dropped, &start);
+                        s.spawn(move || {
+                            start.wait();
+                            // Each waits again, as a draw of the next frame does.
+                            (0..3).filter(|again| record_budget_miss(dropped, round + i + again)).count()
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).sum()
+            });
+            assert_eq!(firsts, 1, "round {round}");
+            assert_eq!(dropped.load(Ordering::Acquire), round + 5, "the newest frame stays");
+        }
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
