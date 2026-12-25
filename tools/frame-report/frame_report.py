@@ -231,6 +231,190 @@ def _logical_lines(lines):
         yield start, logical
 
 
+HOSTMEM_MARKER = "host memory account: "
+HOSTMEM_SCHEMA = "larp-hostmem-account@1"
+HOSTMEM_POOLS = frozenset({
+    "pool.streamed", "pool.textures", "pool.copies", "pool.fed_heap",
+    "pool.geometry", "pool.ray_tracing", "pool.bind", "pool.frame_gen",
+    "pool.sharpen", "pool.stabilise", "pool.ray_reconstruction", "pool.upload",
+    "pool.read_back", "pool.diagnostics", "pool.alias_pool",
+})
+_HOSTMEM_HEADER = re.compile(r"^(\S+)\s+DEBUG\s+larp_gpu::hostmem:\s+host memory account: (.*)$")
+_HOSTMEM_UNBOUND_HEADER = re.compile(r"^\s*(?:(?:\S+\s+)?DEBUG\s+)?larp_gpu::hostmem:\s+host memory account: ")
+_HOSTMEM_FIELDS = {"schema", "pool_bytes_card_pc", "heap_free_bytes_card_pc",
+                   "streamed_heap_free_bytes", "kept_mip_bytes", "streamed_allocator",
+                   "dxgi", "untagged_objects_since_start"}
+_HOSTMEM_ALLOCATOR_FIELDS = {"heap_bytes", "taken_bytes"}
+_HOSTMEM_DXGI_FIELDS = {"local_used_bytes", "local_budget_bytes",
+                        "nonlocal_used_bytes", "nonlocal_budget_bytes"}
+_HOSTMEM_CADENCE = 30
+_HOSTMEM_MAX_RECORD = 16_384
+_HOSTMEM_MAX_SAMPLES = 10_000
+
+
+def _hostmem_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate host-memory field")
+        obj[key] = value
+    return obj
+
+
+def _hostmem_u64(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
+def _hostmem_pair(value):
+    return type(value) is list and len(value) == 2 and all(_hostmem_u64(x) for x in value)
+
+
+def _hostmem_fields(value, fields):
+    return type(value) is dict and set(value) == fields
+
+
+def _hostmem_optional_counts(value, fields):
+    return value is None or (_hostmem_fields(value, fields) and all(_hostmem_u64(x) for x in value.values()))
+
+
+def _hostmem_account(text):
+    """Validate the producer's versioned numeric object; never infer missing values."""
+    account = json.loads(text, object_pairs_hook=_hostmem_object)
+    if not (_hostmem_fields(account, _HOSTMEM_FIELDS) and account["schema"] == HOSTMEM_SCHEMA
+            and _hostmem_fields(account["pool_bytes_card_pc"], HOSTMEM_POOLS)
+            and all(_hostmem_pair(x) for x in account["pool_bytes_card_pc"].values())
+            and _hostmem_pair(account["heap_free_bytes_card_pc"])
+            and all(_hostmem_u64(account[key]) for key in ("streamed_heap_free_bytes", "kept_mip_bytes",
+                                                            "untagged_objects_since_start"))
+            and _hostmem_optional_counts(account["streamed_allocator"], _HOSTMEM_ALLOCATOR_FIELDS)
+            and _hostmem_optional_counts(account["dxgi"], _HOSTMEM_DXGI_FIELDS)):
+        raise ValueError("invalid host-memory account object")
+    return account
+
+
+def _elapsed_ticks(left, right):
+    delta = right[0] - left[0]
+    return (delta.days * 86_400 + delta.seconds) * 10_000_000 + delta.microseconds * 10 + right[1] - left[1]
+
+
+def _bound_utc(instant, tick=0):
+    if tick:
+        return instant.isoformat(timespec="microseconds").replace("+00:00", f"{tick}Z")
+    return instant.isoformat().replace("+00:00", "Z")
+
+
+class HostmemAccounts:
+    """Optional raw numeric account snapshots in an explicit scored UTC range.
+
+    Observe the same physical line iterator as the presentation parser. Only
+    accept the producer's timestamped DEBUG record and raw two-space JSON
+    continuations; do not apply the legacy heuristic for wrapped prose to
+    digits or JSON strings.
+    """
+    def __init__(self, start, end, *, start_tick=0, end_tick=0):
+        self.start, self.end = start, end
+        self.start_tick, self.end_tick = start_tick, end_tick
+        self.pending = None
+        self.samples = []
+        self.last = None
+        self.invalid = 0
+        self.unbound = 0
+
+    def _finish(self):
+        if self.pending is None:
+            return
+        instant, text = self.pending
+        self.pending = None
+        try:
+            account = _hostmem_account(text)
+        except (ValueError, RecursionError):
+            self.invalid += 1
+            return
+        self.samples.append((instant, account))
+
+    def _append(self, instant, text):
+        if len(text) > _HOSTMEM_MAX_RECORD:
+            self.invalid += 1
+            self.pending = None
+            return
+        self.pending = (instant, text)
+        # Each producer continuation except the last ends in a comma.
+        # Finish immediately at a possible JSON end, never consume another
+        # record or arbitrary prose after a complete object.
+        if text.rstrip().endswith("}"):
+            self._finish()
+
+    def _feed(self, raw):
+        if self.pending is None and HOSTMEM_MARKER not in raw:
+            return
+        line = _ANSI_RE.sub("", raw.rstrip("\r\n"))
+        if self.pending is not None:
+            if line.startswith("  ") and not _starts_new_line(line) and HOSTMEM_MARKER not in line:
+                instant, text = self.pending
+                if len(text) + 1 + len(line) > _HOSTMEM_MAX_RECORD:
+                    self.invalid += 1
+                    self.pending = None
+                else:
+                    self._append(instant, text + "\n" + line)
+                return
+            self._finish()
+        if HOSTMEM_MARKER not in line:
+            return
+        match = _HOSTMEM_HEADER.fullmatch(line)
+        if not match:
+            # A wrapped or unzoned producer marker cannot be timed safely.
+            # Ignore a mention of the marker by another log target.
+            if _HOSTMEM_UNBOUND_HEADER.match(line):
+                self.unbound += 1
+            return
+        try:
+            instant = timestamp(match[1])
+        except ValueError:
+            self.unbound += 1
+            return
+        if not ((self.start, self.start_tick) <= (instant, 0) < (self.end, self.end_tick)):
+            return
+        if (self.last is not None and instant <= self.last) or len(self.samples) >= _HOSTMEM_MAX_SAMPLES:
+            self.invalid += 1
+            return
+        self.last = instant
+        self._append(instant, match[2])
+
+    def observe(self, lines):
+        for raw in lines:
+            self._feed(raw)
+            yield raw
+        self._finish()
+
+    def summary(self):
+        if not self.samples and not self.invalid and not self.unbound:
+            return None
+        instants = [instant for instant, _ in self.samples]
+        left, right = (self.start, self.start_tick), (self.end, self.end_tick)
+        cadence_ticks = _HOSTMEM_CADENCE * 10_000_000
+        nominal_floor = _elapsed_ticks(left, right) // cadence_ticks
+        # Coverage is a cadence hint, not knowledge of what occurred between
+        # samples. Keep even the seventh bound digit for the gap checks.
+        edges = [left, *((instant, 0) for instant in instants), right]
+        largest_gap = max(_elapsed_ticks(a, b) for a, b in zip(edges, edges[1:]))
+        incomplete = (self.invalid or self.unbound or not instants
+                      or len(instants) < nominal_floor or largest_gap > 2 * cadence_ticks)
+        return {
+            "status": "incomplete" if incomplete else "sampled_only",
+            "window_start_utc": _bound_utc(self.start, self.start_tick),
+            "window_end_utc": _bound_utc(self.end, self.end_tick),
+            "nominal_interval_seconds": _HOSTMEM_CADENCE,
+            "nominal_floor_samples": nominal_floor,
+            "selected_sample_count": len(instants),
+            "invalid_records": self.invalid,
+            "unbound_records": self.unbound,
+            "largest_gap_including_window_edges_seconds": largest_gap / 10_000_000 if instants else None,
+            "continuous_coverage_verified": False,
+            "samples": [{"utc": _bound_utc(instant), "account": account}
+                        for instant, account in self.samples],
+        }
+
+
 def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
     row = None
     for lineno, line in _logical_lines(lines):
@@ -374,13 +558,16 @@ if __name__ == "__main__":
         start, end = time_bound(args.start), time_bound(args.end)
         if start >= end:
             parser.error("start must be earlier than end")
+        hostmem = HostmemAccounts(start[0], end[0], start_tick=start[1], end_tick=end[1])
         with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
-            rows = list(windows(src, start[0], end[0], start_tick=start[1], end_tick=end[1]))
+            rows = list(windows(hostmem.observe(src), start[0], end[0], start_tick=start[1], end_tick=end[1]))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     if not rows:
         parser.error("No complete windows in this UTC range")
     result = summarize(rows)
+    if (account := hostmem.summary()) is not None:
+        result["hostmem_account"] = account
     csv_path = args.output.parent / (args.output.name + ".csv")
     json_path = args.output.parent / (args.output.name + ".json")
     if csv_path.exists() or json_path.exists():

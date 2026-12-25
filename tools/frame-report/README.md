@@ -139,6 +139,60 @@ When the log includes the card-memory summary, the CSV also records per-window
 VRAM and shared GPU-memory use and budgets. The JSON reports peak VRAM and
 shared-memory use, their peak budget percentages, and per-field coverage.
 
+## Diagnostic host-device pool snapshots
+
+A diagnostics build with the `larp_gpu::hostmem` debug target enabled logs
+`host memory account: ` followed by a `larp-hostmem-account@1` JSON object at
+the existing host-memory report cadence (about every 30 seconds; default
+release/info logging does not emit it). Keep the same log filter and build
+in each diagnostic A/B arm. There is no extra look at DXGI or the allocator;
+the numeric line uses the same readings as the human account line. Retain the
+raw timestamped log and only select complete objects within the scored UTC
+window. The optional `hostmem_account` object in `frame_report.py`'s existing JSON
+summary retains those exact complete byte-valued snapshots with their UTC
+timestamps in the requested inclusive/exclusive window. The reader accepts
+the producer's timestamped DEBUG target and raw indented JSON continuations;
+hard-wrapped/corrupt numbers or partial objects are not reconstructed. Use raw
+logs. Older captures without selected markers keep the same output format,
+and the frame-window CSV and existing pacing metrics are unchanged.
+
+`sampled_only` means the records cover the nominal 30 s cadence hint without
+detected missing/corrupt records; it never certifies continuous coverage.
+`incomplete` indicates malformed/unbound or non-increasing records, fewer
+samples than the nominal floor of duration / 30 s, or a gap including window
+edges over 60 s. Valid sparse observations remain diagnostic. Coverage includes
+the selected sample count and largest gap, not an interpolated trace.
+Present windows and these account snapshots have different cadences; do not
+interpolate a missing snapshot or infer a true instantaneous peak.
+
+All numeric memory fields are integer **bytes**:
+
+- `pool_bytes_card_pc` uses stable untranslated pool keys, with one
+  `[card, pc]` pair for every pool including zero. These counters represent
+  tagged committed/whole-heap allocations and pieces, including allocations
+  waiting for their last reference or resource destruction; they are not live
+  title payload or measured resident bytes.
+- `heap_free_bytes_card_pc` is accounted free heap capacity. The
+  `streamed_heap_free_bytes` is a subset of its card value. The
+  `streamed_allocator` is the same allocator's heap/taken sample already
+  included in streamed pool/free counters, or null before it is initialized.
+  `kept_mip_bytes` is a separately sampled subset of streamed textures, not
+  another allocation. Do not add these subsets again.
+- `dxgi` gives the local/nonlocal budget and current usage sampled for the
+  human account line, or null if unavailable. DXGI observations and allocation
+  accounting are not interchangeable. The human report's difference between
+  the two is not an authoritative driver-owned allocation count.
+- `untagged_objects_since_start` is a cumulative number of objects whose
+  private-data accounting tag was refused, not bytes. Sampling across
+  atomics, the streamed allocator, and DXGI is not a single synchronized
+  residency snapshot. A nonzero untagged count makes the account incomplete.
+
+No field asserts immediately reclaimable or fence-releasable bytes; inspect
+pool-specific lifetime evidence separately. This optional JSON block does
+not supply a frame-window metric or a new comparison verdict. The existing
+route runner and whole-run analyzer are otherwise unchanged; no global
+pressure policy is introduced.
+
 ## Compare host-memory captures
 
 `memory_ab.py` compares two timestamped `memory.csv` files, such as those

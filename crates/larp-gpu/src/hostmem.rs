@@ -125,9 +125,9 @@ pub(crate) const POOLS: [Pool; 15] = [
 const N: usize = POOLS.len();
 
 impl Pool {
-    /// Its name in the log line and on the panel (20 characters at most).
-    pub(crate) fn name(self) -> &'static str {
-        let (key, fallback) = match self {
+    /// Stable localization key and fallback display name.
+    fn name_parts(self) -> (&'static str, &'static str) {
+        match self {
             Pool::Streamed => ("pool.streamed", "streamed textures"),
             Pool::Textures => ("pool.textures", "texture objects"),
             Pool::Copies => ("pool.copies", "title memory copies"),
@@ -143,7 +143,12 @@ impl Pool {
             Pool::ReadBack => ("pool.read_back", "read-backs"),
             Pool::Diagnostics => ("pool.diagnostics", "diagnostics"),
             Pool::AliasPool => ("pool.alias_pool", "alias pool, shared"),
-        };
+        }
+    }
+
+    /// Its name in the log line and on the panel (20 characters at most).
+    pub(crate) fn name(self) -> &'static str {
+        let (key, fallback) = self.name_parts();
         larp_core::i18n::lookup(key).unwrap_or(fallback)
     }
 }
@@ -356,6 +361,8 @@ pub(crate) struct Account {
     /// the streamed textures' heaps (on the card).
     pub(crate) free: [u64; 2],
     pub(crate) streamed_free: u64,
+    /// The same streamed allocator sample used in pools/free, when initialized.
+    streamed_allocator: Option<[u64; 2]>,
 }
 
 impl Account {
@@ -384,11 +391,12 @@ pub(crate) fn now() -> Account {
     }
     let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
     let mut free = [free_of(0), free_of(1)];
-    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    let streamed_allocator = crate::texheap::bytes();
+    let [heaps, taken] = streamed_allocator.unwrap_or_default();
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;
-    Account { pools, free, streamed_free }
+    Account { pools, free, streamed_free, streamed_allocator }
 }
 
 /// The title's write-combined heap's allocator object, 0 until named
@@ -451,13 +459,14 @@ pub(crate) fn second() {
     } else {
         OVER.store(over, Ordering::Relaxed);
     }
-    if !wanted(over, tracing::enabled!(tracing::Level::DEBUG), now, WRITTEN.load(Ordering::Relaxed)) {
+    let debug = tracing::enabled!(tracing::Level::DEBUG);
+    if !wanted(over, debug, now, WRITTEN.load(Ordering::Relaxed)) {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
     let passed = take_pass(over, &PASS_UNSAID);
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
-    line(groups, over, passed);
+    line(groups, over, passed, debug);
 }
 
 /// Whether [`second`] writes the line (`now` and `written`, the last
@@ -482,10 +491,11 @@ fn take_pass(over: bool, unsaid: &AtomicBool) -> bool {
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool, debug: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
+    let untagged = UNTAGGED.load(Ordering::Relaxed);
     let list = |place: Place| {
         a.largest(place)
             .iter()
@@ -556,7 +566,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
             ),
             _ => String::new(),
         },
-        match UNTAGGED.load(Ordering::Relaxed) {
+        match untagged {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
@@ -567,6 +577,36 @@ fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
     } else {
         tracing::debug!("{text}");
     }
+    // Same readings as the human report. No numeric formatting in the
+    // ordinary info-only path, including an over-budget report.
+    if debug {
+        tracing::debug!("{}", numeric_line(&a, groups, kept, untagged));
+    }
+}
+
+/// Stable byte-valued companion to the diagnostic account line. These are
+/// allocation-accounting readings, not a simultaneous residency/lifetime
+/// partition. The two subsets and allocator sample must not be added again.
+fn numeric_line(a: &Account, groups: Option<[[u64; 4]; 2]>, kept: u64, untagged: u64) -> String {
+    let pools = POOLS.iter().map(|&pool| {
+        let [card, pc] = a.pools[pool as usize];
+        format!(r#""{}":[{}, {}]"#, pool.name_parts().0, card, pc)
+    }).collect::<Vec<_>>().join(", ");
+    let allocator = a.streamed_allocator.map_or_else(
+        || "null".to_owned(),
+        |[heaps, taken]| format!(r#"{{"heap_bytes":{heaps}, "taken_bytes":{taken}}}"#),
+    );
+    let dxgi = groups.map_or_else(
+        || "null".to_owned(),
+        |[own, shared]| format!(
+            r#"{{"local_used_bytes":{}, "local_budget_bytes":{}, "nonlocal_used_bytes":{}, "nonlocal_budget_bytes":{}}}"#,
+            own[1], own[0], shared[1], shared[0]
+        ),
+    );
+    continued(&format!(
+        r#"host memory account: {{"schema":"larp-hostmem-account@1", "pool_bytes_card_pc":{{{pools}}}, "heap_free_bytes_card_pc":[{}, {}], "streamed_heap_free_bytes":{}, "kept_mip_bytes":{kept}, "streamed_allocator":{allocator}, "dxgi":{dxgi}, "untagged_objects_since_start":{untagged}}}"#,
+        a.free[0], a.free[1], a.streamed_free
+    ))
 }
 
 /// The longest line of a report ([`continued`]), as the logging rule has
@@ -603,7 +643,7 @@ fn continued(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{EVERY, MOST, POOLS, continued, take_pass, wanted};
+    use super::{Account, EVERY, MOST, N, POOLS, continued, numeric_line, take_pass, wanted};
     use std::sync::atomic::AtomicBool;
 
     const E: u64 = EVERY.as_millis() as u64;
@@ -615,6 +655,43 @@ mod tests {
         for (i, &pool) in POOLS.iter().enumerate() {
             assert_eq!(pool as usize, i, "{pool:?} is listed at index {i}");
         }
+    }
+
+    #[test]
+    fn numeric_account_keeps_stable_pool_keys_bytes_and_subsets() {
+        let mut a = Account {
+            pools: [[0; 2]; N],
+            free: [53, 61],
+            streamed_free: 29,
+            streamed_allocator: Some([100, 71]),
+        };
+        a.pools[0] = [71, 0];
+        a.pools[1] = [19, 23];
+        a.pools[14] = [41, 47];
+        let report = numeric_line(&a, Some([[809, 701, 0, 0], [1009, 107, 0, 0]]), 17, 3);
+        assert!(report.lines().all(|line| line.len() <= MOST));
+        let flat = report.replace("\n  ", " ");
+        assert!(flat.starts_with(r#"host memory account: {"schema":"larp-hostmem-account@1", "#));
+        for expected in [r#""pool.streamed":[71, 0]"#, r#""pool.textures":[19, 23]"#,
+            r#""pool.copies":[0, 0]"#, r#""pool.alias_pool":[41, 47]"#,
+            r#""heap_free_bytes_card_pc":[53, 61]"#, r#""streamed_heap_free_bytes":29"#,
+            r#""kept_mip_bytes":17"#, r#""streamed_allocator":{"heap_bytes":100, "taken_bytes":71}"#,
+            r#""dxgi":{"local_used_bytes":701, "local_budget_bytes":809, "nonlocal_used_bytes":107, "nonlocal_budget_bytes":1009}"#,
+            r#""untagged_objects_since_start":3"#,
+        ] {
+            assert!(flat.contains(expected), "missing {expected}: {flat}");
+        }
+        assert_eq!(flat.matches(r#""pool."#).count(), N);
+        assert!(!flat.contains("driver_owned") && !flat.contains("reclaimable"));
+    }
+
+    #[test]
+    fn numeric_account_does_not_invent_missing_allocator_or_dxgi() {
+        let a = Account { pools: [[0; 2]; N], free: [0; 2], streamed_free: 0, streamed_allocator: None };
+        let report = numeric_line(&a, None, 0, 0).replace("\n  ", " ");
+        assert!(report.contains(r#""streamed_allocator":null"#));
+        assert!(report.contains(r#""dxgi":null"#));
+        assert_eq!(report.matches(r#""pool."#).count(), N);
     }
 
     #[test]
