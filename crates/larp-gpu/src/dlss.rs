@@ -4206,6 +4206,27 @@ mod tests {
         }
     }
 
+    /// The names and values are those of NVIDIA's public headers.
+    #[test]
+    fn frame_generation_is_told_all_that_nvidias_own_call_tells() {
+        let map = super::Map { params: fake::params(), layout: super::LAYOUTS[0] };
+        crate::dlssfg::same_for_all_frames(&map);
+        let number = |name| fake::given(name).map(|bits| f32::from_bits(bits as u32));
+        assert_eq!(number("DLSSG.MinRelativeLinearDepthObjectSeparation"), Some(40.0));
+        // No vector counts as missing, a pixel that stands still least of all.
+        assert_eq!(number("DLSSG.MvecInvalidValue"), Some(f32::MAX));
+        for (name, value) in [
+            ("DLSSG.AutomodeOverrideReset", 0),
+            ("DLSSG.CameraMotionIncluded", 1),
+            ("DLSSG.NotRenderingGameFrames", 0),
+            ("DLSSG.OrthoProjection", 0),
+            ("DLSSG.MvecDilated", 0),
+            ("DLSSG.MenuDetectionEnabled", 0),
+        ] {
+            assert_eq!(fake::given(name), Some(value), "{name}");
+        }
+    }
+
     #[test]
     fn ray_reconstruction_is_given_the_reactive_mask_super_resolution_is_given() {
         let (ngx, ctx) = (fake::ngx(), context());

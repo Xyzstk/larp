@@ -4508,13 +4508,9 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
         u32::from(color_buffers_hdr(DXGI_FORMAT(e.pictures.made_for.2), crate::hdr::hdr_active())),
     );
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
-    map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", e.reset.ngx_value(index));
-    map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
-    map.set_u32(c"DLSSG.OrthoProjection", 0);
-    map.set_u32(c"DLSSG.MvecDilated", 0);
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
-    map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
+    same_for_all_frames(&map);
     // The title's textures may be larger than the part a frame uses.
     for (base, size, used) in [
         ([c"DLSSG.MVecsSubrectBaseX", c"DLSSG.MVecsSubrectBaseY"], [c"DLSSG.MVecsSubrectWidth", c"DLSSG.MVecsSubrectHeight"], inputs.vectors_size),
@@ -4528,6 +4524,31 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+}
+
+/// The least depth, linear (`1 / depth` for inverted depth), between two
+/// objects that lie side by side in the picture: the value NVIDIA's headers
+/// give where a program names none.
+const OBJECT_SEPARATION: f32 = 40.0;
+/// The motion vector that means none: a number no vector of the title's has.
+/// With 0.0 each pixel that does not move, the sky or all of a still picture,
+/// would have no motion to follow.
+const NO_VECTOR: f32 = crate::slfg::abi::INVALID_FLOAT;
+
+/// What NGX's frame generation is told that is the same for all frames. The
+/// last three are always given by NVIDIA's own helper for this call and by
+/// Streamline, and by our route through it ([`streamline_constants`]); that
+/// they were missing here was found by the coroq fork (GPL-3.0-or-later).
+pub(crate) fn same_for_all_frames(map: &Map) {
+    map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
+    map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
+    map.set_u32(c"DLSSG.OrthoProjection", 0);
+    map.set_u32(c"DLSSG.MvecDilated", 0);
+    map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
+    // (Set by Streamline where its automatic mode asked for the reset; none here.)
+    map.set_u32(c"DLSSG.AutomodeOverrideReset", 0);
+    map.set_f32(c"DLSSG.MvecInvalidValue", NO_VECTOR);
+    map.set_f32(c"DLSSG.MinRelativeLinearDepthObjectSeparation", OBJECT_SEPARATION);
 }
 
 /// Whether NGX's `DLSSG.ColorBuffersHDR` flag should be set for color
@@ -7465,9 +7486,7 @@ fn streamline_constants(
         camera_far: camera.far,
         camera_fov: camera.fov,
         camera_aspect_ratio: camera.aspect,
-        // Streamline treats pixels whose MV equals `motion_vectors_invalid_value`
-        // as invalid; 0.0 wrongly invalidates every static pixel (sky, still camera).
-        motion_vectors_invalid_value: abi::INVALID_FLOAT,
+        motion_vectors_invalid_value: NO_VECTOR,
         depth_inverted: abi::boolean(depth_inverted),
         camera_motion_included: abi::TRUE,
         motion_vectors_3d: abi::FALSE,
@@ -7475,7 +7494,7 @@ fn streamline_constants(
         orthographic_projection: abi::FALSE,
         motion_vectors_dilated: abi::FALSE,
         motion_vectors_jittered: abi::boolean(vectors_jittered),
-        min_relative_linear_depth_object_separation: 40.0,
+        min_relative_linear_depth_object_separation: OBJECT_SEPARATION,
     }
 }
 
