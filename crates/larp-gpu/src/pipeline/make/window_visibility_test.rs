@@ -123,6 +123,7 @@ fn window_visibility_dispatch_records_its_wait() {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_srvs: Vec::new(),
     };
     let translated = super::super::Translated {
         code: super::super::Code::take(&mut host_shader),
@@ -145,6 +146,7 @@ fn window_visibility_dispatch_records_its_wait() {
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        promoted_srvs: Vec::new(),
         walks_listed: false,
         heap_structures: false,
         quad: false,
@@ -169,6 +171,7 @@ fn window_visibility_dispatch_records_its_wait() {
         sample_mask: u32::MAX,
         quad_stage: false,
         card_name: OnceLock::new(),
+        plain: OnceLock::new(),
     };
     let pending = Pending::new(vec![shader.clone()], None);
     assert!(pending.made.set(Some(made)).is_ok());

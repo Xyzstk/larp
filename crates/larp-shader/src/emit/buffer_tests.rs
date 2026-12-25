@@ -676,6 +676,7 @@ pub(super) mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            promoted_srvs: l.promoted_srvs,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -943,6 +944,31 @@ pub(super) mod gpu {
     }
 
     fn run_and_read(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>, words: usize) -> Result<Vec<u32>, String> {
+        run_with_promoted(host, shader, cases, typed, words, &Promoted::default())
+    }
+
+    /// What [`run_with_promoted`] binds for the table buffer view a program reads as a root
+    /// shader resource view (`HostShader::promoted_srvs`).
+    #[derive(Clone, Default)]
+    struct Promoted {
+        /// The buffer's dwords (none: the buffer of zeros).
+        words: Vec<u32>,
+        /// The byte the root view begins at, on 16.
+        at: u64,
+        /// `USER_PROMOTED_SHIFTS` and `USER_PROMOTED_SIZE`.
+        shifts: u32,
+        size: u32,
+    }
+
+    /// [`run_and_read`] with `promoted` bound for every table buffer view read as a root view.
+    fn run_with_promoted(
+        host: &Host,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        typed: Option<Typed>,
+        words: usize,
+        promoted: &Promoted,
+    ) -> Result<Vec<u32>, String> {
         assert!((1..=1024).contains(&words));
         let bytes = 4 * words as u64;
         let (root, pso) = host.compute_pipeline(shader)?;
@@ -1092,7 +1118,16 @@ pub(super) mod gpu {
                 }
             }
             strides.Unmap(0, None);
-            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            // The root signature indexes both heaps directly, so both are bound.
+            let samplers: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
             // Root views after the user data, by slot then kind, as
@@ -1102,12 +1137,24 @@ pub(super) mod gpu {
                 .iter()
                 .map(|&r| (r, 0))
                 .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.promoted_srvs.iter().map(|p| (p.register, 1)))
                 .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
                 .collect();
             views.sort_unstable();
             views.dedup();
             let zero_va = zeros.GetGPUVirtualAddress();
             let mut scratch = Vec::new();
+            let mut promoted_va = zero_va;
+            if !promoted.words.is_empty() {
+                let bytes = 4 * promoted.words.len() as u64;
+                let b = buffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut data = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut data)).map_err(|e| e.to_string())?;
+                std::ptr::copy_nonoverlapping(promoted.words.as_ptr(), data.cast::<u32>(), promoted.words.len());
+                b.Unmap(0, None);
+                promoted_va = b.GetGPUVirtualAddress() + promoted.at;
+                scratch.push(b);
+            }
             for (k, &(slot, kind)) in views.iter().enumerate() {
                 let param = 1 + k as u32;
                 match kind {
@@ -1124,6 +1171,9 @@ pub(super) mod gpu {
                         pages.Unmap(0, None);
                         list.SetComputeRootShaderResourceView(param, pages.GetGPUVirtualAddress());
                         scratch.push(pages);
+                    }
+                    1 if shader.promoted_srvs.iter().any(|p| p.register == slot) => {
+                        list.SetComputeRootShaderResourceView(param, promoted_va)
                     }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
@@ -1142,6 +1192,8 @@ pub(super) mod gpu {
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
                         (RootType::Other(crate::emit::USER_MEMORY_BASE), 0) => 0,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        (RootType::Other(crate::emit::USER_PROMOTED_SHIFTS), 0) => promoted.shifts,
+                        (RootType::Other(crate::emit::USER_PROMOTED_SIZE), _) => promoted.size,
                         // (`t<SLOT_TABLES>` is zeros here, and so is every list word)
                         (RootType::Other(crate::emit::USER_TABLE_WORD), _) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
@@ -1203,6 +1255,99 @@ pub(super) mod gpu {
             let got = run(host, shader, cases, typed)?;
             for (case, got) in cases.iter().zip(got) {
                 check(label, *case, got);
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// A program that loads four dwords of the raw buffer view at entry 1 of its table at the
+    /// byte in its first root constant (a scalar load; or a vector load by an offset register),
+    /// or at the byte `fixed`, and stores them; the view bound as a root view, its reads checked.
+    fn four_checked_dwords(vector: bool, fixed: Option<u32>) -> HostShader {
+        let mut body = s_load_dwordx4(12, 4).to_vec();
+        body[1] |= 32;
+        if vector {
+            let mut load = mubuf(0x0E, 4, 1, 12, false, fixed.unwrap_or(0) as u16);
+            load[0] |= u32::from(fixed.is_none()) << 12; // offen
+            body.extend(load);
+        } else {
+            // s_buffer_load_dwordx4 s[16:19], s[12:15], fixed or s0
+            let offset = fixed.map_or(0, |at| 125 << 25 | at);
+            body.extend([0x3D << 26 | 0x0A << 18 | 16 << 6 | 12 >> 1, offset]);
+            body.extend((0..4u8).map(|k| vop1(0x001, 4 + k, sgpr(16 + k))));
+        }
+        for k in 1..4u8 {
+            body.extend(buffer_store_dword(4 + k, 8, 4 * u16::from(k)));
+        }
+        body.push(vop1(0x001, 0, vgpr(4)));
+        let mut native = cs_native(&body, false, test_cs_io([1, 1, 1]), false, Some((8, ResourceType::Srv)), 0);
+        native.used[1].stride = 1;
+        let l = lower::lowered_with_root_views(&native);
+        assert_eq!(l.promoted_srvs.iter().map(|p| (p.entry, p.sized)).collect::<Vec<_>>(), [(1, true)]);
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            static_samplers: Vec::new(),
+            samplers: l.samplers,
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: Vec::new(),
+            half_views: l.half_views,
+            half_accesses: l.half_accesses,
+            lds_meetings: l.lds_meetings,
+            constant_reads: l.constant_reads,
+            slot_views: l.slot_views,
+            promoted_srvs: l.promoted_srvs,
+        }
+    }
+
+    #[test]
+    fn checked_reads_of_a_root_view_give_the_views_dwords_and_zero_for_each_past_them() {
+        const DWORDS: u32 = 1 << 14;
+        // Every dword says where it lies, so one from outside the view shows.
+        let words: Vec<u32> = (0..DWORDS).map(|k| 0xABC0_0000 | k).collect();
+        // Views of `len` dwords from dword `first` on: early by 1 and 2 dwords; of fewer dwords
+        // than one load; ending one dword before the buffer, and with it.
+        let views: [(u32, u32); 4] = [(0x41, 6), (0x42, 3), (DWORDS - 8, 7), (DWORDS - 7, 7)];
+        let bytes = [0, 4, 8, 12, 16, 20, 24, 28, 400, 0x7fff_fffc, 0x8000_0000, 0xffff_fff0, 0xffff_fffc];
+        let mut programs: Vec<_> = [false, true].map(|vector| (four_checked_dwords(vector, None), None)).into();
+        for at in [0, 12, 24] {
+            programs.extend([false, true].map(|vector| (four_checked_dwords(vector, Some(at)), Some(at))));
+        }
+        let cases = bytes.map(|at| [at, 0, 0, 0]);
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run_on_capable_backends(checked_device, |label, host| {
+            for (shader, fixed) in &programs {
+                for (first, len) in views {
+                    let root = first & !3;
+                    let room = 4 * u64::from(DWORDS - first);
+                    let promoted = Promoted {
+                        words: words.clone(),
+                        at: 4 * u64::from(root),
+                        shifts: first - root,
+                        size: crate::emit::promoted_size(4 * u64::from(len), room),
+                    };
+                    let got = run_with_promoted(host, shader, &cases, None, 4, &promoted)?;
+                    for (case, got) in cases.iter().zip(got.chunks(4)) {
+                        let at = u64::from(fixed.unwrap_or(case[0]));
+                        // A load that would pass the buffer reads nothing of it.
+                        let loads = at + 16 <= room;
+                        let want: Vec<u32> = (0..4)
+                            .map(|k| at / 4 + k)
+                            .map(|k| if loads && k < u64::from(len) { words[(u64::from(first) + k) as usize] } else { 0 })
+                            .collect();
+                        assert_eq!(got, want, "{label}: byte {at:#x} (fixed {fixed:?}) of {len} dwords from {first:#x}");
+                    }
+                }
+                // No view: the buffer of zeros, of no size.
+                assert!(run_with_promoted(host, shader, &cases, None, 4, &Promoted::default())?.iter().all(|&x| x == 0));
+            }
+            if std::env::var_os("LARP_TEST_GBV").is_some() {
+                let bad: Vec<_> = debug_messages(host)?.into_iter().filter(|m| m.0 <= 1).collect();
+                assert!(bad.is_empty(), "{label}: {bad:?}");
             }
             Ok(())
         })
@@ -3454,6 +3599,7 @@ pub(super) mod gpu {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                promoted_srvs: l.promoted_srvs,
             };
             if let Ok(mut v) =
                 validator::Validator::load(validator::Validator::default_path().as_deref())
@@ -8278,6 +8424,7 @@ pub(super) mod gpu {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                promoted_srvs: l.promoted_srvs,
             };
             if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
                 let mut copy = shader.dxil.clone();
@@ -9341,6 +9488,7 @@ pub(super) mod gpu {
             lds_meetings: pl.lds_meetings,
             constant_reads: pl.constant_reads,
             slot_views: pl.slot_views,
+            promoted_srvs: pl.promoted_srvs,
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())
@@ -9889,6 +10037,7 @@ pub(super) mod gpu {
             lds_meetings: lowered.lds_meetings,
             constant_reads: lowered.constant_reads,
             slot_views: lowered.slot_views,
+            promoted_srvs: lowered.promoted_srvs,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -11340,6 +11489,7 @@ mod perm_indexed_read_tests {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                promoted_srvs: l.promoted_srvs,
             }
         }
 

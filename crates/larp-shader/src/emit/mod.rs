@@ -29,6 +29,15 @@
 //!     [`CONSTANTS_IN_HEAP`]) or at the start of a raw view the host made
 //!     for them, and the scalar loads of the console code read raw bytes
 //!     there.
+//!   - Under `LARP_PROMOTE_SRVS` ([`PromoteSrvs`]) the untyped buffer views
+//!     a compute or pixel program reads only by loads of dwords, at fixed
+//!     places of its tables, are root shader resource views
+//!     ([`HostShader::promoted_srvs`]): raw buffers the program reads with
+//!     no word of the table's list. A load at a fixed offset inside the
+//!     first element of the structure its used-resource entry declares is
+//!     read as it is, any other is checked in the program
+//!     ([`USER_PROMOTED_SIZE`]). Every other buffer view stays a view in
+//!     the heap, whose bounds the host's view has.
 //!   - A sampler descriptor through a table, and any descriptor through the
 //!     heap itself (root types `ResourceHeap`, `SamplerHeap`: an index the
 //!     program computes), is at the index the console address gives: the
@@ -186,10 +195,11 @@ pub use lower::{
 };
 pub use lower::{adapter_name, amd_adapter, host_f16_conversion, host_f16_conversion_for, set_host_f16_conversion};
 pub use rect::rect_list_gs;
+pub use lower::{PromoteSrvs, promote_srvs};
 pub use lower::{host_float_bits_of, host_float_experimental};
 pub use shader::{
-    BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_TABLE_WORD, USER_ZERO,
+    BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, PROMOTED_SIZE_MOST, PROMOTED_SRV_BASE, PROMOTED_SRV_MOST, promoted_size, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SHIFTS, USER_PROMOTED_SIZE, USER_QUAD_MASK, USER_TABLE_WORD, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -748,7 +758,50 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// The tables' untyped buffer views the program reads as root shader
+    /// resource views (`LARP_PROMOTE_SRVS`, [`PromoteSrvs`]), in the order
+    /// of their registers: the host binds each at its register with the
+    /// address of the bytes of the view its table holds at the draw or
+    /// dispatch, where those are [`PromotedSrv::reach`] bytes or more of a
+    /// raw or structured view, and zeros where the table holds none; and
+    /// tells the program by how much each begins early
+    /// ([`USER_PROMOTED_SHIFTS`]). Where the table holds another view, or a
+    /// shorter one, it runs the translation without these views instead
+    /// ([`with_plain_bindings`]). The program
+    /// reads such an entry through its table's list too only where a read
+    /// is not one the root view serves.
+    pub promoted_srvs: Vec<PromotedSrv>,
 }
+
+/// A table's untyped buffer view bound as a root shader resource view
+/// ([`HostShader::promoted_srvs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromotedSrv {
+    /// Its register: `t<register>` in [`ROOT_CBV_SPACE`], from
+    /// [`PROMOTED_SRV_BASE`] on; `register - PROMOTED_SRV_BASE` is its place
+    /// in [`USER_PROMOTED_SHIFTS`].
+    pub register: u8,
+    /// The table's root parameter in the title's root signature.
+    pub slot: u8,
+    /// The view's entry in the table (32 bytes a descriptor).
+    pub entry: u32,
+    /// The bytes of the view the program's reads through the root view end
+    /// at: every one reads whole dwords at an offset fixed in the code below
+    /// it. A root descriptor has no size and nothing bounds a read through
+    /// it, so the host binds the view's own bytes only where the view holds
+    /// this many. 0 where no read is unchecked.
+    pub reach: u32,
+    /// The program also reads the view at offsets it computes or past its
+    /// first element ([`PromoteSrvs::bounded`]): it reads the view's size
+    /// from user-data dword [`USER_PROMOTED_SIZE`] (slot
+    /// `register - PROMOTED_SRV_BASE`), and every dword of such a read that
+    /// does not end within that size is zero. The host passes the bytes a
+    /// read through the table's list finds, and 0 with the buffer of zeros.
+    pub sized: bool,
+}
+
+/// The most dwords a D3D12 root signature holds.
+pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
 /// its table.
@@ -758,14 +811,32 @@ impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {
-        let n = self
-            .user_data
-            .iter()
-            .map(|u| u.index + 1)
-            .max()
-            .unwrap_or(0);
-        n.next_multiple_of(4)
+        user_data_dwords_of(&self.user_data)
     }
+}
+
+/// [`HostShader::user_data_dwords`] of the user-data dwords `user_data`.
+fn user_data_dwords_of(user_data: &[UserData]) -> u32 {
+    let n = user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
+    n.next_multiple_of(4)
+}
+
+/// The most dwords a stage's parameters take in a root signature: its user
+/// data `user_data` as root constants, and two for each of its `views` root
+/// views (a view the host binds as a table of one takes one).
+pub(crate) fn root_dwords_of(user_data: &[UserData], views: usize) -> u32 {
+    user_data_dwords_of(user_data) + 2 * views as u32
+}
+
+/// Runs `f` (a program's translation) with every buffer view of a table
+/// read through the table's list, whatever `LARP_PROMOTE_SRVS` says
+/// ([`HostShader::promoted_srvs`] comes out empty): for a program whose code
+/// is a replacement's, which binds what the translation without the switch
+/// binds, and for a pipeline whose root signature has no room for the root
+/// views. The host keeps such a translation apart from the program's other
+/// one (`larp-gpu` `shader_cache`).
+pub fn with_plain_bindings<R>(f: impl FnOnce() -> R) -> R {
+    lower::with_plain_bindings(f)
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -894,6 +965,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_srvs: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -2877,6 +2949,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        promoted_srvs: l.promoted_srvs,
     };
     Ok((shader, wave_size))
 }
@@ -3594,6 +3667,7 @@ mod tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+                promoted_srvs: Vec::new(),
         }
     }
 

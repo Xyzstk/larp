@@ -8450,6 +8450,10 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
     );
 }
 
+/// Set for a test's own process: its host device is WARP's.
+#[cfg(test)]
+pub(crate) const TEST_WARP: &str = "LARP_TEST_WARP_HOST";
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
@@ -8459,6 +8463,19 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
 /// probes exactly the device a run would get. It sets `crate::mfg`'s adapter
 /// static as a side effect, as the host path always has.
 pub(crate) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    #[cfg(test)]
+    if std::env::var_os(TEST_WARP).is_some() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a live factory and adapter for the calls.
+        unsafe {
+            let warp: IDXGIAdapter1 = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumWarpAdapter()?;
+            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        }
+        let device = device.ok_or_else(windows::core::Error::empty)?;
+        enhanced_barriers(&device)?;
+        record_host_vendor(0x1414);
+        return Ok(device);
+    }
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
@@ -17650,6 +17667,16 @@ static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic
 /// (`crate::draw`'s `table_constants`).
 #[cfg(feature = "diagnostics")]
 pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Since the last frame-rate line: tables' buffer views bound as root shader
+/// resource views (`LARP_PROMOTE_SRVS`, `crate::draw`
+/// `State::promoted_bytes`): bound where their bytes lie, found for the
+/// bind; bound there as found for an earlier bind; none (zeros), for no
+/// view, a null view, a view of no bytes or no host copy; a view a root view
+/// cannot stand for, which has the pipeline read its tables through lists
+/// from then on (`State::bind_fitting`). And, of the last: views looked at
+/// that are no raw or structured buffer's.
+pub(crate) static PROMOTED_SRVS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 /// Constant views whose bytes are in a buffer on the card
 /// (`crate::draw` `table_constants`, `root_view`). Tables' views of what
 /// flights write: bound where they are, copied for not lying on 256 bytes,
@@ -19584,6 +19611,17 @@ fn late_line(frames: f64) {
             "  tables' constant views in the fed graphics heap, read in the heap view with no copy: {:.1} a frame",
             CONSTANTS_IN_PLACE.swap(0, Ordering::Relaxed) as f64 / frames,
         );
+        let p: Vec<f64> = PROMOTED_SRVS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        if p.iter().any(|&n| n > 0.0) {
+            tracing::debug!(
+                "  tables' buffer views bound as root shader resource views (LARP_PROMOTE_SRVS), a frame: {:.1} \
+                 where their bytes lie, found for the bind; {:.1} there as found for an earlier bind (nothing \
+                 looked up); {:.1} of no view, a null view, no bytes or no host copy (zeros); {:.2} of a view a root \
+                 view cannot stand for (its pipeline reads the tables' lists from then on), {:.2} of them views \
+                 found to be no raw or structured buffer's",
+                p[0], p[1], p[2], p[3], p[4],
+            );
+        }
         let c: Vec<f64> = CARD_CONSTANTS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::debug!(
             "  constant views of bytes in a buffer on the card, a frame: tables' views of what flights write {:.1} \

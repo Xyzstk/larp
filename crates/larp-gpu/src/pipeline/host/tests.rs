@@ -537,6 +537,7 @@ fn dense(stage: larp_shader::HwStage, n: u32) -> larp_shader::emit::HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_srvs: Vec::new(),
     }
 }
 
@@ -687,6 +688,7 @@ fn a_mesh_pair_takes_its_triangle_codes_only_when_both_fit_the_own_translations(
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            promoted_srvs: Vec::new(),
             walks_listed: false,
             heap_structures: false,
             quad: false,
@@ -719,6 +721,14 @@ fn a_mesh_pair_takes_its_triangle_codes_only_when_both_fit_the_own_translations(
         assert!(codes(at, &|h| h.root_srvs.push(3)).is_none(), "{at:?}: a view the signature lacks");
         assert!(codes(at, &|h| h.half_views.push((1, 9))).is_none(), "{at:?}: a view of another kind");
         assert!(codes(at, &|h| h.slot_views.push((1, 9))).is_none(), "{at:?}: a slot not kept");
+        let view = larp_shader::emit::PromotedSrv {
+            register: larp_shader::emit::PROMOTED_SRV_BASE,
+            slot: 1,
+            entry: 9,
+            reach: 16,
+            sized: false,
+        };
+        assert!(codes(at, &|h| h.promoted_srvs.push(view)).is_none(), "{at:?}: a root view the signature lacks");
         // The translator had no room for the triangles, or the stage does not read them.
         assert!(codes(at, &|h| h.dxil = Vec::new()).is_none(), "{at:?}: no triangles");
     }
@@ -767,6 +777,7 @@ fn stride_pruned_heap_buffers_keep_copy_dependencies() {
             user_data: None,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            promoted_srvs: vec![],
             root_uavs: Vec::new(),
             walks_listed: false,
             heap_structures: false,
@@ -937,6 +948,7 @@ fn live_pipeline_variants_share_their_translation_plan_without_pinning_it() {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            promoted_srvs: Vec::new(),
             walks_listed: false,
             heap_structures: false,
             quad: false,

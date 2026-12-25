@@ -228,6 +228,7 @@ fn prune_manifests(dir: &Path, own: &Path, max_kept: usize) {
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_CONSTANTS_ANY_ROW",
     "LARP_DIRTY_UPLOAD",
     "LARP_FAST_BIND_DIRTY",
     // Only which submissions of the two host queues wait for each other.
@@ -3291,9 +3292,17 @@ mod tests {
             ("LARP_SHADER_LOOP_LIMIT", "16", larp_shader::emit::sites::counted()),
             ("LARP_LOOP_REPORT", "1", larp_shader::emit::sites::counted()),
             ("LARP_LOOP_REPORT", "0", false),
+            ("LARP_PROMOTE_SRVS", "0", false),
+            ("LARP_PROMOTE_SRVS", "1", true),
+            ("LARP_PROMOTE_SRVS", "all", true),
         ] {
             check(key, probe(&[(key, value)], "64", "0"), !changes);
         }
+        assert_ne!(
+            probe(&[("LARP_PROMOTE_SRVS", "all")], "64", "0"),
+            probe(&[("LARP_PROMOTE_SRVS", "1")], "64", "0"),
+            "the word `all` takes other stages than the on word",
+        );
         assert_eq!(
             probe(&[("LARP_MESH_EDGE_FLAGS", "1 ")], "64", "0"),
             probe(&[("LARP_MESH_EDGE_FLAGS", "1")], "64", "0"),

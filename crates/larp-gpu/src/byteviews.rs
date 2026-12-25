@@ -126,6 +126,13 @@ fn view_end(first: u64, count: u32, element: u64) -> u64 {
         .saturating_mul(element)
 }
 
+/// Whether a view of `len` bytes at byte `offset` of a buffer is one every
+/// device shows, also one without byte offset views ([`srv`] makes a view
+/// past that null there).
+pub(crate) fn shown_everywhere(offset: u64, len: u64) -> bool {
+    offset.saturating_add(len) <= LIMIT
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a

@@ -443,6 +443,31 @@ const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs
 /// waits that have no host form of their own. Which programs: with the entries.
 const FENCED_MEETINGS: &[u64] = include!("by_hash/fenced_meetings.rs");
 
+/// Programs whose tables' buffer views are read through the tables' lists whatever
+/// `LARP_PROMOTE_SRVS` asks (`lower::Lower::plan_promoted`): the two compute programs of the
+/// sun's tile classification (its depth pass and the classifier). With table views bound
+/// through root parameters they left black 16x16 tiles in sunlight on NVIDIA, AMD and Intel
+/// hosts alike in a fork that binds them so, by a cause not found; nothing here has shown
+/// that a root shader resource view alone does not.
+const PLAIN_BINDINGS: [u64; 2] = [0x2f03_a2df_1050_3cef, 0x9991_e29f_eaa2_6e3e];
+
+/// Whether the program with hash `h` is one of [`PLAIN_BINDINGS`].
+pub(super) fn plain_bindings(h: u64) -> bool {
+    PLAIN_BINDINGS.contains(&h)
+}
+
+/// Programs whose tables' buffer views are read through the tables' lists where
+/// `LARP_PROMOTE_SRVS` is on (`lower::PromoteSrvs::ScreenBounded`), because they are no faster
+/// for root views: a compute program that took 0.31 ms a frame in place of 0.21 ms with its
+/// table views bound through root parameters, in a fork that binds them so (an RTX 4090 at
+/// 4K). The switch's word `all` binds its views too, so that it can be measured here.
+const NO_FASTER_PROMOTED: [u64; 1] = [0x915e_d81e_a580_a276];
+
+/// Whether the program with hash `h` is one of [`NO_FASTER_PROMOTED`].
+pub(super) fn no_faster_promoted(h: u64) -> bool {
+    NO_FASTER_PROMOTED.contains(&h)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {

@@ -23,6 +23,16 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// The first register `t<PROMOTED_SRV_BASE + k>` in [`ROOT_CBV_SPACE`] of a
+/// table's untyped buffer view bound as a root shader resource view
+/// ([`super::HostShader::promoted_srvs`]): a raw buffer, as the title's own
+/// root SRVs are. The title's root views are bound at their root parameter's
+/// index, below it, and the host's own tables from `t248` up.
+pub const PROMOTED_SRV_BASE: u8 = 128;
+/// The most such views a program binds: each has two bits of the user-data
+/// dword [`USER_PROMOTED_SHIFTS`].
+pub const PROMOTED_SRV_MOST: u8 = 16;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -219,6 +229,42 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host computes: for the
+/// table buffer views the program reads as root shader resource views
+/// ([`super::HostShader::promoted_srvs`]), bits `2k..2k + 2` the dwords (0
+/// to 3) by which the root view at `t<PROMOTED_SRV_BASE + k>` begins before
+/// the title's view. The host binds a raw root view on 16 bytes of its
+/// buffer, as it binds the title's root SRVs ([`USER_VIEW_BIAS`]) and makes
+/// its raw views ([`SLOT_SHIFTS`]); the console's untyped views begin on any
+/// dword. The shader adds four times the two bits to every byte offset
+/// through that view.
+pub const USER_PROMOTED_SHIFTS: u32 = 0x10b;
+/// `RootType::Other` code of a user-data dword the host computes, one for
+/// each table buffer view the program reads as a root shader resource view
+/// with checked reads (`super::PromotedSrv::sized`; its slot is the view's
+/// place `register - PROMOTED_SRV_BASE`). Bits 2 and up, in place: the bytes
+/// a read through the table's list finds from the view's first on
+/// ([`promoted_size`]), whole dwords, at most [`PROMOTED_SIZE_MOST`]; 0 where
+/// the host binds its buffer of zeros. Those are the view's own bytes; for
+/// a view the list names by its place in the heap view ([`BYTES_IN_HEAP`]),
+/// which keeps the view's start but not its end, the bytes to that view's end:
+/// titles read there (compute culling passes do, and drop meshes given
+/// zeros). Bits 0 and 1: the dwords behind those bytes, up to three, that
+/// the host buffer has too, so that a load across the end may touch them.
+/// A checked dword at byte `b` gives zero unless `b + 4` is within the size.
+pub const USER_PROMOTED_SIZE: u32 = 0x10c;
+/// The most a [`USER_PROMOTED_SIZE`] dword says: a checked read's byte,
+/// plus the up to 12 bytes the root view begins early by, then stays below
+/// the 2 GiB a raw access is clamped to.
+pub const PROMOTED_SIZE_MOST: u32 = 0x7fff_ff00;
+
+/// The [`USER_PROMOTED_SIZE`] dword of a view that holds `bytes` bytes at
+/// the start of `room` bytes of its host buffer.
+pub fn promoted_size(bytes: u64, room: u64) -> u32 {
+    let bytes = bytes.min(room).min(u64::from(PROMOTED_SIZE_MOST)) & !3;
+    let more = ((room - bytes) / 4).min(3);
+    bytes as u32 | more as u32
+}
 /// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
 /// every other user-data read of a graphics stage adds it to its row
 /// (`lower.rs` `user_at`, `user_zero_wanted`), so the
@@ -2778,6 +2824,24 @@ mod mesh_fold_tests {
         }
         if validated == 0 {
             eprintln!("no dxil.dll: the forms folded, none was validated (set LARP_DXIL)");
+        }
+    }
+}
+
+#[cfg(test)]
+mod promoted_size_tests {
+    use super::{PROMOTED_SIZE_MOST, promoted_size};
+
+    #[test]
+    fn a_views_size_is_whole_dwords_with_the_dwords_behind_it_in_the_low_bits() {
+        for (bytes, room, size, more) in [
+            (64, 1024, 64, 3), (64, 76, 64, 3), (64, 72, 64, 2), (64, 64, 64, 0),
+            // A view past its buffer ends with it; a last part of a dword is no dword.
+            (64, 40, 40, 0), (66, 1024, 64, 3), (66, 66, 64, 0),
+            (0, 1024, 0, 3), (0, 0, 0, 0),
+            (1 << 33, 1 << 33, PROMOTED_SIZE_MOST, 3),
+        ] {
+            assert_eq!(promoted_size(bytes, room), size | more, "{bytes} of {room}");
         }
     }
 }

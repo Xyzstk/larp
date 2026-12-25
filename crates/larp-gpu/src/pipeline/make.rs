@@ -192,6 +192,11 @@ impl Pending {
         }
     }
 
+    /// The shaders and the graphics state (none: compute) its pipeline is made from.
+    pub(super) fn made_from(&self) -> (&[Arc<Shader>], Option<&GraphicsState>) {
+        (&self.shaders, self.graphics.as_deref())
+    }
+
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key

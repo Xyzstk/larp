@@ -883,6 +883,12 @@ pub(crate) struct State {
     cursor: crate::host::ScratchCursor,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    /// Where the table buffer views bound as root shader resource views
+    /// were found to lie ([`PromotedPlaces`]).
+    promoted_places: PromotedPlaces,
+    /// Counts of [`State::promoted_bytes`]'s outcomes, given to
+    /// `crate::host::PROMOTED_SRVS` in batches ([`PromotedCounts`]).
+    promoted_counts: PromotedCounts,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -899,6 +905,241 @@ pub(crate) struct State {
     /// Per-stage-kind (graphics `[0]`, compute `[1]`) dirty-bit fast-bind cache
     /// (default: on; set `LARP_FAST_BIND_DIRTY=0` to disable).
     fast_bind: [FastBindSlot; 2],
+}
+
+/// Where a root shader resource view reads the bytes of a table's buffer view
+/// ([`State::promoted_bytes`]): the host address it is bound at, on 16 bytes
+/// of the view's host copy at or below the view's first byte; the dwords (0
+/// to 3) between the two, which the program adds to its offsets
+/// (`larp_shader::emit::USER_PROMOTED_SHIFTS`); and the bytes from the view's
+/// first on that a read of the view through its table's list finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PromotedPlace {
+    gpu: u64,
+    shift: u32,
+    len: u64,
+    /// The bytes of the host buffer from `gpu` on: what a checked read
+    /// (`larp_shader::emit::PromotedSrv::sized`) may touch.
+    room: u64,
+}
+
+/// What a bind finds of the buffer view a table holds, for a program that reads it as a root
+/// shader resource view ([`promoted_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromotedView {
+    /// Nothing is there for the program to read: no view, the title's null view, a view of no
+    /// bytes, a buffer with no host copy. Zeros, as through the table's list.
+    Zeros,
+    /// The view's bytes are here.
+    At(PromotedPlace),
+    /// A view a root view cannot stand for: a typed one, one that is raw and strided, one off
+    /// 4 bytes, one of no buffer. What a read of it through the table's list gives is the host
+    /// view's to say, so the pipeline that reads it there is bound ([`State::bind_fitting`]).
+    Unfit,
+}
+
+/// Where the table entry of a buffer view read as a root shader resource view is
+/// ([`State::promoted_handle`]).
+enum PromotedEntry {
+    /// The address of its record.
+    At(u64),
+    /// Past the end of the view heap: a null view, as in the table's list.
+    PastHeap,
+    /// The root parameter holds no table, one that is not of the bound view heap, or one
+    /// nothing described.
+    NoTable,
+}
+
+impl PromotedPlace {
+    /// The place of a view that holds `len` bytes, whose first lies at host
+    /// address `gpu`, `offset` bytes into a host buffer with `room` bytes
+    /// from there to its end; none for a view off 4 bytes, which the
+    /// program's loads of dwords cannot reach through a view on 16 (as a view
+    /// in a table off 4 bytes is no raw view, `crate::descriptor::host`).
+    fn of(gpu: u64, offset: u64, len: u64, room: u64) -> Option<PromotedPlace> {
+        let early = offset & 15;
+        (early % 4 == 0 && gpu >= early).then(|| PromotedPlace {
+            gpu: gpu - early,
+            shift: (early / 4) as u32,
+            len: len.min(room),
+            room: room + early,
+        })
+    }
+
+    /// What a program that reads `reach` bytes of the view binds: the
+    /// address and the shift, where the view holds that many. A root
+    /// descriptor has no size and the host checks no read through it, so a
+    /// view that holds fewer is not bound: the program would read past it.
+    fn reaching(self, reach: u32) -> Option<(u64, u32)> {
+        (u64::from(reach) <= self.len).then_some((self.gpu, self.shift))
+    }
+
+    /// What a program that reads `reach` bytes of the view unchecked and
+    /// checks its other reads against the view's size binds
+    /// (`larp_shader::emit::PromotedSrv::sized`): [`Self::reaching`] and the
+    /// size it is told (`larp_shader::emit::promoted_size`). A checked read
+    /// that gives zeros reads the root view's first 16 bytes, so a place with
+    /// fewer bytes of the host buffer from there is not bound.
+    fn sized(self, reach: u32) -> Option<(u64, u32, u32)> {
+        let (gpu, shift) = self.reaching(reach)?;
+        let room = self.room - 4 * u64::from(shift);
+        (self.room >= 16).then(|| (gpu, shift, larp_shader::emit::promoted_size(self.len, room)))
+    }
+
+    /// Whether a program that reads `reach` bytes of the view unchecked, and others checked
+    /// with `sized`, reads through the root view what it reads through the table's list, for
+    /// any offset: the view holds what is read unchecked, and the host buffer goes on for the
+    /// three dwords a checked load across the view's end may touch (without them such a load
+    /// gives zeros for the dwords before the end too). A view of no bytes is all zeros either
+    /// way.
+    fn stands(self, reach: u32, sized: bool) -> bool {
+        self.len == 0
+            || if sized { self.sized(reach).is_some_and(|(.., size)| size & 3 == 3) } else { self.reaching(reach).is_some() }
+    }
+}
+
+/// What a bind of a stage gives its program for the table buffer views it
+/// reads as root shader resource views ([`State::promoted_bind`]), by the
+/// views' places: where each lies (none: zeros), its size where the program
+/// checks reads against it (0 with zeros), and the dwords each root view
+/// begins early by.
+#[derive(Default)]
+struct PromotedBind {
+    gpu: [Option<u64>; larp_shader::emit::PROMOTED_SRV_MOST as usize],
+    sizes: [u32; larp_shader::emit::PROMOTED_SRV_MOST as usize],
+    shifts: u32,
+}
+
+impl PromotedBind {
+    /// The user-data dword of kind `kind` and slot `slot`, if it is one of
+    /// these views'.
+    fn word(&self, kind: u32, slot: u8) -> Option<u32> {
+        match kind {
+            larp_shader::emit::USER_PROMOTED_SHIFTS => Some(self.shifts),
+            // (Slot: the view's place; 0 for a place it does not bind.)
+            larp_shader::emit::USER_PROMOTED_SIZE => Some(self.sizes.get(usize::from(slot)).copied().unwrap_or(0)),
+            _ => None,
+        }
+    }
+}
+
+/// The places found for table buffer views bound as root shader resource
+/// views ([`State::promoted_bytes`]), by the view's record as its table
+/// holds it, for the next bind of the same view: a pass's buffers are bound
+/// at its every draw, in a table of the draw's own. A place stands under the key it was
+/// found under: the host list and its refreshes ([`HostList::refresh_key`]:
+/// the list asked the view's bytes be brought up to date, and holds their
+/// copy), the count of changes to the host copies
+/// (`crate::descriptor::stage::seq`: the copy that answers for the view's
+/// memory is the same) and the count of write locks opened on buffer objects
+/// (`crate::bufobj::opened`: a use of an object's copy under a lock opened
+/// since is noted again), each read before the place is looked for.
+#[derive(Default)]
+struct PromotedPlaces {
+    key: ((u64, u64), u64, u64),
+    at: crate::host::FastMap<[u64; 4], PromotedView>,
+    /// The last record found at each of a stage's views (by
+    /// [`PromotedPlaces::lane`]) under `key`, with what was found for it:
+    /// most draws bind the view their last draw bound at the same place, and
+    /// find it here without hashing the record. Empty until a place is kept.
+    last: Vec<Option<([u64; 4], PromotedView)>>,
+    /// The bind that ended last met a view its pipeline cannot read as a root view
+    /// ([`State::bind_fitting`]).
+    unfit: bool,
+}
+
+/// [`PromotedPlaces::last`]: a lane for each view place of a compute and of
+/// a graphics stage.
+const PROMOTED_LANES: usize = 2 * larp_shader::emit::PROMOTED_SRV_MOST as usize;
+
+impl PromotedPlaces {
+    /// The lane of [`Self::last`] of view place `place` of a compute or a
+    /// graphics stage.
+    fn lane(compute: bool, place: u8) -> usize {
+        usize::from(compute) * usize::from(larp_shader::emit::PROMOTED_SRV_MOST) + usize::from(place)
+    }
+
+    /// What was found under `key` for the view of record `record`, if it
+    /// was looked for.
+    fn find(&mut self, key: ((u64, u64), u64, u64), record: &[u64; 4]) -> Option<PromotedView> {
+        if self.key != key {
+            self.key = key;
+            self.at.clear();
+            self.last.fill(None);
+        }
+        self.at.get(record).copied()
+    }
+
+    /// [`Self::find`], first in lane `lane` of [`Self::last`].
+    fn find_at(&mut self, lane: usize, key: ((u64, u64), u64, u64), record: &[u64; 4]) -> Option<PromotedView> {
+        if self.key == key
+            && let Some(Some((last, place))) = self.last.get(lane)
+            && last == record
+        {
+            return Some(*place);
+        }
+        let found = self.find(key, record)?;
+        if let Some(at) = self.last.get_mut(lane) {
+            *at = Some((*record, found));
+        }
+        Some(found)
+    }
+
+    /// Keeps what was found for the view of record `record` under the key
+    /// of the last [`Self::find`].
+    fn keep(&mut self, record: [u64; 4], place: PromotedView) {
+        self.at.insert(record, place);
+    }
+
+    /// [`Self::keep`], and in lane `lane` of [`Self::last`].
+    fn keep_at(&mut self, lane: usize, record: [u64; 4], place: PromotedView) {
+        self.keep(record, place);
+        if self.last.is_empty() {
+            self.last.resize(PROMOTED_LANES, None);
+        }
+        if let Some(at) = self.last.get_mut(lane) {
+            *at = Some((record, place));
+        }
+    }
+
+    /// Forgets every place. Nothing to do where none was looked for (always,
+    /// without `LARP_PROMOTE_SRVS`).
+    fn clear(&mut self) {
+        if self.key == ((0, 0), 0, 0) && self.at.is_empty() {
+            return;
+        }
+        self.key = ((0, 0), 0, 0);
+        crate::host::Reuse::reuse(&mut self.at);
+        self.last.fill(None);
+    }
+}
+
+/// Counts of the outcomes of binding table buffer views as root shader
+/// resource views (`crate::host::PROMOTED_SRVS`), kept by one draw state and
+/// added to the shared counters in batches: an atomic add at every bind of
+/// every such view, from every recording thread, contends on one line.
+#[derive(Default)]
+struct PromotedCounts([u32; 4]);
+
+impl PromotedCounts {
+    /// One more of outcome `what` (`PROMOTED_SRVS`'s first four).
+    fn add(&mut self, what: usize) {
+        if let Some(n) = self.0.get_mut(what) {
+            *n += 1;
+            if *n >= 1024 {
+                self.flush();
+            }
+        }
+    }
+
+    /// Adds what is counted to the shared counters.
+    fn flush(&mut self) {
+        for (n, shared) in self.0.iter_mut().zip(&crate::host::PROMOTED_SRVS) {
+            if *n > 0 {
+                shared.fetch_add(u64::from(std::mem::take(n)), Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -1365,6 +1606,8 @@ impl State {
         self.mark_used();
         self.invalidate_fast_bind_all();
         self.memo.clear();
+        self.promoted_places.clear();
+        self.promoted_counts.flush();
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -2173,12 +2416,65 @@ enum Constants {
     /// In the heap view (`HostHeap::heap_view`), at this offset in units of
     /// 16 bytes: the card reads the fed heap's bytes where they are.
     InHeap(u32),
-    /// At this byte of a buffer of the host's, on 256 bytes with room for
-    /// the view: a raw view is made of them at a slot of the list's own.
+    /// At this byte of a buffer of the host's, on a row of it with room for
+    /// the view ([`constants_row`]): a raw view is made of them at a slot of
+    /// the list's own.
     At(ID3D12Resource, u64),
     /// At a stable host-owned buffer offset: identical bindings can reuse a
     /// raw SRV slot for the lifetime of this command list.
     AtCached(ID3D12Resource, u64),
+}
+
+/// The bytes a table's constants in a card buffer have to lie on to be read
+/// where they are: 16, the console's own rule for a constant view, unless
+/// `LARP_CONSTANTS_ANY_ROW=0` asks for 256 as before. The translated
+/// programs read a table's constants through a raw view
+/// (`HostHeap::raw_at`, on any 16 bytes of a buffer), not through a
+/// constant view, so D3D12's 256 bytes for those do not bind them; constants
+/// off 256 bytes were copied on the card for every list that read them.
+///
+/// A piece's buffer keeps 256 (`pieces`): off them its constants are read
+/// from the piece's system copy ([`piece_constants`]). So does a view of
+/// `size` bytes at `offset` of the buffer that ends past the first 4 GiB: not
+/// every device shows one there (`byteviews`), and the copy on the card can
+/// be read on all of them.
+fn constants_row(pieces: bool, offset: Option<u64>, size: u32) -> u64 {
+    static ANY_ROW: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| larp_core::switch::asked("LARP_CONSTANTS_ANY_ROW").unwrap_or(true));
+    constants_row_of(*ANY_ROW, pieces, offset, size)
+}
+
+/// [`constants_row`], with what the switch says.
+fn constants_row_of(any_row: bool, pieces: bool, offset: Option<u64>, size: u32) -> u64 {
+    let len = u64::from(size).next_multiple_of(256);
+    let shown = offset.is_none_or(|at| crate::byteviews::shown_everywhere(at, len));
+    if any_row && !pieces && shown { 16 } else { 256 }
+}
+
+/// Why a table's constants of `size` bytes cannot be read where they lie in
+/// a card buffer, at host address `gpu`, `offset` bytes into the buffer's
+/// own (none: not in them) with `room` bytes to its end; or that offset,
+/// where they can: on a row of `row` bytes ([`constants_row`]) with room for
+/// the view, which is made to the next 256 bytes.
+fn constants_in_place(row: u64, gpu: u64, offset: Option<u64>, room: u64, size: u32) -> Result<u64, InPlace> {
+    if !gpu.is_multiple_of(row) {
+        return Err(InPlace::OffRow);
+    }
+    if room < u64::from(size).next_multiple_of(256) {
+        return Err(InPlace::NoRoom);
+    }
+    offset.filter(|at| at.is_multiple_of(row)).ok_or(InPlace::OffOwnRow)
+}
+
+/// See [`constants_in_place`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InPlace {
+    /// Not on a row of the host buffer.
+    OffRow,
+    /// No room for the view in the host buffer.
+    NoRoom,
+    /// Not on a row of the host buffer's own bytes.
+    OffOwnRow,
 }
 
 /// Where a table's constant view of `size` bytes at `address` reads its
@@ -2215,11 +2511,12 @@ fn table_constants(
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
         }
-        // No heap view: on 256 bytes with the view's room, bound in the card
+        // No heap view: on a row with the view's room, bound in the card
         // buffer where it is, as a root view is; else filled from title
         // memory below.
+        let row = constants_row(shadow.pieces_buffer(), shadow.offset_in(address), size);
         if shadow.room(address) >= u64::from(size).next_multiple_of(256)
-            && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
+            && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(row))
         {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
             return Some(Constants::AtCached(shadow.buffer.clone(), offset));
@@ -2228,8 +2525,8 @@ fn table_constants(
         drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
     }
     // Memory whose bytes are in a buffer on the card (what flights' shaders
-    // write, or memory the GPU owns): read there. On 256 bytes with the
-    // view's room they are read where they are, as the console reads them
+    // write, or memory the GPU owns): read there. On a row with the
+    // view's room ([`constants_row`]) they are read where they are, as the console reads them
     // and as a root view is (`root_view`): the title's barriers order the
     // read behind the write. Elsewhere the bytes are copied on the card
     // into the list's constants buffer, a copy between two transitions
@@ -2240,7 +2537,10 @@ fn table_constants(
         let _ = which;
         shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
         let gpu = shadow.gpu(address);
-        let reason = if !gpu.is_multiple_of(256) {
+        let offset = shadow.offset_in(address);
+        let row = constants_row(shadow.pieces_buffer(), offset, size);
+        let place = constants_in_place(row, gpu, offset, shadow.room(address), size);
+        let reason = if place == Err(InPlace::OffRow) {
             #[cfg(feature = "diagnostics")]
             if address.is_multiple_of(256) {
                 crate::host::CARD_CONSTANTS[7].fetch_add(1, Ordering::Relaxed);
@@ -2259,17 +2559,17 @@ fn table_constants(
             }
             #[cfg(feature = "diagnostics")]
             crate::host::CARD_CONSTANTS[which + 1].fetch_add(1, Ordering::Relaxed);
-            "not on 256 bytes of the host buffer"
-        } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
+            "not on a row of the host buffer"
+        } else if place == Err(InPlace::NoRoom) {
             #[cfg(feature = "diagnostics")]
             crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
             "no room for the view in the host buffer"
-        } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
+        } else if let Ok(offset) = place {
             #[cfg(feature = "diagnostics")]
             crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
             return Some(Constants::AtCached(shadow.buffer.clone(), offset));
         } else {
-            "not on 256 bytes of the host buffer's own bytes"
+            "not on a row of the host buffer's own bytes"
         };
         // The first copies in each 64 KiB of title memory, named: what the
         // title keeps there says what would let the view be bound.
@@ -3151,6 +3451,9 @@ pub(crate) fn should_skip_stale_taken_slot(
     }
     touches_taken() && !has_registered()
 }
+
+#[cfg(test)]
+mod promoted_hardware_test;
 
 #[cfg(test)]
 mod stale_taken_slot_tests {
@@ -4554,6 +4857,171 @@ impl<T: PickedCopy> Picks<T> {
 }
 
 #[cfg(test)]
+mod promoted_places_tests {
+    use super::{PromotedBind, PromotedPlace, PromotedPlaces, PromotedView, promoted_len};
+
+    #[test]
+    fn a_root_view_begins_on_16_bytes_and_the_program_adds_the_rest() {
+        // A view of 64 bytes at byte 0x1238 of its host buffer, 0x400 bytes before the buffer's end.
+        let place = PromotedPlace::of(0x7000_1238, 0x1238, 64, 0x400).expect("on 4 bytes");
+        assert_eq!(place, PromotedPlace { gpu: 0x7000_1230, shift: 2, len: 64, room: 0x408 });
+        // On 16 bytes nothing is added; 4 and 12 bytes early are one and three dwords.
+        assert_eq!(PromotedPlace::of(0x7000_1230, 0x1230, 64, 0x400).map(|p| (p.gpu, p.shift)), Some((0x7000_1230, 0)));
+        assert_eq!(PromotedPlace::of(0x7000_1234, 0x1234, 64, 0x400).map(|p| (p.gpu, p.shift)), Some((0x7000_1230, 1)));
+        assert_eq!(PromotedPlace::of(0x7000_123c, 0x123c, 64, 0x400).map(|p| (p.gpu, p.shift)), Some((0x7000_1230, 3)));
+        // Off 4 bytes there is no such view.
+        for off in [1, 2, 3, 5, 6, 7] {
+            assert_eq!(PromotedPlace::of(0x7000_1230 + off, 0x1230 + off, 64, 0x400), None, "{off}");
+        }
+    }
+
+    #[test]
+    fn a_view_is_bound_only_where_it_holds_every_byte_the_program_reads() {
+        let place = PromotedPlace::of(0x7000_1238, 0x1238, 64, 0x400).expect("on 4 bytes");
+        assert_eq!(place.reaching(4), Some((0x7000_1230, 2)));
+        assert_eq!(place.reaching(64), Some((0x7000_1230, 2)));
+        // A structure of 68 bytes read from a view of 64: one dword would lie past it.
+        assert_eq!(place.reaching(68), None);
+        // A view that passes its host buffer's end holds what the buffer does.
+        let cut = PromotedPlace::of(0x7000_1238, 0x1238, 64, 48).expect("on 4 bytes");
+        assert_eq!((cut.reaching(48), cut.reaching(52)), (Some((0x7000_1230, 2)), None));
+        // A view of no bytes is never bound.
+        let empty = PromotedPlace::of(0x7000_1230, 0x1230, 0, 0x400).expect("on 4 bytes");
+        assert_eq!(empty.reaching(4), None);
+    }
+
+    #[test]
+    fn a_place_is_found_again_for_the_same_record_under_the_same_key_only() {
+        let place = PromotedView::At(PromotedPlace::of(0x7000_1238, 0x1238, 64, 0x400).expect("on 4 bytes"));
+        let (record, other) = ([1, 2, 3, 4], [1, 2, 3, 5]);
+        // (list, refreshes emptied), changes of the host copies, write locks opened.
+        let key = ((7, 0), 40, 3);
+        let mut places = PromotedPlaces::default();
+        assert_eq!(places.find(key, &record), None);
+        places.keep(record, place);
+        // A record with no place (a typed view, say) is remembered as that.
+        places.keep(other, PromotedView::Unfit);
+        assert_eq!(places.find(key, &record), Some(place));
+        assert_eq!(places.find(key, &other), Some(PromotedView::Unfit));
+        assert_eq!(places.find(key, &[9, 9, 9, 9]), None);
+        // Another list, a title copy, a change of the host copies, a write lock opened:
+        // each is looked for again, and going back to a key brings nothing back.
+        for moved in [((8, 0), 40, 3), ((7, 1), 40, 3), ((7, 0), 41, 3), ((7, 0), 40, 4)] {
+            places.keep(record, place);
+            assert_eq!(places.find(moved, &record), None, "{moved:?}");
+            assert_eq!(places.find(key, &record), None, "{moved:?}");
+        }
+        places.keep(record, place);
+        places.clear();
+        assert_eq!(places.find(key, &record), None);
+    }
+
+    #[test]
+    fn a_lane_answers_the_record_it_last_saw_under_the_same_key_only() {
+        let place = PromotedView::At(PromotedPlace::of(0x7000_1238, 0x1238, 64, 0x400).expect("on 4 bytes"));
+        let (record, other) = ([1, 2, 3, 4], [1, 2, 3, 5]);
+        let key = ((7, 0), 40, 3);
+        let mut places = PromotedPlaces::default();
+        let lane = PromotedPlaces::lane(true, 3);
+        assert_ne!(lane, PromotedPlaces::lane(false, 3));
+        assert_eq!(places.find_at(lane, key, &record), None);
+        places.keep_at(lane, record, place);
+        assert_eq!(places.find_at(lane, key, &record), Some(place));
+        // Another record at the lane is looked up by record, and takes the lane.
+        places.keep(other, PromotedView::Zeros);
+        assert_eq!(places.find_at(lane, key, &other), Some(PromotedView::Zeros));
+        assert_eq!(places.find_at(lane, key, &record), Some(place));
+        // A key moved forgets the lanes as it forgets the records.
+        assert_eq!(places.find_at(lane, ((7, 1), 40, 3), &record), None);
+        assert_eq!(places.find_at(lane, key, &record), None);
+        places.keep_at(lane, record, place);
+        places.clear();
+        assert_eq!(places.find_at(lane, key, &record), None);
+    }
+
+    #[test]
+    fn a_view_read_checked_is_told_its_own_bytes_and_the_dwords_the_buffer_has_behind_them() {
+        // 64 bytes at byte 0x1238 (two dwords early), 0x400 bytes before the buffer's end: its
+        // size, and three dwords more that a load across its end may touch.
+        let place = PromotedPlace::of(0x7000_1238, 0x1238, 64, 0x400).expect("on 4 bytes");
+        assert_eq!(place.sized(0), Some((0x7000_1230, 2, 64 | 3)));
+        assert_eq!(place.sized(64), Some((0x7000_1230, 2, 64 | 3)));
+        // Unchecked reads past the view: not bound, as without checked reads.
+        assert_eq!(place.sized(68), None);
+        // Two dwords behind the view, and none.
+        let near = PromotedPlace::of(0x7000_1238, 0x1238, 64, 72).expect("on 4 bytes");
+        assert_eq!(near.sized(0), Some((0x7000_1230, 2, 64 | 2)));
+        let cut = PromotedPlace::of(0x7000_1238, 0x1238, 64, 40).expect("on 4 bytes");
+        assert_eq!(cut.sized(0), Some((0x7000_1230, 2, 40)));
+        // Fewer than 16 bytes of the buffer from the root view's first: a read that gives
+        // zeros would read past it, so zeros are bound.
+        let tail = PromotedPlace::of(0x7000_1230, 0x1230, 8, 8).expect("on 4 bytes");
+        assert_eq!(tail.sized(0), None);
+        let tail = PromotedPlace::of(0x7000_1238, 0x1238, 8, 8).expect("on 4 bytes");
+        assert_eq!(tail.sized(0), Some((0x7000_1230, 2, 8)));
+        // The size stays below 2 GiB.
+        let huge = PromotedPlace::of(0x7000_1230, 0x1230, 1 << 33, 1 << 33).expect("on 4 bytes");
+        assert_eq!(huge.sized(0).map(|b| b.2), Some(larp_shader::emit::PROMOTED_SIZE_MOST | 3));
+    }
+
+    #[test]
+    fn a_root_view_stands_for_a_view_only_where_every_read_finds_what_the_table_gives() {
+        // 64 bytes with the buffer going on: reads up to 64 bytes unchecked, and any checked.
+        let place = PromotedPlace::of(0x7000_1238, 0x1238, 64, 0x400).expect("on 4 bytes");
+        assert!(place.stands(64, false) && place.stands(64, true) && place.stands(0, true));
+        // A view of 8 bytes and a load of 16 at its start: the table gives two dwords and two
+        // zeros, a root view either all four or none.
+        let short = PromotedPlace::of(0x7000_1230, 0x1230, 8, 0x400).expect("on 4 bytes");
+        assert!(!short.stands(16, false) && !short.stands(16, true));
+        assert!(short.stands(8, false) && short.stands(0, true));
+        // The buffer ends with the view, or fewer than three dwords behind it: a checked load
+        // across the end would lose the dwords before it. One that only reads inside is right.
+        for behind in [0, 4, 8] {
+            let last = PromotedPlace::of(0x7000_1230, 0x1230, 64, 64 + behind).expect("on 4 bytes");
+            assert!(!last.stands(0, true), "{behind}");
+            assert!(last.stands(64, false), "{behind}");
+        }
+        let last = PromotedPlace::of(0x7000_1230, 0x1230, 64, 64 + 12).expect("on 4 bytes");
+        assert!(last.stands(0, true));
+        // A view of no bytes reads zeros, through a root view as through the table.
+        let empty = PromotedPlace::of(0x7000_1230, 0x1230, 0, 0x400).expect("on 4 bytes");
+        assert!(empty.stands(16, false) && empty.stands(16, true));
+    }
+
+    #[test]
+    fn only_a_view_named_by_its_place_in_the_heap_view_reads_on_past_its_end() {
+        // 64 bytes of a copy that goes on for 0x400: a view in the heap ends at its own end.
+        assert_eq!(promoted_len(false, 64, 0x400), 64);
+        // It ends with its copy where that is shorter.
+        assert_eq!(promoted_len(false, 64, 48), 48);
+        // The fed heap's bytes, read in the heap view, go on (culling passes read there).
+        assert_eq!(promoted_len(true, 64, 0x400), 0x400);
+    }
+
+    #[test]
+    fn a_program_is_told_the_shifts_and_sizes_of_its_own_views_only() {
+        use larp_shader::emit::{USER_PROMOTED_SHIFTS, USER_PROMOTED_SIZE, USER_ZERO};
+        let mut bind = PromotedBind { shifts: 0b1001, ..Default::default() };
+        bind.sizes[1] = 64 | 3;
+        assert_eq!(bind.word(USER_PROMOTED_SHIFTS, 0), Some(0b1001));
+        assert_eq!(bind.word(USER_PROMOTED_SIZE, 1), Some(64 | 3));
+        // A place with zeros bound, and one no program has: no byte is inside.
+        assert_eq!(bind.word(USER_PROMOTED_SIZE, 0), Some(0));
+        assert_eq!(bind.word(USER_PROMOTED_SIZE, 200), Some(0));
+        assert_eq!(bind.word(USER_ZERO, 0), None);
+    }
+
+    #[test]
+    fn places_take_no_memory_until_one_is_kept() {
+        let mut places = PromotedPlaces::default();
+        places.clear();
+        assert_eq!((places.last.capacity(), places.at.capacity()), (0, 0));
+        places.keep_at(0, [1, 2, 3, 4], PromotedView::Zeros);
+        assert_eq!(places.last.len(), super::PROMOTED_LANES);
+    }
+}
+
+#[cfg(test)]
 mod joined_in_place_tests {
     use super::joined;
 
@@ -5621,6 +6089,8 @@ impl State {
             recycled_clean: _,
             const_at_cache,
             const_at_cache_misses: _,
+            promoted_places: _,
+            promoted_counts: _,
             next_table_fill_gen: _,
             fast_bind: _,
         } = self;
@@ -5777,6 +6247,8 @@ impl State {
             scratch,
             cursor,
             memo,
+            promoted_places,
+            promoted_counts,
             input_vertex,
             input_index,
             input_copies,
@@ -5863,6 +6335,8 @@ impl State {
         scratch.clear();
         *cursor = Default::default();
         memo.clear();
+        promoted_places.clear();
+        promoted_counts.flush();
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
@@ -6632,6 +7106,10 @@ impl State {
             // does not read the dword.
             return 0;
         }
+        // A bind takes them with the root views it binds ([`PromotedBind::word`]).
+        if matches!(kind, larp_shader::emit::USER_PROMOTED_SHIFTS | larp_shader::emit::USER_PROMOTED_SIZE) {
+            return 0;
+        }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, "host value: a shader reads one this build does not know, it reads 0");
             return 0;
@@ -6763,7 +7241,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        if self.bind_fitting(list, p, false).is_none() {
             return self.lost(Lost::Unbound);
         }
         if !self.input_buffers(list, p.slots, indexed) {
@@ -6996,8 +7474,10 @@ impl State {
     /// pipeline, and per stage the user data, root views and the
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
-    /// could not be given a view.
-    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+    /// could not be given a view; or, with `PromotedPlaces::unfit` set, if
+    /// it must run with another pipeline ([`State::bind_fitting`], which
+    /// draws and dispatches call).
+    fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Freed memory held for the lists that may read it: live from here,
         // before any address is looked up, and not from the first tables
@@ -7235,6 +7715,23 @@ impl State {
             } else {
                 None
             };
+            // The table buffer views the stage reads as root shader resource
+            // views (`LARP_PROMOTE_SRVS`; none without it): where the bytes
+            // of the view each table holds now lie, and what the program is
+            // told of them in its user data.
+            let promoted = if stage.promoted_srvs.is_empty() {
+                None
+            } else {
+                let found = self.promoted_bind(list, compute, &stage.promoted_srvs, p.plain_tried());
+                if found.is_none() {
+                    // A view a root view cannot stand for: the caller binds the pipeline that
+                    // reads it through the table's list ([`State::bind_fitting`]).
+                    self.scratch.made = made;
+                    self.promoted_places.unfit = true;
+                    return false;
+                }
+                found
+            };
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
@@ -7263,7 +7760,10 @@ impl State {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         view_bias(roots, &self.upload_blocks, u.slot, |a| self.memo.find(a, 1, Asker::ViewBias))
                     } else if let RootType::Other(kind) = u.root {
-                        self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                        match promoted.as_ref().and_then(|p| p.word(kind, u.slot)) {
+                            Some(word) => word,
+                            None => self.host_word(compute, kind, u.slot, u.dword, memory.as_ref()),
+                        }
                     } else {
                         self.user_value(compute, u.slot, u.root, u.dword)
                     }
@@ -7399,6 +7899,16 @@ impl State {
                         );
                     }
                     if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
+                        return false;
+                    }
+                }
+            }
+            // The table buffer views the stage reads as root shader resource
+            // views, at the addresses found above; zeros where there is none.
+            if let Some(promoted) = &promoted {
+                for view in &stage.promoted_srvs {
+                    let gpu = promoted.gpu.get(usize::from(view.place)).copied().flatten();
+                    if !root_at(&mut self.sent, list, Arg::Srv, gpu, view.param, compute) {
                         return false;
                     }
                 }
@@ -8366,10 +8876,10 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        let Some(p) = self.bind_fitting(list, p, true) else {
             list.draw_counts.dropped();
             return;
-        }
+        };
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -9268,6 +9778,176 @@ impl State {
             &self.compute
         } else {
             &self.graphics
+        }
+    }
+
+    /// [`State::bind`] of pipeline `p` of the bound title pipeline, with the pipeline bound. That
+    /// is `p` itself wherever its stages read no table buffer views as root views (always,
+    /// without `LARP_PROMOTE_SRVS`), or where root views can stand for all the views its tables
+    /// hold. At the first view one cannot stand for ([`PromotedView::Unfit`],
+    /// [`PromotedPlace::stands`]) it is the same pipeline with its tables read through lists
+    /// (`HostPipeline::plain`), made then, and so it stays for every later bind: the program
+    /// reads what it reads without the switch. Only where that cannot be made is `p` bound with
+    /// zeros for what a root view cannot read. None: the draw or dispatch must not run.
+    fn bind_fitting<'p>(&mut self, list: &HostList, p: &'p HostPipeline, compute: bool) -> Option<&'p HostPipeline> {
+        let p = p.plain().unwrap_or(p);
+        if self.bind(list, p, compute) {
+            return Some(p);
+        }
+        if !std::mem::take(&mut self.promoted_places.unfit) {
+            return None;
+        }
+        let p = crate::pipeline::plain_pipeline(self.pipeline as This, p).unwrap_or(p);
+        self.bind(list, p, compute).then_some(p)
+    }
+
+    /// Where the table buffer views `views` that a stage reads as root shader
+    /// resource views lie at this bind ([`State::promoted_bytes`]). None if a
+    /// root view cannot stand for one of them, unless `whatever` asks for
+    /// zeros in its place.
+    fn promoted_bind(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        views: &[crate::pipeline::host::PromotedBuffer],
+        whatever: bool,
+    ) -> Option<PromotedBind> {
+        // The counts first: what is found after stands while they do
+        // ([`PromotedPlaces`]); read once for all of the stage's views.
+        let key = (list.refresh_key(), crate::descriptor::stage::seq(), crate::bufobj::opened());
+        let mut bind = PromotedBind::default();
+        for view in views {
+            let place = usize::from(view.place);
+            let found = match self.promoted_bytes(list, compute, key, view) {
+                Ok(found) => found,
+                Err(zeros) if whatever => zeros,
+                Err(_) => return None,
+            };
+            if let Some((gpu, shift, size)) = found
+                && let (Some(at), Some(to)) = (bind.gpu.get_mut(place), bind.sizes.get_mut(place))
+            {
+                (*at, *to) = (Some(gpu), size);
+                bind.shifts |= (shift & 3) << (2 * u32::from(view.place));
+            }
+        }
+        Some(bind)
+    }
+
+    /// The host address a stage's root shader resource view of the table
+    /// buffer view `view` names binds, and the dwords the program adds to its
+    /// offsets through it (`larp_shader::emit::HostShader::promoted_srvs`,
+    /// `USER_PROMOTED_SHIFTS`), and its size where the program checks reads.
+    /// None, for zeros, where the table holds nothing to read, as the program
+    /// reads a null view through its table's list. An error where it holds a
+    /// view a root view cannot stand for ([`promoted_place`],
+    /// [`PromotedPlace::stands`]), with what one can give of it.
+    ///
+    /// The bytes are the view's own where they lie, in the host copy the
+    /// view's slot in the heap shows: nothing is copied for the root view,
+    /// and it reads what a view in a table reads there, behind the same
+    /// refresh of that copy. A view found once is found again by its record
+    /// while its place stands ([`PromotedPlaces`]), so a bind of the same
+    /// view reads the record and looks the place up.
+    fn promoted_bytes(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        key: ((u64, u64), u64, u64),
+        view: &crate::pipeline::host::PromotedBuffer,
+    ) -> Result<Option<(u64, u32, u32)>, Option<(u64, u32, u32)>> {
+        let handle = match self.promoted_handle(compute, view.slot, view.entry) {
+            PromotedEntry::At(handle) => handle,
+            PromotedEntry::PastHeap => {
+                self.promoted_counts.add(2);
+                return Ok(None);
+            }
+            PromotedEntry::NoTable => {
+                once!(
+                    slot = view.slot,
+                    entry = view.entry,
+                    "table entry: a stage reads a buffer view as a root view where no table is described, the pipeline \
+                     reads its tables through lists"
+                );
+                self.promoted_counts.add(3);
+                return Err(None);
+            }
+        };
+        let lane = PromotedPlaces::lane(compute, view.place);
+        let read = crate::descriptor::read_slot(handle);
+        let (place, kept) = match self.promoted_places.find_at(lane, key, &read.raw) {
+            Some(place) => (place, true),
+            None => {
+                let host = match self.heaps[0] {
+                    0 => None,
+                    h => crate::descriptor::heap(h as This).host(),
+                };
+                let place = promoted_place(list, host, read.kind, view.slot, view.entry);
+                self.promoted_places.keep_at(lane, read.raw, place);
+                (place, false)
+            }
+        };
+        let place = match place {
+            PromotedView::At(place) => place,
+            PromotedView::Zeros => {
+                self.promoted_counts.add(2);
+                return Ok(None);
+            }
+            PromotedView::Unfit => {
+                self.promoted_counts.add(3);
+                return Err(None);
+            }
+        };
+        // A view whose other reads are checked is told its size; one read
+        // only unchecked is bound only where it holds what those read.
+        let bound = if view.sized {
+            place.sized(view.reach)
+        } else {
+            place.reaching(view.reach).map(|(gpu, shift)| (gpu, shift, 0))
+        };
+        if !place.stands(view.reach, view.sized) {
+            once!(
+                slot = view.slot,
+                entry = view.entry,
+                reach = view.reach,
+                len = place.len,
+                room = place.room,
+                "table entry: a buffer view a stage reads as a root view ends before the stage's reads, or its buffer \
+                 ends with it, the pipeline reads it through the table's list"
+            );
+            self.promoted_counts.add(3);
+            return Err(bound);
+        }
+        self.promoted_counts.add(match (bound.is_some(), kept) {
+            (true, false) => 0,
+            (true, true) => 1,
+            // (A view of no bytes.)
+            (false, _) => 2,
+        });
+        Ok(bound)
+    }
+
+    /// The address of the record of entry `entry` of the view table at root
+    /// parameter `slot`. Where [`State::stage_lists`] finds no table of the
+    /// bound view heap there, or one nothing described, what becomes of the
+    /// draw is its to say.
+    fn promoted_handle(&self, compute: bool, slot: u8, entry: u32) -> PromotedEntry {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return PromotedEntry::NoTable;
+        };
+        let heap = match self.heaps[0] {
+            0 => return PromotedEntry::NoTable,
+            h => crate::descriptor::heap(h as This),
+        };
+        let described = self.table_slots[usize::from(compute)]
+            .get(usize::from(slot))
+            .is_some_and(|s| s.table == table && !matches!(s.described, Described::None));
+        if !described || heap.index(table).is_none() {
+            return PromotedEntry::NoTable;
+        }
+        if entry < entries_in(heap, table) {
+            PromotedEntry::At(table + u64::from(entry) * 32)
+        } else {
+            PromotedEntry::PastHeap
         }
     }
 
@@ -11285,7 +11965,7 @@ impl State {
         };
         let facts = based.and(p.first_stage_facts.as_ref());
         let plan = facts.and_then(|facts| facts.split_plan(crate::host::output_size()));
-        let parts = if let Some((base, plan)) = based.zip(plan) {
+        let mut parts = if let Some((base, plan)) = based.zip(plan) {
             let Some(signature) = split_signature() else {
                 why("no split dispatch signature");
                 return self.lost(Lost::Arguments);
@@ -11348,10 +12028,16 @@ impl State {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => {
-                if self.bind(list, p, true) {
-                    Prepare::Ready
-                } else {
-                    Prepare::Dropped
+                match self.bind_fitting(list, p, true) {
+                    Some(bound) => {
+                        // (The pipeline bound in its place takes the group base at a place of
+                        // its own.)
+                        if let (Some((base, ..)), Some(own)) = (&mut parts, bound.group_base) {
+                            *base = own;
+                        }
+                        Prepare::Ready
+                    }
+                    None => Prepare::Dropped,
                 }
             }
             _ => Prepare::Dropped,
@@ -11755,6 +12441,89 @@ fn half_twins_into(
             twins.push((k, view, twin));
         }
     }
+}
+
+/// Where a root shader resource view reads the bytes of the buffer view a
+/// table holds in a record of kind `kind` (entry `entry` of the table at
+/// root parameter `slot`), with those bytes made readable for `list` as a
+/// table's view of them is ([`readable`]: the same refresh of the same host
+/// copy, so what a dispatch of the list wrote there is read behind it, as
+/// through the view in the heap). [`PromotedView::Zeros`] where the table's
+/// list names a null view or nothing: no view, the title's null view, a
+/// buffer view of no bytes or of memory with no host copy.
+/// [`PromotedView::Unfit`] for a view of something else than an untyped
+/// buffer beyond doubt (`crate::descriptor::host::untyped_range`: typed, raw
+/// and strided, a texture's, constants), and for one that begins or ends off
+/// 4 bytes, which the host makes no raw view of either.
+///
+/// The view holds the bytes a read through its table's list finds: its own,
+/// zeros past them. Only a view the list names by its place in the heap view
+/// of `host` ([`bytes_word`]) reads on past its end, to the end of the fed
+/// heap; so does the root view then. (Bounded by the view's own bytes there,
+/// culling passes that read past their views' ends drop vegetation; past the
+/// end of any other view nothing is brought up to date for the list, and the
+/// title is told zeros.)
+fn promoted_place(
+    list: &HostList,
+    host: Option<&crate::descriptor::host::HostHeap>,
+    kind: crate::descriptor::SlotKind,
+    slot: u8,
+    entry: u32,
+) -> PromotedView {
+    use crate::descriptor::SlotKind;
+    use crate::descriptor::host::{buffer_copy, buffer_range, untyped_range};
+    let record = match kind {
+        SlotKind::Staged(record) => record,
+        SlotKind::Constant(..) => return PromotedView::Unfit,
+        SlotKind::Other => return PromotedView::Zeros,
+    };
+    let Some(view) = crate::descriptor::record_view(record) else {
+        return PromotedView::Zeros;
+    };
+    if crate::descriptor::stage::of_nothing(&view) {
+        return PromotedView::Zeros;
+    }
+    let copy = buffer_copy(&view);
+    if copy.is_none() && buffer_range(&view).is_some() {
+        return PromotedView::Zeros;
+    }
+    if untyped_range(&view).is_none() {
+        crate::host::PROMOTED_SRVS[4].fetch_add(1, Ordering::Relaxed);
+        once!(
+            slot,
+            entry,
+            "table entry: a stage reads a buffer view as a root view where the table holds a view that is no raw or \
+             structured buffer's, the pipeline reads it through the table's list"
+        );
+        return PromotedView::Unfit;
+    }
+    // (A view may begin past its buffer's end: no byte of it is in the copy.)
+    let Some((shadow, address, len)) = copy.filter(|(shadow, address, _)| shadow.offset_in(*address).is_some()) else {
+        return PromotedView::Zeros;
+    };
+    readable(list, ResourceType::Srv, &view, None);
+    // SAFETY: a live buffer, which the list holds from the ask above on.
+    let base = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+    let gpu = shadow.gpu(address);
+    let Some((offset, room)) = gpu.checked_sub(base).and_then(|at| Some((at, shadow.host_shape().0.checked_sub(at)?))) else {
+        return PromotedView::Zeros;
+    };
+    let by_place = shadow.fed()
+        && crate::descriptor::stage::carried_bytes(&record)
+            .is_some_and(|(at, len)| host.is_some_and(|host| host.heap_bytes(at, len).is_some()));
+    // (The host's view of a part of a dword at the end is no raw one: `raw_window`.)
+    if !by_place && !len.is_multiple_of(4) {
+        return PromotedView::Unfit;
+    }
+    let len = promoted_len(by_place, len, shadow.left(address));
+    PromotedPlace::of(gpu, offset, len, room).map_or(PromotedView::Unfit, PromotedView::At)
+}
+
+/// The bytes a view of `len` bytes holds for its reads, with `left` bytes of
+/// title memory from its first to its host copy's end: those too where the
+/// list names it by its place in the heap view (`by_place`), else its own.
+fn promoted_len(by_place: bool, len: u64, left: u64) -> u64 {
+    if by_place { left } else { len.min(left) }
 }
 
 /// The kind a list's entry is made readable as: its class in the table's
@@ -13421,6 +14190,250 @@ mod tests {
     #[test]
     fn root_view_without_card_copy_never_defers_a_piece() {
         check_piece_fill(crate::host::StepFrom::FillRoot);
+    }
+
+    #[test]
+    fn a_tables_constants_are_read_where_they_lie_on_any_16_bytes_of_a_card_buffer() {
+        use super::{InPlace, constants_in_place, constants_row_of};
+        // 16 bytes unless the switch asks for 256 as before; a piece's buffer keeps 256.
+        assert_eq!(constants_row_of(true, false, Some(0x130), 48), 16);
+        assert_eq!(constants_row_of(true, true, Some(0x130), 48), 256);
+        assert_eq!(constants_row_of(false, false, Some(0x130), 48), 256);
+        assert_eq!(constants_row_of(false, true, Some(0x130), 48), 256);
+        let base = 1u64 << 32;
+        // 48 bytes of constants 0x130 bytes into a buffer: read there on rows of 16, and
+        // copied on rows of 256.
+        assert_eq!(constants_in_place(16, base + 0x130, Some(0x130), 0x1000, 48), Ok(0x130));
+        assert_eq!(constants_in_place(256, base + 0x130, Some(0x130), 0x1000, 48), Err(InPlace::OffRow));
+        // On 256 bytes they are read there either way.
+        for row in [16, 256] {
+            assert_eq!(constants_in_place(row, base + 0x200, Some(0x200), 0x1000, 48), Ok(0x200), "{row}");
+        }
+        // Off 16 bytes no raw view begins.
+        for off in [4, 8, 12] {
+            let at = 0x130 + off;
+            assert_eq!(constants_in_place(16, base + at, Some(at), 0x1000, 48), Err(InPlace::OffRow), "{off}");
+        }
+        // The view is made to the next 256 bytes: with less of the buffer left, a copy.
+        assert_eq!(constants_in_place(16, base + 0x130, Some(0x130), 255, 48), Err(InPlace::NoRoom));
+        assert_eq!(constants_in_place(16, base + 0x130, Some(0x130), 256, 48), Ok(0x130));
+        assert_eq!(constants_in_place(16, base + 0x130, Some(0x130), 256, 257), Err(InPlace::NoRoom));
+        // Not in the buffer's own bytes, or off a row of those.
+        assert_eq!(constants_in_place(16, base + 0x130, None, 0x1000, 48), Err(InPlace::OffOwnRow));
+        assert_eq!(constants_in_place(16, base + 0x130, Some(0x138), 0x1000, 48), Err(InPlace::OffOwnRow));
+    }
+
+    /// A view by element is shown as far as 0xFFFFFFC0 and no further on a device without
+    /// byte offset views (`byteviews`), so past that only constants on 256 bytes are read in
+    /// place, as before, and the others are copied on the card. The end counts, and it is the
+    /// view's, made to the next 256 bytes.
+    #[test]
+    fn a_tables_constants_past_the_first_4_gib_keep_the_copy_off_256_bytes() {
+        use super::{InPlace, constants_in_place, constants_row_of};
+        const LAST_END: u64 = 0xFFFF_FFC0;
+        let row = |at: u64, size: u32| constants_row_of(true, false, Some(at), size);
+        assert_eq!(row(LAST_END - 256, 48), 16, "ends at the last byte shown");
+        assert_eq!(row(LAST_END - 256 + 16, 48), 256);
+        assert_eq!(row(LAST_END - 256, 257), 256, "512 bytes from there end past it");
+        assert_eq!(row(LAST_END - 512, 257), 16);
+        assert_eq!(row((1 << 32) + 0x130, 48), 256);
+        assert_eq!(row(u64::MAX - 15, 48), 256, "no end wraps to a near one");
+        assert_eq!(constants_row_of(true, false, None, 48), 16, "not in the buffer's own bytes: no view");
+
+        let base = 1u64 << 40;
+        let far = (1u64 << 32) + 0x130;
+        let place = |at: u64| constants_in_place(row(at, 48), base + at, Some(at), 0x1000, 48);
+        assert_eq!(place(far), Err(InPlace::OffRow), "copied on the card");
+        assert_eq!(place(1 << 32), Ok(1 << 32), "on 256 bytes as before");
+        assert_eq!(place(0x130), Ok(0x130));
+    }
+
+    /// What `LARP_CONSTANTS_ANY_ROW` rests on, asked of the card: the raw view a table's
+    /// constants are read through (`HostHeap::raw_at`, made as `State::constant_slot_with_status`
+    /// makes it, to the next 256 bytes), begun on 16 bytes of a buffer in the card's memory that
+    /// are off 256, gives a program the buffer's dwords from there and zeros past its end, as
+    /// one on 256 bytes does; and the debug layer has nothing to say to either.
+    ///
+    /// LARP_D3D12_DEBUG=1 cargo test -p larp-gpu --lib -- --ignored --exact --nocapture \
+    ///     draw::tests::a_tables_constants_off_256_bytes_are_read_through_their_raw_view_on_the_card
+    #[test]
+    #[ignore = "requires a D3D12 device; run in isolation, with LARP_D3D12_DEBUG=1 for the debug layer's checks"]
+    fn a_tables_constants_off_256_bytes_are_read_through_their_raw_view_on_the_card() {
+        use crate::barriers::scope_hardware_test::Callback;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+        use windows::core::{Interface, s};
+
+        const BYTES: u64 = 1 << 16;
+        /// The dwords the program reads: the view's 64 and 16 past its end.
+        const READ: usize = 80;
+        const SOURCE: &str = "ByteAddressBuffer constants : register(t0);\n\
+            RWByteAddressBuffer result : register(u0);\n\
+            [numthreads(1, 1, 1)]\n\
+            void main() {\n\
+                for (uint k = 0; k < 80; k++) result.Store(4 * k, constants.Load(4 * k));\n\
+            }\n";
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no compatible D3D12 device");
+            return;
+        };
+        let debug = Callback::strict(host);
+        assert!(
+            !crate::host::d3d12_debug_on() || debug.is_some(),
+            "install Windows Graphics Tools for debug validation"
+        );
+        if debug.is_none() {
+            eprintln!("D3D12 debug layer off: its checks are skipped (LARP_D3D12_DEBUG=1 turns them on)");
+        }
+        let device = &host.device;
+        let buffer = |heap: D3D12_HEAP_TYPE, bytes: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a buffer.
+            unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }
+                .expect("a buffer");
+            made.expect("a buffer")
+        };
+        // A buffer in the card's memory (in the common state, which a buffer takes any use from
+        // and comes back to when a submission has run), its bytes, the program's output and
+        // what is read back of it.
+        let none = D3D12_RESOURCE_FLAG_NONE;
+        let card = buffer(D3D12_HEAP_TYPE_DEFAULT, BYTES, none, D3D12_RESOURCE_STATE_COMMON);
+        let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, BYTES, none, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let result = buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            512,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let back = buffer(D3D12_HEAP_TYPE_READBACK, 512, none, D3D12_RESOURCE_STATE_COPY_DEST);
+        // Every dword says where it lies, and none is zero.
+        let dword = |k: u64| 0xC0DE_0000u32 | k as u32;
+        // SAFETY: the upload buffer is mapped for its whole size while it is written.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut at)).expect("mapped upload memory");
+            for k in 0..BYTES / 4 {
+                at.cast::<u32>().add(k as usize).write(dword(k));
+            }
+            upload.Unmap(0, None);
+        }
+
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let table = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let output = crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0);
+        let root = crate::host::root_signature_from_params(device, &[table, output]).expect("a root signature");
+        let code = crate::host::compile(SOURCE, s!("main"), s!("cs_5_1")).expect("the program");
+        // SAFETY: the description points at the live code and root signature through the call.
+        let pipeline: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })
+        }
+        .expect("a pipeline");
+
+        // A queue and a list of the test's own: nothing of the layer's is recorded beside it.
+        // SAFETY: plain creation on a live device.
+        let (queue, allocator, list, fence) = unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("a queue");
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("a list");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            (queue, allocator, list, fence)
+        };
+        let mut sent = 0u64;
+        // Runs the open list, waits for it and opens it again.
+        let mut run = || {
+            sent += 1;
+            // SAFETY: an open list of this queue's kind; everything it names lives past the wait.
+            unsafe {
+                list.Close().expect("a closed list");
+                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().expect("a list"))]);
+                queue.Signal(&fence, sent).expect("a signal");
+                let waited = std::time::Instant::now();
+                while fence.GetCompletedValue() < sent {
+                    assert!(waited.elapsed().as_secs() < 30, "the card did not run the list");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                device.GetDeviceRemovedReason().expect("a live device");
+                allocator.Reset().expect("the allocator again");
+                list.Reset(&allocator, None).expect("the list again");
+            }
+        };
+        // SAFETY: both buffers live; the card's takes the write from the common state.
+        unsafe { list.CopyBufferRegion(&card, 0, &upload, 0, BYTES) };
+        run();
+
+        let heap = crate::descriptor::host::HostHeap::new(false, 1).expect("a host view heap");
+        let slot = heap.dynamic(1).expect("one free slot");
+        // Constants of 48 bytes on 256 bytes of the buffer (as before), then on 16 bytes off
+        // 256: early and late in a row of 256, across one, and where the view ends 16 bytes
+        // before the buffer and with it.
+        let places = [0u64, 0x100, 0x10, 0x130, 0x1f0, 0x8230, BYTES - 0x110, BYTES - 0x100];
+        for at in places {
+            assert!(at.is_multiple_of(16));
+            assert_eq!(heap.raw_at(slot, &card, at, u64::from(48u32).next_multiple_of(256)), Some(()), "{at:#x}");
+            // SAFETY: an open list; the heap, the view's buffer and the output live past the wait.
+            unsafe {
+                list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pipeline);
+                list.SetComputeRootDescriptorTable(0, heap.gpu_handle(slot));
+                list.SetComputeRootUnorderedAccessView(1, result.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+            }
+            run();
+            // SAFETY: as above; the output is back in the common state.
+            unsafe { list.CopyBufferRegion(&back, 0, &result, 0, 4 * READ as u64) };
+            run();
+            let mut got = [0u32; READ];
+            // SAFETY: the readback buffer holds that many dwords and is mapped while read.
+            unsafe {
+                let mut from = std::ptr::null_mut();
+                let read = D3D12_RANGE { Begin: 0, End: 4 * READ };
+                back.Map(0, Some(&read), Some(&mut from)).expect("mapped readback memory");
+                std::ptr::copy_nonoverlapping(from.cast::<u32>(), got.as_mut_ptr(), READ);
+                back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            }
+            let want: Vec<u32> = (0..READ as u64).map(|k| if k < 64 { dword(at / 4 + k) } else { 0 }).collect();
+            assert_eq!(got.as_slice(), want.as_slice(), "the view at {at:#x}");
+            eprintln!("the raw view at {at:#x} ({} bytes off 256): its 64 dwords, and zeros past them", at % 256);
+        }
+        heap.release(slot, 1);
+        if let Some(debug) = debug {
+            debug.assert_no_warnings();
+        }
     }
 
     /// cargo test --release -p larp-gpu --lib piece_constants_contention -- --ignored --nocapture
@@ -16029,6 +17042,7 @@ mod dense_user_data_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_srvs: Vec::new(),
         }
     }
 

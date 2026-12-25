@@ -224,7 +224,9 @@ impl Host {
             .iter()
             .flat_map(|(s, _)| {
                 let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
-                let srvs = s.root_srvs.iter().map(|&r| (r, 1));
+                // (Table buffer views bound as root views are root SRVs at
+                // registers of their own.)
+                let srvs = s.root_srvs.iter().copied().chain(s.promoted_srvs.iter().map(|p| p.register)).map(|r| (r, 1));
                 cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
             })
             .collect();
@@ -655,6 +657,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_srvs: Vec::new(),
     }
 }
 

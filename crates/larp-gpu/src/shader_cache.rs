@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, CacheKey, Converter};
-use larp_shader::emit::{self, HostShader, StaticSampler, UserData};
+use larp_shader::emit::{self, HostShader, PromotedSrv, StaticSampler, UserData};
 use larp_shader::native::StageIo;
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{Container, FourCC, HwStage, NativeProgram, ResourceType, RootType, UsedResource};
@@ -71,7 +71,7 @@ impl OfflineShaderCache {
 
     /// Prepare a normal shader translation and wait until it is visible on disk.
     pub fn prepare(&self, bytes: &[u8]) -> Result<(), String> {
-        translation_in(Some(&self.0), bytes, None, "shader.dxil", false).map(|_| ())
+        translation_in(Some(&self.0), bytes, None, false, false, Form::Own).map(|_| ())
     }
 
     pub fn stats(&self) -> (u64, u64) {
@@ -141,6 +141,10 @@ struct SettingsKeyInputs<'a> {
     /// Whether list words go in the user data (`LARP_USER_TABLE_WORDS`): only
     /// with [`SettingsKeyInputs::user_data_dense`].
     user_table_words: bool,
+    /// Which stages bind table buffer views as root views (`LARP_PROMOTE_SRVS`), as
+    /// `larp_shader::emit::promote_srvs` answers it (`PromoteSrvs::key`): 0 none, 1 the
+    /// switch's on word, 2 its word `all`.
+    promote_srvs: u8,
     /// Whether f32 narrows to f16 by the card's own conversions
     /// (`larp_shader::emit::host_f16_conversion`).
     host_f16_conversion: bool,
@@ -186,9 +190,9 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 ///   `LARP_SHADER_STRUCT_LIFT`, `LARP_LOOP_REPORT`, `LARP_HOST_FLOAT`,
 ///   `LARP_FAST_BUF_ADDR`, `LARP_LEGACY_MUL_ONE_COMPARE`,
 ///   `LARP_MESH_EDGE_FLAGS`, `LARP_HOST_NATIVE16`, `LARP_HOST_F32TOF16`,
-///   `LARP_PLAIN_WAVE_COUNTER`, `LARP_USER_DATA_DENSE`,
-///   `LARP_USER_TABLE_WORDS` and `LARP_W32_BARRIER_OPT` are represented by
-///   typed [`SettingsKeyInputs`] fields rather than raw strings.
+///   `LARP_PLAIN_WAVE_COUNTER`, `LARP_USER_DATA_DENSE`, `LARP_USER_TABLE_WORDS`,
+///   `LARP_PROMOTE_SRVS` and `LARP_W32_BARRIER_OPT` are represented by typed
+///   [`SettingsKeyInputs`] fields rather than raw strings.
 /// - `LARP_WIDE_JOINS_ANY_GROUP`, `LARP_HEAT_HAZE`, `LARP_LAMP_CONTACT_SHADOWS` and `LARP_DEPTH_OF_FIELD` are keyed by
 ///   [`emit::static_rules_for`] and
 ///   [`emit::rules_for_with_code`] only for the programs it affects.
@@ -216,6 +220,7 @@ fn collect_extra_switches<'a>(
             | "LARP_HOST_F32TOF16"
             | "LARP_USER_DATA_DENSE"
             | "LARP_USER_TABLE_WORDS"
+            | "LARP_PROMOTE_SRVS"
             | "LARP_W32_BARRIER_OPT" => {}
             "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_HEAT_HAZE" | "LARP_LAMP_CONTACT_SHADOWS" => {}
             "LARP_DEPTH_OF_FIELD" => {}
@@ -318,6 +323,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
             hash_tagged(hash, b"opt", b"user_table_words", &[1]);
         }
     }
+    if settings.promote_srvs != 0 {
+        hash_tagged(hash, b"opt", b"promote_srvs", &[settings.promote_srvs]);
+    }
     if settings.host_f16_conversion {
         hash_tagged(hash, b"opt", b"host_f16_conversion", &[1]);
     }
@@ -398,6 +406,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         intel_forms: larp_shader::emit::intel_forms(),
         user_data_dense,
         user_table_words,
+        promote_srvs: emit::promote_srvs().key(),
         host_f16_conversion: larp_shader::emit::host_f16_conversion(),
         extra_switches: &extra_switches,
     };
@@ -552,34 +561,83 @@ pub(crate) fn native_meta(programs: &[NativeProgram], diag: Option<(u32, [u32; 3
 }
 
 /// The translation and native metadata of a console shader container, from the
-/// cache when there is one.
+/// cache when there is one. `plain`: its translation with plain bindings
+/// ([`plain_bindings`]).
 pub(crate) fn host_shader(
     container: &[u8],
     full_hash: Option<&[u8; 32]>,
+    plain: bool,
 ) -> Result<(HostShader, NativeMeta), String> {
-    translation(container, full_hash, "shader.dxil", false)
+    translation(container, full_hash, false, plain, Form::Own)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
-/// is one: an entry of its own, beside the program's translation.
+/// is one: an entry of its own, beside the program's translation. `plain`:
+/// as for [`host_shader`].
 pub(crate) fn host_shader_quad_masked(
     container: &[u8],
     full_hash: Option<&[u8; 32]>,
+    plain: bool,
 ) -> Result<(HostShader, NativeMeta), String> {
-    translation(container, full_hash, "shader-quad-mask.dxil", true)
+    translation(container, full_hash, true, plain, Form::Own)
+}
+
+/// Whether the program with hash `hash64` is translated with plain bindings
+/// (`larp_shader::emit::with_plain_bindings`: no table buffer view bound as
+/// a root view, whatever `LARP_PROMOTE_SRVS` asks): where the caller asks
+/// (`asked`: a pipeline whose root signature has no room for the root views,
+/// `crate::pipeline::host`), and for every program the replacements' folder
+/// has a file for, whose code binds what the translation without the switch
+/// binds (`crate::shader_replace`). Never without the switch: every
+/// translation is plain then, and keeps the one entry it had.
+fn plain_bindings(asked: bool, hash64: u64) -> bool {
+    let switched = emit::promote_srvs() != emit::PromoteSrvs::Off;
+    switched && (asked || crate::shader_replace::replaces(hash64))
+}
+
+/// What a program is translated for, which the settings' key does not tell: the callers scope it
+/// around the translation, so each form needs entries of its own ([`entry_id`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    /// The program as it is.
+    Own,
+    /// With its user data at the console layout's places ([`host_shader_console_layout`]).
+    ConsoleLayout,
+    /// For a mesh pipeline on a host without barycentrics ([`host_shader_triangles`]).
+    Triangles,
+}
+
+/// The cache's name for a translation: the program's, its quad mask
+/// variant's, and each with plain bindings ([`plain_bindings`]), four
+/// entries apart, in each [`Form`] that is made so.
+fn entry_id(form: Form, quad_masked: bool, plain: bool) -> &'static str {
+    match (form, quad_masked, plain) {
+        (Form::Own, false, false) => "shader.dxil",
+        (Form::Own, true, false) => "shader-quad-mask.dxil",
+        (Form::Own, false, true) => "shader-plain.dxil",
+        (Form::Own, true, true) => "shader-quad-mask-plain.dxil",
+        (Form::Triangles, false, false) => "shader-triangles.dxil",
+        (Form::Triangles, true, false) => "shader-triangles-quad-mask.dxil",
+        (Form::Triangles, false, true) => "shader-triangles-plain.dxil",
+        (Form::Triangles, true, true) => "shader-triangles-quad-mask-plain.dxil",
+        // Made of replaced programs only, which bind plainly and have no quad mask variant.
+        (Form::ConsoleLayout, _, _) => "shader-console-layout.dxil",
+    }
 }
 
 /// The translation of a mesh pipeline's program for a host without barycentrics, whose mesh
 /// program hands its triangles to the pixel program (`larp_shader::emit::with_triangles`), from
-/// the cache when there is one: entries of their own, beside the program's translations.
+/// the cache when there is one: entries of their own, beside the program's translations. `plain`:
+/// as for [`host_shader`], where the pipeline is made from the stages' plain translations.
 pub(crate) fn host_shader_triangles(
     container: &[u8],
     full_hash: Option<&[u8; 32]>,
     quad_masked: bool,
+    plain: bool,
 ) -> Result<HostShader, String> {
-    let id = if quad_masked { "shader-triangles-quad-mask.dxil" } else { "shader-triangles.dxil" };
-    emit::with_triangles(|| translation(container, full_hash, id, quad_masked)).map(|(shader, _)| shader)
+    emit::with_triangles(|| translation(container, full_hash, quad_masked, plain, Form::Triangles))
+        .map(|(shader, _)| shader)
 }
 
 /// The translation of a program whose code is replaced by our own
@@ -593,9 +651,9 @@ pub(crate) fn host_shader_console_layout(
     full_hash: Option<&[u8; 32]>,
 ) -> Result<(HostShader, NativeMeta), String> {
     if !emit::user_data_dense() {
-        return host_shader(container, full_hash);
+        return host_shader(container, full_hash, false);
     }
-    emit::with_console_layout(|| translation(container, full_hash, "shader-console-layout.dxil", false))
+    emit::with_console_layout(|| translation(container, full_hash, false, false, Form::ConsoleLayout))
 }
 
 fn translate_cold(
@@ -640,18 +698,20 @@ fn translate_cold(
 fn translation(
     container: &[u8],
     full_hash: Option<&[u8; 32]>,
-    id: &'static str,
     quad_masked: bool,
+    plain: bool,
+    form: Form,
 ) -> Result<(HostShader, NativeMeta), String> {
-    translation_in(CACHE.get(), container, full_hash, id, quad_masked)
+    translation_in(CACHE.get(), container, full_hash, quad_masked, plain, form)
 }
 
 fn translation_in(
     cache: Option<&Cache>,
     container: &[u8],
     full_hash: Option<&[u8; 32]>,
-    id: &'static str,
     quad_masked: bool,
+    plain: bool,
+    form: Form,
 ) -> Result<(HostShader, NativeMeta), String> {
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let hash64 = match full_hash {
@@ -661,20 +721,28 @@ fn translation_in(
         _ => emit::container_hash(&c),
     };
     let with_diag = cfg!(feature = "diagnostics") && !quad_masked;
+    let plain = plain_bindings(plain, hash64);
+    let translate = || {
+        if plain {
+            emit::with_plain_bindings(|| translate_cold(&c, hash64, quad_masked, with_diag))
+        } else {
+            translate_cold(&c, hash64, quad_masked, with_diag)
+        }
+    };
     match cache {
         Some(cache) => cached_with(
             cache,
-            id,
+            entry_id(form, quad_masked, plain),
             build(),
             emit::host_uses_wave32(),
             emit::differs_by_diagnostics_hash(hash64),
             &c,
             hash64,
             container,
-            || translate_cold(&c, hash64, quad_masked, with_diag),
+            translate,
         ),
         None => {
-            let (shader, meta, _, _, _) = translate_cold(&c, hash64, quad_masked, with_diag)?;
+            let (shader, meta, _, _, _) = translate()?;
             Ok((shader, meta))
         }
     }
@@ -909,6 +977,14 @@ fn encode_entry(
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.promoted_srvs.len() as u32);
+    for &PromotedSrv { register, slot, entry, reach, sized } in &s.promoted_srvs {
+        word(&mut out, u32::from(register));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, reach);
+        word(&mut out, u32::from(sized));
+    }
 
     let flags = u32::from(meta.stores)
         | (u32::from(meta.stores_by_address) << 1)
@@ -1034,6 +1110,21 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut promoted_srvs = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        promoted_srvs.push(PromotedSrv {
+            register: u8::try_from(r.word()?).ok()?,
+            slot: u8::try_from(r.word()?).ok()?,
+            entry: r.word()?,
+            reach: r.word()?,
+            sized: match r.word()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+        });
+    }
 
     let flags = r.word()?;
     if flags & !0xFF7F != 0 {
@@ -1096,6 +1187,7 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
             lds_meetings,
             constant_reads,
             slot_views,
+            promoted_srvs,
         },
         meta: NativeMeta {
             used,

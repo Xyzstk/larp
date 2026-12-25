@@ -451,7 +451,7 @@ impl Shader {
                         crate::shader_cache::host_shader_console_layout(&self.container, Some(&self.blake3))
                             .map(|(host, meta)| translated_from_meta(host, meta))
                     } else {
-                        translate(&self.container, Some(&self.blake3), false)
+                        translate(&self.container, Some(&self.blake3), false, false)
                     }
                 });
                 drop(zone);
@@ -591,14 +591,17 @@ impl Shader {
         )
     }
 
-    /// The original translation without applying a shader replacement. Made once
-    /// per shader (and variant), shared by every pipeline that needs the fallback.
+    /// The original translation without applying a shader replacement, and
+    /// with plain bindings (`crate::shader_cache::host_shader`: no table
+    /// buffer view bound as a root view, whatever `LARP_PROMOTE_SRVS`
+    /// asks). Made once per shader (and variant), shared by every pipeline
+    /// that needs the fallback.
     pub(crate) fn translate_unreplaced(&self, quad: bool) -> Option<&Translated> {
         let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
         timed(cell, || {
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
             let done = catch_translation(self.stage, &self.hash, quad, || {
-                translate(&self.container, Some(&self.blake3), quad)
+                translate(&self.container, Some(&self.blake3), quad, true)
             });
             drop(zone);
             match done {
@@ -619,11 +622,16 @@ impl Shader {
     /// quad mask variant (or unreplaced quad mask variant) with `quad`. Made
     /// again if [`evict_dxil`] let it go. Only a translation without a
     /// replacement is let go, and that is the cache's translation of the
-    /// program alone, so `quad` says all of what to make again; a wrong one
-    /// gives other code, refused by its digest. Hold the `Arc` for as long
-    /// as a pipeline description points at it.
+    /// program alone, so `quad`, and whether `t` is one of the translations
+    /// with plain bindings ([`Shader::translate_unreplaced`]), say all of
+    /// what to make again; a wrong one gives other code, refused by its
+    /// digest. Hold the `Arc` for as long as a pipeline description points
+    /// at it.
     pub(crate) fn dxil(&self, t: &Translated, quad: bool) -> Result<Arc<[u8]>, String> {
         use std::sync::atomic::Ordering::Relaxed;
+        let plain = [&self.unreplaced, &self.unreplaced_quad]
+            .into_iter()
+            .any(|cell| cell.get().and_then(Option::as_ref).is_some_and(|kept| std::ptr::eq(kept, t)));
         let mut again = false;
         let done = t.code.get_or_reload(|| {
             again = true;
@@ -634,7 +642,7 @@ impl Shader {
                 && larp_shader::emit::moves_user_data()
                 && self.translated.get().and_then(Option::as_ref).is_some_and(|own| std::ptr::eq(own, t))
                 && crate::shader_replace::has(&self.hash, self.stage);
-            self.translate_again(quad, console)
+            self.translate_again(quad, console, plain)
         });
         match &done {
             Ok(_) if again => {
@@ -656,9 +664,11 @@ impl Shader {
         done
     }
 
-    /// The code of this shader's translation (`quad`: its quad mask variant)
-    /// made again for [`Shader::dxil`]; the shader cache has it.
-    fn translate_again(&self, quad: bool, console: bool) -> Result<Code, String> {
+    /// The code of this shader's translation (`quad`: its quad mask variant;
+    /// `plain`: with plain bindings, as [`Shader::translate_unreplaced`]
+    /// makes it; `console`: with the console layout's user data) made again
+    /// for [`Shader::dxil`]; the shader cache has it.
+    fn translate_again(&self, quad: bool, console: bool, plain: bool) -> Result<Code, String> {
         if self.container.is_empty() {
             return Err("a made stage has no console program to translate again".to_owned());
         }
@@ -669,7 +679,7 @@ impl Shader {
                 crate::shader_cache::host_shader_console_layout(&self.container, Some(&self.blake3))
                     .map(|(host, meta)| translated_from_meta(host, meta))
             } else {
-                translate(&self.container, Some(&self.blake3), quad)
+                translate(&self.container, Some(&self.blake3), quad, plain)
             }
         });
         drop(zone);
@@ -731,7 +741,7 @@ impl Shader {
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
                 let done = catch_translation(self.stage, &self.hash, true, || {
-                    translate(&self.container, Some(&self.blake3), true)
+                    translate(&self.container, Some(&self.blake3), true, false)
                 });
                 drop(zone);
                 match done {
@@ -885,14 +895,20 @@ fn catch_translation<T>(
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], full_hash: Option<&[u8; 32]>, quad_masked: bool) -> Result<Translated, String> {
+/// (`larp_shader::emit::translate_quad_masked`); with `plain`, the one with
+/// plain bindings (`crate::shader_cache::host_shader`).
+fn translate(
+    container: &[u8],
+    full_hash: Option<&[u8; 32]>,
+    quad_masked: bool,
+    plain: bool,
+) -> Result<Translated, String> {
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let (host, meta) = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container, full_hash)?
+        crate::shader_cache::host_shader_quad_masked(container, full_hash, plain)?
     } else {
-        crate::shader_cache::host_shader(container, full_hash)?
+        crate::shader_cache::host_shader(container, full_hash, plain)?
     };
     Ok(translated_from_meta(host, meta))
 }
@@ -989,6 +1005,51 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// How a test's program reads its tables' buffer views ([`test_compute`]).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestReads {
+    /// Through its tables' lists.
+    Lists,
+    /// As root views (the process runs with `LARP_PROMOTE_SRVS`).
+    RootViews,
+}
+
+/// A title pipeline of the compute program `native`, never released.
+#[cfg(test)]
+pub(crate) fn test_compute(native: &larp_shader::NativeProgram, reads: TestReads) -> This {
+    use larp_shader::emit;
+    // A container of no parts.
+    let mut empty = [0u8; 32];
+    empty[..4].copy_from_slice(b"DXBC");
+    empty[24] = 32;
+    let container = larp_shader::Container::parse(&empty).expect("an empty container");
+    let translated = || {
+        let (host, _) = emit::translate_native(&container, 0, native, false, false).expect("a translation");
+        translated_from_meta(host, crate::shader_cache::native_meta(std::slice::from_ref(native), None))
+    };
+    let plain = || emit::with_plain_bindings(translated);
+    assert!(plain().host.promoted_srvs.is_empty());
+    let shader = match reads {
+        TestReads::Lists => Shader::for_test("compute", "test-lists", plain(), None),
+        TestReads::RootViews => {
+            let promoted = translated();
+            assert_eq!(promoted.host.promoted_srvs.len(), 1, "the view is read as a root view");
+            Shader::for_test("compute", "test-root-views", promoted, Some(plain()))
+        }
+    };
+    let pipeline = Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        host: Arc::new(make::Pending::new(vec![shader.clone()], None)),
+        quad: OnceLock::new(),
+        builder: false,
+        shaders: vec![shader],
+        bound: std::sync::atomic::AtomicBool::new(false),
+    };
+    Box::into_raw(Box::new(pipeline)) as This
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
@@ -1028,6 +1089,17 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))?.as_ref()
+}
+
+/// `p`, the host pipeline of title pipeline `this` or its quad mask variant, with every buffer
+/// view of a table read through the table's list ([`host::HostPipeline::plain`]): made here if
+/// it is not, `None` if it cannot be.
+pub(crate) fn plain_pipeline(this: This, p: &host::HostPipeline) -> Option<&host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let (shaders, graphics) = pipeline(this).host.made_from();
+    p.plain_or_make(shaders, graphics)
 }
 
 /// Host pipelines queued and not made yet.
@@ -1876,6 +1948,7 @@ mod dxil_eviction_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_srvs: Vec::new(),
         };
         Translated {
             code: Code::take(&mut host),
@@ -2058,6 +2131,7 @@ pub(crate) fn test_ready_pipeline_with_stores_images(
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_srvs: Vec::new(),
     };
     let translated = Translated {
         code: Code::take(&mut host_shader),
@@ -2081,6 +2155,7 @@ pub(crate) fn test_ready_pipeline_with_stores_images(
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        promoted_srvs: Vec::new(),
         walks_listed: false,
         heap_structures: false,
         quad: false,
@@ -2105,6 +2180,7 @@ pub(crate) fn test_ready_pipeline_with_stores_images(
         sample_mask: u32::MAX,
         quad_stage: false,
         card_name: OnceLock::new(),
+        plain: OnceLock::new(),
     };
     let shaders = vec![shader];
     let host = make::Pending::ready_for_test(shaders.clone(), host_pipeline);
@@ -2141,6 +2217,7 @@ pub(crate) fn test_stage_with_root_uavs(hash: &str, root_uavs: Vec<(u8, u32)>, s
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_srvs: Vec::new(),
     };
     let translated = Translated {
         code: Code::take(&mut host_shader),
@@ -2162,6 +2239,7 @@ pub(crate) fn test_stage_with_root_uavs(hash: &str, root_uavs: Vec<(u8, u32)>, s
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs,
+        promoted_srvs: Vec::new(),
         walks_listed: false,
         heap_structures: false,
         quad: false,

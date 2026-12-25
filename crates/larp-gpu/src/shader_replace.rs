@@ -551,6 +551,16 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, f))
 }
 
+/// Whether the folder has a file for the program with hash `hash`, of any
+/// stage and whichever of its builds this host takes: such a program is
+/// translated with the bindings every replacement was written for
+/// (`crate::shader_cache`). False before the folder is read ([`open`]: at
+/// the start, before any program is translated) and with replacements off.
+pub(crate) fn replaces(hash: u64) -> bool {
+    let h = format!("{hash:016x}");
+    STAGES.iter().any(|stage| has(&h, stage.0))
+}
+
 /// Reads the folder resolved for this executable once at the start of `larp run`
 /// and `translate`. `built` lists this build's base replacement filenames.
 pub fn open(built: &str) -> Result<(), String> {
@@ -1950,6 +1960,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_srvs: Vec::new(),
     };
     for p in &native.layout {
         match p.root {

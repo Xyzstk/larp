@@ -76,6 +76,11 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: by register, the byte each `rawBufferLoad` of a table buffer view bound as
+    /// a root view reads at ([`Self::promoted_srvs`]) before the bytes the root view begins
+    /// early by are added (`bitcode::Module::raw_load_bytes`).
+    #[cfg(test)]
+    pub(super) promoted_loads: Vec<(u8, Vec<Option<i64>>)>,
     /// For tests: count of composite `SLOT_STRIDES` selects/phis emitted.
     #[cfg(test)]
     pub(super) slot_word_composites_emitted: u32,
@@ -106,6 +111,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::promoted_srvs`].
+    pub promoted_srvs: Vec<super::PromotedSrv>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     /// The two host waves can disagree on lane order across returning counters.
@@ -1633,7 +1640,149 @@ fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
         (parts, None)
     };
     let fixed = Fixed::with_lift(parts, lift_plan);
-    let exact = lower_with_ieee(parts, &fixed, &fixed.ieee);
+    lower_within_share(parts, &fixed)
+}
+
+/// [`lower`] within the stage's share of a root signature.
+fn lower_within_share(parts: &Parts, fixed: &Fixed) -> Result<Lowered, ShaderError> {
+    let lowered = lower_fixed(parts, fixed)?;
+    // A stage whose root parameters pass its share of a root signature with
+    // the table buffer views it binds as root views ([`Lower::plan_promoted`])
+    // is lowered again with as many
+    // fewer as give the dwords back (two a view), the least read left out
+    // first, then with none: a view read through its table's list again can
+    // ask for the list and its user-data dword.
+    let stage = parts.native.stage;
+    let Some(over) = promoted_over(stage, &lowered) else {
+        return Ok(lowered);
+    };
+    let bound = lowered.promoted_srvs.len() as u32;
+    let mut fewer = bound.saturating_sub(over.div_ceil(2));
+    // A view whose reads are checked gives back its size's dword too, and
+    // a view read through its list again may take a dword back: what is
+    // still over is given back the same way, a few times at most.
+    for _ in 0..PROMOTED_RETRIES {
+        if fewer == 0 {
+            break;
+        }
+        let again = crate::scope::with_cell(&PROMOTED_MOST, fewer, || lower_fixed(parts, fixed))?;
+        let Some(over) = promoted_over(stage, &again) else {
+            return Ok(again);
+        };
+        if !promote_srvs().bounded() {
+            break;
+        }
+        fewer = fewer.saturating_sub(over.div_ceil(2).max(1));
+    }
+    crate::scope::with_cell(&PROMOTED_MOST, 0, || lower_fixed(parts, fixed))
+}
+
+/// How often [`lower`] lowers a stage again with fewer table views bound as
+/// root views before it lowers it with none ([`PromoteSrvs::bounded`];
+/// otherwise once, as before).
+const PROMOTED_RETRIES: u32 = 3;
+
+/// By how many dwords the root parameters of the lowered stage `l` pass the
+/// stage's share of a root signature ([`promoted_root_share`]), if it binds
+/// table buffer views as root views; none for a stage that binds none,
+/// whatever its parameters take.
+fn promoted_over(stage: HwStage, l: &Lowered) -> Option<u32> {
+    if l.promoted_srvs.is_empty() {
+        return None;
+    }
+    let views = l.root_cbvs.len() + l.root_srvs.len() + l.root_uavs.len() + l.promoted_srvs.len();
+    over_share(stage, super::root_dwords_of(&l.user_data, views))
+}
+
+/// By how many dwords `dwords` of root parameters pass the share of `stage`
+/// ([`promoted_root_share`]); none within it.
+fn over_share(stage: HwStage, dwords: u32) -> Option<u32> {
+    dwords.checked_sub(promoted_root_share(stage)).filter(|&over| over > 0)
+}
+
+/// The dwords of a root signature a stage's parameters may take while it
+/// binds table buffer views as root views: all of them for a compute
+/// stage, which has its root signature to itself; for a pixel stage what a
+/// first stage (vertex or mesh) leaves it. That share is a judgement, not a
+/// limit of the host's: the host makes a pipeline whose stages together pass
+/// the signature's size from the pixel stage's translation without root
+/// views (`larp-gpu` `pipeline/host.rs`).
+fn promoted_root_share(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Cs => super::ROOT_SIGNATURE_DWORDS,
+        HwStage::Ps => PIXEL_ROOT_SHARE,
+        _ => 0,
+    }
+}
+
+/// See [`promoted_root_share`]: what the title's first stages leave of a root
+/// signature, each of whose parameters take 28 dwords at most (20 of user
+/// data and four root views).
+const PIXEL_ROOT_SHARE: u32 = 36;
+const _: () = assert!(PIXEL_ROOT_SHARE < super::ROOT_SIGNATURE_DWORDS);
+
+/// The least stride, in bytes, of a table buffer view bound as a root
+/// shader resource view ([`Lower::buffer_view_read`]). A used-resource entry
+/// gives a stride of 4 to views of every kind (textures and typed buffers
+/// among them), and a root descriptor is a raw or structured buffer only:
+/// from 8 bytes on the entry names a structure the program declares.
+const PROMOTED_STRIDE_LEAST: u32 = 8;
+
+/// The most bytes of a table buffer view a program reads through a root
+/// shader resource view ([`super::PromotedSrv::reach`]): what the host's
+/// buffer of zeros holds, which is bound where the table holds no view.
+const PROMOTED_REACH_MOST: u32 = 1 << 16;
+
+/// A read of a table buffer view a root shader resource view can serve
+/// ([`Lower::buffer_view_read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SrvRead {
+    /// Whole dwords at a fixed offset, inside the first element: read as
+    /// they are, ending at this byte.
+    Fixed(u32),
+    /// Any other read of whole dwords, checked against the view's size
+    /// ([`PromoteSrvs::bounded`]).
+    Checked,
+}
+
+/// How a read goes through a table buffer view's root shader resource view
+/// ([`Lower::promoted_srv_read`]), with the view's register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromotedRead {
+    /// As it is: within the bytes the host binds the view for only where
+    /// it holds them ([`super::PromotedSrv::reach`]).
+    Plain(u8),
+    /// Checked against the view's size ([`Lower::promoted_checked_dwords`]).
+    Checked(u8),
+}
+
+/// The most table buffer views a stage binds as root shader resource views
+/// ([`Lower::ranked_srvs`]): the ones it reads most.
+fn promoted_srvs_most(stage: HwStage) -> u32 {
+    let most = match stage {
+        HwStage::Cs => 12,
+        HwStage::Ps => 6,
+        _ => 0,
+    };
+    most.min(u32::from(super::shader::PROMOTED_SRV_MOST))
+}
+
+thread_local! {
+    /// The most table buffer views [`Lower::plan_promoted`] binds as root
+    /// views while [`lower`] lowers a stage again with fewer.
+    static PROMOTED_MOST: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    /// See [`with_plain_bindings`].
+    static PLAIN_BINDINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with no table buffer view bound as a root view
+/// ([`super::with_plain_bindings`]).
+pub(super) fn with_plain_bindings<R>(f: impl FnOnce() -> R) -> R {
+    crate::scope::with_cell(&PLAIN_BINDINGS, true, f)
+}
+
+fn lower_fixed(parts: &Parts, fixed: &Fixed) -> Result<Lowered, ShaderError> {
+    let exact = lower_with_ieee(parts, fixed, &fixed.ieee);
     if parts.native.stage != HwStage::Cs
         && fixed.ieee.runtime_med3
         && matches!(&exact, Err(ShaderError::Unsupported { .. }))
@@ -1645,7 +1794,7 @@ fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
             parts.p, &fixed.float_modes, &fixed.phi_at, &fixed.readers, false,
         );
         take_needs();
-        if let Ok(shader) = lower_with_ieee(parts, &fixed, &ieee) {
+        if let Ok(shader) = lower_with_ieee(parts, fixed, &ieee) {
             return Ok(shader);
         }
     }
@@ -2391,6 +2540,23 @@ struct Lower<'a> {
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
+    /// [`Self::plan_promoted`], found before the code is lowered: by table
+    /// place, the register of the root
+    /// shader resource view its buffer view is read through, the bytes of
+    /// the view the program's unchecked reads end at, and whether its other
+    /// reads are checked against the view's size ([`PromoteSrvs::bounded`]).
+    promoted_srvs: BTreeMap<(u8, u32), (u8, u32, bool)>,
+    /// [`Self::promoted_shift`], by register.
+    promoted_shifts: HashMap<u8, V>,
+    /// [`Self::promoted_size`], by register.
+    promoted_sizes: HashMap<u8, (V, V)>,
+    /// [`Self::promoted_checked_dwords`]: by register, byte and dwords of a
+    /// checked read at an offset fixed in the code, the check of each of its
+    /// dwords and the byte it reads at, found once in the entry block.
+    promoted_fixed: HashMap<(u8, u32, u32), ([V; 4], V)>,
+    /// [`Self::promoted_limit`], by register, dwords and whether it is the
+    /// whole load's.
+    promoted_limits: HashMap<(u8, u32, bool), V>,
     samplers: Vec<[u32; 4]>,
     descriptors: &'a HashMap<(Site, bool), &'a Source>,
     scalar: &'a HashMap<Site, Address>,
@@ -7663,6 +7829,127 @@ pub fn user_words_cap(stage: HwStage) -> u32 {
     }
 }
 
+/// Which stages read the untyped buffer views at fixed places of their
+/// tables as root shader resource views
+/// ([`super::HostShader::promoted_srvs`]), and which of their reads.
+/// `LARP_PROMOTE_SRVS` is on or off: an on word asks for compute stages and
+/// for the pixel stages of screen passes ([`screen_pass`]), with views read
+/// at offsets the code computes or past their first element too
+/// ([`Self::ScreenBounded`]); unset, empty or an off word for none (every
+/// translation as without the switch). Part of the translation: the shader
+/// cache keys on it ([`crate::SWITCHES`], [`Self::key`]).
+///
+/// The pixel stages of a scene's surfaces are left on their lists: they run
+/// in thousands of draws a frame, each of which has root views of its own to
+/// set, where a screen pass draws once. So is a compute program measured no
+/// faster for them (`by_hash::NO_FASTER_PROMOTED`). The word `all` takes
+/// every pixel stage and that program ([`Self::AllBounded`]), so that the
+/// two can be measured against each other.
+///
+/// The other values take the stages and the kinds of reads apart, for the
+/// tests. A bounded one ([`Self::bounded`]) checks each read at a computed
+/// offset or past the first element against the size the host passes
+/// ([`super::shader::USER_PROMOTED_SIZE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromoteSrvs {
+    Off,
+    Compute,
+    Pixel,
+    All,
+    ComputeBounded,
+    PixelBounded,
+    AllBounded,
+    ScreenBounded,
+}
+
+impl PromoteSrvs {
+    /// The words `LARP_PROMOTE_SRVS` takes.
+    const WORDS: [&'static str; 9] = ["0", "off", "false", "no", "1", "on", "true", "yes", "all"];
+
+    /// What the word `word` of [`Self::WORDS`] asks for (none: unset).
+    fn of(word: Option<&str>) -> Self {
+        match word.map(str::to_ascii_lowercase).as_deref() {
+            Some("1" | "on" | "true" | "yes") => PromoteSrvs::ScreenBounded,
+            Some("all") => PromoteSrvs::AllBounded,
+            _ => PromoteSrvs::Off,
+        }
+    }
+
+    /// Whether a program of `stage` binds table buffer views as root views
+    /// (a pixel stage: if it is one of those asked for, [`Self::pixel_pass`]).
+    pub fn stage(self, stage: HwStage) -> bool {
+        match self {
+            PromoteSrvs::Off => false,
+            PromoteSrvs::Compute | PromoteSrvs::ComputeBounded => stage == HwStage::Cs,
+            PromoteSrvs::Pixel | PromoteSrvs::PixelBounded => stage == HwStage::Ps,
+            PromoteSrvs::All | PromoteSrvs::AllBounded | PromoteSrvs::ScreenBounded => {
+                matches!(stage, HwStage::Cs | HwStage::Ps)
+            }
+        }
+    }
+
+    /// Whether a pixel stage with the signature inputs `inputs` is one this
+    /// asks for: every one, or with the switch's on word those of screen
+    /// passes alone ([`screen_pass`]).
+    fn pixel_pass(self, inputs: &[SigElement]) -> bool {
+        self != PromoteSrvs::ScreenBounded || screen_pass(inputs)
+    }
+
+    /// Whether the programs measured no faster for root views are left on
+    /// their lists (`by_hash::NO_FASTER_PROMOTED`): with the switch's on
+    /// word; the word `all` takes them, for the measurement.
+    fn leaves_no_faster(self) -> bool {
+        self == PromoteSrvs::ScreenBounded
+    }
+
+    /// Whether views read at offsets the code computes, or past their first
+    /// element, are bound as root views too, each such read checked against
+    /// the view's size (the switch's words ask for it).
+    pub fn bounded(self) -> bool {
+        matches!(
+            self,
+            PromoteSrvs::ComputeBounded
+                | PromoteSrvs::PixelBounded
+                | PromoteSrvs::AllBounded
+                | PromoteSrvs::ScreenBounded
+        )
+    }
+
+    /// What the shader cache keys the translations on: 0 with none bound as
+    /// root views, 1 as the switch's on word has them, 2 for every other
+    /// choice of stages (the word `all`).
+    pub fn key(self) -> u8 {
+        match self {
+            PromoteSrvs::Off => 0,
+            PromoteSrvs::ScreenBounded => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// Whether a pixel stage with the signature inputs `inputs` is a screen
+/// pass's: it takes nothing of a surface, only the pixel's position (DXIL
+/// semantic kind 3), or nothing at all.
+fn screen_pass(inputs: &[SigElement]) -> bool {
+    inputs.iter().all(|e| e.kind == 3)
+}
+
+/// What `LARP_PROMOTE_SRVS` asks for ([`PromoteSrvs`]), read once.
+pub fn promote_srvs() -> PromoteSrvs {
+    #[cfg(test)]
+    if let Some(asked) = TEST_PROMOTE_SRVS.get() {
+        return asked;
+    }
+    static ASKED: std::sync::OnceLock<PromoteSrvs> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| PromoteSrvs::of(larp_core::switch::word("LARP_PROMOTE_SRVS", &PromoteSrvs::WORDS)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`promote_srvs`] gives, whatever the environment says.
+    pub(super) static TEST_PROMOTE_SRVS: std::cell::Cell<Option<PromoteSrvs>> = const { std::cell::Cell::new(None) };
+}
+
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
 /// bit 2: med3 clamp, bit 3: relaxed legacy products, bit 4: relaxed f32 MED3, fraction,
 /// and trig, bit 5: allow host half NaN payloads, bit 6: relax runtime IEEE MED3,
@@ -8990,6 +9277,11 @@ impl<'a> Lower<'a> {
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
+            promoted_srvs: BTreeMap::new(),
+            promoted_shifts: HashMap::new(),
+            promoted_sizes: HashMap::new(),
+            promoted_fixed: HashMap::new(),
+            promoted_limits: HashMap::new(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
             scalar: &fixed.scalar,
@@ -9889,6 +10181,7 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, IEEE_WAVE));
         }
         self.halves_only = self.places_read_as_halves();
+        self.promoted_srvs = self.plan_promoted();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -10274,7 +10567,9 @@ impl<'a> Lower<'a> {
             .collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let mut root_srvs = Vec::new();
+        // Whether register `r` is a table buffer view's bound as a root view.
+        let bound_srv = |r: u8| self.promoted_srvs.values().any(|v| v.0 == r);
+        let mut live_srvs = Vec::new();
         if host_nvidia() && super::shader_d2() {
             self.s.m.table_offsets = self.user_reads.values()
                 .filter(|u| u.root == RootType::Table)
@@ -10292,6 +10587,14 @@ impl<'a> Lower<'a> {
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         #[cfg(test)]
         let barrier_modes = self.s.m.barrier_modes();
+        #[cfg(test)]
+        let promoted_loads = self
+            .s
+            .root_srvs
+            .iter()
+            .filter(|r| bound_srv(r.0))
+            .map(|&(register, h)| (register, self.s.m.raw_load_bytes(h)))
+            .collect();
         #[cfg(all(test, windows))]
         let blocks_and_phis = self.s.m.blocks_and_phis();
         #[cfg(test)]
@@ -10303,8 +10606,25 @@ impl<'a> Lower<'a> {
             if self.x.native.stage == HwStage::Ps {
                 match_unused_interpolation(&mut self.s.inputs);
             }
-            self.s.finish_with_bindings(None, Some(&mut root_srvs)).0
+            self.s.finish_with_bindings(None, Some(&mut live_srvs)).0
         };
+        // The root shader resource views the finished code declares: the
+        // title's and the host's, and apart from them the table buffer views
+        // bound as root views, by register.
+        let mut promoted_srvs: Vec<super::PromotedSrv> = self
+            .promoted_srvs
+            .iter()
+            .filter(|&(_, (register, _, _))| live_srvs.contains(register))
+            .map(|(&(slot, entry), &(register, reach, _))| super::PromotedSrv {
+                register,
+                slot,
+                entry,
+                reach,
+                sized: self.promoted_sizes.contains_key(&register),
+            })
+            .collect();
+        promoted_srvs.sort_unstable_by_key(|p| p.register);
+        let root_srvs = live_srvs.into_iter().filter(|&r| !bound_srv(r)).collect();
         Ok(Lowered {
             #[cfg(all(test, windows))]
             blocks_and_phis,
@@ -10312,6 +10632,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            promoted_loads,
             #[cfg(test)]
             slot_word_composites_emitted: self.slot_word_composites_emitted,
             #[cfg(test)]
@@ -10335,6 +10657,7 @@ impl<'a> Lower<'a> {
             cs_group_size: self.cs_group_size,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            promoted_srvs,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -16361,6 +16684,27 @@ impl<'a> Lower<'a> {
             {
                 self.note_slot(src);
             }
+            // A table's buffer view bound as a root shader resource view
+            // ([`Self::promoted_srv_read`]): its bytes through that view,
+            // with no word of the table's list and none of the host's table
+            // of shifts.
+            match self.promoted_srv_read(src, addr, count) {
+                Some(PromotedRead::Plain(register)) => {
+                    let h = self.s.root_srv_handle(register);
+                    let shift = self.promoted_shift(register);
+                    for (k, x) in self.raw_buffer_load_dwords(h, addr, None, Some(shift), count).into_iter().enumerate() {
+                        self.write(inst, Reg::S(code + k as u8), x, None);
+                    }
+                    return Ok(());
+                }
+                Some(PromotedRead::Checked(register)) => {
+                    for (k, x) in self.promoted_checked_dwords(register, addr, count).into_iter().enumerate() {
+                        self.write(inst, Reg::S(code + k as u8), x, None);
+                    }
+                    return Ok(());
+                }
+                None => {}
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift_bounded(src, true)?;
@@ -17713,6 +18057,414 @@ impl<'a> Lower<'a> {
             k += n;
         }
         out
+    }
+
+    /// The table places ([`Self::table_place`]) whose untyped buffer view is
+    /// bound as a root shader resource view
+    /// ([`super::HostShader::promoted_srvs`], [`Self::ranked_srvs`]), each
+    /// with its register, the bytes its unchecked reads end at and whether
+    /// any read is checked. The registers go to the places the most read
+    /// first. While [`lower`] lowers the stage again with fewer
+    /// (`PROMOTED_MOST`), the least read are left out.
+    fn plan_promoted(&self) -> BTreeMap<(u8, u32), (u8, u32, bool)> {
+        let mut srvs = self.ranked_srvs();
+        srvs.truncate(PROMOTED_MOST.get() as usize);
+        srvs.into_iter()
+            .enumerate()
+            .map(|(k, (place, _, reach, checked))| (place, (super::shader::PROMOTED_SRV_BASE + k as u8, reach, checked)))
+            .collect()
+    }
+
+    /// The bytes of the buffer view `src` that `inst` reads end at, if
+    /// `inst` is a read a root shader resource view can serve
+    /// ([`Self::ranked_srvs`]): whole dwords at an offset fixed in its code,
+    /// on 4 bytes, by a scalar buffer load or by an untyped buffer load with
+    /// no index and no offset register, through a descriptor its
+    /// used-resource entry names a shader resource view of a structure of
+    /// [`PROMOTED_STRIDE_LEAST`] bytes or more, on 4 bytes, and wholly
+    /// inside that view's first element (and [`PROMOTED_REACH_MOST`]).
+    ///
+    /// The first element bounds the reads because a root descriptor has no
+    /// size: the console gives zeros past a view's records and so does a
+    /// host view in a descriptor table, but nothing checks a read through a
+    /// root descriptor (D3D12's
+    /// `DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS` range flag is there
+    /// because "root descriptors do not have those" checks). A view of that
+    /// stride with any element at all holds the first one whole, which the
+    /// host tests against the view the table holds at each bind
+    /// ([`super::PromotedSrv::reach`]); a read of a later element may lie
+    /// past a view of fewer, and stays on the table's list.
+    ///
+    /// With `bounded` ([`PromoteSrvs::bounded`]) a load of whole dwords the
+    /// root view cannot serve unchecked is still one it serves checked
+    /// ([`SrvRead::Checked`]): at an offset the code computes (an offset or
+    /// index register, a scalar offset), or one fixed but off 4 bytes or past
+    /// the first element; and the views of raw buffers (a stride of 1) are
+    /// read so too. Each such read is checked against the view's size at
+    /// run time ([`Self::promoted_checked_dwords`]).
+    fn buffer_view_read(&self, inst: &Inst, src: &Source, bounded: bool) -> Option<SrvRead> {
+        let used = self.used_kind(src).filter(|u| {
+            u.kind == ResourceType::Srv
+                && ((u.stride >= PROMOTED_STRIDE_LEAST && u.stride.is_multiple_of(4)) || (bounded && u.stride == 1))
+        })?;
+        let name = inst.name();
+        let (at, count) = match &inst.fields {
+            Fields::Smem { offset, soffset, .. } => {
+                let count = match name.strip_prefix("s_buffer_load_dword")? {
+                    "" => 1,
+                    "x2" => 2,
+                    "x4" => 4,
+                    "x8" => 8,
+                    "x16" => 16,
+                    _ => return None,
+                };
+                match (soffset, u32::try_from(*offset)) {
+                    (Operand::Scalar { code: NULL, .. }, Ok(at)) => (at, count),
+                    _ => return bounded.then_some(SrvRead::Checked),
+                }
+            }
+            Fields::Buffer { soffset, offset, offen, idxen, format: None, lds: false, tfe: false, .. } => {
+                let count = match name.strip_prefix("buffer_load_dword")? {
+                    "" => 1,
+                    "x2" => 2,
+                    "x3" => 3,
+                    "x4" => 4,
+                    _ => return None,
+                };
+                let fixed = !*offen
+                    && !*idxen
+                    && matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128));
+                if !fixed {
+                    return bounded.then_some(SrvRead::Checked);
+                }
+                (u32::from(*offset), count)
+            }
+            _ => return None,
+        };
+        let end = at.checked_add(4 * count);
+        match end {
+            Some(end) if at.is_multiple_of(4) && end <= used.stride && end <= PROMOTED_REACH_MOST => {
+                Some(SrvRead::Fixed(end))
+            }
+            _ => bounded.then_some(SrvRead::Checked),
+        }
+    }
+
+    /// The table places ([`Self::table_place`]) whose buffer view is bound
+    /// as a root shader resource view, with the count of their reads and
+    /// the bytes of the view those end at
+    /// ([`super::HostShader::promoted_srvs`]): where `LARP_PROMOTE_SRVS`
+    /// asks for the stage ([`PromoteSrvs`]), the places every access through
+    /// which is a read a root view can serve ([`Self::buffer_view_read`]) of
+    /// a descriptor loaded there whole, the same in every lane; the most
+    /// read first, as many as the stage may bind ([`promoted_srvs_most`]).
+    /// Of the pixel stages the switch's on word asks for those of screen
+    /// passes alone ([`PromoteSrvs::pixel_pass`]).
+    ///
+    /// A place the program reaches otherwise too is left out: a read at an
+    /// offset the code computes or of a later element (their bounds are the
+    /// view's, which only a view in a table has), a typed, 8- or 16-bit
+    /// access, a store, a descriptor chosen by control flow or by lane, one
+    /// whose dwords the code reads as numbers (the view's size or address).
+    /// So is every place of a program whose scalar reads need the view's
+    /// bounds (`by_hash::BOUNDED_SCALAR_READS`). Such a view is read through
+    /// its table's list alone, as every view is without the switch.
+    ///
+    /// When bounded ([`PromoteSrvs::bounded`]) the places read at offsets the
+    /// code computes or past their first element are taken too, each with
+    /// whether any of its reads is checked against the view's size.
+    fn ranked_srvs(&self) -> Vec<((u8, u32), u32, u32, bool)> {
+        let stage = self.x.native.stage;
+        let bounded = promote_srvs().bounded();
+        let most = promoted_srvs_most(stage) as usize;
+        if most == 0
+            || PLAIN_BINDINGS.get()
+            || !promote_srvs().stage(stage)
+            || (stage == HwStage::Ps && !promote_srvs().pixel_pass(&self.x.inputs))
+            || super::by_hash::plain_bindings(super::by_hash::current_hash())
+            || (promote_srvs().leaves_no_faster()
+                && super::by_hash::no_faster_promoted(super::by_hash::current_hash()))
+            || super::by_hash::current_lowering().bounded_scalar_reads
+            // (The title's root views are bound at their parameters' indices.)
+            || self.x.native.layout.iter().any(|rp| rp.slot >= super::shader::PROMOTED_SRV_BASE)
+        {
+            return Vec::new();
+        }
+        // By place: its reads, where its unchecked ones end, and whether any
+        // is checked.
+        let mut reads: BTreeMap<(u8, u32), (u32, u32, bool)> = BTreeMap::new();
+        let mut other = HashSet::new();
+        for d in &self.x.res.descriptors {
+            if d.role == Role::Sampler {
+                continue;
+            }
+            let inst = self.x.p.blocks.get(d.site.0).and_then(|b| b.insts.get(d.site.1));
+            let read = match &d.source {
+                Source::Loaded { load, .. } if !self.x.res.waterfall.loads.contains(load) => {
+                    inst.and_then(|i| self.buffer_view_read(i, &d.source, bounded))
+                }
+                _ => None,
+            };
+            for leaf in d.source.leaves() {
+                let Some((slot, dword)) = self.table_place(leaf) else {
+                    continue;
+                };
+                // (A descriptor is eight dwords; one loaded from inside
+                // another names both entries' places.)
+                let place = (slot, dword / 8);
+                match read {
+                    Some(read) if dword % 8 == 0 => {
+                        let e = reads.entry(place).or_insert((0, 0, false));
+                        e.0 += 1;
+                        match read {
+                            SrvRead::Fixed(end) => e.1 = e.1.max(end),
+                            SrvRead::Checked => e.2 = true,
+                        }
+                    }
+                    _ => {
+                        other.insert(place);
+                        other.insert((slot, dword.div_ceil(8)));
+                    }
+                }
+            }
+        }
+        let ended = self.ended_records();
+        reads.retain(|place, _| !other.contains(place) && !ended.contains(place));
+        if reads.is_empty() {
+            return Vec::new();
+        }
+        // A descriptor load whose dwords the code reads as numbers: every
+        // entry it reads from.
+        for (&site, a) in self.scalar {
+            let Some(inst) = self.x.p.blocks.get(site.0).and_then(|b| b.insts.get(site.1)) else {
+                continue;
+            };
+            let Some(rp) = self.x.native.layout.get(a.param).filter(|rp| rp.root == RootType::Table) else {
+                continue;
+            };
+            if !reads.keys().any(|place| place.0 == rp.slot)
+                || !inst.name().starts_with("s_load_dword")
+                || !self.read_as_numbers(site, inst)
+            {
+                continue;
+            }
+            if a.dynamic.is_some() {
+                reads.retain(|place, _| place.0 != rp.slot);
+            } else {
+                // (A load is of sixteen dwords at most.)
+                let first = a.offset / 4 / 8;
+                reads.retain(|place, _| place.0 != rp.slot || !(first..=first + 2).contains(&place.1));
+            }
+        }
+        let mut ranked: Vec<((u8, u32), u32, u32, bool)> =
+            reads.into_iter().map(|(place, (count, reach, checked))| (place, count, reach, checked)).collect();
+        // The most read first; the order of places decides between equals.
+        // Places with checked reads come after all others: each of their
+        // checked reads costs a compare and a select a dword, where a read
+        // inside the first element costs nothing, and a pixel stage's root
+        // signature share holds few views; they take what is left.
+        ranked.sort_by(|a, b| a.3.cmp(&b.3).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
+        ranked.truncate(most);
+        ranked
+    }
+
+    /// The table places ([`Self::table_place`]) whose reads may pass the end
+    /// of the title's view and rely on the zeros the console gives there:
+    /// the 64-byte records of the programs that look up what a ray hit,
+    /// which are known by the two lists of the scene's records that only
+    /// they read, of 68 and of 116 bytes a record. A root view of such a
+    /// record in the fed heap reads on to that heap's end, as a view named
+    /// by its bytes' place does, so these stay on their lists, where the
+    /// host can give them a view with the title's end.
+    fn ended_records(&self) -> HashSet<(u8, u32)> {
+        let records = |stride| {
+            let used = self.x.native.used.iter();
+            used.filter(move |u| u.root == RootType::Table && u.kind == ResourceType::Srv && u.stride == stride)
+        };
+        if records(68).next().is_none() || records(116).next().is_none() {
+            return HashSet::new();
+        }
+        records(64).map(|u| (u.slot, u.table_offset_dwords / 8)).collect()
+    }
+
+    /// The register of the root shader resource view the buffer view `src`
+    /// names is read through ([`Self::plan_promoted`]) by a read of `count`
+    /// dwords at byte `at`, if it is one and the read is one of those the
+    /// plan counted: at an offset fixed in the code, ending within the bytes
+    /// the host is told the program reads ([`super::PromotedSrv::reach`]),
+    /// read as it is ([`PromotedRead::Plain`]); and, in a place whose reads
+    /// are checked ([`PromoteSrvs::bounded`]), any other read of dwords,
+    /// checked against the view's size ([`PromotedRead::Checked`]). Any
+    /// other read goes through the table's list, which holds the view as it
+    /// does without the switch.
+    fn promoted_srv_read(&self, src: &Source, at: V, count: u32) -> Option<PromotedRead> {
+        if self.promoted_srvs.is_empty() {
+            return None;
+        }
+        let Source::Loaded { load, .. } = src else {
+            return None;
+        };
+        if self.x.res.waterfall.loads.contains(load) {
+            return None;
+        }
+        let (slot, dword) = self.table_place(src)?;
+        let &(register, reach, checked) = self.promoted_srvs.get(&(slot, dword / 8)).filter(|_| dword % 8 == 0)?;
+        let within = self.s.m.int_k(at).is_some_and(|(_, at)| at % 4 == 0 && at + 4 * u64::from(count) <= u64::from(reach));
+        if within {
+            Some(PromotedRead::Plain(register))
+        } else {
+            checked.then_some(PromotedRead::Checked(register))
+        }
+    }
+
+    /// What the host passes of the size of the view bound as the root shader
+    /// resource view at `register` (`shader.rs` `USER_PROMOTED_SIZE`), taken
+    /// apart once in the entry block: the bytes the view holds, and the bytes
+    /// from its first that a load may touch (up to three dwords more, where
+    /// the host buffer has them).
+    fn promoted_size(&mut self, register: u8) -> (V, V) {
+        if let Some(&size) = self.promoted_sizes.get(&register) {
+            return size;
+        }
+        let k = register - super::shader::PROMOTED_SRV_BASE;
+        let word = self.host_word(RootType::Other(super::shader::USER_PROMOTED_SIZE), k, 0);
+        let entry = self.s.entry;
+        let dwords = self.s.m.i32(!3);
+        let size = self.s.m.bin(entry, Bin::And, word, dwords);
+        let two = self.s.m.i32(2);
+        let more = self.s.m.bin(entry, Bin::Shl, word, two);
+        let twelve = self.s.m.i32(12);
+        let more = self.s.m.bin(entry, Bin::And, more, twelve);
+        let room = self.s.m.bin(entry, Bin::Add, size, more);
+        self.promoted_sizes.insert(register, (size, room));
+        (size, room)
+    }
+
+    /// The byte below which `n` dwords read through the root shader resource
+    /// view at `register` end within the view, or, with `load`, within what a
+    /// load may touch ([`Self::promoted_size`]): those bytes less `4n`, plus
+    /// one, and 0 where there are fewer (no byte is below it), found once in
+    /// the entry block. One compare of a read's byte then checks its end: the
+    /// size stays below 2 GiB, so no byte below the limit wraps past 2^32
+    /// with the read's dwords.
+    fn promoted_limit(&mut self, register: u8, n: u32, load: bool) -> V {
+        if let Some(&below) = self.promoted_limits.get(&(register, n, load)) {
+            return below;
+        }
+        let (size, room) = self.promoted_size(register);
+        let of = if load { room } else { size };
+        let entry = self.s.entry;
+        let bytes = self.s.m.i32(4 * n);
+        let holds = self.s.m.cmp(entry, pred::IUGE, of, bytes);
+        let less = self.s.m.i32(1u32.wrapping_sub(4 * n));
+        let limit = self.s.m.bin(entry, Bin::Add, of, less);
+        let zero = self.s.m.i32(0);
+        let below = self.s.m.select(entry, holds, limit, zero);
+        self.promoted_limits.insert((register, n, load), below);
+        below
+    }
+
+    /// `count` dwords at byte `off` of the table buffer view bound as the
+    /// root shader resource view at `register`, each checked against the
+    /// view's size ([`Self::promoted_size`]): a dword inside the view is the
+    /// view's, any other is zero, also within one load, as a raw view in the
+    /// heap reads (console code reads four dwords of a record of three, and
+    /// the last record's fourth lies past the view). A root descriptor has no
+    /// size of its own and nothing bounds a read through it, so a load of up
+    /// to four dwords that would pass what it may touch reads the root view's
+    /// first bytes, which the host keeps 16 or more (the buffer of zeros
+    /// where it has no view), and gives zeros. That is a load past the view,
+    /// or one across its end where the host buffer itself ends less than the
+    /// load's dwords behind the view: only there would the dwords before the
+    /// end be lost, so the host does not run a program with checked reads on
+    /// such a view (`larp-gpu` `draw.rs`, `PromotedPlace::stands`).
+    fn promoted_checked_dwords(&mut self, register: u8, off: V, count: u32) -> Vec<V> {
+        let h = self.s.root_srv_handle(register);
+        let shift = self.promoted_shift(register);
+        let b = self.cur;
+        let zero = self.s.m.i32(0);
+        let mut out = Vec::with_capacity(count as usize);
+        let mut k = 0u32;
+        while k < count {
+            let n = (count - k).min(4);
+            let fixed_off = self.s.m.int_k(off).and_then(|(_, at)| u32::try_from(at).ok());
+            let a = match (k, fixed_off) {
+                (0, _) => off,
+                (_, Some(at)) => self.s.m.i32(at.wrapping_add(4 * k)),
+                _ => {
+                    let d = self.s.m.i32(4 * k);
+                    self.s.m.bin(b, Bin::Add, off, d)
+                }
+            };
+            // At a byte fixed in the code the checks and the byte read at are
+            // the same for every read, found in the entry block.
+            let fixed = self.s.m.int_k(a).and_then(|(_, at)| u32::try_from(at).ok());
+            let known = fixed.and_then(|at| self.promoted_fixed.get(&(register, at, n)).copied());
+            let (inside, at) = match known {
+                Some(found) => found,
+                None => {
+                    let c = if fixed.is_some() { self.s.entry } else { b };
+                    let below = self.promoted_limit(register, n, n > 1);
+                    let loads = self.s.m.cmp(c, pred::IULT, a, below);
+                    let mut inside = [loads; 4];
+                    if n > 1 {
+                        // (No dword is inside where nothing is loaded: no
+                        // limit is above the last byte.)
+                        let none = self.s.m.i32(u32::MAX);
+                        let read = self.s.m.select(c, loads, a, none);
+                        for (dword, ok) in (1..=n).zip(&mut inside) {
+                            let below = self.promoted_limit(register, dword, false);
+                            *ok = self.s.m.cmp(c, pred::IULT, read, below);
+                        }
+                    }
+                    let shifted = self.s.m.bin(c, Bin::Add, a, shift);
+                    let at = self.s.m.select(c, loads, shifted, zero);
+                    if let Some(byte) = fixed {
+                        self.promoted_fixed.insert((register, byte, n), (inside, at));
+                    }
+                    (inside, at)
+                }
+            };
+            // (Below what a load may touch, at most `PROMOTED_SIZE_MOST` and
+            // 12 bytes, plus the root view's 12.)
+            let mask = (1u8 << n) - 1;
+            let r = self.s.raw_buffer_load_i32(b, h, at, mask, 4, true);
+            for (j, &ok) in (0..n).zip(&inside) {
+                let x = self.s.m.extract(b, r, j);
+                out.push(self.s.m.select(b, ok, x, zero));
+            }
+            k += n;
+        }
+        out
+    }
+
+    /// The bytes (0, 4, 8 or 12) by which the root shader resource view at
+    /// `register` begins before the table's buffer view it stands for
+    /// (`shader.rs` `USER_PROMOTED_SHIFTS`), found once in the entry block:
+    /// what a read through it adds to its byte offset.
+    fn promoted_shift(&mut self, register: u8) -> V {
+        if let Some(&shift) = self.promoted_shifts.get(&register) {
+            return shift;
+        }
+        let k = u32::from(register - super::shader::PROMOTED_SRV_BASE);
+        let word = self.host_word(RootType::Other(super::shader::USER_PROMOTED_SHIFTS), 0, 0);
+        let entry = self.s.entry;
+        // Bits `2k..2k + 2`, times four: brought to bits 2 and 3.
+        let placed = match k {
+            0 => {
+                let two = self.s.m.i32(2);
+                self.s.m.bin(entry, Bin::Shl, word, two)
+            }
+            1 => word,
+            _ => {
+                let by = self.s.m.i32(2 * k - 2);
+                self.s.m.bin(entry, Bin::LShr, word, by)
+            }
+        };
+        let twelve = self.s.m.i32(12);
+        let shift = self.s.m.bin(entry, Bin::And, placed, twelve);
+        self.promoted_shifts.insert(register, shift);
+        shift
     }
 
     /// A read of the table's constant view `src` names, for
@@ -23163,7 +23915,30 @@ impl<'a> Lower<'a> {
         // every access to an untyped buffer. (An access still by index has
         // no stride the code or the host knows, and stops below.)
         let mut raw_in_bounds = false;
-        if (!typed || format.is_some()) && index.is_none() {
+        // A plain load of dwords from a table's buffer view bound as a root
+        // shader resource view ([`Self::promoted_srv_read`]): through that
+        // view, at its byte plus the bytes the root view begins early by.
+        let plain = !typed && !d16 && !uav && narrow.is_none() && format.is_none() && index.is_none();
+        let promoted = match if plain { self.promoted_srv_read(src, off, count) } else { None } {
+            Some(PromotedRead::Plain(register)) => Some(register),
+            Some(PromotedRead::Checked(register)) => {
+                // Checked against the view's size, each dword as the load's.
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err("a buffer result");
+                };
+                for (k, x) in self.promoted_checked_dwords(register, off, count).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
+            None => None,
+        };
+        if let Some(register) = promoted {
+            let shift = self.promoted_shift(register);
+            // (A fixed offset inside the view's first element and 12 bytes at most.)
+            raw_in_bounds = self.s.m.known_u32_max(off, 12) <= 0x7fff_ffb0;
+            off = self.s.m.bin(c, Bin::Add, off, shift);
+        } else if (!typed || format.is_some()) && index.is_none() {
             if let Some((shift, shift_max)) = self.view_shift_bounded(src, !uav)? {
                 if !typed && narrow.is_none() && !store && atomic.is_none() && !d16 {
                     (off, raw_in_bounds) = self.raw_load_address(off, shift, shift_max);
@@ -23512,7 +24287,10 @@ impl<'a> Lower<'a> {
             match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
                 None => {
-                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let h = match promoted {
+                        Some(register) => self.s.root_srv_handle(register),
+                        None => self.handle(site, src, false, (11 | u, 0))?,
+                    };
                     if d16 {
                         let mask = self.s.m.i8(mask_bits);
                         let align = self.s.m.i32(4);
@@ -25526,11 +26304,11 @@ pub(in crate::emit) mod int_image_load_tests {
     };
     use crate::{io, ir, resource, structure};
 
-    const S_ENDPGM: u32 = 0xBF81_0000;
+    pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;
 
-    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+    pub(super) const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
         0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
     }
 
@@ -25549,7 +26327,7 @@ pub(in crate::emit) mod int_image_load_tests {
         0x8000_0000 | 0x10 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
     }
 
-    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+    pub(super) const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
         [
             0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
             125 << 25,
@@ -25563,7 +26341,7 @@ pub(in crate::emit) mod int_image_load_tests {
         ]
     }
 
-    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+    pub(super) const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
         0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
@@ -25600,7 +26378,7 @@ pub(in crate::emit) mod int_image_load_tests {
         ]
     }
 
-    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+    pub(super) const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
         [
             0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
             0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
@@ -27826,7 +28604,7 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     /// The calls of the emitted function (FUNCTION_BLOCK `INST_CALL` records).
-    fn dxil_calls(dxil: &[u8]) -> usize {
+    pub(super) fn dxil_calls(dxil: &[u8]) -> usize {
         let mut n = 0;
         dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 34));
         n
@@ -28548,6 +29326,609 @@ pub(in crate::emit) mod int_image_load_tests {
 #[allow(dead_code)]
 pub(super) fn dxil_ret_count(dxil: &[u8]) -> usize {
     int_image_load_tests::dxil_rets(dxil)
+}
+
+/// `native` lowered as `LARP_PROMOTE_SRVS=1` has it.
+#[cfg(test)]
+pub(super) fn lowered_with_root_views(native: &crate::native::NativeProgram) -> Lowered {
+    promoted_test_programs::lowered_as(native, PromoteSrvs::ScreenBounded)
+}
+
+/// Programs for the tests of table buffer views bound as root shader resource views
+/// ([`promoted_srv_tests`]).
+#[cfg(test)]
+mod promoted_test_programs {
+    use super::int_image_load_tests::{S_ENDPGM, buffer_store_dword, s_load_dwordx4, s_mov_b32};
+    use super::{PromoteSrvs, TEST_PROMOTE_SRVS};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    /// SMEM `s_buffer_load_dword{,x2,x4} s[dst..], s[srsrc:srsrc+3], offset` (`dwords`: 1, 2 or 4).
+    pub(super) const fn s_buffer_load(dwords: u32, dst: u8, srsrc: u8, offset: u32) -> [u32; 2] {
+        let op = match dwords {
+            1 => 0x08,
+            2 => 0x09,
+            _ => 0x0A,
+        };
+        [0x3D << 26 | op << 18 | (dst as u32) << 6 | (srsrc as u32 >> 1), 125 << 25 | offset]
+    }
+
+    /// The descriptor of entry `entry` of the table in `s[4:5]`, loaded into `s[dst:dst+3]`.
+    pub(super) fn entry_descriptor(dst: u8, entry: u32) -> [u32; 2] {
+        let mut load = s_load_dwordx4(dst, 4);
+        load[1] |= 32 * entry;
+        load
+    }
+
+    /// A compute or pixel program with four root constants in `s0..s3` and one view table in
+    /// `s4` (root parameter 1): entry 0 a raw buffer the compute program stores `v0` to, and
+    /// from entry 1 on what `views` names (dword in the table, kind), each kind up to the next.
+    pub(super) fn program(stage: HwStage, body: &[u32], views: &[(u32, ResourceType)]) -> NativeProgram {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend(s_load_dwordx4(8, 4));
+        words.extend_from_slice(body);
+        match stage {
+            HwStage::Cs => words.extend(buffer_store_dword(0, 8, 0)),
+            // exp mrt0 v0, v0, v0, v0 done vm
+            _ => words.extend([0xF800_180F, 0x0000_0000]),
+        }
+        words.push(S_ENDPGM);
+        let table = |kind, table_offset_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 4,
+            slot: 1,
+        };
+        let mut used = vec![table(ResourceType::Uav, 0)];
+        used.extend(views.iter().map(|&(dword, kind)| table(kind, dword)));
+        NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used,
+            io: match stage {
+                HwStage::Cs => StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+                _ => StageIo::Ps {
+                    inputs: Vec::new(),
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    cb_shader_mask: 0xf,
+                    patches: Vec::new(),
+                },
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// `native` lowered as `views` (`LARP_PROMOTE_SRVS`) has it.
+    pub(super) fn lowered_as(native: &NativeProgram, views: PromoteSrvs) -> super::Lowered {
+        lowered_with(native, views, Vec::new())
+    }
+
+    /// [`lowered_as`], with the signature inputs `inputs`.
+    pub(super) fn lowered_with(
+        native: &NativeProgram,
+        views: PromoteSrvs,
+        inputs: Vec<super::SigElement>,
+    ) -> super::Lowered {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, native).expect("io::raise");
+        let outputs = match native.stage {
+            HwStage::Ps => vec![super::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            }],
+            _ => Vec::new(),
+        };
+        TEST_PROMOTE_SRVS.set(Some(views));
+        let lowered = super::lower(&super::Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs,
+            outputs,
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        TEST_PROMOTE_SRVS.set(None);
+        lowered.expect("lower")
+    }
+
+    /// Entries 1 to 4 constant views, entry 5 on a shader resource view.
+    pub(super) const VIEWS: [(u32, ResourceType); 2] = [(8, ResourceType::Cbv), (40, ResourceType::Srv)];
+
+    /// The resources of PSV0 type `kind` (4: a shader resource view of a raw buffer) in
+    /// `ROOT_CBV_SPACE` a translation's `PSV0` part lists, by register: what the host's root
+    /// signature has to declare for it. (`PSV0`: the runtime info's size, the info, the
+    /// resource count, the record size, then records of type, space, lower and upper bound.)
+    pub(super) fn root_registers(dxil: &[u8], kind: u32) -> Vec<u32> {
+        let c = crate::dxbc::Container::parse(dxil).expect("a DXIL container");
+        let psv = c.part(crate::dxbc::FourCC::PSV0).expect("PSV0").data;
+        let word = |at: usize| u32::from_le_bytes(psv[at..at + 4].try_into().unwrap());
+        let info = word(0) as usize;
+        let (count, stride) = (word(4 + info) as usize, word(8 + info) as usize);
+        let mut registers: Vec<u32> = (0..count)
+            .map(|i| 12 + info + i * stride)
+            .filter(|&at| word(at) == kind && word(at + 4) == crate::emit::ROOT_CBV_SPACE)
+            .inspect(|&at| assert_eq!(word(at + 8), word(at + 12), "a root view is one register"))
+            .map(|at| word(at + 8))
+            .collect();
+        registers.sort_unstable();
+        registers
+    }
+}
+
+#[cfg(test)]
+mod promoted_srv_tests {
+    use super::int_image_load_tests::{dxil_calls, vop1};
+    use super::promoted_test_programs::{VIEWS, entry_descriptor, lowered_as, program, root_registers, s_buffer_load};
+    use super::{PROMOTED_MOST, PromoteSrvs};
+    use crate::emit::{PromotedSrv, USER_PROMOTED_SHIFTS, USER_PROMOTED_SIZE};
+    use crate::native::{HwStage, NativeProgram, ResourceType, RootType};
+
+    /// MUBUF `buffer_load_dword{,x2,x3,x4} v[vdata..], s[srsrc:srsrc+3], 0 offset:byte_off`
+    /// (`dwords`: 1 to 4): no index and no offset register.
+    const fn buffer_load(dwords: u32, vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | (0x0B + dwords) << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    /// [`program`] with shader resource views from entry 5 on (`VIEWS`), each of the stride
+    /// `strides` gives its entry (entry 5 first); an entry past those has the last one's.
+    fn with_strides(stage: HwStage, body: &[u32], strides: &[u32]) -> NativeProgram {
+        let mut views = VIEWS.to_vec();
+        views.extend((1..strides.len() as u32).map(|k| (40 + 8 * k, ResourceType::Srv)));
+        let mut native = program(stage, body, &views);
+        let srvs = native.used.iter_mut().filter(|u| u.kind == ResourceType::Srv);
+        for (u, &stride) in srvs.zip(strides) {
+            u.stride = stride;
+        }
+        native
+    }
+
+    /// Reads of the buffer views at entries 5 (three scalar loads, bytes 0..4, 16..32 and
+    /// 60..64) and 6 (one vector load of two dwords, bytes 8..16); `v0` takes a dword of entry
+    /// 5's and one of entry 6's.
+    fn buffer_reads() -> Vec<u32> {
+        let mut body = Vec::new();
+        body.extend(entry_descriptor(12, 5));
+        body.extend(s_buffer_load(1, 16, 12, 0));
+        body.extend(s_buffer_load(4, 20, 12, 16));
+        body.extend(s_buffer_load(1, 17, 12, 60));
+        body.extend(entry_descriptor(24, 6));
+        body.extend(buffer_load(2, 2, 24, 8));
+        // v_mov_b32 v0, s17; v_add_nc_u32 v0, v0, v2
+        body.extend([vop1(0x001, 0, 17), 0x25 << 25 | 2 << 9 | 256]);
+        body
+    }
+
+    fn view(register: u8, entry: u32, reach: u32) -> PromotedSrv {
+        PromotedSrv { register, slot: 1, entry, reach, sized: false }
+    }
+
+    fn srvs(native: &NativeProgram, asked: PromoteSrvs) -> super::Lowered {
+        lowered_as(native, asked)
+    }
+
+    /// The bytes the raw-buffer loads through the root view at `register` read at, before
+    /// the bytes that view begins early by are added (each load adds them).
+    fn loads(l: &super::Lowered, register: u8) -> Vec<i64> {
+        let of = l.promoted_loads.iter().find(|r| r.0 == register).map_or(&[][..], |r| &r.1[..]);
+        of.iter().map(|byte| byte.expect("a fixed byte plus the view's shift")).collect()
+    }
+
+    #[test]
+    fn buffer_views_read_inside_their_first_element_become_root_views() {
+        // Entry 5: a structure of 64 bytes; entry 6: one of 16.
+        let native = with_strides(HwStage::Cs, &buffer_reads(), &[64, 16]);
+        let l = srvs(&native, PromoteSrvs::Compute);
+        // Entry 5 is read three times, entry 6 once; each with where its reads end.
+        assert_eq!(l.promoted_srvs, [view(128, 5, 64), view(129, 6, 16)]);
+        // They are no root views of the title's or the host's, and their registers are
+        // declared as raw buffers beside the host's own.
+        assert!(!l.root_srvs.iter().any(|r| (128..144).contains(r)), "{:?}", l.root_srvs);
+        let declared = root_registers(&l.dxil, 4);
+        assert!(declared.contains(&128) && declared.contains(&129), "{declared:?}");
+        // The program asks the host by how much each begins early, in one dword.
+        let shifts: Vec<_> = l.user_data.iter().filter(|u| u.root == RootType::Other(USER_PROMOTED_SHIFTS)).collect();
+        assert_eq!(shifts.len(), 1, "{:?}", l.user_data);
+        // Entry 5's four dwords at 16 are one load; with the two single dwords, three. Each
+        // reads at its fixed byte plus the shift.
+        assert_eq!((loads(&l, 128), loads(&l, 129)), (vec![0, 16, 60], vec![8]));
+        // Without the switch the same reads go through the table's list: more calls, and
+        // nothing of the above.
+        let off = srvs(&native, PromoteSrvs::Off);
+        assert!(off.promoted_srvs.is_empty() && off.promoted_loads.is_empty());
+        assert!(!off.user_data.iter().any(|u| u.root == RootType::Other(USER_PROMOTED_SHIFTS)));
+        assert!(!root_registers(&off.dxil, 4).contains(&128));
+        assert!(dxil_calls(&l.dxil) < dxil_calls(&off.dxil), "{} {}", dxil_calls(&l.dxil), dxil_calls(&off.dxil));
+        // With plain bindings (a replaced program, a root signature with no room): the
+        // translation without the switch, byte for byte.
+        let plain = super::with_plain_bindings(|| srvs(&native, PromoteSrvs::All));
+        assert!(plain.promoted_srvs.is_empty());
+        assert_eq!(plain.dxil, off.dxil);
+    }
+
+    #[test]
+    fn a_view_that_may_be_read_past_its_bounds_stays_on_its_list() {
+        let off = |native: &NativeProgram| srvs(native, PromoteSrvs::Off).dxil;
+        let kept = |native: &NativeProgram, why: &str| {
+            let l = srvs(native, PromoteSrvs::All);
+            assert!(l.promoted_srvs.is_empty(), "{why}: {:?}", l.promoted_srvs);
+            assert_eq!(l.dxil, off(native), "{why}");
+        };
+        // A stride of 4 is what an entry gives views of any kind; of 1, a raw buffer's.
+        kept(&with_strides(HwStage::Cs, &buffer_reads(), &[4, 4]), "a stride any view has");
+        kept(&with_strides(HwStage::Cs, &buffer_reads(), &[1, 1]), "no structure");
+        kept(&with_strides(HwStage::Cs, &buffer_reads(), &[6, 6]), "a stride off 4 bytes");
+        // Entry 5 read up to byte 64 of a structure of 60: the last dword is the second
+        // element's. Entry 6, read inside its first element, is still bound.
+        let native = with_strides(HwStage::Cs, &buffer_reads(), &[60, 16]);
+        assert_eq!(srvs(&native, PromoteSrvs::All).promoted_srvs, [view(128, 6, 16)]);
+        // One read at an offset the code computes (s_buffer_load_dword s16, s[12:15], s0)
+        // leaves the whole place on its list, its reads at fixed offsets too.
+        let mut body = entry_descriptor(12, 5).to_vec();
+        body.extend(s_buffer_load(1, 17, 12, 8));
+        body.extend([s_buffer_load(1, 16, 12, 0)[0], 0]);
+        body.push(vop1(0x001, 0, 17));
+        kept(&with_strides(HwStage::Cs, &body, &[64]), "a computed offset");
+        // An offset off 4 bytes.
+        let mut body = entry_descriptor(12, 5).to_vec();
+        body.extend(s_buffer_load(1, 17, 12, 6));
+        body.push(vop1(0x001, 0, 17));
+        kept(&with_strides(HwStage::Cs, &body, &[64]), "an offset off 4 bytes");
+        // A vector load by index (idxen): the element is the lane's.
+        let mut body = entry_descriptor(24, 5).to_vec();
+        let mut by_index = buffer_load(1, 2, 24, 0);
+        by_index[0] |= 1 << 13;
+        body.extend(by_index);
+        body.push(vop1(0x001, 0, 17));
+        kept(&with_strides(HwStage::Cs, &body, &[64]), "a load by index");
+        // The same reads through an unordered access view or a constant view: other kinds.
+        let mut native = with_strides(HwStage::Cs, &buffer_reads(), &[64, 16]);
+        native.used.iter_mut().filter(|u| u.kind == ResourceType::Srv).for_each(|u| u.kind = ResourceType::Uav);
+        kept(&native, "an unordered access view");
+    }
+
+    #[test]
+    fn the_switch_words_name_the_stages() {
+        use PromoteSrvs::{All, AllBounded, Compute, Off, Pixel, ScreenBounded};
+        for (word, asked) in [
+            (None, Off),
+            (Some("0"), Off),
+            (Some("off"), Off),
+            (Some("1"), ScreenBounded),
+            (Some("on"), ScreenBounded),
+            (Some("yes"), ScreenBounded),
+            (Some("all"), AllBounded),
+            (Some("ALL"), AllBounded),
+        ] {
+            assert_eq!(PromoteSrvs::of(word), asked, "{word:?}");
+            assert!(word.is_none_or(|w| PromoteSrvs::WORDS.contains(&w.to_ascii_lowercase().as_str())), "{word:?}");
+        }
+        // The cache's key: the on word's choice apart from the word `all`'s.
+        assert_eq!([Off, ScreenBounded, AllBounded, All, Pixel].map(PromoteSrvs::key), [0, 1, 2, 2, 2]);
+        let stages = |asked: PromoteSrvs| [HwStage::Cs, HwStage::Ps, HwStage::Vs, HwStage::Ms].map(|s| asked.stage(s));
+        assert_eq!(stages(Off), [false; 4]);
+        assert_eq!(stages(Compute), [true, false, false, false]);
+        assert_eq!(stages(Pixel), [false, true, false, false]);
+        assert_eq!(stages(All), [true, true, false, false]);
+    }
+
+    #[test]
+    fn the_switch_picks_the_stages_and_keeps_named_programs_on_lists() {
+        // A pixel program: with `cs` as without the switch, with `all` its views are bound.
+        let native = with_strides(HwStage::Ps, &buffer_reads(), &[64, 16]);
+        let off = srvs(&native, PromoteSrvs::Off);
+        let compute = srvs(&native, PromoteSrvs::Compute);
+        assert!(compute.promoted_srvs.is_empty());
+        assert_eq!(compute.dxil, off.dxil);
+        assert_eq!(srvs(&native, PromoteSrvs::All).promoted_srvs, [view(128, 5, 64), view(129, 6, 16)]);
+        assert_eq!(srvs(&native, PromoteSrvs::Pixel).promoted_srvs, [view(128, 5, 64), view(129, 6, 16)]);
+        // The classifier of the sun's tiles (`by_hash::PLAIN_BINDINGS`), then any other hash.
+        let native = with_strides(HwStage::Cs, &buffer_reads(), &[64, 16]);
+        let off = srvs(&native, PromoteSrvs::Off);
+        assert_eq!(srvs(&native, PromoteSrvs::Pixel).dxil, off.dxil);
+        for (hash, kept) in [(0x9991_e29f_eaa2_6e3e, true), (0x9991_e29f_eaa2_6e3f, false)] {
+            let _hash = crate::emit::by_hash::enter_hash(hash);
+            let l = srvs(&native, PromoteSrvs::All);
+            assert_eq!(l.promoted_srvs.is_empty(), kept, "{hash:#x}");
+            assert_eq!(l.dxil == off.dxil, kept, "{hash:#x}");
+        }
+        // A compute program measured no faster for root views (`by_hash::NO_FASTER_PROMOTED`)
+        // stays on its lists with the on word; the word `all` binds its views.
+        {
+            let _hash = crate::emit::by_hash::enter_hash(0x915e_d81e_a580_a276);
+            let on = srvs(&native, PromoteSrvs::ScreenBounded);
+            assert!(on.promoted_srvs.is_empty());
+            assert_eq!(on.dxil, off.dxil);
+            assert_eq!(srvs(&native, PromoteSrvs::AllBounded).promoted_srvs.len(), 2);
+        }
+        assert_eq!(srvs(&native, PromoteSrvs::ScreenBounded).promoted_srvs.len(), 2);
+        // A program whose scalar reads need the view's bounds (`by_hash::BOUNDED_SCALAR_READS`).
+        use crate::emit::by_hash::{Lowering, enter_lowering};
+        let _lowering = enter_lowering(Lowering { bounded_scalar_reads: true, ..Lowering::default() });
+        assert!(srvs(&native, PromoteSrvs::All).promoted_srvs.is_empty());
+    }
+
+    #[test]
+    fn the_records_a_ray_hit_is_looked_up_in_stay_on_their_lists() {
+        // Entry 5 holds records of 64 bytes, entry 6 of 16; the two lists of the scene's
+        // records (68 and 116 bytes) are in the table: entry 5's reads may pass its view's
+        // end, which a root view does not have.
+        let native = with_strides(HwStage::Cs, &buffer_reads(), &[64, 16, 68, 116]);
+        for asked in [PromoteSrvs::All, PromoteSrvs::ScreenBounded, PromoteSrvs::AllBounded] {
+            assert_eq!(srvs(&native, asked).promoted_srvs, [view(128, 6, 16)], "{asked:?}");
+        }
+        // With one of the two lists alone the program is another: both views are bound.
+        for strides in [[64, 16, 68, 68], [64, 16, 116, 116]] {
+            let native = with_strides(HwStage::Cs, &buffer_reads(), &strides);
+            assert_eq!(srvs(&native, PromoteSrvs::All).promoted_srvs, [view(128, 5, 64), view(129, 6, 16)]);
+        }
+    }
+
+    #[test]
+    fn the_on_word_takes_the_pixel_stages_of_screen_passes_alone() {
+        use super::promoted_test_programs::lowered_with;
+        use PromoteSrvs::{AllBounded, Off, ScreenBounded};
+        let input = |name: &str, kind: u8, row: u32| super::SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: if kind == 3 { 4 } else { 2 },
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let position = || input("SV_Position", 3, 0);
+        let surface = || vec![position(), input("TEXCOORD", 0, 1)];
+        let native = with_strides(HwStage::Ps, &buffer_reads(), &[64, 16]);
+        // A screen pass takes no input, or the pixel's position alone: its views are bound
+        // as the word `all` binds them.
+        for inputs in [Vec::new(), vec![position()]] {
+            let all = lowered_with(&native, AllBounded, inputs.clone());
+            assert_eq!(all.promoted_srvs.len(), 2, "{inputs:?}");
+            let on = lowered_with(&native, ScreenBounded, inputs.clone());
+            assert_eq!(on.promoted_srvs, all.promoted_srvs, "{inputs:?}");
+            assert_eq!(on.dxil, all.dxil, "{inputs:?}");
+        }
+        // A pixel stage that takes anything of a surface is translated as without the
+        // switch; the word `all` still takes it.
+        let on = lowered_with(&native, ScreenBounded, surface());
+        assert!(on.promoted_srvs.is_empty());
+        assert_eq!(on.dxil, lowered_with(&native, Off, surface()).dxil);
+        assert_eq!(lowered_with(&native, AllBounded, surface()).promoted_srvs.len(), 2);
+        // A compute stage has no inputs to go by: the on word takes it as `all` does.
+        let compute = with_strides(HwStage::Cs, &buffer_reads(), &[64, 16]);
+        let on = srvs(&compute, ScreenBounded);
+        assert_eq!(on.promoted_srvs.len(), 2);
+        assert_eq!(on.dxil, srvs(&compute, AllBounded).dxil);
+    }
+
+    #[test]
+    fn a_stage_lowered_again_with_fewer_views_leaves_the_least_read_out() {
+        // The buffer views of `buffer_reads` (entry 5 three reads, 6 one).
+        let native = with_strides(HwStage::Cs, &buffer_reads(), &[64, 16]);
+        let all = srvs(&native, PromoteSrvs::All);
+        assert_eq!(all.promoted_srvs, [view(128, 5, 64), view(129, 6, 16)]);
+        // Every root view takes two dwords of the stage's share.
+        let views = all.root_cbvs.len() + all.root_srvs.len() + all.root_uavs.len() + 2;
+        assert_eq!(super::promoted_over(HwStage::Cs, &all), None);
+        assert_eq!(
+            super::promoted_over(HwStage::Ps, &all),
+            super::over_share(HwStage::Ps, crate::emit::root_dwords_of(&all.user_data, views))
+        );
+        // As `lower` lowers a stage again that passes its share: the least read go first.
+        for (most, kept) in [(2, vec![view(128, 5, 64), view(129, 6, 16)]), (1, vec![view(128, 5, 64)]), (0, vec![])] {
+            let l = crate::scope::with_cell(&PROMOTED_MOST, most, || srvs(&native, PromoteSrvs::All));
+            assert_eq!(l.promoted_srvs, kept, "at most {most}");
+        }
+    }
+
+    #[test]
+    fn a_stage_past_its_share_with_buffer_views_gives_views_back() {
+        // A pixel stage's share of a root signature is 36 dwords. With the program's five
+        // dwords of user data and the host's dword of shifts (eight dwords of root
+        // constants), and the two root views of a stage that reads a view through its table's
+        // list (entry 11, at an offset the code computes: the lists and the table of shifts),
+        // six buffer views of two dwords each fit.
+        let mut body = entry_descriptor(12, 11).to_vec();
+        body.extend([s_buffer_load(1, 18, 12, 0)[0], 0]);
+        for k in 0..6u32 {
+            body.extend(entry_descriptor(12, 5 + k));
+            // Entry 5 + k is read 6 - k times.
+            for n in 0..6 - k {
+                body.extend(s_buffer_load(1, 16, 12, 4 * n));
+            }
+        }
+        body.push(vop1(0x001, 0, 16));
+        let mut native = with_strides(HwStage::Ps, &body, &[64; 7]);
+        let all = srvs(&native, PromoteSrvs::All);
+        assert_eq!(all.promoted_srvs.len(), 6);
+        assert_eq!(all.promoted_srvs[0], view(128, 5, 24));
+        assert_eq!(all.root_srvs.len(), 2, "{:?}", all.root_srvs);
+        assert_eq!(super::promoted_over(HwStage::Ps, &all), None);
+        // The same with eighteen more dwords of root constants in the layout: the host's
+        // dword comes after them, the root constants take 28 dwords, and the views past the
+        // stage's share are given back, the least read first.
+        native.layout.push(crate::native::RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 18,
+            base_register: 1,
+            user_data: 6,
+            slot: 2,
+        });
+        let fewer = srvs(&native, PromoteSrvs::All);
+        assert_eq!(super::promoted_over(HwStage::Ps, &fewer), None);
+        assert_eq!(fewer.promoted_srvs, all.promoted_srvs[..2]);
+    }
+
+    fn sized(register: u8, entry: u32, reach: u32) -> PromotedSrv {
+        PromotedSrv { register, slot: 1, entry, reach, sized: true }
+    }
+
+    /// The user-data dwords of the views' sizes, by place.
+    fn size_words(l: &super::Lowered) -> Vec<u8> {
+        let mut places: Vec<u8> =
+            l.user_data.iter().filter(|u| u.root == RootType::Other(USER_PROMOTED_SIZE)).map(|u| u.slot).collect();
+        places.sort_unstable();
+        places
+    }
+
+    /// Entry 5 (a structure of 16 bytes) read at an offset the code computes
+    /// (`s_buffer_load_dword s16, s[12:15], s0`), inside its first element (bytes 0..4)
+    /// and past it (bytes 32..48); entry 6 (of 64) inside its first element only.
+    fn bounded_reads() -> Vec<u32> {
+        let mut body = entry_descriptor(12, 5).to_vec();
+        body.extend([s_buffer_load(1, 16, 12, 0)[0], 0]);
+        body.extend(s_buffer_load(1, 17, 12, 0));
+        body.extend(s_buffer_load(4, 20, 12, 32));
+        body.extend(entry_descriptor(24, 6));
+        body.extend(buffer_load(2, 2, 24, 8));
+        body.extend([vop1(0x001, 0, 16), 0x25 << 25 | 2 << 9 | 256]);
+        body.extend([vop1(0x001, 1, 17), vop1(0x001, 3, 20)]);
+        body
+    }
+
+    #[test]
+    fn the_bounded_values_name_the_stages_and_bound_reads() {
+        use PromoteSrvs::{AllBounded, ComputeBounded, PixelBounded, ScreenBounded};
+        for asked in [ComputeBounded, PixelBounded, AllBounded, ScreenBounded] {
+            assert!(asked.bounded());
+        }
+        assert_eq!(
+            [HwStage::Cs, HwStage::Ps, HwStage::Vs, HwStage::Ms].map(|s| ScreenBounded.stage(s)),
+            [true, true, false, false]
+        );
+        for plain in [PromoteSrvs::Off, PromoteSrvs::Compute, PromoteSrvs::Pixel, PromoteSrvs::All] {
+            assert!(!plain.bounded());
+        }
+        let stages = |asked: PromoteSrvs| [HwStage::Cs, HwStage::Ps, HwStage::Vs, HwStage::Ms].map(|s| asked.stage(s));
+        assert_eq!(stages(ComputeBounded), [true, false, false, false]);
+        assert_eq!(stages(PixelBounded), [false, true, false, false]);
+        assert_eq!(stages(AllBounded), [true, true, false, false]);
+    }
+
+    #[test]
+    fn views_read_at_computed_offsets_or_past_their_first_element_are_bound_with_their_size() {
+        let native = with_strides(HwStage::Cs, &bounded_reads(), &[16, 64]);
+        // Unbounded, entry 5 stays on its list, and entry 6 is bound as before.
+        let all = srvs(&native, PromoteSrvs::All);
+        assert_eq!(all.promoted_srvs, [view(128, 6, 16)]);
+        assert!(size_words(&all).is_empty());
+        // With it entry 6 still comes first (no checked read) and entry 5 is bound too,
+        // told its size: its read inside the first element is read as it is (the host binds
+        // the view only where it holds those 4 bytes), the others are checked.
+        let dyn_ = srvs(&native, PromoteSrvs::AllBounded);
+        assert_eq!(dyn_.promoted_srvs, [view(128, 6, 16), sized(129, 5, 4)]);
+        assert_eq!(size_words(&dyn_), [1]);
+        // Entry 6's load reads at its byte plus the view's shift; of entry 5's three, the
+        // one inside the first element too, and the two checked ones at a byte chosen by the
+        // check (zero past the view): no fixed byte plus a value.
+        assert_eq!(loads(&dyn_, 128), [8]);
+        let of = dyn_.promoted_loads.iter().find(|r| r.0 == 129).map(|r| r.1.clone()).unwrap_or_default();
+        assert_eq!(of.iter().filter(|b| b.is_some()).count(), 1, "{of:?}");
+        assert_eq!(of.iter().filter(|b| b.is_none()).count(), 2, "{of:?}");
+        // Fewer reads go through the lists; the plain translation is still the old one.
+        assert!(dxil_calls(&dyn_.dxil) < dxil_calls(&all.dxil));
+        let plain = super::with_plain_bindings(|| srvs(&native, PromoteSrvs::AllBounded));
+        assert_eq!(plain.dxil, srvs(&native, PromoteSrvs::Off).dxil);
+        // Compute stages bounded ask nothing of a pixel stage.
+        let pixel = with_strides(HwStage::Ps, &bounded_reads(), &[16, 64]);
+        assert!(srvs(&pixel, PromoteSrvs::ComputeBounded).promoted_srvs.is_empty());
+        assert_eq!(srvs(&pixel, PromoteSrvs::PixelBounded).promoted_srvs.len(), 2);
+    }
+
+    #[test]
+    fn a_raw_buffer_is_bound_checked_and_a_typed_or_any_view_stays_on_its_list() {
+        // A stride of 1 is a raw buffer's: every read checked.
+        let native = with_strides(HwStage::Cs, &bounded_reads(), &[1, 1]);
+        let l = srvs(&native, PromoteSrvs::AllBounded);
+        assert_eq!(l.promoted_srvs, [sized(128, 5, 0), sized(129, 6, 0)]);
+        assert_eq!(size_words(&l), [0, 1]);
+        // A stride of 4 is what an entry gives a view of any kind (typed ones among them):
+        // kept on its list as when unbounded.
+        let native = with_strides(HwStage::Cs, &bounded_reads(), &[4, 4]);
+        let l = srvs(&native, PromoteSrvs::AllBounded);
+        assert!(l.promoted_srvs.is_empty());
+        assert_eq!(l.dxil, srvs(&native, PromoteSrvs::Off).dxil);
+        // An unordered access view, and a store, stay on their lists.
+        let mut native = with_strides(HwStage::Cs, &bounded_reads(), &[16, 64]);
+        native.used.iter_mut().filter(|u| u.kind == ResourceType::Srv).for_each(|u| u.kind = ResourceType::Uav);
+        assert!(srvs(&native, PromoteSrvs::AllBounded).promoted_srvs.is_empty());
+    }
+
+    #[test]
+    fn a_checked_read_compares_once_against_a_limit_found_in_the_entry_block() {
+        // One vector load by an offset register (offen) of four dwords.
+        let mut body = entry_descriptor(24, 5).to_vec();
+        let mut by_offset = buffer_load(4, 2, 24, 0);
+        by_offset[0] |= 1 << 12;
+        body.extend(by_offset);
+        body.push(vop1(0x001, 0, 2));
+        let native = with_strides(HwStage::Cs, &body, &[16]);
+        let l = srvs(&native, PromoteSrvs::AllBounded);
+        assert_eq!(l.promoted_srvs, [sized(128, 5, 0)]);
+        let off = srvs(&native, PromoteSrvs::Off);
+        // One load, at a byte the check chose (no fixed byte plus a value); no more calls
+        // than the list's path (its handle from the heap, the list's word and the shift
+        // become the binding's handle and the user data's size and shift).
+        let of = l.promoted_loads.iter().find(|r| r.0 == 128).map(|r| r.1.clone()).unwrap_or_default();
+        assert_eq!(of, [None]);
+        assert!(dxil_calls(&l.dxil) <= dxil_calls(&off.dxil), "{} {}", dxil_calls(&l.dxil), dxil_calls(&off.dxil));
+    }
+
+    #[test]
+    fn checked_places_come_after_places_read_inside_their_first_element() {
+        // Entry 5 (checked) is read three times, entry 6 (not) once; with room for one view
+        // entry 6 is bound.
+        let native = with_strides(HwStage::Cs, &bounded_reads(), &[16, 64]);
+        let one = crate::scope::with_cell(&PROMOTED_MOST, 1, || srvs(&native, PromoteSrvs::AllBounded));
+        assert_eq!(one.promoted_srvs, [view(128, 6, 16)]);
+        assert!(size_words(&one).is_empty());
+    }
 }
 
 #[cfg(test)]

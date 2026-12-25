@@ -2045,6 +2045,28 @@ impl Module {
         }).collect()
     }
 
+    /// Each `rawBufferLoad` on `handle`, before any clean-up: the constant in its byte offset
+    /// where that is `constant + value` (either way round) with a `value` that is no constant;
+    /// none for an offset of any other form.
+    #[cfg(test)]
+    pub(super) fn raw_load_bytes(&self, handle: V) -> Vec<Option<i64>> {
+        self.insts.iter().filter_map(|inst| {
+            let Op::Call(func, args) = &inst.op else { return None };
+            if !self.funcs[*func as usize].name.starts_with("dx.op.rawBufferLoad.") || args.get(1) != Some(&handle) {
+                return None;
+            }
+            let byte = || {
+                let V::Inst(i) = *args.get(2)? else { return None };
+                let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
+                match (self.int_value(a), self.int_value(b)) {
+                    (Some(k), None) | (None, Some(k)) => Some(k),
+                    _ => None,
+                }
+            };
+            Some(byte())
+        }).collect()
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

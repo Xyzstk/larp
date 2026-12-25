@@ -133,6 +133,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         intel_forms: 0,
         user_data_dense: false,
         user_table_words: false,
+        promote_srvs: 0,
         host_f16_conversion: false,
         extra_switches: &EMPTY_SWITCHES,
     }
@@ -172,6 +173,7 @@ fn minimal_shader() -> HostShader {
         lds_meetings: [0, 0],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_srvs: Vec::new(),
     }
 }
 
@@ -212,6 +214,13 @@ fn sample_shader(seed: u8) -> HostShader {
         lds_meetings: [2 + s, 1 + s],
         constant_reads: vec![(seed, 4, 64 + s, 1)],
         slot_views: vec![(seed, larp_shader::emit::EVERY_ENTRY)],
+        promoted_srvs: vec![larp_shader::emit::PromotedSrv {
+            register: larp_shader::emit::PROMOTED_SRV_BASE | seed & 0x0f,
+            slot: seed,
+            entry: 3 + s,
+            reach: 16 + 4 * s,
+            sized: seed & 1 != 0,
+        }],
     }
 }
 
@@ -238,6 +247,27 @@ fn cached_files(root: &Path) -> Vec<PathBuf> {
 // ============================================================================
 // A. Stability / MUST-REUSE Tests
 // ============================================================================
+
+#[test]
+fn translations_with_plain_bindings_are_entries_of_their_own() {
+    // The entries there were keep their names: a cache made before keeps its translations.
+    assert_eq!(entry_id(Form::Own, false, false), "shader.dxil");
+    assert_eq!(entry_id(Form::Own, true, false), "shader-quad-mask.dxil");
+    assert_eq!(entry_id(Form::Triangles, false, false), "shader-triangles.dxil");
+    assert_eq!(entry_id(Form::Triangles, true, false), "shader-triangles-quad-mask.dxil");
+    assert_eq!(entry_id(Form::ConsoleLayout, false, false), "shader-console-layout.dxil");
+    let mut ids = vec![entry_id(Form::ConsoleLayout, false, false)];
+    for form in [Form::Own, Form::Triangles] {
+        for (quad_masked, plain) in [(false, false), (true, false), (false, true), (true, true)] {
+            ids.push(entry_id(form, quad_masked, plain));
+        }
+    }
+    for (i, a) in ids.iter().enumerate() {
+        for b in &ids[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}
 
 #[test]
 fn shader_cache_source_contains_no_inline_tests() {
@@ -470,6 +500,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         "LARP_HOST_F32TOF16",
         "LARP_USER_DATA_DENSE",
         "LARP_USER_TABLE_WORDS",
+        "LARP_PROMOTE_SRVS",
         "LARP_W32_BARRIER_OPT",
     ];
 
@@ -496,6 +527,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_HOST_F32TOF16", OsString::from("0")),
             ("LARP_USER_DATA_DENSE", OsString::from("0")),
             ("LARP_USER_TABLE_WORDS", OsString::from("1")),
+            ("LARP_PROMOTE_SRVS", OsString::from("0")),
             ("TEST_UNRELATED_VAR", OsString::from("anything")),
             ("LARP_PIPELINE_BLOBS", OsString::from("0")),
         ]),
@@ -510,6 +542,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_HOST_F32TOF16", OsString::from("1")),
             ("LARP_USER_DATA_DENSE", OsString::from("on")),
             ("LARP_USER_TABLE_WORDS", OsString::from("yes")),
+            ("LARP_PROMOTE_SRVS", OsString::from("on")),
             ("LARP_GAME_DIR", OsString::from("unused-test-directory")),
         ]),
         HashMap::from([
@@ -523,6 +556,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_HOST_F32TOF16", OsString::new()),
             ("LARP_USER_DATA_DENSE", OsString::new()),
             ("LARP_USER_TABLE_WORDS", OsString::new()),
+            ("LARP_PROMOTE_SRVS", OsString::new()),
         ]),
     ] {
         for names in [&typed_switches[..], larp_shader::SWITCHES] {
@@ -1230,6 +1264,10 @@ fn encode_decode_full_roundtrip_all_fields_and_variants() {
                 (255, u32::MAX, u32::MAX - 1, 99),
             ],
             slot_views: vec![(0, 0), (12, 34), (255, larp_shader::emit::EVERY_ENTRY)],
+            promoted_srvs: vec![
+                larp_shader::emit::PromotedSrv { register: 128, slot: 0, entry: 0, reach: 0, sized: false },
+                larp_shader::emit::PromotedSrv { register: 255, slot: 255, entry: u32::MAX, reach: u32::MAX, sized: true },
+            ],
         };
 
         let encoded = encode(&rich);
@@ -1372,10 +1410,10 @@ fn decode_rejects_corrupt_truncated_trailing_and_out_of_range_inputs() {
     assert_eq!(decode(&bad_sv_slot), None);
 
     // 8. Huge count `u32::MAX` across every length-prefixed list/vector in the
-    // 104-byte minimal encoding must fail fast without panic or OOM.
+    // 108-byte minimal encoding must fail fast without panic or OOM.
     let minimal_bytes = encode(&minimal_shader());
-    assert_eq!(minimal_bytes.len(), 104);
-    for count_offset in [8usize, 12, 16, 20, 24, 28, 32, 36, 40, 56, 60, 100] {
+    assert_eq!(minimal_bytes.len(), 108);
+    for count_offset in [8usize, 12, 16, 20, 24, 28, 32, 36, 40, 56, 60, 64, 104] {
         let mut huge = minimal_bytes.clone();
         huge[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
@@ -1632,6 +1670,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_srvs: Vec::new(),
         }
     };
 
@@ -1786,6 +1825,26 @@ fn user_data_layout_changes_both_keys_and_list_words_need_the_dense_layout() {
     }
     // No list word is made without the dense layout: the same translations, the same key.
     assert_eq!(digests(SettingsKeyInputs { user_table_words: true, ..base.settings }), off);
+}
+
+#[test]
+fn root_views_of_table_buffers_change_both_keys_only_when_on() {
+    let base = base_inputs();
+    let digests = |settings: SettingsKeyInputs<'static>| {
+        (settings_digest_from(&settings), build_digest(&BuildKeyInputs { settings, ..base }))
+    };
+    let (off, on) = (digests(base.settings), digests(SettingsKeyInputs { promote_srvs: 1, ..base.settings }));
+    assert_ne!(off.0, on.0);
+    assert_ne!(off.1, on.1);
+    // The word `all` takes other stages than the on word: translations of its own.
+    let all = digests(SettingsKeyInputs { promote_srvs: 2, ..base.settings });
+    for other in [off, on] {
+        assert_ne!(all.0, other.0);
+        assert_ne!(all.1, other.1);
+    }
+    // The switch's text is not in the key: `0` is the key of a run without it.
+    let extra = collect_extra_switches(larp_shader::SWITCHES, |name| (name == "LARP_PROMOTE_SRVS").then(|| "0".into()));
+    assert!(extra.is_empty(), "{extra:?}");
 }
 
 #[test]
@@ -1949,6 +2008,7 @@ fn sample_shader_and_meta() -> (HostShader, NativeMeta) {
         lds_meetings: [4, 2],
         constant_reads: vec![(0, 1, 64, 1)],
         slot_views: vec![(1, 0), (2, u32::MAX)],
+        promoted_srvs: vec![larp_shader::emit::PromotedSrv { register: 129, slot: 1, entry: 6, reach: 64, sized: false }],
     };
     let meta = NativeMeta {
         used: vec![

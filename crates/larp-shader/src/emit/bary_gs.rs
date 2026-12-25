@@ -741,6 +741,7 @@ mod tests {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                promoted_srvs: l.promoted_srvs,
             }
         }
 
@@ -802,6 +803,7 @@ mod tests {
                 lds_meetings: [0; 2],
                 constant_reads: Vec::new(),
                 slot_views: Vec::new(),
+                promoted_srvs: Vec::new(),
             }
         }
 

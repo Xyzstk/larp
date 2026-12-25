@@ -3992,6 +3992,41 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     ))
 }
 
+/// [`buffer_range`] of a shader view of a buffer that is untyped beyond
+/// doubt: of the buffer dimension, described as raw (`R32_TYPELESS` with the
+/// raw flag alone and no stride) or as a structure (no format, a stride, no
+/// flag). These are the views the host makes raw ([`raw_window`]), and the
+/// only ones a root shader resource view can stand for (`crate::draw`,
+/// `larp_shader::emit::HostShader::promoted_srvs`): D3D12 takes raw and
+/// structured buffers as root descriptors, never one a format converts. None
+/// for every other view: one with a format, one with a flag other than the
+/// raw one (what its count and stride mean is then not known here), a
+/// description that is both raw and strided, an unordered access view, a
+/// texture, constants.
+pub(crate) fn untyped_range(view: &View) -> Option<(u64, u64)> {
+    let words: &[u32; 10] = match view {
+        View::Shader(_, Some(desc)) => desc,
+        View::Placed(false, resource, desc) if resource[0] == 1 => desc[..10].try_into().ok()?,
+        _ => return None,
+    };
+    let desc = srv_desc(words);
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+        return None;
+    }
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    untyped_description(desc.Format, buffer.StructureByteStride, buffer.Flags.0 as u32).then(|| buffer_range(view))?
+}
+
+/// Whether a buffer view description of `format`, `stride` and `flags` is
+/// raw or a structure and nothing else ([`untyped_range`]).
+fn untyped_description(format: DXGI_FORMAT, stride: u32, flags: u32) -> bool {
+    let raw_flag = D3D12_BUFFER_SRV_FLAG_RAW.0 as u32;
+    let raw = format == DXGI_FORMAT_R32_TYPELESS && flags == raw_flag && stride == 0;
+    let structure = format == DXGI_FORMAT_UNKNOWN && flags == 0 && stride > 0;
+    raw || structure
+}
+
 /// The title memory the host slot of buffer view `view` is made on
 /// (address, bytes): the whole buffer the view is of, which is what
 /// [`make`] finds the host copy by. [`buffer_range`] is the part of it the
@@ -6473,6 +6508,32 @@ fn placed_units(at: u64) -> Option<u32> {
     let place = larp_shader::emit::BYTES_PLACE;
     at.is_multiple_of(4)
         .then(|| (at / 16) as u32 | ((at % 16 / 4) as u32) << place.trailing_zeros())
+}
+
+#[cfg(test)]
+mod untyped_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_raw_or_a_structured_description_is_untyped_beyond_doubt() {
+        let raw = D3D12_BUFFER_SRV_FLAG_RAW.0 as u32;
+        // The title's raw view, and a structure of 64 bytes.
+        assert!(untyped_description(DXGI_FORMAT_R32_TYPELESS, 0, raw));
+        assert!(untyped_description(DXGI_FORMAT_UNKNOWN, 64, 0));
+        // A format converts what a view reads: typed, with or without a stride.
+        assert!(!untyped_description(DXGI_FORMAT_R32_UINT, 0, 0));
+        assert!(!untyped_description(DXGI_FORMAT_R32G32B32A32_FLOAT, 16, 0));
+        assert!(!untyped_description(DXGI_FORMAT_R32_TYPELESS, 0, 0));
+        // No format and no stride is no structure; a raw view has no stride.
+        assert!(!untyped_description(DXGI_FORMAT_UNKNOWN, 0, 0));
+        assert!(!untyped_description(DXGI_FORMAT_R32_TYPELESS, 16, raw));
+        // A flag this host does not know says something of the view it cannot take into account.
+        for flags in [2, 4, 0x8000_0000] {
+            assert!(!untyped_description(DXGI_FORMAT_UNKNOWN, 64, flags), "{flags:#x}");
+            assert!(!untyped_description(DXGI_FORMAT_R32_TYPELESS, 0, raw | flags), "{flags:#x}");
+        }
+        assert!(!untyped_description(DXGI_FORMAT_UNKNOWN, 64, raw));
+    }
 }
 
 #[cfg(test)]
