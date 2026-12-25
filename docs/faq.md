@@ -115,6 +115,8 @@ Even when `larp` finds its pipeline blobs, NVIDIA's driver can have more work to
 
 On `v1.1.12`, one RTX 5070 Ti user (driver 621.47) kept extra pipelines resident, selected **Unlimited**, and also moved a legacy driver cache file. The next two menu waits took 1 min 45 s and 1 min 6 s as the cache grew. Those timings include cache warming. [Setup and timings from issue #2512](https://github.com/larpcity/larp/issues/2512)
 
+After you move or copy the Larp folder, the driver's cache no longer fits it. larp notices that and gives the driver its pipelines again in the background: the menu shows the count, and you can play meanwhile, with some stutter until it is done. See `LARP_DRIVER_CACHE_FILL` in [Environment variables](environment-variables.md).
+
 ---
 
 ### 15. Why does `larp.exe` connect to the internet (an Akamai address) with frame generation on?

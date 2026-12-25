@@ -980,6 +980,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
 
     let mut overrides = vec![
         Override {
+            var: "LARP_DRIVER_CACHE_FILL",
+            value: "0".to_owned(),
+            why: "no background driver pipeline creation while recovering a crash",
+        },
+        Override {
             var: "LARP_BIND_SPARE_TRIM",
             value: "0".to_owned(),
             why: "keep the ordinary spare-pool retention policy",
@@ -1511,6 +1516,19 @@ mod tests {
         // Every safe override is still applied.
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&plan, "LARP_FRAME_GENERATION"), Some("off"));
+    }
+
+    #[test]
+    fn driver_cache_fill_is_disabled_only_in_safe_mode() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_DRIVER_CACHE_FILL"), None);
+        for strict in [false, true] {
+            let safe = plan(true, strict, &cache(), Given::default());
+            assert_eq!(value(&safe, "LARP_DRIVER_CACHE_FILL"), Some("0"));
+        }
+        let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
+        assert_eq!(value(&marker, "LARP_PIPELINE_CACHE_DIR"), None);
+        assert_eq!(value(&marker, "LARP_DRIVER_CACHE_FILL"), Some("0"));
     }
 
     #[test]

@@ -985,6 +985,23 @@ fn in_play_splits_creations_from_their_blob_and_compiled_in(disk: Disk) {
     assert_eq!(after_compiled.n, compiled.n);
 }
 
+/// The driver's time is given for a creation from a blob, and neither for one
+/// compiled without nor for one that came before.
+#[test]
+fn the_drivers_time_is_told_only_for_a_creation_from_a_blob() {
+    let scratch = Scratch::new();
+    let store = loose_disk(&scratch.0, A);
+    let driver = Driver::default();
+    let (_, compiled) = created_from_blob(|| driver.request(&store, BLOB_A, false));
+    assert_eq!(compiled, None);
+    let (_, loaded) = created_from_blob(|| driver.request(&store, BLOB_A, false));
+    assert!(loaded.is_some());
+    driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
+    // One created before and not asked about is not told of now.
+    driver.request(&store, BLOB_A, false);
+    assert_eq!(created_from_blob(|| ()), ((), None));
+}
+
 /// How long the writer may take to finish a store's entries before the
 /// test calls it hung. Only a guard against a hang: the writer is one
 /// thread below normal priority behind every test's entries, which a

@@ -1675,6 +1675,7 @@ mod known;
 mod make;
 mod manifest;
 pub(crate) use manifest::PIPELINE_SOURCES;
+mod refill;
 
 /// Whether a start with the variable `name` changed keeps the warm manifest
 /// of the starts before it: true for a variable that reaches no title
@@ -1753,10 +1754,12 @@ pub(crate) fn prepare_host() {
     blobs::prepare_host();
 }
 
-/// At the end of a run: the pipelines' blobs still queued are written
+/// At the end of a run: no more pipelines are created for the driver's cache
+/// (`refill::end`), the pipelines' blobs still queued are written
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    refill::end();
     crate::shader_cache::end();
     blobs::end();
     blobs::save_created();

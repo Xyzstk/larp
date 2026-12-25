@@ -66,7 +66,7 @@ When the Larp folder in use has no cache to speak of, the launcher looks for an 
 | `created-pipelines.bin` and `created-shaders.bin`, unless the game has begun its own | `images`, `dstorage` (no shaders; the game fills them again) |
 | `drawn-pipelines.txt`, `dispatched-pipelines.txt`, `quad-pipelines.txt`, `static-samplers.txt` | the card drivers' own caches, everything else |
 
-Every part that is copied is stored under a key of what it was made from, so an entry that does not fit the new version is not used and only takes space. The first start still compiles what the new version changed. Saves, settings and logs are not copied; for saves see **Bring in existing saves** below, and `update-from-old-folder.cmd` in the Windows package brings all of it at once.
+Every part that is copied is stored under a key of what it was made from, so an entry that does not fit the new version is not used and only takes space. The first start still compiles what the new version changed. The card driver's own cache does not fit the new folder: larp gives the driver the copied pipelines again in the background (`LARP_DRIVER_CACHE_FILL` in [Environment variables](environment-variables.md)). Saves, settings and logs are not copied; for saves see **Bring in existing saves** below, and `update-from-old-folder.cmd` in the Windows package brings all of it at once.
 
 The release list is cached; the launcher asks the server only whether anything changed.
 

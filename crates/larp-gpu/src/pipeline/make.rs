@@ -68,6 +68,10 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// It was passed over in this run because its blob is on disk
+    /// ([`Pending::make_with`]): the driver was not asked for it
+    /// (`super::refill`).
+    passed: AtomicBool,
     /// Owns a world-load retention place. Set and cleared under QUEUE.
     world: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
@@ -142,6 +146,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            passed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -181,6 +186,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            passed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -274,6 +280,52 @@ impl Pending {
         self.make_with(host);
     }
 
+    /// Adds what its translations follow from, beside its key, for the record of what the
+    /// driver was given (`super::refill`).
+    pub(super) fn refill_hash(&self, hash: &mut blake3::Hasher) {
+        let graphics = self.base.as_ref().map_or(self.graphics.as_deref(), |base| base.graphics.as_deref());
+        hash.update(&super::manifest::entry_scope(&self.shaders, graphics.is_some_and(|g| g.uses_rect_gs())));
+    }
+
+    /// Creates a pipeline for the driver's cache without publishing it to the title.
+    pub(super) fn create_for_driver(&self, index: usize) -> DriverCreation {
+        if crate::host::device_removed() {
+            return DriverCreation::Failed;
+        }
+        let prior = || match self.made.get() {
+            Some(Some(_)) => Some(DriverCreation::AlreadyCreated),
+            Some(None) => Some(DriverCreation::Failed),
+            None if self.asked.load(Ordering::Relaxed) != u64::MAX => Some(DriverCreation::Asked),
+            None => None,
+        };
+        if let Some(result) = prior() {
+            return result;
+        }
+        let now = refill_now();
+        if !matches!(super::refill::worker_admission(index, &now), super::refill::WorkerAdmission::Run) {
+            return DriverCreation::Retry;
+        }
+        let Some(_permit) = refill_permit_in(&QUEUE, &AVAILABLE, super::blobs::writer_pace(),
+            crate::commit_pressure::current(), || WAITING.load(Ordering::Relaxed) > 0 || IN_WAIT.load(Ordering::Relaxed) > 0) else {
+            return DriverCreation::Retry;
+        };
+        if let Some(result) = prior() {
+            return result;
+        }
+        let graphics = self.base.as_ref().map_or(self.graphics.as_deref(), |base| base.graphics.as_deref());
+        let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            forget_described();
+            super::blobs::created_from_blob(|| HostPipeline::new(&self.shaders, graphics, self.base.is_some()))
+        }));
+        let Ok((made, driver)) = created else {
+            tracing::error!(pipeline = %self.key, "pipeline: creating it for the driver's cache panicked");
+            return DriverCreation::Failed;
+        };
+        let success = made.is_some();
+        let_go(made);
+        if success && !crate::host::device_removed() { DriverCreation::VerifiedSuccess(driver) } else { DriverCreation::Failed }
+    }
+
     fn make_with(&self, host: impl Fn() -> Option<HostPipeline> + Copy) {
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
@@ -318,7 +370,12 @@ impl Pending {
         };
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
-        let warming = self.needs_blob_only(keep_resident);
+        // One the driver may no longer have is created although its blob is on
+        // disk, and released like any other nothing has asked for.
+        let warming = self.needs_blob_only(keep_resident)
+            && !super::refill::creates(|| {
+                !compute && keep_drawn_pipelines_enabled() && drawn_before(&self.key)
+            });
         // Counted in play when a title thread waited for it ([`waiting_for`]).
         let waited = || self.waited.load(Ordering::Relaxed);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -378,6 +435,7 @@ impl Pending {
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
         if passed_over {
             super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            self.passed.store(true, Ordering::Relaxed);
         }
         if skipped {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -394,14 +452,7 @@ impl Pending {
             self.publish(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            // On an Intel card under Windows the pipeline nobody took goes once the
-            // submissions running now have finished (the fork cnf-larp-arc-b580's
-            // `ed0a635e`, #2246). Otherwise the worker releases it here.
-            if crate::host::is_intel() {
-                crate::host::retire(made);
-            } else {
-                crate::host::release_warm_pipeline(made);
-            }
+            let_go(made);
         }
         {
             let (lock, done) = &self.done;
@@ -528,6 +579,33 @@ impl Pending {
             })
             .collect();
         named.join(", ")
+    }
+}
+
+/// Outcome of an independent driver-cache creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DriverCreation {
+    /// Nothing was begun: the title comes first, or no permit is free.
+    Retry,
+    /// A draw has asked for it: it is left to that draw.
+    Asked,
+    /// The title has a published live object.
+    AlreadyCreated,
+    /// A host pipeline was created; only blob-based creations carry a duration.
+    VerifiedSuccess(Option<Duration>),
+    /// No pipeline was created.
+    Failed,
+}
+
+/// Releases a host pipeline nothing has asked for, on the calling thread.
+fn let_go(made: Option<HostPipeline>) {
+    // On an Intel card under Windows the pipeline nobody took goes once the
+    // submissions running now have finished (the fork cnf-larp-arc-b580's
+    // `ed0a635e`, #2246). Otherwise it is released here.
+    if crate::host::is_intel() {
+        crate::host::retire(made);
+    } else {
+        crate::host::release_warm_pipeline(made);
     }
 }
 
@@ -2685,6 +2763,18 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
+/// The pipelines passed over so far because their blobs are on disk
+/// ([`Pending::passed`]), with their keys, in no order.
+pub(super) fn passed_over() -> Vec<(super::refill::Key, Arc<Pending>)> {
+    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    shared
+        .iter()
+        .flat_map(HashMap::values)
+        .filter(|p| p.passed.load(Ordering::Relaxed))
+        .filter_map(|p| Some((super::manifest::hex16(&p.key)?, p.clone())))
+        .collect()
+}
+
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>, world_load: bool) {
@@ -3050,6 +3140,7 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
+        super::refill::load(preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()));
         let with_variant = super::created::quads();
         // Drawn keys among the listed ones, only when that retention is on
         // (otherwise its list is never read).
@@ -3235,6 +3326,23 @@ static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
+
+/// What `super::refill` goes by between two pipelines.
+pub(super) fn refill_now() -> super::refill::Now {
+    use super::refill::{Now, Stage, short_of_ram};
+    Now {
+        stage: Stage::of(
+            PHASES_HOOKED.load(Ordering::Acquire),
+            IN_PHASES_CREATE.load(Ordering::Relaxed),
+            PHASES_DONE.load(Ordering::Relaxed),
+        ),
+        workers: STEADY_WORKERS.load(Ordering::Relaxed),
+        title_waits: WAITING.load(Ordering::Relaxed) > 0 || IN_WAIT.load(Ordering::Relaxed) > 0,
+        short_of_memory: DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+            || crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal
+            || short_of_ram(crate::host::available_physical_ram()),
+    }
+}
 
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
@@ -3628,6 +3736,7 @@ fn progress() {
                     // The warmup's translations' code is read again only by a
                     // pipeline made later, which translates it again.
                     super::evict_dxil();
+                    super::refill::start();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     // A long batch after the menu (the world's load) gets its
@@ -3648,7 +3757,16 @@ fn progress() {
                     batch_from = finished;
                     batch_shaders_from = FINISHED_SHADERS.load(Ordering::Relaxed);
                     previous = totals;
-                    if shown.take().is_some() {
+                    // Nothing waits for those created for the driver, but at
+                    // the menu the player can choose to.
+                    if let Some((made, of)) = super::refill::shown() {
+                        let counts = CacheCounts { loaded: made, ..CacheCounts::default() };
+                        let filled = progress_filled(made, of, 0, 0, 0, true);
+                        if of >= SHOWN_FROM && shown != Some((made, of, counts, filled)) {
+                            shown = Some((made, of, counts, filled));
+                            crate::overlay::show_at_top(progress_panel(made, of, counts, filled));
+                        }
+                    } else if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
                     continue;
@@ -4178,6 +4296,18 @@ impl PermitState {
         }
     }
 
+    /// A cache fill owns a background permit but is not a title queue worker.
+    fn take_refill(&mut self) {
+        self.active += 1;
+        self.background += 1;
+    }
+
+    /// The cache fill's RAII holder gives the permit back exactly once.
+    fn give_back_refill(&mut self) {
+        self.active = self.active.saturating_sub(1);
+        self.background = self.background.saturating_sub(1);
+    }
+
     /// A title thread takes a permit, which [`PermitState::admits_inline`] allowed.
     fn take_inline(&mut self) {
         self.active += 1;
@@ -4208,6 +4338,8 @@ enum Holder {
     Worker(usize),
     /// A title thread making the pipeline it waits for ([`claim`]).
     TitleThread,
+    /// A separate driver-cache fill thread.
+    Refill,
 }
 
 /// A compile permit, given back when dropped (on unwinding too) under the
@@ -4228,12 +4360,34 @@ impl Drop for CompilePermit<'_> {
                 // With [`lost`] and the next pop: whichever comes first.
                 Holder::Worker(worker) => queue.done(worker),
                 Holder::TitleThread => queue.permits.give_back_inline(),
+                Holder::Refill => queue.permits.give_back_refill(),
             }
         }
         // Only workers wait on AVAILABLE while the pool runs. If none started,
         // fallback_permit forwards the wake when another caller already claimed p.
         self.available.notify_one();
     }
+}
+
+/// Gives cache fill only spare background capacity, without a queue entry.
+/// Existing pending title work wins. The lock is dropped before compilation.
+fn refill_permit_in<'a>(
+    queue: &'a Mutex<Queue>,
+    available: &'a Condvar,
+    pace: super::blobs::WriterPace,
+    pressure: crate::commit_pressure::CommitPressure,
+    title_waits: impl FnOnce() -> bool,
+) -> Option<CompilePermit<'a>> {
+    let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if title_waits() || held.requested.iter().any(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+        || held.has_background()
+        || !held.permits.admits(Lane::Background, pace, pressure)
+    {
+        return None;
+    }
+    held.permits.take_refill();
+    drop(held);
+    Some(CompilePermit { queue, available, holder: Holder::Refill })
 }
 
 /// What a title thread's [`claim`] found.
@@ -4934,7 +5088,7 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 /// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
 /// under Wine, the default elsewhere. Reserved, not committed: it costs
 /// address space, not memory.
-fn worker_stack() -> Option<usize> {
+pub(super) fn worker_stack() -> Option<usize> {
     let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
@@ -4957,6 +5111,9 @@ fn finish_worker_startup_in(queue: &Mutex<Queue>, available: &Condvar, planned: 
     available.notify_all();
 }
 
+/// The workers there are outside the warm-up ([`worker_count`]), once started.
+static STEADY_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -4964,6 +5121,7 @@ fn workers() -> bool {
         let mut started = 0usize;
         guard_start();
         let (steady, while_held) = worker_count();
+        STEADY_WORKERS.store(steady, Ordering::Relaxed);
         // As many compiles at once as workers while the title is held, the
         // most the PC's memory lets run ([`hold_workers_for`]), workers and
         // title threads together; set before any worker pops.
@@ -5079,7 +5237,7 @@ fn worker_id(i: usize) -> u32 {
 
 /// Sets the calling worker's own priority: normal, or below normal.
 /// Whether it was set.
-fn set_own_thread_priority(normal: bool) -> bool {
+pub(super) fn set_own_thread_priority(normal: bool) -> bool {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
     };
@@ -5861,7 +6019,7 @@ fn is_bad_key(key: &str) -> bool {
 /// asked for (`LARP_COMPILER_GUARD=1`), unset as
 /// [`larp_shader::emit::WINDOWS_AMD_DEFAULTS`] says. The crashes are
 /// AMD's Windows driver's (`amdxc64.dll`), with whose other defaults it goes.
-fn guard_on() -> bool {
+pub(super) fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     // The handler tells the driver's faults by the faulting instruction's
     // address, which it reads on x86_64 only.
@@ -8237,6 +8395,38 @@ mod tests {
             worker1.join().unwrap();
         });
         assert!(taken.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn refill_permits_share_the_cap_without_a_worker_slot_or_title_queue_entry() {
+        use super::super::blobs::WriterPace;
+        use crate::commit_pressure::CommitPressure::Normal;
+        let (queue, available) = (limited(2), Condvar::new());
+        let acquire = || refill_permit_in(&queue, &available, WriterPace::Open, Normal, || false);
+        let refill = acquire().expect("idle pool has background room");
+        assert_eq!(taken(&queue), (1, 1, 0));
+        assert!(queue.try_lock().is_ok(), "driver call must happen outside the queue lock");
+        assert!(acquire().is_none());
+        let urgent = pending("pixel", "urgent during refill");
+        queue.lock().unwrap().push(&urgent, REQUESTED);
+        assert!(acquire().is_none());
+        assert_eq!(popped(&queue, 0).as_deref(), Some("urgent during refill"));
+        assert_eq!(taken(&queue), (2, 1, 0));
+        drop(refill);
+        assert_eq!(taken(&queue), (1, 0, 0));
+        queue.lock().unwrap().done(0);
+        assert_eq!(taken(&queue), (0, 0, 0));
+        assert!(refill_permit_in(&queue, &available, WriterPace::Open, Normal, || true).is_none());
+        let background = pending("compute", "ordinary background");
+        queue.lock().unwrap().push(&background, QUEUED);
+        assert!(acquire().is_none(), "ordinary queue takes precedence");
+        assert_eq!(popped(&queue, 0).as_deref(), Some("ordinary background"));
+        queue.lock().unwrap().done(0);
+        assert!(std::panic::catch_unwind(|| {
+            let _permit = acquire().expect("permit after the ordinary queue drains");
+            panic!("test unwind");
+        }).is_err());
+        assert_eq!(taken(&queue), (0, 0, 0));
     }
 
     #[test]
@@ -10697,6 +10887,23 @@ mod tests {
         let p = pending("pixel", "refused then made");
         p.asked.store(1, Ordering::Relaxed);
         assert_eq!(warm_or_make(true, || panic!("undescribed"), || p.release_if_unasked(false), || Some(1)), Some(Some(1)));
+    }
+
+    /// `super::refill` gets those passed over, by their keys, and no others.
+    #[test]
+    fn the_pipelines_passed_over_are_listed_by_key() {
+        let new = |name: &str| {
+            let one = pending("pixel", name);
+            shared(Pending::new(one.shaders.clone(), None))
+        };
+        let [passed, made] = [new("listed as passed over"), new("not passed over")];
+        passed.passed.store(true, Ordering::Relaxed);
+        let list = passed_over();
+        let listed = |p: &Arc<Pending>| list.iter().any(|(_, one)| Arc::ptr_eq(one, p));
+        assert!(listed(&passed));
+        assert!(!listed(&made));
+        let (key, _) = list.iter().find(|(_, one)| Arc::ptr_eq(one, &passed)).unwrap();
+        assert_eq!(super::super::manifest::hex16(passed.key()), Some(*key));
     }
 
     /// One kept resident (the world's load, `LARP_KEEP_WORLD_LOAD`, or any

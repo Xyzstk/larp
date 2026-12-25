@@ -859,8 +859,16 @@ pub(crate) fn in_play<R>(waited: impl FnOnce() -> bool, f: impl FnOnce() -> R) -
     made
 }
 
-/// Notes a creation for [`in_play`]: with its blob or compiled without one,
-/// and the time in the driver's creation call.
+/// What `f`, which makes one pipeline, returned, and how long the driver took
+/// over its creation if that was from a blob (`super::refill`).
+pub(super) fn created_from_blob<R>(f: impl FnOnce() -> R) -> (R, Option<Duration>) {
+    LAST_CREATED.set(None);
+    let made = f();
+    (made, LAST_CREATED.take().and_then(|(from_blob, driver)| from_blob.then_some(driver)))
+}
+
+/// Notes a creation for [`in_play`] and [`created_from_blob`]: with its blob or
+/// compiled without one, and the time in the driver's creation call.
 fn note_created(from_blob: bool, driver: Duration) {
     LAST_CREATED.set(Some((from_blob, driver)));
 }

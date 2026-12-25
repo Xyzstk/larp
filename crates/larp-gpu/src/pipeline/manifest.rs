@@ -259,6 +259,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RELEASE_SHADER_CODE",
     "LARP_TITLE_COMPILE_LIMIT",
     "LARP_WORKER_STACK_MB",
+    // Whether pipelines are created from blobs that are there already.
+    "LARP_DRIVER_CACHE_FILL",
     // Host worker count/affinity only. No shader or PSO description changes.
     "LARP_THIN_THREADS",
     "LARP_THIN_CAP_16T",
@@ -1311,6 +1313,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/make.rs", include_str!("make.rs")),
     ("pipeline/make/history_policy.rs", include_str!("make/history_policy.rs")),
     ("pipeline/manifest.rs", include_str!("manifest.rs")),
+    ("pipeline/refill.rs", include_str!("refill.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
     ("pipeline/samplers/list.rs", include_str!("samplers/list.rs")),
     ("primitive.rs", include_str!("../primitive.rs")),
@@ -1436,6 +1439,13 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         env: blob_env(std::env::vars_os()),
     };
     parts.identity()
+}
+
+/// Complete pipeline-description identity for the driver cache refill record.
+/// It has no dependency on the catalog's growing entry list. The already
+/// loaded manifest owns this digest; when it is off, use the same calculation.
+pub(super) fn refill_identity(dir: &Path) -> [u8; IDENTITY] {
+    MANIFEST.get().map_or_else(|| identity_now(dir), |loaded| loaded.identity)
 }
 
 /// The effective translation settings shared with the shader cache.
@@ -2374,6 +2384,7 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_DIRTY_UPLOAD"));
         assert!(!affects_blobs(OsStr::new("LARP_DIRTY_UPLOAD")));
         assert!(!affects_blobs(OsStr::new("LARP_CLEAN_EXIT")));
+        assert!(!affects_blobs(OsStr::new("LARP_DRIVER_CACHE_FILL")));
         assert!(!affects_blobs(OsStr::new("LARP_ASYNC_SAVE_COMMITS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_AB"));
@@ -3207,6 +3218,22 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn refill_identity_distinguishes_nontranslation_pso_flags_without_a_candidate_list() {
+        let mut a = parts();
+        a.env.clear();
+        let mut b = a.clone();
+        let mut c = a.clone();
+        assert!(affects_blobs(OsStr::new("LARP_MESH_CONSERVATIVE")));
+        b.env = blob_env([(OsString::from("LARP_MESH_CONSERVATIVE"), OsString::from("0"))].into_iter());
+        c.env = blob_env([(OsString::from("LARP_MESH_CONSERVATIVE"), OsString::from("1"))].into_iter());
+        assert_ne!(b.identity(), c.identity());
+        assert_ne!(a.identity(), b.identity());
+        let mut runtime = a.clone();
+        runtime.env = blob_env([(OsString::from("LARP_DRIVER_CACHE_FILL"), OsString::from("0"))].into_iter());
+        assert_eq!(a.identity(), runtime.identity());
     }
 
     #[test]
