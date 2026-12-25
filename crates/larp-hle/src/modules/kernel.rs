@@ -537,14 +537,41 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     Some(std::ptr::null_mut())
 }
 
+const MAX_REFUSED_DLL_PATHS: usize = 64;
+const MAX_LOGGED_PRIORITY_PAIRS: usize = 32;
+
+/// Remembers a refused guest path without allowing guest-controlled growth.
+fn remember_refused_path(seen: &mut Vec<String>, file: &str) -> bool {
+    if seen.len() >= MAX_REFUSED_DLL_PATHS
+        || seen
+            .iter()
+            .any(|refused| refused.eq_ignore_ascii_case(file))
+    {
+        return false;
+    }
+    seen.push(file.to_ascii_lowercase());
+    true
+}
+
+/// Bounds the set used to suppress duplicate thread-priority log entries.
+fn remember_priority_pair(seen: &mut Vec<(i32, i32)>, asked: i32, given: i32) -> bool {
+    let pair = (asked, given);
+    if seen.len() >= MAX_LOGGED_PRIORITY_PAIRS || seen.contains(&pair) {
+        return false;
+    }
+    seen.push(pair);
+    true
+}
+
 /// Logs a DLL name the title is refused, once.
 fn refuse(file: &str) {
     static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let file = file.to_ascii_lowercase();
-    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-    if !refused.contains(&file) {
+    let should_warn = {
+        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        remember_refused_path(&mut refused, file)
+    };
+    if should_warn {
         tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
-        refused.push(file);
     }
 }
 
@@ -764,18 +791,18 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     let raised = raised_title_priority(priority, title_priority_min());
     let given = clamped_title_priority(raised, title_priority_max());
     static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
-    {
+    let should_log = {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.contains(&(priority, given)) {
-            seen.push((priority, given));
-            tracing::info!(
-                asked = priority,
-                given,
-                max = ?title_priority_max(),
-                min = ?title_priority_min(),
-                "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX, LARP_TITLE_PRIORITY_MIN)"
-            );
-        }
+        remember_priority_pair(&mut seen, priority, given)
+    };
+    if should_log {
+        tracing::info!(
+            asked = priority,
+            given,
+            max = ?title_priority_max(),
+            min = ?title_priority_min(),
+            "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX, LARP_TITLE_PRIORITY_MIN)"
+        );
     }
     host::set_thread_priority(thread, given)
 }
@@ -1153,6 +1180,37 @@ mod tests {
         assert_eq!(n, 3);
         assert_eq!(&big[..4], b"abc\0");
         assert_eq!(unsafe { GetLastError() }, ERROR_SUCCESS);
+    }
+
+    #[test]
+    fn refused_path_tracking_is_case_insensitive_and_bounded() {
+        let mut seen = Vec::new();
+        assert!(remember_refused_path(&mut seen, r"C:\Temp\Foo.dll"));
+        assert!(!remember_refused_path(&mut seen, r"c:\temp\foo.DLL"));
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0], r"c:\temp\foo.dll");
+
+        for index in 0..MAX_REFUSED_DLL_PATHS {
+            let path = format!(r"C:\Temp\refused-{index}.dll");
+            remember_refused_path(&mut seen, &path);
+        }
+        assert_eq!(seen.len(), MAX_REFUSED_DLL_PATHS);
+        assert!(!remember_refused_path(&mut seen, r"C:\Temp\overflow.dll"));
+        assert_eq!(seen.len(), MAX_REFUSED_DLL_PATHS);
+    }
+
+    #[test]
+    fn priority_log_tracking_is_deduplicated_and_bounded() {
+        let mut seen = Vec::new();
+        assert!(remember_priority_pair(&mut seen, 2, 1));
+        assert!(!remember_priority_pair(&mut seen, 2, 1));
+
+        for priority in 0..MAX_LOGGED_PRIORITY_PAIRS as i32 {
+            remember_priority_pair(&mut seen, priority, -priority);
+        }
+        assert_eq!(seen.len(), MAX_LOGGED_PRIORITY_PAIRS);
+        assert!(!remember_priority_pair(&mut seen, i32::MIN, i32::MAX));
+        assert_eq!(seen.len(), MAX_LOGGED_PRIORITY_PAIRS);
     }
 
     #[test]
