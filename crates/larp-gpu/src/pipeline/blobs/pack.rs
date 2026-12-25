@@ -501,18 +501,29 @@ struct RecoveredSegment {
 
 /// Tries the process-owned lock for a pack or its separate repair directory.
 pub(super) fn acquire_pack_lock(dir: &Path) -> Option<File> {
-    std::fs::create_dir_all(dir).ok()?;
+    try_pack_lock(dir).ok().flatten()
+}
+
+/// [`acquire_pack_lock`], but tells a lock that someone holds (`None`) from one
+/// that could not be opened at all.
+pub(super) fn try_pack_lock(dir: &Path) -> io::Result<Option<File>> {
+    std::fs::create_dir_all(dir)?;
     let lock_path = dir.join("pack.lock");
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        OpenOptions::new()
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        match OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .share_mode(0)
             .open(&lock_path)
-            .ok()
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
     #[cfg(not(windows))]
     {
@@ -520,9 +531,12 @@ pub(super) fn acquire_pack_lock(dir: &Path) -> Option<File> {
             .create(true)
             .read(true)
             .write(true)
-            .open(&lock_path)
-            .ok()?;
-        file.try_lock().ok().map(|()| file)
+            .open(&lock_path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
     }
 }
 

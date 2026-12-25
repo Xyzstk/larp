@@ -261,9 +261,10 @@ fn write_with_budget(
     ensure_repair_directory(&dir, || {})?;
     // Existing process-owned lock mechanism, in the separate repair directory.
     // No pack mutex/lock is taken here and no title/driver call is inside it.
-    let _ = file_meta(&dir.join(LOCK))?;
+    // The look at the lock file belongs to the turn: it opens that file too.
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(_lock) = super::pack::acquire_pack_lock(&dir) else {
+    let _ = file_meta(&dir.join(LOCK))?;
+    let Some(_lock) = super::pack::try_pack_lock(&dir)? else {
         return Ok(Written::Busy);
     };
     let target = dir.join(name(key));

@@ -240,6 +240,17 @@ fn concurrent_duplicate_repairs_publish_at_most_one_file_and_never_partial_bytes
     assert_eq!(files, 1);
 }
 
+/// A lock that cannot be opened is an error with its reason, not `Busy`.
+#[test]
+fn a_lock_that_cannot_be_opened_is_not_reported_as_busy() {
+    let dir = Scratch::new();
+    let root = directory(&dir.0);
+    fs::create_dir_all(root.join(LOCK)).unwrap();
+    assert!(super::super::pack::try_pack_lock(&root).is_err());
+    assert!(super::super::pack::acquire_pack_lock(&root).is_none());
+    assert!(write(&dir.0, &KEY, &OLD, GOOD).is_err());
+}
+
 /// The two writer threads of one process take turns: a repair for another key
 /// is not lost because its neighbour holds the directory's lock.
 #[test]
