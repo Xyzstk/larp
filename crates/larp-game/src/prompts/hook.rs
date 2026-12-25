@@ -23,7 +23,7 @@ use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
 use super::{
-    Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, TRIGGER_LOOK_PROBE, GYM_SPACE_LOOK_PROBE, Refusal, Style,
+    Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, TRIGGER_LOOK_PROBE, GYM_SPACE_LOOK_PROBE, VEHICLE_REV_KEY_PROBE, VEHICLE_REV_LOOK_PROBE, Refusal, Style,
     font::Fonts, icon_class, icon_number, with_alternates,
 };
 
@@ -429,8 +429,19 @@ extern "system" fn resolve_input(this: *mut c_void, token: *const c_char, length
     let radar = super::actions::radar_location_original_icons(original_ids);
     let vehicle_registration = super::actions::vehicle_registration_icons(original_ids);
     let meditation = super::actions::meditation_original_icons(original_ids);
-    let ids = if let Some(ids) = meditation.or(vehicle_registration).or(radar).or(resolved) { ids } else {
-            if let Some(ids) = super::actions::minigame_trigger_original_icons(original_ids) {
+    // SAFETY: the UI caller supplies `length` readable token bytes.
+    let arcade_explicit = !token.is_null() && length <= TEXT_BUFFER_BYTES
+        && matches!(unsafe { std::slice::from_raw_parts(token.cast::<u8>(), length) }, b"INPUT_MINIGAME_ARCADE_SURVIVOR_SPRINT" | b"INPUT_MINIGAME_ARCADE_TWINSHOOTER_POWER" | b"INPUT_MINIGAME_ARCADE_TWINSHOOTER_RELOAD");
+    // SAFETY: the UI caller supplies `length` readable token bytes.
+    let twin_look = super::actions::video_game_twin_active() && !token.is_null() && length == b"INPUTGROUP_LOOK".len()
+        && unsafe { std::slice::from_raw_parts(token.cast::<u8>(), length) } == b"INPUTGROUP_LOOK";
+    let video_game = if !arcade_explicit && !twin_look {
+        super::actions::video_game_original_icons(original_ids)
+    } else { None };
+    let ids = if let Some(ids) = video_game.or(meditation).or(vehicle_registration).or(radar).or(resolved) { ids } else {
+            if let Some(ids) = super::actions::puzzle_stick_original_icons(original_ids) {
+                ids
+            } else if let Some(ids) = super::actions::minigame_trigger_original_icons(original_ids) {
                 ids
             } else if let Some(ids) = super::actions::grapple_counter_original_icons(original_ids) {
                 ids
@@ -899,16 +910,42 @@ fn trigger_look_index(style: Option<Style>, minigame: bool) -> usize {
 }
 
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
+    if pick() == Some(Style::KeyCaps) && super::actions::binocular_mouse_active()
+        && matches!(name, b"platform_xbsx.input_icons.Main_Button_25" | b"platform_xbsx.input_icons.Main_Button_26"
+            | b"platform_live.input_icons.Main_Button_25" | b"platform_live.input_icons.Main_Button_26")
+    { return Some(b"platform_live.input_icons.Main_Button_10015"); }
+    if name == TRIGGER_LOOK_PROBE || name == VEHICLE_REV_LOOK_PROBE {
+        super::actions::vehicle_rev_frame();
+    }
+    if name == VEHICLE_REV_LOOK_PROBE {
+        return Some(LOOK_MARKERS[trigger_look_index(pick(), super::actions::vehicle_rev_active())]);
+    }
+    if pick() == Some(Style::KeyCaps) && super::actions::vehicle_rev_active()
+        && matches!(name, b"platform_xbsx.input_icons.Main_Button_37" | b"platform_live.input_icons.Main_Button_37")
+    {
+        return Some(b"platform_live.input_icons.Main_Button_10017");
+    }
     if name == GYM_SPACE_LOOK_PROBE {
         return Some(LOOK_MARKERS[trigger_look_index(pick(), super::actions::gym_space_active())]);
     }
     if name == TRIGGER_LOOK_PROBE {
+        if pick() == Some(Style::KeyCaps) && super::actions::vehicle_rev_active() {
+            return Some(super::REV_MARKER);
+        }
         return Some(LOOK_MARKERS[trigger_look_index(pick(), super::actions::minigame_trigger_active())]);
     }
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
     }
     name.strip_prefix(ICON_CLASS)?;
+    if super::actions::meditation_active() {
+        let index = match icon_number(name) { Some(35) => Some(0), Some(37) => Some(1), Some(16) => Some(2), Some(25) => Some(3), Some(17) => Some(4), Some(26) => Some(5), _ => None };
+        if let Some(index) = index {
+            static MEDITATION_NAMES: OnceLock<[Box<[u8]>; 6]> = OnceLock::new();
+            let names = MEDITATION_NAMES.get_or_init(|| [10009, 10010, 10011, 10016, 10013, 10015].map(|number| icon_class(LIVE_PLATFORM, number).into_boxed_slice()));
+            return Some(&names[index]);
+        }
+    }
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
     let exported = EXPORTED.iter().fold(0, |all, look| all | look.load(Ordering::Relaxed));
     if exported & (1 << number) == 0 { return None; }
@@ -925,6 +962,9 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
 
 /// `ApplicationDomain.getDefinition` as it was.
 static CLASS_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+
+/// The copy of the title's own right trigger, which every live trigger icon has.
+const TITLES_TRIGGER: &[u8] = b"platform_xbox.input_icons.Main_Button_37";
 
 type ClassLookup = unsafe extern "system" fn(usize, usize, *mut u32, *const u8, u32);
 
@@ -960,6 +1000,36 @@ unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, 
     let asked = (!out.is_null() && !name.is_null() && len > 0 && len <= 256)
         // SAFETY: the caller's string data, `len` bytes long, alive for the call.
         .then(|| unsafe { std::slice::from_raw_parts(name, len as usize) });
+    if pick() == Some(Style::KeyCaps) && super::actions::video_game_move_active() {
+        let replacement: Option<&[u8]> = match asked {
+            Some(b"platform_xbsx.input_icons.Main_Button_16" | b"platform_xbsx.input_icons.Main_Button_17" | b"platform_xbsx.input_icons.Main_Button_20" | b"platform_xbsx.input_icons.Main_Button_58" | b"larp_live.input_icons.Main_Button_16" | b"larp_live.input_icons.Main_Button_17" | b"larp_live.input_icons.Main_Button_20" | b"larp_live.input_icons.Main_Button_58") => Some(b"platform_xbsx.input_icons.Main_Button_9216"),
+            Some(b"platform_xbsx.input_icons.Main_Button_25" | b"platform_xbsx.input_icons.Main_Button_26" | b"larp_live.input_icons.Main_Button_25" | b"larp_live.input_icons.Main_Button_26") if super::actions::video_game_drag_active() => Some(b"platform_xbsx.input_icons.Main_Button_5120"),
+            Some(b"platform_xbsx.input_icons.Main_Button_25" | b"platform_xbsx.input_icons.Main_Button_26" | b"larp_live.input_icons.Main_Button_25" | b"larp_live.input_icons.Main_Button_26") if super::actions::video_game_mouse_active() => Some(b"platform_xbsx.input_icons.Main_Button_9220"),
+            _ => None,
+        };
+        if let Some(icon) = replacement {
+            // SAFETY: the original lookup accepts this static class name and the caller's output.
+            unsafe { original(vm, domain, out, icon.as_ptr(), icon.len() as u32) };
+            // SAFETY: the lookup just wrote the output value.
+            if unsafe { holds_object(out) } { return; }
+        }
+    }
+    let puzzle_mode = super::actions::puzzle_stick_mode();
+    if pick() == Some(Style::KeyCaps) && puzzle_mode != 0
+        && let Some(bytes) = asked
+        && let Some(suffix) = bytes.strip_prefix(b"platform_xbsx.input_icons.Main_Button_")
+            .or_else(|| bytes.strip_prefix(b"platform_live.input_icons.Main_Button_"))
+            .or_else(|| bytes.strip_prefix(b"larp_live.input_icons.Main_Button_"))
+        && let Ok(id) = std::str::from_utf8(suffix).ok().and_then(|s| s.parse::<u32>().ok()).ok_or(())
+        && (((puzzle_mode & 1 != 0) && matches!(id, 13..=20 | 58 | 10004..=10007 | 10011 | 10013))
+            || ((puzzle_mode & 2 != 0) && matches!(id, 21..=29 | 59 | 10012 | 10014)))
+    {
+        let mouse = b"platform_xbsx.input_icons.Main_Button_9220";
+        // SAFETY: the original lookup accepts this static class name and the caller's output.
+        unsafe { original(vm, domain, out, mouse.as_ptr(), mouse.len() as u32) };
+        // SAFETY: the lookup just wrote the output value.
+        if unsafe { holds_object(out) } { return; }
+    }
     if pick() == Some(Style::KeyCaps) && super::actions::timed_mouse_active()
         && matches!(asked, Some(b"platform_xbsx.input_icons.Main_Button_31" | b"larp_live.input_icons.Main_Button_31"))
     {
@@ -968,6 +1038,15 @@ unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, 
         unsafe { original(vm, domain, out, mouse.as_ptr(), mouse.len() as u32) };
         // SAFETY: the lookup just wrote the output value.
         if unsafe { holds_object(out) } { return; }
+    }
+    if asked == Some(VEHICLE_REV_KEY_PROBE) {
+        // The title's own trigger where the movie has no picture of the key.
+        for icon in super::actions::vehicle_rev_key().into_iter().chain([TITLES_TRIGGER]) {
+            // SAFETY: the title's arguments, with a name of ours that lives as long as the process.
+            unsafe { original(vm, domain, out, icon.as_ptr(), icon.len() as u32) };
+            // SAFETY: the lookup has just written the output value.
+            if unsafe { holds_object(out) } { return; }
+        }
     }
     if let Some(alternate) = asked.and_then(redirected) {
         // SAFETY: the title's arguments, with a name of ours that lives as
@@ -991,7 +1070,7 @@ mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::super::playstation::tests::title_like;
-    use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Style, icon_class};
+    use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Style, VEHICLE_REV_KEY_PROBE, alternate_platform, icon_class};
     use super::{
         CLASS_LOOKUP, EXPORTED, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, class_lookup, holds_object,
         redirected,
@@ -1424,6 +1503,13 @@ mod tests {
             }
             assert_eq!(object(&out), expected, "answer {answer}");
         }
+        // Without a picture of the key that accelerates, its icon is the title's own trigger.
+        ASKED.lock().unwrap().clear();
+        let mut out = [0u32; 8];
+        // SAFETY: a value buffer of eight words and a name of its own length.
+        unsafe { class_lookup(0, 0, out.as_mut_ptr(), VEHICLE_REV_KEY_PROBE.as_ptr(), VEHICLE_REV_KEY_PROBE.len() as u32) };
+        assert_eq!(*ASKED.lock().unwrap(), [icon_class(alternate_platform(None), 37)]);
+        assert_eq!(object(&out), TITLES_CLASS);
     }
 
     #[test]

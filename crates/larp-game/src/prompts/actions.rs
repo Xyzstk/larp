@@ -34,6 +34,117 @@ impl Bindings {
 
 static BINDINGS: OnceLock<Bindings> = OnceLock::new();
 static DRAWN: OnceLock<HashSet<u32>> = OnceLock::new();
+static DRESS_KEY: AtomicBool = AtomicBool::new(false);
+
+/// Selects the R keycap for the contextual dress interaction.
+pub fn dress_key_prompt(active: bool) { DRESS_KEY.store(active, Ordering::Release); }
+
+static SHOWER_PROMPTS: AtomicBool = AtomicBool::new(false);
+
+/// Selects the W/ASD movement cluster and R exit prompts during the shower interaction.
+pub fn shower_prompts(active: bool) { SHOWER_PROMPTS.store(active, Ordering::Release); }
+
+static AI_SCAN_PROMPTS: AtomicBool = AtomicBool::new(false);
+
+/// Selects the T keycap for the back prompt in the AI scan phone app.
+pub fn ai_scan_prompts(active: bool) { AI_SCAN_PROMPTS.store(active, Ordering::Release); }
+
+static TALK_CHOICE: AtomicBool = AtomicBool::new(false);
+static DANCE_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Selects the contextual F dialogue choice and R minigame exit prompts.
+pub fn context_interaction_prompts(talk: bool, dance: bool) {
+    TALK_CHOICE.store(talk, Ordering::Release);
+    DANCE_STOP.store(dance, Ordering::Release);
+}
+
+static BINOCULAR_MOUSE: AtomicBool = AtomicBool::new(false);
+
+/// Selects the unpressed mouse icon in the binocular selection hint.
+pub fn binocular_mouse_prompt(active: bool) { BINOCULAR_MOUSE.store(active, Ordering::Release); }
+
+pub(super) fn binocular_mouse_active() -> bool {
+    BINOCULAR_MOUSE.load(Ordering::Acquire) && READY.load(Ordering::Acquire)
+        && BINDINGS.get().is_some_and(|bindings| (bindings.active)())
+}
+
+static FOOT_SHOP_HINTS: AtomicBool = AtomicBool::new(false);
+static AMMO_REFILL: AtomicBool = AtomicBool::new(false);
+static OUTFIT_SAVE: AtomicBool = AtomicBool::new(false);
+
+/// Selects shop style, ammunition refill and outfit-save hints.
+pub fn shop_extra_prompts(shop: bool, ammo: bool, outfit: bool) {
+    FOOT_SHOP_HINTS.store(shop, Ordering::Release);
+    AMMO_REFILL.store(ammo, Ordering::Release);
+    OUTFIT_SAVE.store(outfit, Ordering::Release);
+}
+
+static BUDDY_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static BUDDY_SPLIT_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Activates companion remapping once the split-up prompt is visible.
+pub fn buddy_menu_bindings(available: bool) -> bool {
+    BUDDY_AVAILABLE.store(available, Ordering::Release);
+    if !available { BUDDY_SPLIT_SHOWN.store(false, Ordering::Release); }
+    available && BUDDY_SPLIT_SHOWN.load(Ordering::Acquire)
+}
+
+static CONTEXTUAL_AD: AtomicBool = AtomicBool::new(false);
+
+/// Selects A/D for the contextual horizontal-only navigation hint.
+pub fn contextual_ad_prompt(active: bool) { CONTEXTUAL_AD.store(active, Ordering::Release); }
+
+static PAINT_DIALOG: AtomicBool = AtomicBool::new(false);
+static PAINT_TYPE: AtomicBool = AtomicBool::new(false);
+
+/// Selects R cancellation and the footer-only W/S paint-type hint.
+pub fn paint_shop_prompts(dialog: bool, paint_type: bool) {
+    PAINT_DIALOG.store(dialog, Ordering::Release);
+    PAINT_TYPE.store(paint_type, Ordering::Release);
+}
+
+static DESTINATION_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static DESTINATION_PROMPTS: AtomicU8 = AtomicU8::new(0);
+
+/// Enables destination input after the four menu prompts have been observed.
+pub fn destination_bindings_active(available: bool) -> bool {
+    DESTINATION_AVAILABLE.store(available, Ordering::Release);
+    if !available { DESTINATION_PROMPTS.store(0, Ordering::Release); }
+    available && DESTINATION_PROMPTS.load(Ordering::Acquire) == 15
+}
+
+static VEHICLE_SHOP: AtomicBool = AtomicBool::new(false);
+
+/// Selects Space purchase and R exit keycaps in the vehicle shop.
+pub fn vehicle_shop_controls(active: bool) { VEHICLE_SHOP.store(active, Ordering::Release); }
+
+static FRONTEND_MENU_SELECT: AtomicBool = AtomicBool::new(false);
+static FRONTEND_MENU_DELETE: AtomicBool = AtomicBool::new(false);
+
+/// Selects Space confirmation and R deletion keycaps for the sampled frontend menus.
+pub fn frontend_menu_controls(select: bool, delete: bool) {
+    FRONTEND_MENU_SELECT.store(select, Ordering::Release);
+    FRONTEND_MENU_DELETE.store(delete, Ordering::Release);
+}
+
+static GALLERY_ENTRY: AtomicBool = AtomicBool::new(false);
+static GALLERY_VIEW: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the gallery binding active only while its entry action is available.
+pub fn gallery_entry_active(available: bool) -> bool {
+    if !available { GALLERY_ENTRY.store(false, Ordering::Release); }
+    available && GALLERY_ENTRY.load(Ordering::Acquire)
+}
+
+/// Selects gallery navigation prompts independently of the phone home screen.
+pub fn gallery_view_prompt(active: bool) { GALLERY_VIEW.store(active, Ordering::Release); }
+
+static FOOT_RADIO_MENU: AtomicBool = AtomicBool::new(false);
+
+/// Selects mouse-button prompts while the on-foot radio menu is open.
+pub fn foot_radio_menu_prompt(active: bool) { FOOT_RADIO_MENU.store(active, Ordering::Release); }
+
+
 static READY: AtomicBool = AtomicBool::new(false);
 static MINIGAME_TRIGGER: AtomicBool = AtomicBool::new(false);
 static GYM_SPACE: AtomicBool = AtomicBool::new(false);
@@ -48,13 +159,41 @@ static PHONE_BUTTONS: RwLock<Option<[u32; 4]>> = RwLock::new(None);
 static PHOTO_BUTTONS: RwLock<Option<[u32; 8]>> = RwLock::new(None);
 static FISHING_ACTIONS: RwLock<Option<[u32; 3]>> = RwLock::new(None);
 static INSPECT_ROTATION: RwLock<Option<[u32; 2]>> = RwLock::new(None);
+static PAPER_INSPECT_ZOOM: AtomicBool = AtomicBool::new(false);
 static BROWSE_MOUSE: AtomicBool = AtomicBool::new(false);
+static WARDROBE: AtomicBool = AtomicBool::new(false);
+static FOCUS_MOUSE: AtomicBool = AtomicBool::new(false);
+static TELEVISION_VIEW: AtomicBool = AtomicBool::new(false);
+static TELEVISION: AtomicBool = AtomicBool::new(false);
+static COMPUTER_MOVE: AtomicBool = AtomicBool::new(false);
+static VEHICLE_ARM: AtomicBool = AtomicBool::new(false);
+static VIEW_MENU: AtomicBool = AtomicBool::new(false);
+static MENU_SCROLL: AtomicBool = AtomicBool::new(false);
+static PUZZLE_STICK_MODE: AtomicU8 = AtomicU8::new(0);
+static COUCH_TELEVISION: AtomicBool = AtomicBool::new(false);
+static ALARM: AtomicBool = AtomicBool::new(false);
+static BOMB_PLACEMENT: AtomicBool = AtomicBool::new(false);
 static NIGHTCLUB: AtomicBool = AtomicBool::new(false);
 static NIGHTCLUB_EFFECTS: AtomicBool = AtomicBool::new(false);
 /// The nightclub's remappable keys while the nightclub scene is on ([`NightclubKeys`]).
 static NIGHTCLUB_KEYS: RwLock<Option<NightclubKeys>> = RwLock::new(None);
 static CAMERA_VIEW: AtomicBool = AtomicBool::new(false);
 static TIMED_MOUSE: AtomicBool = AtomicBool::new(false);
+static VIDEO_GAME_MOUSE: AtomicBool = AtomicBool::new(false);
+static VIDEO_GAME_MOVE: AtomicBool = AtomicBool::new(false);
+static VIDEO_GAME_TWIN: AtomicBool = AtomicBool::new(false);
+static VIDEO_GAME_CARDS: AtomicBool = AtomicBool::new(false);
+static FOURTH_VIDEO_GAME: AtomicBool = AtomicBool::new(false);
+static THIRD_VIDEO_GAME: AtomicBool = AtomicBool::new(false);
+static PHONE_QE: AtomicBool = AtomicBool::new(false);
+static PHONE_AMOUNT: AtomicBool = AtomicBool::new(false);
+static SHOP_RETURN: AtomicBool = AtomicBool::new(false);
+static SHOP_UNLOAD: AtomicBool = AtomicBool::new(false);
+static WITHDRAW: AtomicBool = AtomicBool::new(false);
+static ATM: AtomicBool = AtomicBool::new(false);
+static MAP_MENU: AtomicBool = AtomicBool::new(false);
+static ARCADE_SELECTION: AtomicBool = AtomicBool::new(false);
+static VEHICLE_AUDIO_TRANSITION: AtomicBool = AtomicBool::new(false);
 static VEHICLE_AUDIO_ACTIONS: RwLock<Option<[u32; 6]>> = RwLock::new(None);
 
 const CALL_IDLE: u8 = 0;
@@ -140,9 +279,56 @@ pub fn inspect_rotation_actions(actions: Option<[u32; 2]>) {
     *INSPECT_ROTATION.write().unwrap_or_else(|e| e.into_inner()) = actions;
 }
 
+/// Selects the mouse button zoom prompt while inspecting an object.
+pub fn paper_inspect_zoom_prompt(active: bool) { PAPER_INSPECT_ZOOM.store(active, Ordering::Release); }
+
 pub fn browse_mouse_prompt(active: bool) { BROWSE_MOUSE.store(active, Ordering::Release); }
+pub fn wardrobe_prompt(active: bool) { WARDROBE.store(active, Ordering::Release); }
+pub fn focus_mouse_prompt(active: bool) { FOCUS_MOUSE.store(active, Ordering::Release); }
+pub fn television_view_prompt(active: bool) { TELEVISION_VIEW.store(active, Ordering::Release); }
+pub fn television_prompt(active: bool) { TELEVISION.store(active, Ordering::Release); }
+pub fn computer_move_prompt(active: bool) { COMPUTER_MOVE.store(active, Ordering::Release); }
+pub fn vehicle_arm_prompt(active: bool) { VEHICLE_ARM.store(active, Ordering::Release); }
+pub fn view_menu_prompt(active: bool) { VIEW_MENU.store(active, Ordering::Release); }
+pub fn menu_scroll_prompt(active: bool) { MENU_SCROLL.store(active, Ordering::Release); }
+pub fn puzzle_stick_prompt(mode: u8) { PUZZLE_STICK_MODE.store(mode, Ordering::Release); }
+pub(super) fn puzzle_stick_mode() -> u8 {
+    if READY.load(Ordering::Acquire) { PUZZLE_STICK_MODE.load(Ordering::Acquire) } else { 0 }
+}
+pub fn couch_television_prompt(active: bool) { COUCH_TELEVISION.store(active, Ordering::Release); }
+pub fn alarm_prompt(active: bool) { ALARM.store(active, Ordering::Release); }
+pub fn bomb_placement_prompt(active: bool) { BOMB_PLACEMENT.store(active, Ordering::Release); }
 pub fn nightclub_prompt(active: bool, effects: bool) { NIGHTCLUB.store(active, Ordering::Release); NIGHTCLUB_EFFECTS.store(active && effects, Ordering::Release); }
 pub fn camera_view_prompt(active: bool) { CAMERA_VIEW.store(active, Ordering::Release); }
+pub fn video_game_cards_prompt(active: bool) { VIDEO_GAME_CARDS.store(active, Ordering::Release); }
+pub fn fourth_video_game_prompt(active: bool) { FOURTH_VIDEO_GAME.store(active, Ordering::Release); }
+pub fn third_video_game_prompt(active: bool) { THIRD_VIDEO_GAME.store(active, Ordering::Release); }
+pub fn phone_qe_prompt(active: bool) { PHONE_QE.store(active, Ordering::Release); }
+/// Selects left and right arrow prompts for the phone amount control.
+pub fn phone_amount_prompt(active: bool) { PHONE_AMOUNT.store(active, Ordering::Release); }
+pub fn shop_return_prompt(active: bool) { SHOP_RETURN.store(active, Ordering::Release); }
+pub fn shop_unload_prompt(active: bool) { SHOP_UNLOAD.store(active, Ordering::Release); }
+pub fn withdraw_prompt(active: bool) { WITHDRAW.store(active, Ordering::Release); }
+/// Selects keyboard and mouse prompts for the ATM interface.
+pub fn atm_prompt(active: bool) { ATM.store(active, Ordering::Release); }
+pub fn map_menu_prompt(active: bool) { MAP_MENU.store(active, Ordering::Release); }
+pub fn arcade_selection_prompt(active: bool) { ARCADE_SELECTION.store(active, Ordering::Release); }
+pub fn video_game_move_prompt(active: bool) { VIDEO_GAME_MOVE.store(active, Ordering::Release); }
+pub fn video_game_twin_prompt(active: bool) { VIDEO_GAME_TWIN.store(active, Ordering::Release); }
+pub(super) fn video_game_twin_active() -> bool { VIDEO_GAME_TWIN.load(Ordering::Acquire) }
+pub(super) fn video_game_move_active() -> bool {
+    (VIDEO_GAME_MOVE.load(Ordering::Acquire) || VIDEO_GAME_MOUSE.load(Ordering::Acquire)) && READY.load(Ordering::Acquire)
+        && BINDINGS.get().is_some_and(|bindings| (bindings.active)())
+}
+pub(super) fn video_game_drag_active() -> bool {
+    VIDEO_GAME_MOVE.load(Ordering::Acquire) && READY.load(Ordering::Acquire)
+        && BINDINGS.get().is_some_and(|bindings| (bindings.active)())
+}
+pub fn video_game_mouse_prompt(active: bool) { VIDEO_GAME_MOUSE.store(active, Ordering::Release); }
+pub(super) fn video_game_mouse_active() -> bool {
+    VIDEO_GAME_MOUSE.load(Ordering::Acquire) && READY.load(Ordering::Acquire)
+        && BINDINGS.get().is_some_and(|bindings| (bindings.active)())
+}
 pub fn timed_mouse_prompt(active: bool) { TIMED_MOUSE.store(active, Ordering::Release); }
 pub(super) fn timed_mouse_active() -> bool {
     TIMED_MOUSE.load(Ordering::Acquire) && READY.load(Ordering::Acquire)
@@ -152,6 +338,9 @@ pub(super) fn timed_mouse_active() -> bool {
 pub fn photo_button_actions(actions: Option<[u32; 8]>) {
     *PHOTO_BUTTONS.write().unwrap_or_else(|e| e.into_inner()) = actions;
 }
+
+/// Keeps vehicle menu prompts stable while the title rebuilds the page.
+pub fn vehicle_audio_transition_prompt(active: bool) { VEHICLE_AUDIO_TRANSITION.store(active, Ordering::Relaxed); }
 
 pub fn vehicle_audio_actions(actions: Option<[u32; 6]>) {
     *VEHICLE_AUDIO_ACTIONS.write().unwrap_or_else(|e| e.into_inner()) = actions;
@@ -167,6 +356,44 @@ pub fn radar_location_prompt(active: bool) { RADAR_LOCATION.store(active, Orderi
 
 pub fn minigame_trigger_prompt(active: bool) {
     MINIGAME_TRIGGER.store(active, Ordering::Release);
+}
+
+struct VehicleRevObserver { frame: fn(), active: fn() -> bool, accelerate: [u32; 2] }
+static VEHICLE_REV_OBSERVER: OnceLock<VehicleRevObserver> = OnceLock::new();
+
+/// Connects the live trigger prompt to the build-checked vehicle interaction observer. The key it
+/// shows is the one bound to the first of the `accelerate` actions that has one.
+pub fn vehicle_rev_observer(frame: fn(), active: fn() -> bool, accelerate: [u32; 2]) {
+    let _ = VEHICLE_REV_OBSERVER.set(VehicleRevObserver { frame, active, accelerate });
+}
+
+/// The icon class of the key that accelerates in the timed vehicle interaction, as bound now.
+/// `None` without a picture of that key.
+pub(super) fn vehicle_rev_key() -> Option<&'static [u8]> {
+    static CLASSES: OnceLock<HashMap<u32, Box<[u8]>>> = OnceLock::new();
+    let (observer, bindings, drawn) = (VEHICLE_REV_OBSERVER.get()?, BINDINGS.get()?, DRAWN.get()?);
+    let number = accelerate_icon(observer.accelerate, &bindings.snapshot(), drawn)?;
+    CLASSES.get_or_init(|| {
+        drawn.iter().map(|parameter| FIRST_ICON + parameter).chain([UNBOUND_ICON])
+            .map(|number| (number, super::icon_class(b"platform_xbsx", number).into_boxed_slice())).collect()
+    }).get(&number).map(|class| &**class)
+}
+
+fn accelerate_icon(actions: [u32; 2], bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>) -> Option<u32> {
+    let Some(keys) = actions.iter().filter_map(|action| bindings.get(action)).find(|keys| !keys.is_empty()) else {
+        return Some(UNBOUND_ICON);
+    };
+    keys.iter().find(|key| drawn.contains(key)).map(|key| FIRST_ICON + key)
+}
+
+pub(super) fn vehicle_rev_frame() {
+    if let Some(observer) = VEHICLE_REV_OBSERVER.get() { (observer.frame)(); }
+}
+
+pub(super) fn vehicle_rev_active() -> bool {
+    READY.load(Ordering::Acquire)
+        && BINDINGS.get().is_some_and(|bindings| (bindings.active)())
+        && VEHICLE_REV_OBSERVER.get().is_some_and(|observer| (observer.active)())
 }
 
 pub fn gym_space_prompt(active: bool) { GYM_SPACE.store(active, Ordering::Release); }
@@ -376,6 +603,12 @@ fn select(
             if !icons.contains(&icon) && icons.len() < MAX_ICONS { icons.push(icon); }
         }
     }
+    if (icons == [FIRST_ICON + 0x1008, FIRST_ICON + 0x1009]
+        || icons == [FIRST_ICON + 0x1009, FIRST_ICON + 0x1008])
+        && drawn.contains(&SCROLL_ICON)
+    {
+        return Some(vec![FIRST_ICON + SCROLL_ICON]);
+    }
     if icons.is_empty() { icons.push(UNBOUND_ICON); }
     Some(icons)
 }
@@ -412,9 +645,273 @@ const NIGHTCLUB_PAIR_TOKEN: &[u8] = b"INPUTHC_0x1c698089,INPUTHC_0x8e0362ed";
 pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<Vec<u32>>) -> Option<Vec<u32>> {
     let bindings = BINDINGS.get()?;
     if !READY.load(Ordering::Acquire) || !(bindings.active)() { return None; }
+    if AI_SCAN_PROMPTS.load(Ordering::Acquire)
+        && matches!(token, b"INPUTHC_0x308588e6" | b"INPUT_GAME_MENU_CANCEL")
+        && DRAWN.get()?.contains(&u32::from(b'T'))
+    {
+        return Some(vec![FIRST_ICON + u32::from(b'T')]);
+    }
+    if SHOWER_PROMPTS.load(Ordering::Acquire) {
+        if token == b"INPUTHC_0xf431d57a,INPUTHC_0x226eb1ef" && DRAWN.get()?.contains(&MOVE_CLUSTER) {
+            return Some(vec![FIRST_ICON + MOVE_CLUSTER]);
+        }
+        if matches!(token, b"INPUTHC_0x308588e6" | b"INPUT_GAME_MENU_CANCEL") && DRAWN.get()?.contains(&u32::from(b'R')) {
+            return Some(vec![FIRST_ICON + u32::from(b'R')]);
+        }
+    }
+    let interaction_key = if TALK_CHOICE.load(Ordering::Acquire)
+        && matches!(token, b"INPUTHC_0x26a18f47" | b"INPUT_INTERACT_LOCKON_NEG") { Some(u32::from(b'F')) }
+    else if DANCE_STOP.load(Ordering::Acquire)
+        && matches!(token, b"INPUTHC_0xe9094ba0" | b"INPUT_MINIGAME_QUIT") { Some(u32::from(b'R')) }
+    else { None };
+    if let Some(key) = interaction_key && DRAWN.get()?.contains(&key) { return Some(vec![FIRST_ICON + key]); }
+    if binocular_mouse_active() && token == b"INPUTGROUP_HUD_QUICK_SELECT_RSTICK_ANALOG_ALL"
+        && DRAWN.get()?.contains(&MOUSE_MOVE) { return Some(vec![FIRST_ICON + MOUSE_MOVE]); }
+    let shop_key = if AMMO_REFILL.load(Ordering::Acquire)
+        && matches!(token, b"INPUTHC_0xfbd7b3e6" | b"INPUT_GAME_MENU_OPTION") { Some(u32::from(b'G')) }
+    else if OUTFIT_SAVE.load(Ordering::Acquire)
+        && matches!(token, b"INPUTHC_0xd596cfb0" | b"INPUT_GAME_MENU_EXTRA_OPTION") { Some(u32::from(b'F')) }
+    else { None };
+    if let Some(key) = shop_key && DRAWN.get()?.contains(&key) { return Some(vec![FIRST_ICON + key]); }
+    if FOOT_SHOP_HINTS.load(Ordering::Acquire) && token == b"INPUTHC_0x11e33690"
+        && DRAWN.get()?.contains(&u32::from(b'W')) && DRAWN.get()?.contains(&u32::from(b'S')) {
+        return Some(vec![FIRST_ICON + u32::from(b'W'), FIRST_ICON + u32::from(b'S')]);
+    }
+    if BUDDY_AVAILABLE.load(Ordering::Acquire) {
+        let key = match token {
+            b"INPUTHC_0x771d6e13" => { BUDDY_SPLIT_SHOWN.store(true, Ordering::Release); Some(0x20) },
+            b"INPUTHC_0x37933367" => Some(u32::from(b'E')),
+            b"INPUTHC_0xe624c062" => Some(u32::from(b'R')),
+            b"INPUTHC_0x22a3b800" => Some(u32::from(b'F')),
+            _ => None,
+        };
+        if let Some(key) = key && DRAWN.get()?.contains(&key) { return Some(vec![FIRST_ICON + key]); }
+    }
+    if CONTEXTUAL_AD.load(Ordering::Acquire)
+        && matches!(token, b"INPUTHC_0x1f8eef84,INPUTHC_0x5418d8ab" | b"INPUTHC_0x5418d8ab,INPUTHC_0x1f8eef84")
+        && DRAWN.get()?.contains(&u32::from(b'A')) && DRAWN.get()?.contains(&u32::from(b'D')) {
+        return Some(vec![FIRST_ICON + u32::from(b'A'), FIRST_ICON + u32::from(b'D')]);
+    }
+    if PAINT_DIALOG.load(Ordering::Acquire)
+        && matches!(token, b"INPUTHC_0xe7d49e21" | b"INPUT_671")
+        && DRAWN.get()?.contains(&u32::from(b'R')) {
+        return Some(vec![FIRST_ICON + u32::from(b'R')]);
+    }
+    if PAINT_TYPE.load(Ordering::Acquire) && token == b"INPUTHC_0x11e33690"
+        && DRAWN.get()?.contains(&u32::from(b'W')) && DRAWN.get()?.contains(&u32::from(b'S')) {
+        return Some(vec![FIRST_ICON + u32::from(b'W'), FIRST_ICON + u32::from(b'S')]);
+    }
+
+    if DESTINATION_AVAILABLE.load(Ordering::Acquire) {
+        let entry = match token {
+            b"INPUTHC_0xd596cfb0" => Some((1, b'E')),
+            b"INPUTHC_0xfbd7b3e6" => Some((2, b'R')),
+            b"INPUTHC_0x43dbf61f" => Some((4, b'F')),
+            b"INPUTHC_0x308588e6" => Some((8, 0x20)),
+            _ => None,
+        };
+        if let Some((bit, key)) = entry && DRAWN.get()?.contains(&u32::from(key)) {
+            DESTINATION_PROMPTS.fetch_or(bit, Ordering::AcqRel);
+            return Some(vec![FIRST_ICON + u32::from(key)]);
+        }
+    }
+    if VEHICLE_SHOP.load(Ordering::Acquire) {
+        let key = match token {
+            b"INPUT_GAME_MENU_ACCEPT" | b"INPUTHC_0x43dbf61f" => Some(0x20),
+            b"INPUT_GAME_MENU_CANCEL" | b"INPUTHC_0x308588e6" => Some(u32::from(b'R')),
+            _ => None,
+        };
+        if let Some(key) = key && DRAWN.get()?.contains(&key) { return Some(vec![FIRST_ICON + key]); }
+    }
+    let menu_key = if FRONTEND_MENU_SELECT.load(Ordering::Acquire)
+        && matches!(token, b"INPUT_FRONTEND_ACCEPT" | b"INPUTHC_0xc7b5340a" | b"INPUT_396"
+            | b"INPUT_GAME_MENU_ACCEPT" | b"INPUTHC_0x43dbf61f" | b"INPUT_425") {
+        Some(0x20)
+    } else if FRONTEND_MENU_DELETE.load(Ordering::Acquire)
+        && matches!(token, b"INPUT_FRONTEND_X" | b"INPUTHC_0x6db8c62f" | b"INPUT_398") {
+        Some(u32::from(b'R'))
+    } else { None };
+    if let Some(key) = menu_key && DRAWN.get()?.contains(&key) { return Some(vec![FIRST_ICON + key]); }
+    if matches!(token, b"INPUTHC_0x360f061b" | b"INPUT_58") {
+        GALLERY_ENTRY.store(true, Ordering::Release);
+        if DRAWN.get()?.contains(&u32::from(b'T')) { return Some(vec![FIRST_ICON + u32::from(b'T')]); }
+    }
+    if GALLERY_VIEW.load(Ordering::Acquire)
+        && matches!(token, b"INPUTHC_0x7f725989" | b"INPUTGROUP_GAME_MENU_LR")
+        && DRAWN.get()?.contains(&u32::from(b'Q')) && DRAWN.get()?.contains(&u32::from(b'E')) {
+        return Some(vec![FIRST_ICON + u32::from(b'Q'), FIRST_ICON + u32::from(b'E')]);
+    }
+    if DRESS_KEY.load(Ordering::Acquire)
+        && matches!(token, b"INPUT_INTERACT_LOCKON_NEG" | b"INPUTHC_0x26a18f47" | b"INPUT_532")
+        && DRAWN.get()?.contains(&u32::from(b'R')) { return Some(vec![FIRST_ICON + u32::from(b'R')]); }
+    if FOOT_RADIO_MENU.load(Ordering::Acquire) {
+        let mouse = match token {
+            b"INPUT_HUD_QUICK_SELECT_AUDIO_SELECTION_PREV" | b"INPUTHC_0x04f86f46" | b"INPUTHC_0xb8cf12de" | b"INPUT_34" => Some(MOUSE_LEFT),
+            b"INPUT_HUD_QUICK_SELECT_AUDIO_SELECTION_NEXT" | b"INPUTHC_0x034f3142" | b"INPUTHC_0x46493f28" | b"INPUT_36" => Some(0x1001),
+            _ => None,
+        };
+        if let Some(mouse) = mouse && DRAWN.get()?.contains(&mouse) { return Some(vec![FIRST_ICON + mouse]); }
+    }
+    if matches!(token, b"INPUT_PLAYER_MENU" | b"INPUTHC_0x80f28e95" | b"INPUT_124") {
+        return select(b"INPUTHC_0x80f28e95", &bindings.snapshot(), DRAWN.get()?, |_| None);
+    }
+    if PAPER_INSPECT_ZOOM.load(Ordering::Acquire)
+        && matches!(token, b"INPUT_INSPECT_ZOOM" | b"INPUTHC_0x53296b75" | b"INPUT_114")
+        && DRAWN.get()?.contains(&MOUSE_LEFT) { return Some(vec![FIRST_ICON + MOUSE_LEFT]); }
+    if ATM.load(Ordering::Acquire) {
+        if token == b"INPUTHC_0x7f725989" && DRAWN.get()?.contains(&u32::from(b'A')) && DRAWN.get()?.contains(&u32::from(b'D')) {
+            return Some(vec![FIRST_ICON + u32::from(b'A'), FIRST_ICON + u32::from(b'D')]);
+        }
+        let parameter = match token {
+            b"INPUT_INSPECT_ZOOM" | b"INPUTHC_0x53296b75" | b"INPUT_114" => Some(MOUSE_LEFT),
+            b"INPUT_GAME_MENU_ACCEPT" | b"INPUT_FRONTEND_ACCEPT" | b"INPUTHC_0x43dbf61f" | b"INPUTHC_0xc7b5340a" => Some(0x20),
+            b"INPUT_GAME_MENU_CANCEL" | b"INPUT_FRONTEND_CANCEL" | b"INPUTHC_0x308588e6" | b"INPUTHC_0x156f7119" => Some(u32::from(b'R')),
+            _ => None,
+        };
+        if let Some(parameter) = parameter && DRAWN.get()?.contains(&parameter) { return Some(vec![FIRST_ICON + parameter]); }
+    }
+    if WITHDRAW.load(Ordering::Acquire) {
+        if matches!(token, b"INPUTHC_0xcbd5b26e,INPUTHC_0x110ad1d2" | b"INPUTHC_0x110ad1d2,INPUTHC_0xcbd5b26e") && DRAWN.get()?.contains(&u32::from(b'Q')) && DRAWN.get()?.contains(&u32::from(b'E')) { return Some(vec![FIRST_ICON + u32::from(b'Q'), FIRST_ICON + u32::from(b'E')]); }
+        if matches!(token, b"INPUTHC_0xad7fcc5b,INPUTHC_0x65f9ec5b" | b"INPUTHC_0x65f9ec5b,INPUTHC_0xad7fcc5b") && DRAWN.get()?.contains(&u32::from(b'A')) && DRAWN.get()?.contains(&u32::from(b'D')) { return Some(vec![FIRST_ICON + u32::from(b'A'), FIRST_ICON + u32::from(b'D')]); }
+    }
+    if MAP_MENU.load(Ordering::Acquire) && matches!(token, b"INPUTHC_0xe4fbd04e" | b"INPUT_523") && DRAWN.get()?.contains(&0x20) { return Some(vec![FIRST_ICON + 0x20]); }
+    if MAP_MENU.load(Ordering::Acquire) && matches!(token, b"INPUT_MAP_MENU_RIGHT" | b"INPUTHC_0x4ce9b3cb" | b"INPUT_522") && DRAWN.get()?.contains(&u32::from(b'D')) { return Some(vec![FIRST_ICON + u32::from(b'D')]); }
+    if SHOP_RETURN.load(Ordering::Acquire) {
+        let key = match token {
+            b"INPUT_GAME_MENU_TAB_LEFT" | b"INPUTHC_0xcbd5b26e" => Some(b'Q'),
+            b"INPUT_GAME_MENU_TAB_RIGHT" | b"INPUTHC_0x110ad1d2" => Some(b'E'),
+            _ => None,
+        };
+        if let Some(key) = key && DRAWN.get()?.contains(&u32::from(key)) { return Some(vec![FIRST_ICON + u32::from(key)]); }
+    }
+    if SHOP_UNLOAD.load(Ordering::Acquire) && matches!(token, b"INPUT_GAME_MENU_EXTRA_OPTION" | b"INPUTHC_0xd596cfb0") && DRAWN.get()?.contains(&u32::from(b'E')) { return Some(vec![FIRST_ICON + u32::from(b'E')]); }
+    if SHOP_RETURN.load(Ordering::Acquire) && matches!(token, b"INPUT_GAME_MENU_ACCEPT" | b"INPUTHC_0x43dbf61f") && DRAWN.get()?.contains(&u32::from(b'F')) { return Some(vec![FIRST_ICON + u32::from(b'F')]); }
+    if SHOP_RETURN.load(Ordering::Acquire) && matches!(token, b"INPUT_GAME_MENU_CANCEL" | b"INPUTHC_0x308588e6" | b"INPUT_FRONTEND_CANCEL" | b"INPUTHC_0x156f7119") && DRAWN.get()?.contains(&u32::from(b'R')) { return Some(vec![FIRST_ICON + u32::from(b'R')]); }
+    if PHONE_AMOUNT.load(Ordering::Acquire) {
+        let keys: &[u32] = match token {
+            b"INPUT_GAME_MENU_LEFT" | b"INPUTHC_0xad7fcc5b" => &[0x25],
+            b"INPUT_GAME_MENU_RIGHT" | b"INPUTHC_0x65f9ec5b" => &[0x27],
+            b"INPUTHC_0x7f725989" | b"INPUTGROUP_GAME_MENU_LR" | b"INPUTHC_0xad7fcc5b,INPUTHC_0x65f9ec5b" => &[0x25, 0x27],
+            _ => &[],
+        };
+        if !keys.is_empty() && keys.iter().all(|key| DRAWN.get().is_some_and(|drawn| drawn.contains(key))) {
+            return Some(keys.iter().map(|&key| FIRST_ICON + key).collect());
+        }
+    }
+    if PHONE_QE.load(Ordering::Acquire) {
+        let keys: &[u8] = match token {
+            b"INPUT_GAME_MENU_LEFT" | b"INPUTHC_0xad7fcc5b" => b"Q",
+            b"INPUT_GAME_MENU_RIGHT" | b"INPUTHC_0x65f9ec5b" => b"E",
+            b"INPUTHC_0x7f725989" | b"INPUTHC_0xad7fcc5b,INPUTHC_0x65f9ec5b" | b"INPUTGROUP_GAME_MENU_LR" => b"QE",
+            _ => b"",
+        };
+        if !keys.is_empty() && keys.iter().all(|&key| DRAWN.get().is_some_and(|drawn| drawn.contains(&u32::from(key)))) {
+            return Some(keys.iter().map(|&key| FIRST_ICON + u32::from(key)).collect());
+        }
+    }
+    if FOURTH_VIDEO_GAME.load(Ordering::Acquire) && matches!(token, b"INPUT_GAME_MENU_ACCEPT" | b"INPUTHC_0x43dbf61f") && DRAWN.get()?.contains(&0x20) { return Some(vec![FIRST_ICON + 0x20]); }
+    if THIRD_VIDEO_GAME.load(Ordering::Acquire) && token == b"INPUTGROUP_GAME_MENU_ALL" && DRAWN.get()?.contains(&MOVE_CLUSTER) { return Some(vec![FIRST_ICON + MOVE_CLUSTER]); }
+    if FOURTH_VIDEO_GAME.load(Ordering::Acquire) && token == b"INPUTGROUP_GAME_MENU_ALL" && DRAWN.get()?.contains(&MOVE_CLUSTER) { return Some(vec![FIRST_ICON + MOVE_CLUSTER]); }
+    if token == b"INPUTGROUP_LOOK" && video_game_twin_active() && DRAWN.get()?.contains(&0x1001) { return Some(vec![FIRST_ICON + 0x1001]); }
+    if token == b"INPUT_MINIGAME_ARCADE_SURVIVOR_SPRINT" && DRAWN.get()?.contains(&0x10) { return Some(vec![FIRST_ICON + 0x10]); }
+    if token == b"INPUT_MINIGAME_ARCADE_TWINSHOOTER_POWER" && DRAWN.get()?.contains(&0x1002) { return Some(vec![FIRST_ICON + 0x1002]); }
+    if token == b"INPUT_MINIGAME_ARCADE_TWINSHOOTER_RELOAD" && DRAWN.get()?.contains(&u32::from(b'R')) { return Some(vec![FIRST_ICON + u32::from(b'R')]); }
+    if ARCADE_SELECTION.load(Ordering::Acquire) || TELEVISION_VIEW.load(Ordering::Acquire) {
+        let key = match token {
+            b"INPUT_GAME_MENU_ACCEPT" | b"INPUTHC_0x43dbf61f" | b"INPUT_FRONTEND_ACCEPT" | b"INPUTHC_0xc7b5340a" => Some(0x20),
+            b"INPUT_GAME_MENU_CANCEL" | b"INPUTHC_0x308588e6" | b"INPUT_FRONTEND_CANCEL" | b"INPUTHC_0x156f7119" => Some(u32::from(b'R')),
+            _ => None,
+        };
+        if let Some(key) = key && DRAWN.get()?.contains(&key) { return Some(vec![FIRST_ICON + key]); }
+    }
     let sources = bindings.snapshot();
     let drawn = DRAWN.get()?;
-    if let Some(icons) = phone_hangup_selection(token, PHONE_CALL.phase(), &sources, drawn) { return Some(icons); }
+    if VIDEO_GAME_CARDS.load(Ordering::Acquire) {
+        let keys: &[u8] = match token {
+            b"INPUTGROUP_GAME_MENU_LR" => b"AD",
+            b"INPUT_GAME_MENU_LEFT" | b"INPUTHC_0x06c089d4" | b"INPUTHC_0xad7fcc5b" => b"Q",
+            b"INPUT_GAME_MENU_RIGHT" | b"INPUTHC_0x5bdbe841" | b"INPUTHC_0x65f9ec5b" => b"E",
+            b"INPUT_GAME_MENU_ACCEPT" | b"INPUTHC_0x43dbf61f" => if VIDEO_GAME_MOVE.load(Ordering::Acquire) { &[0x20] } else { b"F" },
+            b"INPUT_GAME_MENU_EXTRA_OPTION" | b"INPUTHC_0xd596cfb0" => b"E",
+            b"INPUT_GAME_MENU_CANCEL" | b"INPUTHC_0x308588e6" => b"B",
+            _ => b"",
+        };
+        let drawn = DRAWN.get()?;
+        if !keys.is_empty() && keys.iter().all(|key| drawn.contains(&u32::from(*key))) {
+            return Some(keys.iter().map(|key| FIRST_ICON + u32::from(*key)).collect());
+        }
+    }
+    if token == b"INPUT_MAINTAIN_RADAR_MODE" && DRAWN.get()?.contains(&0x12) { return Some(vec![FIRST_ICON + 0x12]); }
+    if let Some(icons) = phone_hangup_selection(token, PHONE_CALL.phase(), &sources, DRAWN.get()?) { return Some(icons); }
+    if WARDROBE.load(Ordering::Acquire) {
+        let icon = match token {
+            b"INPUT_GAME_MENU_TAB_LEFT" | b"INPUTHC_0xcbd5b26e" => Some(FIRST_ICON + b'Q' as u32),
+            b"INPUT_GAME_MENU_TAB_RIGHT" | b"INPUTHC_0x110ad1d2" => Some(FIRST_ICON + b'E' as u32),
+            b"INPUTHC_0x308588e6" => Some(FIRST_ICON + b'R' as u32),
+            b"INPUTHC_0x43dbf61f" | b"INPUT_GAME_MENU_ACCEPT" => Some(FIRST_ICON + b'F' as u32),
+            _ => None,
+        };
+        if let Some(icon) = icon && all_drawn(&[icon], drawn) { return Some(vec![icon]); }
+    }
+    if FOCUS_MOUSE.load(Ordering::Acquire) && matches!(token, b"INPUTHC_0xa09d7e9b" | b"INPUTHC_0xf2b5002a") && DRAWN.get()?.contains(&0x1001) {
+        return Some(vec![FIRST_ICON + 0x1001]);
+    }
+    if COMPUTER_MOVE.load(Ordering::Acquire)
+        && matches!(token, b"INPUTHC_0xf431d57a,INPUTHC_0x226eb1ef" | b"INPUTHC_0x226eb1ef,INPUTHC_0xf431d57a")
+        && drawn.contains(&MOVE_CLUSTER)
+    {
+        return Some(vec![FIRST_ICON + MOVE_CLUSTER]);
+    }
+    if VEHICLE_ARM.load(Ordering::Acquire) && token == b"INPUTHC_0x231477f0" && drawn.contains(&SCROLL_ICON) {
+        return Some(vec![FIRST_ICON + SCROLL_ICON]);
+    }
+    if VIEW_MENU.load(Ordering::Acquire)
+        && matches!(token, b"INPUT_INSPECT_ZOOM" | b"INPUTHC_0x53296b75" | b"INPUT_114")
+        && drawn.contains(&MOUSE_LEFT)
+    {
+        return Some(vec![FIRST_ICON + MOUSE_LEFT]);
+    }
+    if (MENU_SCROLL.load(Ordering::Acquire) || VIEW_MENU.load(Ordering::Acquire))
+        && matches!(token, b"INPUTHC_0x308588e6" | b"INPUT_GAME_MENU_CANCEL")
+        && drawn.contains(&u32::from(b'R'))
+    {
+        return Some(vec![FIRST_ICON + u32::from(b'R')]);
+    }
+    if COUCH_TELEVISION.load(Ordering::Acquire) {
+        let icons: &[u32] = match token {
+            b"INPUT_GAME_MENU_OPTION" | b"INPUTHC_0xfbd7b3e6" => &[FIRST_ICON + b'E' as u32],
+            b"INPUT_GAME_MENU_UP" | b"INPUTHC_0x911cb09e" => &[FIRST_ICON + b'T' as u32],
+            b"INPUT_GAME_MENU_CANCEL" | b"INPUTHC_0x308588e6" => &[FIRST_ICON + b'R' as u32],
+            b"INPUTHC_0x911cb09e,INPUTHC_0x4403f97f" => &[FIRST_ICON + SCROLL_ICON],
+            b"INPUTHC_0xad7fcc5b,INPUTHC_0x65f9ec5b" => &[FIRST_ICON + b'Q' as u32, FIRST_ICON + b'E' as u32],
+            _ => &[],
+        };
+        if all_drawn(icons, drawn) { return Some(icons.to_vec()); }
+    }
+    if TELEVISION_VIEW.load(Ordering::Acquire) {
+        let icons: &[u32] = match token {
+            b"INPUTHC_0x465e9946" => &[FIRST_ICON + b'R' as u32],
+            b"INPUTHC_0x911cb09e,INPUTHC_0x4403f97f" => &[FIRST_ICON + SCROLL_ICON],
+            b"INPUTHC_0xad7fcc5b,INPUTHC_0x65f9ec5b" => &[FIRST_ICON + b'Q' as u32, FIRST_ICON + b'E' as u32],
+            _ => &[],
+        };
+        if all_drawn(icons, drawn) { return Some(icons.to_vec()); }
+    }
+    if TELEVISION.load(Ordering::Acquire) {
+        let icons: &[u32] = match token {
+            b"INPUTHC_0x465e9946" => &[FIRST_ICON + b'F' as u32],
+            b"INPUTHC_0x911cb09e,INPUTHC_0x4403f97f" => &[FIRST_ICON + SCROLL_ICON],
+            b"INPUTHC_0xad7fcc5b,INPUTHC_0x65f9ec5b" => &[FIRST_ICON + b'Q' as u32, FIRST_ICON + b'E' as u32],
+            _ => &[],
+        };
+        if all_drawn(icons, drawn) { return Some(icons.to_vec()); }
+    }
+    if ALARM.load(Ordering::Acquire) && matches!(token, b"INPUTHC_0x911cb09e,INPUTHC_0x4403f97f" | b"INPUTHC_0x4403f97f,INPUTHC_0x911cb09e") && DRAWN.get()?.contains(&SCROLL_ICON) {
+        return Some(vec![FIRST_ICON + SCROLL_ICON]);
+    }
+    if BOMB_PLACEMENT.load(Ordering::Acquire) && matches!(token, b"INPUTHC_0xfda83190,INPUTHC_0x4d8fb4c1" | b"INPUTHC_0x4d8fb4c1,INPUTHC_0xfda83190") && DRAWN.get()?.contains(&MOVE_CLUSTER) {
+        return Some(vec![FIRST_ICON + MOVE_CLUSTER]);
+    }
     if NIGHTCLUB.load(Ordering::Acquire) {
         let keys = *NIGHTCLUB_KEYS.read().unwrap_or_else(|e| e.into_inner());
         let icons = nightclub_icons(token, NIGHTCLUB_EFFECTS.load(Ordering::Acquire), keys, drawn);
@@ -424,10 +921,19 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
     }
     if CAMERA_VIEW.load(Ordering::Acquire) {
         let key = match token { b"INPUTHC_0xcbd5b26e" => Some(b'Q'), b"INPUTHC_0x110ad1d2" => Some(b'E'), _ => None };
-        if let Some(key) = key && drawn.contains(&u32::from(key)) { return Some(vec![FIRST_ICON + u32::from(key)]); }
+        if let Some(key) = key && DRAWN.get()?.contains(&u32::from(key)) { return Some(vec![FIRST_ICON + u32::from(key)]); }
     }
-    if token == b"INPUTHC_0xb28245d7" && drawn.contains(&0x1b) {
+    if token == b"INPUTHC_0xb28245d7" && DRAWN.get()?.contains(&0x1b) {
         return Some(vec![FIRST_ICON + 0x1b]);
+    }
+    if video_game_move_active() && matches!(token, b"INPUT_16" | b"INPUT_17" | b"INPUT_20" | b"INPUT_58") && DRAWN.get()?.contains(&MOVE_CLUSTER) {
+        return Some(vec![FIRST_ICON + MOVE_CLUSTER]);
+    }
+    if video_game_drag_active() && matches!(token, b"INPUT_25" | b"INPUT_26") && DRAWN.get()?.contains(&MOUSE_LEFT) {
+        return Some(vec![FIRST_ICON + MOUSE_LEFT]);
+    }
+    if video_game_mouse_active() && matches!(token, b"INPUT_25" | b"INPUT_26") && DRAWN.get()?.contains(&MOUSE_MOVE) {
+        return Some(vec![FIRST_ICON + MOUSE_MOVE]);
     }
     if meditation_active() {
         let icon = match token { b"INPUT_35" => Some(10009), b"INPUT_37" => Some(10010), b"INPUT_16" => Some(10011), b"INPUT_25" => Some(10016), b"INPUT_17" => Some(10013), b"INPUT_26" => Some(10015), _ => None };
@@ -447,6 +953,8 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
         return Some(vec![GYM_SPACE_ICON]);
     }
     let phone = *PHONE_BUTTONS.read().unwrap_or_else(|e| e.into_inner());
+    if matches!(token, b"INPUTHC_0x81c1294d" | b"INPUTHC_0xcbd5b26e,INPUTHC_0x110ad1d2" | b"INPUTHC_0x110ad1d2,INPUTHC_0xcbd5b26e" | b"INPUTHC_0xe885ef16,INPUTHC_0x17bec168" | b"INPUTHC_0x17bec168,INPUTHC_0xe885ef16")
+        && let Some(icons) = phone_literal(b"INPUT_34,INPUT_36", phone, &sources, drawn) { return Some(icons); }
     if let Some(icons) = phone_literal(token, phone, &sources, drawn) { return Some(icons); }
     let fishing = *FISHING_ACTIONS.read().unwrap_or_else(|e| e.into_inner());
     if let Some(icons) = fishing_group(token, fishing, drawn, &mut group) { return Some(icons); }
@@ -456,8 +964,24 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
     if let Some(icons) = photo_literal(token, photo, &sources, drawn) { return Some(icons); }
     if let Some(icons) = photo_group(token, photo, &sources, drawn, &mut group) { return Some(icons); }
     let vehicle = *VEHICLE_AUDIO_ACTIONS.read().unwrap_or_else(|e| e.into_inner());
+    if vehicle.is_some() || VEHICLE_AUDIO_TRANSITION.load(Ordering::Relaxed) {
+        let key = match token {
+            b"INPUT_HUD_QUICK_SELECT_QUICK_USE_PRIMARY" | b"INPUTHC_0x2401939b" | b"INPUT_778" => u32::from(b'F'),
+            b"INPUT_HUD_QUICK_SELECT_TOGGLE_STATS_ALT" | b"INPUTHC_0x2a0d44d3" | b"INPUT_824" => 0x09,
+            b"INPUT_HUD_QUICK_SELECT_AUDIO_SELECTION_PREV" => MOUSE_LEFT,
+            b"INPUT_HUD_QUICK_SELECT_AUDIO_SELECTION_NEXT" => 0x1001,
+            b"INPUT_GAME_MENU_RIGHT_AXIS_Y" if vehicle.is_none() => SCROLL_ICON,
+            _ => 0,
+        };
+        if key != 0 && drawn.contains(&key) { return Some(vec![FIRST_ICON + key]); }
+    }
     if let Some(icons) = vehicle_audio_token(token, vehicle, &sources, drawn, &mut group) { return Some(icons); }
     select(token, &sources, drawn, group)
+}
+
+/// Whether there are `icons` and each has a picture; without one the title shows nothing in its place.
+fn all_drawn(icons: &[u32], drawn: &HashSet<u32>) -> bool {
+    !icons.is_empty() && icons.iter().all(|icon| icon.checked_sub(FIRST_ICON).is_some_and(|key| drawn.contains(&key)))
 }
 
 fn phone_hangup_selection(token: &[u8], phase: u8, bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>) -> Option<Vec<u32>> {
@@ -473,7 +997,7 @@ fn wheel_heal_selection(token: &[u8], active: bool, bindings: &HashMap<u32, Vec<
 fn vehicle_audio_token(token: &[u8], actions: Option<[u32; 6]>, bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>, group: &mut impl FnMut(&[u8]) -> Option<Vec<u32>>) -> Option<Vec<u32>> {
     let actions = actions?;
     for part in token.split(|&byte| byte == b',') {
-        if matches!(part, b"INPUT_21" | b"INPUT_22" | b"INPUT_27") { continue; }
+        if matches!(part, b"INPUT_21" | b"INPUT_22" | b"INPUT_27" | b"INPUT_GAME_MENU_RIGHT_AXIS_Y") { continue; }
         let hashes = if part.starts_with(b"INPUTHC_") { vec![action_hash(part)?] }
             else if part.starts_with(b"ACTION") || part.starts_with(b"INPUT") { group(part)? }
             else { return None };
@@ -485,6 +1009,9 @@ fn vehicle_audio_token(token: &[u8], actions: Option<[u32; 6]>, bindings: &HashM
 fn vehicle_audio_keys(actions: [u32; 6], bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>) -> Option<Vec<u32>> {
     let up = bindings.get(&actions[1])?;
     let down = bindings.get(&actions[2])?;
+    if up.as_slice() == [0x1008] && down.as_slice() == [0x1009] && drawn.contains(&SCROLL_ICON) {
+        return Some(vec![FIRST_ICON + SCROLL_ICON]);
+    }
     if up.as_slice() == [0x26] && down.as_slice() == [0x28] && drawn.contains(&UP_DOWN_ICON) {
         return Some(vec![FIRST_ICON + UP_DOWN_ICON]);
     }
@@ -553,8 +1080,35 @@ fn radar_location_selection(original: &[u32], drawn: &HashSet<u32>) -> Option<Ve
     Some(result)
 }
 
+pub(super) fn puzzle_stick_original_icons(original: &[u32]) -> Option<Vec<u32>> {
+    let mode = puzzle_stick_mode();
+    if mode == 0 || !DRAWN.get()?.contains(&MOUSE_MOVE) { return None; }
+    let is_stick = |id: u32| ((mode & 1 != 0) && matches!(id, 13..=20 | 58))
+        || ((mode & 2 != 0) && matches!(id, 21..=29 | 59));
+    if !original.iter().any(|&id| is_stick(id)) { return None; }
+    Some(original.iter().map(|&id| if is_stick(id) { FIRST_ICON + MOUSE_MOVE } else { id }).collect())
+}
+
 pub(super) fn minigame_trigger_original_icons(original: &[u32]) -> Option<Vec<u32>> {
     minigame_trigger_original_selection(original, minigame_trigger_active(), DRAWN.get()?)
+}
+
+pub(super) fn video_game_original_icons(original: &[u32]) -> Option<Vec<u32>> {
+    let move_active = video_game_move_active();
+    let third_active = THIRD_VIDEO_GAME.load(Ordering::Acquire) && READY.load(Ordering::Acquire) && BINDINGS.get().is_some_and(|bindings| (bindings.active)());
+    let mouse_active = video_game_mouse_active() || third_active;
+    let drag_active = video_game_drag_active();
+    if !move_active && !mouse_active && !drag_active { return None; }
+    let drawn = DRAWN.get()?;
+    let mut changed = false;
+    let result = original.iter().map(|&id| match id {
+        39 if move_active && drawn.contains(&u32::from(b'B')) => { changed = true; FIRST_ICON + u32::from(b'B') },
+        16 | 17 | 20 | 58 if (move_active || third_active) && drawn.contains(&MOVE_CLUSTER) => { changed = true; FIRST_ICON + MOVE_CLUSTER },
+        25 | 26 if drag_active && drawn.contains(&MOUSE_LEFT) => { changed = true; FIRST_ICON + MOUSE_LEFT },
+        25 | 26 if mouse_active && drawn.contains(&MOUSE_MOVE) => { changed = true; FIRST_ICON + MOUSE_MOVE },
+        _ => id,
+    }).collect();
+    changed.then_some(result)
 }
 
 pub(super) fn meditation_original_icons(original: &[u32]) -> Option<Vec<u32>> {
@@ -647,6 +1201,12 @@ pub(super) fn phone_original_icons(original: &[u32]) -> Option<Vec<u32>> {
 
 fn phone_original_selection(original: &[u32], phone: Option<[u32; 4]>, bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>) -> Option<Vec<u32>> {
     phone?;
+    if (original == [34, 36] || original == [36, 34])
+        && let Some(icons) = phone_literal(b"INPUT_34,INPUT_36", phone, bindings, drawn)
+        && icons == [FIRST_ICON + SCROLL_ICON] { return Some(icons); }
+    if (original == [21, 22] || original == [22, 21])
+        && let Some(icons) = phone_literal(b"INPUT_27", phone, bindings, drawn)
+        && icons == [FIRST_ICON + SCROLL_ICON] { return Some(icons); }
     let mut changed = false;
     let mut result = Vec::new();
     for &icon in original {
@@ -762,6 +1322,14 @@ fn photo_group(token: &[u8], actions: Option<[u32; 8]>, bindings: &HashMap<u32, 
 
 fn phone_literal(token: &[u8], actions: Option<[u32; 4]>, bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>) -> Option<Vec<u32>> {
     let actions = actions?;
+    if matches!(token, b"INPUT_34,INPUT_36" | b"INPUT_36,INPUT_34")
+        && bindings.get(&actions[0]).is_some_and(|sources| sources.as_slice() == [0x1008])
+        && bindings.get(&actions[1]).is_some_and(|sources| sources.as_slice() == [0x1009])
+        && drawn.contains(&SCROLL_ICON) { return Some(vec![FIRST_ICON + SCROLL_ICON]); }
+    if matches!(token, b"INPUT_27" | b"INPUT_21,INPUT_22" | b"INPUT_22,INPUT_21")
+        && bindings.get(&actions[2]).is_some_and(|sources| sources.contains(&0x1008))
+        && bindings.get(&actions[3]).is_some_and(|sources| sources.contains(&0x1009))
+        && drawn.contains(&SCROLL_ICON) { return Some(vec![FIRST_ICON + SCROLL_ICON]); }
     let mut icons = Vec::new();
     for part in token.split(|&byte| byte == b',') {
         let indices: &[usize] = match part { b"INPUT_34" => &[0], b"INPUT_36" => &[1], b"INPUT_21" => &[2], b"INPUT_22" => &[3], b"INPUT_27" => &[2, 3], _ => return None };
@@ -798,6 +1366,15 @@ mod tests {
 
     fn icons(chars: &[u8]) -> Option<Vec<u32>> {
         Some(chars.iter().map(|&c| FIRST_ICON + key(c)).collect())
+    }
+
+    #[test]
+    fn a_key_without_a_picture_leaves_the_prompt_to_the_title() {
+        let drawn = HashSet::from([key(b'Q'), SCROLL_ICON]);
+        assert!(all_drawn(&[FIRST_ICON + key(b'Q')], &drawn));
+        assert!(all_drawn(&[FIRST_ICON + SCROLL_ICON, FIRST_ICON + key(b'Q')], &drawn));
+        assert!(!all_drawn(&[FIRST_ICON + key(b'Q'), FIRST_ICON + key(b'E')], &drawn));
+        assert!(!all_drawn(&[], &drawn) && !all_drawn(&[0], &drawn));
     }
 
     #[test]
@@ -1093,7 +1670,7 @@ mod tests {
         for parameter in [u32::from(b'F'), 0x1000, MOVE_CLUSTER, LOOK_CLUSTER, UP_DOWN_ICON] {
             assert!(movie.classes().unwrap().iter().any(|(_, name)| icon_number(name) == Some(FIRST_ICON + parameter)));
         }
-        for name in [super::super::TRIGGER_LOOK_PROBE, b"platform_xbsx.input_icons.Main_Button_5120", b"Main_Button_10000", b"Main_Button_10001", b"Main_Button_10002"] {
+        for name in [super::super::TRIGGER_LOOK_PROBE, super::super::VEHICLE_REV_KEY_PROBE, b"platform_xbsx.input_icons.Main_Button_5120", b"Main_Button_10000", b"Main_Button_10001", b"Main_Button_10002"] {
             assert!(combined.windows(name.len()).any(|window| window == name));
         }
     }
@@ -1125,6 +1702,27 @@ mod tests {
         assert_eq!(select(b"INPUT_33", &bindings, &drawn, |_| Some(vec![1])), None);
         assert_eq!(select(b"INPUT_ENTER", &bindings, &drawn, |_| Some(vec![1])), Some(vec![FIRST_ICON + u32::from(b'F')]));
         assert_eq!(select(b"INPUTHC_0x000000010", &bindings, &drawn, |_| None), None);
+    }
+
+    #[test]
+    fn the_timed_vehicle_prompt_shows_the_key_bound_to_accelerate() {
+        let (w, up) = (u32::from(b'W'), 0x26);
+        let drawn = HashSet::from([w, up]);
+        let bindings = Bindings {
+            sources: RwLock::new(Arc::new(HashMap::from([(1, vec![w]), (2, vec![w])]))),
+            active: || true,
+        };
+        let shown = |first: Vec<u32>, second: Vec<u32>| {
+            bindings.replace(vec![(1, first), (2, second)]);
+            accelerate_icon([1, 2], &bindings.snapshot(), &drawn)
+        };
+        assert_eq!(accelerate_icon([1, 2], &bindings.snapshot(), &drawn), Some(FIRST_ICON + w));
+        assert_eq!(shown(vec![up], vec![up]), Some(FIRST_ICON + up));
+        assert_eq!(shown(vec![up, w], vec![w]), Some(FIRST_ICON + up), "the first key");
+        assert_eq!(shown(vec![], vec![up]), Some(FIRST_ICON + up), "only the car's own action has one");
+        assert_eq!(shown(vec![], vec![]), Some(UNBOUND_ICON));
+        assert_eq!(shown(vec![0xfe], vec![w]), None, "never another key than the one bound");
+        assert_eq!(shown(vec![0xfe, up], vec![]), Some(FIRST_ICON + up), "the one with a picture");
     }
 
     #[test]

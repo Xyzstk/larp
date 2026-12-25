@@ -368,7 +368,7 @@ pub(super) fn pool_motion() -> (i32, i32) {
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
-        || (mouse_captured() && (super::actions::pool_aiming() || super::actions::puzzle_mode() != PuzzleMode::None || (direct_actions_active() && super::actions::radar_active())))
+        || (mouse_captured() && (super::actions::pool_aiming() || super::actions::puzzle_mode() != PuzzleMode::None || (direct_actions_active() && (super::actions::radar_active() || super::actions::new_video_game_active()))))
 }
 
 /// Analog trigger keys, `F11` (off at each start), for minigames that want
@@ -2580,7 +2580,7 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn action_binding(index: usize) -> String {
-    let (key, default, aliases) = if index == super::actions::VEHICLE_MENU_INDEX { ("input_veh_open_vehicle_menu", "Left", &[][..]) } else { let (key, _, default, _, aliases) = super::actions::CATALOG[index]; (key, default, aliases) };
+    let (key, default, aliases) = if index == super::actions::VEHICLE_MENU_INDEX { ("input_veh_open_vehicle_menu", super::actions::binding_default(index), &[][..]) } else { let (key, _, default, _, aliases) = super::actions::CATALOG[index]; (key, default, aliases) };
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     guard.entries.get(key).or_else(|| aliases.iter().find_map(|alias| guard.entries.get(*alias)))
         .cloned().unwrap_or_else(|| default.to_owned())
@@ -3513,6 +3513,21 @@ fn is_captured() -> bool {
 #[cfg(windows)]
 fn capture_hwnd() -> usize {
     CAPTURE_HWND.load(Ordering::Acquire)
+}
+
+pub(super) fn captured_aspect() -> f32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let hwnd = capture_hwnd() as windows_sys::Win32::Foundation::HWND;
+        let mut rect = RECT::default();
+        // SAFETY: the captured window is owned by this process and `rect` is writable.
+        if !hwnd.is_null() && unsafe { GetClientRect(hwnd, &mut rect) } != 0 && rect.right > rect.left && rect.bottom > rect.top {
+            return (rect.right - rect.left) as f32 / (rect.bottom - rect.top) as f32;
+        }
+    }
+    16.0 / 9.0
 }
 
 #[cfg(windows)]

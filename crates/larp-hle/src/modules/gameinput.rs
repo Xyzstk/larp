@@ -32,6 +32,7 @@ pub mod mouse;
 mod keyboard_state;
 mod pedals;
 pub(crate) mod actions;
+mod gamehints;
 mod connection;
 mod drop_pause;
 mod haptics;
@@ -1501,6 +1502,7 @@ struct State {
     taps: [taps::Taps; FALLBACK + 1],
     puzzle: mouse::PuzzleStick,
     fishing_reel: FishingReel,
+    game_hints: gamehints::GameHints,
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -1561,6 +1563,7 @@ impl Hub {
                 taps: Default::default(),
                 puzzle: Default::default(),
                 fishing_reel: Default::default(),
+                game_hints: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -1764,7 +1767,7 @@ impl State {
             let wheel_active = enabled && puzzle == mouse::PuzzleMode::None && !audio && (crate::mousehook::refresh_hud_state_cache().0 || actions::wheel_opening(&keys, buttons, enabled));
             let radar = enabled && actions::radar_active() && mouse::mouse_captured();
             let fishing = enabled && actions::fishing_active() && mouse::mouse_captured() && !wheel_active && !radar;
-            let motion = mouse::wheel_pad_motion(wheel_active || radar || fishing);
+            let motion = mouse::wheel_pad_motion(wheel_active || radar || fishing || audio);
             let mut pad = actions::direct_pad(&keys, buttons, seat, enabled, wheel_active, motion);
             if let Some((x, y)) = self.fishing_reel.update(fishing, motion.2, now) {
                 pad.right_x = x;
@@ -1772,20 +1775,109 @@ impl State {
             }
             let stick = mouse::puzzle_pad(&mut self.puzzle, puzzle);
             apply_puzzle_sticks(&mut pad, stick, puzzle);
-            if !audio && !wheel_active && !radar && seat != crate::vehicle::Seat::AircraftPilot && mouse::mouse_captured() && !crate::mapmouse::is_map_active()
+            let twin_shooter = enabled && mouse::mouse_captured() && actions::twin_shooter_active();
+            let new_game_drag = enabled && mouse::mouse_captured() && actions::new_video_game_active()
+                && buttons & (if twin_shooter { mouse::MB_RIGHT } else { mouse::MB_LEFT }) != 0;
+            if !audio && !wheel_active && !radar && !new_game_drag && seat != crate::vehicle::Seat::AircraftPilot && mouse::mouse_captured() && !crate::mapmouse::is_map_active()
                 && actions::fire(&keys, buttons, enabled) { pad.right_trigger = 1.0; }
+            if new_game_drag {
+                if !twin_shooter { pad.right_trigger = 0.0; }
+                (pad.right_x, pad.right_y) = actions::new_video_game_stick();
+            }
+            if twin_shooter {
+                pad.left_trigger = 0.0;
+                pad.right_trigger = f32::from(buttons & mouse::MB_LEFT != 0);
+            }
             if enabled && mouse::mouse_captured() && actions::mosquito_active() { actions::mosquito_pad(&mut pad, &keys, now); }
             if enabled && mouse::mouse_captured() && actions::drone_active() { actions::drone_pad(&mut pad, &keys); }
+            if enabled && (actions::video_game_active() || actions::new_video_game_active()) && !actions::video_game_menu_active() && mouse::bound_vk_held(&keys, buttons, b'B') { pad.buttons |= VIEW; }
+            if enabled && (actions::third_video_game_active() || actions::video_game_active()) {
+                pad.left_x = f32::from(mouse::bound_vk_held(&keys, buttons, b'D')) - f32::from(mouse::bound_vk_held(&keys, buttons, b'A'));
+                pad.left_y = f32::from(mouse::bound_vk_held(&keys, buttons, b'W')) - f32::from(mouse::bound_vk_held(&keys, buttons, b'S'));
+            }
+            if enabled && actions::video_game_menu_active() && mouse::bound_vk_held(&keys, buttons, b'B') { pad.buttons |= B; }
+            if enabled && actions::video_game_menu_active() && mouse::bound_vk_held(&keys, buttons, b'F') { pad.buttons |= A; }
+            if enabled && actions::video_game_menu_active() {
+                if mouse::bound_vk_held(&keys, buttons, b'A') { pad.buttons |= LEFT; }
+                if mouse::bound_vk_held(&keys, buttons, b'D') { pad.buttons |= RIGHT; }
+            }
+            if enabled && actions::third_video_game_active() && mouse::bound_vk_held(&keys, buttons, b'B') { pad.buttons |= if actions::third_video_game_menu_active() { B } else { VIEW }; }
+            if enabled && actions::third_video_game_active() && actions::third_video_game_menu_active() && mouse::bound_vk_held(&keys, buttons, b'F') { pad.buttons |= A; }
+            if enabled && actions::trunk_cancel_blocked() && mouse::bound_vk_held(&keys, buttons, b'R') { pad.buttons &= !B; }
+            if enabled && actions::shop_unload_active() {
+                if mouse::bound_vk_held(&keys, buttons, b'F') { pad.buttons &= !Y; }
+                if mouse::bound_vk_held(&keys, buttons, b'E') { pad.buttons = (pad.buttons & !RIGHT_SHOULDER) | Y; }
+            }
+            if enabled && actions::serve_active() && mouse::bound_vk_held(&keys, buttons, b'E') { pad.buttons |= B; }
+            if enabled && actions::context_r_active() {
+                if mouse::bound_vk_held(&keys, buttons, 0x1b) { pad.buttons &= !B; }
+                if mouse::bound_vk_held(&keys, buttons, b'R') { pad.buttons |= B; }
+            }
+            if enabled && actions::menu_qef_active() {
+                if mouse::bound_vk_held(&keys, buttons, b'Q') { pad.buttons = (pad.buttons & !LEFT_SHOULDER) | LEFT; }
+                if mouse::bound_vk_held(&keys, buttons, b'E') { pad.buttons = (pad.buttons & !RIGHT_SHOULDER) | RIGHT; }
+                if mouse::bound_vk_held(&keys, buttons, b'F') { pad.buttons |= A; }
+            }
+            if enabled && actions::phone_qe_active() {
+                if mouse::bound_vk_held(&keys, buttons, b'Q') { pad.buttons = (pad.buttons & !LEFT_SHOULDER) | LEFT; }
+                if mouse::bound_vk_held(&keys, buttons, b'E') { pad.buttons = (pad.buttons & !RIGHT_SHOULDER) | RIGHT; }
+            }
+            if enabled && actions::phone_amount_active() {
+                if mouse::bound_vk_held(&keys, buttons, 0x25) { pad.buttons |= LEFT; }
+                if mouse::bound_vk_held(&keys, buttons, 0x27) { pad.buttons |= RIGHT; }
+            }
+            if enabled && actions::ai_scan_active() && mouse::bound_vk_held(&keys, buttons, 0x09) {
+                pad.buttons = (pad.buttons & !LEFT_SHOULDER) | RIGHT_STICK;
+            }
+            if enabled && actions::fourth_video_game_active() && mouse::bound_vk_held(&keys, buttons, b'B') { pad.buttons |= B; }
+            if enabled && actions::fourth_video_game_active() && mouse::bound_vk_held(&keys, buttons, 0x20) { pad.buttons |= A; }
+            if enabled && actions::arcade_selection_active() {
+                if mouse::bound_vk_held(&keys, buttons, 0x0d) { pad.buttons &= !A; }
+                if mouse::bound_vk_held(&keys, buttons, 0x1b) { pad.buttons &= !B; }
+                if mouse::bound_vk_held(&keys, buttons, 0x20) { pad.buttons |= A; }
+                if mouse::bound_vk_held(&keys, buttons, b'R') { pad.buttons = (pad.buttons & !X) | B; }
+            }
+            if enabled && actions::menu_scroll_active() && mouse::bound_vk_held(&keys, buttons, 0x1b) { pad.buttons &= !B; }
+            if enabled && mouse::mouse_captured() && actions::focus_held() { pad.left_trigger = 1.0; }
+            if enabled && mouse::mouse_captured() && actions::wardrobe_active() && !actions::shop_return_context_active() && mouse::bound_vk_held(&keys, buttons, b'R') { pad.buttons |= B; }
+            if enabled && mouse::mouse_captured() && actions::television_active() && mouse::bound_vk_held(&keys, buttons, b'R') { pad.buttons |= X; }
+            if enabled && mouse::mouse_captured() && actions::gym_workout_active() && mouse::bound_vk_held(&keys, buttons, b'R') { pad.buttons |= B; }
+            if enabled && mouse::mouse_captured() && actions::bomb_placement_active() && mouse::bound_vk_held(&keys, buttons, b'R') { pad.buttons |= B; }
             if enabled && mouse::mouse_captured() && actions::nightclub_active() && buttons & mouse::MB_RIGHT != 0 {
                 if mouse::bound_vk_held(&keys, buttons, b'R') { pad.buttons |= B; }
                 if buttons & mouse::MB_LEFT != 0 { pad.buttons |= A; }
             }
+            if enabled && crate::mapmouse::is_map_active() {
+                let held = |key| mouse::bound_vk_held(&keys, buttons, key);
+                if held(b'W') || held(b'S') { pad.left_y = 0.0; }
+                if held(b'A') || held(b'D') { pad.left_x = 0.0; }
+                if held(b'W') { pad.buttons |= UP; }
+                if held(b'S') { pad.buttons |= DOWN; }
+                if held(b'A') { pad.buttons |= LEFT; }
+                if held(b'D') { pad.buttons |= RIGHT; }
+            }
+            if enabled && actions::list_confirm_blocked() && mouse::bound_vk_held(&keys, buttons, 0x20) { pad.buttons &= !A; }
             pad
         } else {
             mouse::puzzle_pad(&mut self.puzzle, mouse::PuzzleMode::None);
             self.fishing_reel.update(false, 0, now);
             if mapped { fallback(&keys) } else { PadState::default() }
         };
+        let (hint, aim) = if !(mapped && direct && mouse::mnk_enabled()) {
+            (None, None)
+        } else if actions::safe_entry_active() {
+            (Some(gamehints::Keys::Dial), None)
+        } else if actions::fourth_video_game_active() {
+            (Some(gamehints::Keys::ArcadeExit), None)
+        } else if actions::new_video_game_active() {
+            let aim = (!actions::new_video_game_menu_active()).then(actions::new_video_game_aim);
+            (Some(gamehints::Keys::Arcade), aim)
+        } else if actions::third_video_game_active() || actions::video_game_active() {
+            (Some(gamehints::Keys::Arcade), None)
+        } else {
+            (None, None)
+        };
+        self.game_hints.update(hint, aim);
         let capture = mapped && mouse::mouse_captured();
         let puzzle_active = capture && direct && (actions::puzzle_mode() != mouse::PuzzleMode::None || actions::pool_placing() || actions::fishing_active());
         let gym_active = capture && direct && actions::gym_active(now);
@@ -1879,6 +1971,7 @@ mod connection_tests {
             taps: Default::default(),
             puzzle: Default::default(),
             fishing_reel: Default::default(),
+            game_hints: Default::default(),
             slots: Default::default(),
             callbacks: vec![Registration {
                 token: 1,

@@ -2,7 +2,9 @@
 //! menu (`larp_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own, and a short note below that ([`note`]) that goes by itself.
+//! its own, and a short note below that ([`note`]) that goes by itself; key
+//! hints in the bottom right corner ([`show_hint`]) and a pointer
+//! ([`show_pointer`]) for the title's minigames, below all of these.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -21,7 +23,7 @@ mod painted;
 pub mod panels;
 
 use std::sync::{Arc, Mutex, TryLockError};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The colour of a span of text.
@@ -147,16 +149,21 @@ impl Panel {
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
 /// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and, below
-/// that, a note that goes by itself ([`note`]).
+/// that, a note that goes by itself ([`note`]); its bottom right corner
+/// ([`show_hint`]), and wherever the pointer is ([`show_pointer`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
     Note = 3,
+    Hint = 4,
+    Pointer = 5,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Note];
+/// In the order they are drawn: what belongs to the title's own picture is
+/// below the panels, and the note comes when the others have their places.
+const PLACES: [Place; 6] = [Place::Hint, Place::Pointer, Place::Middle, Place::Corner, Place::Top, Place::Note];
 
 /// A place's panel: its active visibility epoch (`0` when hidden) and the
 /// panel with its number (one more at each show, over all places).
@@ -250,6 +257,83 @@ pub fn show(panel: Panel) {
 /// paints for the output (called again on each show and output change).
 pub fn show_painted(painter: Painter) {
     put_content(Place::Middle, Content::Painted(painter));
+}
+
+/// How far above the bottom right corner the hint is, in rows of an output 1440 high.
+static HINT_LIFT: AtomicU32 = AtomicU32::new(0);
+
+/// Shows `panel` in the bottom right corner from the next present on, `lift`
+/// rows of an output 1440 high above it.
+pub fn show_hint(panel: Panel, lift: u32) {
+    HINT_LIFT.store(lift, Ordering::Relaxed);
+    put(Place::Hint, panel);
+}
+
+/// Shows no hint from the next present on.
+pub fn hide_hint() {
+    take_away(Place::Hint);
+}
+
+/// The upper left corner of a hint of `w` x `h` pixels, `inset` clear of the edges.
+fn hint_at((w, h): (u32, u32), (width, height): (u32, u32), inset: u32, lift: u32) -> (u32, u32) {
+    let lift = (u64::from(height) * u64::from(lift) / 1440) as u32;
+    (
+        width.saturating_sub(w.saturating_add(inset)),
+        height.saturating_sub(h.saturating_add(inset).saturating_add(lift)),
+    )
+}
+
+/// Where the pointer is: right (high half) and down from the middle of the
+/// window, each an `f32` in halves of the window's height.
+static POINTER: AtomicU64 = AtomicU64::new(0);
+
+/// Shows the pointer from the next present on, `right` and `down` from the
+/// middle of the window in halves of its height. A move changes one number;
+/// the picture is drawn once.
+pub fn show_pointer(right: f32, down: f32) {
+    POINTER.store(u64::from(right.to_bits()) << 32 | u64::from(down.to_bits()), Ordering::Relaxed);
+    if SLOTS[Place::Pointer as usize].hidden() {
+        put_content(Place::Pointer, Content::Painted(Arc::new(pointer)));
+    }
+}
+
+/// Shows no pointer from the next present on.
+pub fn hide_pointer() {
+    take_away(Place::Pointer);
+}
+
+/// The upper left corner of the pointer's picture of `w` x `h` pixels on an
+/// output that `squeeze` ([`squeeze_of`]) fits to its window, wholly on it.
+fn pointer_at((w, h): (u32, u32), (width, height): (u32, u32), squeeze: (u32, u32), at: u64) -> (u32, u32) {
+    let down = height as f32 / 2.0;
+    let right = down * squeeze.0 as f32 / squeeze.1.max(1) as f32;
+    let edge = |room: u32, by: u64, half: f32, size: u32| {
+        let start = room as f32 / 2.0 + f32::from_bits(by as u32) * half - size as f32 / 2.0;
+        // Below 0, and no number at all, is 0.
+        (start.round() as u32).min(room.saturating_sub(size))
+    };
+    (edge(width, at >> 32, right, w), edge(height, at, down, h))
+}
+
+/// The pointer's picture: a dot in a ring.
+fn pointer(_: u32, _: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    const REACH: i32 = 20;
+    const SIDE: u32 = 2 * REACH as u32 + 1;
+    let mut pixels = Vec::with_capacity((SIDE * SIDE) as usize);
+    for y in -REACH..=REACH {
+        for x in -REACH..=REACH {
+            let covered = (0..16)
+                .filter(|part| {
+                    let at = |pixel: i32, part: i32| pixel as f32 + (part as f32 + 0.5) * 0.25 - 0.5;
+                    let (x, y) = (at(x, part % 4), at(y, part / 4));
+                    let away = x * x + y * y;
+                    away <= 25.0 || (256.0..=400.0).contains(&away)
+                })
+                .count();
+            pixels.push([0xff, 0x3e, 0xa5, (covered * 255 / 16) as u8]);
+        }
+    }
+    Some((SIDE, SIDE, pixels))
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -1242,8 +1326,8 @@ mod copy {
 
     use super::card::{CardCopy, Read};
     use super::{
-        Content, Look, PLACES, Panel, Picture, Place, SLOTS, Slot, Texel, encode, raster, raster_shaded, scale, size, squeeze,
-        squeeze_of, use_system_font,
+        Content, HINT_LIFT, Look, Ordering, PLACES, POINTER, Panel, Picture, Place, SLOTS, Slot, Texel, encode, hint_at,
+        pointer_at, raster, raster_shaded, scale, size, squeeze, squeeze_of, use_system_font,
     };
 
     // Off-thread panel rasterization and encoding adapted from
@@ -2521,7 +2605,7 @@ mod copy {
             y >= min_y && y <= max_y && drawn.iter().flatten().all(|&r| !at(y).overlaps(r))
         };
         // A free interval starts or ends at an edge of a drawn rectangle
-        // (or the output's margins). At most three panels precede the note.
+        // (or the output's margins). At most four panels precede the note.
         [Some(preferred), Some(min_y), Some(max_y)].into_iter()
             .chain(drawn.iter().flatten().flat_map(|r| [Some(r.bottom()), r.y.checked_sub(h)]))
             .flatten()
@@ -2623,12 +2707,13 @@ mod copy {
                 (s > 0).then_some(())?;
                 Some((raster(panel, Look::menu(s), system_font), 0))
             }
-            Place::Corner | Place::Top | Place::Note => {
+            Place::Corner | Place::Top | Place::Note | Place::Hint => {
                 let look = Look::corner(corner);
                 let (w, h) = size(panel, &look);
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                 Some((raster(panel, look, system_font), look.px(CORNER_INSET)))
             }
+            Place::Pointer => None,
         }
     }
 
@@ -2787,6 +2872,10 @@ mod copy {
         place: Place,
         drawn: &[Option<Rect>; PLACES.len()],
     ) -> Option<(Held, Option<Rect>)> {
+        // A solid copy of it would be a square over the title's picture.
+        if place == Place::Pointer && !super::blend::ready(host, format) {
+            return None;
+        }
         let target = Target {
             width,
             height,
@@ -2803,8 +2892,8 @@ mod copy {
             |content| {
                 let mode = match content {
                     // Messages and the menu keep their own solid background; the
-                    // statistics in the corner have the one chosen in the menu.
-                    Content::Panel(_) if place != Place::Corner => Mode::Text,
+                    // statistics in the corner and the hints have the one chosen in the menu.
+                    Content::Panel(_) if !matches!(place, Place::Corner | Place::Hint) => Mode::Text,
                     _ if super::blend::ready(host, format) => Mode::Blend,
                     _ => Mode::Solid,
                 };
@@ -2857,6 +2946,9 @@ mod copy {
                 let at = note_rect((f.Width, f.Height), (width, height), inset, drawn)?;
                 (at.x, at.y)
             },
+            Place::Hint => hint_at((f.Width, f.Height), (width, height), inset, HINT_LIFT.load(Ordering::Relaxed)),
+            // Only ever blended.
+            Place::Pointer => return None,
         };
         let mut held = hold(host, list, snap.slot, f);
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -2879,7 +2971,7 @@ mod copy {
         Some((held, Some(Rect { x, y, width: f.Width, height: f.Height })))
     }
 
-    /// Blends a painted picture over the middle or the selected corner.
+    /// Blends a painted picture over its place.
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -2887,7 +2979,7 @@ mod copy {
         snap: Snapshot,
         place: Place,
     ) -> Option<(Held, Option<Rect>)> {
-        let Output { width, height, format, .. } = snap.output;
+        let Output { width, height, format, squeeze, .. } = snap.output;
         let f = snap.footprint.Footprint;
         if f.Width > width || f.Height > height {
             return None;
@@ -2896,13 +2988,19 @@ mod copy {
         let margin = if snap.inset > 0 { snap.inset } else { (14 * height).div_ceil(941) };
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), margin),
+            Place::Hint => hint_at((f.Width, f.Height), (width, height), margin, HINT_LIFT.load(Ordering::Relaxed)),
+            Place::Pointer => {
+                pointer_at((f.Width, f.Height), (width, height), squeeze, POINTER.load(Ordering::Relaxed))
+            }
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         let mut held = hold(host, list, snap.slot, f);
         let size = (f.Width, f.Height);
         let drawn = super::blend::draw(host, list, back, format, (width, height), held.picture(), f.RowPitch, at, size);
         held.ui_draw = drawn.then_some(UiDraw::Blend { pitch: f.RowPitch, at, size });
-        let rect = drawn.then_some(Rect { x: at.0, y: at.1, width: f.Width, height: f.Height });
+        // The pointer takes no room from the note.
+        let rect = (drawn && place != Place::Pointer)
+            .then_some(Rect { x: at.0, y: at.1, width: f.Width, height: f.Height });
         // A copy to the card stands in the list even where nothing was drawn.
         (drawn || held.fills).then_some((held, rect))
     }
@@ -3069,6 +3167,58 @@ mod tests {
 
     fn columns(row: &Row) -> Vec<u16> {
         row.spans.iter().map(|s| s.column).collect()
+    }
+
+    #[test]
+    fn the_pointer_moves_without_a_new_picture() {
+        use super::{Place, SLOTS, hide_pointer, show_pointer};
+        let number = || {
+            let shown = SLOTS[Place::Pointer as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+            shown.as_ref().map(|shown| shown.number)
+        };
+        show_pointer(0.0, 0.0);
+        let first = number().expect("shown");
+        show_pointer(0.5, -0.25);
+        assert_eq!(number(), Some(first));
+        hide_pointer();
+        assert_eq!(number(), None);
+        let (width, height, pixels) = super::pointer(0, 0).unwrap();
+        assert_eq!((width, height, pixels.len()), (41, 41, 41 * 41));
+        let solid = |x: usize, y: usize| pixels[y * 41 + x][3];
+        assert_eq!([solid(20, 20), solid(20, 10), solid(20, 2), solid(0, 0)], [255, 0, 255, 0], "dot, gap, ring, corner");
+    }
+
+    #[test]
+    fn the_pointer_stays_on_the_output() {
+        let on = |output, squeeze, right: f32, down: f32| {
+            super::pointer_at((41, 41), output, squeeze, u64::from(right.to_bits()) << 32 | u64::from(down.to_bits()))
+        };
+        let at = |right, down| on((1920, 1080), (4096, 4096), right, down);
+        assert_eq!(at(0.0, 0.0), (940, 520));
+        assert_eq!(at(1.0, 0.0), (1480, 520), "half the height to the right");
+        assert_eq!(at(0.0, -0.5), (940, 250));
+        assert_eq!(at(5.0, 5.0), (1879, 1039));
+        assert_eq!(at(-5.0, f32::NEG_INFINITY), (0, 0));
+        assert_eq!(at(f32::NAN, f32::NAN), (0, 0));
+        assert_eq!(on((20, 10), (4096, 4096), 0.0, 0.0), (0, 0), "an output smaller than the picture");
+        // A window twice as wide as its buffer: half its height is a quarter of the buffer's.
+        assert_eq!(on((1000, 1000), (2048, 4096), 1.0, 1.0), (730, 959));
+    }
+
+    #[test]
+    fn a_hint_is_in_the_bottom_right_corner_and_below_the_menu() {
+        use super::{PLACES, Place, hint_at};
+        assert_eq!(hint_at((200, 60), (2560, 1440), 12, 0), (2348, 1368));
+        assert_eq!(hint_at((200, 60), (2560, 1440), 12, 150), (2348, 1218));
+        assert_eq!(hint_at((200, 60), (1280, 720), 12, 150), (1068, 573));
+        assert_eq!(hint_at((200, 60), (100, 50), 12, 150), (0, 0));
+        let order = |place: Place| PLACES.iter().position(|&p| p == place).unwrap();
+        for panel in [Place::Middle, Place::Corner, Place::Top, Place::Note] {
+            assert!(order(Place::Hint) < order(panel) && order(Place::Pointer) < order(panel), "{panel:?}");
+        }
+        let mut slots: Vec<_> = PLACES.iter().map(|&p| p as usize).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, (0..PLACES.len()).collect::<Vec<_>>(), "each place has a slot of its own");
     }
 
     #[test]
@@ -3614,7 +3764,8 @@ mod tests {
         };
         let mut corner_pic = None;
         let mut top_pic = None;
-        for place in super::PLACES {
+        // The pointer is a drawing, never a panel.
+        for place in super::PLACES.into_iter().filter(|p| *p != super::Place::Pointer) {
             let (ru_pic, ru_inset) = super::copy::draw_place(place, &panel, (1920, 1080), 0.75, true).expect("fits");
             let (bitmap_pic, bitmap_inset) = super::copy::draw_place(place, &panel, (1920, 1080), 0.75, false).expect("fits");
             assert_eq!(ru_inset, bitmap_inset);

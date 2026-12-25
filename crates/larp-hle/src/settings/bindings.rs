@@ -262,7 +262,7 @@ mod tests {
         for (label, indices, key) in [
             ("bindings.action.melee", & [309, 310][..], "R"),
             ("bindings.action.melee_heavy", & [311][..], "O"),
-            ("bindings.action.vehicle_menu", & [actions::VEHICLE_MENU_INDEX][..], "Left"),
+            ("bindings.action.vehicle_menu", & [actions::VEHICLE_MENU_INDEX][..], "Z"),
         ] {
             let row = ROWS.iter().find(|row| row.label == label).unwrap();
             assert_eq!(row.actions, indices);

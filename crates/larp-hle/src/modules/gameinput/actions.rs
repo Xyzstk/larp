@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::time::{Duration, Instant};
 use super::{A, B, KeyState, PadState, RIGHT_SHOULDER, X, Y, mouse};
 
+#[cfg(windows)]
+mod vehicle_ring;
+mod controls;
+
 pub(crate) const CATALOG: &[(&str, &str, &str, &str, &[&str])] = &[
     ("action_0", "[000] Unidentified action", "none", "Action 0. Enum boundary rejected by native action registration.", &[]),
     ("input_next_camera", "[001] Next Camera", "V", "Action 1. PC convention; not individually gameplay-verified.", &["action_1"]),
@@ -111,7 +115,7 @@ pub(crate) const CATALOG: &[(&str, &str, &str, &str, &[&str])] = &[
     ("input_context_secondary", "[102] Context Secondary", "F", "Action 102. PC convention; not individually gameplay-verified.", &["action_102"]),
     ("input_weapon_special", "[103] Weapon Special", "F", "Action 103. PC convention; not individually gameplay-verified.", &["action_103"]),
     ("input_weapon_special_two", "[104] Weapon Special Two", "E", "Action 104. PC convention; not individually gameplay-verified.", &["action_104"]),
-    ("input_dive", "[105] Dive", "Q", "Action 105. PC convention; not individually gameplay-verified.", &["action_105"]),
+    ("input_dive", "[105] Dive", "Ctrl", "Action 105. PC convention; not individually gameplay-verified.", &["action_105"]),
     ("input_drop_weapon", "[106] Drop Weapon", "Delete", "Action 106. PC convention; not individually gameplay-verified.", &["action_106"]),
     ("input_drop_ammo", "[107] Drop Ammo", "Insert", "Action 107. PC convention; not individually gameplay-verified.", &["action_107"]),
     ("action_108", "[108] Unidentified action", "Q", "Action 108. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x300b; independently editable.", &[]),
@@ -130,7 +134,7 @@ pub(crate) const CATALOG: &[(&str, &str, &str, &str, &[&str])] = &[
     ("action_121", "[121] Unidentified action", "Backspace", "Action 121. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3005; independently editable.", &[]),
     ("input_dynamic_scenario", "[122] Dynamic Scenario", "F", "Action 122. PC convention; not individually gameplay-verified.", &["action_122"]),
     ("action_123", "[123] Unidentified action", "Backspace", "Action 123. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3005; independently editable.", &[]),
-    ("input_player_menu", "[124] Player Menu", "L", "Action 124. PC convention; not individually gameplay-verified.", &["action_124"]),
+    ("input_player_menu", "[124] Player Menu", "Z", "Action 124. PC convention; not individually gameplay-verified.", &["action_124"]),
     ("action_125", "[125] Unidentified action", "V", "Action 125. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x300e; independently editable.", &[]),
     ("input_open_emote_wheel", "[126] Open Emote Wheel", "Tab", "Action 126. PC convention; not individually gameplay-verified.", &["action_126"]),
     ("input_emote_group_link", "[127] Emote Group Link", "Tab", "Action 127. PC convention; not individually gameplay-verified.", &["action_127"]),
@@ -314,7 +318,7 @@ pub(crate) const CATALOG: &[(&str, &str, &str, &str, &[&str])] = &[
     ("action_305", "[305] Unidentified action", "Q", "Action 305. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x300b; independently editable.", &[]),
     ("action_306", "[306] Unidentified action", "S, -W", "Action 306. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3011; independently editable.", &[]),
     ("action_307", "[307] Unidentified action", "Mouse2", "Action 307. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3009; independently editable.", &[]),
-    ("action_308", "[308] Unidentified action", "R", "Action 308. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3007; independently editable.", &[]),
+    ("action_308", "[308] Unidentified action", "X", "Action 308. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3007; independently editable.", &[]),
     ("input_melee_attack", "[309] Melee Attack", "R", "Action 309. PC convention; not individually gameplay-verified.", &["action_309"]),
     ("input_melee_attack_light", "[310] Melee Attack Light", "R", "Action 310. PC convention; not individually gameplay-verified.", &["action_310"]),
     ("input_melee_attack_heavy", "[311] Melee Attack Heavy", "O", "Action 311. PC convention; not individually gameplay-verified.", &["action_311"]),
@@ -456,7 +460,7 @@ pub(crate) const CATALOG: &[(&str, &str, &str, &str, &[&str])] = &[
     ("input_game_menu_ls", "[447] Game Menu Ls", "Ctrl", "Action 447. PC convention; not individually gameplay-verified.", &["action_447"]),
     ("input_game_menu_rs", "[448] Game Menu Rs", "Tab", "Action 448. PC convention; not individually gameplay-verified.", &["action_448"]),
     ("input_game_menu_right_axis_x", "[449] Game Menu Right Axis X", "Num6, -Num4", "Action 449. PC convention; not individually gameplay-verified.", &["action_449"]),
-    ("input_game_menu_right_axis_y", "[450] Game Menu Right Axis Y", "Num5, -Num8", "Action 450. PC convention; not individually gameplay-verified.", &["action_450"]),
+    ("input_game_menu_right_axis_y", "[450] Game Menu Right Axis Y", "WheelDown, -WheelUp", "Action 450. PC convention; not individually gameplay-verified.", &["action_450"]),
     ("input_game_menu_left_axis_x", "[451] Game Menu Left Axis X", "D, -A", "Action 451. PC convention; not individually gameplay-verified.", &["action_451"]),
     ("input_game_menu_left_axis_y", "[452] Game Menu Left Axis Y", "S, -W", "Action 452. PC convention; not individually gameplay-verified.", &["action_452"]),
     ("action_453", "[453] Unidentified action", "Q", "Action 453. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3008, 0x3010; independently editable.", &[]),
@@ -871,7 +875,7 @@ pub(crate) const VEHICLE_MENU_INDEX: usize = CATALOG.len();
 pub(crate) const EXTRA_CATALOG: &[(&str, &str)] = &[
     ("input_photo_mode", "F12"),
     ("action_hash_c294bf44", "Tab"),
-    ("input_veh_open_vehicle_menu", "Left"),
+    ("input_veh_open_vehicle_menu", "Z"),
     ("input_camera_back", "Backspace, Esc"),
     ("action_hash_0a1e5701", "Down, Num2"),
     ("action_hash_390937fc", "Right, Num6"),
@@ -880,7 +884,7 @@ pub(crate) const EXTRA_CATALOG: &[(&str, &str)] = &[
 ];
 
 pub(crate) fn binding_default(index: usize) -> &'static str {
-    if index == VEHICLE_MENU_INDEX { "Left" } else { CATALOG[index].2 }
+    if index == VEHICLE_MENU_INDEX { "Z" } else { CATALOG[index].2 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1095,308 +1099,6 @@ const SET_ACTION: usize = 0x04be_3840;
 const CONTEXT_TOP: usize = 0x041c_b7a0;
 const CONTEXT_SLOTS: usize = 0x0ab7_8814;
 const CONTEXT_USER: usize = 0x0ab7_a315;
-const CONTROL_COUNT: usize = 0x0ab7_7bd4;
-const CONTROL_TABLE: usize = 0x0ab7_7bd8;
-const CONTROL_HEADER_SIZE: usize = std::mem::size_of::<u32>() + std::mem::size_of::<usize>();
-const CONTROL_SIZE: usize = 0x160;
-const _: () = assert!(CONTROL_TABLE == CONTROL_COUNT + std::mem::size_of::<u32>());
-
-/// Read the adjacent count and table pointer with one process-memory read.
-fn read_control_table_header(
-    base: usize,
-    mut read: impl FnMut(usize) -> Option<[u8; CONTROL_HEADER_SIZE]>,
-) -> Option<(usize, usize)> {
-    let bytes = read(base.checked_add(CONTROL_COUNT)?)?;
-    let count = u32::from_ne_bytes(bytes[..4].try_into().ok()?) as usize;
-    let table = usize::from_ne_bytes(bytes[4..].try_into().ok()?);
-    Some((count, table))
-}
-
-/// The timed interaction's two controls, by their hash at entry offset 0x128.
-const TIMED_CONTROLS: [u32; 2] = [0xfda8_3190, 0xb283_18c0];
-/// Calls a scan that missed either control, or hit a failed read, waits before it is redone.
-const TIMED_SCAN_RETRY: u8 = 30;
-
-/// What [`find_timed_controls`] last found: the table and count it scanned, the
-/// two controls' indices (`usize::MAX` for absent), and the calls left before a
-/// scan that did not find both, or hit a failed read, is redone (0 once both are found).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TimedScan { table: usize, count: usize, found: [usize; 2], retry: u8 }
-
-impl Default for TimedScan {
-    fn default() -> Self { TimedScan { table: 0, count: 0, found: [usize::MAX; 2], retry: 0 } }
-}
-
-/// The address of field `offset` of control `n` in `table`, if it does not overflow.
-fn control_field(table: usize, n: usize, offset: usize) -> Option<usize> {
-    n.checked_mul(CONTROL_SIZE)?.checked_add(offset)?.checked_add(table)
-}
-
-fn control_hash_from_snapshot(snapshot: &[u8], n: usize) -> Option<u32> {
-    let offset = n.checked_mul(CONTROL_SIZE)?.checked_add(0x128)?;
-    let end = offset.checked_add(std::mem::size_of::<u32>())?;
-    Some(u32::from_ne_bytes(snapshot.get(offset..end)?.try_into().ok()?))
-}
-
-/// The two timed controls' indices in `table` of `count` entries. Full scans
-/// prefer one contiguous snapshot and fall back to `read` if it fails. A scan
-/// that found both is kept until the table or count changes, and a found index
-/// is used only while its hash still reads back (an in-place rebuild rescans).
-/// A scan that missed either control, or hit a failed read, is redone after
-/// [`TIMED_SCAN_RETRY`] calls rather than every frame: the title may register
-/// the controls later at the same table and count.
-fn find_timed_controls(last: &mut TimedScan, table: usize, count: usize, read: impl Fn(usize) -> Option<u32>) -> [usize; 2] {
-    find_timed_controls_impl(last, table, count, &read, None)
-}
-
-/// Like `find_timed_controls`, but prefers one contiguous table snapshot for a full scan.
-fn find_timed_controls_with_snapshot(
-    last: &mut TimedScan,
-    table: usize,
-    count: usize,
-    read: impl Fn(usize) -> Option<u32>,
-    snapshot: &mut Vec<u8>,
-    mut read_snapshot: impl FnMut(&mut [u8]) -> bool,
-) -> [usize; 2] {
-    find_timed_controls_impl(last, table, count, &read, Some((snapshot, &mut read_snapshot)))
-}
-
-fn find_timed_controls_impl(
-    last: &mut TimedScan,
-    table: usize,
-    count: usize,
-    read: &dyn Fn(usize) -> Option<u32>,
-    mut snapshot: Option<(&mut Vec<u8>, &mut dyn FnMut(&mut [u8]) -> bool)>,
-) -> [usize; 2] {
-    let hash_at = |n: usize| control_field(table, n, 0x128).and_then(read);
-    let moved = last.table != table || last.count != count;
-    let rebuilt = last.found.iter().zip(TIMED_CONTROLS).any(|(&n, hash)| n < count && hash_at(n) != Some(hash));
-    let retry_due = last.retry > 0 && { last.retry -= 1; last.retry == 0 };
-    if moved || rebuilt || retry_due {
-        let mut scan = TimedScan { table, count, ..TimedScan::default() };
-        let snapshot_ok = if let Some((buffer, read_snapshot)) = snapshot.as_mut() {
-            count.checked_sub(1)
-                .and_then(|last_index| control_field(0, last_index, 0x128))
-                .and_then(|offset| offset.checked_add(std::mem::size_of::<u32>()))
-                .map(|len| {
-                    buffer.resize(len, 0);
-                    read_snapshot(&mut buffer[..len])
-                })
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        for n in 0..count {
-            let hash = if snapshot_ok {
-                snapshot.as_ref().and_then(|(buffer, _)| control_hash_from_snapshot(buffer.as_slice(), n))
-            } else {
-                None
-            }.or_else(|| hash_at(n));
-            match hash {
-                Some(hash) if hash == TIMED_CONTROLS[0] => scan.found[0] = n,
-                Some(hash) if hash == TIMED_CONTROLS[1] => scan.found[1] = n,
-                Some(_) => (),
-                None => scan.retry = TIMED_SCAN_RETRY,
-            }
-        }
-        if scan.found.contains(&usize::MAX) {
-            scan.retry = TIMED_SCAN_RETRY;
-        }
-        *last = scan;
-    }
-    last.found
-}
-
-#[cfg(windows)]
-fn timed_control_active(base: usize) -> bool {
-    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
-    fn read<T: Copy>(addr: usize) -> Option<T> {
-        let mut value = std::mem::MaybeUninit::<T>::uninit();
-        let mut done = 0;
-        // SAFETY: Windows validates the source and copies into the correctly sized local buffer.
-        let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as _, value.as_mut_ptr().cast(), std::mem::size_of::<T>(), &mut done) };
-        if ok == 0 || done != std::mem::size_of::<T>() { return None; }
-        // SAFETY: a successful read filled the entire integer.
-        Some(unsafe { value.assume_init() })
-    }
-    thread_local! {
-        static LAST: std::cell::Cell<TimedScan> = std::cell::Cell::new(TimedScan::default());
-        // Reused by every full scan, so it is kept for the life of the input thread:
-        // up to about 1.4 MiB at the 4096-entry cap, allocated once.
-        static SNAPSHOT: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
-    }
-    let Some((count, table)) = read_control_table_header(base, |addr| read::<[u8; CONTROL_HEADER_SIZE]>(addr))
-        .filter(|&(count, table)| count > 0 && count <= 4096 && table != 0)
-    else { return false };
-    let found = LAST.with(|cell| {
-        let mut last = cell.get();
-        let found = SNAPSHOT.with(|snapshot| {
-            if let Ok(mut snapshot) = snapshot.try_borrow_mut() {
-                find_timed_controls_with_snapshot(
-                    &mut last,
-                    table,
-                    count,
-                    read::<u32>,
-                    &mut snapshot,
-                    |bytes| {
-                        let mut done = 0;
-                        // SAFETY: Windows validates the source and copies into the reusable local snapshot buffer.
-                        let ok = unsafe {
-                            ReadProcessMemory(
-                                GetCurrentProcess(),
-                                table as _,
-                                bytes.as_mut_ptr().cast(),
-                                bytes.len(),
-                                &mut done,
-                            )
-                        };
-                        ok != 0 && done == bytes.len()
-                    },
-                )
-            } else {
-                find_timed_controls(&mut last, table, count, read::<u32>)
-            }
-        });
-        cell.set(last);
-        found
-    });
-    found.iter().all(|&n| n < count && control_field(table, n, 0x84).and_then(read::<u32>) == Some(1))
-}
-
-#[test]
-fn timed_control_table_header_uses_one_read() {
-    let base = 0x1000;
-    let count = 2048u32;
-    let table = 0x1234_5678usize;
-    let mut bytes = [0u8; CONTROL_HEADER_SIZE];
-    bytes[..4].copy_from_slice(&count.to_ne_bytes());
-    bytes[4..].copy_from_slice(&table.to_ne_bytes());
-    let reads = std::cell::Cell::new(0usize);
-    let parsed = read_control_table_header(base, |addr| {
-        reads.set(reads.get() + 1);
-        assert_eq!(addr, base + CONTROL_COUNT);
-        Some(bytes)
-    });
-    assert_eq!(parsed, Some((count as usize, table)));
-    assert_eq!(reads.get(), 1);
-    assert_eq!(read_control_table_header(base, |_| None), None);
-}
-
-#[test]
-fn timed_controls_rescan_on_rebuild_and_retry_failed_reads_without_trusting_them() {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    const TABLE: usize = 0x10_0000;
-    let memory = RefCell::new(HashMap::<usize, u32>::new());
-    let reads = std::cell::Cell::new(0usize);
-    let read = |addr: usize| { reads.set(reads.get() + 1); memory.borrow().get(&addr).copied() };
-    let set = |n: usize, hash: u32| { memory.borrow_mut().insert(control_field(TABLE, n, 0x128).unwrap(), hash); };
-    for n in 0..8 { set(n, 0x1111_0000 + n as u32); }
-    set(2, TIMED_CONTROLS[0]);
-    set(5, TIMED_CONTROLS[1]);
-    let mut last = TimedScan::default();
-    assert_eq!(find_timed_controls(&mut last, TABLE, 8, read), [2, 5]);
-    // Cached: only the two indices are checked again.
-    reads.set(0);
-    assert_eq!(find_timed_controls(&mut last, TABLE, 8, read), [2, 5]);
-    assert_eq!(reads.get(), 2);
-    // Rebuilt in place, same address and count: the old index names another control.
-    set(2, 0x2222_2222);
-    set(6, TIMED_CONTROLS[0]);
-    assert_eq!(find_timed_controls(&mut last, TABLE, 8, read), [6, 5]);
-    // A scan that finds neither is redone on the retry interval, not every call,
-    // and finds the controls once they appear at the same table and count.
-    let mut absent = TimedScan::default();
-    let empty = |_| Some(0);
-    assert_eq!(find_timed_controls(&mut absent, TABLE, 8, empty), [usize::MAX; 2]);
-    reads.set(0);
-    let counted = |addr| { reads.set(reads.get() + 1); empty(addr) };
-    for _ in 0..3 * TIMED_SCAN_RETRY { find_timed_controls(&mut absent, TABLE, 8, counted); }
-    assert_eq!(reads.get(), 3 * 8, "three rescans of eight entries");
-    for _ in 1..TIMED_SCAN_RETRY { assert_eq!(find_timed_controls(&mut absent, TABLE, 8, read), [usize::MAX; 2]); }
-    assert_eq!(find_timed_controls(&mut absent, TABLE, 8, read), [6, 5]);
-    assert_eq!(absent.retry, 0);
-    // Only one found: the other is still looked for.
-    let mut half = TimedScan::default();
-    set(5, 0x4444_4444);
-    assert_eq!(find_timed_controls(&mut half, TABLE, 8, read), [6, usize::MAX]);
-    set(7, TIMED_CONTROLS[1]);
-    for _ in 1..TIMED_SCAN_RETRY { find_timed_controls(&mut half, TABLE, 8, read); }
-    assert_eq!(find_timed_controls(&mut half, TABLE, 8, read), [6, 7]);
-    set(5, TIMED_CONTROLS[1]);
-    set(7, 0x5555_5555);
-    // A transient failed read: not cached as absence; redone after the retry
-    // interval, not every call, and found once the read succeeds.
-    memory.borrow_mut().remove(&control_field(TABLE, 3, 0x128).unwrap());
-    set(6, 0x3333_3333);
-    let mut flaky = TimedScan::default();
-    assert_eq!(find_timed_controls(&mut flaky, TABLE, 8, read), [usize::MAX, 5]);
-    assert_eq!(flaky.retry, TIMED_SCAN_RETRY);
-    set(3, TIMED_CONTROLS[0]);
-    for _ in 1..TIMED_SCAN_RETRY { assert_eq!(find_timed_controls(&mut flaky, TABLE, 8, read)[0], usize::MAX); }
-    assert_eq!(find_timed_controls(&mut flaky, TABLE, 8, read), [3, 5]);
-    assert_eq!(flaky.retry, 0);
-    // Address arithmetic that would overflow reads nothing.
-    assert_eq!(control_field(usize::MAX - 4, 1, 0x128), None);
-}
-
-#[test]
-fn timed_controls_use_one_snapshot_for_scans_and_fall_back_on_snapshot_failure() {
-    use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
-    const TABLE: usize = 0x20_0000;
-    let memory = RefCell::new(HashMap::<usize, u32>::new());
-    let reads = Cell::new(0usize);
-    let snapshots = Cell::new(0usize);
-    let set = |n: usize, hash: u32| {
-        memory.borrow_mut().insert(control_field(TABLE, n, 0x128).unwrap(), hash);
-    };
-    let read = |addr: usize| {
-        reads.set(reads.get() + 1);
-        memory.borrow().get(&addr).copied()
-    };
-    let mut snapshot_read = |buffer: &mut [u8]| {
-        snapshots.set(snapshots.get() + 1);
-        buffer.fill(0);
-        for n in 0..8 {
-            if let Some(hash) = memory.borrow().get(&control_field(TABLE, n, 0x128).unwrap()).copied() {
-                let offset = n * CONTROL_SIZE + 0x128;
-                buffer[offset..offset + 4].copy_from_slice(&hash.to_ne_bytes());
-            }
-        }
-        true
-    };
-    set(2, TIMED_CONTROLS[0]);
-    set(5, TIMED_CONTROLS[1]);
-    let mut last = TimedScan::default();
-    let mut snapshot = Vec::new();
-    assert_eq!(find_timed_controls_with_snapshot(&mut last, TABLE, 8, &read, &mut snapshot, &mut snapshot_read), [2, 5]);
-    assert_eq!(snapshots.get(), 1);
-    assert_eq!(reads.get(), 0, "full scans use one contiguous read instead of one read per entry");
-
-    reads.set(0);
-    assert_eq!(find_timed_controls_with_snapshot(&mut last, TABLE, 8, &read, &mut snapshot, &mut snapshot_read), [2, 5]);
-    assert_eq!(reads.get(), 2, "cached indices are still validated");
-    assert_eq!(snapshots.get(), 1, "cached calls do not rescan the table");
-
-    set(2, 0x2222_2222);
-    set(6, TIMED_CONTROLS[0]);
-    reads.set(0);
-    assert_eq!(find_timed_controls_with_snapshot(&mut last, TABLE, 8, &read, &mut snapshot, &mut snapshot_read), [6, 5]);
-    assert_eq!(snapshots.get(), 2, "a rebuild triggers one new snapshot");
-    assert_eq!(reads.get(), 1, "rebuild detection stops at the first changed cached index");
-
-    let mut fallback = TimedScan::default();
-    let mut failed_snapshot = |_: &mut [u8]| false;
-    reads.set(0);
-    assert_eq!(find_timed_controls_with_snapshot(&mut fallback, TABLE, 8, &read, &mut snapshot, &mut failed_snapshot), [6, 5]);
-    assert_eq!(reads.get(), 8, "a failed snapshot falls back to per-entry reads");
-    assert_eq!(fallback.retry, TIMED_SCAN_RETRY, "failed per-entry reads retain retry behavior");
-}
-
-#[cfg(not(windows))]
-fn timed_control_active(_base: usize) -> bool { false }
-
 /// A meditation focus axis: the mouse position plus the bound keys' value, in [-1, 1].
 fn meditation_axis(position: f32, keys: f32) -> f32 { (position + keys).clamp(-1.0, 1.0) }
 
@@ -1447,12 +1149,42 @@ fn a_timed_interaction_adds_the_mouse_to_the_bound_keys() {
     timed_actions(&mut current, &hashes, (0.0, 0.0), false);
     assert_eq!([65, 66, 153].map(|index| value(&current, index)), [Some(0.0), Some(0.0), Some(0.0)]);
 }
+
+static FOCUS_HELD: AtomicBool = AtomicBool::new(false);
+pub(super) fn focus_held() -> bool { FOCUS_HELD.load(Ordering::Acquire) }
 static GYM_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
 static ORDER_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
 static BROWSE_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
 static MOSQUITO_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
 static DRONE_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
 static CAMERA_VIEW_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_TV_GAME: AtomicU8 = AtomicU8::new(0);
+static NEW_VIDEO_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NEW_VIDEO_GAME_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
+static THIRD_VIDEO_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PHONE_QE_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
+static MENU_QEF_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
+static CONTEXT_R_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
+static SERVE_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
+static SERVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CONTEXT_R_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LIST_CONFIRM_BLOCKED: AtomicBool = AtomicBool::new(false);
+static TRUNK_CANCEL_BLOCKED: AtomicBool = AtomicBool::new(false);
+static SHOP_RETURN_CONTEXT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SHOP_UNLOAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MENU_QEF_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PHONE_QE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PHONE_AMOUNT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AI_SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FOURTH_VIDEO_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
+static THIRD_VIDEO_GAME_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ARCADE_SELECTION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MENU_SCROLL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TWIN_SHOOTER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NEW_GAME_AIM_X: AtomicU32 = AtomicU32::new(0.25f32.to_bits());
+static NEW_GAME_AIM_Y: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static VIDEO_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VIDEO_GAME_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOSQUITO_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOSQUITO_X: AtomicU32 = AtomicU32::new(0);
 static MOSQUITO_Y: AtomicU32 = AtomicU32::new(0);
@@ -1469,6 +1201,10 @@ unsafe extern "C" fn scene_context(regs: *mut larp_loader::callhook::Regs) {
         0x8109_6616 => &MOSQUITO_CONTEXT_AT,
         0xb79e_b3b1 => &DRONE_CONTEXT_AT,
         0x4f7f_8071 => &CAMERA_VIEW_CONTEXT_AT,
+        0x947a_35e5 | 0x929e_0a34 => { ACTIVE_TV_GAME.store(1, Ordering::Release); return; }
+        0xc8a2_cac4 | 0xb8a7_0c2e | 0xa21d_5243 => { ACTIVE_TV_GAME.store(2, Ordering::Release); return; }
+        0xdd4d_bd7a | 0x7fb8_07a3 => { ACTIVE_TV_GAME.store(3, Ordering::Release); return; }
+        0xdd1e_5fa9 => { ACTIVE_TV_GAME.store(4, Ordering::Release); return; }
         _ => return,
     };
     target.store(super::now().saturating_add(1), Ordering::Release);
@@ -1518,13 +1254,13 @@ fn gym_action_buttons(hash: u32, hashes: &[u32], buttons: u32, active: bool) -> 
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-enum Scene { #[default] Normal, Photo, Document, Phone, VehicleAudio, PhotoDialog, FrontendDialog, Radar, VehicleRegistration, LadderRepair, OnFootShop, GymMenu, GymWorkout, OrderMenu, Fishing, PaperInspect, GrappleCounter, Meditation, Browse, Drone, Nightclub }
+enum Scene { #[default] Normal, Photo, Document, Phone, VehicleAudio, PhotoDialog, FrontendDialog, Radar, VehicleRegistration, LadderRepair, OnFootShop, GymMenu, GymWorkout, OrderMenu, Fishing, PaperInspect, GrappleCounter, Meditation, Browse, Drone, Nightclub, BombPlacement, SelectionMenu, Bed, Alarm, Television, TelevisionView, Wardrobe }
 
 /// The `controls.ini` prefix of each scene's overrides (`<prefix>_input_<name>`,
 /// `<prefix>_action_<n>`): read by [`scene_bindings`] and checked by
 /// `mouse::validate_actions` from this one table, so a new scene cannot be read
 /// without being validated. Every scene but [`Scene::Normal`] has one.
-const SCENE_PREFIXES: [(Scene, &str); 20] = [
+const SCENE_PREFIXES: [(Scene, &str); 27] = [
     (Scene::Photo, "photo"), (Scene::Document, "document"), (Scene::Phone, "phone"),
     (Scene::VehicleAudio, "vehicle_audio"), (Scene::PhotoDialog, "photo_dialog"),
     (Scene::FrontendDialog, "frontend_dialog"), (Scene::Radar, "radar"),
@@ -1533,6 +1269,9 @@ const SCENE_PREFIXES: [(Scene, &str); 20] = [
     (Scene::OrderMenu, "order_menu"), (Scene::Fishing, "fishing"), (Scene::PaperInspect, "paper_inspect"),
     (Scene::GrappleCounter, "grapple_counter"), (Scene::Meditation, "meditation"), (Scene::Browse, "browse"),
     (Scene::Drone, "drone"), (Scene::Nightclub, "nightclub"),
+    (Scene::BombPlacement, "bomb_placement"), (Scene::SelectionMenu, "selection_menu"),
+    (Scene::Bed, "bed"), (Scene::Alarm, "alarm"), (Scene::Television, "television"),
+    (Scene::TelevisionView, "television_view"), (Scene::Wardrobe, "wardrobe"),
 ];
 
 fn scene_prefix(scene: Scene) -> Option<&'static str> {
@@ -1548,7 +1287,7 @@ pub(super) fn is_scene_binding(name: &str) -> bool {
 #[test]
 fn every_scene_but_normal_has_a_validated_prefix() {
     // One entry per scene after `Normal`, each scene once.
-    assert_eq!(SCENE_PREFIXES.len(), Scene::Nightclub as usize);
+    assert_eq!(SCENE_PREFIXES.len(), Scene::Wardrobe as usize);
     for (n, &(scene, prefix)) in SCENE_PREFIXES.iter().enumerate() {
         assert_ne!(scene, Scene::Normal);
         assert!(SCENE_PREFIXES[..n].iter().all(|&(other, _)| other != scene), "{scene:?} listed twice");
@@ -1585,6 +1324,13 @@ pub(super) fn puzzle_epoch() -> u64 { PUZZLE_EPOCH.load(Ordering::Acquire) }
 
 fn set_puzzle_mode(mode: mouse::PuzzleMode, context: u32) {
     if mode == mouse::PuzzleMode::None { larp_game::prompts::minigame_trigger_prompt(false); }
+    let stick_mask = match mode {
+        mouse::PuzzleMode::Left => 1,
+        mouse::PuzzleMode::Right | mouse::PuzzleMode::RightMotion => 2,
+        mouse::PuzzleMode::Both => 3,
+        mouse::PuzzleMode::None => 0,
+    };
+    larp_game::prompts::puzzle_stick_prompt(stick_mask);
     let previous_context = PUZZLE_CONTEXT.swap(context, Ordering::AcqRel);
     if PUZZLE_MODE.swap(mode as u8, Ordering::AcqRel) != mode as u8 || previous_context != context {
         PUZZLE_EPOCH.fetch_add(1, Ordering::Release);
@@ -1640,6 +1386,63 @@ pub(super) fn fishing_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) =
 
 pub(super) fn mosquito_active() -> bool { MOSQUITO_ACTIVE.load(Ordering::Acquire) }
 
+pub(super) fn video_game_active() -> bool { VIDEO_GAME_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn new_video_game_active() -> bool { NEW_VIDEO_GAME_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn third_video_game_active() -> bool { THIRD_VIDEO_GAME_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn fourth_video_game_active() -> bool { FOURTH_VIDEO_GAME_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn phone_qe_active() -> bool { PHONE_QE_ACTIVE.load(Ordering::Acquire) }
+pub(super) fn phone_amount_active() -> bool { PHONE_AMOUNT_ACTIVE.load(Ordering::Acquire) }
+pub(super) fn ai_scan_active() -> bool { AI_SCAN_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn menu_qef_active() -> bool { MENU_QEF_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn context_r_active() -> bool { CONTEXT_R_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn list_confirm_blocked() -> bool { LIST_CONFIRM_BLOCKED.load(Ordering::Acquire) }
+
+pub(super) fn trunk_cancel_blocked() -> bool { TRUNK_CANCEL_BLOCKED.load(Ordering::Acquire) }
+
+pub(super) fn shop_return_context_active() -> bool { SHOP_RETURN_CONTEXT_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn shop_unload_active() -> bool { SHOP_UNLOAD_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn serve_active() -> bool { SERVE_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn third_video_game_menu_active() -> bool { THIRD_VIDEO_GAME_MENU_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn arcade_selection_active() -> bool { ARCADE_SELECTION_ACTIVE.load(Ordering::Acquire) }
+pub(super) fn menu_scroll_active() -> bool { MENU_SCROLL_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn twin_shooter_active() -> bool { TWIN_SHOOTER_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn new_video_game_stick() -> (f32, f32) {
+    let x = f32::from_bits(NEW_GAME_AIM_X.load(Ordering::Relaxed));
+    let raw_y = f32::from_bits(NEW_GAME_AIM_Y.load(Ordering::Relaxed));
+    let y = if TWIN_SHOOTER_ACTIVE.load(Ordering::Relaxed) { raw_y } else { raw_y / 0.71 };
+    let length = x.hypot(y);
+    if length > 0.001 { (x / length, -y / length) } else { (1.0, 0.0) }
+}
+
+pub(super) fn new_video_game_aim() -> (f32, f32) {
+    (f32::from_bits(NEW_GAME_AIM_X.load(Ordering::Relaxed)), f32::from_bits(NEW_GAME_AIM_Y.load(Ordering::Relaxed)))
+}
+
+pub(super) fn new_video_game_menu_active() -> bool { NEW_VIDEO_GAME_MENU_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn video_game_menu_active() -> bool { VIDEO_GAME_MENU_ACTIVE.load(Ordering::Acquire) }
+
+pub(super) fn wardrobe_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Wardrobe as u8 }
+
+pub(super) fn television_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Television as u8 }
+
+pub(super) fn bomb_placement_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::BombPlacement as u8 }
+
+pub(super) fn gym_workout_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::GymWorkout as u8 }
+
 pub(super) fn nightclub_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Nightclub as u8 }
 
 pub(super) fn drone_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Drone as u8 }
@@ -1667,6 +1470,16 @@ pub(super) fn mosquito_pad(pad: &mut PadState, keys: &[KeyState], now: u64) {
         pad.right_y = -f32::from_bits(MOSQUITO_Y.load(Ordering::Relaxed));
     } else { pad.right_x = 0.0; pad.right_y = 0.0; }
 }
+
+static SAFE_ENTRY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn safe_entry_active() -> bool { SAFE_ENTRY.load(Ordering::Acquire) }
+
+static FOOT_SHOP: AtomicBool = AtomicBool::new(false);
+static VEHICLE_SHOP: AtomicBool = AtomicBool::new(false);
+static FRONTEND_MENU_MODE: AtomicU8 = AtomicU8::new(0);
+static FRONTEND_MENU_NAV: Mutex<(u64, u32)> = Mutex::new((0, 0));
+static FOOT_RADIO_MENU: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 #[test]
@@ -1721,11 +1534,19 @@ fn scene_from_contexts(contexts: &[u32]) -> Scene {
     else if contexts.contains(&name_hash("DocumentMenus")) { Scene::Document }
     else if contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0x2582_3d28)
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::PaperInspect }
+    else if contexts.contains(&0x3b23_f0a2) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::TelevisionView }
+    else if contexts.contains(&0xae76_a193) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::Television }
+    else if contexts.contains(&0x38d8_1794) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::Alarm }
+    else if contexts.contains(&0xb159_ff20) && contexts.contains(&0xf7e3_5c23) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::Bed }
     else if contexts.iter().any(|h| [0x908c_e3b8, 0xeac5_f72d, 0x8887_6a14, 0x3086_6295, 0x7f93_b6f9].contains(h)) { Scene::Phone }
     else if contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0x0879_24b0)
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::Browse }
     else if contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0xf125_2c90)
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::Meditation }
+    else if contexts.contains(&0x7685_ccab)
+        && !(contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0xed4a_bc4c) && !contexts.contains(&name_hash("InVehicle")))
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::Wardrobe }
+    else if contexts.contains(&0x8ea6_c6e8) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::BombPlacement }
     else if contexts.contains(&0x6b05_72b8) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::Nightclub }
     else if contexts.contains(&name_hash("MinigameFishing")) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::Fishing }
     else if contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0x7b73_cede)
@@ -1795,6 +1616,13 @@ fn healing_prompt_context_excludes_menus_and_other_scenes() {
 fn scene_bindings(scene: Scene, base: &[Binding], hashes: &[u32], custom: &HashMap<String, String>) -> Vec<Binding> {
     let overrides: &[(usize, &str)] = match scene {
         Scene::Normal => &[],
+        Scene::Wardrobe => &[(425, "F"), (426, "R"), (433, "Q"), (434, "E")],
+        Scene::TelevisionView => &[(61, "R"), (429, "WheelUp"), (430, "WheelDown"), (431, "Q"), (432, "E")],
+        Scene::Television => &[(61, "F"), (427, "R"), (429, "WheelUp"), (430, "WheelDown"), (431, "Q"), (432, "E")],
+        Scene::Bed => &[(429, "T"), (427, "F"), (425, "E"), (426, "R")],
+        Scene::Alarm => &[(429, "WheelUp"), (430, "WheelDown"), (425, "F"), (426, "R")],
+        Scene::SelectionMenu => &[(396, "Space"), (397, "R"), (425, "Space"), (426, "R")],
+        Scene::BombPlacement => &[(64, "R"), (460, "R"), (650, "R")],
         Scene::Nightclub => &[(426, "Backspace"), (449, "1, -2"), (450, "3, -4"), (803, "Q"), (804, "E")],
         Scene::Drone => &[(6, "L, -J"), (178, "I"), (179, "K"), (218, "D, -A"), (224, "S, -W"), (235, "Q"), (236, "E")],
         // The mouse turns the paper as it does without a scene (the base `MouseX`/`MouseY`), with I/J/K/L beside it.
@@ -1803,22 +1631,22 @@ fn scene_bindings(scene: Scene, base: &[Binding], hashes: &[u32], custom: &HashM
         Scene::GrappleCounter => &[(321, "Mouse1"), (322, "Mouse1")],
         Scene::Meditation => &[(650, "Backspace"), (697, "D, -A"), (698, "S, -W"), (699, "L, -J"), (700, "K, -I"), (707, "Mouse1"), (708, "Mouse2")],
         Scene::Fishing => &[],
-        Scene::OrderMenu => &[(397, "Backspace"), (426, "Backspace")],
+        Scene::OrderMenu => &[(396, "Space"), (397, "Backspace"), (425, "Space"), (426, "Backspace")],
         Scene::GymMenu => &[(426, "Backspace"), (460, "Backspace"), (650, "Backspace")],
-        Scene::GymWorkout => &[(460, "Backspace"), (650, "Backspace")],
+        Scene::GymWorkout => &[(64, "R"), (460, "R"), (650, "R")],
         Scene::LadderRepair => &[(396, "Space"), (425, "Space")],
         Scene::OnFootShop => &[(426, "Backspace")],
         Scene::VehicleRegistration => &[(426, "Backspace"), (433, "Q"), (434, "E")],
-        Scene::Radar => &[(1, "C"), (362, "M"), (524, "Mouse1"), (854, "Q"), (855, "none")],
+        Scene::Radar => &[(1, "C"), (64, "R"), (362, "M"), (524, "Mouse1"), (854, "Q"), (855, "none")],
         Scene::Photo => &[(6, "L, -J"), (7, "K, -I"), (65, "D, -A"), (66, "S, -W"), (423, "S, -W"), (424, "D, -A"),
             (433, "PageUp"), (434, "PageDown"), (435, "Q"), (436, "E"),
             (517, "Space"), (518, "Esc"), (519, "R"), (524, "R")],
         Scene::Document => &[(426, "Tab")],
         Scene::PhotoDialog => &[(671, "Esc")],
-        Scene::FrontendDialog => &[(670, "Enter"), (671, "Esc")],
-        Scene::Phone => &[(375, "T"), (387, "T"), (393, "-Up, Down"), (397, "T"), (400, "Q"), (401, "E"), (426, "T"), (427, "Tab"), (433, "Q"), (434, "E"), (443, "Up"), (444, "Down"), (450, "-Up, Down")],
-        Scene::VehicleAudio => &[(393, "Down, -Up"), (443, "Up"), (444, "Down"), (450, "Down, -Up"), (778, "F"), (781, "R"),
-            (825, "Q"), (826, "E"), (828, "Q"), (829, "E")],
+        Scene::FrontendDialog => &[(670, "Space"), (671, "Esc")],
+        Scene::Phone => &[(396, "Space"), (425, "Space"), (375, "T"), (380, "Down, WheelDown"), (381, "Up, WheelUp"), (387, "T"), (389, "Down, S, WheelDown, -Up, -W, -WheelUp"), (393, "-Up, Down"), (397, "T"), (400, "WheelUp"), (401, "WheelDown"), (414, "Up, W, WheelUp"), (415, "Down, S, WheelDown"), (426, "T"), (427, "Tab"), (429, "Up, WheelUp"), (430, "Down, WheelDown"), (433, "WheelUp"), (434, "WheelDown"), (443, "Up"), (444, "Down"), (450, "-Up, Down")],
+        Scene::VehicleAudio => &[(393, "WheelDown, -WheelUp"), (443, "WheelUp"), (444, "WheelDown"), (450, "WheelDown, -WheelUp"), (778, "F"), (781, "R"),
+            (824, "Tab"), (825, "Mouse1"), (826, "Mouse2"), (828, "Mouse1"), (829, "Mouse2")],
     };
     let mut result = base.to_vec();
     for &(index, value) in overrides {
@@ -1948,6 +1776,8 @@ fn scene_at_input_tick(contexts: &[u32], escape_held: bool, escape_pressed: bool
         && drone_at != 0 && now.saturating_sub(drone_at - 1) <= 300_000 { return Scene::Drone; }
     let scene = gym_scene(scene, contexts, gym_active(now));
     let scene = order_menu_scene(scene, contexts, order_active(now));
+    if scene == Scene::Normal && contexts.contains(&0x495b_b41a)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { return Scene::SelectionMenu; }
     if scene == Scene::Normal && browse_active(now) && contexts.contains(&name_hash("OnFoot"))
         && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673)
     { Scene::Browse } else { scene }
@@ -1980,6 +1810,55 @@ impl PhoneToggleGate {
         self.wait_release
     }
 }
+
+#[derive(Default)]
+struct PhoneQuickAppGate {
+    down_at: u64,
+    hold_fired: bool,
+    hold_until: u64,
+    tap_until: u64,
+}
+
+impl PhoneQuickAppGate {
+    /// Returns `(suppress_phone, pulse_phone, fire_quick_app)`.
+    fn update(&mut self, available: bool, key_held: bool, now: u64) -> (bool, bool, bool) {
+        if !available {
+            self.hold_until = 0;
+            if !key_held {
+                self.down_at = 0;
+                self.hold_fired = false;
+                self.tap_until = 0;
+            }
+            return (false, false, false);
+        }
+        if key_held {
+            if self.down_at == 0 {
+                self.down_at = now.max(1);
+                self.hold_fired = false;
+            } else if !self.hold_fired && now.saturating_sub(self.down_at) >= 280_000 {
+                self.hold_fired = true;
+                self.hold_until = now.saturating_add(120_000);
+            }
+            return (true, false, self.hold_until != 0 && now < self.hold_until);
+        }
+        self.hold_until = 0;
+        let down_at = std::mem::take(&mut self.down_at);
+        let hold_fired = std::mem::take(&mut self.hold_fired);
+        if down_at != 0 && !hold_fired {
+            self.tap_until = now.saturating_add(60_000);
+            return (false, true, false);
+        }
+        if self.tap_until != 0 {
+            if now < self.tap_until { return (false, true, false); }
+            self.tap_until = 0;
+        }
+        (false, false, false)
+    }
+}
+
+/// The actions that accelerate a vehicle, and a car of its own.
+#[cfg(windows)]
+const ACCELERATE: [usize; 2] = [165, 293];
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static HASHES: OnceLock<Vec<u32>> = OnceLock::new();
@@ -2300,8 +2179,8 @@ fn wheel_pad(bindings: &[Binding], hashes: &[u32], keys: &[KeyState], buttons: u
     pad
 }
 
-fn vehicle_audio_pad(bindings: &[Binding], hashes: &[u32], keys: &[KeyState], buttons: u32) -> PadState {
-    let value = |index| binding_value(bindings, hashes, index, keys, buttons);
+fn vehicle_audio_pad(bindings: &[Binding], hashes: &[u32], keys: &[KeyState], buttons: u32, wheel: i32) -> PadState {
+    let value = |index| target_binding(bindings, hashes, index).map_or(0.0, |binding| evaluate(binding, keys, buttons, 0.0, 0.0, wheel));
     let mut pad = PadState {
         right_y: (value(443) - value(444) - value(450)).clamp(-1.0, 1.0),
         ..PadState::default()
@@ -2314,6 +2193,39 @@ fn vehicle_audio_pad(bindings: &[Binding], hashes: &[u32], keys: &[KeyState], bu
 pub(super) fn direct_pad(keys: &[KeyState], buttons: u32, seat: crate::vehicle::Seat, enabled: bool, wheel_active: bool, motion: (f32, f32, i32)) -> PadState {
     if !enabled { return PadState::default(); }
     let Some(hashes) = HASHES.get() else { return PadState::default() };
+    let menu_mode = FRONTEND_MENU_MODE.load(Ordering::Acquire);
+    if matches!(menu_mode, 1 | 3) {
+        let now = super::now();
+        let scroll = *FRONTEND_MENU_NAV.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pad = PadState::default();
+        if mouse::bound_vk_held(keys, buttons, 0x20) { pad.buttons |= A; }
+        if mouse::bound_vk_held(keys, buttons, b'R') { pad.buttons |= X; }
+        for (key, button) in [(b'W', super::UP), (b'S', super::DOWN), (b'A', super::LEFT), (b'D', super::RIGHT)] {
+            if mouse::bound_vk_held(keys, buttons, key) { pad.buttons |= button; }
+        }
+        if now < scroll.0 { pad.buttons |= scroll.1; }
+        return pad;
+    }
+    if VEHICLE_SHOP.load(Ordering::Acquire) {
+        let scroll = *FRONTEND_MENU_NAV.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pad = PadState::default();
+        if !FOOT_SHOP.load(Ordering::Acquire) {
+        if super::now() < scroll.0 { pad.buttons |= scroll.1; }
+        for (key, button) in [(b'W', super::UP), (b'S', super::DOWN)] {
+            if mouse::bound_vk_held(keys, buttons, key) { pad.buttons |= button; }
+        }
+        }
+        for (key, button) in [(0x20, A), (b'R', B), (b'A', super::LEFT), (b'D', super::RIGHT)] {
+            if mouse::bound_vk_held(keys, buttons, key) { pad.buttons |= button; }
+        }
+        return pad;
+    }
+    if FOOT_RADIO_MENU.load(Ordering::Acquire) && seat == crate::vehicle::Seat::None {
+        let mut pad = PadState::default();
+        if buttons & mouse::MB_LEFT != 0 { pad.buttons |= super::LEFT_SHOULDER; }
+        if buttons & mouse::MB_RIGHT != 0 { pad.buttons |= RIGHT_SHOULDER; }
+        return pad;
+    }
     let audio = vehicle_audio_active();
     let radar = radar_active() && mouse::mouse_captured();
     let base = mouse::action_bindings();
@@ -2321,7 +2233,13 @@ pub(super) fn direct_pad(keys: &[KeyState], buttons: u32, seat: crate::vehicle::
     let bindings = if audio { effective_bindings(Scene::VehicleAudio, base, hashes).0 }
         else if counter { effective_bindings(Scene::GrappleCounter, base, hashes).0 } else { base };
     let mut pad = if audio {
-        vehicle_audio_pad(&bindings, hashes, keys, buttons)
+        static TAB_SCROLL: Mutex<(u64, i32)> = Mutex::new((0, 0));
+        let now = super::now();
+        let mut scroll = TAB_SCROLL.lock().unwrap_or_else(|e| e.into_inner());
+        if motion.2 != 0 { *scroll = (now + 65_000, motion.2.signum()); }
+        let wheel = if now < scroll.0 { scroll.1 } else { 0 };
+        drop(scroll);
+        vehicle_audio_pad(&bindings, hashes, keys, buttons, wheel)
     } else if seat == crate::vehicle::Seat::AircraftPilot && !wheel_active {
         flight_pad(&bindings, hashes, keys, buttons)
     } else { PadState::default() };
@@ -2368,6 +2286,10 @@ pub(crate) unsafe fn install(hash: &str, base: usize) -> Result<(), String> {
     // SAFETY: the verified title build and call target identify this context activation site.
     unsafe { larp_loader::callhook::redirect_call(base + 0x019c_fab2, base + 0x041c_a020, scene_context).map_err(|e| e.to_string())?; }
     BASE.store(base, Ordering::Release);
+    #[cfg(windows)]
+    if let Some(hashes) = HASHES.get() {
+        larp_game::prompts::vehicle_rev_observer(vehicle_ring::frame, vehicle_ring::active, ACCELERATE.map(|index| hashes[index]));
+    }
     Ok(())
 }
 
@@ -2392,6 +2314,21 @@ impl ActionValues {
     fn get(&self, hash: &u32) -> Option<&f32> {
         self.0.binary_search_by_key(hash, |&(key, _)| key).ok().map(|index| &self.0[index].1)
     }
+
+    /// Leaves the action to the title: a controller's button for it counts, which a written 0 would cover.
+    fn remove(&mut self, hash: u32) {
+        if let Ok(index) = self.0.binary_search_by_key(&hash, |&(key, _)| key) { self.0.remove(index); }
+    }
+
+    /// A further key of the action, beside the configured ones.
+    fn also(&mut self, hash: u32, held: bool) {
+        if held { self.insert(hash, 1.0); }
+    }
+
+    /// A key in place of the configured ones, which mean something else here.
+    fn only(&mut self, hash: u32, held: bool) {
+        if held { self.insert(hash, 1.0); } else { self.remove(hash); }
+    }
 }
 
 struct FrameScratch {
@@ -2403,6 +2340,7 @@ struct FrameScratch {
     current: ActionValues,
     previous: ActionValues,
     writes: Vec<(u32, f32)>,
+    controls: controls::Controls,
 }
 
 impl Default for FrameScratch {
@@ -2417,6 +2355,7 @@ impl Default for FrameScratch {
             current: ActionValues(Vec::with_capacity(actions)),
             previous: ActionValues(Vec::with_capacity(actions)),
             writes: Vec::with_capacity(actions * 2),
+            controls: controls::Controls::default(),
         }
     }
 }
@@ -2463,7 +2402,21 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 { return; }
     let (contexts, count) = contexts_at_input_tick(base);
-    let contexts = &contexts[..count];
+    scratch.controls.tick(base);
+    if !act(scratch, &contexts[..count]) { return; }
+    // SAFETY: the hash-checked title API accepts a registered action and finite value.
+    let set: unsafe extern "system" fn(u32, u32, f32) -> bool = unsafe { std::mem::transmute(base + SET_ACTION) };
+    for &(hash, value) in &scratch.writes {
+        for group in [0, 1, 2] {
+            // SAFETY: called on the title input thread with its own action hash.
+            unsafe { set(group, hash, value); }
+        }
+    }
+}
+
+/// Works out what the keyboard and the mouse do on this input tick under the title's `contexts`, and leaves in
+/// `scratch.writes` the actions to set. `false`: nothing is known for this tick, and nothing is set.
+fn act(scratch: &mut FrameScratch, contexts: &[u32]) -> bool {
     let call_present = contexts.contains(&0x376b_7fd9);
     larp_game::prompts::phone_call_context(call_present, true);
     let candidate = puzzle_from_contexts(contexts);
@@ -2475,10 +2428,18 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     {
         set_puzzle_mode(mouse::PuzzleMode::None, 0);
     }
-    let FrameScratch { keys, presses: key_presses, filtered, pool_filtered, counter_filtered, current, previous, writes } = scratch;
-    let Some(allowed) = sample(&HOST, keys, key_presses) else { return };
+    let FrameScratch { keys, presses: key_presses, filtered, pool_filtered, counter_filtered, current, previous, writes, controls } = scratch;
+    let Some(allowed) = sample(&HOST, keys, key_presses) else { return false };
     let (buttons, dx, dy, wheel) = mouse::action_motion();
     let enabled = allowed && mouse::mnk_enabled();
+    let arcade_selection = enabled && mouse::mouse_captured() && contexts.contains(&name_hash("OnFoot"))
+        && contexts.contains(&0x3b23_f0a2) && contexts.contains(&0xf44a_b179)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    ARCADE_SELECTION_ACTIVE.store(arcade_selection, Ordering::Release);
+    larp_game::prompts::arcade_selection_prompt(arcade_selection);
+    let couch_tv = enabled && mouse::mouse_captured() && contexts.contains(&name_hash("OnFoot"))
+        && contexts.contains(&0x93ed_4b55) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    larp_game::prompts::couch_television_prompt(couch_tv);
     let now = super::now();
     if contexts.contains(&0x4f7f_8071) { CAMERA_VIEW_CONTEXT_AT.store(now.saturating_add(1), Ordering::Release); }
     if !contexts.contains(&name_hash("InVehicle")) || contexts.contains(&0x4418_df2d) || contexts.contains(&0xd60d_9673) {
@@ -2486,6 +2447,67 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     }
     let camera_at = CAMERA_VIEW_CONTEXT_AT.load(Ordering::Acquire);
     larp_game::prompts::camera_view_prompt(enabled && camera_at != 0 && now.saturating_sub(camera_at - 1) <= 2_000_000);
+    let tv_game_hit = if contexts.iter().any(|context| [0x947a_35e5, 0x929e_0a34].contains(context)) { 1u8 }
+        else if contexts.iter().any(|context| [0xc8a2_cac4, 0xb8a7_0c2e, 0xa21d_5243].contains(context)) { 2 }
+        else if contexts.iter().any(|context| [0xdd4d_bd7a, 0x7fb8_07a3].contains(context)) { 3 }
+        else if contexts.contains(&0xdd1e_5fa9) { 4 }
+        else { 0 };
+    if tv_game_hit != 0 { ACTIVE_TV_GAME.store(tv_game_hit, Ordering::Release); }
+    if !contexts.contains(&name_hash("OnFoot")) || contexts.contains(&0x93ed_4b55) || contexts.contains(&0x3b23_f0a2) {
+        ACTIVE_TV_GAME.store(0, Ordering::Release);
+    }
+    let tv_game = if enabled && mouse::mouse_captured() && contexts.contains(&name_hash("OnFoot"))
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673)
+    {
+        ACTIVE_TV_GAME.load(Ordering::Acquire)
+    } else { 0 };
+    let video_game = tv_game == 1;
+    VIDEO_GAME_ACTIVE.store(video_game, Ordering::Release);
+    VIDEO_GAME_MENU_ACTIVE.store(video_game && contexts.contains(&0xfb6f_e25b), Ordering::Release);
+    larp_game::prompts::video_game_mouse_prompt(video_game);
+    let video_game_move = tv_game == 2;
+    NEW_VIDEO_GAME_ACTIVE.store(video_game_move, Ordering::Release);
+    NEW_VIDEO_GAME_MENU_ACTIVE.store(video_game_move && contexts.contains(&0xfb6f_e25b), Ordering::Release);
+    if !video_game_move || contexts.iter().any(|context| [0xc8a2_cac4, 0xb8a7_0c2e].contains(context)) {
+        TWIN_SHOOTER_ACTIVE.store(false, Ordering::Release);
+    } else if contexts.contains(&0xa21d_5243) {
+        TWIN_SHOOTER_ACTIVE.store(true, Ordering::Release);
+    }
+    larp_game::prompts::video_game_move_prompt(video_game_move);
+    larp_game::prompts::video_game_twin_prompt(video_game_move && (TWIN_SHOOTER_ACTIVE.load(Ordering::Acquire) || contexts.contains(&0xb8a7_0c2e)));
+    let third_video_game = tv_game == 3;
+    THIRD_VIDEO_GAME_ACTIVE.store(third_video_game, Ordering::Release);
+    larp_game::prompts::third_video_game_prompt(third_video_game);
+    THIRD_VIDEO_GAME_MENU_ACTIVE.store(third_video_game && contexts.contains(&0xfb6f_e25b), Ordering::Release);
+    let fourth_video_game = tv_game == 4;
+    FOURTH_VIDEO_GAME_ACTIVE.store(fourth_video_game, Ordering::Release);
+    larp_game::prompts::fourth_video_game_prompt(fourth_video_game);
+    if contexts.contains(&0xb20a_18ce) { PHONE_QE_CONTEXT_AT.store(now.saturating_add(1), Ordering::Release); }
+    if !contexts.contains(&0x908c_e3b8) || contexts.contains(&0x4418_df2d) || contexts.contains(&0xd60d_9673) { PHONE_QE_CONTEXT_AT.store(0, Ordering::Release); }
+    let phone_qe_at = PHONE_QE_CONTEXT_AT.load(Ordering::Acquire);
+    let phone_qe = enabled && mouse::mouse_captured() && contexts.contains(&0x908c_e3b8)
+        && phone_qe_at != 0 && now.saturating_sub(phone_qe_at - 1) <= 300_000;
+    PHONE_QE_ACTIVE.store(phone_qe, Ordering::Release);
+    let phone_qe_prompt = enabled && mouse::mouse_captured() && contexts.contains(&0x908c_e3b8)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    larp_game::prompts::phone_qe_prompt(phone_qe_prompt);
+    if contexts.contains(&0x0f1b_373c) { MENU_QEF_CONTEXT_AT.store(now.saturating_add(1), Ordering::Release); }
+    if !contexts.contains(&name_hash("OnFoot")) || contexts.contains(&0x4418_df2d) || contexts.contains(&0xd60d_9673) { MENU_QEF_CONTEXT_AT.store(0, Ordering::Release); }
+    let menu_qef_at = MENU_QEF_CONTEXT_AT.load(Ordering::Acquire);
+    let menu_qef = enabled && mouse::mouse_captured() && menu_qef_at != 0 && now.saturating_sub(menu_qef_at - 1) <= 300_000;
+    MENU_QEF_ACTIVE.store(menu_qef, Ordering::Release);
+    if contexts.contains(&0x836f_4ab0) { CONTEXT_R_CONTEXT_AT.store(now.saturating_add(1), Ordering::Release); }
+    if !contexts.contains(&name_hash("OnFoot")) || contexts.contains(&0x4418_df2d) || contexts.contains(&0xd60d_9673) { CONTEXT_R_CONTEXT_AT.store(0, Ordering::Release); }
+    let context_r_at = CONTEXT_R_CONTEXT_AT.load(Ordering::Acquire);
+    let context_r = enabled && mouse::mouse_captured() && context_r_at != 0 && now.saturating_sub(context_r_at - 1) <= 300_000;
+    CONTEXT_R_ACTIVE.store(context_r, Ordering::Release);
+    if contexts.contains(&0x313f_c4c4) { SERVE_CONTEXT_AT.store(now.saturating_add(1), Ordering::Release); }
+    if !contexts.contains(&name_hash("OnFoot")) || contexts.contains(&0x4418_df2d) || contexts.contains(&0xd60d_9673) { SERVE_CONTEXT_AT.store(0, Ordering::Release); }
+    let serve_at = SERVE_CONTEXT_AT.load(Ordering::Acquire);
+    let serving = enabled && mouse::mouse_captured() && serve_at != 0 && now.saturating_sub(serve_at - 1) <= 300_000;
+    SERVE_ACTIVE.store(serving, Ordering::Release);
+    let video_game_cards = video_game_move && contexts.contains(&0xfb6f_e25b);
+    larp_game::prompts::video_game_cards_prompt(video_game_cards || (video_game && contexts.contains(&0xfb6f_e25b)));
     if contexts.contains(&0x8109_6616) { MOSQUITO_CONTEXT_AT.store(now.saturating_add(1), Ordering::Release); }
     let at = MOSQUITO_CONTEXT_AT.load(Ordering::Acquire);
     let mosquito = enabled && mouse::mouse_captured() && contexts.contains(&name_hash("OnFoot"))
@@ -2500,7 +2522,7 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
         MOSQUITO_MOTION_AT.store(0, Ordering::Release);
         if contexts.contains(&0x4418_df2d) || contexts.contains(&0xd60d_9673) { MOSQUITO_CONTEXT_AT.store(0, Ordering::Release); }
     }
-    let timed = enabled && mouse::mouse_captured() && timed_control_active(base);
+    let timed = enabled && mouse::mouse_captured() && controls.timed();
     larp_game::prompts::timed_mouse_prompt(timed);
     thread_local! { static TIMED_POSITION: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) }; }
     let timed_position = TIMED_POSITION.with(|position| {
@@ -2525,10 +2547,43 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
         filtered.extend(keys.iter().copied().filter(|key| !claimed(key)));
         filtered.as_slice()
     } else { keys.as_slice() };
-    let Some(hashes) = HASHES.get() else { return };
+    let Some(hashes) = HASHES.get() else { return false };
     let escape_held = mouse::bound_vk_held(keys, 0, 0x1b);
     let escape_pressed = key_presses.iter().any(|(key, _)| key.virtual_key == 0x1b);
     let scene = scene_at_input_tick(contexts, escape_held, escape_pressed);
+    let safe_entry = enabled && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0xad32_6389)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    SAFE_ENTRY.store(safe_entry, Ordering::Release);
+    let paint_dialog = enabled && [name_hash("InVehicle"), 0x7685_ccab, 0xb0b2_2500, 0xd60d_9673]
+        .iter().all(|hash| contexts.contains(hash));
+    let foot_shop_dialog = enabled && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0xd60d_9673)
+        && (!contexts.iter().any(|hash| [0x7685_ccab, 0xb0b2_2500].contains(hash)));
+
+    let paint_type = enabled && scene == Scene::Wardrobe && contexts.contains(&name_hash("InVehicle"))
+        && contexts.contains(&0xed4a_bc4c) && !contexts.contains(&0xd60d_9673);
+    larp_game::prompts::paint_shop_prompts(paint_dialog || foot_shop_dialog, paint_type);
+    let menu = enabled && contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    let vehicle_menu = menu && contexts.contains(&name_hash("InVehicle"));
+    let frontend_menu = vehicle_menu;
+    let foot_frontend = menu && contexts.contains(&name_hash("OnFoot"));
+    let call_menu = menu && call_present && (vehicle_menu || contexts.contains(&name_hash("OnFoot")));
+    FRONTEND_MENU_MODE.store(if frontend_menu { 1 } else if foot_frontend { 3 } else if call_menu { 2 } else { 0 }, Ordering::Release);
+    larp_game::prompts::frontend_menu_controls(frontend_menu || foot_frontend || call_menu, frontend_menu || foot_frontend);
+    let foot_radio = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+        && contexts.contains(&0x2fa3_a5a7)
+        && !contexts.iter().any(|context| matches!(*context, 0x4418_df2d | 0xd60d_9673));
+    FOOT_RADIO_MENU.store(foot_radio, Ordering::Release);
+    larp_game::prompts::foot_radio_menu_prompt(foot_radio);
+    static AUDIO_PROMPT_UNTIL: AtomicU64 = AtomicU64::new(0);
+    let now = super::now();
+    let in_vehicle = enabled && contexts.contains(&name_hash("InVehicle"))
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    if scene == Scene::VehicleAudio {
+        AUDIO_PROMPT_UNTIL.store(now + 300_000, Ordering::Relaxed);
+    } else if !in_vehicle || scene != Scene::Normal {
+        AUDIO_PROMPT_UNTIL.store(0, Ordering::Relaxed);
+    }
+    larp_game::prompts::vehicle_audio_transition_prompt(in_vehicle && now < AUDIO_PROMPT_UNTIL.load(Ordering::Relaxed));
     thread_local! { static MEDITATION_POSITION: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) }; }
     let meditation_position = MEDITATION_POSITION.with(|position| {
         let (x, y) = position.get();
@@ -2538,8 +2593,41 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     });
     let puzzle = if enabled && mouse::mouse_captured() { candidate } else { mouse::PuzzleMode::None };
     set_puzzle_mode(puzzle, if puzzle == mouse::PuzzleMode::None { 0 } else { candidate_context });
+    thread_local! {
+        static FOCUS_SEEN: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+        static FOCUS_LATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let focus_context = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"));
+    let target = focus_context && controls.focus_target();
+    let focus = FOCUS_SEEN.with(|seen| FOCUS_LATCH.with(|held| {
+        let now = Instant::now();
+        if !focus_context { seen.set(None); held.set(false); return false; }
+        if target { seen.set(Some(now)); }
+        if buttons & mouse::MB_RIGHT == 0 { held.set(false); }
+        else if seen.get().is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_millis(300)) { held.set(true); }
+        held.get()
+    }));
+    FOCUS_HELD.store(focus, Ordering::Release);
+    larp_game::prompts::focus_mouse_prompt(focus_context && (target || focus));
     CURRENT_SCENE.store(scene as u8, Ordering::Release);
+    larp_game::prompts::wardrobe_prompt(scene == Scene::Wardrobe && enabled);
+    larp_game::prompts::shop_return_prompt(enabled && mouse::mouse_captured() && scene == Scene::OnFootShop
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673));
+    larp_game::prompts::television_prompt(scene == Scene::Television && enabled);
+    larp_game::prompts::television_view_prompt(scene == Scene::TelevisionView && enabled);
+    larp_game::prompts::alarm_prompt(scene == Scene::Alarm && enabled);
+    larp_game::prompts::bomb_placement_prompt(scene == Scene::BombPlacement && enabled);
     larp_game::prompts::nightclub_prompt(scene == Scene::Nightclub && enabled, buttons & mouse::MB_RIGHT != 0);
+    let talk_choice = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+        && contexts.contains(&0xbf02_50a2);
+    let dance_stop = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+        && contexts.contains(&0x4d5d_dfae);
+    larp_game::prompts::context_interaction_prompts(talk_choice, dance_stop);
+    larp_game::prompts::binocular_mouse_prompt(enabled && scene == Scene::Normal
+        && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0x632d_f0af));
+    larp_game::prompts::contextual_ad_prompt(enabled && contexts.contains(&name_hash("OnFoot"))
+        && contexts.contains(&0xbf02_50a2)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673));
     larp_game::prompts::browse_mouse_prompt(scene == Scene::Browse && enabled);
     larp_game::prompts::gym_space_prompt(scene == Scene::GymWorkout && enabled);
     larp_game::prompts::radar_location_prompt(scene == Scene::Radar && enabled);
@@ -2568,6 +2656,7 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     ].into_iter().all(|(index, expected)| target_binding(&bindings, hashes, index)
         .is_some_and(|binding| binding.sources == expected));
     larp_game::prompts::meditation_prompt(enabled && scene == Scene::Meditation && meditation_defaults);
+    larp_game::prompts::paper_inspect_zoom_prompt(enabled && scene == Scene::PaperInspect);
     let now = super::now();
     let gym_enabled = enabled && mouse::mouse_captured() && gym_active(now);
     gym_values(&bindings, hashes, action_keys, buttons, gym_enabled, now);
@@ -2578,9 +2667,9 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
         Err(std::sync::TryLockError::WouldBlock) => None,
     };
     if let Some(mut publication) = publication {
-        publication.update(scene, base_bindings, || {
+        publication.update(scene, Arc::clone(&base_bindings), || {
             if !larp_game::prompts::update_action_keys(binding_prompts(&bindings, hashes)) { return false; }
-            larp_game::prompts::phone_button_actions((scene == Scene::Phone).then_some([hashes[433], hashes[434], hashes[443], hashes[444]]));
+            larp_game::prompts::phone_button_actions((scene == Scene::Phone).then_some([hashes[433], hashes[434], hashes[381], hashes[380]]));
             larp_game::prompts::photo_button_actions((scene == Scene::Photo).then_some([hashes[65], hashes[66], hashes[6], hashes[7], hashes[435], hashes[436], hashes[423], hashes[424]]));
             larp_game::prompts::vehicle_audio_actions((scene == Scene::VehicleAudio).then_some([hashes[393], hashes[443], hashes[444], hashes[450], hashes[799], hashes[800]]));
             larp_game::prompts::nightclub_keys((scene == Scene::Nightclub).then(|| nightclub_keys(&bindings, hashes)));
@@ -2590,7 +2679,15 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             true
         });
     }
+    let withdraw = enabled && mouse::mouse_captured() && contexts.contains(&0x099f_0fed) && controls.withdraw();
+    let cash_prompt = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+        && contexts.contains(&0x099f_0fed) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    larp_game::prompts::withdraw_prompt(withdraw || cash_prompt);
+    let atm = enabled && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0x7685_4af7)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    larp_game::prompts::atm_prompt(atm);
     let on_map = scene != Scene::Photo && crate::mapmouse::is_map_active();
+    larp_game::prompts::map_menu_prompt(enabled && on_map);
     let map_events = on_map && crate::mapmouse::native_events_available();
     let world_mouse = mouse::mouse_captured() && !on_map && crate::mousehook::camera_live();
     let wheel_held = native_wheel(&bindings, hashes, action_keys, buttons);
@@ -2599,12 +2696,31 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     thread_local! {
         static PHOTO_DIALOG: std::cell::RefCell<PhotoDialogGate> = std::cell::RefCell::new(PhotoDialogGate::default());
         static FRONTEND_CONFIRM: std::cell::RefCell<PhotoDialogGate> = std::cell::RefCell::new(PhotoDialogGate::default());
+        static LIST_CONFIRM: std::cell::RefCell<PhotoDialogGate> = std::cell::RefCell::new(PhotoDialogGate::default());
+        static TRUNK_CANCEL: std::cell::RefCell<PhotoDialogGate> = std::cell::RefCell::new(PhotoDialogGate::default());
         static PHONE_TOGGLE: std::cell::RefCell<PhoneToggleGate> = std::cell::RefCell::new(PhoneToggleGate::default());
     }
     let allow_dialog_cancel = PHOTO_DIALOG.with(|gate| gate.borrow_mut().allow_cancel(matches!(scene, Scene::PhotoDialog | Scene::FrontendDialog), escape_held));
-    let enter_held = mouse::bound_vk_held(keys, 0, 0x0d);
-    let allow_dialog_confirm = FRONTEND_CONFIRM.with(|gate| gate.borrow_mut().allow_cancel(scene == Scene::FrontendDialog, enter_held));
+    let confirm_held = mouse::bound_vk_held(keys, 0, 0x20);
+    let allow_dialog_confirm = FRONTEND_CONFIRM.with(|gate| gate.borrow_mut().allow_cancel(scene == Scene::FrontendDialog, confirm_held));
+    let list_active = enabled && (contexts.contains(&0x495b_b41a) || contexts.contains(&0x099f_0fed))
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    let list_confirm = LIST_CONFIRM.with(|gate| gate.borrow_mut().allow_cancel(list_active, mouse::bound_vk_held(keys, buttons, 0x20)));
+    LIST_CONFIRM_BLOCKED.store(!list_confirm, Ordering::Release);
+    let trunk_menu = contexts.contains(&0x1daf_09ec) && contexts.contains(&0x495b_b41a);
+    let trunk_cancel = TRUNK_CANCEL.with(|gate| gate.borrow_mut().allow_cancel(trunk_menu, mouse::bound_vk_held(keys, 0, b'R')));
+    TRUNK_CANCEL_BLOCKED.store(!trunk_cancel, Ordering::Release);
     let phone = scene == Scene::Phone;
+    let phone_amount = enabled && phone && mouse::mouse_captured() && !call_present
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) && controls.phone_amount();
+    PHONE_AMOUNT_ACTIVE.store(phone_amount, Ordering::Release);
+    PHONE_QE_ACTIVE.store(phone_qe || (phone_qe_prompt && !phone_amount), Ordering::Release);
+    larp_game::prompts::phone_amount_prompt(phone_amount);
+    let gallery_actions = if enabled && phone && contexts.contains(&0x908c_e3b8) { controls.gallery_menu() } else { None };
+    let gallery_view = gallery_actions == Some([1, 1]);
+    larp_game::prompts::gallery_view_prompt(gallery_view);
+    let phone_home = phone && (contexts.contains(&0xeac5_f72d) || gallery_actions == Some([1, 0])) && !call_present
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
     let incoming_call = incoming_phone_call(scene, contexts);
     let answer_value = binding_value(&bindings, hashes, 56, action_keys, buttons);
     larp_game::prompts::phone_call_context(call_present, answer_value > 0.0);
@@ -2626,6 +2742,26 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     pool_filtered.clear();
     if pool_aim { pool_filtered.extend(action_keys.iter().copied().filter(|key| ![b'F', 0x20].contains(&key.virtual_key))); }
     let game_keys = if pool_aim { pool_filtered.as_slice() } else { action_keys };
+    let autopilot = enabled && mouse::mouse_captured() && contexts.contains(&name_hash("InVehicle"))
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) && controls.autopilot();
+    let onfoot_shop = enabled && matches!(scene, Scene::Wardrobe | Scene::OnFootShop) && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0xed4a_bc4c);
+    let shop_confirm_active = enabled && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0xed4a_bc4c)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    SHOP_RETURN_CONTEXT_ACTIVE.store(shop_confirm_active, Ordering::Release);
+    let shop_unload = shop_confirm_active && controls.shop_unload();
+    SHOP_UNLOAD_ACTIVE.store(shop_unload, Ordering::Release);
+    larp_game::prompts::shop_unload_prompt(shop_unload);
+    let vehicle_shop = enabled && contexts.contains(&name_hash("InVehicle")) && contexts.contains(&0xed4a_bc4c)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    let foot_shop = enabled && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0xed4a_bc4c)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    FOOT_SHOP.store(foot_shop, Ordering::Release);
+    let ammo_refill = foot_shop && controls.state(hashes[448]) == 1;
+    let outfit_save = foot_shop && contexts.contains(&0x7685_ccab) && !shop_unload && !ammo_refill;
+    larp_game::prompts::shop_extra_prompts(foot_shop, ammo_refill, outfit_save);
+    VEHICLE_SHOP.store(vehicle_shop || foot_shop, Ordering::Release);
+    larp_game::prompts::vehicle_shop_controls(vehicle_shop || foot_shop);
+    let shop_ad = (onfoot_shop || vehicle_shop) && (mouse::bound_vk_held(game_keys, 0, b'A') || mouse::bound_vk_held(game_keys, 0, b'D'));
     counter_filtered.clear();
     if scene == Scene::GrappleCounter {
         let counter_binding = target_binding(&bindings, hashes, 322);
@@ -2633,6 +2769,36 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             binding.sources.iter().any(|&(sign, source)| sign > 0.0 && matches!(source, Source::Key(vk) if mouse::bound_vk_held(&[*key], 0, vk)))
         })));
     }
+    let throw_active = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+        && controls.state(controls::THROW) == 2;
+    let vehicle_arm = enabled && scene == Scene::Normal && contexts.contains(&name_hash("InVehicle"))
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673)
+        && controls.state(controls::VEHICLE_ARM) > 0;
+    larp_game::prompts::vehicle_arm_prompt(vehicle_arm);
+    let view_menu = {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let eligible = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+            && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+        if !eligible {
+            LAST.store(0, Ordering::Relaxed);
+            false
+        } else {
+            if contexts.contains(&0x0e6c_74b1) { LAST.store(now.saturating_add(1), Ordering::Relaxed); }
+            let at = LAST.load(Ordering::Relaxed);
+            at != 0 && now.saturating_sub(at - 1) <= 250_000
+        }
+    };
+    let menu_scroll = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+        && contexts.contains(&0xb478_7757) && !contexts.contains(&0xbf42_2ddf)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    MENU_SCROLL_ACTIVE.store(menu_scroll, Ordering::Release);
+    larp_game::prompts::view_menu_prompt(view_menu);
+    larp_game::prompts::menu_scroll_prompt(menu_scroll);
+    larp_game::prompts::computer_move_prompt(enabled && contexts.contains(&0xbf42_2ddf)
+        && (contexts.contains(&0xf44a_b179) || contexts.contains(&0xb478_7757))
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673));
+    // What the player's own binding of an action says, whatever this scene makes of it.
+    let configured = |index| binding_value(&base_bindings, hashes, index, keys, buttons) > 0.0;
     current.0.clear();
     if enabled {
         for binding in bindings.iter() {
@@ -2644,6 +2810,12 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             if scene == Scene::Fishing && hashes.get(658..=660).is_some_and(|axes| axes.contains(&hash)) { continue; }
             // Shooting is exclusively supplied by the existing right-trigger path.
             if Some(hash) == hashes.get(51).copied() { continue; }
+            if throw_active && buttons & mouse::MB_LEFT != 0
+                && [53, 135, 152, 309, 310, 313, 314, 319, 320, 335, 689, 819]
+                    .into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
+            if vehicle_arm && (Some(hash) == hashes.get(306).copied()
+                || (wheel != 0 && [36, 37, 466, 467].into_iter().any(|index| Some(hash) == hashes.get(index).copied()))) { continue; }
+            if focus_context && Some(hash) == hashes.get(837).copied() && mouse::bound_vk_held(action_keys, buttons, b'X') { continue; }
             if seat != crate::vehicle::Seat::None && binding.name == "input_veh_open_vehicle_menu" { continue; }
             if !allow_dialog_cancel && Some(hash) == hashes.get(671).copied() { continue; }
             if !allow_dialog_confirm && Some(hash) == hashes.get(670).copied() { continue; }
@@ -2658,8 +2830,23 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             }
             if [56, 375, 387, 397, 426].into_iter().any(|index| Some(hash) == hashes.get(index).copied()
                 && phone_action_suppressed(index, phone, incoming_call, phone_wait_release)) { continue; }
+            if foot_radio && [825, 826, 828, 829].into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
             if scene == Scene::VehicleAudio && [393, 443, 444, 450, 799, 800, 825, 826, 828, 829]
                 .into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
+            if shop_unload && mouse::bound_vk_held(game_keys, buttons, b'E') && Some(hash) == hashes.get(434).copied() { continue; }
+            if shop_unload && mouse::bound_vk_held(game_keys, buttons, b'F') && Some(hash) == hashes.get(428).copied() { continue; }
+            if shop_ad && [378, 379, 441, 442, 451].into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
+            if arcade_selection && ((Some(hash) == hashes.get(61).copied() && mouse::bound_vk_held(game_keys, buttons, b'R'))
+                || (Some(hash) == hashes.get(427).copied() && mouse::bound_vk_held(game_keys, buttons, 0x20))
+                || (Some(hash) == hashes.get(394).copied() && mouse::bound_vk_held(game_keys, buttons, 0x1b))) { continue; }
+            if (video_game_cards || (video_game && contexts.contains(&0xfb6f_e25b))) && [441, 442].into_iter().any(|index| Some(hash) == hashes.get(index).copied())
+                && (mouse::bound_vk_held(game_keys, 0, b'A') || mouse::bound_vk_held(game_keys, 0, b'D')) { continue; }
+            if video_game_cards && [401, 434].into_iter().any(|index| Some(hash) == hashes.get(index).copied())
+                && mouse::bound_vk_held(game_keys, 0, b'E') { continue; }
+            if phone_home && [400, 401, 433, 434].into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
+            if phone_amount && [(431, 0x25), (432, 0x27)].into_iter().any(|(index, key)| Some(hash) == hashes.get(index).copied()
+                && mouse::bound_vk_held(game_keys, 0, key)) { continue; }
+            if video_game && Some(hash) == hashes.get(362).copied() && mouse::bound_vk_held(game_keys, 0, b'M') { continue; }
             if action_is_handled_natively(binding, hash, hashes) { continue; }
             if wheel_active && [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 36, 37].into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
             if flight_action_uses_pad(seat, hash, hashes) { continue; }
@@ -2668,9 +2855,12 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             let direct_look = crate::mousehook::active() && (Some(hash) == hashes.get(6).copied() || Some(hash) == hashes.get(7).copied());
             let action_buttons = gym_action_buttons(hash, hashes, if counter_mouse { buttons & !mouse::MB_LEFT } else { buttons }, gym_enabled);
             let binding_keys = if scene == Scene::GrappleCounter { counter_filtered.as_slice() } else { game_keys };
-            let action_wheel = if scene == Scene::Fishing { 0 } else { wheel };
-            let action_dx = if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dx };
-            let action_dy = if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dy };
+            let action_wheel = if scene == Scene::Fishing || (phone_home && [380, 381, 389, 414, 415, 429, 430, 435, 436, 437, 438]
+                .into_iter().any(|index| Some(hash) == hashes.get(index).copied())) { 0 } else { wheel };
+            let no_drag_motion = video_game_move
+                && [820, 821].into_iter().any(|index| Some(hash) == hashes.get(index).copied());
+            let action_dx = if direct_look || no_drag_motion || puzzle != mouse::PuzzleMode::None { 0.0 } else { dx };
+            let action_dy = if direct_look || no_drag_motion || puzzle != mouse::PuzzleMode::None { 0.0 } else { dy };
             let mut value = if wheel_held && Some(hash) == hashes.get(560).copied() {
                 evaluate_quick_equip_while_wheel_open(
                     binding, &bindings, hashes,
@@ -2686,6 +2876,140 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
                 && crate::vehicle::is_unarmed() == Some(true) && mouse::bound_vk_held(action_keys, buttons, 0x01) { value = 1.0; }
             if value != 0.0 { current.insert(hash, value); }
         }
+    }
+    if focus {
+        for index in [52, 151, 307, 528, 684] {
+            if let Ok(index) = current.0.binary_search_by_key(&hashes[index], |&(key, _)| key) { current.0.remove(index); }
+        }
+        for index in [96, 309, 310, 405, 837] { current.insert(hashes[index], 1.0); }
+    }
+    if vehicle_arm {
+        static ARM_WHEEL_VALUE: AtomicU32 = AtomicU32::new(0);
+        static ARM_WHEEL_UNTIL: AtomicU64 = AtomicU64::new(0);
+        if wheel != 0 {
+            let dir = -(wheel.signum() as f32);
+            let prev_dir = f32::from_bits(ARM_WHEEL_VALUE.load(Ordering::Relaxed));
+            let prev_until = ARM_WHEEL_UNTIL.load(Ordering::Relaxed);
+            let base_time = if prev_dir == dir && prev_until > now { prev_until } else { now };
+            let notches = u64::from((wheel.unsigned_abs() / 120).max(1));
+            let until = base_time.saturating_add(420_000 * notches).min(now.saturating_add(1_260_000));
+            ARM_WHEEL_VALUE.store(dir.to_bits(), Ordering::Relaxed);
+            ARM_WHEEL_UNTIL.store(until, Ordering::Relaxed);
+        }
+        if now < ARM_WHEEL_UNTIL.load(Ordering::Relaxed) {
+            current.insert(hashes[306], f32::from_bits(ARM_WHEEL_VALUE.load(Ordering::Relaxed)));
+        }
+    }
+    if menu_scroll {
+        for index in [397, 426] {
+            if mouse::bound_vk_held(game_keys, buttons, b'R') {
+                current.insert(hashes[index], 1.0);
+            } else if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) {
+                current.0.remove(position);
+            }
+        }
+    }
+    if couch_tv {
+        current.only(hashes[427], mouse::bound_vk_held(game_keys, buttons, b'E'));
+        if mouse::bound_vk_held(game_keys, buttons, b'R') { current.insert(hashes[426], 1.0); }
+        else if mouse::bound_vk_held(game_keys, buttons, 0x1b) && let Ok(position) = current.0.binary_search_by_key(&hashes[426], |&(hash, _)| hash) { current.0.remove(position); }
+        if mouse::bound_vk_held(game_keys, buttons, b'T') || wheel > 0 { current.insert(hashes[429], 1.0); }
+        else if mouse::bound_vk_held(game_keys, buttons, 0x26) && let Ok(position) = current.0.binary_search_by_key(&hashes[429], |&(hash, _)| hash) { current.0.remove(position); }
+        if wheel < 0 { current.insert(hashes[430], 1.0); }
+        else if mouse::bound_vk_held(game_keys, buttons, 0x28) && let Ok(position) = current.0.binary_search_by_key(&hashes[430], |&(hash, _)| hash) { current.0.remove(position); }
+        for (index, key) in [(431, b'Q'), (432, b'E')] {
+            if mouse::bound_vk_held(game_keys, buttons, key) { current.insert(hashes[index], 1.0); }
+        }
+    }
+    if arcade_selection {
+        for (index, key) in [(425, 0x20), (426, b'R')] {
+            if mouse::bound_vk_held(game_keys, buttons, key) { current.insert(hashes[index], 1.0); }
+            else if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) { current.0.remove(position); }
+        }
+    }
+    if TWIN_SHOOTER_ACTIVE.load(Ordering::Acquire) {
+        if mouse::bound_vk_held(game_keys, buttons, b'R') { current.insert(hashes[755], 1.0); }
+        else if let Ok(position) = current.0.binary_search_by_key(&hashes[755], |&(hash, _)| hash) { current.0.remove(position); }
+        if mouse::bound_vk_held(game_keys, buttons, 0x04) { current.insert(hashes[756], 1.0); }
+        else if let Ok(position) = current.0.binary_search_by_key(&hashes[756], |&(hash, _)| hash) { current.0.remove(position); }
+    }
+    if shop_unload && mouse::bound_vk_held(game_keys, buttons, b'E') { current.insert(hashes[428], 1.0); }
+    if serving {
+        if mouse::bound_vk_held(game_keys, buttons, b'E') { current.insert(hashes[764], 1.0); }
+        else if mouse::bound_vk_held(game_keys, buttons, 0x08) && let Ok(position) = current.0.binary_search_by_key(&hashes[764], |&(hash, _)| hash) { current.0.remove(position); }
+    }
+    if context_r {
+        if mouse::bound_vk_held(game_keys, buttons, b'R') { current.insert(hashes[426], 1.0); }
+        else if mouse::bound_vk_held(game_keys, buttons, 0x1b) && let Ok(position) = current.0.binary_search_by_key(&hashes[426], |&(hash, _)| hash) { current.0.remove(position); }
+    }
+    if atm {
+        for index in [396, 425] { current.also(hashes[index], mouse::bound_vk_held(game_keys, buttons, 0x20)); }
+        for (index, key, old) in [(397, b'R', 0x1b), (426, b'R', 0x1b)] {
+            if mouse::bound_vk_held(game_keys, buttons, key) { current.insert(hashes[index], 1.0); }
+            else if mouse::bound_vk_held(game_keys, buttons, old) && let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) { current.0.remove(position); }
+        }
+        if buttons & mouse::MB_LEFT != 0 { current.insert(hashes[114], 1.0); }
+        else if let Ok(position) = current.0.binary_search_by_key(&hashes[114], |&(hash, _)| hash) { current.0.remove(position); }
+        if !withdraw {
+            if wheel > 0 { current.insert(hashes[439], 1.0); }
+            else if wheel < 0 { current.insert(hashes[440], 1.0); }
+        }
+    }
+    if menu_qef {
+        for (index, key) in [(431, b'Q'), (432, b'E'), (425, b'F')] {
+            current.also(hashes[index], mouse::bound_vk_held(game_keys, buttons, key));
+        }
+    }
+    if phone_qe {
+        for (index, key) in [(431, b'Q'), (432, b'E')] {
+            if mouse::bound_vk_held(game_keys, buttons, key) { current.insert(hashes[index], 1.0); }
+        }
+    }
+    if video_game && contexts.contains(&0xfb6f_e25b) {
+        for (index, key) in [(425, b'F'), (426, b'B'), (431, b'A'), (431, b'Q'), (432, b'D'), (432, b'E')] {
+            if mouse::bound_vk_held(game_keys, 0, key) { current.insert(hashes[index], 1.0); }
+        }
+    }
+    if third_video_game && contexts.contains(&0xfb6f_e25b) {
+        for (index, key) in [(425, b'F'), (426, b'B')] {
+            if mouse::bound_vk_held(game_keys, 0, key) { current.insert(hashes[index], 1.0); }
+        }
+    }
+    if video_game_cards {
+        for (index, key) in [(425, 0x20), (428, b'E'), (426, b'R')] {
+            if mouse::bound_vk_held(game_keys, 0, key) || (index == 426 && mouse::bound_vk_held(game_keys, 0, b'B')) { current.insert(hashes[index], 1.0); }
+            else if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) { current.0.remove(position); }
+        }
+        for (index, key) in [(431, b'A'), (431, b'Q'), (432, b'D'), (432, b'E')] {
+            if mouse::bound_vk_held(game_keys, 0, key) { current.insert(hashes[index], 1.0); }
+        }
+    }
+    if enabled && wheel != 0 && tv_game != 0 && contexts.contains(&0xfb6f_e25b) {
+        // The wheel is the default of these two as well.
+        for index in [435, 436] { current.remove(hashes[index]); }
+        for index in if wheel > 0 { [414, 439] } else { [415, 440] } { current.insert(hashes[index], 1.0); }
+        current.insert(hashes[389], -(wheel.signum() as f32));
+        current.insert(hashes[452], -(wheel.signum() as f32));
+    }
+    if onfoot_shop || vehicle_shop {
+        for (index, key) in [(376, b'A'), (431, b'A'), (377, b'D'), (432, b'D')] {
+            if mouse::bound_vk_held(game_keys, 0, key) { current.insert(hashes[index], 1.0); }
+        }
+    }
+    if enabled && phone_home && wheel != 0 {
+        let indices = if wheel > 0 { [382, 416, 431] } else { [383, 417, 432] };
+        for index in indices { current.insert(hashes[index], 1.0); }
+        current.insert(hashes[388], -(wheel.signum() as f32));
+    }
+    if enabled && scene == Scene::Wardrobe && contexts.contains(&name_hash("InVehicle"))
+        && contexts.contains(&0xed4a_bc4c) && contexts.contains(&0xb0b2_2500) {
+        for (index, key) in [(429, b'W'), (430, b'S'), (431, b'A'), (432, b'D'), (376, b'A'), (377, b'D')] {
+            if mouse::bound_vk_held(game_keys, 0, key) { current.insert(hashes[index], 1.0); }
+        }
+    }
+    if enabled && matches!(scene, Scene::SelectionMenu | Scene::OrderMenu) && wheel != 0 {
+        let indices = if wheel > 0 { [429, 439] } else { [430, 440] };
+        for index in indices { current.insert(hashes[index], 1.0); }
     }
     if enabled && scene == Scene::Nightclub && buttons & mouse::MB_RIGHT != 0 {
         let smoke = f32::from(mouse::bound_vk_held(action_keys, buttons, b'R'));
@@ -2733,6 +3057,20 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     for (index, operation) in [crate::mapmouse::Operation::Waypoint, crate::mapmouse::Operation::Marker].into_iter().enumerate() {
         if map_held[index] && !before[index] { crate::mapmouse::queue_operation(operation, None); }
     }
+    if video_game {
+        if dx != 0.0 { current.insert(hashes[6], dx.clamp(-1.0, 1.0)); }
+        if dy != 0.0 { current.insert(hashes[7], dy.clamp(-1.0, 1.0)); }
+    }
+    if video_game_move && !video_game_cards {
+        let aspect = mouse::captured_aspect();
+        let x = (f32::from_bits(NEW_GAME_AIM_X.load(Ordering::Relaxed)) + dx * 0.10).clamp(-aspect, aspect);
+        let y = (f32::from_bits(NEW_GAME_AIM_Y.load(Ordering::Relaxed)) + dy * 0.10).clamp(-1.0, 1.0);
+        NEW_GAME_AIM_X.store(x.to_bits(), Ordering::Relaxed);
+        NEW_GAME_AIM_Y.store(y.to_bits(), Ordering::Relaxed);
+    } else if !video_game_move {
+        NEW_GAME_AIM_X.store(0.25f32.to_bits(), Ordering::Relaxed);
+        NEW_GAME_AIM_Y.store(0.0f32.to_bits(), Ordering::Relaxed);
+    }
     if enabled && scene == Scene::Meditation {
         // The mouse position and the bound keys (`meditation_action_699/700`) act together.
         for (index, position) in [(699, meditation_position.0), (700, meditation_position.1)] {
@@ -2741,15 +3079,236 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
         }
     }
     if timed { timed_actions(current, hashes, timed_position, buttons & mouse::MB_LEFT != 0); }
-    transitions(previous, current, writes);
-    // SAFETY: the hash-checked title API accepts a registered action and finite value.
-    let set: unsafe extern "system" fn(u32, u32, f32) -> bool = unsafe { std::mem::transmute(base + SET_ACTION) };
-    for &(hash, value) in writes.iter() {
-        for group in [0, 1, 2] {
-            // SAFETY: called on the title input thread with its own action hash.
-            unsafe { set(group, hash, value); }
+    if withdraw {
+        if let Ok(position) = current.0.binary_search_by_key(&hashes[450], |&(hash, _)| hash) { current.0.remove(position); }
+        for (index, pressed) in [(431, wheel < 0), (432, wheel > 0)] {
+            if pressed { current.insert(hashes[index], 1.0); }
+        }
+        for (index, key) in [(431, 0x25), (432, 0x27)] {
+            if wheel == 0 && mouse::bound_vk_held(game_keys, buttons, key) && let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) { current.0.remove(position); }
         }
     }
+    if enabled && contexts.contains(&0x579f_fac8) && contexts.contains(&0x4418_df2d)
+        && !contexts.contains(&0xd60d_9673) && !contexts.contains(&0x376b_7fd9) && !on_map {
+        let left = mouse::bound_vk_held(game_keys, buttons, b'A');
+        let right = mouse::bound_vk_held(game_keys, buttons, b'D');
+        for (index, active) in [(382, left), (416, left), (420, left), (383, right), (417, right), (421, right)] {
+            if active { current.insert(hashes[index], 1.0); }
+        }
+        if left || right { current.insert(hashes[388], f32::from(right) - f32::from(left)); }
+    }
+    if autopilot && mouse::bound_vk_held(game_keys, buttons, b'R') {
+        current.insert(hashes[172], 1.0);
+    } else if autopilot && mouse::bound_vk_held(game_keys, buttons, 0x08) {
+        if let Ok(position) = current.0.binary_search_by_key(&hashes[172], |&(hash, _)| hash) { current.0.remove(position); }
+    }
+    if shop_confirm_active && mouse::bound_vk_held(game_keys, buttons, b'R') { current.insert(hashes[426], 1.0); }
+    if shop_confirm_active {
+        let left = mouse::bound_vk_held(game_keys, buttons, b'A');
+        let right = mouse::bound_vk_held(game_keys, buttons, b'D');
+        if left || right {
+            for index in [378, 379, 441, 442, 451] {
+                if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) { current.0.remove(position); }
+            }
+            for (index, active) in [(376, left), (431, left), (377, right), (432, right)] {
+                if active { current.insert(hashes[index], 1.0); }
+            }
+        }
+    }
+    if !trunk_cancel {
+        for index in [397, 426] {
+            if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) { current.0.remove(position); }
+        }
+    }
+    if enabled && on_map {
+        if mouse::bound_vk_held(game_keys, buttons, 0x20) { current.insert(hashes[523], 1.0); }
+        else if mouse::bound_vk_held(game_keys, buttons, 0x10) && let Ok(position) = current.0.binary_search_by_key(&hashes[523], |&(hash, _)| hash) { current.0.remove(position); }
+        let movement = [b'W', b'A', b'S', b'D'].into_iter().any(|key| mouse::bound_vk_held(game_keys, buttons, key));
+        if movement {
+            for index in [451, 452, 697, 698, 822, 823] {
+                if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) { current.0.remove(position); }
+            }
+        }
+        for (index, key) in [(429, b'W'), (430, b'S'), (521, b'A'), (522, b'D')] {
+            if mouse::bound_vk_held(game_keys, buttons, key) { current.insert(hashes[index], 1.0); }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // The timed interaction follows whatever keys are bound to accelerate. With none of them
+        // down nothing is written, so the trigger of a controller stays as it is.
+        let accelerate = ACCELERATE.map(|index| hashes[index]);
+        let held = accelerate.map(|hash| current.get(&hash).is_some_and(|value| *value > 0.0));
+        if let Some(pressure) = vehicle_ring::pressure(held.contains(&true)) {
+            for (hash, held) in accelerate.into_iter().zip(held) {
+                if held { current.insert(hash, pressure); }
+            }
+        }
+    }
+    {
+        let active = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+            && controls.dress(now);
+        larp_game::prompts::dress_key_prompt(active);
+        if active {
+            if mouse::bound_vk_held(keys, buttons, b'R') { current.insert(hashes[532], 1.0); }
+            else if mouse::bound_vk_held(keys, buttons, b'B') { current.remove(hashes[532]); }
+        }
+    }
+
+    if gallery_view {
+        for (index, key) in [(431, b'Q'), (432, b'E')] {
+            current.also(hashes[index], mouse::bound_vk_held(keys, buttons, key));
+        }
+    }
+    {
+        let gallery_entry = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+            && !call_present && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673)
+            && controls.gallery_entry();
+        if larp_game::prompts::gallery_entry_active(gallery_entry) {
+            let held = mouse::bound_vk_held(keys, buttons, b'T');
+            current.also(hashes[58], held);
+            if held { current.remove(hashes[56]); }
+        }
+    }
+    if vehicle_shop || foot_shop {
+        // Not the scene's own key for accepting: F has another meaning in a shop.
+        current.only(hashes[425], mouse::bound_vk_held(keys, buttons, 0x20) || configured(425));
+        current.also(hashes[426], mouse::bound_vk_held(keys, buttons, b'R'));
+    }
+    if foot_shop && wheel != 0 {
+        *FRONTEND_MENU_NAV.lock().unwrap_or_else(|e| e.into_inner()) =
+            (super::now() + 65_000, if wheel > 0 { super::UP } else { super::DOWN });
+        for index in if wheel > 0 { [381, 414, 429, 439] } else { [380, 415, 430, 440] } { current.insert(hashes[index], 1.0); }
+        current.insert(hashes[389], -(wheel.signum() as f32));
+        current.insert(hashes[452], -(wheel.signum() as f32));
+    }
+    if frontend_menu || foot_frontend || call_menu {
+        let select = mouse::bound_vk_held(keys, buttons, 0x20);
+        current.also(hashes[396], select);
+        if frontend_menu || foot_frontend {
+            current.also(hashes[425], select);
+            current.only(hashes[398], mouse::bound_vk_held(keys, buttons, b'R'));
+            let navigation = if wheel > 0 { super::UP } else if wheel < 0 { super::DOWN } else { 0 };
+            let mut scroll = FRONTEND_MENU_NAV.lock().unwrap_or_else(|e| e.into_inner());
+            if navigation != 0 { *scroll = (super::now() + 65_000, navigation); }
+            drop(scroll);
+            if wheel != 0 {
+                for index in if wheel > 0 { [381, 414, 429] } else { [380, 415, 430] } {
+                    current.insert(hashes[index], 1.0);
+                }
+                current.insert(hashes[389], -(wheel.signum() as f32));
+            }
+        }
+    } else if !foot_shop {
+        *FRONTEND_MENU_NAV.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+    }
+    if paint_dialog || foot_shop_dialog {
+        current.also(hashes[671], mouse::bound_vk_held(keys, buttons, b'R'));
+    }
+
+    {
+        let destinations = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+            && !frontend_menu && !foot_frontend && !call_menu && controls.destinations();
+        if larp_game::prompts::destination_bindings_active(destinations) {
+            for (index, key) in [(428, b'E'), (427, b'R')] { current.only(hashes[index], mouse::bound_vk_held(keys, buttons, key)); }
+            for (index, key) in [(425, b'F'), (426, 0x20)] { current.also(hashes[index], mouse::bound_vk_held(keys, buttons, key)); }
+        }
+    }
+    if enabled && scene == Scene::GrappleCounter {
+        let pressed = mouse::bound_vk_held(keys, buttons, b'X');
+        for index in [89, 533, 312, 323, 324] { current.only(hashes[index], pressed); }
+    }
+    if safe_entry { current.also(hashes[650], mouse::bound_vk_held(keys, buttons, b'R')); }
+    {
+        let buddy = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+            && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673)
+            && controls.state(hashes[701]) == 1;
+        if larp_game::prompts::buddy_menu_bindings(buddy) {
+            for (index, key) in [(701, 0x20), (702, b'E'), (705, b'R'), (704, b'F')] {
+                current.only(hashes[index], mouse::bound_vk_held(keys, buttons, key));
+            }
+        }
+    }
+    if foot_shop && wheel != 0 {
+        for index in [435, 436] { current.remove(hashes[index]); }
+    }
+    if outfit_save {
+        let held = mouse::bound_vk_held(keys, buttons, b'F');
+        current.also(hashes[428], held);
+        if held { current.remove(hashes[425]); }
+    }
+    if ammo_refill {
+        let held = mouse::bound_vk_held(keys, buttons, b'G');
+        current.only(hashes[427], held);
+        if held {
+            for index in [425, 428] { current.remove(hashes[index]); }
+        }
+    }
+    if enabled && contexts.contains(&0xb1f4_6ede) && contexts.contains(&0x495b_b41a) {
+        current.only(hashes[425], mouse::bound_vk_held(keys, buttons, b'F') || configured(425));
+    }
+    {
+        let shower = enabled && scene == Scene::Normal && contexts.contains(&name_hash("OnFoot"))
+            && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673)
+            && controls.shower();
+        larp_game::prompts::shower_prompts(shower);
+        if shower {
+            if mouse::bound_vk_held(keys, buttons, b'R') {
+                current.insert(hashes[426], 1.0);
+            } else if mouse::bound_vk_held(keys, buttons, 0x1b) {
+                current.remove(hashes[426]);
+            }
+        }
+    }
+    let ai_scan = enabled && contexts.contains(&0x7f93_b6f9)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673);
+    AI_SCAN_ACTIVE.store(ai_scan, Ordering::Release);
+    larp_game::prompts::ai_scan_prompts(ai_scan);
+    if ai_scan {
+        if !phone_wait_release {
+            if mouse::bound_vk_held(keys, buttons, b'T') {
+                current.insert(hashes[426], 1.0);
+            } else if mouse::bound_vk_held(keys, buttons, 0x1b) {
+                current.remove(hashes[426]);
+            }
+        }
+        if mouse::bound_vk_held(keys, buttons, 0x09) {
+            for index in [2, 72, 73, 75, 126, 127, 128] {
+                if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) {
+                    current.0.remove(position);
+                }
+            }
+        }
+    }
+    if talk_choice { current.also(hashes[532], mouse::bound_vk_held(keys, buttons, b'F')); }
+    if dance_stop { current.also(hashes[650], mouse::bound_vk_held(keys, buttons, b'R')); }
+    {
+        thread_local! {
+            static PHONE_QUICK_APP: std::cell::RefCell<PhoneQuickAppGate> = std::cell::RefCell::new(PhoneQuickAppGate::default());
+        }
+        let quick_app_available = enabled && scene == Scene::Normal && !phone && !call_present
+            && !frontend_menu && !contexts.contains(&0xd60d_9673) && !controls.gallery_entry()
+            && controls.state(controls::QUICK_APP) > 0;
+        let t_held = mouse::bound_vk_held(keys, buttons, b'T');
+        let (suppress_phone, pulse_phone, fire_quick_app) = PHONE_QUICK_APP.with(|gate| {
+            gate.borrow_mut().update(quick_app_available, t_held, now)
+        });
+        if suppress_phone {
+            if let Ok(position) = current.0.binary_search_by_key(&hashes[56], |&(hash, _)| hash) { current.0.remove(position); }
+        } else if pulse_phone {
+            current.insert(hashes[56], 1.0);
+        }
+        if fire_quick_app {
+            current.insert(controls::QUICK_APP, 1.0);
+        }
+    }
+    if !list_confirm {
+        for index in [396, 425] {
+            if let Ok(position) = current.0.binary_search_by_key(&hashes[index], |&(hash, _)| hash) { current.0.remove(position); }
+        }
+    }
+    transitions(previous, current, writes);
+    true
 }
 
 #[cfg(test)]
@@ -2951,7 +3510,9 @@ mod tests {
         let contexts = [name_hash("OnFoot"), name_hash("NoPlayerControl"), name_hash("ShopCatalogue"), 0xed4a_bc4c];
         assert_eq!(scene_from_contexts(&contexts), Scene::OnFootShop);
         assert_eq!(scene_from_contexts(&[name_hash("OnFoot"), 0xed4a_bc4c]), Scene::OnFootShop);
-        assert_eq!(scene_from_contexts(&[name_hash("OnFoot"), name_hash("ShopCatalogue")]), Scene::Normal);
+        assert_eq!(name_hash("ShopCatalogue"), 0x7685_ccab);
+        assert_eq!(scene_from_contexts(&[name_hash("OnFoot"), name_hash("ShopCatalogue")]), Scene::Wardrobe);
+        assert_eq!(scene_from_contexts(&[name_hash("InVehicle"), name_hash("ShopCatalogue"), 0xed4a_bc4c]), Scene::Wardrobe);
         let mut pause = contexts.to_vec(); pause.push(0x4418_df2d);
         assert_eq!(scene_from_contexts(&pause), Scene::Normal);
         assert_eq!(scene_from_contexts(&[name_hash("OnFoot"), 0xed4a_bc4c, 0xd60d_9673]), Scene::Normal);
@@ -2959,6 +3520,8 @@ mod tests {
         let shop = scene_bindings(Scene::OnFootShop, &base, &hashes, &HashMap::new());
         assert_eq!(target_binding(&shop, &hashes, 426).unwrap().sources, parse_sources("Backspace").unwrap());
         assert_eq!(binding_prompts(&shop, &hashes).into_iter().find(|(hash, _)| *hash == 426).unwrap().1, [0x08]);
+        let wardrobe = scene_bindings(Scene::Wardrobe, &base, &hashes, &HashMap::new());
+        assert_eq!(target_binding(&wardrobe, &hashes, 426).unwrap().sources, parse_sources("R").unwrap());
         assert_eq!(scene_bindings(Scene::Normal, &base, &hashes, &HashMap::new()), base);
     }
 
@@ -3053,10 +3616,10 @@ mod tests {
         let dialog = scene_bindings(Scene::PhotoDialog, &base, &hashes, &HashMap::new());
         assert_eq!(target_binding(&dialog, &hashes, 671).unwrap().sources, parse_sources("Esc").unwrap());
         let dialog = scene_bindings(Scene::FrontendDialog, &base, &hashes, &HashMap::new());
-        assert_eq!(target_binding(&dialog, &hashes, 670).unwrap().sources, parse_sources("Enter").unwrap());
+        assert_eq!(target_binding(&dialog, &hashes, 670).unwrap().sources, parse_sources("Space").unwrap());
         assert_eq!(target_binding(&dialog, &hashes, 671).unwrap().sources, parse_sources("Esc").unwrap());
         let prompts: BTreeMap<_, _> = binding_prompts(&dialog, &hashes).into_iter().collect();
-        assert_eq!(prompts.get(&670), Some(&vec![0x0d]));
+        assert_eq!(prompts.get(&670), Some(&vec![0x20]));
         assert_eq!(prompts.get(&671), Some(&vec![0x1b]));
         let phone = scene_bindings(Scene::Phone, &base, &hashes, &HashMap::new());
         assert_eq!(target_binding(&phone, &hashes, 427).unwrap().sources, parse_sources("Tab").unwrap());
@@ -3066,10 +3629,9 @@ mod tests {
         let phone_prompts: BTreeMap<_, _> = binding_prompts(&phone, &hashes).into_iter().collect();
         assert_eq!(phone_prompts.get(&426), Some(&vec![u32::from(b'T')]));
         assert_eq!(target_binding(&base, &hashes, 426).unwrap().sources, parse_sources("Backspace").unwrap());
-        assert_eq!(target_binding(&phone, &hashes, 433).unwrap().sources, parse_sources("Q").unwrap());
-        assert_eq!(target_binding(&phone, &hashes, 434).unwrap().sources, parse_sources("E").unwrap());
-        assert_eq!(target_binding(&phone, &hashes, 400).unwrap().sources, parse_sources("Q").unwrap());
-        assert_eq!(target_binding(&phone, &hashes, 401).unwrap().sources, parse_sources("E").unwrap());
+        for (index, expected) in [(433, "WheelUp"), (434, "WheelDown"), (400, "WheelUp"), (401, "WheelDown")] {
+            assert_eq!(target_binding(&phone, &hashes, index).unwrap().sources, parse_sources(expected).unwrap());
+        }
         for index in [393, 450] {
             let binding = target_binding(&phone, &hashes, index).unwrap();
             assert_eq!(binding.sources, parse_sources("-Up, Down").unwrap());
@@ -3080,7 +3642,7 @@ mod tests {
             assert_eq!(evaluate(binding, &[down], 0, 0.0, 0.0, 0), 1.0);
         }
         let vehicle = scene_bindings(Scene::VehicleAudio, &base, &hashes, &HashMap::new());
-        assert_eq!(target_binding(&vehicle, &hashes, 450).unwrap().sources, parse_sources("Down, -Up").unwrap());
+        assert_eq!(target_binding(&vehicle, &hashes, 450).unwrap().sources, parse_sources("WheelDown, -WheelUp").unwrap());
         for (index, key) in [(778, "F"), (781, "R")] {
             assert_eq!(target_binding(&vehicle, &hashes, index).unwrap().sources, parse_sources(key).unwrap());
         }
@@ -3090,17 +3652,17 @@ mod tests {
         let custom = HashMap::from([("vehicle_audio_action_781".to_owned(), "T".to_owned())]);
         let rebound = scene_bindings(Scene::VehicleAudio, &base, &hashes, &custom);
         assert_eq!(target_binding(&rebound, &hashes, 781).unwrap().sources, parse_sources("T").unwrap());
-        for (index, expected) in [(825, "Q"), (826, "E"), (828, "Q"), (829, "E")] {
+        for (index, expected) in [(825, "Mouse1"), (826, "Mouse2"), (828, "Mouse1"), (829, "Mouse2")] {
             assert_eq!(target_binding(&vehicle, &hashes, index).unwrap().sources, parse_sources(expected).unwrap());
         }
         let key = |virtual_key| KeyState { virtual_key, ..KeyState::default() };
-        let left_down = vehicle_audio_pad(&vehicle, &hashes, &[key(b'Q'), key(0x28)], 0);
+        let left_down = vehicle_audio_pad(&vehicle, &hashes, &[], mouse::MB_LEFT, -1);
         assert_eq!(left_down.buttons, super::super::LEFT_SHOULDER);
         assert_eq!(left_down.right_y, -1.0);
-        let right_up = vehicle_audio_pad(&vehicle, &hashes, &[key(b'E'), key(0x26)], 0);
+        let right_up = vehicle_audio_pad(&vehicle, &hashes, &[], mouse::MB_RIGHT, 1);
         assert_eq!(right_up.buttons, RIGHT_SHOULDER);
         assert_eq!(right_up.right_y, 1.0);
-        assert_eq!(vehicle_audio_pad(&vehicle, &hashes, &[key(0x09)], 0), PadState::default());
+        assert_eq!(vehicle_audio_pad(&vehicle, &hashes, &[key(0x09)], 0, 0), PadState::default());
         assert_eq!(target_binding(&base, &hashes, 426).unwrap().sources, parse_sources("Backspace").unwrap());
         assert_eq!(scene_bindings(Scene::Normal, &base, &hashes, &HashMap::new()), base);
         let custom = HashMap::from([("photo_action_435".to_owned(), "G".to_owned())]);
@@ -3676,6 +4238,191 @@ mod tests {
         assert!(Arc::ptr_eq(&after, &mouse::action_bindings()));
         assert!(fire_binding(&before, HASHES.get().unwrap(), &[key], 0));
         assert!(!fire_binding(&after, HASHES.get().unwrap(), &[key], 0));
+    }
+
+    /// Runs `test` again in a process of its own, in the direct mode with `ini` as its settings; `true` in that process.
+    fn in_direct_mode(test: &str, ini: &str) -> bool {
+        const CHILD: &str = "LARP_TEST_DIRECT_FRAME_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let hashes = CATALOG.iter().enumerate()
+                .map(|(index, (name, ..))| if name.starts_with("input_") { name_hash(name) } else { index as u32 }).collect();
+            assert!(HASHES.set(hashes).is_ok());
+            assert!(mouse::controls_mode() == mouse::ControlsMode::Direct);
+            mouse::set_test_capture(true);
+            return true;
+        }
+        let path = std::env::temp_dir().join(format!("larp-direct-frame-{}-{test}.ini", std::process::id()));
+        std::fs::write(&path, format!("enabled = 1\n{ini}")).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(format!("modules::gameinput::actions::tests::{test}")).arg("--exact").arg("--nocapture")
+            .env(CHILD, "1").env("LARP_CONTROLS", "direct").env("LARP_CONTROLS_INI", &path)
+            .output().unwrap();
+        // Left behind if a scanner still holds it.
+        let _ = std::fs::remove_file(path);
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && out.contains("1 passed"), "{out}\n{}", String::from_utf8_lossy(&result.stderr));
+        false
+    }
+
+    /// The title's input thread for [`in_direct_mode`]'s process.
+    struct Frames { scratch: FrameScratch, title: std::rc::Rc<controls::tests::Title> }
+
+    impl Frames {
+        fn new() -> Self {
+            // One control nobody asks for: a table without entries is no table.
+            let title = controls::tests::Title::new(&[(1, 0, 0)]);
+            Self { scratch: FrameScratch { controls: controls::tests::controls(&title), ..FrameScratch::default() }, title }
+        }
+
+        /// One input tick under `contexts` with `keys` held: what is written to the title, by the action's number.
+        fn tick(&mut self, contexts: &[u32], keys: &[u8]) -> BTreeMap<usize, f32> {
+            let keys: Vec<_> = keys.iter().map(|&key| KeyState { virtual_key: key, ..KeyState::default() }).collect();
+            publish(&keys, true);
+            self.scratch.controls.tick(controls::tests::BASE);
+            assert!(act(&mut self.scratch, contexts));
+            let hashes = HASHES.get().unwrap();
+            self.scratch.writes.iter()
+                .filter_map(|&(hash, value)| Some((hashes.iter().position(|&known| known == hash)?, value))).collect()
+        }
+    }
+
+    #[test]
+    fn a_control_of_the_title_turns_its_key_on() {
+        if !in_direct_mode("a_control_of_the_title_turns_its_key_on", "") { return; }
+        let vehicle = [name_hash("InVehicle")];
+        let mut frames = Frames::new();
+        assert_eq!(frames.tick(&vehicle, b"R").get(&172), None, "the title does not offer it");
+        *frames.title.entries.borrow_mut() = vec![(1, 0, 0), (0x3d02_8483, 1, 0)];
+        assert_eq!(frames.tick(&vehicle, b"R").get(&172), Some(&1.0));
+        assert_eq!(frames.tick(&vehicle, b"").get(&172), Some(&0.0), "let go");
+        assert_eq!(frames.tick(&vehicle, b"").get(&172), None);
+    }
+
+    /// `key` pulls the trigger through and then holds it during the timed vehicle interaction, each time it
+    /// is pressed. Without it nothing is written, not even with `other` held, and a controller's trigger stays.
+    #[cfg(windows)]
+    fn times_the_vehicle(key: u8, other: &[u8]) {
+        let vehicle = [name_hash("InVehicle"), 0xaaae_b6b5];
+        let mut frames = Frames::new();
+        let mut at = |time, keys: &[u8]| {
+            vehicle_ring::set_time(time, true);
+            let writes = frames.tick(&vehicle, keys);
+            let held: Vec<_> = keys.iter().map(|&key| KeyState { virtual_key: key, ..KeyState::default() }).collect();
+            let pad = direct_pad(&held, 0, crate::vehicle::Seat::Driver, true, false, (0.0, 0.0, 0));
+            assert_eq!(pad.right_trigger, 0.0, "no key is a controller's trigger");
+            ACCELERATE.map(|index| writes.get(&index).copied())
+        };
+        for start in [1_000, 2_000] {
+            assert_eq!(at(start, &[]), [None; 2]);
+            assert_eq!(at(start + 10, other), [None; 2]);
+            assert_eq!(at(start + 20, &[key]), [Some(1.0); 2]);
+            assert_eq!(at(start + 84, &[key]), [Some(1.0); 2]);
+            assert_eq!(at(start + 85, &[key]), [Some(0.074); 2]);
+            assert_eq!(at(start + 200, &[key]), [Some(0.074); 2]);
+            assert_eq!(at(start + 210, &[]), [Some(0.0); 2], "let go");
+        }
+        vehicle_ring::set_time(10_000, false);
+        for _ in 0..2 {
+            let writes = frames.tick(&vehicle, &[key]);
+            assert_eq!(ACCELERATE.map(|index| writes.get(&index).copied()), [Some(1.0); 2], "over");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_accelerate_key_times_the_vehicle() {
+        if !in_direct_mode("the_accelerate_key_times_the_vehicle", "") { return; }
+        times_the_vehicle(b'W', &[UP]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_rebound_accelerate_key_times_the_vehicle() {
+        if !in_direct_mode("a_rebound_accelerate_key_times_the_vehicle", "input_veh_accelerate = Up\ninput_veh_car_accelerate = Up\n") { return; }
+        times_the_vehicle(UP, b"W");
+    }
+
+    /// The title's own table gives this context the ordinary phone key, so it is no phone that is open.
+    #[test]
+    fn the_phone_key_answers_with_and_without_the_phone_open() {
+        if !in_direct_mode("the_phone_key_answers_with_and_without_the_phone_open", "") { return; }
+        let mut frames = Frames::new();
+        for phone in [None, Some(0xeac5_f72d)] {
+            let contexts: Vec<_> = [name_hash("OnFoot"), 0x4ee8_38ec].into_iter().chain(phone).collect();
+            frames.tick(&contexts, b"");
+            let writes = frames.tick(&contexts, b"T");
+            assert_eq!(writes.get(&56), Some(&1.0), "{phone:x?}");
+            for cancel in [375, 387, 397, 426] { assert_eq!(writes.get(&cancel), None, "{phone:x?} {cancel}"); }
+            frames.tick(&contexts, b"");
+        }
+        // An open phone without the call: the same key puts it away.
+        let open = [name_hash("OnFoot"), 0xeac5_f72d];
+        frames.tick(&open, b"");
+        let writes = frames.tick(&open, b"T");
+        assert_eq!(writes.get(&56), None);
+        assert_eq!(writes.get(&375), Some(&1.0));
+    }
+
+    #[cfg(windows)]
+    const UP: u8 = 0x26;
+    const PAUSED: u32 = 0x4418_df2d;
+    const SHOP: u32 = 0xed4a_bc4c;
+    const SPACE: u8 = 0x20;
+    const ENTER: u8 = 0x0d;
+
+    /// A written 0 would cover the button of a controller that is in use beside the keyboard.
+    #[test]
+    fn no_scene_writes_an_action_whose_key_is_up() {
+        if !in_direct_mode("no_scene_writes_an_action_whose_key_is_up", "") { return; }
+        let hashes = HASHES.get().unwrap();
+        let (foot, vehicle, dialog) = (name_hash("OnFoot"), name_hash("InVehicle"), 0xd60d_9673);
+        let mut frames = Frames::new();
+        // The controls of the destinations, of the companion's menu and of getting dressed.
+        *frames.title.entries.borrow_mut() = [0xd596_cfb0, 0xfbd7_b3e6, 0x43db_f61f, 0x3085_88e6, hashes[701], hashes[448]].map(|hash| (hash, 1, 0))
+            .into_iter().chain([(0x2eab_0795, 2, 0), (0x26a1_8f47, 1, 0), (0xf2bb_78bb, 12, 0), (0x360f_061b, 1, 0)]).collect();
+        for contexts in [
+            &[foot][..], &[vehicle], &[foot, PAUSED], &[vehicle, PAUSED], &[foot, SHOP], &[vehicle, SHOP], &[foot, SHOP, 0x7685_ccab],
+            &[foot, dialog], &[vehicle, 0x7685_ccab, 0xb0b2_2500, dialog], &[foot, 0xad32_6389], &[foot, 0xbf02_50a2], &[foot, 0x4d5d_dfae],
+            &[foot, 0xb1f4_6ede, 0x495b_b41a], &[foot, 0x7685_4af7], &[foot, 0x7f93_b6f9], &[foot, 0x93ed_4b55], &[foot, 0x0f1b_373c],
+        ] {
+            frames.tick(contexts, b"");
+            assert!(frames.tick(contexts, b"").is_empty(), "{contexts:x?}");
+        }
+    }
+
+    #[test]
+    fn menus_and_shops_accept_with_space_and_with_the_configured_key() {
+        if !in_direct_mode("menus_and_shops_accept_with_space_and_with_the_configured_key", "input_game_menu_accept = K\n") { return; }
+        let (foot, vehicle) = (name_hash("OnFoot"), name_hash("InVehicle"));
+        let mut frames = Frames::new();
+        let pressed = |frames: &mut Frames, contexts: &[u32], keys: &[u8]| {
+            frames.tick(contexts, b"");
+            let written = frames.tick(contexts, keys);
+            [396, 425, 398, 426].map(|index| written.get(&index).copied().unwrap_or(0.0) > 0.0)
+        };
+        for place in [foot, vehicle] {
+            let menu = [place, PAUSED];
+            assert_eq!(pressed(&mut frames, &menu, &[SPACE]), [true, true, false, false], "{place:#x}");
+            assert_eq!(pressed(&mut frames, &menu, &[ENTER]), [true, false, false, false], "{place:#x}");
+            assert_eq!(pressed(&mut frames, &menu, b"K"), [false, true, false, false], "{place:#x}");
+            assert_eq!(pressed(&mut frames, &menu, b"R")[2..], [true, false], "{place:#x}");
+            assert_eq!(pressed(&mut frames, &[place, SHOP], &[SPACE])[1], true, "{place:#x}");
+            assert_eq!(pressed(&mut frames, &[place, SHOP], b"K")[1], true, "{place:#x}");
+            assert_eq!(pressed(&mut frames, &[place, SHOP], b"R")[3], true, "{place:#x}");
+            assert_eq!(pressed(&mut frames, &[place, SHOP], b"F")[1], false, "{place:#x}");
+        }
+    }
+
+    #[test]
+    fn the_camera_key_changes_the_camera_on_foot_and_in_a_vehicle() {
+        if !in_direct_mode("the_camera_key_changes_the_camera_on_foot_and_in_a_vehicle", "") { return; }
+        let mut frames = Frames::new();
+        for place in ["OnFoot", "InVehicle"] {
+            for (key, pressed) in [(b'V', [true, false]), (0x27, [false, true])] {
+                let written = frames.tick(&[name_hash(place)], &[key]);
+                assert_eq!([1, 42].map(|index| written.get(&index).is_some_and(|value| *value > 0.0)), pressed, "{place} {key:#x}");
+            }
+        }
     }
 
     #[test]
