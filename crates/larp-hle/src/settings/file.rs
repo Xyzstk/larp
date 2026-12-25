@@ -225,9 +225,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         "the hook is placed once, before the title starts" => {
             "setting.start_reason.weather_fix"
         },
-        "the title takes the value while it runs, but draws with it only once its renderer's resources are made again" => {
-            "setting.start_reason.rt_local_shadows"
-        },
+        larp_game::settings::MADE_AT_THE_START => "setting.start_reason.rt_local_shadows",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         super::LOSES_THE_DEVICE => "setting.start_reason.loses_device",

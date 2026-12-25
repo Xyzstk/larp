@@ -446,6 +446,51 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// What the frame reset stands at, and its callback that reads through
+    /// two pointers of it (`larp_gpu::framereset`).
+    pub reset_state: ResetState,
+}
+
+/// A global of the title and an instruction that names it, whose operand is
+/// compared before the global is read: an entry's bytes say that a function is
+/// the one meant, and this says the same of a place in the data.
+#[derive(Debug, Clone, Copy)]
+pub struct Named {
+    /// Offset of the global in the image.
+    pub at: usize,
+    /// Offset of the instruction, where in it the 32-bit displacement of its
+    /// RIP-relative operand is, and its length.
+    pub by: usize,
+    pub operand: usize,
+    pub len: usize,
+}
+
+impl Named {
+    /// The displacement the instruction holds if it names the global.
+    pub const fn displacement(&self) -> [u8; 4] {
+        (self.at.wrapping_sub(self.by + self.len) as u32).to_le_bytes()
+    }
+}
+
+/// The title's frame reset: a loop of 48 callbacks (`+0x2473560`) the render
+/// thread runs at a frame's end.
+#[derive(Debug, Clone, Copy)]
+pub struct ResetState {
+    /// `g_frame_reset_request` as the loop tests it.
+    pub request: Named,
+    /// The loop's byte set around its callbacks, the byte that has it run
+    /// them without its lock, and the count (a u32) that holds it off.
+    pub running: Named,
+    pub forced: Named,
+    pub blockers: Named,
+    /// What the 40th callback, `pass`, makes a pass's four states from: the
+    /// pointer to its render target, which the 18th callback makes again, and
+    /// the pointer to its effect, found by name at the renderer's second init.
+    /// It reads through both.
+    pub target: Named,
+    pub effect: Named,
+    /// Takes nothing; no caller uses its result.
+    pub pass: Function,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -2095,6 +2140,22 @@ const HOOKS: &[Hooks] = &[Hooks {
         // vmovss xmm1, [rcx+0x94].
         own_resolve_size: Function { rva: 0x7E_9380, entry: &[0xC5, 0xFA, 0x10, 0x89, 0x94, 0x00, 0x00, 0x00], rip_relative: &[] },
         reset_request: 0x75D_E420,
+        reset_state: ResetState {
+            // cmp byte [rip+d], 1.
+            request: Named { at: 0x75D_E420, by: 0x247_35B6, operand: 2, len: 7 },
+            // mov byte [rip+d], 1.
+            running: Named { at: 0x75D_E421, by: 0x247_35A4, operand: 2, len: 7 },
+            // cmp byte [rip+d], 1.
+            forced: Named { at: 0x75D_E422, by: 0x247_3590, operand: 2, len: 7 },
+            // cmp dword [rip+d], 0.
+            blockers: Named { at: 0x75D_E448, by: 0x247_3587, operand: 2, len: 7 },
+            // mov rax, [rip+d].
+            target: Named { at: 0x7B9_7610, by: 0x577_D590, operand: 3, len: 7 },
+            // mov rsi, [rip+d].
+            effect: Named { at: 0x861_5FE8, by: 0x577_D44D, operand: 3, len: 7 },
+            // push r14, rsi, rdi, rbp.
+            pass: Function { rva: 0x577_D3C0, entry: &[0x41, 0x56, 0x56, 0x57, 0x55], rip_relative: &[] },
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
@@ -2796,6 +2857,19 @@ mod tests {
         assert_eq!((r.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
         assert!(events.record_rebuild.rva + events.record_rebuild.entry.len() <= r.taken.rva);
         assert_eq!((r.taken.rva, r.store), (0x4F3_FC06, 0x4F3_FC13));
+    }
+
+    #[test]
+    fn a_named_global_is_told_by_its_instructions_operand() {
+        let mode = hooks(crate::KNOWN_BUILDS[0].blake3).unwrap().upscaler_mode.unwrap();
+        let r = mode.reset_state;
+        // The loop's test of the request, seven bytes at +0x24735B6: +0x75DE420 lies 0x516AE63 behind its end.
+        assert_eq!(r.request.at, mode.reset_request);
+        assert_eq!(r.request.displacement(), [0x63, 0xAE, 0x16, 0x05]);
+        // The pass's load of its effect at +0x577D44D: 0x2E98B94 to +0x8615FE8.
+        assert_eq!(r.effect.displacement(), [0x94, 0x8B, 0xE9, 0x02]);
+        // A place before the instruction: a negative displacement.
+        assert_eq!(Named { at: 0x100, by: 0x200, operand: 3, len: 7 }.displacement(), [0xF9, 0xFE, 0xFF, 0xFF]);
     }
 
     #[test]

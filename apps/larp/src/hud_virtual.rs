@@ -45,7 +45,7 @@ fn requested_stage() -> Option<((u32, u32), (u32, u32))> {
 }
 
 /// Request the reset only from the render thread, before its first test at
-/// frame end, just like a change of upscaler.
+/// frame end and once it can run to its end, just like a change of upscaler.
 pub fn frame_begins() {
     let request = RESET_REQUEST.load(Ordering::Acquire);
     let Some(address) = stage_address() else { return };
@@ -55,7 +55,7 @@ pub fn frame_begins() {
     // SAFETY: the aligned atomic storage and the game's reset byte remain
     // allocated for the process lifetime.
     unsafe {
-        if (*(address as *const AtomicU64)).load(Ordering::Acquire) != desired {
+        if (*(address as *const AtomicU64)).load(Ordering::Acquire) != desired && larp_hle::framereset::ready() {
             (request as *mut u8).write_volatile(1);
         }
     }

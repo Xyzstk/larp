@@ -43,7 +43,8 @@
 //! thread waits; one found only at the second runs while the update thread
 //! builds the next frame, which is then recorded with pointers the reset
 //! freed (the cascade shadows' shader instance, for one). Raised on the
-//! render thread at its frame's begin, the request is there at the first test.
+//! render thread at its frame's begin, the request is there at the first test,
+//! and not before the reset can run to its end ([`crate::framereset`]).
 //!
 //! NGX is called by function pointer from the driver's core library
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
@@ -358,11 +359,14 @@ fn taken() -> u64 {
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it. A change of the title's own settings that waits for the reset is
+/// asked for here too ([`crate::framereset`]).
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || own_scale_pending(upscaler_of(taken))) {
+    let asked =
+        request != 0 && taken != NOT_TAKEN && (taken != asked_for() || own_scale_pending(upscaler_of(taken)));
+    if !crate::framereset::frame_begins(asked) && asked {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.

@@ -320,6 +320,20 @@ const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
 }
 
+/// Why an option waits for the next start that the title takes at once but
+/// draws with only from what its renderer made for it.
+pub const MADE_AT_THE_START: &str =
+    "the title takes the value while it runs, but draws with it only once its renderer's resources are made again";
+
+/// The switches of the shadow pass that reads a texture made only at the start
+/// and at a frame reset. None of them is on the title's restart list. Tinted
+/// see-through shadows turned on while it runs have the pass read through a
+/// null pointer. Long and particle shadows switched one after the other ended
+/// it at the same place. Which of the two does is not known, and long shadows
+/// alone have been turned on without it, so both wait.
+pub const SHADOW_TEXTURE_KEYS: [&str; 3] =
+    ["shadow_alpha_tinted_shadows", "shadow_long_shadows", "shadow_particle_shadows"];
+
 const fn untested(
     key: &'static str,
     label: &'static str,
@@ -952,14 +966,14 @@ pub const SETTINGS: &[Setting] = &[
     // picture keeps the old level until the renderer's resources are
     // made again. Seen on an RTX 5080: ultra set in the menu left the
     // shadows as they were, ultra from the start drew them blocky.
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start(MADE_AT_THE_START)),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
-    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
+    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
@@ -1090,7 +1104,20 @@ mod weather_fix_tests {
 
 #[cfg(test)]
 mod when_tests {
-    use super::{SETTINGS, When};
+    use super::{MADE_AT_THE_START, SETTINGS, SHADOW_TEXTURE_KEYS, When};
+
+    #[test]
+    fn the_switches_of_a_texture_made_at_the_start_wait_for_one() {
+        for key in SHADOW_TEXTURE_KEYS {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect("the option is there");
+            assert_eq!(s.when, When::Start(MADE_AT_THE_START), "{key}");
+        }
+        // Their neighbours change no texture and stay live.
+        for key in ["shadow_grass_shadows", "shadow_alpha_shadow_quality", "rt_dynamic_shadows"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect("the option is there");
+            assert_eq!(s.when, When::Now, "{key}");
+        }
+    }
 
     #[test]
     fn ray_traced_local_shadows_do_not_claim_to_take_effect_at_once() {

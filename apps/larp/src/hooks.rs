@@ -3208,6 +3208,85 @@ pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -
     }
 }
 
+/// The frame reset's callback that makes a pass's states again, as it was.
+static RESET_PASS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of that callback: the function itself, unless what it reads
+/// through is not there (`larp_gpu::framereset`).
+extern "system" fn reset_pass() {
+    if !larp_hle::framereset::pass_may_run() {
+        return;
+    }
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, which takes nothing and whose result nobody uses.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_PASS.load(Ordering::Acquire)) };
+    original()
+}
+
+/// The first global of `names` that the code in the image at `base` does not
+/// name where the table says it does.
+///
+/// # Safety
+/// The image is mapped at `base` and the instructions lie in its code.
+unsafe fn first_other_name<'a>(base: usize, names: &[&'a larp_game::hooks::Named]) -> Option<&'a larp_game::hooks::Named> {
+    names.iter().copied().find(|n| {
+        // SAFETY: by contract.
+        let operand = unsafe { std::slice::from_raw_parts((base + n.by + n.operand) as *const u8, 4) };
+        operand != n.displacement()
+    })
+}
+
+/// Has the title's frame reset asked for only when it can run to its end, in
+/// the image at `base`, if it is a build we have the places for
+/// (`larp_gpu::framereset`, `LARP_RESET_GUARD`). Call before the title runs,
+/// after [`reflex`], whose hook of the render thread's frames raises the
+/// request.
+pub fn frame_reset_guard(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "an option that makes the renderer's resources again is changed as the title does it";
+    if !larp_hle::framereset::wanted() {
+        tracing::info!("frame reset: not guarded (LARP_RESET_GUARD is off): {WITHOUT}");
+        return;
+    }
+    let Some(mode) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.upscaler_mode.as_ref()) else {
+        tracing::warn!("hook: none for this build (the frame reset's state): {WITHOUT}");
+        return;
+    };
+    if POST_FRAME_TOKEN.load(Ordering::Acquire) == 0 {
+        tracing::warn!("frame reset: not guarded, the render thread's frames are not hooked: {WITHOUT}");
+        return;
+    }
+    let r = &mode.reset_state;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    if let Some(other) =
+        unsafe { first_other_name(base, &[&r.request, &r.running, &r.forced, &r.blockers, &r.target, &r.effect]) }
+    {
+        tracing::warn!("frame reset: not guarded, the code at title+{:#x} is not the code the table names: {WITHOUT}", other.by);
+        return;
+    }
+    // SAFETY: the globals of this image, as its own code names them, which
+    // stay mapped with it.
+    unsafe {
+        larp_hle::framereset::placed(larp_hle::framereset::Places {
+            request: base + r.request.at,
+            running: base + r.running.at,
+            forced: base + r.forced.at,
+            blockers: base + r.blockers.at,
+            target: base + r.target.at,
+            effect: base + r.effect.at,
+        });
+    }
+    let f = &r.pass;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_pass as *const () as usize, &RESET_PASS) } {
+        Ok(()) => tracing::debug!("hook: the frame reset's pass callback at title+{:#x} (left out without its objects)", f.rva),
+        Err(e) => tracing::warn!(
+            "frame reset: its pass callback at title+{:#x} not placed: {e}; only resets the layer asks for are guarded",
+            f.rva
+        ),
+    }
+}
+
 /// In place of `frame_reset_cb_output_render_size()`: what the settings ask
 /// of the upscaler is taken (`larp_gpu::dlss` `resetting`), then the function
 /// itself, which asks the upscaler's pick and render size, as does every
@@ -4361,6 +4440,7 @@ mod tests {
         RETAIL_BUILD,
         fence_reached,
         first_other_code,
+        first_other_name,
         locks_per_block,
         map_upscaler_mode,
         should_report_audio_change,
@@ -4374,6 +4454,20 @@ mod tests {
         assert!(!locks_per_block(false, false));
         let blocks = larp_game::hooks::hooks(larp_game::KNOWN_BUILDS[0].blake3).unwrap().global_tables.unwrap().blocks;
         assert!(blocks < crate::table_locks::SLOTS, "a block without a lock of its own");
+    }
+
+    #[test]
+    fn a_global_is_read_only_where_the_code_names_it() {
+        use larp_game::hooks::Named;
+        // cmp byte [rip+0x39], 1 at +0; mov rsi, [rip+0x32] at +7: both +0x40.
+        let mut image = vec![0x80u8, 0x3D, 0x39, 0, 0, 0, 1, 0x48, 0x8B, 0x35, 0x32, 0, 0, 0];
+        let byte = Named { at: 0x40, by: 0, operand: 2, len: 7 };
+        let pointer = Named { at: 0x40, by: 7, operand: 3, len: 7 };
+        // SAFETY: the instructions lie inside `image`, here and below.
+        assert!(unsafe { first_other_name(image.as_ptr() as usize, &[&byte, &pointer]) }.is_none());
+        image[10] = 0x33;
+        let other = unsafe { first_other_name(image.as_ptr() as usize, &[&byte, &pointer]) };
+        assert_eq!(other.map(|n| n.by), Some(7));
     }
 
     #[test]

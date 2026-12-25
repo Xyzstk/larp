@@ -16,7 +16,9 @@
 //! field of the title's restart list, as restart-pending with a frame
 //! reset asked for, which the render thread commits at its next frame
 //! boundary before it makes the renderer's resources again
-//! (`larp_game::settings::When::Reset`).
+//! (`larp_game::settings::When::Reset`). Such a change waits until the reset
+//! can run to its end, and the render thread asks for it
+//! (`larp_gpu::framereset`).
 
 mod extra;
 mod bindings;
@@ -35,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, SHADOW_TEXTURE_KEYS, Setting, Target, When, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -189,7 +191,18 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
-        match self.def.when {
+        self.when_guarded(live, larp_gpu::framereset::wanted())
+    }
+
+    /// [`Self::when`], `guarded` being whether the title's frame reset is
+    /// (`LARP_RESET_GUARD`): off, a switch of the shadows' own texture is
+    /// taken at once.
+    fn when_guarded(&self, live: bool, guarded: bool) -> When {
+        let declared = match self.def.when {
+            When::Start(_) if !guarded && SHADOW_TEXTURE_KEYS.contains(&self.def.key) => When::Now,
+            when => when,
+        };
+        match declared {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
             {
@@ -1968,7 +1981,9 @@ pub unsafe fn updating(manager: usize) {
 /// At the entry of `frame_settings_mgr_needs_update(manager)`: a change
 /// waiting to take effect in this run goes to the manager's set in a copy
 /// of its current block, unless the manager holds a pending or a
-/// restart-pending block of its own (then at a later frame).
+/// restart-pending block of its own (then at a later frame). A change of
+/// the restart list also waits while the frame reset it takes could not run
+/// to its end (`larp_gpu::framereset`); the others do not wait with it.
 ///
 /// The place is the title's: the manager's update is a node of a job
 /// graph the title begins every frame, and this function is the node's
@@ -2049,7 +2064,13 @@ unsafe fn hand_over(manager: usize) {
     }
     let mut given = Vec::new();
     let mut recalc_draw_scale = false;
+    let reset_ready = larp_gpu::framereset::ready();
+    let mut waiting = false;
     for o in &mut s.opts {
+        if !reset_ready && o.queued.is_some() && o.def.when == When::Reset {
+            waiting = true;
+            continue;
+        }
         let Some(pick) = o.queued.take() else {
             continue;
         };
@@ -2101,19 +2122,20 @@ unsafe fn hand_over(manager: usize) {
     }
     lod_want(lod_want_value(&s.opts));
     s.menu.reset_hold_until = None;
-    QUEUED.store(false, Ordering::Release);
+    QUEUED.store(waiting, Ordering::Release);
     drop(guard);
     if given.is_empty() {
         return;
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
-    // not keep it.
+    // not keep it. The restart-pending flag is a byte of the manager, which
+    // lives as long as the title.
     let changed = unsafe {
         let vtable = *(manager as *const usize);
         let set: extern "system" fn(usize, usize) -> u8 =
             std::mem::transmute(*((vtable + m.set_slot) as *const usize));
-        set(manager, block as usize)
+        larp_gpu::framereset::handing_over(manager + m.restart_flag_at, || set(manager, block as usize))
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
@@ -2150,7 +2172,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, When, size_of};
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
@@ -2803,6 +2825,100 @@ mod tests {
         unsafe { hand_over(at) };
         assert_eq!(SETS.load(Ordering::Relaxed), sets);
         assert_eq!(current(gi), ultra);
+    }
+
+    /// The title's globals of its frame reset (`larp_gpu::framereset`), the
+    /// process's: tests that change them hold `test_globals()` and leave them
+    /// steady, as every hand-over reads them once they are placed.
+    fn reset_globals() -> &'static [std::sync::atomic::AtomicU64; 6] {
+        use std::sync::atomic::AtomicU64;
+        static WORDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+        let at = |i: usize| WORDS[i].as_ptr() as usize;
+        for i in [4, 5] {
+            WORDS[i].store(1, Ordering::Relaxed);
+        }
+        // SAFETY: a static of ours, each word aligned for what is read there.
+        unsafe {
+            larp_gpu::framereset::placed(larp_gpu::framereset::Places {
+                request: at(0),
+                running: at(1),
+                forced: at(2),
+                blockers: at(3),
+                target: at(4),
+                effect: at(5),
+            });
+        }
+        &WORDS
+    }
+
+    /// While the frame reset could not run to its end, an option that takes
+    /// one stays queued and one that takes none goes; then the first goes too,
+    /// and the title's request for the reset is the render thread's to raise.
+    #[test]
+    fn a_change_that_takes_the_frame_reset_waits_until_it_can_run() {
+        const REQUEST: usize = 0;
+        const EFFECT: usize = 5;
+        /// The title's set for a change of its restart list: held back, and
+        /// the reset asked for on this thread.
+        extern "system" fn restarting_set(manager: usize, block: usize) -> u8 {
+            // SAFETY: the fake manager's restart flag.
+            unsafe { ((manager + 9) as *mut u8).write_volatile(1) };
+            reset_globals()[REQUEST].store(1, Ordering::Relaxed);
+            fake_set(manager, block);
+            1
+        }
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let words = reset_globals();
+        let (m, at) = fake_manager();
+        let pick = |key: &str, text: &str| parse(setting_by_key(key), text).unwrap();
+        let (reset, now) = ("reflection_quality", "decal_quality");
+        let value = |key: &str| {
+            let def = setting_by_key(key);
+            // SAFETY: the fake manager's current block.
+            unsafe { get((at + 16) as *const u8, def.target) }.map(|v| def.choices[v as usize].text)
+        };
+        let mut opts = vec![field_opt(reset, None, None), field_opt(now, None, None)];
+        for o in &mut opts {
+            o.queued = Some(pick(o.def.key, "high"));
+        }
+        install(opts, Some(m));
+        QUEUED.store(true, Ordering::Release);
+
+        words[EFFECT].store(0, Ordering::Relaxed);
+        // SAFETY: our manager, not busy, here and below.
+        unsafe { hand_over(at) };
+        words[EFFECT].store(1, Ordering::Relaxed);
+        assert_eq!((value(reset), value(now)), (Some("low"), Some("high")));
+        assert_eq!(state().as_ref().unwrap().opts[0].queued, Some(pick(reset, "high")));
+        assert!(QUEUED.load(Ordering::Acquire), "tried again at the next frame");
+
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([restarting_set as Set as usize]));
+        // SAFETY: the first word of our manager.
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        unsafe { hand_over(at) };
+        assert_eq!(value(reset), Some("high"));
+        assert!(!QUEUED.load(Ordering::Acquire));
+        assert_eq!(words[REQUEST].load(Ordering::Relaxed), 0, "not from the update thread");
+        assert!(larp_gpu::framereset::frame_begins(false), "guarded");
+        assert_eq!(words[REQUEST].load(Ordering::Relaxed) & 0xFF, 1, "from the render thread's frame");
+        // SAFETY: the fake manager's restart flag: the reset has taken the change.
+        unsafe { ((at + 9) as *mut u8).write_volatile(0) };
+        words[REQUEST].store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_shadow_textures_switches_are_live_only_with_the_guard_off() {
+        for key in larp_game::settings::SHADOW_TEXTURE_KEYS {
+            let o = field_opt(key, None, None);
+            let start = When::Start(larp_game::settings::MADE_AT_THE_START);
+            assert_eq!(o.when_guarded(true, true), start, "{key}");
+            assert_eq!(o.when_guarded(true, false), When::Now, "{key}");
+        }
+        // Another option of the same reason is no matter of the switch.
+        let other = field_opt("rt_local_shadows", None, None);
+        assert!(matches!(other.when_guarded(true, false), When::Start(_)));
     }
 
     /// A live draw-scale change can arrive before the first apply hook.

@@ -126,6 +126,7 @@ pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod framereset;
 mod finals;
 pub mod cardzones;
 mod fillclose;

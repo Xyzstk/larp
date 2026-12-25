@@ -531,6 +531,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_HIGH_FULL_REFLECTIONS",
     // Which corners a structure gets whose positions are still loading (`rt::zeros_while_loading`).
     "LARP_RT_LOADING_ZEROS",
+    // Which thread asks the title for its frame reset, and when.
+    "LARP_RESET_GUARD",
     // How many people and cars the title places (`larp_hle::population`):
     // hooks on its CPU code, which leave PSOs unchanged.
     "LARP_CROWD_DENSITY",
