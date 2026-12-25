@@ -177,6 +177,19 @@ pub const fn auto_stream_mb(vram_mb: u64) -> u64 {
     vram_mb / 3
 }
 
+/// The least stream budget in MiB that a card with more than 8 GB keeps when
+/// the player set it. The title's own pool is 3977 MiB on Series S and 6236
+/// on Series X. Far below that the pool stays full: the title is refused
+/// millions of loads a minute and asks for each again. On 10 to 12 GB the
+/// setup guide allows 2500 for a card that fills up; with 16 GB nothing calls
+/// for that little.
+const fn least_stream_mb(tier: Tier) -> u64 {
+    match tier {
+        Tier::Gb16 => 3000,
+        _ => 2500,
+    }
+}
+
 /// Where a line's key is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -193,6 +206,8 @@ pub enum Guard {
     Always,
     /// Only while a number of MiB above this is set.
     AboveMb(u64),
+    /// Only while a number of MiB below the first or above the second is set.
+    OutsideMb(u64, u64),
     /// Only while this value is set.
     Is(&'static str),
     /// Only while this value is not set.
@@ -258,7 +273,7 @@ const fn line(place: Place, key: &'static str, value: &'static str, guard: Guard
 ///
 /// Pure: the same PC gives the same lines, and nothing is read or changed.
 pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
-    use Guard::{AboveMb, Always, Is, Not};
+    use Guard::{AboveMb, Always, Is, Not, OutsideMb};
     use Place::{Menu, Settings};
     let (family, tier) = (family(hw), tier(hw.vram_mb));
     let mut lines = Vec::new();
@@ -334,7 +349,14 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
         if tier <= Tier::Gb8 {
             lines.push(line(Menu, "stream_budget", "default", Always, "recommend.why.stream_default", "larp findings (stream budget above the card's share ends in eviction and a frame-rate collapse; one under the title's pool starves streaming, #4320); settings-by-spec values from 2000 to 4500 disagree"));
         } else {
-            lines.push(line(Menu, "stream_budget", "default", AboveMb(hw.vram_mb / 2), "recommend.why.stream_default", "larp findings: a stream budget near the card's memory ends in eviction"));
+            lines.push(line(
+                Menu,
+                "stream_budget",
+                "default",
+                OutsideMb(least_stream_mb(tier), hw.vram_mb / 2),
+                "recommend.why.stream_default",
+                "larp findings: a stream budget near the card's memory ends in eviction, and one far under the title's pool in millions of refused loads a minute (3 logs, at 2048 and 2500 MB)",
+            ));
         }
         if hw.vram_mb > 0 {
             lines.push(line(Menu, "card_budget", "default", AboveMb(hw.vram_mb), "recommend.why.card_default", "a VRAM limit above the card's memory limits nothing; v1.3.0 release notes (AMD)"));
@@ -411,6 +433,7 @@ pub fn changes(p: &Proposal, current: &dyn Fn(Place, &str) -> String) -> Vec<Cha
             let applies = match line.guard {
                 Guard::Always => true,
                 Guard::AboveMb(mb) => from.parse::<u64>().is_ok_and(|now| now > mb),
+                Guard::OutsideMb(least, most) => from.parse::<u64>().is_ok_and(|now| now < least || now > most),
                 Guard::Is(v) => from.eq_ignore_ascii_case(v),
                 Guard::Not(v) => !from.eq_ignore_ascii_case(v),
             };
@@ -678,6 +701,38 @@ mod tests {
         let ultra = |_: Place, key: &str| if key == "global_illumination_quality" { "ultra".to_owned() } else { String::new() };
         assert!(keys(&changes(&p, &ultra)).contains(&"global_illumination_quality"));
         assert!(!keys(&changes(&p, &nothing_set)).contains(&"global_illumination_quality"));
+    }
+
+    /// A stream budget of the player's own far too low for a card with more
+    /// than 8 GB is offered the layer's own, like one far too high; one in
+    /// between stays, and so does no budget at all.
+    #[test]
+    fn a_stream_budget_far_too_low_for_the_card_is_offered_the_default() {
+        for (name, vendor, vram_mb, now, offered) in [
+            ("NVIDIA GeForce RTX 3080 Ti Laptop GPU", Vendor::Nvidia, 16384, "2048", true),
+            ("AMD Radeon RX 7800 XT", Vendor::Amd, 16200, "2999", true),
+            ("AMD Radeon RX 7800 XT", Vendor::Amd, 16200, "3000", false),
+            ("AMD Radeon RX 7800 XT", Vendor::Amd, 16200, "8100", false),
+            ("AMD Radeon RX 7800 XT", Vendor::Amd, 16200, "8101", true),
+            ("NVIDIA GeForce RTX 4090", Vendor::Nvidia, 24564, "2500", true),
+            // What docs/setup-and-quickstart.md allows on 10 and 12 GB stays.
+            ("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053, "2048", true),
+            ("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053, "2499", true),
+            ("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053, "2500", false),
+            ("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282, "3000", false),
+            ("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282, "6142", true),
+            ("AMD Radeon RX 7800 XT", Vendor::Amd, 16200, "", false),
+            ("AMD Radeon RX 7800 XT", Vendor::Amd, 16200, "default", false),
+            // Up to 8 GB any budget of the player's own is.
+            ("AMD Radeon RX 6600", Vendor::Amd, 8176, "2500", true),
+            ("AMD Radeon RX 6600", Vendor::Amd, 8176, "3000", true),
+        ] {
+            let set = |place: Place, key: &str| if key == "stream_budget" { now.to_owned() } else { nothing_set(place, key) };
+            let list = changes(&propose(&pc(name, vendor, vram_mb), None), &set);
+            let budget = list.iter().find(|c| c.line.key == "stream_budget");
+            let expected = offered.then_some((now, "default"));
+            assert_eq!(budget.map(|c| (c.from.as_str(), c.line.value)), expected, "{name}, {vram_mb} MB, set to {now:?}");
+        }
     }
 
     #[test]
