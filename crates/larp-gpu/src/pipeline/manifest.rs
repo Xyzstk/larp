@@ -396,6 +396,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OVERLAY_CARD_COPY",
     // Shader dump output only; the saved containers are not inputs to a pipeline.
     "LARP_SHADER_SAVE",
+    "LARP_SUBMIT_AHEAD",
     // Where some render targets' memory comes from (#3285, `placedrt`): a
     // texture is made with the same description either way, so no
     // pipeline's description or translation follows from it.

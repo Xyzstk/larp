@@ -65,13 +65,29 @@ impl FenceWait {
         if !behind_work && fence.value.load(Ordering::Acquire) >= target {
             return None;
         }
+        Some(Self::from_now(this, target, &mut waiters))
+    }
+
+    /// A queue's wait that is looked at later, on another thread
+    /// (`crate::submitahead`): whether `target` is reached now, and the wait,
+    /// which sees every signal from here on. The two are read in one with the
+    /// signals: none falls between them.
+    pub(crate) fn ahead(this: This, target: u64) -> (bool, Self) {
+        let fence = fence(this);
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        // Acquire pairs with the Release in set, as in `register`.
+        let reached = fence.value.load(Ordering::Acquire) >= target;
+        (reached, Self::from_now(this, target, &mut waiters))
+    }
+
+    fn from_now(this: This, target: u64, waiters: &mut Vec<(u64, Completion)>) -> Self {
         let reached = Arc::new(OnceLock::new());
         waiters.push((target, Completion::Threshold(Arc::clone(&reached))));
-        Some(Self {
+        Self {
             fence: FenceRef::retain(this),
             target,
             reached,
-        })
+        }
     }
 
     /// A signal reached the target, or a bottom-of-pipe write meets it now.
@@ -271,6 +287,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // (`crate::host::late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
             if crate::host::late() {
+                crate::submitahead::drain(crate::submitahead::Drain::Fence);
                 crate::host::settle_for_fence();
             }
         });

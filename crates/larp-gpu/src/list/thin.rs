@@ -2680,7 +2680,7 @@ mod early_tests {
     fn early_prefix_runs_preparation_once_before_joining_the_tail() {
         crate::host::alone_in_process::alone(module_path!(),
             "early_prefix_runs_preparation_once_before_joining_the_tail",
-            &[("LARP_EARLY_PREFIX_SUBMIT", "1"), ("LARP_DEFER_LISTS", "0"), ("LARP_GPU_TIMING", "0")],
+            &[("LARP_EARLY_PREFIX_SUBMIT", "1"), ("LARP_SUBMIT_AHEAD", "0"), ("LARP_DEFER_LISTS", "0"), ("LARP_GPU_TIMING", "0")],
             || {
                 let Some(host) = crate::host::host() else {
                     eprintln!("skipped: no host GPU here");

@@ -701,6 +701,11 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    /// Whether this is the last part of the title's list it was taken from.
+    pub(crate) fn ends_list(&self) -> bool {
+        self._state.is_some()
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of

@@ -450,29 +450,13 @@ fn execute_locked(
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
-    let threshold = min_weight();
     // Collect each title list's host views once: the weight pre-check and
     // summary pass share them, while the in-flight fast path above allocates none.
-    let hosts: Vec<Vec<&super::HostList>> = lists
-        .iter()
-        .map(|&l| crate::list::host_lists_of(l))
-        .collect();
-    if !reaches_min_weight(&hosts, threshold) {
-        drop(hosts);
+    // They are dropped before any group is detached.
+    let Some(bounds) = bounds_of(lists.iter().map(|&l| crate::list::host_lists_of(l)).collect()) else {
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
-    }
-    let (written, by_copy) = {
-        let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = hosts
-        .iter()
-        .map(|h| summary(h, Some((&written, &by_copy))))
-        .collect();
-    // Drop borrowed host lists before any group is detached.
-    drop(hosts);
-    let bounds = plan_bounds(&sums, threshold);
     execute_groups(
         submitted,
         &bounds,
@@ -483,6 +467,82 @@ fn execute_locked(
             host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2])
         },
     )
+}
+
+/// Where a submission of the title's lists with the host lists `hosts` is cut
+/// ([`plan_bounds`]). None where it weighs too little to be summed up. With the
+/// submission lock held, for what the flights in the line write.
+fn bounds_of(hosts: Vec<Vec<&super::HostList>>) -> Option<Vec<usize>> {
+    let threshold = min_weight();
+    if !reaches_min_weight(&hosts, threshold) {
+        return None;
+    }
+    let (written, by_copy) = {
+        let line = super::line();
+        (line.written.clone(), line.by_copy.clone())
+    };
+    let sums: Vec<Summary> = hosts
+        .iter()
+        .map(|h| summary(h, Some((&written, &by_copy))))
+        .collect();
+    Some(plan_bounds(&sums, threshold))
+}
+
+/// [`execute`] for lists already taken from the title's (`LARP_SUBMIT_AHEAD`),
+/// `order` as [`crate::list::detach`] gave it: cut where it cuts, between two
+/// of the title's lists.
+pub(crate) fn execute_detached(
+    host: &super::Host,
+    taken: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+    queue: usize,
+    evicted: &mut super::RecycledBindBuffers,
+) {
+    // A list named again runs again: that goes as one group ([`repeated`]).
+    if order.len() != taken.len() || order.is_empty() {
+        host.execute_late(taken, order, queue, [0; 2], evicted);
+        return;
+    }
+    host.send_late(queue, evicted, |submitted, evicted| {
+        let starts = starts_of(taken.iter().map(crate::list::Detached::ends_list));
+        let bounds = if starts.len() <= 2
+            || starts.last() != Some(&taken.len())
+            || !worth_planning(super::in_flight_lists())
+        {
+            None
+        } else {
+            bounds_of(
+                starts
+                    .windows(2)
+                    .map(|list| taken[list[0]..list[1]].iter().map(crate::list::Detached::host).collect())
+                    .collect(),
+            )
+        };
+        let Some(bounds) = bounds else {
+            return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
+        };
+        let mut taken = taken.into_iter();
+        execute_groups(
+            submitted,
+            &bounds,
+            super::SubmissionPrep::next_group,
+            super::SubmissionPrep::end_empty,
+            |submitted, range| {
+                let group: Vec<_> = taken.by_ref().take(starts[range.end] - starts[range.start]).collect();
+                let order = (0..group.len()).collect();
+                host.execute_late_locked(submitted, evicted, group, order, queue, [0; 2])
+            },
+        )
+    });
+}
+
+/// Where each of the title's lists begins among its host lists, and where the
+/// last one ends: `ends` says of each host list whether it is a title list's
+/// last part.
+fn starts_of(ends: impl Iterator<Item = bool>) -> Vec<usize> {
+    let mut starts = vec![0];
+    starts.extend(ends.enumerate().filter_map(|(i, ends)| ends.then_some(i + 1)));
+    starts
 }
 
 fn execute_groups(
@@ -644,6 +704,17 @@ mod tests {
         for in_flight in [0, SPLIT_IN_FLIGHT_MAX - 1] {
             assert!(worth_planning(in_flight));
         }
+    }
+
+    /// A list cut at its waits is several host lists: a submission already
+    /// taken from the title's lists is cut between two of those, never inside
+    /// one.
+    #[test]
+    fn detached_lists_are_grouped_by_the_title_list_they_end() {
+        let starts = |ends: &[bool]| super::starts_of(ends.iter().copied());
+        assert_eq!(starts(&[true, true, true]), [0, 1, 2, 3]);
+        assert_eq!(starts(&[false, false, true, true, false, true]), [0, 3, 4, 6]);
+        assert_eq!(starts(&[true]), [0, 1]);
     }
 
     /// A cut is the first safe place with half of the weight before it,

@@ -175,6 +175,13 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
     execute(queue.0, 1, &list.0);
 }
 
+/// [`submit`], and the submission is sent when it returns, also where
+/// `larp-submit-ahead` sends it.
+fn submit_now(queue: &GuestObject, list: &GuestObject) {
+    submit(queue, list);
+    crate::submitahead::drain(crate::submitahead::Drain::Other);
+}
+
 struct GuestWords {
     word: AtomicU64,
     count: AtomicU64,
@@ -221,7 +228,7 @@ fn submit_wait32(
         unsafe { transmute(list.slot(if newer { 73 } else { 71 })) };
     wait(list.0, words.address(), EQUAL, 1, mask, 0);
     words.increment_after(&list);
-    submit(queue, &list);
+    submit_now(queue, &list);
 }
 
 fn pump() {
@@ -281,7 +288,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 
     let compute_before = queue_state(host, COMPUTE).signalled;
     let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
-    submit(&producer, &producer_list);
+    submit_now(&producer, &producer_list);
 
     let compute = queue_state(host, COMPUTE);
     let graphics = queue_state(host, GRAPHICS);
@@ -433,7 +440,7 @@ fn wait32_mask_on_guest_queues() {
     wait(wide_list.0, WIDE.address(), EQUAL, reference, 0);
     WIDE.increment_after(&wide_list);
     let before = queue_state(host, GRAPHICS).signalled;
-    submit(&consumer, &wide_list);
+    submit_now(&consumer, &wide_list);
     check_held(host, &WIDE, before, "64-bit EQUAL with differing high bits");
     WIDE.word.store(reference, Ordering::Release);
     check_runs_once(host, &WIDE, "64-bit EQUAL after exact CPU publication");
@@ -619,6 +626,126 @@ fn present_x_keeps_other_address_wait() {
     assert_eq!(
         (first_submissions, second_submissions),
         (before_submissions, before_submissions)
+    );
+}
+
+/// `SetEventOnCompletion` with no event: returns once `fence` is at `value`.
+fn wait_for_fence(fence: &GuestObject, value: u64) {
+    // SAFETY: `fence` is a live fence object built by this module; slot 9 is
+    // SetEventOnCompletion in its vtable, and the signature matches it.
+    let set_event: extern "system" fn(This, u64, *mut std::ffi::c_void) -> i32 =
+        unsafe { transmute(fence.slot(9)) };
+    assert_eq!(set_event(fence.0, value, std::ptr::null_mut()), S_OK);
+}
+
+/// Two guest queues that hand each other the turn by fences, with the title's
+/// calls run on `larp-submit-ahead`: at each fence the title waits for, what
+/// was submitted before its signal has run, and nothing behind it.
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn submit_ahead_keeps_the_order_of_two_guest_queues() {
+    const ROUNDS: u64 = 200;
+    crate::host::alone_in_process::alone(
+        module_path!(),
+        "submit_ahead_keeps_the_order_of_two_guest_queues",
+        &[("LARP_SUBMIT_AHEAD", "1"), ("LARP_GPU_TIMING", "0")],
+        || {
+            let Some(host) = host() else {
+                println!("skipped: no host GPU here");
+                return;
+            };
+            assert!(crate::submitahead::on());
+            println!("D3D12 adapter: {}", adapter_name(host));
+            let debug = crate::barriers::scope_hardware_test::Callback::strict(host);
+            static DRAWN: GuestWords = GuestWords::new(0);
+            static COMPUTED: GuestWords = GuestWords::new(0);
+            let (graphics, compute) = (queue(DIRECT), queue(COMPUTE_KIND));
+            let (drawn, computed) = (fence(), fence());
+            for round in 1..=ROUNDS {
+                let draws = list(DIRECT, false);
+                DRAWN.increment_after(&draws);
+                submit(&graphics, &draws);
+                queue_signal(&graphics, &drawn, round);
+                queue_wait(&compute, &drawn, round);
+                let dispatches = list(COMPUTE_KIND, false);
+                COMPUTED.increment_after(&dispatches);
+                submit(&compute, &dispatches);
+                queue_signal(&compute, &computed, round);
+                queue_wait(&graphics, &computed, round);
+                if round % 40 == 0 {
+                    wait_for_fence(&computed, round);
+                    assert_eq!((DRAWN.count(), COMPUTED.count()), (round, round));
+                    assert_eq!((completed(&drawn), completed(&computed)), (round, round));
+                    present_x(&graphics);
+                }
+            }
+            if let Some(callback) = debug {
+                callback.assert_no_warnings();
+            }
+            println!("submit ahead: {ROUNDS} rounds over two guest queues in order");
+        },
+    );
+}
+
+/// A submission large enough to be split goes to the card in as many parts
+/// with the switch on as without it, and every list of it runs.
+fn a_large_submission_is_split(ahead: bool) {
+    const LISTS: usize = 120;
+    let Some(host) = host() else {
+        println!("skipped: no host GPU here");
+        return;
+    };
+    assert_eq!(crate::submitahead::on(), ahead);
+    println!("D3D12 adapter: {}", adapter_name(host));
+    let debug = crate::barriers::scope_hardware_test::Callback::strict(host);
+    static WORDS: GuestWords = GuestWords::new(0);
+    let (graphics, done) = (queue(DIRECT), fence());
+    let lists: Vec<_> = (0..LISTS)
+        .map(|_| {
+            let one = list(DIRECT, false);
+            WORDS.increment_after(&one);
+            // SAFETY: the live list's slot 9 is Close.
+            let close_list: extern "system" fn(This) -> i32 = unsafe { transmute(one.slot(9)) };
+            assert_eq!(close_list(one.0), S_OK);
+            one
+        })
+        .collect();
+    let named: Vec<This> = lists.iter().map(|list| list.0).collect();
+    // SAFETY: a live command queue; slot 10 is ExecuteCommandLists.
+    let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(graphics.slot(10)) };
+    let before = queue_state(host, GRAPHICS).signalled;
+    execute(graphics.0, named.len() as u32, named.as_ptr());
+    crate::submitahead::drain(crate::submitahead::Drain::Other);
+    let parts = queue_state(host, GRAPHICS).signalled - before;
+    queue_signal(&graphics, &done, 1);
+    wait_for_fence(&done, 1);
+    assert_eq!(WORDS.count(), LISTS as u64);
+    if let Some(callback) = debug {
+        callback.assert_no_warnings();
+    }
+    println!("submit ahead {ahead}: {LISTS} lists in {parts} submissions");
+    assert_eq!(parts, 2);
+}
+
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn a_large_submission_is_split_on_the_title_thread() {
+    crate::host::alone_in_process::alone(
+        module_path!(),
+        "a_large_submission_is_split_on_the_title_thread",
+        &[("LARP_SUBMIT_AHEAD", "0"), ("LARP_GPU_TIMING", "0"), ("LARP_LOW_CPU_GUARD", "0")],
+        || a_large_submission_is_split(false),
+    );
+}
+
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn a_large_submission_is_split_on_the_submit_ahead_thread() {
+    crate::host::alone_in_process::alone(
+        module_path!(),
+        "a_large_submission_is_split_on_the_submit_ahead_thread",
+        &[("LARP_SUBMIT_AHEAD", "1"), ("LARP_GPU_TIMING", "0"), ("LARP_LOW_CPU_GUARD", "0")],
+        || a_large_submission_is_split(true),
     );
 }
 
