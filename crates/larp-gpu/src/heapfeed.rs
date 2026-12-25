@@ -1156,6 +1156,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
+        #[cfg(test)]
+        moment::reached(moment::Moment::FillReadTheHeap);
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
@@ -1316,6 +1318,8 @@ pub(crate) unsafe fn fill_direct(shadow: &Arc<Shadow>, mapped: NonNull<u8>) -> b
     }
     take(start, mapped.as_ptr(), end - start);
     feeder::store_fence();
+    #[cfg(test)]
+    moment::reached(moment::Moment::FillReadTheHeap);
     feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
     // (Before the range: a caller that finds the range finds the copy and the
     // direct feed; an announcement that finds neither waits for the lock held
@@ -1708,6 +1712,8 @@ fn queue_written(address: usize, len: usize, event: Event) -> bool {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
+        #[cfg(test)]
+        moment::reached(moment::Moment::AnnouncementBeforeLock);
         let mut feed = feed();
         // The direct feed began while this waited for the lock
         // ([`fill_direct`]): nothing is queued beside it.
@@ -1810,8 +1816,31 @@ pub(crate) fn flush_direct() {
 /// `crate::watch::kernel_wrote`, `crate::queue::Written`): what of it lies
 /// in the fed heap goes up to the card buffer as an announcement does, since
 /// title memory is the truth of every byte the CPU writes there.
+///
+/// Before the card buffer is made there is no range to look in, and the first
+/// fill carries the bytes. A fill under way may have read them already, before
+/// they were stored: the feed's lock is taken once, so that the fill either
+/// comes after this and reads them, or is over and its range is known. Only
+/// for a write in the title's graphics heap, which what is fed lies in
+/// (`crate::shadow`'s plan for a title buffer) and whose place is known since
+/// the title reserved it: the many writes elsewhere until then take no lock.
+///
+/// The caller may hold locks of its own, but none that is taken under the
+/// feed's.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = watch_range();
+    if len == 0 || !on() {
+        return;
+    }
+    let (mut start, mut end) = watch_range();
+    if end == 0 {
+        if !crate::regions::meets_graphics_heap(at, at.saturating_add(len)) {
+            return;
+        }
+        #[cfg(test)]
+        moment::reached(moment::Moment::LayerBeforeLock);
+        drop(feed());
+        (start, end) = watch_range();
+    }
     let (start, end) = (start as usize, end as usize);
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
@@ -3143,6 +3172,44 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     }
 }
 
+/// Places in the feed where a test has something else happen, on the thread
+/// that comes by: what another thread may do there, without the chance.
+#[cfg(test)]
+mod moment {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Moment {
+        /// An announcement found no range and no direct feed, and takes the
+        /// feed's lock next (`super::queue_written`).
+        AnnouncementBeforeLock,
+        /// The first fill has read the heap, and its range is not said yet
+        /// (`super::fill`, `super::fill_direct`).
+        FillReadTheHeap,
+        /// A write of the layer's own found no range, and takes the feed's
+        /// lock next (`super::layer_wrote`).
+        LayerBeforeLock,
+    }
+
+    type Then = Box<dyn FnOnce()>;
+
+    std::thread_local! {
+        static THEN: RefCell<Option<(Moment, Then)>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `then` once, when this thread next comes by `at`.
+    pub(super) fn at(at: Moment, then: impl FnOnce() + 'static) {
+        THEN.set(Some((at, Box::new(then))));
+    }
+
+    pub(super) fn reached(here: Moment) {
+        let then = THEN.with_borrow_mut(|then| then.take_if(|(at, _)| *at == here));
+        if let Some((_, then)) = then {
+            then();
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct TestRangeGuard {
     prev: Option<TestWatchState>,
@@ -3842,6 +3909,150 @@ mod tests {
             // SAFETY: as above.
             assert!(!unsafe { fill_direct(&shadow, mapped) }, "a second fill");
             assert_eq!(on_card(0), 2);
+        });
+    }
+
+    /// An announcement that found no direct feed, and gets the feed's lock only
+    /// when the first fill has begun one, goes to the direct feed: a copy
+    /// queued then would run beside the feed's own writes of the same bytes,
+    /// and the older of the two could land last.
+    #[test]
+    fn an_announcement_that_waited_out_the_first_fill_goes_to_the_direct_feed() {
+        const NAME: &str = "an_announcement_that_waited_out_the_first_fill_goes_to_the_direct_feed";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::atomic::AtomicU8;
+            const LEN: usize = 1 << 16;
+            let bytes = |value: u8| -> &'static [AtomicU8] { (0..LEN).map(|_| AtomicU8::new(value)).collect::<Vec<_>>().leak() };
+            let (title, card) = (bytes(1), bytes(0));
+            let start = title.as_ptr() as usize;
+            let store = |value: u8| title[..512].iter().for_each(|b| b.store(value, Ordering::Relaxed));
+            let shadow = Shadow::test_owned(start as u64, LEN as u64, true);
+            let mapped = NonNull::new(card.as_ptr().cast_mut().cast::<u8>()).expect("a buffer");
+
+            hooked();
+            store(2);
+            moment::at(moment::Moment::AnnouncementBeforeLock, move || {
+                // SAFETY: `mapped` is `LEN` writable bytes that live for the run.
+                assert!(unsafe { fill_direct(&shadow, mapped) });
+                // Newer bytes, for the announcement to bring.
+                store(3);
+            });
+            written(start, 512, Event::WriteBack);
+            assert!(made(), "the fill did not come between");
+
+            assert!(!queued(), "a copy was queued beside the direct feed");
+            assert_eq!(feed().pending_small.len(), 0, "a copy was kept to be queued beside the direct feed");
+            flush_direct();
+            let on_card = |at: usize| card[at].load(Ordering::Relaxed);
+            assert_eq!([0, 511, 512].map(on_card), [3, 3, 1]);
+        });
+    }
+
+    /// Has another thread write the first 512 bytes of `title` as the layer does
+    /// (a file read into title memory: `crate::watch::kernel_wrote`) when the
+    /// first fill that follows on this thread has read the heap and its range
+    /// is not known yet. That thread, to be joined after the fill. `title` is
+    /// the title's graphics heap from here on.
+    fn layer_writes_while_the_fill_is_under_way(
+        title: &'static [std::sync::atomic::AtomicU8],
+        value: u8,
+    ) -> std::sync::mpsc::Receiver<std::thread::JoinHandle<()>> {
+        use std::sync::mpsc::channel;
+        crate::regions::reserved(title.as_ptr() as usize, title.len(), 0x2000, 0x27, 0x2004, false);
+        let (give, thread) = channel();
+        moment::at(moment::Moment::FillReadTheHeap, move || {
+            title[..512].iter().for_each(|b| b.store(value, Ordering::Relaxed));
+            let (tell, told) = channel();
+            let writer = std::thread::spawn(move || {
+                let before_lock = tell.clone();
+                moment::at(moment::Moment::LayerBeforeLock, move || before_lock.send(()).unwrap());
+                layer_wrote(title.as_ptr() as usize, 512);
+                let _ = tell.send(());
+            });
+            // It is about to take the lock this fill holds. A writer that does
+            // not wait there is through before the fill goes on: it says so.
+            told.recv().unwrap();
+            let _ = told.recv_timeout(std::time::Duration::from_millis(300));
+            give.send(writer).unwrap();
+        });
+        thread
+    }
+
+    /// Bytes the layer writes into the heap while the first fill of the direct
+    /// feed is under way, behind the fill's read of them, are on the card after
+    /// the next flush.
+    #[test]
+    fn the_layers_write_during_the_direct_feeds_first_fill_is_not_lost() {
+        const NAME: &str = "the_layers_write_during_the_direct_feeds_first_fill_is_not_lost";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::atomic::AtomicU8;
+            const LEN: usize = 1 << 16;
+            let bytes = |value: u8| -> &'static [AtomicU8] { (0..LEN).map(|_| AtomicU8::new(value)).collect::<Vec<_>>().leak() };
+            let (title, card) = (bytes(1), bytes(0));
+            let shadow = Shadow::test_owned(title.as_ptr() as u64, LEN as u64, true);
+            let mapped = NonNull::new(card.as_ptr().cast_mut().cast::<u8>()).expect("a buffer");
+            hooked();
+            let writer = layer_writes_while_the_fill_is_under_way(title, 2);
+            // SAFETY: `mapped` is `LEN` writable bytes that live for the run.
+            assert!(unsafe { fill_direct(&shadow, mapped) });
+            writer.recv().unwrap().join().unwrap();
+            flush_direct();
+            let on_card = |at: usize| card[at].load(Ordering::Relaxed);
+            assert_eq!([0, 511, 512].map(on_card), [2, 2, 1]);
+        });
+    }
+
+    /// Until the heap's range is known, a write of the layer's takes the feed's
+    /// lock where it meets the title's graphics heap, and nowhere else.
+    #[test]
+    fn a_write_outside_the_graphics_heap_takes_no_lock_before_the_fill() {
+        const NAME: &str = "a_write_outside_the_graphics_heap_takes_no_lock_before_the_fill";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::{cell::Cell, rc::Rc};
+            const HEAP: usize = 0x10_0000_0000;
+            const LEN: usize = 1 << 20;
+            let locks = |at: usize, len: usize| {
+                let seen = Rc::new(Cell::new(false));
+                let set = seen.clone();
+                moment::at(moment::Moment::LayerBeforeLock, move || set.set(true));
+                layer_wrote(at, len);
+                seen.get()
+            };
+            assert!(!locks(HEAP, 512), "the feed is not on");
+            hooked();
+            crate::regions::reserved(HEAP, LEN, 0x2000, 0x27, 0x2004, false);
+            for (at, len) in [(HEAP - 512, 512), (HEAP + LEN, 512), (HEAP + 512, 0)] {
+                assert!(!locks(at, len), "{at:#x}+{len:#x}");
+            }
+            for (at, len) in [(HEAP - 511, 512), (HEAP, 512), (HEAP + LEN - 1, 512)] {
+                assert!(locks(at, len), "{at:#x}+{len:#x}");
+            }
+        });
+    }
+
+    /// The same during the first fill with the copy queue: the bytes the layer
+    /// wrote are queued behind the fill's.
+    #[test]
+    #[ignore = "requires a D3D12 adapter and a fresh process for the global fed heap"]
+    fn the_layers_write_during_the_copies_first_fill_is_not_lost() {
+        const NAME: &str = "the_layers_write_during_the_copies_first_fill_is_not_lost";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::atomic::AtomicU8;
+            if crate::host::host().is_none() {
+                eprintln!("skipped: no host GPU here");
+                return;
+            }
+            const LEN: usize = 1 << 16;
+            let title: &'static [AtomicU8] = (0..LEN).map(|_| AtomicU8::new(1)).collect::<Vec<_>>().leak();
+            let shadow = Shadow::test_owned(title.as_ptr() as u64, LEN as u64, true);
+            hooked();
+            let writer = layer_writes_while_the_fill_is_under_way(title, 2);
+            assert!(fill(&shadow));
+            writer.recv().unwrap().join().unwrap();
+            let feed = feed();
+            let after: Vec<(u64, u32)> = feed.pending_small.iter().map(|w| (w.at, w.len)).collect();
+            assert_eq!(after, [(0, 512)], "the bytes written behind the fill's read");
+            assert_eq!(feed.scratch[..512], [2; 512]);
         });
     }
 

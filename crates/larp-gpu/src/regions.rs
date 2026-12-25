@@ -1685,6 +1685,12 @@ pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
     reached >= end
 }
 
+/// Whether the first or the last byte of `[at, end)` lies in the title's
+/// graphics heap: whether a write no longer than the heap's runs meets it.
+pub(crate) fn meets_graphics_heap(at: usize, end: usize) -> bool {
+    at < end && (in_graphics_heap(at, at + 1) || in_graphics_heap(end - 1, end))
+}
+
 /// The title's graphics heap as runs of addresses `[start, end)`, in
 /// order, reservations that touch joined: its transient pool and its frame
 /// heaps, with the pools and record regions beside them.
