@@ -3,7 +3,7 @@
 //! The package is the folder of the title's executable (`G:` to the title).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -36,14 +36,41 @@ pub const INTERFACES: &[Interface] = &[(PROVIDER, IID_2026, &OBJECT)];
 /// The documented "could not resolve an identifier for the package".
 pub const NO_PACKAGE: HRESULT = 0x8924_5208_u32 as i32;
 
+/// Formats a title id as the fixed-width uppercase package identifier.
+fn identifier_bytes_for(title_id: u32) -> [u8; 8] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut value = title_id;
+    let mut bytes = [0; 8];
+    for byte in bytes.iter_mut().rev() {
+        *byte = HEX[(value & 0xF) as usize];
+        value >>= 4;
+    }
+    bytes
+}
+
+/// The title id in its fixed-width uppercase hexadecimal package form.
+pub(crate) fn identifier_bytes() -> [u8; 8] {
+    identifier_bytes_for(runtime::title_id())
+}
+
 /// Our installation's identifier: the title id in hex (titles keep it in 33
 /// bytes and hand it back to us).
 pub fn identifier() -> String {
-    format!("{:08X}", runtime::title_id())
+    String::from_utf8(identifier_bytes().to_vec()).expect("title id is ASCII")
 }
 
-fn is_ours(id: *const c_char) -> bool {
-    text(id).is_some_and(|id| id == identifier())
+fn is_identifier(id: *const c_char, expected: &[u8; 8]) -> bool {
+    if id.is_null() {
+        return false;
+    }
+    // SAFETY: this API receives a NUL-terminated package identifier, as does
+    // xgameruntime::text; comparing its bytes avoids allocating a String.
+    unsafe { CStr::from_ptr(id).to_bytes() == expected.as_slice() }
+}
+
+pub(crate) fn is_ours(id: *const c_char) -> bool {
+    let expected = identifier_bytes();
+    is_identifier(id, &expected)
 }
 
 /// Bytes below a package folder. Directory links do not add external data
@@ -80,7 +107,9 @@ fn package_bytes() -> u64 {
 type This = *const Object;
 
 extern "system" fn current_identifier(_: This, size: usize, buffer: *mut u8) -> HRESULT {
-    put_string(&identifier(), size, buffer, std::ptr::null_mut())
+    let identifier = identifier_bytes();
+    let identifier = std::str::from_utf8(&identifier).expect("title id is ASCII");
+    put_string(identifier, size, buffer, std::ptr::null_mut())
 }
 
 extern "system" fn is_packaged(_: This) -> bool {
@@ -322,8 +351,27 @@ static VTABLE: Methods<40> = Methods([
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::package_bytes_in;
+    use super::{identifier_bytes_for, is_identifier, package_bytes_in};
+    use std::ffi::CString;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn identifier_bytes_are_fixed_width_uppercase_hex() {
+        assert_eq!(identifier_bytes_for(0), *b"00000000");
+        assert_eq!(identifier_bytes_for(0x1234), *b"00001234");
+        assert_eq!(identifier_bytes_for(u32::MAX), *b"FFFFFFFF");
+    }
+
+    #[test]
+    fn package_identifier_match_requires_exact_ascii_bytes() {
+        let expected = *b"00001234";
+        let matching = CString::new(expected.to_vec()).unwrap();
+        let different = CString::new("00001235").unwrap();
+
+        assert!(is_identifier(matching.as_ptr(), &expected));
+        assert!(!is_identifier(different.as_ptr(), &expected));
+        assert!(!is_identifier(std::ptr::null(), &expected));
+    }
 
     #[test]
     fn package_size_ignores_a_directory_link_back_to_its_root() {

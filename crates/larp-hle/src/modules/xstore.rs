@@ -5,7 +5,7 @@
 //! network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
 use super::xgameruntime::{
@@ -138,7 +138,7 @@ extern "system" fn license_for_package_async(
     package: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let ours = text(package).is_some_and(|p| p == xpackage::identifier());
+    let ours = xpackage::is_ours(package);
     license_for(ours, block)
 }
 /// The user owns no durables: their licences are not valid.
@@ -344,11 +344,19 @@ extern "system" fn package_identifier(
     size: usize,
     buffer: *mut u8,
 ) -> HRESULT {
-    match text(store_id) {
-        Some(id) if runtime::store_id_matches(&id) => {
-            put_string(&xpackage::identifier(), size, buffer, std::ptr::null_mut())
-        }
-        _ => xpackage::NO_PACKAGE,
+    if store_id.is_null() {
+        return xpackage::NO_PACKAGE;
+    }
+    // SAFETY: the store id is a NUL-terminated string supplied by the caller,
+    // matching the contract used by xgameruntime::text. The borrowed Cow avoids
+    // allocating for valid UTF-8 ids while preserving lossy handling otherwise.
+    let store_id = unsafe { CStr::from_ptr(store_id) }.to_string_lossy();
+    if runtime::store_id_matches(store_id.as_ref()) {
+        let identifier = xpackage::identifier_bytes();
+        let identifier = std::str::from_utf8(&identifier).expect("title id is ASCII");
+        put_string(identifier, size, buffer, std::ptr::null_mut())
+    } else {
+        xpackage::NO_PACKAGE
     }
 }
 
@@ -466,7 +474,10 @@ mod tests {
             callback: None,
             internal: [0; 4],
         };
-        assert_eq!(game_license_async(std::ptr::null(), std::ptr::null_mut(), &mut block), 0);
+        assert_eq!(
+            game_license_async(std::ptr::null(), std::ptr::null_mut(), &mut block),
+            0
+        );
         let mut out = std::mem::MaybeUninit::<GameLicense>::zeroed();
         assert_eq!(
             game_license_result(std::ptr::null(), &mut block, out.as_mut_ptr()),
