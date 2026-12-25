@@ -197,7 +197,8 @@ const NON_LOCAL_MARGIN_DIVISOR: u64 = 20;
 
 impl Figures {
     // A zero budget gives no pressure signal. Placement still honors the limit.
-    fn over_target(self) -> bool {
+    /// Whether use exceeds the target of a known local memory budget.
+    pub(crate) fn over_target(self) -> bool {
         self.budget != 0 && self.used > self.target()
     }
 
@@ -2746,6 +2747,16 @@ mod tests {
              15 host texture requests refused; 16 texture-heap growth requests refused (17 MB requested){again_bytes}; staging placed: 3 card-mapped, \
              1 upload fallback, 2 upload over-budget; non-local memory: 9216 MB in use of 10240 MB")
         );
+    }
+
+    #[test]
+    fn idle_trim_requires_known_local_use_strictly_over_target() {
+        let known_budget = 8 * GB;
+        let target = 7936 * MB;
+        assert!(!local_sample(0, known_budget).local.over_target());
+        assert!(!local_sample(known_budget, target - 1).local.over_target());
+        assert!(!local_sample(known_budget, target).local.over_target());
+        assert!(local_sample(known_budget, target + 1).local.over_target());
     }
 
     #[test]

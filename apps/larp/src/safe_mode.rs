@@ -1005,6 +1005,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "no external MFG Unlocker DLL is named",
         },
         Override {
+            var: "LARP_NIS_IDLE_COPY_TRIM",
+            value: "0".to_owned(),
+            why: "the sharpening copy keeps its established lifetime",
+        },
+        Override {
             var: "LARP_ADAPTIVE_CARD_HEAPS",
             value: "0".to_owned(),
             why: "restore normal device-local heap growth while recovering",
@@ -1289,6 +1294,7 @@ mod tests {
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER_DLL"), Some(""));
+        assert_eq!(value(&plan, "LARP_NIS_IDLE_COPY_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_FRAME_GENERATION"), Some("off"));
         assert_eq!(value(&plan, "LARP_FG_PICTURE_REUSE"), Some("0"));
         assert_eq!(value(&plan, "LARP_FG_HUDLESS_LAZY"), Some("0"));
@@ -1353,6 +1359,7 @@ mod tests {
     fn strict_alone_is_safe_too() {
         let plan = plan(false, true, &cache(), Given::default());
         assert!(plan.safe && plan.strict);
+        assert_eq!(value(&plan, "LARP_NIS_IDLE_COPY_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&plan, "LARP_UPSCALER"), Some("off"));
@@ -2547,6 +2554,7 @@ mod tests {
             "the settings menu's console stays in effect"
         );
         // The rest of the crash-recovery overrides stay.
+        assert_eq!(value(&marker, "LARP_NIS_IDLE_COPY_TRIM"), Some("0"));
         assert_eq!(value(&marker, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&marker, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(value(&marker, "LARP_FRAME_GENERATION"), Some("off"));

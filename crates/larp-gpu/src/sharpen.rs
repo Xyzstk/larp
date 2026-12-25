@@ -218,13 +218,95 @@ struct Pass {
     next: AtomicU32,
     root: ID3D12RootSignature,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
-    copy: Mutex<Option<ID3D12Resource>>,
+    copy: Mutex<CopyCache<ID3D12Resource>>,
+    idle_trim: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
+
+/// Age of an unused sharpening copy before local pressure can evict it.
+const COPY_IDLE_FRAMES: u64 = 120;
+
+#[derive(Clone, Copy)]
+enum TrimMode {
+    Inactive,
+    Failed,
+    Pressure,
+}
+
+fn trim_mode(inactive: bool, experiment: bool, failed: bool, pressure: bool) -> Option<TrimMode> {
+    if inactive {
+        Some(TrimMode::Inactive)
+    } else if experiment && failed {
+        Some(TrimMode::Failed)
+    } else if experiment && pressure {
+        Some(TrimMode::Pressure)
+    } else {
+        None
+    }
+}
+
+/// The copy and its most recent successful acquisition, under the same lock.
+struct CopyCache<T> {
+    texture: Option<T>,
+    last_use: Option<u64>,
+    /// Set from the pressure trim until there is a copy again: the frame a new
+    /// one may be asked for from. The card is as good as full then, so a
+    /// creation that fails is put off instead of giving the pass up for the run.
+    again_from: Option<u64>,
+}
+
+impl<T> CopyCache<T> {
+    const fn new() -> Self {
+        Self { texture: None, last_use: None, again_from: None }
+    }
+
+    fn install(&mut self, texture: T) {
+        self.texture = Some(texture);
+        self.again_from = None;
+    }
+
+    /// Whether a creation put off by [`Self::put_off`] is not due yet.
+    fn waits(&self, observe: impl FnOnce() -> u64) -> bool {
+        self.again_from.is_some_and(|from| observe() < from)
+    }
+
+    /// A creation failed. `true`: the pressure trim had let the copy go, and
+    /// the next try is [`COPY_IDLE_FRAMES`] away. `false`: nothing was let go,
+    /// the pass is given up.
+    fn put_off(&mut self, observe: impl FnOnce() -> u64) -> bool {
+        let Some(from) = self.again_from.as_mut() else { return false };
+        *from = observe().saturating_add(COPY_IDLE_FRAMES);
+        true
+    }
+
+    fn note_use(&mut self, now: u64) {
+        self.last_use = Some(self.last_use.map_or(now, |last| last.max(now)));
+    }
+
+    fn note_use_if(&mut self, enabled: bool, observe: impl FnOnce() -> u64) {
+        if enabled {
+            self.note_use(observe());
+        }
+    }
+
+    fn take_for_trim(&mut self, mode: TrimMode, now: u64) -> Option<T> {
+        if matches!(mode, TrimMode::Pressure)
+            && !self.last_use.and_then(|last| now.checked_sub(last)).is_some_and(|age| age >= COPY_IDLE_FRAMES)
+        {
+            return None;
+        }
+        self.last_use = None;
+        let taken = self.texture.take();
+        if matches!(mode, TrimMode::Pressure) && taken.is_some() {
+            self.again_from = Some(now);
+        }
+        taken
+    }
+}
 
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
@@ -239,21 +321,30 @@ fn should_reclaim_idle(strength: f32, upscaler: u32, rr_running: bool) -> bool {
 
 /// Releases the full-resolution NIS copy texture (`Pool::Sharpen`) once
 /// sharpening is turned off, DLSS is no longer active or Ray Reconstruction
-/// runs ([`sharpens`]: nothing is sharpened then). `record` attaches
+/// runs ([`sharpens`]: nothing is sharpened then). The opt-in pressure path
+/// also trims the long-unused copy or one whose pass was given up. `record` attaches
 /// the texture to its recording command list via `list.keep(&copy)`, and
 /// `host::retire_references` defers COM release past in-flight submissions.
 pub(crate) fn reclaim_idle() {
-    if !should_reclaim_idle(strength(), crate::dlss::upscaler(), crate::rr::running()) {
-        return;
-    }
     let Some(pass) = PASS.get().and_then(Option::as_ref) else {
         return;
     };
+    let inactive = should_reclaim_idle(strength(), crate::dlss::upscaler(), crate::rr::running());
+    let experiment = pass.idle_trim;
+    if !inactive && !experiment {
+        return;
+    }
+    let failed = GIVEN_UP.get().is_some();
+    let pressure = !inactive && !failed && experiment
+        && crate::cardmem::last_figures().is_some_and(crate::cardmem::Figures::over_target);
+    let Some(mode) = trim_mode(inactive, experiment, failed, pressure) else { return };
     let Ok(mut copy) = pass.copy.try_lock() else {
         return;
     };
-    if let Some(tex) = copy.take() {
-        drop(copy);
+    // Observe age under the copy lock, after any concurrent acquisition.
+    let old = copy.take_for_trim(mode, crate::frame::current());
+    drop(copy);
+    if let Some(tex) = old {
         crate::host::retire_references(vec![tex]);
     }
 }
@@ -326,7 +417,8 @@ impl Pass {
                 next: AtomicU32::new(0),
                 root,
                 pipelines: [OnceLock::new(), OnceLock::new()],
-                copy: Mutex::new(None),
+                copy: Mutex::new(CopyCache::new()),
+                idle_trim: larp_core::switch::asked("LARP_NIS_IDLE_COPY_TRIM") == Some(true),
             })
         }
     }
@@ -359,11 +451,13 @@ impl Pass {
     /// output's size and format, else a new one in the common layout.
     fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = copy.as_ref() {
+        if let Some(c) = copy.texture.as_ref() {
             // SAFETY: a live resource.
             let d = unsafe { c.GetDesc() };
             if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
-                return Some(c.clone());
+                let kept = c.clone();
+                copy.note_use_if(self.idle_trim, crate::frame::current);
+                return Some(kept);
             }
         }
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
@@ -372,6 +466,9 @@ impl Pass {
         }
         if !usable(device, desc.Format) {
             give_up(format!("the output's format {} cannot be sampled and stored by shaders on this host", desc.Format.0));
+            return None;
+        }
+        if copy.waits(crate::frame::current) {
             return None;
         }
         let made_desc = D3D12_RESOURCE_DESC {
@@ -398,6 +495,16 @@ impl Pass {
         let made = match (result, made) {
             (Ok(()), Some(t)) => t,
             (result, _) => {
+                if copy.put_off(crate::frame::current) {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            ?result,
+                            "sharpening: no room yet for the copy let go under card pressure; asked for again later (said once)"
+                        );
+                    });
+                    return None;
+                }
                 give_up(format!("a copy of the output ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
                 return None;
             }
@@ -412,7 +519,8 @@ impl Pass {
             strength = strength(),
             "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
         );
-        *copy = Some(made.clone());
+        copy.install(made.clone());
+        copy.note_use_if(self.idle_trim, crate::frame::current);
         Some(made)
     }
 }
@@ -567,6 +675,127 @@ mod tests {
         assert!(!sharpens(true, true), "a frame ray reconstruction upscaled");
         assert!(!sharpens(true, false), "the first frame ray reconstruction upscaled");
         assert!(!sharpens(false, true), "one frame without it between frames with it");
+    }
+
+    #[test]
+    fn trim_mode_preserves_legacy_and_requires_opt_in_and_pressure() {
+        for experiment in [false, true] {
+            for failed in [false, true] {
+                for pressure in [false, true] {
+                    assert!(matches!(trim_mode(true, experiment, failed, pressure), Some(TrimMode::Inactive)));
+                    let mode = trim_mode(false, experiment, failed, pressure);
+                    match (experiment, failed, pressure) {
+                        (true, true, _) => assert!(matches!(mode, Some(TrimMode::Failed))),
+                        (true, false, true) => assert!(matches!(mode, Some(TrimMode::Pressure))),
+                        _ => assert!(mode.is_none()),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_off_does_not_observe_or_write_activity() {
+        let mut copy = CopyCache::<u32>::new();
+        copy.note_use_if(false, || panic!("disabled trim must not sample frame"));
+        assert!(copy.last_use.is_none());
+        copy.note_use_if(true, || 23);
+        assert_eq!(copy.last_use, Some(23));
+        copy.note_use_if(false, || panic!("disabled trim must not sample frame"));
+        assert_eq!(copy.last_use, Some(23));
+    }
+
+    #[test]
+    fn pressure_trim_uses_latest_locked_acquisition_and_checks_age() {
+        let mut copy = CopyCache::new();
+        copy.texture = Some(42);
+        assert!(copy.take_for_trim(TrimMode::Pressure, 500).is_none());
+        copy.note_use(100);
+        assert!(copy.take_for_trim(TrimMode::Pressure, 219).is_none());
+        copy.note_use(220);
+        copy.note_use(100);
+        assert!(copy.take_for_trim(TrimMode::Pressure, 200).is_none());
+        assert!(copy.take_for_trim(TrimMode::Pressure, 339).is_none());
+        assert_eq!(copy.take_for_trim(TrimMode::Pressure, 340), Some(42));
+        assert!(copy.take_for_trim(TrimMode::Pressure, 1000).is_none());
+        copy.texture = Some(43);
+        copy.note_use(1000);
+        assert!(copy.take_for_trim(TrimMode::Pressure, 1119).is_none());
+        assert_eq!(copy.take_for_trim(TrimMode::Pressure, 1120), Some(43));
+    }
+
+    #[test]
+    fn repeated_active_use_blocks_pressure_and_other_owners_keep_reference() {
+        use std::sync::Arc;
+        let mut copy = CopyCache::new();
+        let recording = Arc::new(1);
+        copy.texture = Some(Arc::clone(&recording));
+        for frame in 1..=240 {
+            copy.note_use(frame);
+            assert!(copy.take_for_trim(TrimMode::Pressure, frame).is_none());
+        }
+        let retired = copy.take_for_trim(TrimMode::Pressure, 360).expect("aged copy");
+        drop(retired);
+        assert_eq!(*recording, 1);
+        assert_eq!(Arc::strong_count(&recording), 1);
+        copy.texture = Some(Arc::new(2));
+        copy.note_use(500);
+        assert_eq!(copy.take_for_trim(TrimMode::Failed, 500).as_deref(), Some(&2));
+        copy.texture = Some(Arc::new(3));
+        copy.note_use(501);
+        assert_eq!(copy.take_for_trim(TrimMode::Inactive, 501).as_deref(), Some(&3));
+    }
+
+    #[test]
+    fn a_failed_creation_is_put_off_only_after_a_pressure_trim() {
+        let unasked = || -> u64 { panic!("no copy was let go under pressure: the frame is not asked for") };
+        let mut copy = CopyCache::new();
+        assert!(!copy.waits(unasked));
+        assert!(!copy.put_off(unasked), "the first copy of a run: the pass is given up");
+        copy.install(1);
+        copy.note_use(100);
+        assert_eq!(copy.take_for_trim(TrimMode::Pressure, 220), Some(1));
+        assert!(!copy.waits(|| 220), "the next dispatch makes it again at once");
+        for failed in [300, 300 + COPY_IDLE_FRAMES] {
+            assert!(copy.put_off(|| failed), "the card is still full: the pass stays");
+            assert!(copy.waits(|| failed), "no creation is tried at every frame");
+            assert!(copy.waits(|| failed + COPY_IDLE_FRAMES - 1));
+            assert!(!copy.waits(|| failed + COPY_IDLE_FRAMES));
+        }
+        copy.install(2);
+        assert!(!copy.waits(unasked));
+        assert!(!copy.put_off(unasked), "a copy is there again: a later failure is a new one");
+        assert_eq!(copy.take_for_trim(TrimMode::Inactive, 900), Some(2));
+        assert!(!copy.put_off(unasked), "the settings' own reclaim is as before");
+    }
+
+    #[test]
+    fn idle_copy_reference_survives_earliest_retire_and_recording_list() {
+        use crate::host::pix_test_support::{mock_host_list, mock_resource};
+        use crate::host::references;
+
+        let (list, log) = mock_host_list();
+        let observer = mock_resource();
+        let mut copy = CopyCache::new();
+        copy.texture = Some(observer.clone());
+        copy.note_use(100);
+        // Pass::copy clones under its mutex, before recording/list.keep.
+        let recording = copy.texture.as_ref().expect("copy installed").clone();
+        assert_eq!(references(&observer), 3);
+        let retired = copy.take_for_trim(TrimMode::Pressure, 220).expect("aged cache reference");
+        // Even the earliest possible retirement (idle submission gate) cannot
+        // discard the recorder's separately owned COM reference.
+        drop(retired);
+        assert_eq!(references(&observer), 2);
+        list.keep(&recording);
+        list.keep(&recording);
+        assert_eq!(references(&observer), 3, "the list holds exactly one COM reference");
+        drop(recording);
+        assert_eq!(references(&observer), 2, "recording local reference gone; list keeps the copy");
+        assert!(log.ops.lock().unwrap().is_empty());
+        assert!(log.failures.lock().unwrap().is_empty());
+        drop(list);
+        assert_eq!(references(&observer), 1, "list destruction releases its own reference");
     }
 
     #[test]

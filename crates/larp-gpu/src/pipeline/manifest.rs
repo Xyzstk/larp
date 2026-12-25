@@ -383,6 +383,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MIP_AHEAD_PRESSURE",
     "LARP_COMMIT_PRESSURE",
     "LARP_FSR_VERSION",
+    "LARP_NIS_IDLE_COPY_TRIM",
     // Whether DLSS super resolution is given the title's reactive mask
     // (`dlss`): an input of the evaluation, never a pipeline.
     "LARP_DLSS_BIAS_MASK",
@@ -2328,6 +2329,7 @@ mod tests {
         // Storage switch stays part of conservative warm-manifest identity.
         assert!(affects_blobs(OsStr::new("LARP_PIPELINE_PACKS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_FRAME_WAITABLE_TIMER"));
+        assert!(!affects_blobs(OsStr::new("LARP_NIS_IDLE_COPY_TRIM")));
         assert!(RUNTIME_ONLY.contains(&"LARP_BIND_SPARE_TRIM"));
         assert!(!affects_blobs(OsStr::new("LARP_FRAME_WAITABLE_TIMER")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
