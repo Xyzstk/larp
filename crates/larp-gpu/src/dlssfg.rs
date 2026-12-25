@@ -7454,6 +7454,7 @@ fn streamline_constants(
         clip_to_prev_clip: camera.clip_to_prev_clip,
         prev_clip_to_clip: camera.prev_clip_to_clip,
         jitter_offset: jitter,
+        // DLSS supplies pixel-space MV scale; Streamline needs normalized screen coordinates.
         mvec_scale: [0, 1].map(|i| scale(vectors_scale[i]) / vectors_size[i] as f32),
         camera_pinhole_offset: [0.0, 0.0],
         camera_pos: at,
@@ -7475,6 +7476,44 @@ fn streamline_constants(
         motion_vectors_dilated: abi::FALSE,
         motion_vectors_jittered: abi::boolean(vectors_jittered),
         min_relative_linear_depth_object_separation: 40.0,
+    }
+}
+
+#[cfg(test)]
+mod streamline_motion_scale_tests {
+    use super::{IDENTITY, StreamlineProjection, streamline_constants};
+
+    fn constants(vectors_scale: [f32; 2], vectors_size: [u32; 2]) -> crate::slfg::abi::Constants {
+        let projection = StreamlineProjection {
+            to_clip: IDENTITY,
+            from_clip: IDENTITY,
+            near: 0.1,
+            far: 1000.0,
+            fov: 1.0,
+            aspect: 16.0 / 9.0,
+        };
+        streamline_constants(
+            None,
+            &projection,
+            [0.0, 0.0],
+            vectors_scale,
+            vectors_size,
+            true,
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn pixel_space_vectors_are_normalized_by_the_motion_texture_extent() {
+        let constants = constants([1.0, 1.0], [1712, 960]);
+        assert_eq!(constants.mvec_scale, [1.0 / 1712.0, 1.0 / 960.0]);
+    }
+
+    #[test]
+    fn motion_vectors_can_span_the_full_pixel_extent_in_both_directions() {
+        let constants = constants([-1712.0, 960.0], [1712, 960]);
+        assert_eq!(constants.mvec_scale, [-1.0, 1.0]);
     }
 }
 
