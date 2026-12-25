@@ -4483,9 +4483,10 @@ extern "system" fn resolve_queries(
             return;
         }
         if let Some(list) = host_list(this) {
-            list.queries().hold(answers);
+            list.queries().hold(&answers);
         }
-        for (i, &from) in at.iter().enumerate() {
+        for (i, index) in at.enumerate() {
+            let from = answers.answer(index);
             // SAFETY: inside the buffer, checked above.
             let to = unsafe { data.add((offset + i as u64 * 8) as usize) };
             defer_write(this, to as u64, Written::Answer(from), 8);

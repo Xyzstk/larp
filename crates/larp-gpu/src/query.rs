@@ -58,7 +58,7 @@ pub(crate) struct Answers {
 }
 
 impl Answers {
-    fn answer(&self, index: u32) -> usize {
+    pub(crate) fn answer(&self, index: u32) -> usize {
         std::ptr::from_ref(&self.words[index as usize][0]) as usize
     }
     #[cfg(feature = "diagnostics")]
@@ -142,18 +142,27 @@ static FUNCTIONS: Table<24> = {
 /// queries answered: the heap's answers (to be held by the resolving list)
 /// and the address of each answer of `first..first + n` that is in the heap
 /// (the rest are not resolved, counted). `None`: not one the layer answers.
-pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, Vec<usize>)> {
+pub(crate) fn resolved(
+    this: This,
+    kind: u32,
+    first: u32,
+    n: u32,
+) -> Option<(Arc<Answers>, std::ops::Range<u32>)> {
     count(C_RESOLVES + type_place(kind), 1);
     count(C_RESOLVED + type_place(kind), u64::from(n));
     if kind != OCCLUSION {
         return None;
     }
     let heap = heap(this).filter(|h| h.desc.kind == HEAP_OCCLUSION)?;
-    let end = first.saturating_add(n);
-    let inside = end.min(heap.desc.count);
-    count(C_RESOLVED_BEYOND, u64::from(end - inside.max(first)));
-    let at = (first..inside).map(|i| heap.answers.answer(i)).collect();
+    let (at, beyond) = resolved_range(heap.desc.count, first, n);
+    count(C_RESOLVED_BEYOND, u64::from(beyond));
     Some((heap.answers.clone(), at))
+}
+
+fn resolved_range(count: u32, first: u32, n: u32) -> (std::ops::Range<u32>, u32) {
+    let end = first.saturating_add(n);
+    let inside = end.min(count);
+    (first..inside, end - inside.max(first))
 }
 
 /// The answer at `at` (one of [`Answers`]), as the resolving list's landing
@@ -211,8 +220,8 @@ impl OnList {
         self.touched.store(true, Ordering::Relaxed);
     }
     /// The list's steps name `answers` (a resolve's): held until its reset.
-    pub(crate) fn hold(&self, answers: Arc<Answers>) {
-        self.state().hold(&answers);
+    pub(crate) fn hold(&self, answers: &Arc<Answers>) {
+        self.state().hold(answers);
     }
     fn state(&self) -> std::sync::MutexGuard<'_, Queries> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -782,5 +791,99 @@ mod close_tests {
         assert!(open.is_empty());
         assert_eq!(open.as_ptr(), allocation);
         assert_eq!(open.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod resolved_range_tests {
+    use super::{Answers, resolved_range};
+    use std::hint::black_box;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    #[test]
+    fn resolved_range_preserves_bounds_and_saturation() {
+        let cases = [
+            (10, 2, 3, 2..5, 0),
+            (10, 8, 5, 8..10, 3),
+            (10, 12, 4, 12..10, 4),
+            (u32::MAX, u32::MAX - 1, 8, (u32::MAX - 1)..u32::MAX, 0),
+        ];
+        for (count, first, n, expected, beyond) in cases {
+            let (range, actual_beyond) = resolved_range(count, first, n);
+            assert_eq!(range, expected);
+            assert_eq!(actual_beyond, beyond);
+        }
+    }
+
+    #[test]
+    fn range_iteration_matches_materialized_answer_addresses() {
+        let answers = Answers {
+            words: (0..8)
+                .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        };
+        let expected = (2..7).map(|i| answers.answer(i)).collect::<Vec<_>>();
+        let (range, beyond) = resolved_range(8, 2, 5);
+        assert_eq!(beyond, 0);
+        assert_eq!(
+            range.map(|i| answers.answer(i)).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    /// Run with `cargo test -p larp-gpu --lib query::resolved_range_tests::resolved_addresses_range_benchmark -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual hot-path allocation/throughput benchmark"]
+    fn resolved_addresses_range_benchmark() {
+        let answers = Answers {
+            words: (0..512)
+                .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        };
+        const ITERATIONS: u32 = 10_000;
+        for count in [1u32, 4, 16, 64, 256, 512] {
+            let mut vec_ns = [0u128; 5];
+            let mut range_ns = [0u128; 5];
+            for sample in 0..5 {
+                let started = Instant::now();
+                let mut checksum = 0usize;
+                for _ in 0..ITERATIONS {
+                    let addresses = (0..count)
+                        .map(|i| black_box(answers.answer(black_box(i))))
+                        .collect::<Vec<_>>();
+                    checksum = checksum.wrapping_add(
+                        black_box(&addresses)
+                            .iter()
+                            .copied()
+                            .fold(0usize, usize::wrapping_add),
+                    );
+                }
+                black_box(checksum);
+                vec_ns[sample] = started.elapsed().as_nanos() / u128::from(ITERATIONS);
+
+                let started = Instant::now();
+                let mut checksum = 0usize;
+                for _ in 0..ITERATIONS {
+                    checksum = checksum.wrapping_add(
+                        (0..count)
+                            .map(|i| black_box(answers.answer(black_box(i))))
+                            .fold(0usize, usize::wrapping_add),
+                    );
+                }
+                black_box(checksum);
+                range_ns[sample] = started.elapsed().as_nanos() / u128::from(ITERATIONS);
+            }
+            vec_ns.sort_unstable();
+            range_ns.sort_unstable();
+            eprintln!(
+                "count={count}: Vec={} ns/resolve, Range={} ns/resolve, Vec payload={} bytes",
+                vec_ns[2],
+                range_ns[2],
+                count as usize * std::mem::size_of::<usize>(),
+            );
+        }
     }
 }
