@@ -1067,6 +1067,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "restore whole prebuilt ray tracing slabs instead of experimental tile backing",
         },
         Override {
+            var: "LARP_RT_POSITIONS_STEP_KB",
+            value: "1024".to_owned(),
+            why: "restore the default ray tracing positions backing granularity",
+        },
+        Override {
             var: PIPELINE_CACHE_VAR,
             value: pipelines_dir(cache_dir).to_string_lossy().into_owned(),
             why: "a separate pipeline cache; stale or corrupt normal caches are not read",
@@ -1419,6 +1424,26 @@ mod tests {
                 .map(|o| o.value.as_str())
                 .collect();
             assert_eq!(entries, ["0"]);
+        }
+    }
+
+    #[test]
+    fn safe_recovery_restores_default_positions_backing_step() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_RT_POSITIONS_STEP_KB"), None);
+        for safe in [
+            plan(true, false, &cache(), Given::default()),
+            plan(true, true, &cache(), Given::default()),
+            plan(false, true, &cache(), Given::default()),
+            plan(true, false, &cache(), Given::default()).from_previous_crash(false),
+            plan(true, false, &cache(), Given::default()).from_previous_crash(true),
+            plan(true, true, &cache(), Given::default()).from_previous_crash(false),
+        ] {
+            let entries: Vec<_> = safe.overrides.iter()
+                .filter(|o| o.var == "LARP_RT_POSITIONS_STEP_KB")
+                .map(|o| o.value.as_str())
+                .collect();
+            assert_eq!(entries, ["1024"]);
         }
     }
 

@@ -132,9 +132,38 @@ fn pool_bytes() -> u64 {
 /// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
 const POOL_MB: u64 = 512;
 
-/// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
+/// The default pool chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
 const POOL_CHUNK: u64 = 1 << 20;
+/// Whole-tile backing steps for the same logical positions pool.
+const POSITION_STEPS: [u64; 5] = [64 << 10, 128 << 10, 256 << 10, 512 << 10, POOL_CHUNK];
+
+fn position_chunk_of(asked: Option<u64>) -> u64 {
+    asked.and_then(|kb| kb.checked_mul(1 << 10))
+        .filter(|bytes| POSITION_STEPS.contains(bytes))
+        .unwrap_or(POOL_CHUNK)
+}
+
+/// The run's selected sparse backing granularity, not its logical pool capacity.
+fn position_chunk() -> u64 {
+    static CHOSEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CHOSEN.get_or_init(|| {
+        let asked = larp_core::switch::number::<u64>("LARP_RT_POSITIONS_STEP_KB");
+        let chosen = position_chunk_of(asked);
+        match asked {
+            Some(kb) if chosen >> 10 == kb => {
+                tracing::info!(step_kb = kb, "host ray tracing: requested sparse positions step (LARP_RT_POSITIONS_STEP_KB)");
+            }
+            Some(kb) => tracing::warn!(
+                asked_kb = kb,
+                step_kb = chosen >> 10,
+                "LARP_RT_POSITIONS_STEP_KB: use a power of two from 64 to 1024; the default is kept"
+            ),
+            None => {}
+        }
+        chosen
+    })
+}
 
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
 /// (where the title's allocators put a structure in a block was not read).
@@ -288,14 +317,14 @@ fn make_ready() -> Option<Ready> {
 /// The pool (in unordered access for good: it is written on some lists and read on others,
 /// on both queues, and no list knows at its recording what state another left it in; a buffer
 /// is promoted to it from the common state at its first use in a list) and its passes. The
-/// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
+/// pool is a reserved buffer ([`Sparse`], chunks of [`position_chunk`]): a run uses what its
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
-    let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_COMMON, Class::Positions);
+    let sparse = Sparse::new(size, position_chunk(), D3D12_RESOURCE_STATE_COMMON, Class::Positions);
     let pool = match &sparse {
         Some(s) => {
             crate::host::note_buffer(BufferUse::Positions.name(), s.resource(), size);
@@ -421,6 +450,97 @@ impl Runs {
             n += l;
         }
         self.0.insert(from, n);
+    }
+
+    /// Whole chunks touched by the live logical ranges, inferred from chunks entirely free.
+    /// This does not include sparse idle retention or predict physical heap occupancy.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn live_chunk_bytes(&self, size: u64, step: u64) -> u64 {
+        let chunks = size.div_ceil(step);
+        let free: u64 = self.0.iter().map(|(&at, &len)| {
+            let end = at + len;
+            let first = at.div_ceil(step);
+            let after = if end == size { chunks } else { end / step };
+            after.saturating_sub(first)
+        }).sum();
+        (chunks - free) * step
+    }
+}
+
+#[cfg(test)]
+mod position_step_tests {
+    use super::*;
+
+    #[test]
+    fn positions_step_accepts_only_documented_whole_tile_sizes() {
+        assert_eq!(position_chunk_of(None), POOL_CHUNK);
+        assert_eq!([64, 128, 256, 512, 1024].map(|kb| position_chunk_of(Some(kb))), POSITION_STEPS);
+        for kb in [0, 1, 32, 63, 96, 1000, 1025, 2048, u64::MAX] {
+            assert_eq!(position_chunk_of(Some(kb)), POOL_CHUNK, "{kb}");
+        }
+    }
+
+    #[test]
+    fn positions_live_footprint_dense_and_fragmented_aligned_ranges() {
+        const MIB: u64 = 1 << 20;
+        const TILE: u64 = 64 << 10;
+        let size = 8 * MIB;
+        let mut free = Runs::new(size);
+        for i in 0..8 {
+            assert_eq!(free.take(TILE), Some(i * MIB));
+            assert_eq!(free.take(MIB - TILE), Some(i * MIB + TILE));
+        }
+        assert_eq!(POSITION_STEPS.map(|s| free.live_chunk_bytes(size, s)), [size; 5]);
+        for i in 0..8 {
+            free.give(i * MIB + TILE, MIB - TILE);
+        }
+        assert_eq!(POSITION_STEPS.map(|s| free.live_chunk_bytes(size, s)),
+            [8 * TILE, 16 * TILE, 32 * TILE, 64 * TILE, 128 * TILE]);
+        // All the survivors keep their coarse chunks live; releasing the rest only changes
+        // the finer live footprint. Returning a range entirely frees its chunk(s).
+        free.give(3 * MIB, TILE);
+        assert_eq!(POSITION_STEPS.map(|s| free.live_chunk_bytes(size, s)),
+            [7 * TILE, 14 * TILE, 28 * TILE, 56 * TILE, 112 * TILE]);
+        // First fit reuses the lowest hole at its original start; no offset or pool limit
+        // depends on the chosen sparse step. It can share the original coarse chunk again.
+        assert_eq!(free.take(TILE), Some(TILE));
+        assert_eq!(POSITION_STEPS.map(|s| free.live_chunk_bytes(size, s)),
+            [8 * TILE, 14 * TILE, 28 * TILE, 56 * TILE, 112 * TILE]);
+    }
+
+    #[test]
+    fn positions_live_footprint_matches_independent_tile_oracle() {
+        const TILE: u64 = 64 << 10;
+        const CELLS: u64 = 12;
+        let size = 16 * TILE;
+        for mask in 0u32..1 << CELLS {
+            let mut free = Runs::new(size);
+            for cell in 0..CELLS {
+                assert_eq!(free.take(TILE), Some(cell * TILE));
+            }
+            for cell in 0..CELLS {
+                if mask & (1 << cell) == 0 {
+                    free.give(cell * TILE, TILE);
+                }
+            }
+            for step in POSITION_STEPS {
+                let touched = (0..size / step).filter(|chunk| {
+                    (0..CELLS).any(|cell| mask & (1 << cell) != 0 && cell * TILE / step == *chunk)
+                }).count() as u64;
+                assert_eq!(free.live_chunk_bytes(size, step), touched * step, "mask {mask:#x}, step {step}");
+            }
+        }
+        // Split a live logical range within a tile: a free subrange does not free
+        // a chunk shared by another live range.
+        let mut free = Runs::new(TILE);
+        assert_eq!(free.take(16), Some(0));
+        assert_eq!(free.take(16), Some(16));
+        free.give(0, 16);
+        assert_eq!(free.live_chunk_bytes(TILE, TILE), TILE);
+        free.give(16, 16);
+        assert_eq!(free.live_chunk_bytes(TILE, TILE), 0);
+        assert_eq!(free.take(16), Some(0));
+        assert_eq!(free.live_chunk_bytes(TILE, TILE), TILE);
     }
 }
 
@@ -8466,9 +8586,12 @@ fn positions_report(frames: f64, delta: &[u32]) {
     let x: Vec<u64> = POS.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let per = |i: usize| x[i] as f64 / frames;
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
-    let Some((size, used, most, copies, copy_bytes, triangles, arrays, array_bytes)) = ranges()
+    let Some((size, used, most, copies, copy_bytes, triangles, arrays, array_bytes, footprints)) = ranges()
         .as_ref()
-        .map(|p| (p.size, p.used, p.most, p.copies, p.copy_bytes, p.triangles, p.arrays, p.array_bytes))
+        .map(|p| {
+            let footprints = p.sparse.as_ref().map(|_| POSITION_STEPS.map(|step| p.free.live_chunk_bytes(p.size, step)));
+            (p.size, p.used, p.most, p.copies, p.copy_bytes, p.triangles, p.arrays, p.array_bytes, footprints)
+        })
     else {
         return;
     };
@@ -8522,6 +8645,14 @@ fn positions_report(frames: f64, delta: &[u32]) {
         per(X_WITHOUT),
         read_by_replacements,
     );
+    if let Some([k64, k128, k256, k512, k1024]) = footprints {
+        tracing::debug!(
+            "  host ray tracing, vertex positions: live logical ranges would hold {:.2} MiB in steps of 64 KiB, \
+             {:.2} of 128 KiB, {:.2} of 256 KiB, {:.2} of 512 KiB, {:.2} of 1024 KiB; \
+             current step {} KiB (logical reservations only; excludes unused idle backing and heap overhead)",
+            mb(k64), mb(k128), mb(k256), mb(k512), mb(k1024), position_chunk() >> 10,
+        );
+    }
 }
 
 /// Counter values at the last report: the sites' cells, instance misses.

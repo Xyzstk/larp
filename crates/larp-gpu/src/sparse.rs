@@ -1239,7 +1239,7 @@ mod sparse_ops_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use super::{Chunk, Class, Entry, Op, RawKey, Registry, SpanSync, coalesce_ops, op_group_key, release_in, span_in};
+    use super::{Chunk, Class, Entry, IDLE_US, Op, RawKey, Registry, SpanSync, coalesce_ops, idle_expired, op_group_key, release_in, span_chunks, span_in};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct TestKey(usize);
@@ -1670,6 +1670,92 @@ mod sparse_ops_tests {
         let g = reg.lock().unwrap();
         assert_eq!(g.buffers[&0].chunks[&0].idle_at, Some(4242));
         assert_eq!(g.idle.back().copied(), Some((4242, 0, 0)));
+    }
+
+    #[test]
+    fn positions_steps_share_reuse_and_expire_backing() {
+        const MIB: u64 = 1 << 20;
+        for chunk in [64 << 10, 128 << 10, 256 << 10, 512 << 10, MIB] {
+            let reg = make_registry();
+            {
+                let mut g = reg.lock().unwrap();
+                let entry = g.buffers.get_mut(&0).unwrap();
+                entry.chunk = chunk;
+                entry.width = 2 * MIB;
+            }
+            let held = AtomicU64::new(0);
+            let refused = AtomicU64::new(0);
+            let pending = AtomicBool::new(false);
+            let sync = SpanSync { held: &held, refused: &refused, pending: &pending };
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let dropped_off_lock = Arc::new(AtomicBool::new(true));
+            let allocs = std::cell::Cell::new(0u64);
+            let acquire = |at, len| {
+                let (first, last) = span_chunks(2 * MIB, chunk, at, len).unwrap();
+                span_in(&reg, 0, first, last, chunk, &sync, |c| {
+                    let id = allocs.get() + 1;
+                    allocs.set(id);
+                    assert_eq!(c, 0, "the small positions share the first chunk");
+                    Some(make_tile(id, &reg, &dropped, &dropped_off_lock, None))
+                })
+            };
+            let release = |at, len, now| {
+                let (first, last) = span_chunks(2 * MIB, chunk, at, len).unwrap();
+                release_in(&reg, 0, first, last, || now, &held, &pending)
+            };
+            assert_eq!(acquire(0, 16), Some(()));
+            assert_eq!(acquire(16, 16), Some(()));
+            assert_eq!(allocs.get(), 1);
+            assert_eq!(held.load(Ordering::Relaxed), chunk);
+            // Model a completed map send. The tested producer/retirement logic is real;
+            // this flag transition and the expiration below stand in for the queue.
+            {
+                let mut g = reg.lock().unwrap();
+                assert!(g.to_map.remove(&(0, 0)));
+                let k = g.buffers.get_mut(&0).unwrap().chunks.get_mut(&0).unwrap();
+                assert_eq!(k.users, 2);
+                k.mapped = true;
+            }
+            assert!(release(0, 16, 100).is_empty());
+            {
+                let g = reg.lock().unwrap();
+                let k = &g.buffers[&0].chunks[&0];
+                assert_eq!(k.users, 1);
+                assert_eq!(k.idle_at, None);
+            }
+            assert!(release(16, 16, 200).is_empty());
+            assert_eq!(reg.lock().unwrap().buffers[&0].chunks[&0].idle_at, Some(200));
+            assert!(!idle_expired(IDLE_US - 1, || false));
+            assert_eq!(acquire(0, 16), Some(()));
+            assert_eq!(allocs.get(), 1, "reuse before expiry acquires no new backing");
+            assert_eq!(reg.lock().unwrap().buffers[&0].chunks[&0].idle_at, None);
+            assert!(release(0, 16, 400).is_empty());
+            // The old timestamp is stale; only the last zero-user timestamp can expire.
+            let removed = {
+                let mut g = reg.lock().unwrap();
+                let k = &g.buffers[&0].chunks[&0];
+                assert_eq!((k.users, k.idle_at), (0, Some(400)));
+                assert!(idle_expired(IDLE_US, || false));
+                assert_eq!(g.idle.pop_front(), Some((200, 0, 0)));
+                assert_eq!(g.idle.pop_front(), Some((400, 0, 0)));
+                g.buffers.get_mut(&0).unwrap().chunks.remove(&0).unwrap()
+            };
+            held.fetch_sub(chunk, Ordering::Relaxed);
+            drop(removed);
+            assert_eq!(held.load(Ordering::Relaxed), 0);
+            assert_eq!(acquire(0, 16), Some(()));
+            assert_eq!(allocs.get(), 2, "expiry then reuse acquires new backing");
+            assert_eq!(held.load(Ordering::Relaxed), chunk);
+            // Potential chunk allocations for a contiguous MiB: one at the default,
+            // up to sixteen with the finest step. Actual queue call count can coalesce.
+            let (first, last) = span_chunks(2 * MIB, chunk, 0, MIB).unwrap();
+            assert_eq!(u64::from(last - first + 1), MIB / chunk);
+            assert_eq!(refused.load(Ordering::Relaxed), 0);
+            drop(release(0, 16, 500));
+            assert_eq!(held.load(Ordering::Relaxed), 0);
+            assert_eq!(dropped.load(Ordering::Relaxed), 2);
+            assert!(dropped_off_lock.load(Ordering::Relaxed));
+        }
     }
 
     #[test]

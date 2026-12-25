@@ -400,6 +400,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // How much memory stands behind streamed geometry and for how long (`pieces`, `sparse`).
     "LARP_GEOMETRY_STEP_KB",
     "LARP_SPARSE_IDLE_FULL_CARD",
+    // Sparse backing granularity for the RT positions pool (not its logical size).
+    "LARP_RT_POSITIONS_STEP_KB",
     // Where copies of title memory lie (`cardmem`, `shadow`).
     "LARP_COPIES_RETURN",
     // Whether NVAPI makes the card memory the CPU maps (`nvapi`).
