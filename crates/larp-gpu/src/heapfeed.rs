@@ -1386,106 +1386,47 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((fed.buffer.clone(), start, end - start))
 }
 
-const OUTSIDE_INLINE: usize = 4;
-
-/// Stack-first storage for the disjoint pieces returned by [`outside`].
-/// `cards_own` holds only frame heaps 4 and 5 (typically 2–4 ranges), so
-/// announcements never heap-allocate under `FEED`.
-struct OutsidePieces {
-    inline: [(usize, usize); OUTSIDE_INLINE],
-    inline_len: usize,
-    spilled: Vec<(usize, usize)>,
+/// Walk the gaps between sorted, disjoint card ranges. Borrow the ranges
+/// only for one step so the caller can queue each gap on the same feed.
+#[derive(Clone)]
+struct Outside {
+    at: usize,
+    end: usize,
+    index: usize,
 }
 
-impl OutsidePieces {
-    #[inline]
-    fn new() -> Self {
-        Self { inline: [(0, 0); OUTSIDE_INLINE], inline_len: 0, spilled: Vec::new() }
+impl Outside {
+    fn new(from: usize, to: usize) -> Self {
+        Self { at: from, end: to, index: 0 }
     }
 
     #[inline]
-    fn push(&mut self, piece: (usize, usize)) {
-        if self.inline_len < OUTSIDE_INLINE {
-            self.inline[self.inline_len] = piece;
-            self.inline_len += 1;
-        } else {
-            self.spilled.push(piece);
+    fn next(&mut self, skip: &[(usize, usize)]) -> Option<(usize, usize)> {
+        if self.at >= self.end {
+            return None;
         }
-    }
-
-    #[cfg(any(feature = "diagnostics", test))]
-    fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
-        self.inline[..self.inline_len].iter().chain(self.spilled.iter())
-    }
-}
-
-struct OutsideIntoIter {
-    inline: [(usize, usize); OUTSIDE_INLINE],
-    inline_idx: usize,
-    inline_len: usize,
-    spilled: std::vec::IntoIter<(usize, usize)>,
-}
-
-impl Iterator for OutsideIntoIter {
-    type Item = (usize, usize);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.inline_idx < self.inline_len {
-            let item = self.inline[self.inline_idx];
-            self.inline_idx += 1;
-            Some(item)
-        } else {
-            self.spilled.next()
+        while let Some(&(a, b)) = skip.get(self.index) {
+            if a >= self.end {
+                break;
+            }
+            self.index += 1;
+            let start = self.at;
+            self.at = start.max(b);
+            if start < a {
+                return Some((start, a));
+            }
+            if self.at >= self.end {
+                return None;
+            }
         }
-    }
-}
-
-impl IntoIterator for OutsidePieces {
-    type Item = (usize, usize);
-    type IntoIter = OutsideIntoIter;
-
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        OutsideIntoIter {
-            inline: self.inline,
-            inline_idx: 0,
-            inline_len: self.inline_len,
-            spilled: self.spilled.into_iter(),
-        }
+        Some((std::mem::replace(&mut self.at, self.end), self.end))
     }
 }
 
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
-fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
-    let mut out = OutsidePieces::new();
-    if from >= to {
-        return out;
-    }
-    if skip.is_empty() || to <= skip[0].0 || from >= skip[skip.len() - 1].1 {
-        out.push((from, to));
-        return out;
-    }
-    let mut at = from;
-    for &(a, b) in skip {
-        if b <= at {
-            continue;
-        }
-        if a >= to {
-            break;
-        }
-        if a > at {
-            out.push((at, a));
-        }
-        at = at.max(b);
-        if at >= to {
-            break;
-        }
-    }
-    if at < to {
-        out.push((at, to));
-    }
-    out
+fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> impl Iterator<Item = (usize, usize)> + Clone + '_ {
+    let mut gaps = Outside::new(from, to);
+    std::iter::from_fn(move || gaps.next(skip))
 }
 
 /// These bytes of title memory, `[address, address + len)`, are final now
@@ -1734,9 +1675,9 @@ fn queue_written(address: usize, len: usize, event: Event) -> bool {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            let mut gaps = Outside::new(from, to);
             let mut kept = 0;
-            for (a, b) in pieces {
+            while let Some((a, b)) = gaps.next(&feed.cards_own) {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
@@ -2573,7 +2514,7 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             continue;
         }
         let pieces = outside(from, to, cards_own.as_slice());
-        if pieces.iter().map(|&(a, b)| b - a).sum::<usize>() < to - from {
+        if pieces.clone().map(|(a, b)| b - a).sum::<usize>() < to - from {
             add(reads::OWN, 1);
         }
         for (a, b) in pieces {
@@ -4204,20 +4145,30 @@ mod tests {
     }
 
     #[test]
-    fn outside_stack_first_matches_reference_and_avoids_heap_alloc() {
+    fn outside_resumes_after_a_gap_and_stops_inside_card_memory() {
+        let skip = [(10, 20), (30, 40), (50, 60)];
+        let mut gaps = Outside::new(15, 55);
+        assert_eq!(gaps.next(&skip), Some((20, 30)));
+        assert_eq!(gaps.next(&skip), Some((40, 50)));
+        assert_eq!(gaps.next(&skip), None);
+        assert_eq!(gaps.next(&skip), None);
+        assert_eq!(outside(40, 50, &skip).collect::<Vec<_>>(), [(40, 50)]);
+    }
+
+    #[test]
+    fn outside_matches_reference_across_card_boundaries() {
         // Common no-overlap fast path: 0 heap allocation.
         let skip = [(0x1000, 0x2000), (0x5000, 0x6000)];
         let pieces = outside(0x2000, 0x5000, &skip);
-        assert_eq!(pieces.spilled.capacity(), 0);
-        assert_eq!(pieces.into_iter().collect::<Vec<_>>(), vec![(0x2000, 0x5000)]);
+        assert_eq!(pieces.collect::<Vec<_>>(), vec![(0x2000, 0x5000)]);
 
         // Empty range or fully skipped range.
-        assert!(outside(0x1200, 0x1800, &skip).into_iter().collect::<Vec<_>>().is_empty());
-        assert!(outside(0x3000, 0x3000, &skip).into_iter().collect::<Vec<_>>().is_empty());
+        assert!(outside(0x1200, 0x1800, &skip).collect::<Vec<_>>().is_empty());
+        assert!(outside(0x3000, 0x3000, &skip).collect::<Vec<_>>().is_empty());
 
-        // Spill past OUTSIDE_INLINE (7 disjoint pieces).
+        // Seven disjoint pieces.
         let many_skip: Vec<(usize, usize)> = (0..6).map(|i| (100 + i * 20, 110 + i * 20)).collect();
-        let got: Vec<_> = outside(90, 230, &many_skip).into_iter().collect();
+        let got: Vec<_> = outside(90, 230, &many_skip).collect();
         let expected = old_outside(90, 230, &many_skip);
         assert_eq!(got, expected);
         assert_eq!(got.len(), 7);
@@ -4242,11 +4193,9 @@ mod tests {
             let from = (next() % 250) as usize;
             let to = from + (next() % 200) as usize;
             let pieces = outside(from, to, &skip);
-            let got: Vec<_> = pieces.iter().copied().collect();
-            let got_into: Vec<_> = pieces.into_iter().collect();
+            let got: Vec<_> = pieces.collect();
             let expected = old_outside(from, to, &skip);
             assert_eq!(got, expected, "from={from} to={to} skip={skip:?}");
-            assert_eq!(got_into, expected);
         }
     }
 

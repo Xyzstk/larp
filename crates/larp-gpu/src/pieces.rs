@@ -1375,6 +1375,7 @@ pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<
     let offset = at - a;
     if matches!(reader, Reader::Constants) {
         if p.written {
+            #[cfg(feature = "diagnostics")]
             crate::host::CARD_CONSTANTS[10].fetch_add(1, Relaxed);
             return (at, None);
         }

@@ -2148,6 +2148,7 @@ fn copy_piece_constants<'a, T>(
     let piece = piece?;
     // Scratch allocation can call D3D12. Recheck the owner after it returns.
     let Some((view, into)) = scratch() else {
+        #[cfg(feature = "diagnostics")]
         crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
         return None;
     };
@@ -2208,6 +2209,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+            #[cfg(feature = "diagnostics")]
             crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
@@ -2234,9 +2236,12 @@ fn table_constants(
     // behind a wait for every earlier store; or, inside a piece no program
     // writes, read on the CPU from its system copy.
     let mut on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = which;
         shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
         let gpu = shadow.gpu(address);
         let reason = if !gpu.is_multiple_of(256) {
+            #[cfg(feature = "diagnostics")]
             if address.is_multiple_of(256) {
                 crate::host::CARD_CONSTANTS[7].fetch_add(1, Ordering::Relaxed);
             }
@@ -2244,18 +2249,23 @@ fn table_constants(
             // no copy on the card where no program writes the piece
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
+                #[cfg(feature = "diagnostics")]
                 crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
                 if let Some(at) = piece_constants(list, cursor, address, size) {
+                    #[cfg(feature = "diagnostics")]
                     crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
                     return Some(at);
                 }
             }
+            #[cfg(feature = "diagnostics")]
             crate::host::CARD_CONSTANTS[which + 1].fetch_add(1, Ordering::Relaxed);
             "not on 256 bytes of the host buffer"
         } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
+            #[cfg(feature = "diagnostics")]
             crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
+            #[cfg(feature = "diagnostics")]
             crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
             return Some(Constants::AtCached(shadow.buffer.clone(), offset));
         } else {
@@ -4653,6 +4663,7 @@ fn root_view_tracked(
         shadow.refresh(list, address, len, ask);
         let card = list.card_constants(&shadow, address, len);
         if card.is_some() {
+            #[cfg(feature = "diagnostics")]
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
         } else {
             crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
