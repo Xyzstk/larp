@@ -898,15 +898,14 @@ impl Drop for Heap {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
-        // On an Intel card under Windows the host descriptor heap is let go
-        // only once the submissions running now have finished
-        // (`crate::host::retire`; MaxiMaster3557's cnf-larp-arc-b580
-        // `1474ba18`, one of the changes a B580 no longer hung with, #2246).
-        // On every other host it goes with this heap's fields, as before.
-        if crate::host::is_intel()
-            && let Some(Some(host)) = self.host.take()
-        {
-            crate::host::retire(host);
+        // The host heap is let go only once the submissions running now have
+        // finished, and where freed memory is held for the lists recorded
+        // before (`crate::host::retire_held`) once those have ended too. A
+        // list keeps the host's heap object, but its shaders index the slots
+        // directly, and nothing tells which: what only the slots hold
+        // (`host::HostHeap`'s `kept`) may be read until then.
+        if let Some(Some(host)) = self.host.take() {
+            crate::host::retire_held(host, crate::host::retire);
         }
     }
 }
@@ -3051,6 +3050,65 @@ mod tests {
         // The retry delay and boundary are covered by the fake-clock test above.
         // A second real-clock call could legitimately retry after descheduling.
         assert_eq!(*heap.pending.lock().unwrap(), [42]);
+    }
+
+    /// Runs `body` in a process of its own, `LARP_HOLD_FREED` as `hold`, with
+    /// what makes a view heap with its host heap, drops it and tells whether
+    /// the host heap is still there.
+    fn with_dropped_heaps(name: &str, hold: &str, body: impl FnOnce(fn() -> std::sync::Weak<super::host::HostHeap>)) {
+        crate::host::alone_in_process::alone(module_path!(), name, &[("LARP_HOLD_FREED", hold)], || {
+            if crate::host::host().is_none() {
+                eprintln!("skipped: no host GPU here");
+                return;
+            }
+            body(|| {
+                let heap = super::registered_test_view_heap();
+                assert!(heap.host().is_some(), "a host view heap");
+                let host = heap.host.get().and_then(Option::as_ref).map(std::sync::Arc::downgrade);
+                drop(heap);
+                host.expect("made above")
+            });
+        });
+    }
+
+    /// The card may read what a view heap's slots show while a submission
+    /// runs, whether the title dropped the heap or not.
+    #[test]
+    fn a_dropped_view_heap_stays_until_the_submissions_running_have_finished() {
+        use crate::host::{started, test_finish_submission, test_mark_submission_started};
+        let name = "a_dropped_view_heap_stays_until_the_submissions_running_have_finished";
+        with_dropped_heaps(name, "0", |dropped_heap| {
+            let n = started() + 1;
+            test_mark_submission_started(n);
+            let host = dropped_heap();
+            assert!(host.upgrade().is_some(), "gone while a submission runs");
+            test_finish_submission(n);
+            assert!(host.upgrade().is_none(), "kept after the submission");
+            // With nothing running it goes with the title's heap.
+            assert!(dropped_heap().upgrade().is_none(), "kept with the card idle");
+        });
+    }
+
+    /// Where freed memory is held, a list recorded before the drop and not
+    /// submitted yet keeps it as well.
+    #[test]
+    fn a_dropped_view_heap_stays_for_the_lists_recorded_before_where_freed_memory_is_held() {
+        use crate::host::{started, test_finish_submission, test_mark_submission_started};
+        let name = "a_dropped_view_heap_stays_for_the_lists_recorded_before_where_freed_memory_is_held";
+        with_dropped_heaps(name, "1", |dropped_heap| {
+            let mut list = super::stage::Live::default();
+            list.begin();
+            let host = dropped_heap();
+            let n = started() + 1;
+            test_mark_submission_started(n);
+            test_finish_submission(n);
+            assert!(host.upgrade().is_some(), "gone before the list ran");
+            test_mark_submission_started(n + 1);
+            list.end();
+            assert!(host.upgrade().is_some(), "gone while a submission runs at the list's end");
+            test_finish_submission(n + 1);
+            assert!(host.upgrade().is_none(), "kept after the list and the submission");
+        });
     }
 
     /// The slots waiting for a heap that is not made stay bounded, and none
