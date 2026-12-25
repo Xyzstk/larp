@@ -2026,6 +2026,26 @@ pub(super) mod gpu {
             }
         }
 
+        /// A positive subnormal bound may flush to zero in native FMax, so it
+        /// cannot justify dropping the legacy multiply's signed-zero guard.
+        /// `build_valu_cs` stores v0 to a raw UAV, keeping its sign observable.
+        #[test]
+        fn legacy_mul_keeps_guard_after_native_fmax_with_subnormal_bound() {
+            let body = [
+                vop2(0x10, 3, 1, 0xFF), // v3 = v_max_f32 v1, +min_subnormal
+                0x0000_0001,
+                vop2(0x07, 0, 3, 244), // v0 = v_mul_legacy_f32 v3, +2.0
+            ];
+            // Keep native FMax enabled in both builds; only bit 1 changes the
+            // legacy multiply's guard removal.
+            let native_max = with_float_bits(1, || build_valu_cs(&body).dxil);
+            let native_max_fast_mul = with_float_bits(3, || build_valu_cs(&body).dxil);
+            assert_eq!(
+                native_max_fast_mul, native_max,
+                "FMax with a positive subnormal must not prove a sign and remove the legacy zero guard"
+            );
+        }
+
         #[test]
         fn med3_ieee_observes_signaling_nan_order_and_ignores_omod() {
             let snan = 0x7F81_2345;

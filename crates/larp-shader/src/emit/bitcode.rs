@@ -1958,13 +1958,46 @@ impl Module {
         let next = depth - 1;
         match &self.insts[idx as usize].op {
             Op::Cast(Cast::UiToFp, _) => true,
+            Op::Bin(Bin::Add, a, b) => {
+                self.is_provably_nonneg_f32(*a, next) && self.is_provably_nonneg_f32(*b, next)
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                self.is_provably_nonneg_f32(*a, next) && self.is_provably_nonneg_f32(*b, next)
+            }
             Op::Select(_, x, y) => {
                 self.is_provably_nonneg_f32(*x, next) && self.is_provably_nonneg_f32(*y, next)
             }
             Op::Call(f, args) => {
-                self.funcs[*f as usize].name == "dx.op.unary.f32"
-                    && args.len() == 2
-                    && self.int_value(args[0]) == Some(6) // FAbs clears sign bit
+                let name = self.funcs[*f as usize].name.as_str();
+                if name == "dx.op.unary.f32" && args.len() == 2 {
+                    // FAbs (6) clears sign bit. Note: Saturate (7) may preserve -0.0 on host GPUs.
+                    self.int_value(args[0]) == Some(6)
+                } else if name == "dx.op.binary.f32" && args.len() == 3 {
+                    match self.int_value(args[0]) {
+                        // FMax (35): non-negative if both operands are, or either is a positive normal
+                        // constant. A subnormal one may be flushed to zero, and the tie with a -0.0
+                        // on the other side may then give the -0.0.
+                        Some(35) => {
+                            self.is_pos_normal_f32_const(args[1])
+                                || self.is_pos_normal_f32_const(args[2])
+                                || (self.is_provably_nonneg_f32(args[1], next)
+                                    && self.is_provably_nonneg_f32(args[2], next))
+                        }
+                        // FMin (36): non-negative if both operands are.
+                        Some(36) => {
+                            self.is_provably_nonneg_f32(args[1], next)
+                                && self.is_provably_nonneg_f32(args[2], next)
+                        }
+                        _ => false,
+                    }
+                } else if name == "dx.op.tertiary.f32" && args.len() == 4 && self.int_value(args[0]) == Some(46) {
+                    // FMad (46): a * b + c is non-negative with positive sign if a, b, c all are.
+                    self.is_provably_nonneg_f32(args[1], next)
+                        && self.is_provably_nonneg_f32(args[2], next)
+                        && self.is_provably_nonneg_f32(args[3], next)
+                } else {
+                    false
+                }
             }
             _ => false,
         }
