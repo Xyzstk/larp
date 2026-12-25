@@ -20,6 +20,7 @@
 
 mod extra;
 mod bindings;
+mod keys;
 mod file;
 mod look;
 mod menu;

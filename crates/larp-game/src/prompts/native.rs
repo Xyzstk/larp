@@ -101,6 +101,9 @@ pub struct Sources {
     /// The key that does the action while its prompt is on screen, when the
     /// key table sends another key there than the action's own.
     pub routed_key: fn(u32) -> Option<u32>,
+    /// The two sources to show for an action whose key is given, when a mouse
+    /// button does the same now.
+    pub with_click: fn(u32, u32) -> Option<[u32; 2]>,
 }
 
 /// The keys of an axis, by [`Direction`].
@@ -317,7 +320,7 @@ impl Native {
     fn icons(&self, movie_ready: bool, art: &Art, hashes: impl FnOnce() -> Option<Vec<u32>>, style: i32) -> Option<Vec<u32>> {
         let table = self.shown_table(movie_ready)?;
         let on = (self.sources.contexts_on)();
-        let icons = icons_of(&hashes()?, &table, &on, self.sources.routed_key, art)?;
+        let icons = icons_of(&hashes()?, &table, &on, self.sources.routed_key, self.sources.with_click, art)?;
         if TURN_STYLES.contains(&style) && icons == [MOUSE_MOVE_ICON] {
             return Some(vec![MOUSE_CIRCLE_ICON]);
         }
@@ -380,6 +383,7 @@ fn icons_of(
     table: &KeyTable,
     on: &[u32],
     routed_key: impl Fn(u32) -> Option<u32>,
+    with_click: impl Fn(u32, u32) -> Option<[u32; 2]>,
     art: &Art,
 ) -> Option<Vec<u32>> {
     if hashes.is_empty() {
@@ -391,6 +395,12 @@ fn icons_of(
             Some(key) => Shown::Button(Some(key)),
             None => table.shown(hash, on)?,
         };
+        if let Shown::Button(Some(key)) = shown
+            && let Some(both) = with_click(hash, key)
+        {
+            groups.extend(both.map(|source| Shown::Button(Some(source))));
+            continue;
+        }
         if let (Shown::Axis(axis), Some(Shown::Axis(last))) = (shown, groups.last_mut())
             && let Some(both) = joined(*last, axis)
         {
@@ -720,7 +730,7 @@ mod tests {
 
     fn icons(hashes: &[u32], on: &[u32]) -> Option<Vec<u32>> {
         let table = KeyTable::new(rows());
-        icons_of(hashes, &table, on, |_| None, &art(&table))
+        icons_of(hashes, &table, on, |_| None, |_, _| None, &art(&table))
     }
 
     fn group_icon(table: &KeyTable, keys: Axis) -> u32 {
@@ -765,7 +775,7 @@ mod tests {
         changed[0].keys = [Some(key(b'Q')), None];
         let table = KeyTable::new(changed);
         assert_eq!(
-            icons_of(&[MOVE_SIDEWAYS], &table, &[ON_FOOT], |_| None, &drawn),
+            icons_of(&[MOVE_SIDEWAYS], &table, &[ON_FOOT], |_| None, |_, _| None, &drawn),
             Some(vec![FIRST_ICON + key(b'Q'), FIRST_ICON + key(b'D')])
         );
     }
@@ -802,7 +812,7 @@ mod tests {
     fn a_prompt_changes_only_with_the_keyboard_in_use_and_our_movie_shown() {
         let native = |keyboard_in_use| Native {
             table: RwLock::new(Arc::new(KeyTable::new(rows()))),
-            sources: Sources { keyboard_in_use, contexts_on: || vec![ON_FOOT], routed_key: |_| None },
+            sources: Sources { keyboard_in_use, contexts_on: || vec![ON_FOOT], routed_key: |_| None, with_click: |_, _| None },
         };
         let art = art(&KeyTable::new(rows()));
         let show = |native: &Native, ready, hashes: &[u32], style| native.icons(ready, &art, || Some(hashes.to_vec()), style);
@@ -819,11 +829,23 @@ mod tests {
     }
 
     #[test]
+    fn a_click_that_does_the_same_shows_beside_the_key() {
+        const LEFT: u32 = 0x1000;
+        let table = KeyTable::new(rows());
+        let mut drawn = art(&table);
+        drawn.singles.insert(LEFT);
+        let click = |action, key| (action == JUMP).then_some([key, LEFT]);
+        let shown = |hash| icons_of(&[hash], &table, &[ON_FOOT], |_| None, click, &drawn);
+        assert_eq!(shown(JUMP), Some(vec![FIRST_ICON + SPACE, FIRST_ICON + LEFT]));
+        assert_eq!(shown(HEAL), Some(vec![FIRST_ICON + key(b'R')]));
+    }
+
+    #[test]
     fn a_routed_key_goes_before_the_actions_own() {
         let table = KeyTable::new(rows());
         let routed = |action| (action == JUMP).then_some(key(b'E'));
-        assert_eq!(icons_of(&[JUMP], &table, &[ON_FOOT], routed, &art(&table)), Some(vec![FIRST_ICON + key(b'E')]));
-        assert_eq!(icons_of(&[HEAL], &table, &[ON_FOOT], routed, &art(&table)), Some(vec![FIRST_ICON + key(b'R')]));
+        assert_eq!(icons_of(&[JUMP], &table, &[ON_FOOT], routed, |_, _| None, &art(&table)), Some(vec![FIRST_ICON + key(b'E')]));
+        assert_eq!(icons_of(&[HEAL], &table, &[ON_FOOT], routed, |_, _| None, &art(&table)), Some(vec![FIRST_ICON + key(b'R')]));
     }
 
     #[test]
@@ -839,7 +861,7 @@ mod tests {
     fn a_prompt_never_shows_more_icons_than_the_titles_list_holds() {
         let many: Vec<KeyRow> = (0..9).map(|n| button(n, [Some(key(b'A') + n), None], ON_FOOT)).collect();
         let table = KeyTable::new(many);
-        let shown = icons_of(&(0..9).collect::<Vec<_>>(), &table, &[ON_FOOT], |_| None, &art(&table)).unwrap();
+        let shown = icons_of(&(0..9).collect::<Vec<_>>(), &table, &[ON_FOOT], |_| None, |_, _| None, &art(&table)).unwrap();
         assert_eq!(shown, (0..6).map(|n| FIRST_ICON + key(b'A') + n).collect::<Vec<_>>());
     }
 

@@ -33,6 +33,8 @@ const PARTS: &[Part] = &[
     super::PART,
     crate::fishing_mouse::consumer::PART,
     crate::lastinput::PART,
+    crate::menucursor::PART,
+    crate::menumappings::PART,
     crate::mouselook::PART,
     crate::mousesens::PART,
     crate::playerstate::PART,

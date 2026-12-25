@@ -72,6 +72,8 @@ pub(super) enum Item {
     /// `conflicts::list()` (`crate::modules::xgamesave::conflicts`).
     Save(usize),
     Binding(usize),
+    /// A row of the native mode's key page (`super::keys`).
+    Key(usize),
 }
 
 struct Section {
@@ -176,6 +178,24 @@ fn extra_item(key: &str, native: bool) -> Option<Item> {
     super::extra::start(key).map(Item::Start)
 }
 
+/// The sections of a key page from its rows' scenes and categories: a scene's
+/// title, then its categories with their rows.
+fn key_sections(rows: impl Iterator<Item = (&'static str, &'static str)>, item: fn(usize) -> Item) -> Vec<Section> {
+    let mut sections: Vec<Section> = Vec::new();
+    let mut last = ("", "");
+    for (i, (scene, category)) in rows.enumerate() {
+        if scene != last.0 {
+            sections.push(Section { title: scene, items: Vec::new() });
+        }
+        if (scene, category) != last {
+            sections.push(Section { title: category, items: Vec::new() });
+        }
+        last = (scene, category);
+        sections.last_mut().expect("binding category").items.push(item(i));
+    }
+    sections
+}
+
 /// The tabs with the options there are, every option in one of them.
 fn tabs(s: &State) -> Vec<Tab> {
     let native = crate::nativekbm::on();
@@ -237,16 +257,11 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
-    let mut sections: Vec<Section> = Vec::new();
-    for (i, row) in super::bindings::ROWS.iter().enumerate() {
-        if i == 0 || row.scene != super::bindings::ROWS[i - 1].scene {
-            sections.push(Section { title: row.scene, items: Vec::new() });
-        }
-        if i == 0 || row.scene != super::bindings::ROWS[i - 1].scene || row.category != super::bindings::ROWS[i - 1].category {
-            sections.push(Section { title: row.category, items: Vec::new() });
-        }
-        sections.last_mut().expect("binding category").items.push(Item::Binding(i));
-    }
+    let sections = if super::keys::on() {
+        key_sections(super::keys::rows().iter().map(|r| (r.scene, r.category)), Item::Key)
+    } else {
+        key_sections(super::bindings::ROWS.iter().map(|r| (r.scene, r.category)), Item::Binding)
+    };
     tabs.insert(2, Tab { name: "bindings.tab", sections });
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
@@ -316,7 +331,20 @@ fn binding_button(current: usize, changed: bool, slot_mode: bool, alternate_enab
     }
 }
 
-/// The new look's share of a press: `act`, the actions pressed or repeating.
+/// A native key row's buttons: its first key, its second, and Restore while
+/// the row differs from its defaults.
+fn key_button(current: usize, changed: bool, act: u32) -> usize {
+    let last = 1 + usize::from(changed);
+    let current = current.min(last);
+    if act & LEFT != 0 {
+        current.saturating_sub(1)
+    } else if act & RIGHT != 0 {
+        (current + 1).min(last)
+    } else {
+        current
+    }
+}
+
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
@@ -388,6 +416,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::Binding(_) => {}
+        Item::Key(_) => {}
     }
 }
 
@@ -440,9 +469,23 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             return;
         }
     }
+    // The key is another action's: take it, or leave everything.
+    if let Some(question) = s.menu.key_question.take() {
+        if act & CONFIRM != 0 {
+            s.menu.note = Some(question.take_over());
+        } else if act & BACK != 0 {
+            s.menu.note = Some(t("bindings.cancelled").to_owned());
+        } else {
+            s.menu.key_question = Some(question);
+        }
+        return;
+    }
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
+            if matches!(list.first(), Some(Item::Key(_))) {
+                s.menu.note = Some(super::keys::restore_all());
+            }
             for item in &list {
                 if let Item::Opt(o) = *item
                     && s.opts[o].fixed().is_none()
@@ -455,6 +498,20 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.ask_reset = false;
         }
         return;
+    }
+    if let Some(&Item::Key(i)) = list.get(at) {
+        let changed = super::keys::Table::now().changed(&super::keys::rows()[i]);
+        let button = key_button(s.menu.look.binding_button, changed, act);
+        s.menu.look.binding_button = button;
+        if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
+            if act & RESET != 0 || (act & CONFIRM != 0 && button == 2) {
+                menu::key_change_ended(s, super::keys::restore(i));
+                s.menu.look.binding_button = 0;
+            } else if act & CONFIRM != 0 {
+                menu::begin_key(s, i, button);
+            }
+            return;
+        }
     }
     // Choosing from the row's list: up and down move, Enter takes, back leaves.
     if let Some(k) = s.menu.look.choosing {
@@ -614,7 +671,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::change(s, o, menu::pick(next));
                 }
             },
-            Some(Item::Binding(_)) | None => {}
+            Some(Item::Binding(_) | Item::Key(_)) | None => {}
         }
     } else if act & BACK != 0 {
         menu::close(s);
@@ -639,6 +696,8 @@ enum Line {
         label: String, value: String, changed: bool, button: usize, capturing: bool,
         slot_mode: bool, alternate_enabled: bool,
     },
+    /// A native key row: its two keys, and which of them waits for a press.
+    Keys { label: String, cells: [String; 2], changed: bool, button: usize, waiting: Option<usize> },
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
 
@@ -783,6 +842,7 @@ fn view(s: &mut State) -> View {
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
     let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
     let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
+    let key_table = matches!(list.first(), Some(Item::Key(_))).then(super::keys::Table::now);
     let mut lines = Vec::new();
     let mut picked = 0;
     let mut n = 0;
@@ -826,6 +886,18 @@ fn view(s: &mut State) -> View {
                         capturing,
                         slot_mode,
                         alternate_enabled,
+                    }
+                }
+                Item::Key(i) => {
+                    let row = &super::keys::rows()[i];
+                    let (cells, changed) =
+                        key_table.as_ref().map_or_else(Default::default, |table| (table.cells(row), table.changed(row)));
+                    Line::Keys {
+                        label: row.name(),
+                        cells,
+                        changed,
+                        button: key_button(s.menu.look.binding_button, changed, 0),
+                        waiting: s.menu.key_wait.as_ref().filter(|w| w.row == i).map(|w| w.slot),
                     }
                 }
                 Item::Style => Line::Row {
@@ -1009,6 +1081,25 @@ fn view(s: &mut State) -> View {
             if row.double_tap { notes.push(format!("\t{}", t("bindings.help.sprint"))); }
             if menu::capturing_binding(s, i) { notes.insert(0, t("bindings.listening").into()); }
             (t(row.label).into(), format!("{} / {}", t(row.scene), t(row.category)), Vec::new(), notes)
+        }
+        Some(&Item::Key(i)) => {
+            let row = &super::keys::rows()[i];
+            let mut notes: Vec<String> = Vec::new();
+            if s.menu.key_wait.is_some() {
+                notes.push(t("bindings.listening").to_owned());
+                notes.push(format!("\t{}", t("bindings.native.help.waiting")));
+            } else if let Some(question) = s.menu.key_question.as_ref().filter(|q| q.row == i) {
+                notes.push(question.text());
+                notes.push(format!("\t{}", t("bindings.native.conflict_answer")));
+            } else {
+                notes.push(format!("\t{}", t("bindings.native.help.cells")));
+                notes.push(format!("\t{}", t("bindings.native.help.waiting")));
+                notes.push(format!("\t{}", t("bindings.help.restore")));
+            }
+            if matches!(row.label, super::keys::Label::Action(_)) {
+                notes.push(format!("\t{}", t("bindings.native.help.more")));
+            }
+            (row.name(), format!("{} / {}", t(row.scene), t(row.category)), Vec::new(), notes)
         }
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
@@ -1212,6 +1303,8 @@ fn view(s: &mut State) -> View {
         None if super::safe_mode() => Some(t("look.safe_mode").to_owned()),
         None => None,
     };
+    // The native key page resets as the option tabs do; the direct one has no such keys.
+    let direct_keys = matches!(list.first(), Some(Item::Binding(_)));
     s.menu.look.scroll.resize(tabs.len(), 0.0);
     let layout = ListLayout::new(&lines, picked, s.menu.look.scroll[tab]);
     s.menu.look.scroll[tab] = layout.scroll;
@@ -1238,8 +1331,8 @@ fn view(s: &mut State) -> View {
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
-                (typography.heading(t(if tabs[tab].name == "bindings.tab" { "bindings.foot.rows" } else { "look.foot.reset_all" })), if tabs[tab].name == "bindings.tab" { 'U' } else { 'Y' }),
-                (typography.heading(t(if tabs[tab].name == "bindings.tab" { "bindings.foot.buttons" } else { "look.foot.reset_default" })), if tabs[tab].name == "bindings.tab" { 'L' } else { 'X' }),
+                (typography.heading(t(if direct_keys { "bindings.foot.rows" } else { "look.foot.reset_all" })), if direct_keys { 'U' } else { 'Y' }),
+                (typography.heading(t(if direct_keys { "bindings.foot.buttons" } else { "look.foot.reset_default" })), if direct_keys { 'L' } else { 'X' }),
                 (typography.heading(t("look.foot.switch_tab")), 'T'),
                 (typography.heading(t("look.foot.select")), 'A'),
                 (typography.heading(t("look.foot.back")), 'B'),
@@ -1799,6 +1892,25 @@ impl Geo {
     }
 }
 
+/// Where the two keys and Restore are in a native key row.
+const KEY_CELLS: [(f32, f32); 3] = [(480.0, 635.0), (645.0, 800.0), (810.0, 958.0)];
+
+/// A button of a key row with `word` in it, made smaller where it is too long.
+#[allow(clippy::too_many_arguments)]
+fn row_button(c: &mut Canvas, geo: Geo, (x0, x1): (f32, f32), mid: f32, word: &str, selected: bool, ink: Rgb, line: f32) {
+    let (left, right, top, bottom) = (geo.x(x0), geo.x(x1), mid - geo.s(22.0), mid + geo.s(22.0));
+    if selected {
+        c.rect(left, top, right, bottom, INK, 1.0, true);
+    }
+    c.outline(left, top, right, bottom, line, ink, if selected { 1.0 } else { 0.55 });
+    let mut font = (BODY_FACE, geo.px(20.0), 400);
+    let room = geo.s(x1 - x0 - 12.0);
+    font.1 = ((font.1 as f32 * (room / c.width(word, font).max(1.0)).min(1.0)).floor() as u32).max(8);
+    let word = c.fitted(word, font, room);
+    let width = c.width(&word, font);
+    c.text(geo.x((x0 + x1) / 2.0) - width / 2.0, mid, &word, font, if selected { WHITE } else { ink });
+}
+
 /// A row's control at the right of the list, its middle at `mid`.
 #[allow(clippy::too_many_arguments)]
 fn draw_control(
@@ -2069,7 +2181,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(ys).enumerate() {
-        if matches!(l, Line::Row { .. } | Line::Binding { .. }) {
+        if matches!(l, Line::Row { .. } | Line::Binding { .. } | Line::Keys { .. }) {
             counter.1 += 1;
             if i == v.picked {
                 counter.0 = counter.1;
@@ -2081,7 +2193,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
         // A heading is not left at the foot without its first row.
         if matches!(l, Line::Heading(_) | Line::Scene(_))
-            && v.lines.iter().enumerate().skip(i + 1).find(|(_, line)| matches!(line, Line::Row { .. } | Line::Binding { .. }))
+            && v.lines.iter().enumerate().skip(i + 1).find(|(_, line)| matches!(line, Line::Row { .. } | Line::Binding { .. } | Line::Keys { .. }))
                 .is_some_and(|(next, _)| ys[next].1 - scroll > bottom + 0.5) {
             continue;
         }
@@ -2116,35 +2228,38 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                         (854.0, 958.0, "bindings.restore"),
                     ].into_iter().enumerate() {
                         if (j == 1 && !alternate_enabled) || (j == 2 && !changed) { continue; }
-                        let selected = picked && *button == j;
-                        if selected { c.rect(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), INK, 1.0, true); }
-                        c.outline(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), line_t, ink, if selected { 1.0 } else { 0.55 });
-                        let word = t(key);
-                        let mut font = (BODY_FACE, geo.px(20.0), 400);
-                        let room = geo.s(x1 - x0 - 12.0);
-                        font.1 = ((font.1 as f32 * (room / c.width(word, font).max(1.0)).min(1.0)).floor() as u32).max(8);
-                        let word = c.fitted(word, font, room);
-                        let width = c.width(&word, font);
-                        c.text(geo.x((x0 + x1) / 2.0) - width / 2.0, mid, &word, font, if selected { WHITE } else { ink });
+                        row_button(&mut c, geo, (x0, x1), mid, t(key), picked && *button == j, ink, line_t);
                     }
                 } else {
                     for (j, (x0, x1, key)) in [(744.0, 846.0, "bindings.change"), (856.0, 958.0, "bindings.restore")].into_iter().enumerate() {
                         if j == 1 && !changed { continue; }
-                        let selected = picked && *button == j;
-                        if selected { c.rect(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), INK, 1.0, true); }
-                        c.outline(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), line_t, ink, if selected { 1.0 } else { 0.55 });
-                        let word = t(key);
-                        let mut font = (BODY_FACE, geo.px(20.0), 400);
-                        let room = geo.s(x1 - x0 - 12.0);
-                        font.1 = ((font.1 as f32 * (room / c.width(word, font).max(1.0)).min(1.0)).floor() as u32).max(8);
-                        let word = c.fitted(word, font, room);
-                        let width = c.width(&word, font);
-                        c.text(geo.x((x0 + x1) / 2.0) - width / 2.0, mid, &word, font, if selected { WHITE } else { ink });
+                        row_button(&mut c, geo, (x0, x1), mid, t(key), picked && *button == j, ink, line_t);
                     }
                 }
                 if *capturing {
                     let (x0, x1) = if *slot_mode { (330.0, 620.0) } else { (386.0, 728.0) };
                     c.outline(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), line_t, ink, 0.7);
+                }
+            }
+            Line::Keys { label, cells, changed, button, waiting } => {
+                let picked = i == v.picked;
+                let ink = if picked { INK } else { WHITE };
+                if picked {
+                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                } else {
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
+                }
+                if *changed {
+                    if picked { c.rect(geo.x(44.0), mid - geo.s(19.0), geo.x(82.0), mid + geo.s(19.0), PLUM_BL, 1.0, true); }
+                    c.wrench(geo.x(63.0), mid, geo.s(27.0));
+                }
+                let label = c.fitted(label, label_font, geo.s(375.0));
+                c.text(geo.x(94.0), mid, &label, label_font, ink);
+                let words = [cells[0].as_str(), cells[1].as_str(), t("bindings.restore")];
+                for (j, ((x0, x1), word)) in KEY_CELLS.into_iter().zip(words).enumerate() {
+                    if j == 2 && !changed { continue; }
+                    let word = if *waiting == Some(j) { "..." } else if word.is_empty() { "-" } else { word };
+                    row_button(&mut c, geo, (x0, x1), mid, word, picked && *button == j, ink, line_t);
                 }
             }
             Line::Heading(title) => {
@@ -3066,6 +3181,51 @@ pub(super) mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    /// The native key page: a row at its defaults, one changed and picked, and
+    /// one that waits for its second key.
+    fn key_sample() -> View {
+        let mut v = binding_sample(false);
+        let row = |label: &str, cells: [&str; 2], changed, button, waiting| Line::Keys {
+            label: label.to_owned(),
+            cells: cells.map(str::to_owned),
+            changed,
+            button,
+            waiting,
+        };
+        v.lines = vec![
+            Line::Scene(t("bindings.scene.onfoot").into()),
+            Line::Heading(t("bindings.category.movement").into()),
+            row("Forward", ["W", "Up"], false, 0, None),
+            row("Jump", ["Space", ""], true, 2, None),
+            row("Reload", ["WheelDown", "Mouse5"], true, 1, Some(1)),
+        ];
+        v.picked = 3;
+        v.layout = ListLayout::new(&v.lines, v.picked, 0.0);
+        v
+    }
+
+    #[test]
+    fn paints_the_native_key_rows() {
+        let v = key_sample();
+        let other = View { picked: 2, ..v.clone() };
+        for (w, h) in [(1280, 720), (1920, 1080)] {
+            let (_, _, pixels) = paint(&v, w, h).expect("key page");
+            assert_eq!(pixels.len(), (w * h) as usize);
+            let (_, _, elsewhere) = paint(&other, w, h).expect("key page");
+            assert!(pixels != elsewhere, "the row picked shows");
+        }
+    }
+
+    #[test]
+    fn key_buttons_move_over_the_two_keys_and_restore() {
+        assert_eq!(key_button(0, false, RIGHT), 1);
+        assert_eq!(key_button(1, false, RIGHT), 1, "no Restore on an unchanged row");
+        assert_eq!(key_button(1, true, RIGHT), 2);
+        assert_eq!(key_button(2, true, LEFT), 1);
+        assert_eq!(key_button(0, true, LEFT), 0);
+        assert_eq!(key_button(2, false, 0), 1);
     }
 
     fn binding_sample(capturing: bool) -> View {

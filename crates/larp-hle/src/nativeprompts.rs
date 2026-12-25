@@ -266,6 +266,7 @@ pub fn show_keys() {
         keyboard_in_use,
         contexts_on: || crate::inputcontexts::contexts_now(CONTEXT_FRESH_US),
         routed_key: |action| keymap::prompt_alias_on_screen(action).and_then(keymap::alias_key),
+        with_click: |action, key| crate::menupointer::click_alternative_for(action, &[key]),
     };
     if native::use_native_keys(rows, sources) {
         tracing::info!(rows = count, "prompts: they follow the native key table");

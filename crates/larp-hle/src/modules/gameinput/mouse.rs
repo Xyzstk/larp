@@ -4249,10 +4249,13 @@ fn native_message(
         }
         return true;
     }
-    crate::input_state::note_message(hwnd, message, wparam, lparam);
-    crate::nativekbm::ui::CURSOR
+    // The menus' pointer first: a press waits for it before the title's
+    // mapper can see that the button is down.
+    let done = crate::nativekbm::ui::CURSOR
         .get()
-        .is_some_and(|cursor| (cursor.on_message)(hwnd as usize, message, wparam, lparam))
+        .is_some_and(|cursor| (cursor.on_message)(hwnd as usize, message, wparam, lparam));
+    crate::input_state::note_message(hwnd, message, wparam, lparam);
+    done
 }
 
 /// The wheel's turn in a raw mouse packet: 120 a notch, forward positive.

@@ -670,6 +670,15 @@ fn direct_mode() -> bool {
     crate::modules::gameinput::mouse::direct_actions_active()
 }
 
+/// With the native keyboard and mouse the left and middle clicks go to the
+/// map's own cursor as its input messages. The right and side buttons stay
+/// the pad's short presses: while the map is open the title's mapper gets no
+/// mouse button (`input_state::Kept::MapOpen`), so the key table's
+/// `MOUSE_RIGHT` never reaches it.
+fn native_clicks() -> bool {
+    crate::nativekbm::on() && native_events_available()
+}
+
 /// # Safety
 /// The bind hook supplies saved registers with the live handler in rcx.
 unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
@@ -924,7 +933,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         return;
     }
     let (drag_step, wheel_delta) = take_map_inputs();
-    let click = if direct_mode() && native_events_available() {
+    let click = if (direct_mode() || crate::nativekbm::on()) && native_events_available() {
         // SAFETY: the live handler owns this pending-pick flag.
         let pending = unsafe { ((handler + 0xb0) as *const u8).read() } != 0;
         next_click(&mut lock(&CLICKS), pending)
@@ -1219,6 +1228,19 @@ fn client_norms(hwnd: HWND, x: i32, y: i32) -> Option<([f32; 2], [f32; 2])> {
     Some((unit(area_norm(x, y, client, camera)), unit(area_norm(x, y, client, ui))))
 }
 
+/// A client pixel as a share of the title's interface; outside 0..1 beside it.
+pub(crate) fn interface_share(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
+    let (client, _, ui) = window_areas(hwnd)?;
+    Some(area_norm(x, y, client, ui))
+}
+
+/// The input handler of the map that is open. The title may free it once its
+/// map update ends: check it again before each use.
+pub(crate) fn live_handler() -> Option<u64> {
+    let handler = LIVE_MAP_HANDLER.load(Ordering::Relaxed) as u64;
+    (handler != 0 && is_map_active()).then_some(handler)
+}
+
 /// A client pixel as a share of the title's interface (0..1 each way; the
 /// edge for a pixel beside it), for the pointer on the title's menus.
 pub(crate) fn interface_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
@@ -1369,6 +1391,22 @@ pub(crate) fn on_touchpad_zoom(generation: u64, delta: i32) {
     });
 }
 
+/// A click that was no drag, where the button came up: the map's own message
+/// for it (`own`), or the pad button that does the same.
+fn release_click(ui: &mut Ui, own: bool, operation: Operation, at: [f32; 2], now: u64) {
+    if own {
+        queue_operation(operation, Some(at));
+        return;
+    }
+    ui.push(
+        match operation {
+            Operation::Waypoint => Press::A,
+            Operation::Marker => Press::X,
+        },
+        now,
+    );
+}
+
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(generation: u64, hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> bool {
     if !*ON || BASE.load(Ordering::Relaxed) == 0 {
@@ -1377,9 +1415,21 @@ pub(crate) fn on_message(generation: u64, hwnd: HWND, message: u32, wparam: usiz
     let (x, y) = ((lparam & 0xffff) as i16 as i32, ((lparam >> 16) & 0xffff) as i16 as i32);
     // GetClientRect and HUD queries must not run under UI.
     let norms = match message {
-        wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => client_norms(hwnd, x, y),
+        wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_MBUTTONUP => {
+            client_norms(hwnd, x, y)
+        }
         _ => None,
     };
+    // A press or notch on the map screen's tab bar or side bar is the menu
+    // pointer's (native keyboard and mouse mode; nothing is covered without it).
+    let on_bars = match message {
+        wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => norms.is_some_and(|(_, ui)| crate::menupointer::map_ui_at(ui)),
+        wm::WM_MOUSEWHEEL => crate::menupointer::map_ui_at(cursor_ui_norm()),
+        _ => false,
+    };
+    if on_bars {
+        return true;
+    }
     let invert_wheel = message == wm::WM_MOUSEWHEEL && *WHEEL_INVERT;
     let Some(mut ui) = active_ui(lock(&UI), generation) else {
         return false;
@@ -1437,7 +1487,9 @@ pub(crate) fn on_message(generation: u64, hwnd: HWND, message: u32, wparam: usiz
             {
                 if direct_mode() {
                     crate::modules::gameinput::map_mouse_input(Some(1), 0, client_norms(hwnd, x, y).map(|(_, ui)| ui).unwrap_or_else(cursor_ui_norm));
-                } else { ui.push(Press::A, now); }
+                } else {
+                    release_click(&mut ui, native_clicks(), Operation::Waypoint, norms.map_or_else(cursor_ui_norm, |(_, ui)| ui), now);
+                }
             }
             true
         }
@@ -1448,7 +1500,9 @@ pub(crate) fn on_message(generation: u64, hwnd: HWND, message: u32, wparam: usiz
             {
                 if direct_mode() {
                     crate::modules::gameinput::map_mouse_input(Some(4), 0, client_norms(hwnd, x, y).map(|(_, ui)| ui).unwrap_or_else(cursor_ui_norm));
-                } else { ui.push(Press::X, now); }
+                } else {
+                    release_click(&mut ui, native_clicks(), Operation::Marker, norms.map_or_else(cursor_ui_norm, |(_, ui)| ui), now);
+                }
             }
             true
         }
@@ -1688,6 +1742,16 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_without_the_maps_own_messages_presses_the_pads_button() {
+        let mut ui = Ui::new();
+        release_click(&mut ui, false, Operation::Waypoint, [0.5; 2], 1);
+        release_click(&mut ui, false, Operation::Marker, [0.5; 2], 1);
+        let presses: Vec<_> = ui.pulses.iter().map(|p| p.press).collect();
+        assert_eq!(presses, [Press::A, Press::X]);
+        assert!(!native_clicks(), "the native mode is off");
+    }
 
     thread_local! {
         pub(super) static MAP_CLOCK_US: Cell<Option<u64>> = const { Cell::new(None) };
@@ -2094,6 +2158,33 @@ mod tests {
             unsafe { map_update_entered(regs) };
             assert!(!is_map_active(), "replacement inherited the previous camera");
             assert_eq!(take_map_inputs(), (None, 0));
+        });
+    }
+
+    /// While the map is open the title's mapper gets no mouse button, so the
+    /// key table's `MOUSE_RIGHT` cannot close it: the right and side buttons
+    /// are the pad's presses in the native mode too, the left one is not.
+    #[test]
+    fn the_right_and_side_buttons_act_on_the_map_in_the_native_mode() {
+        with_bound_map(|_, _, _| {
+            let events = EVENTS_OK.swap(true, Ordering::Relaxed);
+            let on = crate::nativekbm::on_in_this_test();
+            let clicks_are_messages = native_clicks();
+            let generation = current_generation();
+            let sent = |message, wparam| on_message(generation, std::ptr::null_mut(), message, wparam, 0);
+            queue_left_click(generation);
+            let left = pad();
+            // A button held as the map opened is let go first.
+            sent(wm::WM_RBUTTONUP, 0);
+            let taken = [sent(wm::WM_RBUTTONDOWN, 2), sent(wm::WM_XBUTTONDOWN, 1 << 16), sent(wm::WM_XBUTTONDOWN, 2 << 16)];
+            let others = pad();
+            drop(on);
+            EVENTS_OK.store(events, Ordering::Relaxed);
+            let click = lock(&CLICKS).pop_front().map(|c| c.operation);
+            assert!(clicks_are_messages);
+            assert_eq!((left.a, click), (false, Some(Operation::Waypoint)));
+            assert_eq!(taken, [true; 3]);
+            assert_eq!((others.b, others.left_shoulder, others.right_shoulder), (true, true, true));
         });
     }
 

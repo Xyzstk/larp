@@ -20,10 +20,26 @@ pub(crate) struct Mappings {
     pub reel_readback: fn() -> Option<[ReelAction; 5]>,
 }
 
+/// Whose a press of the left button is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeftPress {
+    Titles,
+    /// The menus' pointer has yet to say whether it clicked something.
+    Undecided,
+    /// It did: the title hears nothing of the button until it is up.
+    Pointers,
+}
+
 /// The mouse in the title's menus.
 pub(crate) struct Cursor {
     /// The open weapon wheel's pointer owns the mouse buttons.
     pub wheel_owns_buttons: fn() -> bool,
+    /// Whose the left button's press is, asked once per update of the
+    /// device; the button is `down` now or not.
+    pub left_press: fn(bool) -> LeftPress,
+    /// On the window's thread: a turn of the wheel (120 a notch, up is
+    /// positive). True: the pointer has it, and hands back what it cannot use.
+    pub takes_wheel: fn(i32) -> bool,
     /// Why the mouse is let go now (a menu that reads it), if it is.
     pub free_reason: fn() -> Option<&'static str>,
     /// Looks whether the mouse is to be let go or taken back.
@@ -73,6 +89,14 @@ pub(crate) fn wants_clicks() -> bool {
 
 pub(crate) fn wheel_owns_buttons() -> bool {
     CURSOR.get().is_some_and(|c| (c.wheel_owns_buttons)())
+}
+
+pub(crate) fn left_press(down: bool) -> LeftPress {
+    CURSOR.get().map_or(LeftPress::Titles, |c| (c.left_press)(down))
+}
+
+pub(crate) fn takes_wheel(delta: i32) -> bool {
+    CURSOR.get().is_some_and(|c| (c.takes_wheel)(delta))
 }
 
 /// The key page waits for a key: the title gets no key, button or notch.

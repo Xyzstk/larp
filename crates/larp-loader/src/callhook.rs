@@ -160,6 +160,13 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     unsafe { write_code(site, &call) }
 }
 
+/// The address of a thunk near `near_to` that runs `before`, then goes on in
+/// `target` as if it had been called itself. For hooks another place writes
+/// (a call, a vtable slot). It is never freed.
+pub fn call_thunk(near_to: usize, target: usize, before: Before) -> Result<usize> {
+    place(near_to, &before_thunk(before as usize, &[], target))
+}
+
 /// Turns the function entry at `entry`, whose first bytes must be
 /// `prologue` (whole instructions, position independent, at least 5
 /// bytes), into a jump to a thunk that runs `before`, then the prologue,
@@ -312,6 +319,21 @@ mod tests {
         assert_eq!((seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9), (1, 2, 3, 4));
         assert_eq!(seen[0].ret as usize, site + 5);
         assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
+    }
+
+    #[test]
+    fn a_thunk_stands_in_for_its_target() {
+        static CALLED_WITH: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn note(regs: *mut Regs) {
+            // SAFETY: the thunk's saved registers.
+            CALLED_WITH.store(unsafe { (*regs).rcx } as usize, Ordering::Relaxed);
+        }
+        let t = target as *const () as usize;
+        let thunk = call_thunk(t, t, note).unwrap();
+        // SAFETY: the thunk ends in `target`, of this signature.
+        let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(thunk) };
+        assert_eq!(f(1, 2, 3, 4), 1234);
+        assert_eq!(CALLED_WITH.load(Ordering::Relaxed), 1);
     }
 
     #[test]

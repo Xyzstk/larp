@@ -14,6 +14,8 @@ use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockErro
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+use crate::nativekbm::ui::LeftPress;
+
 // ---------------------------------------------------------------------------
 // The device (`crate::nativekbm`).
 // ---------------------------------------------------------------------------
@@ -252,11 +254,38 @@ pub(crate) struct MouseNow {
 
 /// The mouse now (takes the presses since the last look).
 pub(crate) fn mouse_now() -> MouseNow {
+    let (down, pressed) = (BUTTONS_DOWN.load(Ordering::Relaxed), BUTTONS_PRESSED.swap(0, Ordering::Relaxed));
+    // Asked last: the menus' pointer hears of a press before it is kept here.
+    let left = share_left(down, pressed, crate::nativekbm::ui::left_press(down & BUTTON_LEFT != 0));
+    BUTTONS_PRESSED.fetch_or(left.later, Ordering::Relaxed);
     MouseNow {
         position: cursor_norm(),
-        down: buttons_for_title(BUTTONS_DOWN.load(Ordering::Relaxed)),
-        pressed: buttons_for_title(BUTTONS_PRESSED.swap(0, Ordering::Relaxed)),
+        down: buttons_for_title(left.down),
+        pressed: buttons_for_title(left.pressed),
         why_not: ours_now().err(),
+    }
+}
+
+/// The buttons down and pressed that the title gets at one update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shared {
+    down: u8,
+    pressed: u8,
+    /// Presses kept for a later update.
+    later: u8,
+}
+
+/// The left button goes to the title only when its press is the title's. One
+/// that the menus' pointer has not decided on is kept: it goes out later,
+/// also when the button is up by then.
+fn share_left(down: u8, pressed: u8, whose: LeftPress) -> Shared {
+    let others = !BUTTON_LEFT;
+    match whose {
+        LeftPress::Titles => Shared { down, pressed, later: 0 },
+        LeftPress::Undecided => {
+            Shared { down: down & others, pressed: pressed & others, later: pressed & BUTTON_LEFT }
+        }
+        LeftPress::Pointers => Shared { down: down & others, pressed: pressed & others, later: 0 },
     }
 }
 
@@ -293,6 +322,14 @@ fn add_wheel(delta: i32) {
     let notches = total / WHEEL_NOTCH;
     if notches != 0 {
         WHEEL_REST.fetch_sub(notches * WHEEL_NOTCH, Ordering::Relaxed);
+        add_notches(notches);
+    }
+}
+
+/// Whole notches (+ = up) for the title: those the wheel turned, and those
+/// the menus' pointer had no use for.
+pub(crate) fn add_notches(notches: i32) {
+    if notches != 0 {
         let counter = if notches > 0 { &WHEEL_UP } else { &WHEEL_DOWN };
         counter.fetch_add(notches.unsigned_abs().min(NOTCHES_MAX), Ordering::Relaxed);
     }
@@ -402,7 +439,9 @@ pub(crate) fn note_message(hwnd: HWND, message: u32, wparam: usize, lparam: isiz
             let delta = i32::from(((wparam >> 16) & 0xffff) as u16 as i16);
             let captured = crate::modules::gameinput::mouse::mouse_captured();
             let now = CLICK_CLOCK.elapsed().as_micros() as u64 + 1;
-            if legacy_wheel_counts(captured, RAW_WHEEL_US.load(Ordering::Relaxed), now) {
+            if legacy_wheel_counts(captured, RAW_WHEEL_US.load(Ordering::Relaxed), now)
+                && !crate::nativekbm::ui::takes_wheel(delta)
+            {
                 add_wheel(delta);
             }
         }
@@ -578,6 +617,18 @@ mod tests {
         assert!(legacy_wheel_counts(true, 0, 1_000_000), "captured, raw never had the wheel");
         assert!(!legacy_wheel_counts(true, 1_000_000, 1_500_000), "captured, raw carries it");
         assert!(legacy_wheel_counts(true, 1_000_000, 1_000_000 + RAW_WHEEL_FRESH_US + 1), "raw stopped carrying it");
+    }
+
+    #[test]
+    fn a_press_waits_for_the_menus_pointer_and_is_not_lost() {
+        const BOTH: u8 = BUTTON_LEFT | BUTTON_RIGHT;
+        // Undecided: the right button goes out, the left one's press is kept.
+        let waits = share_left(BOTH, BOTH, LeftPress::Undecided);
+        assert_eq!(waits, Shared { down: BUTTON_RIGHT, pressed: BUTTON_RIGHT, later: BUTTON_LEFT });
+        // Nothing was under the mouse, and the button is up again by now.
+        assert_eq!(share_left(0, waits.later, LeftPress::Titles).pressed, BUTTON_LEFT);
+        // The pointer clicked: neither the press nor the hold is the title's.
+        assert_eq!(share_left(BUTTON_LEFT, waits.later, LeftPress::Pointers), Shared { down: 0, pressed: 0, later: 0 });
     }
 
     /// The click that activates the window is eaten, down and up; the next

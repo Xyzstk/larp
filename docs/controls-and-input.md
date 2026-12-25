@@ -57,6 +57,15 @@ Prompts show the key of the action they name:
 - sign keys show what your keyboard layout prints on them, as it was at the start;
 - with a fixed pad style (`LARP_PROMPTS=xbox`, `playstation` or `nintendo`) the prompts keep it.
 
+In the menus the mouse is a pointer: hover and click items, tabs, arrows and sliders; the wheel
+goes through a list, scrolls a panel or changes the tab it is over. On the world map a click on the
+side bar or tab bar is the menu's, anywhere else the map's. On the weapon wheel a click chooses an
+item, or uses it when the wheel offers that.
+
+**F10 → Key bindings** shows the keys of this mode: two for each action, with a question before a
+key is taken from another action, and a way back to the defaults. The page is in our menu only; the
+game's own settings do not list the keys.
+
 The default keys are in [key-tables.md](key-tables.md). They are Windows' virtual keys: they follow
 the letters of your layout, not their place on the keyboard.
 

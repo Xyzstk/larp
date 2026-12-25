@@ -183,6 +183,10 @@ pub(super) struct Menu {
     rebind: Option<Rebind>,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
     rebind_swallow: Option<Swallow>,
+    /// While a cell of the native key page (`super::keys`) waits for its key.
+    pub(super) key_wait: Option<super::keys::Waiting>,
+    /// The key it got is another action's: Enter takes it, back leaves it.
+    pub(super) key_question: Option<super::keys::Question>,
     /// After the import's file dialog closed: `(started, until)` — the menu and
     /// title get no input until every key has been up for `DIALOG_RELEASE`,
     /// bounded by `started + SWALLOW_MAX` so a stuck key cannot wedge input.
@@ -456,6 +460,23 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         s.menu.held = held;
         return true;
     }
+    if s.menu.open
+        && let Some(mut wait) = s.menu.key_wait.take()
+    {
+        s.menu.held = held;
+        s.menu.repeat = None;
+        // The keyboard's own way back, Esc, is a key the wait looks at itself.
+        let back = held & BACK != 0 && !raw_vks.contains(&0x1b);
+        match wait.poll(raw_vks, held & CONFIRM != 0, back, now) {
+            None => s.menu.key_wait = Some(wait),
+            Some(ended) => {
+                s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
+                key_change_ended(s, ended);
+                show(s);
+            }
+        }
+        return true;
+    }
     // While listening for a keybind press, capture the next keyboard key.
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
@@ -646,6 +667,8 @@ pub(super) fn close(s: &mut State) {
     s.menu.edit = None;
     s.menu.rebind = None;
     s.menu.rebind_swallow = None;
+    s.menu.key_wait = None;
+    s.menu.key_question = None;
     s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
@@ -663,6 +686,20 @@ pub(super) fn begin_binding(s: &mut State, row: usize, slot: Option<usize>) {
     mouse::set_capturing_action_rebind();
     s.menu.repeat = None;
     s.menu.rebind = Some(Rebind { control_idx: row, grouped: true, slot, wait_release: true });
+}
+
+/// The native key page's cell `slot` of `row` waits for its key.
+pub(super) fn begin_key(s: &mut State, row: usize, slot: usize) {
+    s.menu.repeat = None;
+    s.menu.key_wait = Some(super::keys::Waiting::new(row, slot));
+}
+
+/// Shows what a change of a row's keys came to: a line, or the question.
+pub(super) fn key_change_ended(s: &mut State, ended: super::keys::Ended) {
+    match ended {
+        super::keys::Ended::Note(note) => s.menu.note = Some(note),
+        super::keys::Ended::Ask(question) => s.menu.key_question = Some(question),
+    }
 }
 
 pub(super) fn capturing_binding(s: &State, row: usize) -> bool {
