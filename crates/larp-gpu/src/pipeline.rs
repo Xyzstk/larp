@@ -297,12 +297,22 @@ impl Code {
                 self.len, again.len
             ));
         }
+        self.publish_reloaded(&bytes, |len| {
+            KEPT[3].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        });
+        Ok(bytes)
+    }
+
+    /// Publishes a verified reload and charges its resident bytes before
+    /// releasing the leaf lock. An eviction must not observe the new code
+    /// before its charge: the later saturating subtraction could otherwise
+    /// discard part of the refund permanently. `account` only updates the
+    /// resident-byte counter; it takes no lock and does not free or call out.
+    fn publish_reloaded(&self, bytes: &Arc<[u8]>, account: impl FnOnce(u64)) {
         let mut kept = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(kept.is_none(), "only one reload flight runs per Code");
-        *kept = Some(Arc::clone(&bytes));
-        drop(kept);
-        KEPT[3].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        Ok(bytes)
+        *kept = Some(Arc::clone(bytes));
+        account(bytes.len() as u64);
     }
 }
 
@@ -2064,6 +2074,33 @@ mod dxil_eviction_tests {
             .get_or_reload(|| unreachable!("the code is in memory again"))
             .expect("kept");
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn reloaded_code_is_charged_before_an_eviction_can_take_it() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let code = Code::from_bytes(vec![7; 64]);
+        assert!(code.evict().is_some());
+        // The preceding eviction left no charged bytes. A new successful
+        // reload must charge the local gauge while it is still protected
+        // from eviction; do not touch the process-wide test counter.
+        let gauge = AtomicU64::new(0);
+        let bytes: Arc<[u8]> = Arc::from(vec![7; 64]);
+        code.publish_reloaded(&bytes, |len| {
+            assert!(matches!(code.bytes.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+                "an eviction must not be able to take uncharged code");
+            gauge.fetch_add(len, Relaxed);
+        });
+        assert!(Arc::ptr_eq(&bytes, &code.resident().expect("published")));
+        assert_eq!(gauge.load(Relaxed), 64);
+        let retired = code.evict().expect("resident code can be taken");
+        // Same saturating arithmetic used by evict_from, on an independent
+        // gauge. An external lease may outlive the cache's logical refund.
+        let _ = gauge.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(retired.len() as u64)));
+        assert_eq!(gauge.load(Relaxed), 0);
+        assert!(code.resident().is_none());
+        assert_eq!(&*bytes, &[7; 64]);
     }
 
     #[test]
