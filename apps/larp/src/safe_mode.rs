@@ -2364,7 +2364,7 @@ mod tests {
             };
             assert_eq!(next(false), (false, Part::All), "{answer:?}");
             assert_eq!(next(false), (safe, Part::Shaders), "{answer:?}: the first crash");
-            assert_eq!(next(false), (safe, Part::Nothing), "{answer:?}: that start crashed too");
+            assert_eq!(next(false), (safe, Part::AfterCrashes), "{answer:?}: that start crashed too");
             // `LARP_SAFE_MODE=0` takes no crash into account, nor passes one on.
             assert_eq!(next(true), (false, Part::All), "{answer:?}");
             assert_eq!(next(false), (safe, Part::Shaders), "{answer:?}: a first crash again");

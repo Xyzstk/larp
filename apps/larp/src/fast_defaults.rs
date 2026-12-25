@@ -86,7 +86,9 @@ pub enum Part {
     All,
     /// After a crash.
     Shaders,
-    /// Safe Mode was asked for, or the start after a crash crashed too.
+    /// The start after a crash crashed too.
+    AfterCrashes,
+    /// Safe Mode was asked for.
     Nothing,
 }
 
@@ -96,7 +98,7 @@ impl Part {
             _ if safe_asked => Part::Nothing,
             LastRun::Ended => Part::All,
             LastRun::Crashed => Part::Shaders,
-            LastRun::CrashedAgain => Part::Nothing,
+            LastRun::CrashedAgain => Part::AfterCrashes,
         }
     }
 }
@@ -113,7 +115,7 @@ fn changes(part: Part, read: impl Fn(&str) -> Option<OsString>) -> Changes {
     let given = read(GIVEN).map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
     let on = larp_core::switch::asked_in(SWITCH, read(SWITCH).as_deref()).unwrap_or(true);
     let mut out = Changes::default();
-    for (options, wanted) in [(SHADERS, part != Part::Nothing), (RUNTIME, part == Part::All)] {
+    for (options, wanted) in [(SHADERS, matches!(part, Part::All | Part::Shaders)), (RUNTIME, part == Part::All)] {
         for &(name, value) in options {
             let now = read(name);
             let ours = given.split(',').any(|n| n == name) && now.as_deref() == Some(OsStr::new(value));
@@ -150,6 +152,13 @@ pub fn apply(part: Part) {
     if part == Part::Nothing {
         return;
     }
+    if part == Part::AfterCrashes {
+        if let Some(line) = after_crashes(|name| std::env::var_os(name)) {
+            println!("{line}");
+            tracing::warn!("{line}");
+        }
+        return;
+    }
     let list: Vec<String> = set.iter().map(|(name, value)| format!("{name}={value}")).collect();
     let what = match (set.is_empty(), part) {
         (true, _) => "none".to_owned(),
@@ -159,6 +168,20 @@ pub fn apply(part: Part) {
     let line = format!("performance    {what} ({SWITCH}=0 turns them off)");
     println!("{line}");
     tracing::info!("{line}");
+}
+
+/// What a start after two crashes says: without the options of [`SHADERS`]
+/// the shaders have other keys in the cache, and a player who sees all of them
+/// made again takes the cache for lost. `None` where that is not so: the set
+/// is off, or each of these options has the player's own value.
+fn after_crashes(read: impl Fn(&str) -> Option<OsString>) -> Option<String> {
+    let on = larp_core::switch::asked_in(SWITCH, read(SWITCH).as_deref()).unwrap_or(true);
+    (on && SHADERS.iter().any(|(name, _)| read(name).is_none())).then(|| {
+        "performance    all left out: the last two starts ended in a crash. Shaders are made without these options \
+         for now, which can take a while once; those made before are kept and used again after a run that ends \
+         normally"
+            .to_owned()
+    })
 }
 
 #[cfg(test)]
@@ -244,13 +267,27 @@ mod tests {
     fn a_start_after_a_crash_keeps_the_shaders_and_safe_mode_nothing() {
         assert_eq!(with(&[], Part::Shaders).set, SHADERS);
         assert_eq!(with(&[], Part::Nothing), Changes::default());
+        assert_eq!(with(&[], Part::AfterCrashes), Changes::default());
         assert_eq!(Part::of(LastRun::Ended, false), Part::All);
         assert_eq!(Part::of(LastRun::Crashed, false), Part::Shaders);
         // The shader options can be the cause: the second crash in a row takes them out too.
-        assert_eq!(Part::of(LastRun::CrashedAgain, false), Part::Nothing);
+        assert_eq!(Part::of(LastRun::CrashedAgain, false), Part::AfterCrashes);
         for last in [LastRun::Ended, LastRun::Crashed, LastRun::CrashedAgain] {
             assert_eq!(Part::of(last, true), Part::Nothing);
         }
+    }
+
+    /// Said only where the shaders do get other keys.
+    #[test]
+    fn a_start_after_two_crashes_says_why_shaders_are_made_again() {
+        let said = |env: &[(&str, &str)]| {
+            let env: HashMap<String, OsString> = env.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
+            after_crashes(|name| env.get(name).cloned()).is_some()
+        };
+        assert!(said(&[]));
+        assert!(said(&[("LARP_SHADER_OPT", "1279")]), "the others are still left out");
+        assert!(!said(SHADERS), "all of them are the player's own");
+        assert!(!said(&[(SWITCH, "0")]), "none is given at any start");
     }
 
     /// A relaunched larp finds what the one before it set.
@@ -263,13 +300,15 @@ mod tests {
         let c = with(&env, Part::Shaders);
         assert_eq!(c.set, SHADERS);
         assert_eq!(c.remove, RUNTIME.iter().map(|o| o.0).collect::<Vec<_>>());
-        let c = with(&env, Part::Nothing);
-        assert!(c.set.is_empty());
-        assert_eq!(c.remove.len(), all().len());
+        for part in [Part::AfterCrashes, Part::Nothing] {
+            let c = with(&env, part);
+            assert!(c.set.is_empty());
+            assert_eq!(c.remove.len(), all().len());
+        }
         // One the player changed since is the player's, though its name is still there.
         for changed in ["0", "", "1023"] {
             env.iter_mut().find(|v| v.0 == "LARP_SHADER_OPT").expect("in the set").1 = changed;
-            for part in [Part::All, Part::Shaders, Part::Nothing] {
+            for part in [Part::All, Part::Shaders, Part::AfterCrashes, Part::Nothing] {
                 let c = with(&env, part);
                 assert!(c.set.iter().all(|o| o.0 != "LARP_SHADER_OPT"), "{changed:?} {part:?}");
                 assert!(!c.remove.contains(&"LARP_SHADER_OPT"), "{changed:?} {part:?}");
