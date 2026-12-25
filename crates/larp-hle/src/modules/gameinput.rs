@@ -2993,10 +2993,13 @@ mod host {
                 let mut keys = lock(&self.0);
                 let keys = keys.get_or_insert(NO_KEYS);
                 let sides = &mut keys[usize::from(vk)];
-                if lparam & (1 << 24) != 0 {
-                    sides.extended = down;
-                } else {
-                    sides.plain = down;
+                let side = if lparam & (1 << 24) != 0 { &mut sides.extended } else { &mut sides.plain };
+                // Alt+Enter is the window's and its press never comes here. With Alt let go
+                // first, the Enter still held goes on repeating without Alt: no press of the
+                // title's either, until it is up again.
+                let repeat = down && lparam & (1 << 30) != 0;
+                if !(repeat && u16::from(vk) == VK_RETURN && !*side) {
+                    *side = down;
                 }
             }
         }
@@ -3272,6 +3275,36 @@ mod host {
                 message(wm::WM_KEYDOWN, 0);
                 message(wm::WM_KILLFOCUS, 0);
                 single(fallback);
+            }
+        }
+
+        #[test]
+        fn enter_held_on_after_alt_enter_is_no_press() {
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+            const REPEAT: isize = 1 << 30;
+            for (side, scan) in [(0, 0x1C), (1 << 24, 0xE01C)] {
+                let keyboard = SharedKeys::new();
+                let message = |msg, flags| keyboard.message(msg, usize::from(VK_RETURN), side | flags);
+                let held = || {
+                    let keys = keyboard.key_states(std::iter::once(VK_RETURN as u8));
+                    keys.iter().map(|key| key.scan_code).collect::<Vec<_>>()
+                };
+                message(wm::WM_SETFOCUS, 0);
+                // The window took Alt+Enter; then Alt goes up and Enter stays down.
+                for _ in 0..3 {
+                    message(wm::WM_KEYDOWN, REPEAT);
+                    assert!(held().is_empty(), "{scan:#x}");
+                }
+                message(wm::WM_KEYUP, REPEAT);
+                assert!(held().is_empty(), "{scan:#x}");
+                // Pressed anew it is the title's, however long it is held.
+                message(wm::WM_KEYDOWN, 0);
+                assert_eq!(held(), [scan]);
+                message(wm::WM_KEYDOWN, REPEAT);
+                assert_eq!(held(), [scan]);
+                message(wm::WM_KEYUP, REPEAT);
+                assert!(held().is_empty(), "{scan:#x}");
             }
         }
     }
