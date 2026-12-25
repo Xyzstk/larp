@@ -937,6 +937,7 @@ pub(super) fn record_snapshot(
             Some(&own_uav),
             cpu(3),
         );
+        crate::barriers::flush_lazy(list);
         list.list.ResourceBarrier(&to_uav);
         list.list.SetDescriptorHeaps(&[Some(pipe.heap.clone())]);
         list.list.SetComputeRootSignature(&pipe.root);
@@ -948,6 +949,7 @@ pub(super) fn record_snapshot(
             .Dispatch(grid[0].div_ceil(COPY_GROUP), grid[1].div_ceil(COPY_GROUP), 1);
         list.list.ResourceBarrier(&to_srv);
         list7.Barrier(&global_group);
+        crate::barriers::mark_dirty(list, crate::barriers::DIRTY_ALL);
     }
     list.keep(&distance.resource);
     list.keep(&owners.resource);

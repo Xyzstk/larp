@@ -1852,6 +1852,8 @@ const HISTORY: usize = 64;
 struct CopyBatch {
     fence: u64,
     fed_heap: bool,
+    fed_bounds: Option<(u64, u64)>,
+    fed_overflow: bool,
     taken: bool,
     pieces: bool,
     objects: Vec<usize>,
@@ -1860,14 +1862,27 @@ struct CopyBatch {
 
 impl CopyBatch {
     fn record(&mut self, copies: &[CopyRef<'_>]) {
+        let dedup_all = crate::barriers::lazy_enabled();
         for c in copies {
             match c.class {
-                CopyClass::Heap => self.fed_heap = true,
+                CopyClass::Heap => {
+                    self.fed_heap = true;
+                    if let Some(end) = c.at.checked_add(c.len).filter(|&end| end > c.at) {
+                        widen_fed(&mut self.fed_bounds, (c.at, end));
+                    } else {
+                        self.fed_overflow = true;
+                    }
+                }
                 CopyClass::Taken => self.taken = true,
                 CopyClass::Pieces => self.pieces = true,
                 CopyClass::Object => {
                     let key = c.to.as_raw() as usize;
-                    if self.objects.last() != Some(&key) {
+                    let seen = if dedup_all {
+                        self.objects.contains(&key)
+                    } else {
+                        self.objects.last() == Some(&key)
+                    };
+                    if !seen {
                         if self.objects.len() == HISTORY {
                             self.overflow = true;
                             return;
@@ -1880,8 +1895,24 @@ impl CopyBatch {
     }
 
     fn overlaps(&self, t: &Touch) -> bool {
-        (self.fed_heap && t.fed_heap) || ((self.taken || self.pieces) && !t.no_buffer_access())
-            || self.objects.iter().any(|&key| t.names_buffer(key))
+        self.overlaps_with(t, false)
+    }
+
+    fn overlaps_with(&self, t: &Touch, narrow: bool) -> bool {
+        let fed_overlap = if self.fed_heap && t.fed_heap {
+            if narrow && !self.fed_overflow && !t.unknown_fed
+                && let (Some((a0, a1)), Some((b0, b1))) = (self.fed_bounds, t.fed_bounds)
+            {
+                a0 < b1 && b0 < a1
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        fed_overlap
+            || ((self.taken || self.pieces) && !t.no_buffer_access())
+            || self.objects.iter().any(|key| t.names_buffer(*key))
     }
 }
 
@@ -1906,25 +1937,50 @@ impl CopyLog {
         self.entries.back_mut().expect("batch just ensured")
     }
 
+    #[cfg(test)]
     fn needed(&self, waited: u64, sent: u64, t: &Touch) -> (u64, CopyReason) {
+        self.needed_with(waited, sent, t, false)
+    }
+
+    fn needed_with(&self, waited: u64, sent: u64, t: &Touch, narrow: bool) -> (u64, CopyReason) {
         if !t.buffers_known() {
             return (sent, CopyReason::Unknown);
         }
-        if self.entries.back().is_none_or(|b| b.fence != sent)
-            || self.entries.front().is_none_or(|b| b.fence > waited + 1)
-        {
+        if self.entries.back().is_none_or(|b| b.fence != sent) {
             return (sent, CopyReason::HistoryMiss);
         }
-        let mut needed = waited;
-        for batch in self.entries.iter().rev().take_while(|b| b.fence > waited) {
-            if batch.overflow {
+        if !narrow {
+            if self.entries.front().is_none_or(|b| b.fence > waited + 1) {
                 return (sent, CopyReason::HistoryMiss);
             }
-            if needed == waited && batch.overlaps(t) {
-                needed = batch.fence;
+            let mut needed = waited;
+            for batch in self.entries.iter().rev().take_while(|b| b.fence > waited) {
+                if batch.overflow {
+                    return (sent, CopyReason::HistoryMiss);
+                }
+                if needed == waited && batch.overlaps(t) {
+                    needed = batch.fence;
+                }
+            }
+            return (needed, if needed == waited { CopyReason::Disjoint } else { CopyReason::Overlap });
+        }
+        // Reverse scan: the first overlapping or overflowing batch bounds every
+        // older batch on the copy queue, so newer proven-disjoint batches never
+        // need to be waited on.
+        for batch in self.entries.iter().rev().take_while(|b| b.fence > waited) {
+            if batch.overflow {
+                return (batch.fence, CopyReason::HistoryMiss);
+            }
+            if batch.overlaps_with(t, true) {
+                return (batch.fence, CopyReason::Overlap);
             }
         }
-        (needed, if needed == waited { CopyReason::Disjoint } else { CopyReason::Overlap })
+        if let Some(front) = self.entries.front()
+            && front.fence > waited + 1
+        {
+            return (front.fence - 1, CopyReason::HistoryMiss);
+        }
+        (waited, CopyReason::Disjoint)
     }
 }
 
@@ -16622,6 +16678,11 @@ struct Touch {
     held_sets: Vec<std::sync::Arc<HeldNames>>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
+    /// The title-address ranges the card compare reads per shadow: the
+    /// pieces of each declared range whole ([`Touch::card_reads`]).
+    /// Absent or in `card_whole` falls back to whole-shadow collision.
+    card_ranges: FastMap<usize, Vec<(usize, usize)>>,
+    card_whole: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
     /// Whether any list in this submission read or wrote host ray-tracing
@@ -16748,9 +16809,18 @@ impl Touch {
         }
         t.fills.extend(noted.read.iter().copied());
         if let Some(plan) = card {
-            t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
+            // (The ranges are read only with `LARP_LAZY_BARRIERS=1`: `meet`.)
+            let ranges = crate::barriers::lazy_enabled();
+            for r in &plan.ranges {
+                let key = Arc::as_ptr(&r.shadow) as usize;
+                t.card.insert(key);
+                if ranges {
+                    let (start, len) = r.shadow.span();
+                    t.card_reads(key, start, len, &r.span);
+                }
+            }
         }
-        for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
+        for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()).chain(t.card_ranges.values_mut()) {
             *ranges = crate::shadow::joined(std::mem::take(ranges));
         }
         t
@@ -16922,6 +16992,28 @@ impl SharedReason {
     }
 }
 
+impl Touch {
+    /// Notes what the card's compare of `span` reads of the copy `key`, of
+    /// `len` bytes of title memory from `start` on: not the declared range
+    /// but the 64 KiB pieces that hold it, whole
+    /// (`crate::shadow::card_read_of`). The compare hashes each piece from
+    /// end to end and keeps the hash, and the fetch behind it copies the
+    /// piece: a write of the other queue anywhere in the piece must be
+    /// ordered against both.
+    fn card_reads(&mut self, key: usize, start: u64, len: u64, span: &crate::shadow::CardSpan) {
+        let read = usize::try_from(start).ok().zip(usize::try_from(len).ok()).and_then(|(start, len)| {
+            let (from, to) = crate::shadow::card_read_of(start, len, span);
+            Some((start.checked_add(from)?, start.checked_add(to)?)).filter(|(from, to)| from < to)
+        });
+        match read {
+            Some(read) => self.card_ranges.entry(key).or_default().push(read),
+            None => {
+                self.card_whole.insert(key);
+            }
+        }
+    }
+}
+
 /// What a submission and a flight of the other host queue the card may
 /// still run share ([`meet`]).
 #[derive(Default)]
@@ -17003,13 +17095,14 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
         a,
         b,
         *ORDER.get_or_init(|| larp_core::switch::on("LARP_DYNAMIC_TEX_ORDER")),
+        crate::barriers::lazy_enabled(),
         narrow_rt_order(),
     )
 }
 
 #[cfg(test)]
 fn meet_with_order(a: &Touch, b: &Touch, dynamic_order: bool) -> Shared {
-    meet_with_flags(a, b, dynamic_order, narrow_rt_order())
+    meet_with_flags(a, b, dynamic_order, false, narrow_rt_order())
 }
 
 /// Whether the ray-tracing work of `a` and `b`, submissions of the two host
@@ -17066,7 +17159,11 @@ pub(crate) fn rt_ordered_for_test(a: &[&HostList], b: &[&HostList], narrow_rt: b
     ordered
 }
 
-fn meet_with_flags(a: &Touch, b: &Touch, dynamic_order: bool, narrow_rt: bool) -> Shared {
+/// [`meet`] with its switches given: `narrow_cards` orders a compare in the
+/// card's memory only against writes of the pieces it reads
+/// (`LARP_LAZY_BARRIERS`), `narrow_rt` ray-tracing work only by the resources
+/// both name ([`meet_rt`]).
+fn meet_with_flags(a: &Touch, b: &Touch, dynamic_order: bool, narrow_cards: bool, narrow_rt: bool) -> Shared {
     let mut s = Shared::default();
     let conflicts = |x: &Touch, y: &Touch| {
         (x.dynamic_heap_texture_reads && (y.dynamic_heap_texture_writes || y.textures.values().any(|v| v.write)))
@@ -17092,7 +17189,14 @@ fn meet_with_flags(a: &Touch, b: &Touch, dynamic_order: bool, narrow_rt: bool) -
                 s.order = true;
                 s.ranges = true;
             }
-            if y.steps.get(k).is_some_and(|r| ranges_meet(r, w)) || y.card.contains(k) || y.fills.contains(k) {
+            let card_hit = if narrow_cards {
+                y.card.contains(k)
+                    && (y.card_whole.contains(k)
+                        || y.card_ranges.get(k).map_or(true, |r| ranges_meet(r, w)))
+            } else {
+                y.card.contains(k)
+            };
+            if y.steps.get(k).is_some_and(|r| ranges_meet(r, w)) || card_hit || y.fills.contains(k) {
                 s.order = true;
             }
         }
@@ -20961,7 +21065,10 @@ impl Host {
         let (value, _reason) = if !range_aware && waited[crate::queues::other(queue)] < sent {
             (sent, CopyReason::FirstConsumer)
         } else if let Some(t) = touch {
-            COPY_LOG.lock().unwrap_or_else(|e| e.into_inner()).needed(waited[queue], sent, t)
+            COPY_LOG
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .needed_with(waited[queue], sent, t, crate::barriers::lazy_enabled())
         } else if waited[crate::queues::other(queue)] < sent {
             (sent, CopyReason::FirstConsumer)
         } else {
@@ -26404,6 +26511,7 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        crate::barriers::flush_lazy(self);
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
@@ -26423,6 +26531,7 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
+            crate::barriers::flush_lazy(self);
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
@@ -26491,7 +26600,9 @@ impl HostList {
             self.set_sides(depth, Sides::Entered(self.commands.load(Ordering::Relaxed)));
             return;
         }
+        crate::barriers::flush_lazy(self);
         if self.twin_copy(depth, twin, sub, true) {
+            crate::barriers::mark_dirty(self, crate::barriers::DIRTY_ALL);
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
         }
@@ -26560,6 +26671,7 @@ impl HostList {
             self.set_sides(depth, left);
             return;
         }
+        crate::barriers::flush_lazy(self);
         let copied = self.twin_copy(depth, twin, sub, false);
         if follows {
             self.set_sides(depth, left);
@@ -26567,6 +26679,7 @@ impl HostList {
         if !copied {
             return;
         }
+        crate::barriers::mark_dirty(self, crate::barriers::DIRTY_ALL);
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
@@ -26579,6 +26692,7 @@ impl HostList {
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
+        crate::barriers::mark_dirty(self, crate::barriers::DIRTY_ALL);
         self.pass_state.store(true, Ordering::Relaxed);
     }
 
@@ -26630,8 +26744,10 @@ impl HostList {
         if !self.mesh_bound.load(Ordering::Relaxed) || !self.mesh_bound.swap(false, Ordering::Relaxed) {
             return;
         }
+        crate::barriers::flush_lazy(self);
         if crate::mesh_rest::record(&self.list) {
             self.mesh_rests.fetch_add(1, Ordering::Relaxed);
+            crate::barriers::mark_dirty(self, crate::barriers::DIRTY_DRAW);
         }
         crate::mesh_rest::fence(&self.list);
     }
@@ -27172,7 +27288,6 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
             return None;
@@ -27187,6 +27302,7 @@ impl HostList {
                 .unwrap_or_else(|e| e.into_inner());
             if c.is_none() {
                 drop(c);
+                let host = host()?;
                 self.bind_buffers.ensure_card_constants(|size| {
                     let buffer = host.uav_buffer(Pool::Bind, size)?;
                     name(&buffer, || "list constants on the card".into());
@@ -27208,33 +27324,54 @@ impl HostList {
             *readable = true;
             (buffer.clone(), at, was_readable)
         };
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let mut constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        if self.is_direct {
-            constants |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        }
-        // SAFETY: an open list; both buffers are live and the ranges inside
-        // them (checked above).
-        unsafe {
-            if readable {
-                self.list.ResourceBarrier(&[transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        if self.pending_barriers.is_lazy() {
+            // Enhanced-barrier path (`LARP_LAZY_BARRIERS=1`):
+            // 1. Pre-copy UAV sync on `shadow.buffer` only when a UAV-writing
+            //    stage is dirty for `SYNC_COPY`, emitted as an Enhanced Buffer
+            //    or Global barrier (never a legacy NULL UAV barrier).
+            // 2. No pre-copy transition on `buffer`: `[at, at + room)` is a
+            //    strictly append-only disjoint slice of this list's slab, and
+            //    buffers have no layouts in Enhanced Barriers (they start and
+            //    end at queue submission boundaries in `COMMON`).
+            // 3. Defer the post-copy `SYNC_COPY -> SYNC_ALL_SHADING` buffer
+            //    barrier into `LazyQueue` so multiple CBV copies before one
+            //    draw coalesce into a single Enhanced `D3D12_BUFFER_BARRIER`.
+            crate::barriers::card_constants_before_copy(self, shadow, address, end, &buffer, readable);
+            // SAFETY: an open list; both buffers are live and the ranges inside
+            // them (checked above).
+            unsafe {
+                self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             }
-            // What shaders of this list wrote to the copy before, first.
-            let barrier = if crate::barriers::narrow_shadow_uav(shadow, address, end) {
-                uav_barrier_for(&shadow.buffer)
-            } else {
-                D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }
-            };
-            self.list.ResourceBarrier(&[barrier]);
-            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-        }
-        self.noted_barrier();
-        #[cfg(feature = "diagnostics")]
-        for _ in 0..(2 + usize::from(readable)) {
-            crate::barriers::other_barrier(self);
+            crate::barriers::card_constants_after_copy(self, &buffer);
+        } else {
+            // Read as a constant buffer (a root view) and through a raw view (a
+            // table's constants): every read state a shader's buffer takes.
+            let mut constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if self.is_direct {
+                constants |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            }
+            // SAFETY: an open list; both buffers are live and the ranges inside
+            // them (checked above).
+            unsafe {
+                if readable {
+                    self.list.ResourceBarrier(&[transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
+                // What shaders of this list wrote to the copy before, first.
+                let barrier = if crate::barriers::narrow_shadow_uav(shadow, address, end) {
+                    uav_barrier_for(&shadow.buffer)
+                } else {
+                    D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }
+                };
+                self.list.ResourceBarrier(&[barrier]);
+                self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+                self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            }
+            self.noted_barrier();
+            #[cfg(feature = "diagnostics")]
+            for _ in 0..(2 + usize::from(readable)) {
+                crate::barriers::other_barrier(self);
+            }
         }
         self.recording()
             .card_reads
@@ -27758,6 +27895,7 @@ impl HostList {
             crate::barriers::stats::note_budget_ops_saved();
             return;
         }
+        crate::barriers::flush_lazy(self);
         // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList2); the
         // buffer is the list's own and in the common state at the start of
         // every recording.
@@ -27774,6 +27912,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
         }
+        crate::barriers::mark_dirty(self, crate::barriers::DIRTY_ALL);
     }
 
     /// Diagnostics: record that a clamp/check on this recording failed
@@ -27823,6 +27962,7 @@ impl HostList {
             crate::barriers::stats::note_budget_ops_saved();
             return;
         }
+        crate::barriers::flush_lazy(self);
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -27839,6 +27979,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
         }
+        crate::barriers::mark_dirty(self, crate::barriers::DIRTY_ALL);
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
@@ -40430,6 +40571,159 @@ mod lazy_touch_and_submit_tests {
         assert!(!meet(&none, &none).order);
     }
 
+
+    /// vanya890's third point on #1181: the compare in the card's memory
+    /// reads the pieces of a declared range whole, so a write of the other
+    /// queue outside the declared range but in one of its pieces meets it.
+    #[test]
+    fn a_compare_in_the_cards_memory_meets_a_write_anywhere_in_its_pieces() {
+        let key = 0x5000usize;
+        // A copy that starts 0x300 into a piece; offsets [0x100, 0x200) declared.
+        let (start, len) = (0x4001_0300usize, 0x3_0000usize);
+        let compare_of = |start: usize, from: usize, to: usize| {
+            let mut t = Touch::default();
+            t.card.insert(key);
+            t.card_reads(key, start as u64, len as u64, &crate::shadow::card_span_of(start, from, to));
+            t
+        };
+        let writer_of = |start: usize, from: usize, to: usize| {
+            let mut t = Touch::default();
+            t.writes.insert(key, vec![(start + from, start + to)]);
+            t
+        };
+        let meets = |a: &Touch, b: &Touch| {
+            let order = meet_with_flags(a, b, false, true, true).order;
+            assert_eq!(order, meet_with_flags(b, a, false, true, true).order);
+            order
+        };
+        let compare = compare_of(start, 0x100, 0x200);
+        assert_eq!(compare.card_ranges.get(&key).map(Vec::as_slice), Some(&[(start, start + 0xfd00)][..]));
+        // In the declared range, in the same piece outside it, and in the piece's last bytes.
+        assert!(meets(&writer_of(start, 0x180, 0x1c0), &compare));
+        assert!(meets(&writer_of(start, 0x300, 0x400), &compare));
+        assert!(meets(&writer_of(start, 0xfcff, 0xfd00), &compare));
+        // In the next piece: not read, no order.
+        assert!(!meets(&writer_of(start, 0xfd00, 0xfe00), &compare));
+        assert!(!meets(&writer_of(start, 0x2_0000, 0x2_0100), &compare));
+        // A piece that does not start at a multiple of 16: the first and
+        // last 16-byte loads reach into the neighbouring pieces.
+        let start = 0x4001_0304usize;
+        let compare = compare_of(start, 0x1_0000, 0x1_0100);
+        assert!(meets(&writer_of(start, 0xfcf0, 0xfcf4), &compare));
+        assert!(meets(&writer_of(start, 0x1_fcfc, 0x1_fd00), &compare));
+        assert!(!meets(&writer_of(start, 0xfce0, 0xfcf0), &compare));
+        assert!(!meets(&writer_of(start, 0x1_fd00, 0x1_fd10), &compare));
+    }
+
+    #[test]
+    fn narrow_meet_card_ranges_skips_disjoint_and_keeps_overlap_or_unknown() {
+        let shadow = 0x5000usize;
+        let mut writer = Touch::default();
+        writer.writes.insert(shadow, vec![(0x100, 0x200)]);
+
+        let mut card_disjoint = Touch::default();
+        card_disjoint.card.insert(shadow);
+        card_disjoint.card_ranges.insert(shadow, vec![(0x300, 0x400)]);
+
+        let mut card_overlap = Touch::default();
+        card_overlap.card.insert(shadow);
+        card_overlap.card_ranges.insert(shadow, vec![(0x180, 0x300)]);
+
+        let mut card_unknown = Touch::default();
+        card_unknown.card.insert(shadow);
+
+        let mut card_whole = Touch::default();
+        card_whole.card.insert(shadow);
+        card_whole.card_ranges.insert(shadow, vec![(0x300, 0x400)]);
+        card_whole.card_whole.insert(shadow);
+
+        // Coarse mode (LARP_FAST_BIND_DIRTY=0): whole-shadow collision still orders.
+        assert!(meet_with_flags(&writer, &card_disjoint, false, false, true).order);
+        assert!(meet_with_flags(&card_disjoint, &writer, false, false, true).order);
+
+        // Narrow mode (LARP_FAST_BIND_DIRTY=1): disjoint card range skips wait.
+        assert!(!meet_with_flags(&writer, &card_disjoint, false, true, true).order);
+        assert!(!meet_with_flags(&card_disjoint, &writer, false, true, true).order);
+
+        // Overlapping range, missing ranges, or whole-shadow fallback still order.
+        assert!(meet_with_flags(&writer, &card_overlap, false, true, true).order);
+        assert!(meet_with_flags(&card_overlap, &writer, false, true, true).order);
+        assert!(meet_with_flags(&writer, &card_unknown, false, true, true).order);
+        assert!(meet_with_flags(&writer, &card_whole, false, true, true).order);
+
+        // Two card compares still order unconditionally (ticket line-order invariant).
+        assert!(meet_with_flags(&card_disjoint, &card_overlap, false, true, true).order);
+    }
+
+    #[test]
+    fn narrow_copy_log_uses_fed_bounds_and_exact_fence_bounds() {
+        let mut t = Touch {
+            binding_only: true,
+            fed_heap: true,
+            fed_bounds: Some((0x200, 0x300)),
+            ..Touch::default()
+        };
+        let mut log = CopyLog::default();
+        {
+            let b = log.batch(5);
+            b.fed_heap = true;
+            b.fed_bounds = Some((0x000, 0x100));
+        }
+        {
+            let b = log.batch(6);
+            b.fed_heap = true;
+            b.fed_bounds = Some((0x400, 0x500));
+        }
+        // Coarse mode: whole fed_heap collides on fence 6.
+        assert_eq!(log.needed_with(4, 6, &t, false), (6, CopyReason::Overlap));
+        // Narrow mode: disjoint fed_bounds skip wait completely.
+        assert_eq!(log.needed_with(4, 6, &t, true), (4, CopyReason::Disjoint));
+
+        // Overlapping fed_bounds wait only for the overlapping batch (fence 6), not later disjoint ones.
+        {
+            let b = log.batch(7);
+            b.fed_heap = true;
+            b.fed_bounds = Some((0x280, 0x380));
+        }
+        {
+            let b = log.batch(8);
+            b.fed_heap = true;
+            b.fed_bounds = Some((0x600, 0x700));
+        }
+        assert_eq!(log.needed_with(4, 8, &t, true), (7, CopyReason::Overlap));
+
+        // Unknown fed bounds or fed_overflow fall back conservatively.
+        t.unknown_fed = true;
+        assert_eq!(log.needed_with(4, 8, &t, true), (8, CopyReason::Overlap));
+        t.unknown_fed = false;
+        log.batch(8).fed_overflow = true;
+        assert_eq!(log.needed_with(4, 8, &t, true), (8, CopyReason::Overlap));
+
+        // Older overflow does not force waiting for newer proven-disjoint batches.
+        let mut overflow_log = CopyLog::default();
+        overflow_log.batch(10).overflow = true;
+        overflow_log.batch(11).objects.push(0x99);
+        overflow_log.batch(12).objects.push(0x88);
+        let disjoint = Touch { binding_only: true, ..Touch::default() };
+        assert_eq!(overflow_log.needed_with(9, 12, &disjoint, false), (12, CopyReason::HistoryMiss));
+        assert_eq!(overflow_log.needed_with(9, 12, &disjoint, true), (10, CopyReason::HistoryMiss));
+
+        // Newer overlap short-circuits ahead of an older overflow (waiting for 11 covers 10).
+        let mut hit_11 = Touch { binding_only: true, ..Touch::default() };
+        hit_11.buffers.insert(0x99);
+        assert_eq!(overflow_log.needed_with(9, 12, &hit_11, false), (12, CopyReason::HistoryMiss));
+        assert_eq!(overflow_log.needed_with(9, 12, &hit_11, true), (11, CopyReason::Overlap));
+
+        // Evicted history waits only for front.fence - 1 when all retained batches are disjoint.
+        let mut evicted = CopyLog::default();
+        for fence in 1..=80 {
+            evicted.batch(fence).objects.push(0x77);
+        }
+        // Retained window is 17..=80; newest evicted batch is 16.
+        assert_eq!(evicted.needed_with(4, 80, &disjoint, false), (80, CopyReason::HistoryMiss));
+        assert_eq!(evicted.needed_with(4, 80, &disjoint, true), (16, CopyReason::HistoryMiss));
+    }
+
     #[test]
     fn meet_rt_narrows_disjoint_resources_and_keeps_unknown_conservative() {
         let mut gfx_read = Touch { rt_read: true, ..Touch::default() };
@@ -40448,29 +40742,32 @@ mod lazy_touch_and_submit_tests {
         let cmp_unknown = Touch { rt_write: true, rt_write_unknown: true, ..Touch::default() };
 
         // Coarse mode (LARP_NARROW_RT_ORDER=0): disjoint RT still serializes.
-        assert!(meet_with_flags(&gfx_read, &cmp_disjoint, false, false).order);
-        assert_eq!(meet_with_flags(&gfx_read, &cmp_disjoint, false, false).reason, SharedReason::Rt);
+        assert!(meet_with_flags(&gfx_read, &cmp_disjoint, false, false, false).order);
+        assert_eq!(meet_with_flags(&gfx_read, &cmp_disjoint, false, false, false).reason, SharedReason::Rt);
+
+        // The narrower card compares leave ray tracing as it is.
+        assert!(meet_with_flags(&gfx_read, &cmp_disjoint, false, true, false).order);
 
         // Narrow mode (LARP_NARROW_RT_ORDER on): disjoint RT does NOT serialize.
-        assert!(!meet_with_flags(&gfx_read, &cmp_disjoint, false, true).order);
-        assert!(!meet_with_flags(&cmp_disjoint, &gfx_read, false, true).order);
+        assert!(!meet_with_flags(&gfx_read, &cmp_disjoint, false, false, true).order);
+        assert!(!meet_with_flags(&cmp_disjoint, &gfx_read, false, false, true).order);
 
         // Overlapping RT resources MUST serialize in narrow mode.
-        let overlap = meet_with_flags(&gfx_read, &cmp_overlap, false, true);
+        let overlap = meet_with_flags(&gfx_read, &cmp_overlap, false, false, true);
         assert!(overlap.order);
         assert_eq!(overlap.reason, SharedReason::Rt);
-        let overlap_rev = meet_with_flags(&cmp_overlap, &gfx_read, false, true);
+        let overlap_rev = meet_with_flags(&cmp_overlap, &gfx_read, false, false, true);
         assert!(overlap_rev.order);
         assert_eq!(overlap_rev.reason, SharedReason::Rt);
 
         // Unknown RT identity on either side falls back conservatively.
-        assert!(meet_with_flags(&gfx_unknown, &cmp_disjoint, false, true).order);
-        assert!(meet_with_flags(&gfx_read, &cmp_unknown, false, true).order);
-        assert!(meet_with_flags(&cmp_disjoint, &cmp_unknown, false, true).order);
+        assert!(meet_with_flags(&gfx_unknown, &cmp_disjoint, false, false, true).order);
+        assert!(meet_with_flags(&gfx_read, &cmp_unknown, false, false, true).order);
+        assert!(meet_with_flags(&cmp_disjoint, &cmp_unknown, false, false, true).order);
 
         // Two disjoint RT writes do not serialize; overlapping RT writes do.
-        assert!(!meet_with_flags(&cmp_disjoint, &cmp_overlap, false, true).order);
-        assert!(meet_with_flags(&cmp_overlap, &cmp_overlap, false, true).order);
+        assert!(!meet_with_flags(&cmp_disjoint, &cmp_overlap, false, false, true).order);
+        assert!(meet_with_flags(&cmp_overlap, &cmp_overlap, false, false, true).order);
     }
 
     #[test]
@@ -41393,6 +41690,7 @@ pub(crate) mod pix_test_support {
         vtbl: *const [*const (); VTBL_SLOTS],
         refs: AtomicU32,
         ops: Arc<Mutex<Vec<MockListPixOp>>>,
+        buffer_barriers: Arc<Mutex<Vec<(usize, crate::barriers::Global)>>>,
         failures: Arc<Mutex<Vec<String>>>,
         clear_states: Arc<AtomicU32>,
         shading_rates: Arc<AtomicU32>,
@@ -41400,6 +41698,7 @@ pub(crate) mod pix_test_support {
 
     pub(crate) struct MockListLog {
         pub(crate) ops: Arc<Mutex<Vec<MockListPixOp>>>,
+        pub(crate) buffer_barriers: Arc<Mutex<Vec<(usize, crate::barriers::Global)>>>,
         pub(crate) failures: Arc<Mutex<Vec<String>>>,
         pub(crate) clear_states: Arc<AtomicU32>,
         pub(crate) shading_rates: Arc<AtomicU32>,
@@ -41564,6 +41863,7 @@ pub(crate) mod pix_test_support {
                     )
                 };
                 let mut ops = obj.ops.lock().unwrap_or_else(|e| e.into_inner());
+                let mut recorded = obj.buffer_barriers.lock().unwrap_or_else(|e| e.into_inner());
                 for b in buffers {
                     let ptr = b.pResource.as_ref().map_or(0, |r| r.as_raw() as usize);
                     let g = crate::barriers::Global {
@@ -41571,6 +41871,7 @@ pub(crate) mod pix_test_support {
                         access: [b.AccessBefore.0 as u32, b.AccessAfter.0 as u32],
                     };
                     ops.push(MockListPixOp::BufferBarrier(ptr, g));
+                    recorded.push((ptr, g));
                 }
             } else {
                 obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Barrier(group.NumBarriers));
@@ -42067,6 +42368,7 @@ pub(crate) mod pix_test_support {
     /// list PIX marker/depth/close unit tests never create a hardware D3D12 device.
     pub(crate) fn mock_host_list() -> (HostList, MockListLog) {
         let ops = Arc::new(Mutex::new(Vec::new()));
+        let buffer_barriers = Arc::new(Mutex::new(Vec::new()));
         let failures = Arc::new(Mutex::new(Vec::new()));
         let clear_states = Arc::new(AtomicU32::new(0));
         let shading_rates = Arc::new(AtomicU32::new(0));
@@ -42074,6 +42376,7 @@ pub(crate) mod pix_test_support {
             vtbl: &raw const MOCK_VTBL.0,
             refs: AtomicU32::new(2),
             ops: Arc::clone(&ops),
+            buffer_barriers: Arc::clone(&buffer_barriers),
             failures: Arc::clone(&failures),
             clear_states: Arc::clone(&clear_states),
             shading_rates: Arc::clone(&shading_rates),
@@ -42144,7 +42447,7 @@ pub(crate) mod pix_test_support {
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
         };
-        (host_list, MockListLog { ops, failures, clear_states, shading_rates })
+        (host_list, MockListLog { ops, buffer_barriers, failures, clear_states, shading_rates })
     }
 
     #[test]
@@ -44571,4 +44874,330 @@ fn recycled_host_retires_card_ranges_with_off_lock_owners() {
     drop(independent);
     drop(shadow);
     crate::shadow::unregister(base, base as u64);
+}
+
+#[cfg(test)]
+mod card_constants_lazy_tests {
+    use super::pix_test_support::{MockListPixOp, mock_host_list, mock_resource};
+    use crate::barriers::{
+        ACCESS_CONSTANT_BUFFER, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE,
+        ACCESS_UNORDERED_ACCESS, DIRTY_COMPUTE_SHADING, Global, Pending, SYNC_ALL_SHADING,
+        SYNC_COMPUTE_SHADING, SYNC_COPY,
+    };
+    use windows::core::Interface;
+
+    fn seed_card_constants_slab(list: &super::HostList) -> usize {
+        let slab = mock_resource();
+        let raw = slab.as_raw() as usize;
+        *list.bind_buffers.card_constants.lock().unwrap() = Some((slab, 0, false));
+        raw
+    }
+
+    #[test]
+    fn card_constants_lazy_zero_legacy_barriers_and_coalesces_multi_cbv() {
+        static STORAGE: [u8; 4096] = [0u8; 4096];
+        let key = STORAGE.as_ptr() as usize;
+        let start = key as u64;
+        crate::shadow::register(key, start, STORAGE.len() as u64);
+        crate::shadow::install_test_mirror(start, key);
+        let shadow = crate::shadow::existing_exclusive(start, start + STORAGE.len() as u64).unwrap();
+
+        // Lazy path (LARP_LAZY_BARRIERS=1): zero legacy ResourceBarrier, zero pre-copy sync when clean,
+        // and 2 CBV copies before one draw coalesce into 1 Enhanced D3D12_BUFFER_BARRIER on flush.
+        let (mut list, log) = mock_host_list();
+        list.pending_barriers = Pending::with_lazy(true);
+        let slab_raw = seed_card_constants_slab(&list);
+        crate::barriers::sync_wait(&list);
+        log.ops.lock().unwrap().clear();
+        log.buffer_barriers.lock().unwrap().clear();
+        let (_, at1) = list.card_constants_at(&shadow, start, 256).expect("first CBV copy");
+        let (_, at2) = list.card_constants_at(&shadow, start + 256, 256).expect("second CBV copy");
+        assert_eq!(at1, 0);
+        assert_eq!(at2, 256);
+        assert!(
+            log.ops.lock().unwrap().iter().all(|op| matches!(op, MockListPixOp::CopyBufferRegion(..))),
+            "clean lazy card_constants copies must emit zero immediate barriers (legacy or enhanced): {:?}",
+            log.ops.lock().unwrap()
+        );
+
+        crate::barriers::flush_lazy(&list);
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        assert!(
+            !ops.iter().any(|op| matches!(op, MockListPixOp::UavBarrier(_) | MockListPixOp::Transition(..))),
+            "lazy card_constants must never emit legacy ResourceBarrier: {ops:?}"
+        );
+        let expected_post = Global {
+            sync: [SYNC_COPY, SYNC_ALL_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        };
+        let barrier_ops: Vec<_> = ops
+            .iter()
+            .filter(|op| !matches!(op, MockListPixOp::CopyBufferRegion(..)))
+            .cloned()
+            .collect();
+        assert_eq!(
+            barrier_ops,
+            [MockListPixOp::BufferBarrier(slab_raw, expected_post)],
+            "2 CBV copies must coalesce into 1 BufferBarrier"
+        );
+        assert_eq!(*log.buffer_barriers.lock().unwrap(), [(slab_raw, expected_post)]);
+
+        // Eager control (LARP_LAZY_BARRIERS=0): unchanged legacy ResourceBarrier path.
+        let (mut eager, eager_log) = mock_host_list();
+        eager.pending_barriers = Pending::with_lazy(false);
+        let _ = seed_card_constants_slab(&eager);
+        assert!(eager.card_constants_at(&shadow, start, 256).is_some());
+        assert!(eager.card_constants_at(&shadow, start + 256, 256).is_some());
+        eager_log.assert_no_failures();
+        let eager_ops = eager_log.ops.lock().unwrap();
+        let legacy_count = eager_ops
+            .iter()
+            .filter(|op| matches!(op, MockListPixOp::UavBarrier(_) | MockListPixOp::Transition(..)))
+            .count();
+        assert_eq!(legacy_count, 5, "eager path must keep 2 + 3 legacy ResourceBarriers: {eager_ops:?}");
+        assert!(
+            !eager_ops.iter().any(|op| matches!(op, MockListPixOp::Barrier(_) | MockListPixOp::Global(_))),
+            "eager path must not emit Enhanced Barriers: {eager_ops:?}"
+        );
+
+        drop(shadow);
+        crate::shadow::unregister(key, start);
+    }
+
+    #[test]
+    fn card_constants_lazy_emits_enhanced_uav_sync_after_uav_write_never_legacy_null_uav() {
+        static STORAGE: [u8; 4096] = [0u8; 4096];
+        let key = STORAGE.as_ptr() as usize;
+        let start = key as u64;
+        crate::shadow::register(key, start, STORAGE.len() as u64);
+        crate::shadow::install_test_mirror(start, key);
+        let shadow = crate::shadow::existing_exclusive(start, start + STORAGE.len() as u64).unwrap();
+        let shadow_raw = shadow.buffer.as_raw() as usize;
+
+        // 1. Exclusive shadow after a compute UAV write: emits Enhanced UAV -> COPY barrier (never legacy NULL UAV).
+        let (mut list, log) = mock_host_list();
+        list.pending_barriers = Pending::with_lazy(true);
+        let slab_raw = seed_card_constants_slab(&list);
+        crate::barriers::sync_wait(&list);
+        log.ops.lock().unwrap().clear();
+        log.buffer_barriers.lock().unwrap().clear();
+
+        crate::barriers::mark_dirty(&list, DIRTY_COMPUTE_SHADING);
+        assert!(list.card_constants_at(&shadow, start, 256).is_some());
+
+        let expected_uav_to_copy = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        {
+            let ops = log.ops.lock().unwrap();
+            assert!(
+                !ops.iter().any(|op| matches!(op, MockListPixOp::UavBarrier(_) | MockListPixOp::Transition(..))),
+                "must never emit legacy ResourceBarrier or NULL UAV barrier: {ops:?}"
+            );
+            let barrier_ops: Vec<_> = ops
+                .iter()
+                .filter(|op| !matches!(op, MockListPixOp::CopyBufferRegion(..)))
+                .cloned()
+                .collect();
+            if crate::barriers::narrow_shadow_uav(&shadow, start, start + 256) {
+                assert_eq!(barrier_ops, [MockListPixOp::BufferBarrier(shadow_raw, expected_uav_to_copy)]);
+                assert_eq!(*log.buffer_barriers.lock().unwrap(), [(shadow_raw, expected_uav_to_copy)]);
+            } else {
+                assert_eq!(barrier_ops, [MockListPixOp::Global(expected_uav_to_copy)]);
+            }
+        }
+        crate::barriers::flush_lazy(&list);
+        log.assert_no_failures();
+        assert_eq!(
+            log.buffer_barriers.lock().unwrap().last().copied(),
+            Some((
+                slab_raw,
+                Global {
+                    sync: [SYNC_COPY, SYNC_ALL_SHADING],
+                    access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+                }
+            ))
+        );
+
+        // 2. Non-exclusive shadow (narrow_shadow_uav == false): emits Enhanced GLOBAL barrier (not legacy NULL UAV),
+        //    and drains uav_copy_dirty so an immediate second copy elides the pre-copy sync.
+        crate::shadow::register(key + 128, start + 128, 256);
+        assert!(!crate::barriers::narrow_shadow_uav(&shadow, start, start + 256));
+        let (mut list2, log2) = mock_host_list();
+        list2.pending_barriers = Pending::with_lazy(true);
+        let _ = seed_card_constants_slab(&list2);
+        crate::barriers::sync_wait(&list2);
+        log2.ops.lock().unwrap().clear();
+        log2.buffer_barriers.lock().unwrap().clear();
+
+        crate::barriers::mark_dirty(&list2, DIRTY_COMPUTE_SHADING);
+        assert!(list2.card_constants_at(&shadow, start, 256).is_some());
+        assert!(list2.card_constants_at(&shadow, start + 256, 256).is_some());
+        assert_eq!(
+            log2
+                .ops
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|op| !matches!(op, MockListPixOp::CopyBufferRegion(..)))
+                .cloned()
+                .collect::<Vec<_>>(),
+            [MockListPixOp::Global(expected_uav_to_copy)],
+            "global UAV->COPY barrier must be emitted once and elided on second copy"
+        );
+        crate::barriers::flush_lazy(&list2);
+        log2.assert_no_failures();
+        let expected_post2 = Global {
+            sync: [SYNC_COPY, SYNC_ALL_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        };
+        let slab_raw2 = log2.buffer_barriers.lock().unwrap().last().copied().unwrap().0;
+        assert_eq!(
+            log2
+                .ops
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|op| !matches!(op, MockListPixOp::CopyBufferRegion(..)))
+                .cloned()
+                .collect::<Vec<_>>(),
+            [MockListPixOp::Global(expected_uav_to_copy), MockListPixOp::BufferBarrier(slab_raw2, expected_post2)],
+            "2 copies coalesce into 1 post-copy Enhanced Buffer barrier"
+        );
+
+        crate::shadow::unregister(key + 128, start + 128);
+        drop(shadow);
+        crate::shadow::unregister(key, start);
+    }
+
+    #[test]
+    fn card_constants_lazy_compute_list_uses_compute_shading_scope() {
+        static STORAGE: [u8; 4096] = [0u8; 4096];
+        let key = STORAGE.as_ptr() as usize;
+        let start = key as u64;
+        crate::shadow::register(key, start, STORAGE.len() as u64);
+        crate::shadow::install_test_mirror(start, key);
+        let shadow = crate::shadow::existing_exclusive(start, start + STORAGE.len() as u64).unwrap();
+
+        let (mut list, log) = mock_host_list();
+        list.compute_list = true;
+        list.is_direct = false;
+        list.pending_barriers = Pending::with_lazy(true);
+        let slab_raw = seed_card_constants_slab(&list);
+        crate::barriers::sync_wait(&list);
+        log.ops.lock().unwrap().clear();
+        log.buffer_barriers.lock().unwrap().clear();
+
+        crate::barriers::mark_dirty(&list, DIRTY_COMPUTE_SHADING);
+        assert!(list.card_constants_at(&shadow, start, 256).is_some());
+        crate::barriers::flush_lazy(&list);
+        log.assert_no_failures();
+
+        let expected_post = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        };
+        assert_eq!(log.buffer_barriers.lock().unwrap().last().copied(), Some((slab_raw, expected_post)));
+        // Every emitted barrier on the compute list must use SYNC_COMPUTE_SHADING, never SYNC_ALL_SHADING.
+        for &(_, g) in log.buffer_barriers.lock().unwrap().iter() {
+            assert_eq!(g.sync[0] & SYNC_ALL_SHADING, 0, "compute list must not use SYNC_ALL_SHADING: {g:?}");
+            assert_eq!(g.sync[1] & SYNC_ALL_SHADING, 0, "compute list must not use SYNC_ALL_SHADING: {g:?}");
+        }
+        for op in log.ops.lock().unwrap().iter() {
+            if let MockListPixOp::Global(g) = op {
+                assert_eq!(g.sync[0] & SYNC_ALL_SHADING, 0, "compute list must not use SYNC_ALL_SHADING: {g:?}");
+                assert_eq!(g.sync[1] & SYNC_ALL_SHADING, 0, "compute list must not use SYNC_ALL_SHADING: {g:?}");
+            }
+        }
+
+        drop(shadow);
+        crate::shadow::unregister(key, start);
+    }
+
+    #[test]
+    fn card_constants_lazy_flushes_pending_title_barriers_before_copy() {
+        static STORAGE: [u8; 4096] = [0u8; 4096];
+        let key = STORAGE.as_ptr() as usize;
+        let start = key as u64;
+        crate::shadow::register(key, start, STORAGE.len() as u64);
+        crate::shadow::install_test_mirror(start, key);
+        let shadow = crate::shadow::existing_exclusive(start, start + STORAGE.len() as u64).unwrap();
+
+        let (mut list, log) = mock_host_list();
+        list.pending_barriers = Pending::with_lazy(true);
+        let _ = seed_card_constants_slab(&list);
+        crate::barriers::sync_wait(&list);
+        log.ops.lock().unwrap().clear();
+        log.buffer_barriers.lock().unwrap().clear();
+
+        // Queue a deferred title barrier with dirty producer stage (e.g. a prior UAV global).
+        crate::barriers::mark_dirty(&list, DIRTY_COMPUTE_SHADING);
+        assert!(crate::barriers::enqueue_uav_global(&list));
+        assert!(list.card_constants_at(&shadow, start, 256).is_some());
+
+        // The pending title global must be emitted BEFORE CopyBufferRegion.
+        let ops = log.ops.lock().unwrap();
+        let copy_pos = ops
+            .iter()
+            .position(|op| matches!(op, MockListPixOp::CopyBufferRegion(..)))
+            .expect("expected CopyBufferRegion");
+        let global_pos = ops
+            .iter()
+            .position(|op| matches!(op, MockListPixOp::Global(_)))
+            .expect("expected pending title global barrier to flush before copy");
+        assert!(
+            global_pos < copy_pos,
+            "deferred title barrier must flush before card_constants copy: {ops:?}"
+        );
+        drop(ops);
+
+        drop(shadow);
+        crate::shadow::unregister(key, start);
+    }
+
+    #[test]
+    fn card_constants_lazy_transitions_slab_back_to_copy_dest_after_flush() {
+        static STORAGE: [u8; 4096] = [0u8; 4096];
+        let key = STORAGE.as_ptr() as usize;
+        let start = key as u64;
+        crate::shadow::register(key, start, STORAGE.len() as u64);
+        crate::shadow::install_test_mirror(start, key);
+        let shadow = crate::shadow::existing_exclusive(start, start + STORAGE.len() as u64).unwrap();
+
+        let (mut list, log) = mock_host_list();
+        list.pending_barriers = Pending::with_lazy(true);
+        let slab_raw = seed_card_constants_slab(&list);
+        crate::barriers::sync_wait(&list);
+        log.ops.lock().unwrap().clear();
+        log.buffer_barriers.lock().unwrap().clear();
+
+        // First copy + flush simulates Draw 1 reading the slab.
+        assert!(list.card_constants_at(&shadow, start, 256).is_some());
+        crate::barriers::flush_lazy(&list);
+        log.ops.lock().unwrap().clear();
+        log.buffer_barriers.lock().unwrap().clear();
+
+        // Second copy after flush must emit SHADING -> COPY_DEST on the slab before CopyBufferRegion.
+        assert!(list.card_constants_at(&shadow, start + 256, 256).is_some());
+        let expected_to_copy = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_COPY],
+            access: [ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST],
+        };
+        let ops = log.ops.lock().unwrap();
+        let pre_pos = ops
+            .iter()
+            .position(|op| matches!(op, MockListPixOp::BufferBarrier(r, g) if *r == slab_raw && *g == expected_to_copy))
+            .expect("expected SHADING -> COPY_DEST buffer barrier on slab after prior flush");
+        let copy_pos = ops
+            .iter()
+            .position(|op| matches!(op, MockListPixOp::CopyBufferRegion(..)))
+            .expect("expected CopyBufferRegion");
+        assert!(pre_pos < copy_pos, "pre-copy slab barrier must precede CopyBufferRegion: {ops:?}");
+        drop(ops);
+
+        drop(shadow);
+        crate::shadow::unregister(key, start);
+    }
 }

@@ -234,6 +234,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Only which submissions of the two host queues wait for each other.
     "LARP_NARROW_RT_ORDER",
     "LARP_DSTORAGE_CACHE_ZLIB",
+    "LARP_LAZY_BARRIERS",
     "LARP_PRELOAD",
     "LARP_AB",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -2332,6 +2333,8 @@ mod tests {
             assert!(!affects_blobs(OsStr::new(knob)));
             assert!(affects_blobs(OsStr::new(&format!("{knob}_EXTRA"))));
         }
+        assert!(RUNTIME_ONLY.contains(&"LARP_LAZY_BARRIERS"));
+        assert!(!affects_blobs(OsStr::new("LARP_LAZY_BARRIERS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_NARROW_FED_BARRIERS"));
         assert!(!affects_blobs(OsStr::new("LARP_NARROW_FED_BARRIERS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_COALESCE_COPY_SUBMIT"));

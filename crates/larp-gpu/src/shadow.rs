@@ -904,7 +904,7 @@ pub(crate) struct CardSpan {
 
 /// [`CardSpan`] for offsets `[from, to)` (`from < to`) of a copy of title
 /// memory from `start` on.
-fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
+pub(crate) fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
     let pieces = pieces_of(start, from, to);
     CardSpan {
         from: from as u32,
@@ -921,6 +921,36 @@ fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
 fn card_piece_of(start: usize, len: usize, span: &CardSpan, i: u32) -> (usize, usize) {
     let (lo, hi) = piece_at(start, len, (span.first + i) as usize);
     (lo.max(span.from as usize), hi.min(span.to as usize))
+}
+
+/// The offsets the card's compare of `span` reads, for a copy of `len` bytes
+/// of title memory from `start` on: every piece of the span whole, not only
+/// the declared `[from, to)`, and each widened to the compare's 16-byte
+/// loads (`crate::host` `CARD_COMPARE_WIDE`; the fetch behind it copies the
+/// same bytes). The hash it keeps for a piece is of all of these.
+pub(crate) fn card_read_of(start: usize, len: usize, span: &CardSpan) -> (usize, usize) {
+    let lo = piece_at(start, len, span.first as usize).0;
+    let hi = piece_at(start, len, (span.first + span.pieces.max(1) - 1) as usize).1;
+    (lo & !15, (hi + 15) & !15)
+}
+
+#[test]
+fn the_cards_compare_reads_its_pieces_whole() {
+    // A copy that starts 0x300 into a piece; offsets [0x100, 0x200) declared.
+    let (start, len) = (0x4001_0300, 0x3_0000);
+    let span = card_span_of(start, 0x100, 0x200);
+    assert_eq!((span.first, span.pieces, span.skew), (0, 1, 0x300));
+    assert_eq!(card_piece_of(start, len, &span, 0), (0x100, 0x200));
+    assert_eq!(card_read_of(start, len, &span), (0, 0xfd00));
+    // Three pieces, the last one cut by the copy's end.
+    let span = card_span_of(start, 0x1_0000, len);
+    assert_eq!((span.first, span.pieces), (1, 3));
+    assert_eq!(card_read_of(start, len, &span), (0xfd00, len));
+    // Where a piece does not start at a multiple of 16, the loads reach into its neighbours.
+    let start = 0x4001_0304;
+    let span = card_span_of(start, 0x1_0000, 0x1_0100);
+    assert_eq!((span.first, span.pieces), (1, 1));
+    assert_eq!(card_read_of(start, len, &span), (0xfcf0, 0x1_fd00));
 }
 
 /// The submission being prepared (its number among those started): what

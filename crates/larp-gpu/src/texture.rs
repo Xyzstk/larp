@@ -399,6 +399,7 @@ fn record_alias_copy(list: &HostList, through: &Through, from: &ID3D12Resource, 
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
+    crate::barriers::mark_dirty(list, crate::barriers::DIRTY_COPY);
 }
 
 #[cfg(test)]

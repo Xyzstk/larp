@@ -502,6 +502,7 @@ impl ComputeCopyEngine {
             list.list.Dispatch(words.div_ceil(64), 1, 1);
         }
         list.internal_pass_bound();
+        crate::barriers::mark_dirty(list, crate::barriers::DIRTY_ALL);
         barriers::compute_edge(list, src, dst, true);
         true
     }

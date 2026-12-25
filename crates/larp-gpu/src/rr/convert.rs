@@ -1968,6 +1968,7 @@ pub(super) fn water(
         list.list.SetComputeRootDescriptorTable(1, table);
         crate::barriers::record_global(list, Some(&global[0]), &before);
         list.list.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
+        crate::barriers::mark_dirty(list, crate::barriers::DIRTY_ALL);
         crate::barriers::record_global(list, Some(&global[1]), &after);
     }
     list.hold(Box::new(slot));

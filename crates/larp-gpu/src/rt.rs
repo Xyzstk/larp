@@ -3190,6 +3190,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         );
         // SAFETY: both structures and their backing are retained on the open list.
         unsafe { l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how) };
+        crate::barriers::mark_dirty(l, crate::barriers::DIRTY_ALL);
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
             copies.copy.bind(l);
@@ -5880,6 +5881,7 @@ fn record_jobs(
                 );
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
+        crate::barriers::mark_dirty(l, crate::barriers::DIRTY_ALL);
         let post_targets = collect_build_uav_targets(
             scoped_rt,
             &dest_resources,

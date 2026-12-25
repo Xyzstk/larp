@@ -610,6 +610,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
     if q.used == 0 && q.open.is_empty() {
         return;
     }
+    crate::barriers::flush_lazy(list);
     q.end_segment(list);
     list.queries().open.store(false, Ordering::Relaxed);
     drain_open(&mut q.open, |o| {

@@ -7966,6 +7966,12 @@ impl State {
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        let consumer = if compute {
+            crate::barriers::CONSUMER_COMPUTE_SYNC
+        } else {
+            crate::barriers::CONSUMER_GRAPHICS_SYNC
+        };
+        crate::barriers::flush_lazy_for(list, consumer);
         if let Some(before) = fast_bind_before {
             // Kept under the counts read before the bind's reads, and only
             // if none moved meanwhile (this bind's own first use of a
@@ -8928,6 +8934,7 @@ impl State {
             // (As an indirect one where `LARP_DISPATCH_OVERLAP` asks, on an Intel card.)
             _ => crate::overlap::dispatch(list, &mut self.cursor, [x, y, z]),
         }
+        crate::barriers::mark_dirty(list, crate::barriers::DIRTY_COMPUTE_SHADING);
         order_compute_output(self, list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -9750,6 +9757,7 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            crate::barriers::mark_dirty(list, crate::barriers::DIRTY_DRAW);
             if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
                 list.leave_mesh();
             }
@@ -11527,6 +11535,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            crate::barriers::mark_dirty(list, crate::barriers::DIRTY_DRAW);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -11814,6 +11823,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            crate::barriers::mark_dirty(list, crate::barriers::DIRTY_DRAW);
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -11995,6 +12005,7 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if let Some((_, plan, _)) = &parts {
+                crate::barriers::flush_lazy(list);
                 list.leave_mesh();
                 crate::indirect::bound_split(list, (&args.buffer, offset), *plan)
             } else {
@@ -12081,6 +12092,7 @@ impl State {
         if kind == DISPATCH && parts.is_none() {
             crate::barriers::compute_run(list, max);
         }
+        crate::barriers::flush_lazy(list);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -12099,6 +12111,7 @@ impl State {
                 )
             }
         };
+        crate::barriers::mark_dirty(list, indirect_dirty_stages(kind));
         if kind == MESH && (crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct()) {
             list.leave_mesh();
         }
@@ -12171,6 +12184,18 @@ impl State {
     }
 }
 
+/// Producer stages dirtied by an `ExecuteIndirect` command signature `kind`
+/// (`0 = DRAW`, `1 = DRAW_INDEXED`, `2 = DISPATCH`, `10 = DISPATCH_MESH`),
+/// the fetch of its arguments among them: a barrier may wait for that alone.
+pub(crate) fn indirect_dirty_stages(kind: u32) -> u32 {
+    crate::barriers::DIRTY_EXECUTE_INDIRECT
+        | match kind {
+            2 => crate::barriers::DIRTY_COMPUTE_SHADING,
+            0 | 1 | 10 => crate::barriers::DIRTY_DRAW,
+            _ => crate::barriers::DIRTY_ALL,
+        }
+}
+
 // Use the very slots bound by root_uav. Heap-indexed, table, image and
 // raw-address stores cannot be proven complete by enumerating root slots.
 fn window_buffers<'a>(
@@ -12203,7 +12228,9 @@ fn window_buffers<'a>(
 
 fn order_compute_output(state: &State, list: &HostList, pipeline: &HostPipeline) {
     if let Some(wait) = pipeline.first_stage_facts.as_ref().and_then(|facts| facts.after_compute) {
-        if list.pending_barriers.compiler && let Some(resources) = window_buffers(state, pipeline) {
+        if (list.pending_barriers.compiler || list.pending_barriers.is_lazy())
+            && let Some(resources) = window_buffers(state, pipeline)
+        {
             crate::barriers::record_buffer_wait(list, wait, &resources);
         } else {
             crate::barriers::wait(list, wait);
