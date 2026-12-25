@@ -948,8 +948,11 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
-                    while std::time::Instant::now() < until {
+                    let began = std::time::Instant::now();
+                    // Half a second, and on a slow machine until enough turns were taken.
+                    while began.elapsed().as_millis() < 500
+                        || (times.load(Ordering::SeqCst) <= 4 && began.elapsed().as_secs() < 60)
+                    {
                         let Ok(lock) = DataLock::acquire(&data) else {
                             continue;
                         };
