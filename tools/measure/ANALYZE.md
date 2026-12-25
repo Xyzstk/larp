@@ -1,5 +1,7 @@
 # analyze.py: a redacted report of one measurement run
 
+For offline resource-limit request and readback metadata, see [resource profiles](RESOURCE_PROFILES.md). That companion does not enforce limits or launch a game.
+
 `analyze.py` reads the files one `Measure-Scene.ps1` run writes (`<tag>.summary.json`,
 `<tag>.presentmon.csv`, `<tag>.log`; the capture scripts, from larpcity/larp#664, are not on `main`) and needs nothing else: Python 3.10+, standard
 library only, no title, GPU or PresentMon.
