@@ -141,3 +141,35 @@ If F10 is unavailable, you can reset the saved settings from File Explorer.
 3. Launch the same profile again. LarpCity uses defaults for the missing settings files. If an old value returns, check `Larp\options.ini` and any `LARP_*` variables set by your launcher. To undo the reset, close LarpCity and restore the original files, replacing any copies created since the reset.
 
 This does not reset key bindings, which are kept in `controls.ini`. The `loaded custom controls.ini` line in `play.log` shows which file is in use. To reset the keys too, move each loaded file to a distinct backup filename or a separate backup subfolder, and record its original path. Do not put multiple copies with the same name into one backup folder: one can overwrite the other and make it unclear which original path to restore. Restart and recheck the log; if a different fallback `controls.ini` is loaded, back up that copy separately as well. LarpCity uses default bindings only when no readable `controls.ini` candidate remains; see the `LARP_CONTROLS_INI` entry in [Environment Variables](environment-variables.md) for the search order.
+
+---
+
+### 18. My PC switches off or restarts while I play. Is that `larp`?
+A program can't cut the power. When the PC goes dark or restarts without a blue screen or a crash message, a protection in the hardware has almost always acted: the power supply is overloaded, or the processor or the graphics card gets too hot. Demanding games show it first, because they load both at the same time.
+
+1. Lower the **Frame-rate cap** in `F10`, and take out any overclock.
+2. Watch the temperatures while you play, and clean fans and filters.
+3. Lower the graphics card's power limit by 10 to 20 percent in its own tool. If the PC then stays on, the power supply is the likely cause: check its wattage against what the card's maker asks for, and use separate cables for the card's power plugs.
+
+---
+
+### 19. I updated and now it runs worse, or crashes. What about my old settings?
+Your own `Larp\user.env` and `Larp\user.ps1` stay when you update, and so do the switches in them. Advice for an older version can hurt in a newer one: many of those switches are on by default now, and a few turn a protection off. Two examples from players' logs: `LARP_ALLOCATOR_PER_LIST=0` on an Arc B-series card, and a streaming budget of 2048 MB on a card with 16 GB.
+
+Rename both files, for example to `user.env.old`, and play without them. If that helps, put back only the lines you still need, one at a time.
+
+---
+
+### 20. I changed `user.example.env`, but nothing happens!
+The game does not read that file, it is only a sample. Copy it to **`user.env`** in the same folder (beside `options.ini`) and change the copy. The same goes for `user.example.ps1` and `user.ps1`.
+
+---
+
+### 21. Does it matter which disk I use?
+Yes. Put the game, the `Larp` folder and its cache on an **SSD**. `larp` reads and writes thousands of small files with compiled shaders and pipelines. On a hard disk that means a long first start, textures that arrive late, and stops of a second or more while you play, however fast the graphics card is.
+
+---
+
+### 22. Which downloads are official, and where do I report a problem?
+- **Downloads:** the releases on [git.larpcity.xyz](https://git.larpcity.xyz/larpcity/larp/releases). Each release has a `SHA256SUMS.txt` to compare your file with. The window title and `play.log` show the version you are running.
+- **Problems:** post in the bug channel of the [Fluxer community](https://fluxer.gg/AIsq2bg7). Say which version and which graphics card you have, what you did just before, and attach the zip that **Collect logs** in the launcher makes. git.larpcity.xyz is a mirror and takes no reports.
