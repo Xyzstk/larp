@@ -1171,7 +1171,12 @@ fn query(address: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BA
 
 /// Whether `address` is memory reserved but never committed.
 fn reserved_uncommitted(address: usize) -> bool {
-    query(address).is_some_and(|info| info.State == windows_sys::Win32::System::Memory::MEM_RESERVE)
+    query(address).is_some_and(|info| only_reserved(&info))
+}
+
+/// Whether what [`query`] answered is memory reserved and not committed.
+fn only_reserved(info: &windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION) -> bool {
+    info.State == windows_sys::Win32::System::Memory::MEM_RESERVE
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -1300,7 +1305,7 @@ mod tests {
     #[test]
     fn reserved_uncommitted_tells_a_reservation_from_committed_and_free_memory() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         // SAFETY: reserves two pages, released below; the second is committed.
         let reserved = unsafe { VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE) } as usize;
@@ -1315,8 +1320,19 @@ mod tests {
         assert!(!reserved_uncommitted(std::ptr::from_ref(&local) as usize), "the stack's committed page");
         assert!(!reserved_uncommitted(usize::MAX - 7), "outside the address space");
         // SAFETY: the reservation made above.
-        unsafe { VirtualFree(reserved as *mut _, 0, MEM_RELEASE) };
-        assert!(!reserved_uncommitted(reserved + 0x10), "released: free now");
+        assert_ne!(unsafe { VirtualFree(reserved as *mut _, 0, MEM_RELEASE) }, 0);
+        // Another test may be given the released address before it is asked
+        // about: then the next one is tried. One answer is both checked to
+        // say free and judged, so nothing can come in between.
+        let free = (0..100).find_map(|_| {
+            // SAFETY: a reservation of this test's own, released at once.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            // SAFETY: the reservation just made.
+            assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+            query(at as usize + 0x10).filter(|info| info.State == MEM_FREE)
+        });
+        assert!(!only_reserved(&free.expect("a released address nobody took")), "released: free now");
     }
 
     #[test]
