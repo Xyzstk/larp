@@ -1012,7 +1012,7 @@ fn backup(
 /// The pid of another process running the same program as this one (or a
 /// `larp.exe`), which may be the game writing its saves.
 #[cfg(windows)]
-fn running_game() -> Option<u32> {
+pub(crate) fn running_game() -> Option<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -1051,7 +1051,7 @@ fn running_game() -> Option<u32> {
 }
 
 #[cfg(not(windows))]
-fn running_game() -> Option<u32> {
+pub(crate) fn running_game() -> Option<u32> {
     None
 }
 

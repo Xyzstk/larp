@@ -49,6 +49,7 @@ macro_rules! eprintln {
 }
 
 mod achievements;
+pub mod benchroute;
 pub mod firstperson;
 pub mod fov;
 mod host;

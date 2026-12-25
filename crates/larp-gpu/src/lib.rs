@@ -138,6 +138,7 @@ mod host;
 pub mod nvapi;
 mod indirect;
 mod mesh_rest;
+pub mod laps;
 pub mod list;
 pub mod lod_governor;
 #[cfg(feature = "diagnostics")]

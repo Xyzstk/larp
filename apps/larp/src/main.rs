@@ -25,6 +25,7 @@ macro_rules! eprintln {
 
 mod advisor;
 mod agility;
+mod benchsave;
 mod census;
 mod check_files;
 mod copyback;

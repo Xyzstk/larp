@@ -76,7 +76,26 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    // The benchmark route changes the player's place, the time and the weather,
+    // and the title saves by itself: it gets a copy of the save, or nothing.
+    let bench = if execute && larp_hle::benchroute::asked() {
+        anyhow::ensure!(
+            larp_hle::benchroute::knows_build(&hash),
+            "LARP_BENCH_ROUTE: the route knows game build 1.0.2.1 only"
+        );
+        let crate::benchsave::Copy { storage, id, lease } =
+            crate::benchsave::prepare(&cfg.data_dir, &format!("{:08X}", title.id))?;
+        // Never closed: threads of the title may write until the process ends.
+        std::mem::forget(lease);
+        println!("bench route    save {id}: a copy, your own save is not opened for writing");
+        Some((storage, id))
+    } else {
+        None
+    };
+    let storage = match &bench {
+        Some((copy, _)) => copy.clone(),
+        None => cfg.data_subdir(&format!("{:08X}/storage", title.id))?,
+    };
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -85,7 +104,14 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     larp_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    let temp = match &bench {
+        Some((copy, _)) => {
+            let temp = copy.with_file_name("temp");
+            std::fs::create_dir_all(&temp).with_context(|| format!("creating {}", temp.display()))?;
+            temp
+        }
+        None => cfg.data_subdir(&format!("{:08X}/temp", title.id))?,
+    };
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
     let console = console_of_run(console, &larp_hle::runtime::title().settings_file());
@@ -278,7 +304,7 @@ pub fn run(
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
     larp_loader::report_crashes();
-    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    larp_loader::log_crashes_to(settings.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -343,6 +369,13 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
+    // The fixed benchmark route (`LARP_BENCH_ROUTE=downtown`, build 1.0.2.1 only), before the title runs.
+    // Without the route the launch ends here: the player would go on in the copy of the save.
+    if let Some((_, id)) = &bench {
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe { larp_hle::benchroute::install(&hash, image.base(), image.info().size_of_image as usize, id.clone()) }
+            .map_err(anyhow::Error::msg)?;
+    }
     // The water disturbers' order against their rotation (LARP_WATER_DISTURBER_ORDER,
     // build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -397,7 +430,9 @@ pub fn run(
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
-    larp_hle::playtime::track(&main, settings.with_file_name("playtime.txt"));
+    // A benchmark is no time the player played, and leaves the player's folder alone.
+    let beside = bench.as_ref().map_or(settings.as_path(), |(copy, _)| copy.as_path());
+    larp_hle::playtime::track(&main, beside.with_file_name("playtime.txt"));
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;

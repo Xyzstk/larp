@@ -623,6 +623,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // there and leave this list.
     "LARP_IEEE_MUL",
     "LARP_IEEE_MUL_KEEP",
+    // The benchmark route (`larp_hle::benchroute`): drives script natives in
+    // a fixed flight over the city and changes no pipeline description or
+    // shader translation, so benchmark runs keep the warm manifest.
+    "LARP_BENCH_ROUTE",
     // Whether other variables get values, and which did: each of those counts by itself.
     "LARP_FAST_DEFAULTS",
     "LARP_FAST_DEFAULTS_GIVEN",
@@ -2159,6 +2163,7 @@ mod tests {
             "LARP_HEAPFEED_BRIDGE_CAP",
             "LARP_HEAPFEED_DETACHED",
             "LARP_ASYNC_UNBLOCK_S0",
+            "LARP_BENCH_ROUTE",
             "LARP_EARLY_FEED_RANGE",
             "LARP_EARLY_PREFIX_SUBMIT",
             "LARP_COALESCE_COPY_SUBMIT",
