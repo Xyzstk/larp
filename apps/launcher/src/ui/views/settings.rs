@@ -28,7 +28,13 @@ const SAVES: &str = SAVES_SECTION;
 const SYNC: &str = SYNC_SECTION;
 const SOURCES: &str = "Release sources";
 const DISCORD: &str = "Discord rich presence";
-const LAUNCHER: &str = "Launcher updates and links";
+const LAUNCHER: &str = "Launcher updates";
+
+/// Rich presence needs an application ID, and LarpCity has none to give. The section is
+/// there only for a player who has set one.
+fn shows_discord(app: &App) -> bool {
+    app.cfg.discord_presence || !app.cfg.discord_client_id.is_empty()
+}
 
 /// The short name of a section on its jump link.
 fn short(section: &'static str) -> &'static str {
@@ -42,7 +48,7 @@ fn short(section: &'static str) -> &'static str {
         SYNC => "Save sync",
         SOURCES => "Sources",
         DISCORD => "Discord",
-        LAUNCHER => "Updates & links",
+        LAUNCHER => "Launcher updates",
         other => other,
     }
 }
@@ -233,7 +239,9 @@ pub fn links(ui: &mut Ui, app: &mut App, p: &Palette) {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 let mut sections = vec![LOOK, GAME];
                 sections.extend(settings_schema::groups().iter().copied());
-                sections.extend([SAVES, SYNC, SOURCES, DISCORD, LAUNCHER]);
+                sections.extend([SAVES, SYNC, SOURCES]);
+                sections.extend(shows_discord(app).then_some(DISCORD));
+                sections.extend(app.own_update_address.then_some(LAUNCHER));
                 let current = app.section_in_view.unwrap_or(LOOK);
                 for name in sections {
                     if w::nav_tab(ui, p, current == name, "", short(name), short(name))
@@ -682,17 +690,40 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         app.save_cfg();
     }
 
+    if shows_discord(app) {
+        discord(ui, app, p);
+    }
+    if app.own_update_address {
+        section(ui, app, p, LAUNCHER);
+        if text_row(
+            ui,
+            p,
+            "Update check address",
+            "The launcher only tells you when a newer version exists; it never downloads or replaces itself. Empty: nothing is checked.",
+            "https://… (empty: off)",
+            &mut app.cfg.update_url,
+        ) {
+            app.save_cfg();
+        }
+    }
+    app.jump_to = None;
+    let seen = app.section_seen.take();
+    let now = app.section_pick.or(seen).or(Some(LOOK));
+    if now != app.section_in_view {
+        app.section_in_view = now;
+        ui.ctx().request_repaint();
+    }
+}
+
+fn discord(ui: &mut Ui, app: &mut App, p: &Palette) {
     section(ui, app, p, DISCORD);
-    if switch_row(
+    let mut save = switch_row(
         ui,
         p,
         "Show that I am playing in Discord",
         "Off unless you turn it on.",
         &mut app.cfg.discord_presence,
-    ) {
-        app.save_cfg();
-    }
-    let mut save = false;
+    );
     ui.add_enabled_ui(app.cfg.discord_presence, |ui| {
         save |= text_row(
             ui,
@@ -710,33 +741,8 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             &mut app.cfg.discord_show_title,
         );
     });
-
-    section(ui, app, p, LAUNCHER);
-    save |= text_row(
-        ui,
-        p,
-        "Update check address",
-        "The launcher only tells you when a newer version exists; it never downloads or replaces itself. Empty: nothing is checked.",
-        "https://… (empty: off)",
-        &mut app.cfg.update_url,
-    );
-    save |= text_row(
-        ui,
-        p,
-        "Fluxer invite link",
-        "Empty: the Join Fluxer button is hidden.",
-        "https://…",
-        &mut app.cfg.fluxer_invite,
-    );
     if save {
         app.save_cfg();
-    }
-    app.jump_to = None;
-    let seen = app.section_seen.take();
-    let now = app.section_pick.or(seen).or(Some(LOOK));
-    if now != app.section_in_view {
-        app.section_in_view = now;
-        ui.ctx().request_repaint();
     }
 }
 

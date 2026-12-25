@@ -187,6 +187,59 @@ pub fn offered<'a>(
         .collect()
 }
 
+/// The order of LARP's version names: the numbers, then the release candidate (a
+/// finished version is above all of its candidates). `v1.4-rc.3`, `v1.4-amd-rc.3` and
+/// `v1.3.1-linux` are such names; any other gives `None`, so a build of someone's own
+/// is never called old.
+fn rank(tag: &str) -> Option<([u64; 3], u64)> {
+    let mut parts = tag.trim().strip_prefix('v')?.split('-');
+    let mut numbers = [0; 3];
+    for (i, n) in parts.next()?.split('.').enumerate() {
+        *numbers.get_mut(i)? = n.parse().ok()?;
+    }
+    let mut candidate = u64::MAX;
+    for part in parts {
+        match part.strip_prefix("rc.") {
+            Some(n) => candidate = n.parse().ok()?,
+            None if matches!(part, "windows" | "amd" | "arc" | "linux") => {}
+            None => return None,
+        }
+    }
+    Some((numbers, candidate))
+}
+
+/// The build a `BUILD.txt` line names: `LarpCity v1.4-rc.3 - Windows Intel Arc (FULL)`.
+pub fn flavor_of(build_line: &str) -> Option<Flavor> {
+    let (_, what) = build_line.split_once(" - ")?;
+    [
+        ("Windows NVIDIA", Flavor::Nvidia),
+        ("Windows AMD", Flavor::Amd),
+        ("Windows Intel Arc", Flavor::Arc),
+        ("Linux", Flavor::Linux),
+    ]
+    .into_iter()
+    .find_map(|(name, flavor)| what.starts_with(name).then_some(flavor))
+}
+
+/// The newest release that is newer than `installed` and has a build of the same line.
+pub fn newer<'a>(
+    releases: &'a [Release],
+    installed: &str,
+    flavor: Flavor,
+    prereleases: bool,
+) -> Option<&'a Release> {
+    let have = rank(installed)?;
+    offered(releases, &[flavor], prereleases)
+        .into_iter()
+        .filter_map(|r| {
+            rank(&r.tag)
+                .filter(|rank| *rank > have)
+                .map(|rank| (rank, r))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, r)| r)
+}
+
 /// Parses the JSON release list of GitHub or Gitea/Forgejo. Drafts are left out; asset
 /// addresses that are not acceptable to `net` are dropped.
 pub fn parse_releases(json: &str, net: &Net) -> Result<Vec<Release>, String> {
@@ -548,6 +601,67 @@ mod tests {
         assert_eq!(arc.name, "larp-v1.4-arc-rc.2-windows-arc-FULL.zip");
         assert!(r[0].asset(Flavor::Arc, Kind::Update).is_none());
         assert!(r[0].asset(Flavor::Nvidia, Kind::Update).is_some());
+    }
+
+    #[test]
+    fn only_a_newer_version_of_the_same_line_is_told_of() {
+        let r = parsed();
+        let told = |installed, flavor, pre| newer(&r, installed, flavor, pre).map(|r| &r.tag[..]);
+        use Flavor::*;
+        assert_eq!(told("v1.3.1", Nvidia, true), Some("v1.4-rc.2"));
+        assert_eq!(told("v1.4-rc.1", Nvidia, true), Some("v1.4-rc.2"));
+        assert_eq!(
+            told("v1.4-rc.1", Nvidia, false),
+            None,
+            "no pre-releases wanted"
+        );
+        for same_or_newer in ["v1.4-rc.2", "v1.4-rc.10", "v1.4", "v1.10"] {
+            assert_eq!(told(same_or_newer, Nvidia, true), None, "{same_or_newer}");
+        }
+        // The packages for the other cards carry their line in the version's name.
+        assert_eq!(told("v1.4-amd-rc.1", Amd, true), Some("v1.4-rc.2"));
+        assert_eq!(told("v1.4-amd-rc.2", Amd, true), None);
+        // What only the Arc build got is told to the Arc build alone.
+        let arc_only = &r[2..];
+        let told = |flavor| newer(arc_only, "v1.3", flavor, true).map(|r| &r.tag[..]);
+        assert_eq!(told(Arc), Some("v1.3.1-arc-rc.4"));
+        assert!([Nvidia, Amd, Linux].into_iter().all(|f| told(f).is_none()));
+        // The list is in order of its dates; a later fix of an old version is not newer.
+        let mut dated = parsed();
+        dated.swap(0, 1);
+        assert_eq!(
+            newer(&dated, "v1.3", Nvidia, true).unwrap().tag,
+            "v1.4-rc.2"
+        );
+        for own in ["", "nightly", "v1.3-mine", "v1.3-rc.x", "1.3", "v1.2.3.4"] {
+            assert_eq!(newer(&r, own, Nvidia, true), None, "{own}");
+        }
+    }
+
+    #[test]
+    fn the_line_is_read_from_the_build_file() {
+        for (line, want) in [
+            (
+                "LarpCity v1.4-rc.3 - Windows NVIDIA (FULL)",
+                Some(Flavor::Nvidia),
+            ),
+            (
+                "LarpCity v1.4-amd-rc.3 - Windows AMD (UPDATE)",
+                Some(Flavor::Amd),
+            ),
+            (
+                "LarpCity v1.4-arc-rc.3 - Windows Intel Arc (FULL)",
+                Some(Flavor::Arc),
+            ),
+            (
+                "LarpCity v1.4-linux-rc.3 - Linux/Proton (FULL)",
+                Some(Flavor::Linux),
+            ),
+            ("LarpCity v1.4-rc.3 - something else", None),
+            ("", None),
+        ] {
+            assert_eq!(flavor_of(line), want, "{line}");
+        }
     }
 
     #[test]

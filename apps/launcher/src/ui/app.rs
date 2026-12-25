@@ -93,7 +93,8 @@ pub enum Pick {
 }
 
 pub enum Msg {
-    Releases(Result<(ReleaseCache, Freshness), String>),
+    /// The answer, and whether the launcher asked by itself (then a failure is only logged).
+    Releases(Result<(ReleaseCache, Freshness), String>, bool),
     Installed(Result<String, String>),
     Carry(carry::Done),
     Report(Result<logs::Bundle, String>),
@@ -281,6 +282,10 @@ pub struct App {
     pub search_roots: Option<Vec<PathBuf>>,
     /// The folder path last checked for a manifest, and the answer.
     path_check: (String, bool),
+    /// Look for a new version once the window is there. Only for a real player.
+    pub look_at_start: bool,
+    /// The player had set an address of their own for news of the launcher.
+    pub own_update_address: bool,
     /// Tests and the screenshot tour: record what would be opened instead of opening
     /// a browser, a file manager or a folder dialog.
     pub dry_open: bool,
@@ -303,7 +308,9 @@ impl App {
 
     /// The launcher proper: the folders are those of the person running it.
     pub fn for_player(dirs: AppDirs, net: Net, gpu: gpu::GpuInfo) -> Self {
-        Self::with_user(dirs, net, gpu, UserEnv::real())
+        let mut app = Self::with_user(dirs, net, gpu, UserEnv::real());
+        app.look_at_start = true;
+        app
     }
 
     fn with_user(dirs: AppDirs, net: Net, gpu: gpu::GpuInfo, user: UserEnv) -> Self {
@@ -318,6 +325,7 @@ impl App {
             .collect();
         let (settings_frozen, stats_frozen) = (!loaded_cfg.may_write, !loaded_stats.may_write);
         let mut cfg = loaded_cfg.value;
+        let own_update_address = !cfg.update_url.trim().is_empty();
         let os = Os::current();
         // Shipped inside a Larp folder: use that copy instead of downloading another.
         let own_root = std::env::current_exe()
@@ -411,6 +419,8 @@ impl App {
             found_games: Vec::new(),
             search_roots: None,
             path_check: (String::new(), false),
+            look_at_start: false,
+            own_update_address,
             dry_open: false,
             opened: Vec::new(),
             settings_frozen,
@@ -451,6 +461,9 @@ impl App {
     pub fn attach(&mut self, ctx: &egui::Context) {
         let ctx = ctx.clone();
         self.wake = Arc::new(move || ctx.request_repaint());
+        if std::mem::take(&mut self.look_at_start) {
+            self.look_for_new_version();
+        }
     }
 
     pub fn notify(&mut self, kind: NoticeKind, text: impl Into<String>) {
@@ -1474,19 +1487,41 @@ impl App {
     // ---------------------------------------------------------------- releases
 
     pub fn refresh_releases(&mut self, force: bool) {
+        self.ask_for_releases(force, false);
+    }
+
+    /// Asks for the version list once, by itself, when there is an installed LARP to
+    /// compare it with. A failure goes to the Console and nowhere else.
+    pub fn look_for_new_version(&mut self) {
+        if self.cfg.onboarded && self.larp_installed() && !self.cfg.sources.is_empty() {
+            self.ask_for_releases(false, true);
+        }
+    }
+
+    fn ask_for_releases(&mut self, force: bool, by_itself: bool) {
         let (tx, wake, net) = (self.tx.clone(), self.wake.clone(), self.net.clone());
         let (sources, cache) = (self.cfg.sources.clone(), self.dirs.release_cache());
         self.releases_note = "Looking for versions...".into();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Releases(releases::load_releases(
-                &sources,
-                &cache,
-                &net,
-                timefmt::now_unix(),
-                force,
-            )));
+            let answer =
+                releases::load_releases(&sources, &cache, &net, timefmt::now_unix(), force);
+            let _ = tx.send(Msg::Releases(answer, by_itself));
             wake();
         });
+    }
+
+    /// The newest version there is for the installed build, if it is newer than that:
+    /// the same line (NVIDIA, AMD, Intel Arc, Linux), and one that Versions offers.
+    pub fn newer_version(&self) -> Option<&Release> {
+        let list = self.releases.as_ref()?;
+        let offered = self.flavors();
+        let line = install::read_record(&self.larp_root())
+            .and_then(|r| r.flavor)
+            .or_else(|| releases::flavor_of(&self.build_line()))
+            .or_else(|| (offered.len() == 1).then(|| offered[0]))
+            .filter(|line| offered.contains(line))?;
+        let installed = self.larp_version()?;
+        releases::newer(&list.releases, &installed, line, self.cfg.show_prereleases)
     }
 
     pub fn offered(&self) -> Vec<Release> {
@@ -1799,18 +1834,26 @@ impl App {
         self.look_for_old_cache();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Releases(Ok((cache, fresh))) => {
+                Msg::Releases(Ok((cache, fresh)), by_itself) => {
                     self.releases_note = match fresh {
                         Freshness::Cached => format!("List from {} (checked {}).", cache.source, timefmt::date_time(cache.fetched_unix)),
                         Freshness::NotModified => format!("Nothing new at {}.", cache.source),
                         Freshness::Fetched => format!("List updated from {}.", cache.source),
                         Freshness::Stale => format!("Could not reach {}. Showing the list from {}.", cache.source, timefmt::date_time(cache.fetched_unix)),
                     };
+                    if by_itself && fresh == Freshness::Stale {
+                        self.console.push(format!("[launcher] {}", self.releases_note));
+                    }
                     self.releases = Some(cache);
                 }
-                Msg::Releases(Err(e)) => {
+                Msg::Releases(Err(e), by_itself) => {
                     self.releases_note = "No version list could be loaded.".into();
-                    self.notify(NoticeKind::Error, e);
+                    if by_itself {
+                        self.console
+                            .push(format!("[launcher] {} {e}", self.releases_note));
+                    } else {
+                        self.notify(NoticeKind::Error, e);
+                    }
                 }
                 Msg::Installed(result) => {
                     self.task = None;
@@ -2025,12 +2068,6 @@ impl App {
                 Action::RefreshReleases,
             ),
             e(
-                "Check for launcher updates",
-                "update self",
-                "Action",
-                Action::CheckUpdates,
-            ),
-            e(
                 "Switch between light and dark",
                 "theme look appearance",
                 "Action",
@@ -2044,17 +2081,17 @@ impl App {
             ),
             e(
                 "Website",
-                "larpcity.xyz guide docs",
+                "larpcity.xyz guide docs community",
                 "Link",
                 Action::OpenUrl(crate::WEBSITE_URL.to_owned()),
             ),
         ];
-        if !self.cfg.fluxer_invite.is_empty() {
+        if !self.cfg.update_url.trim().is_empty() {
             out.push(e(
-                "Join Fluxer",
-                "community chat invite",
-                "Link",
-                Action::OpenUrl(self.cfg.fluxer_invite.clone()),
+                "Check for launcher updates",
+                "update self",
+                "Action",
+                Action::CheckUpdates,
             ));
         }
         out.extend(settings_schema::SETTINGS.iter().map(|s| {

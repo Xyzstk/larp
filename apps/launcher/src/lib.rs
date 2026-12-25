@@ -14,5 +14,3 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const KOFI_URL: &str = "https://ko-fi.com/gamingwithhomie";
 pub const WEBSITE_URL: &str = "https://larpcity.xyz/";
 pub const SETUP_GUIDE_URL: &str = "https://larpcity.xyz/";
-/// The public LarpCity invite, as posted in the community's links channel. Editable in Settings.
-pub const FLUXER_INVITE: &str = "https://fluxer.gg/AIsq2bg7";

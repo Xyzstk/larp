@@ -34,6 +34,19 @@ pub fn home(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
             );
         }
         super::carry::offer(ui, app);
+        if let Some(tag) = app.newer_version().map(|r| r.tag.clone()) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("Note: LARP {tag} is available.")).color(p.text_muted),
+                );
+                if w::text_button(ui, "See the new version")
+                    .on_hover_text("Opens Versions. Nothing is installed until you choose it there.")
+                    .clicked()
+                {
+                    app.run_action(Action::Go(Page::Versions));
+                }
+            });
+        }
         // The message about it leaves while the game covers this window; this stays.
         if let Some(mode) = app.safe_mode {
             ui.label(RichText::new(format!("Note: {}", mode.message())).color(p.text_muted));

@@ -408,14 +408,6 @@ fn footer(ui: &mut Ui, rect: egui::Rect, app: &mut App, p: &Palette) {
     {
         app.open_url(crate::WEBSITE_URL);
     }
-    if !app.cfg.fluxer_invite.is_empty()
-        && named_button(ui, short("💬 Join Fluxer", "💬"), "Join Fluxer")
-            .on_hover_text(&app.cfg.fluxer_invite)
-            .clicked()
-    {
-        let url = app.cfg.fluxer_invite.clone();
-        app.open_url(&url);
-    }
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if !app.cfg.system_title_bar {
             let grip = w::resize_grip(ui, p);

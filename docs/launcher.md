@@ -43,6 +43,7 @@ With a built-in and a separate card in one PC, the separate card decides. If no 
 - An **update** replaces program files only. Your `data`, `cache`, `logs`, `mods`, `user.env`, `user.ps1`, `options.ini`, `controls.ini`, `bindings.ini` and `game-dir.txt` stay as they are, so the shader cache is kept.
 - **Go back to <version>** returns the program files to what they were before the last install. One step is kept.
 - An install or a **Go back** that fails partway is undone as a whole: the files, the version shown and the earlier **Go back** stay as they were. If the launcher or the PC stops in the middle, the launcher settles it at its next start and before it installs, goes back or starts the game.
+- **New versions.** When the launcher starts and LARP is installed, it asks git.larpcity.xyz for the list of versions, at most once in 30 minutes. If there is a newer one for your build (NVIDIA, AMD, Intel Arc or Linux), Home says so and leads you to Versions. Nothing is downloaded or installed until you choose it there. The request needs no account and carries nothing but the launcher's version number. If it fails, the game starts as usual and only the Console mentions it.
 - **Use an existing Larp folder** points the launcher at a copy you unpacked yourself.
 
 ### Copying the shader cache of an older version
@@ -111,7 +112,7 @@ When a run did not end cleanly, LARP asks at the next start: **Yes** starts norm
 
 **Input preset** sets the same switches as the keyboard and gamepad launchers in `docs/launchers`.
 
-Also in Settings: the look, text size (80 % to 200 %), reduce motion, the system title bar, the game folder, save and cache folders, save backups, save sync, release sources, Discord rich presence (off unless you turn it on) and the address for update notices (empty means the launcher never checks).
+Also in Settings: the look, text size (80 % to 200 %), reduce motion, the system title bar, the game folder, save and cache folders, save backups, save sync, release sources, and any previously configured Discord rich presence or launcher-update address (those sections are hidden when unused).
 
 ### Check game files
 

@@ -620,15 +620,9 @@ fn footer_links_settings_and_mods() {
     h.run_steps(3);
     h.get_by_label_contains("Website").click();
     h.run_steps(3);
-    h.get_by_label_contains("Join Fluxer").click();
-    h.run_steps(3);
     assert_eq!(
         h.state().app.opened,
-        [
-            "https://ko-fi.com/gamingwithhomie",
-            "https://larpcity.xyz/",
-            larpcity_launcher::FLUXER_INVITE
-        ]
+        ["https://ko-fi.com/gamingwithhomie", "https://larpcity.xyz/"]
     );
 
     // About repeats both links and credits the people whose work this builds on.
@@ -665,7 +659,7 @@ fn footer_links_settings_and_mods() {
         assert!(has(&h, "Not used by the Linux build"));
     }
 
-    // Settings: accessibility switches, Discord off until asked for, no update address.
+    // Settings: accessibility switches, Discord off, no update address.
     h.state_mut().app.page = Page::Settings;
     h.run_steps(3);
     assert!(!h.state().app.cfg.discord_presence && h.state().app.cfg.update_url.is_empty());
@@ -1343,9 +1337,73 @@ fn settings_links_mark_the_section_in_view() {
     h.run_steps(3);
     assert_eq!(h.state().app.section_in_view, Some("Display"));
     // A short section at the end cannot reach the top; chosen by its link it is marked.
-    h.get_by_role_and_label(Role::Button, "Discord").click();
+    h.get_by_role_and_label(Role::Button, "Sources").click();
     h.run_steps(40);
-    assert!(marked(&h, "Discord") && !marked(&h, "Display"));
+    assert!(marked(&h, "Sources") && !marked(&h, "Display"));
+}
+
+#[test]
+fn the_website_is_the_only_community_link_and_no_field_waits_for_another() {
+    // What the launcher does not know leaves no empty button, field or section.
+    let mut h = harness(demo_app("ui-community"), [1400.0, 800.0]);
+    for page in [Page::Home, Page::About, Page::Settings] {
+        h.state_mut().app.page = page;
+        h.run_steps(3);
+        assert!(has(&h, "Website"), "{page:?}");
+        for gone in ["Fluxer", "Discord", "Update check address", "launcher updates"] {
+            assert!(!has(&h, gone), "{gone} on {page:?}");
+        }
+    }
+    let links = |app: &App| {
+        let found = app.search_entries().into_iter();
+        found.filter(|e| e.hint == "Link").map(|e| e.title).collect::<Vec<_>>()
+    };
+    assert_eq!(links(&h.state().app), ["Support on Ko-fi", "Website"]);
+    drop(h);
+
+    // Whoever has set an ID or an address keeps the place to change it.
+    let d = demo::build(&scratch("ui-community-own").join("demo"));
+    let mut cfg = Config::load(&d.dirs);
+    cfg.onboarded = true;
+    cfg.discord_client_id = "123456789012345678".into();
+    cfg.update_url = "https://example.org/launcher.json".into();
+    cfg.save(&d.dirs).unwrap();
+    let mut app = App::new(d.dirs, Net::new(false), GpuInfo::default());
+    app.dry_open = true;
+    app.page = Page::Settings;
+    let h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, "Discord application ID") && has(&h, "Update check address"));
+}
+
+#[test]
+fn home_says_that_a_newer_version_is_there_and_leads_to_it() {
+    let mut app = demo_app("ui-newer");
+    // The demo has v1.4-rc.2 for NVIDIA, the newest of its list.
+    app.cfg.gpu_override = "nvidia".into();
+    if cfg!(target_os = "linux") {
+        std::fs::write(app.larp_root().join("BUILD.txt"), "LarpCity v1.4-rc.2 - Linux/Proton (FULL)\n").unwrap();
+    }
+    let mut h = harness(app, [1400.0, 800.0]);
+    assert!(!has(&h, "is available"));
+    let mut next = h.state().app.releases.clone().unwrap().releases[0].clone();
+    next.tag = "v1.4-rc.3".into();
+    h.state_mut().app.releases.as_mut().unwrap().releases.insert(0, next);
+    h.run_steps(3);
+    assert!(has(&h, "Note: LARP v1.4-rc.3 is available."));
+    // On a PC with another card the NVIDIA build has no successor to speak of.
+    if cfg!(windows) {
+        h.state_mut().app.cfg.gpu_override = "arc".into();
+        h.run_steps(3);
+        assert!(!has(&h, "is available"));
+        h.state_mut().app.cfg.gpu_override = "nvidia".into();
+        h.run_steps(3);
+    }
+    h.get_by_label("See the new version").click();
+    h.run_steps(3);
+    let app = &h.state().app;
+    assert_eq!(app.page, Page::Versions);
+    assert!(app.task.is_none(), "nothing is installed without a click there");
+    assert!(app.opened.is_empty());
 }
 
 /// The save sync by keyboard and by its words: off, on, and the choice between two

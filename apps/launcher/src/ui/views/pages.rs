@@ -622,11 +622,9 @@ pub fn about(ui: &mut Ui, app: &mut App, art: &Art, p: &Palette) {
         if ui.button("🌐 Website").clicked() {
             app.open_url(crate::WEBSITE_URL);
         }
-        if !app.cfg.fluxer_invite.is_empty() && ui.button("💬 Join Fluxer").clicked() {
-            let url = app.cfg.fluxer_invite.clone();
-            app.open_url(&url);
-        }
-        if ui.button("Check for launcher updates").clicked() {
+        if !app.cfg.update_url.trim().is_empty()
+            && ui.button("Check for launcher updates").clicked()
+        {
             app.check_update();
         }
     });

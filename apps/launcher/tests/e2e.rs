@@ -907,6 +907,73 @@ fn use_own_folder_keeps_current_root_when_config_cannot_be_saved_or_root_vanishe
 }
 
 #[test]
+fn the_launcher_looks_for_a_new_version_by_itself_and_installs_nothing() {
+    const LIST: &str = "/api/v1/repos/larpcity/larp/releases?limit=30";
+    let mut f = setup("newer");
+    let ctx = eframe::egui::Context::default();
+    // Without a LARP there is nothing to compare with, and nobody but a real player
+    // has the launcher look by itself.
+    f.app.look_at_start = true;
+    f.app.attach(&ctx);
+    assert!(f.server.hits().is_empty());
+    for (file, text) in [
+        ("bin/larp.exe", "placeholder, never run"),
+        ("series-x.cmd", ""),
+        ("series-s.cmd", ""),
+        ("linux/run.sh", ""),
+    ] {
+        let file = f.root.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    let line = match flavor() {
+        Flavor::Linux => "Linux/Proton",
+        _ => "Windows NVIDIA",
+    };
+    let build = format!("LarpCity v9.0.0 - {line} (FULL)\r\n");
+    std::fs::write(f.root.join("BUILD.txt"), &build).unwrap();
+    assert!(f.app.larp_installed());
+    f.app.attach(&ctx);
+    assert!(f.server.hits().is_empty(), "only when it was asked to");
+
+    f.app.look_at_start = true;
+    f.app.attach(&ctx);
+    wait(&mut f.app, "the list", |a| a.releases.is_some());
+    assert_eq!(f.app.newer_version().map(|r| r.tag.as_str()), Some("v9.1.0-rc.1"));
+    f.app.cfg.show_prereleases = false;
+    assert_eq!(f.app.newer_version().map(|r| r.tag.as_str()), Some("v9.0.3"));
+    f.app.cfg.show_prereleases = true;
+    let hits = f.server.hits();
+    assert_eq!(
+        hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+        [LIST],
+        "one plain request, and no package"
+    );
+    assert!(hits[0].authorization.is_none());
+    assert!(f.app.task.is_none() && f.app.notices.is_empty());
+    assert_eq!(read(&f.root.join("BUILD.txt")), build, "nothing is changed");
+}
+
+#[test]
+fn a_look_that_fails_is_only_in_the_console() {
+    let mut f = setup("newer-fails");
+    let d = f.home.join("demo");
+    f.app.cfg.larp_root = demo::existing(&d).unwrap().larp_root.to_string_lossy().into_owned();
+    f.app.cfg.sources = vec![f.server.url("/nobody/here")];
+    f.app.look_for_new_version();
+    wait(&mut f.app, "the failure", |a| a.releases_note.starts_with("No version list"));
+    assert!(f.app.notices.is_empty(), "{:?}", f.app.notices);
+    let log = f.app.console.snapshot().join("\n");
+    assert!(log.contains("[launcher] No version list could be loaded."), "{log}");
+    assert!(f.app.newer_version().is_none());
+
+    // Asked for by the player, the same failure is said.
+    f.app.refresh_releases(true);
+    wait(&mut f.app, "the message", |a| !a.notices.is_empty());
+    assert_eq!(last_kind(&f.app), NoticeKind::Error);
+}
+
+#[test]
 fn a_minimised_launcher_comes_back_when_the_game_is_really_over() {
     use larpcity_launcher::core::config::WhilePlaying;
     let (d, mut app) = windows_app("minimise");

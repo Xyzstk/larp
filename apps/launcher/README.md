@@ -28,9 +28,10 @@ It finds your graphics card, offers the LARP build made for it, downloads and ch
 | Its own files | Settings and statistics are saved whole, through a temporary file. A settings or statistics file that is there and cannot be understood is copied to `config.unreadable.json` / `stats.unreadable.json` before the defaults replace it; one that cannot be read at all is left alone, the defaults are used for that run and nothing is saved over it. Either way a message says so. |
 | Search | Ctrl+K finds pages, actions and every setting. |
 | While you play | The launcher stays open, or is minimised and comes back when the game ends (Settings, Game and folders). It is not closed: it records the session and says when the game crashed. |
-| Links | Support on Ko-fi, Website, Join Fluxer (the invite is editable), About. |
-| Discord | Rich presence, off until you switch it on and enter an application ID. |
-| Launcher updates | A notice only, from an address you configure. Empty address: nothing is ever checked. The launcher never downloads or replaces itself. |
+| New versions | At its start the launcher asks the release source (git.larpcity.xyz) for the list of versions, and Home says when a newer one is there for the installed build (NVIDIA, AMD, Intel Arc or Linux). Nothing is downloaded or installed until you choose it in Versions. A look that fails is noted in the Console only. |
+| Links | Support on Ko-fi, Website (larpcity.xyz, the one community link), About. |
+| Discord | Rich presence, off until enabled and an application ID is set; the section is shown only when already configured. |
+| Launcher updates | A notice only, from an address already configured; it never downloads or replaces the launcher. |
 
 ## Accessibility
 
@@ -66,7 +67,7 @@ The cost: egui draws its own widgets, so they do not look like system controls, 
 ## What it never does
 
 - No telemetry, no account, no background service, no scheduled task, no autostart.
-- No network use except: the release list of the sources in Settings (cached; "anything new?" requests only), the files you choose to install, and the update notice if you configured one.
+- No network use except: the release list of the sources in Settings (asked for at the start and in Versions, cached; "anything new?" requests only), the files you choose to install, and the update notice if you configured one.
 - A `GITHUB_TOKEN` in the environment is sent to `api.github.com` and nowhere else.
 - It does not contain, download, unpack or decrypt any game. It names no game: the title, icon and banner on screen come from your own game folder while the program runs.
 - It loads no code from its own folder or from a download: it starts LARP's own `series-x.cmd` / `series-s.cmd` (Linux: `linux/run.sh`) and nothing else.

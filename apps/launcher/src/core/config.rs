@@ -80,10 +80,9 @@ pub struct Config {
     pub discord_presence: bool,
     pub discord_client_id: String,
     pub discord_show_title: bool,
-    /// Empty: no update check. The launcher only ever notifies.
+    /// An address of the player's own for news of the launcher itself. Empty: none is
+    /// asked, and nothing about it is shown.
     pub update_url: String,
-    /// Empty: the "Join Fluxer" button is hidden.
-    pub fluxer_invite: String,
     /// Optional folder with a user-supplied achievement pack (`achievements.json` and icons).
     pub achievements_pack: String,
     pub include_dumps_in_reports: bool,
@@ -126,7 +125,6 @@ impl Default for Config {
             discord_client_id: String::new(),
             discord_show_title: false,
             update_url: String::new(),
-            fluxer_invite: crate::FLUXER_INVITE.to_owned(),
             achievements_pack: String::new(),
             include_dumps_in_reports: false,
             banner: String::new(),
@@ -415,7 +413,7 @@ mod tests {
         assert_eq!(Config::load(&dirs), c);
         std::fs::write(
             dirs.config_file(),
-            br#"{"onboarded":true,"text_scale":9,"sources":[],"gone":1}"#,
+            br#"{"onboarded":true,"text_scale":9,"sources":[],"fluxer_invite":"https://example.org/x"}"#,
         )
         .unwrap();
         let old = Config::load(&dirs);
