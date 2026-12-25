@@ -1061,6 +1061,12 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             value: "0".to_owned(),
             why: "experimental frame-generation picture reuse off",
         },
+        // It only saves card memory, so it is off while recovering.
+        Override {
+            var: "LARP_FG_PARKED_MVFG_TRIM",
+            value: "0".to_owned(),
+            why: "keep the ordinary manual MVFG context lifetime",
+        },
         Override {
             var: "LARP_STAGING_CARD_CAP",
             value: "0".to_owned(),
@@ -1342,6 +1348,7 @@ mod tests {
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&plan, "LARP_STABILISE_LAZY_HISTORY"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER"), Some("0"));
+        assert_eq!(value(&plan, "LARP_FG_PARKED_MVFG_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER_DLL"), Some(""));
         assert_eq!(value(&plan, "LARP_NIS_IDLE_COPY_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_FRAME_GENERATION"), Some("off"));

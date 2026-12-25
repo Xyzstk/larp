@@ -344,6 +344,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FG_MIDFRAME",
     // Reuses present-side textures, not any title pipeline description.
     "LARP_FG_PICTURE_REUSE",
+    "LARP_FG_PARKED_MVFG_TRIM",
     // Whether two passes of AMD's FSR frame generation are swapped for ours
     // (`fgcar`): pipelines of the runtime's own context, none of the title's.
     "LARP_FG_CAR_FIX",
@@ -1803,6 +1804,8 @@ mod tests {
             ("LARP_SL_UI_IDLE_SPARES", "1"),
             ("LARP_COMMIT_PRESSURE", "0"),
             ("LARP_COMMIT_PRESSURE", "1"),
+            ("LARP_FG_PARKED_MVFG_TRIM", "0"),
+            ("LARP_FG_PARKED_MVFG_TRIM", "1"),
             ("LARP_DESCRIPTOR_STRIPES", "0"),
             ("LARP_DESCRIPTOR_STRIPES", "1"),
             ("LARP_COPY_MEMO", "0"),

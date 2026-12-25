@@ -2721,6 +2721,8 @@ struct Presenting {
     /// swap chain (`PROXY_UI_REST` between uses) when separate UI planes are present.
     proxy_ui: Option<(ID3D12Resource, [u32; 2], i32)>,
     feature: Option<Arc<Feature>>,
+    /// Receipt of the actual swap-chain Present, not just its invocation.
+    last_present_succeeded: bool,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
@@ -3598,6 +3600,7 @@ impl Presenting {
             pictures: None,
             proxy_ui: None,
             feature: None,
+            last_present_succeeded: false,
             refused: None,
             retiring: Vec::new(),
             mvfg_tables: Default::default(),
@@ -3837,6 +3840,7 @@ impl Presenting {
     /// plane into `ui_tex` fails, so the caller disables the proxy and lets the
     /// host's manual composition path present the complete frame.
     fn show_proxy(&mut self, host: &Host, proxy: &mut crate::fsrfg::Proxy, reflex: &mut Presentation<'_>) -> ProxyShow {
+        self.last_present_succeeded = false;
         let Some(pictures) = self.pictures.clone() else { return ProxyShow::Failed };
         let (size, format) = self.window;
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -3988,7 +3992,8 @@ impl Presenting {
             };
             host.present_swap_chain(&self.swap_chain, reflex)
         };
-        if crate::host::presented(presented) {
+        self.last_present_succeeded = crate::host::presented(presented);
+        if self.last_present_succeeded {
             PRESENTED.fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
             if generated {
@@ -4254,6 +4259,42 @@ fn finish_proxy_show<S>(
             false
         }
     }
+}
+
+fn parked_mvfg_trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_FG_PARKED_MVFG_TRIM").unwrap_or(false))
+}
+
+fn proxy_retirement_eligible(outcome: ProxyShow, present_ok: bool, prepared_and_submitted: bool) -> bool {
+    matches!(outcome, ProxyShow::Presented { .. }) && present_ok && prepared_and_submitted
+}
+
+/// A sole owner means every prior list's retirement reference has already
+/// landed. No additional wait, no SDK context teardown, no fallback change.
+fn take_parked_context<T>(
+    cached: &mut Option<Arc<T>>,
+    qualifies: bool,
+    is_mvfg: impl FnOnce(&T) -> bool,
+    pressure: impl FnOnce() -> bool,
+) -> Option<Arc<T>> {
+    if !qualifies {
+        return None;
+    }
+    let old = cached.as_ref()?;
+    if !is_mvfg(old) || Arc::strong_count(old) != 1 || !pressure() {
+        return None;
+    }
+    cached.take()
+}
+
+fn parked_mvfg_pressure(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(crate::cardmem::Figures::over_target)
+}
+
+fn drop_parked_after_unlock<T, G>(presenting: G, old: Option<Arc<T>>) {
+    drop(presenting);
+    drop(old);
 }
 
 /// Makes the feature `made` names (NGX's on `list`).
@@ -5775,7 +5816,9 @@ pub(crate) fn present(
     if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
         disable_midframe();
         let outcome = p.show_proxy(host, proxy, reflex);
-        return finish_proxy_show(
+        let trim = parked_mvfg_trim_on()
+            && proxy_retirement_eligible(outcome, p.last_present_succeeded, ran);
+        let presented = finish_proxy_show(
             outcome,
             p,
             |p, ui_separate| {
@@ -5812,6 +5855,26 @@ pub(crate) fn present(
                 aside(p, failed);
             },
         );
+        // A different generator was used successfully. MVFG's own graphics
+        // lists hold its Arc in retiring until their fence completes; a sole
+        // owner has no in-flight references. Never release a proxy/SDK
+        // feature here. Keep the existing successful/failed presentation
+        // result and reset state. Drop only after the presenter mutex unlocks.
+        let old = take_parked_context(
+            &mut p.feature,
+            trim,
+            |f| f.made_for.generator == Generator::Mvfg && matches!(&f.of, Of::Mvfg(_)),
+            || parked_mvfg_pressure(crate::cardmem::last_figures()),
+        );
+        let let_go = old.as_ref().and_then(|f| match &f.of {
+            Of::Mvfg(context) => Some(context.memory() / (1 << 20)),
+            _ => None,
+        });
+        drop_parked_after_unlock(presenting, old);
+        if let Some(card_memory_mb) = let_go {
+            tracing::info!(card_memory_mb, "MVFG frame generation: the context of before was let go, with the card over its target");
+        }
+        return presented;
     }
     p.failures = 0;
     p.anew = false;
@@ -9083,5 +9146,90 @@ mod proxy_show_tests {
         });
         assert_eq!(total, 0);
         assert_eq!((target_cleared, overlay_recorded), (0, 0));
+    }
+}
+
+
+#[cfg(test)]
+mod parked_mvfg_trim_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::{Mutex, Weak, atomic::{AtomicBool, Ordering}};
+    use crate::cardmem::Figures;
+
+    #[test]
+    fn only_a_successful_proxy_present_and_submitted_preparation_qualify() {
+        for outcome in [ProxyShow::Failed, ProxyShow::Presented { ui_separate: false }, ProxyShow::Presented { ui_separate: true }] {
+            for present in [false, true] {
+                for prep in [false, true] {
+                    assert_eq!(proxy_retirement_eligible(outcome,present,prep),
+                        matches!(outcome,ProxyShow::Presented{..}) && present && prep);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_provider_shared_context_or_missing_pressure_keeps_the_owner() {
+        let pressure_calls = Cell::new(0);
+        let mut slot = Some(Arc::new(1u32));
+        let identity = Arc::downgrade(slot.as_ref().unwrap());
+        assert!(take_parked_context(&mut slot,false,|_| true,|| {pressure_calls.set(1);true}).is_none());
+        assert!(take_parked_context(&mut slot,true,|_| false,|| {pressure_calls.set(1);true}).is_none());
+        let inflight = slot.as_ref().unwrap().clone();
+        assert!(take_parked_context(&mut slot,true,|_| true,|| {pressure_calls.set(1);true}).is_none());
+        assert_eq!(pressure_calls.get(),0);
+        assert!(Weak::ptr_eq(&identity,&Arc::downgrade(slot.as_ref().unwrap())));
+        drop(inflight);
+        for pressure in [None,Some(false)] {
+            assert!(take_parked_context(&mut slot,true,|_| true,|| pressure==Some(true)).is_none());
+            assert!(Weak::ptr_eq(&identity,&Arc::downgrade(slot.as_ref().unwrap())));
+        }
+        let old = take_parked_context(&mut slot,true,|_| true,|| true).unwrap();
+        assert!(slot.is_none());
+        assert!(Weak::ptr_eq(&identity,&Arc::downgrade(&old)));
+        assert!(identity.upgrade().is_some());
+        drop(old);
+        assert!(identity.upgrade().is_none());
+    }
+
+    #[test]
+    fn pressure_is_known_and_strictly_over_the_current_target() {
+        let budget=4u64 << 30;
+        let f = Figures { budget, system: budget, used: 0 };
+        let target=f.target();
+        assert!(!parked_mvfg_pressure(None));
+        assert!(!parked_mvfg_pressure(Some(Figures { budget:0, system:0, used:u64::MAX })));
+        assert!(!parked_mvfg_pressure(Some(Figures { used:target, ..f })));
+        assert!(parked_mvfg_pressure(Some(Figures { used:target+1, ..f })));
+    }
+
+    #[test]
+    fn moving_the_only_owner_can_drop_after_unlock_without_altering_reset_state() {
+        struct Probe {
+            state: Weak<Mutex<(Option<Arc<Probe>>, bool)>>,
+            dropped: Arc<AtomicBool>,
+            dropped_locked: Arc<AtomicBool>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let state=self.state.upgrade().unwrap();
+                self.dropped_locked.store(state.try_lock().is_err(), Ordering::Relaxed);
+                self.dropped.store(true, Ordering::Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_locked = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new((None, false)));
+        let mut held = state.lock().unwrap();
+        held.0=Some(Arc::new(Probe { state:Arc::downgrade(&state), dropped:dropped.clone(), dropped_locked:dropped_locked.clone() }));
+        let old=take_parked_context(&mut held.0,true,|_| true,|| true);
+        assert!(held.0.is_none());
+        assert!(!held.1, "the current successful proxy frame's reset state stays unchanged");
+        assert!(!dropped.load(Ordering::Relaxed));
+        drop_parked_after_unlock(held,old);
+        assert!(dropped.load(Ordering::Relaxed));
+        assert!(!dropped_locked.load(Ordering::Relaxed));
+        assert!(!state.lock().unwrap().1);
     }
 }
