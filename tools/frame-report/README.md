@@ -21,6 +21,15 @@ no terminal record. Console-only summaries are unaffected.
     python zone_trace.py run.jsonl --top 20 --hitches 3
     python zone_trace.py --compare base.jsonl candidate.jsonl
 
+To follow a trace while the game writes it:
+
+    python zone_live.py run.jsonl --threshold-ms 33.3 --top 3
+
+It prints each new frame at or above the threshold with its longest zones, and
+one line every two seconds. Records written before it started are skipped. It
+ends with the trace's `cap` record, after `--seconds`, or at Ctrl+C. A long
+zone shows where time went in that interval, not why.
+
 Self time excludes nested zones. Total time includes them. CPU time is
 charged when a zone closes and GPU time when its timestamps are read back.
 Parallel threads and queues can overlap. The report groups like names and
