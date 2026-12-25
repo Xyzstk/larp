@@ -357,6 +357,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // How MVFG's own passes are split into dispatches (`mvfg`
     // `fewer_passes_on`): internal compute pipelines, never the title's.
     "LARP_MVFG_FEWER_PASSES",
+    "LARP_MVFG_SCALED_DEPTH_TRIM",
+    // Runtime history copy ownership, not a title shader description.
+    "LARP_MVFG_HISTORY_MEMBER_REUSE",
     // Whether the interface alone is drawn and tagged for Streamline's DLSS-G
     // (`slfg` `ui_wanted`): a texture of larp's own, beside the title's
     // pipelines, so no pipeline's description or translation follows from it.
@@ -1783,6 +1786,8 @@ mod tests {
             ("LARP_COPY_ENHANCED_BARRIER", "1"),
             ("LARP_FG_MIDFRAME", "1"),
             ("LARP_FG_MIDFRAME", "0"),
+            ("LARP_MVFG_HISTORY_MEMBER_REUSE", "0"),
+            ("LARP_MVFG_HISTORY_MEMBER_REUSE", "1"),
             ("LARP_FG_PICTURE_REUSE", "1"),
             ("LARP_FG_PICTURE_REUSE", "0"),
             ("LARP_FG_HUDLESS_LAZY", "1"),
@@ -2355,6 +2360,8 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FRAMES"));
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FULL"));
         assert!(!affects_blobs(OsStr::new("LARP_COMPUTE_RUN")));
+        assert!(!affects_blobs(OsStr::new("LARP_MVFG_SCALED_DEPTH_TRIM")));
+        assert!(affects_blobs(OsStr::new("LARP_MVFG_SCALED_DEPTH_TRIM_EXTRA")));
         assert!(RUNTIME_ONLY.contains(&"LARP_RECORD_POOL"));
         assert!(!affects_blobs(OsStr::new("larp_record_pool")));
         assert!(!affects_blobs(OsStr::new("LARP_SHED_UPLOADED_COPIES")));

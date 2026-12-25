@@ -581,6 +581,15 @@ impl Shared {
     }
 }
 
+fn history_member_reuse_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_MVFG_HISTORY_MEMBER_REUSE", value).unwrap_or(false)
+}
+
+fn history_member_reuse_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| history_member_reuse_value(std::env::var_os("LARP_MVFG_HISTORY_MEMBER_REUSE").as_deref()))
+}
+
 /// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
 /// scale; `valid` once a generation has copied them.
 struct History<T = ID3D12Resource> {
@@ -620,9 +629,12 @@ impl<T> History<T> {
         [depth, vectors]: [D3D12_RESOURCE_DESC; 2],
         reset: bool,
         bare: bool,
+        reuse_member: bool,
         describe: impl Fn(&T) -> D3D12_RESOURCE_DESC,
         mut make: impl FnMut(&D3D12_RESOURCE_DESC, &str) -> Result<T, String>,
-    ) -> Result<(Option<[T; 2]>, bool, bool), String> {
+    ) -> Result<(Option<[T; 2]>, bool, bool), String>
+    where T: Clone
+    {
         // Read before the copies are replaced, which invalidates the history.
         let mixed = self.mixes_pictures(bare);
         let like = |mut d: D3D12_RESOURCE_DESC| {
@@ -632,8 +644,7 @@ impl<T> History<T> {
         };
         // CopyResource copies all subresources even though the shader reads only mip zero.
         // The copies deliberately omit the source's allocation alignment and usage flags.
-        let fits = |ours: &T, source: D3D12_RESOURCE_DESC| {
-            let copy = describe(ours);
+        let fits = |copy: D3D12_RESOURCE_DESC, source: D3D12_RESOURCE_DESC| {
             copy.Dimension == source.Dimension
                 && copy.Width == source.Width
                 && copy.Height == source.Height
@@ -642,13 +653,35 @@ impl<T> History<T> {
                 && copy.Format == source.Format
                 && copy.SampleDesc == source.SampleDesc
         };
-        let replaced = if self.inputs.as_ref().is_some_and(|[d, v]| fits(d, depth) && fits(v, vectors)) {
+        let replaced = if self.inputs.as_ref().is_some_and(|[d, v]| fits(describe(d), depth) && fits(describe(v), vectors)) {
             None
         } else {
-            self.replace_inputs(
-                make(&like(depth), "the depth before")?,
-                make(&like(vectors), "the motion vectors before")?,
-            )
+            // The context's lists share the graphics queue: when just one
+            // description changes, the other copy can be overwritten in
+            // queue order, exactly as with a completely unchanged pair.
+            // Still invalidate history for this transition, and keep both
+            // old references for the caller's existing fence retirement.
+            // Neither old ownership nor validity changes on a failed allocation.
+            let reusable = |index, source| {
+                if !reuse_member {
+                    return None;
+                }
+                self.inputs.as_ref().and_then(|old| {
+                    let resource: &T = &old[index];
+                    let copy = describe(resource);
+                    (fits(copy, source) && copy.Layout == source.Layout && copy.Flags == like(source).Flags)
+                        .then(|| resource.clone())
+                })
+            };
+            let new_depth = match reusable(0, depth) {
+                Some(copy) => copy,
+                None => make(&like(depth), "the depth before")?,
+            };
+            let new_vectors = match reusable(1, vectors) {
+                Some(copy) => copy,
+                None => make(&like(vectors), "the motion vectors before")?,
+            };
+            self.replace_inputs(new_depth, new_vectors)
         };
         // A reset skips reading the previous frame, but still copies both inputs for the next one.
         Ok((replaced, !self.valid || reset || mixed, mixed))
@@ -776,7 +809,7 @@ mod history_tests {
             }
             let reset = starts_anew(anew, false, earlier.is_some());
             let bare = pick.bare();
-            let (_, show_b, _) = history.prepare_inputs(inputs(1), reset, bare, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+            let (_, show_b, _) = history.prepare_inputs(inputs(1), reset, bare, false, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
             history.recorded(GRID, [1.0; 2], bare);
             (anew, earlier) = (false, Some(()));
             ledger.hold(frame, pick.tables());
@@ -840,7 +873,7 @@ mod history_tests {
             // Scaling the active depth rectangle to the unchanged motion grid produces a one-mip UAV.
             sources[0] = texture_desc(GRID, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         }
-        let (retired, show_b, _) = history.prepare_inputs(sources, reset, false, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+        let (retired, show_b, _) = history.prepare_inputs(sources, reset, false, false, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
         let copies = history.inputs.as_ref().unwrap();
         assert_eq!((sources[0].MipLevels, copies[0].MipLevels), (new_mips, new_mips));
         assert_eq!(*copies[1], sources[1]);
@@ -890,10 +923,138 @@ mod history_tests {
             D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..vectors },
         ] {
             let mut history = previous(1);
-            let (retired, show_b, _) = history.prepare_inputs([depth, source], false, false, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+            let (retired, show_b, _) = history.prepare_inputs([depth, source], false, false, false, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
             assert!(retired.is_some() && show_b);
             assert_eq!(*history.inputs.unwrap()[1], source);
         }
+    }
+
+    #[test]
+    fn member_reuse_requires_an_explicit_on_word() {
+        use std::ffi::OsStr;
+        assert!(!history_member_reuse_value(None));
+        for value in ["", "0", "off", "garbage", "2"] {
+            assert!(!history_member_reuse_value(Some(OsStr::new(value))));
+        }
+        for value in ["1", "on", "yes", " true "] {
+            assert!(history_member_reuse_value(Some(OsStr::new(value))));
+        }
+    }
+
+    #[test]
+    fn depth_scale_transition_keeps_the_unchanged_vectors_and_still_restarts_history() {
+        for (old_mips, new_mips) in [(2, 1), (1, 2)] {
+            for reset in [false, true] {
+                let mut history = previous(old_mips);
+                let old = history.inputs.as_ref().unwrap().each_ref().map(Arc::downgrade);
+                let mut sources = inputs(new_mips);
+                if new_mips == 1 {
+                    sources[0] = texture_desc(GRID, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                }
+                let mut allocations = Vec::new();
+                let (retired, show_b, _) = history.prepare_inputs(sources, reset, false, true, |r| **r, |d, what| {
+                    allocations.push(what.to_owned());
+                    Ok(Arc::new(*d))
+                }).unwrap();
+                assert_eq!(allocations, ["the depth before"]);
+                assert!(show_b && !history.valid);
+                let now = history.inputs.as_ref().unwrap();
+                assert!(Arc::ptr_eq(&old[1].upgrade().unwrap(), &now[1]));
+                assert!(!Arc::ptr_eq(&old[0].upgrade().unwrap(), &now[0]));
+                assert_eq!(now[0].MipLevels, new_mips);
+                drop(retired);
+                assert!(old[0].upgrade().is_none());
+                assert!(old[1].upgrade().is_some(), "the active vectors copy is still owned");
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_vector_alone_reuses_depth_and_failure_keeps_the_old_pair() {
+        let mut history = previous(1);
+        let old = history.inputs.clone().unwrap();
+        let [depth, mut vectors] = inputs(1);
+        vectors.MipLevels = 2;
+        let result = history.prepare_inputs([depth, vectors], false, false, true, |r| **r, |_, what| {
+            assert_eq!(what, "the motion vectors before");
+            Err("allocation failed".into())
+        });
+        assert!(result.unwrap_err().contains("allocation"));
+        assert!(history.valid);
+        assert!(history.inputs.as_ref().unwrap().iter().zip(&old).all(|(a,b)| Arc::ptr_eq(a,b)));
+        let mut allocations = Vec::new();
+        let (_, show_b, _) = history.prepare_inputs([depth, vectors], false, false, true, |r| **r, |d, what| {
+            allocations.push(what.to_owned());
+            Ok(Arc::new(*d))
+        }).unwrap();
+        assert_eq!(allocations, ["the motion vectors before"]);
+        assert!(show_b && !history.valid);
+        let now = history.inputs.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&old[0], &now[0]) && !Arc::ptr_eq(&old[1], &now[1]));
+    }
+
+    #[test]
+    fn partial_reuse_declines_an_incompatible_layout_or_normalised_flags() {
+        for alter in [0, 1] {
+            let mut history = previous(2);
+            let mut prior = inputs(2);
+            match alter {
+                0 => prior[1].Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                _ => prior[1].Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            }
+            history.inputs = Some(prior.map(Arc::new));
+            let old = history.inputs.clone().unwrap();
+            let mut allocations = 0;
+            let (retired, show_b, _) = history.prepare_inputs(inputs(1), false, false, true, |r| **r, |d, _| {
+                allocations += 1;
+                Ok(Arc::new(*d))
+            }).unwrap();
+            assert!(show_b && retired.is_some());
+            assert_eq!(allocations, 2);
+            assert!(history.inputs.as_ref().unwrap().iter().zip(&old).all(|(a,b)| !Arc::ptr_eq(a,b)));
+        }
+    }
+
+    #[test]
+    fn trimmed_scaled_scratch_and_reused_motion_keep_distinct_owners() {
+        let cache = ScaledDepthCache::new(true);
+        let [scaled, vectors] = inputs(1);
+        let [native, _] = inputs(2);
+        let source = cache.acquire(|| Ok(Arc::new(scaled))).unwrap().into_owned();
+        let weak_source = Arc::downgrade(&source);
+        let mut history = previous(1);
+        let motion = history.inputs.as_ref().unwrap()[1].clone();
+        assert!(!Arc::ptr_eq(&source, &history.inputs.as_ref().unwrap()[0]));
+
+        // The title switches to its native depth grid; only the history
+        // depth copy changes. The scaled scratch remains in the cache.
+        let (retired, reset, _) = history.prepare_inputs([native, vectors], false, false, true, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+        assert!(reset && retired.is_some());
+        assert!(Arc::ptr_eq(&motion, &history.inputs.as_ref().unwrap()[1]));
+        history.recorded(GRID, [1.0; 2], false);
+        assert!(cache.present());
+
+        // Only confirmed same-grid graphics submissions count toward trim.
+        for _ in 1..SCALED_DEPTH_IDLE_FRAMES {
+            assert!(can_age_scaled_depth(true, false, true));
+            assert!(cache.finish_unscaled(|| panic!("too young")).is_none());
+        }
+        let retired_scratch = cache.finish_unscaled(|| true).expect("aged scratch under pressure");
+        assert!(Arc::ptr_eq(&retired_scratch, &source));
+        assert!(!cache.present());
+        assert!(history.valid && Arc::ptr_eq(&motion, &history.inputs.as_ref().unwrap()[1]));
+        drop((retired, retired_scratch, source)); // the presenter's fence completes
+        assert!(weak_source.upgrade().is_none());
+
+        // Scaling resumes with a new scratch. The history is reseeded at
+        // the usual description change, still without reallocating motion.
+        let new_source = cache.acquire(|| Ok(Arc::new(scaled))).unwrap().into_owned();
+        let (retired, reset, _) = history.prepare_inputs([scaled, vectors], false, false, true, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+        assert!(reset && retired.is_some());
+        let current = history.inputs.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&new_source, &current[0]));
+        assert!(Arc::ptr_eq(&motion, &current[1]));
+        assert!(cache.present());
     }
 
     #[test]
@@ -901,7 +1062,7 @@ mod history_tests {
         let mut history = previous(2);
         let old = history.inputs.clone().unwrap();
         let mut allocations = 0;
-        let result = history.prepare_inputs(inputs(1), true, false, |r| **r, |d, _| {
+        let result = history.prepare_inputs(inputs(1), true, false, false, |r| **r, |d, _| {
             allocations += 1;
             if allocations == 2 { Err("allocation failed".into()) } else { Ok(Arc::new(*d)) }
         });
@@ -929,12 +1090,198 @@ fn scaled_depth_retries_after_allocation_failure_and_reuses_success() {
     assert_eq!(scaled_depth(&slot, || panic!("already allocated")), Ok(&42));
 }
 
+/// Number of successfully submitted generations using the original depth grid
+/// before an unused scaled scratch can be returned under card pressure.
+const SCALED_DEPTH_IDLE_FRAMES: u32 = 120;
+
+struct ScaledSpare<T> {
+    texture: Option<T>,
+    matched: u32,
+}
+
+impl<T> ScaledSpare<T> {
+    fn new() -> Self {
+        Self { texture: None, matched: 0 }
+    }
+
+    fn note_matched(&mut self) -> bool {
+        if self.texture.is_none() {
+            return false;
+        }
+        self.matched = self.matched.saturating_add(1);
+        self.matched >= SCALED_DEPTH_IDLE_FRAMES
+    }
+
+    fn take_aged(&mut self) -> Option<T> {
+        if self.matched < SCALED_DEPTH_IDLE_FRAMES {
+            return None;
+        }
+        self.matched = 0;
+        self.texture.take()
+    }
+}
+
+/// Keep the original one-time allocation in the default path. The opt-in
+/// cache may be emptied, so its callers own a clone while recording.
+enum ScaledDepthCache<T> {
+    Keep(OnceLock<T>),
+    Trim(Mutex<ScaledSpare<T>>),
+}
+
+impl<T: Clone> ScaledDepthCache<T> {
+    fn new(trim: bool) -> Self {
+        if trim { Self::Trim(Mutex::new(ScaledSpare::new())) } else { Self::Keep(OnceLock::new()) }
+    }
+
+    fn acquire(&self, make: impl FnOnce() -> Result<T, String>) -> Result<std::borrow::Cow<'_, T>, String> {
+        use std::borrow::Cow;
+        let slot = match self {
+            Self::Keep(slot) => return scaled_depth(slot, make).map(Cow::Borrowed),
+            Self::Trim(slot) => slot,
+        };
+        {
+            let mut state = slot.lock().unwrap_or_else(|e| e.into_inner());
+            state.matched = 0;
+            if let Some(depth) = &state.texture {
+                return Ok(Cow::Owned(depth.clone()));
+            }
+        }
+        // Like the permanent cache: do not hold its mutex during creation,
+        // and publish only a success so the next request can retry.
+        let made = make()?;
+        let mut state = slot.lock().unwrap_or_else(|e| e.into_inner());
+        state.matched = 0;
+        if let Some(depth) = &state.texture {
+            return Ok(Cow::Owned(depth.clone()));
+        }
+        state.texture = Some(made.clone());
+        Ok(Cow::Owned(made))
+    }
+
+    fn present(&self) -> bool {
+        match self {
+            Self::Keep(slot) => slot.get().is_some(),
+            Self::Trim(slot) => slot.lock().unwrap_or_else(|e| e.into_inner()).texture.is_some(),
+        }
+    }
+
+    /// Called only after a same-grid generation successfully reached the graphics timeline.
+    /// The caller retires the returned cache-owner reference behind the
+    /// graphics fence; it may still be named by an older list.
+    fn finish_unscaled(&self, pressure: impl FnOnce() -> bool) -> Option<T> {
+        let Self::Trim(slot) = self else { return None };
+        let aged = slot.lock().unwrap_or_else(|e| e.into_inner()).note_matched();
+        if !aged || !pressure() {
+            return None;
+        }
+        // Sample pressure outside the cache lock; any intervening acquisition
+        // resets the streak and prevents this take.
+        slot.lock().unwrap_or_else(|e| e.into_inner()).take_aged()
+    }
+}
+
+/// A successful graphics-fence submission carrying an original-grid MVFG
+/// generation is the only one that can age the unused scaled scratch.
+pub(crate) fn can_age_scaled_depth(sent: bool, failed: bool, unscaled: bool) -> bool {
+    sent && !failed && unscaled
+}
+
+#[cfg(test)]
+mod scaled_depth_trim_tests {
+    use super::*;
+    use std::{borrow::Cow, sync::Arc};
+
+    #[test]
+    fn only_a_successfully_sent_unscaled_generation_ages_the_scratch() {
+        for sent in [false, true] {
+            for failed in [false, true] {
+                for unscaled in [false, true] {
+                    assert_eq!(can_age_scaled_depth(sent, failed, unscaled), sent && !failed && unscaled);
+                }
+            }
+        }
+        let cache = ScaledDepthCache::new(true);
+        cache.acquire(|| Ok(19)).unwrap();
+        // Failed/unsent/skipped frames cannot age the cache, even if a
+        // recording had prepared a same-grid generation.
+        for _ in 0..SCALED_DEPTH_IDLE_FRAMES * 2 {
+            for (sent, failed, unscaled) in [(false, false, true), (true, true, true), (true, false, false)] {
+                if can_age_scaled_depth(sent, failed, unscaled) {
+                    assert!(cache.finish_unscaled(|| panic!("must not probe pressure")).is_none());
+                }
+            }
+        }
+        assert!(cache.present());
+        for _ in 1..SCALED_DEPTH_IDLE_FRAMES {
+            assert!(cache.finish_unscaled(|| panic!("too young")).is_none());
+        }
+        assert!(can_age_scaled_depth(true, false, true));
+        assert_eq!(cache.finish_unscaled(|| true), Some(19));
+    }
+
+    #[test]
+    fn disabled_cache_keeps_original_borrow_and_does_not_probe_pressure() {
+        let cache = ScaledDepthCache::new(false);
+        assert!(matches!(cache.acquire(|| Ok(42)), Ok(Cow::Borrowed(&42))));
+        for _ in 0..SCALED_DEPTH_IDLE_FRAMES * 2 {
+            assert!(cache.finish_unscaled(|| panic!("disabled trim must not sample pressure")).is_none());
+        }
+        assert!(cache.present());
+        assert_eq!(*cache.acquire(|| panic!("already allocated")).unwrap(), 42);
+    }
+
+    #[test]
+    fn cached_scaled_depth_retires_only_after_matched_frames_and_pressure() {
+        let cache = ScaledDepthCache::new(true);
+        assert!(cache.finish_unscaled(|| panic!("empty cache")).is_none());
+        let created = Arc::new(1);
+        let recording = cache.acquire(|| Ok(Arc::clone(&created))).unwrap().into_owned();
+        assert!(Arc::ptr_eq(&created, &recording));
+        for _ in 1..SCALED_DEPTH_IDLE_FRAMES {
+            assert!(cache.finish_unscaled(|| panic!("too young")).is_none());
+        }
+        assert!(cache.finish_unscaled(|| false).is_none());
+        assert!(cache.present());
+        let retired = cache.finish_unscaled(|| true).expect("aged under pressure");
+        assert!(Arc::ptr_eq(&retired, &recording));
+        assert!(!cache.present());
+        drop(retired);
+        assert_eq!(*recording, 1, "an older recording/retirement reference stays alive");
+        assert!(cache.acquire(|| Err("allocation failed".into())).is_err());
+        assert!(!cache.present());
+        assert_eq!(**cache.acquire(|| Ok(Arc::new(2))).unwrap(), 2);
+    }
+
+    #[test]
+    fn oscillation_and_acquisition_during_pressure_check_reset_age() {
+        let cache = ScaledDepthCache::new(true);
+        cache.acquire(|| Ok(5)).unwrap();
+        for _ in 0..3 {
+            for _ in 1..SCALED_DEPTH_IDLE_FRAMES {
+                assert!(cache.finish_unscaled(|| panic!("too young")).is_none());
+            }
+            assert_eq!(*cache.acquire(|| panic!("still cached")).unwrap(), 5);
+        }
+        for _ in 1..SCALED_DEPTH_IDLE_FRAMES {
+            assert!(cache.finish_unscaled(|| panic!("too young")).is_none());
+        }
+        assert!(cache.finish_unscaled(|| {
+            assert_eq!(*cache.acquire(|| panic!("still cached")).unwrap(), 5);
+            true
+        }).is_none(), "fresh acquisition must defeat stale pressure decision");
+        for _ in 1..SCALED_DEPTH_IDLE_FRAMES {
+            assert!(cache.finish_unscaled(|| panic!("too young")).is_none());
+        }
+        assert_eq!(cache.finish_unscaled(|| true), Some(5));
+    }
+}
+
 /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
 pub(crate) struct Context {
     size: [u32; 2],
     format: DXGI_FORMAT,
     render: [u32; 2],
-    scaled_depth: OnceLock<ID3D12Resource>,
+    scaled_depth: ScaledDepthCache<ID3D12Resource>,
     dilated: ID3D12Resource,
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
@@ -1048,7 +1395,7 @@ impl Context {
             size,
             format,
             render,
-            scaled_depth: OnceLock::new(),
+            scaled_depth: ScaledDepthCache::new(larp_core::switch::asked("LARP_MVFG_SCALED_DEPTH_TRIM") == Some(true)),
             dilated,
             keys,
             levels,
@@ -1069,7 +1416,24 @@ impl Context {
     /// Estimated card memory in bytes, including the optional R32_FLOAT texture once allocated.
     pub(crate) fn memory(&self) -> u64 {
         let [w, h] = self.render;
-        self.base_memory + if self.scaled_depth.get().is_some() { 4 * u64::from(w) * u64::from(h) } else { 0 }
+        self.base_memory + if self.scaled_depth.present() { 4 * u64::from(w) * u64::from(h) } else { 0 }
+    }
+
+    /// After a successfully submitted original-grid generation whose graphics
+    /// fence was signalled, the presenter may retire this scratch with that
+    /// fence. Failed or skipped lists never age or drop the spare.
+    pub(crate) fn retire_unscaled_depth(&self) -> Option<ID3D12Resource> {
+        let old = self
+            .scaled_depth
+            .finish_unscaled(|| crate::cardmem::last_figures().is_some_and(crate::cardmem::Figures::over_target))?;
+        // How often this line comes is how often the texture is made again.
+        let [w, h] = self.render;
+        tracing::info!(
+            size = format_args!("{w}x{h}"),
+            mib = (4 * u64::from(w) * u64::from(h)) >> 20,
+            "MVFG frame generation: the scaled depth is let go, unused while the card holds more than its target"
+        );
+        Some(old)
     }
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
@@ -1095,14 +1459,15 @@ impl Context {
             return Ok(None);
         }
         let scale_depth = f.depth_size != f.render;
-        let depth = if scale_depth {
-            scaled_depth(&self.scaled_depth, || {
+        let scaled = if scale_depth {
+            Some(self.scaled_depth.acquire(|| {
                 let desc = texture_desc(self.render, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
                 make_resource(&desc, HISTORY_REST, "the depth at motion resolution")
-            })?
+            })?)
         } else {
-            f.depth
+            None
         };
+        let depth = scaled.as_deref().unwrap_or(f.depth);
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the frame and context keep the resources alive throughout generation.
         let describe = |r: &ID3D12Resource| unsafe { r.GetDesc() };
@@ -1110,6 +1475,7 @@ impl Context {
             [describe(depth), describe(f.vectors)],
             f.reset,
             f.bare,
+            history_member_reuse_on(),
             describe,
             |desc, what| make_resource(desc, HISTORY_REST, what),
         )?;

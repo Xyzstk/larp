@@ -5432,6 +5432,7 @@ pub(crate) fn present(
     // Set where a generator is given a frame; stays empty if none is.
     let mut without_interface = None;
     let mut replaced_history = None;
+    let mut unscaled_mvfg = false;
     // MVFG's descriptor tables free beside those lists of ours not yet run
     // still name ([`crate::mvfg::Ledger`]), and those this list takes.
     // SAFETY: our fence.
@@ -5615,6 +5616,7 @@ pub(crate) fn present(
                             without_interface = Some(WithoutInterface::of(false, frame.bare));
                             let generated = context.generate(list, &frame).map(|old| {
                                 replaced_history = old;
+                                unscaled_mvfg = frame.depth_size == frame.render;
                             });
                             failure = bare_failure(generated, bare, |bare| {
                                 crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
@@ -5672,6 +5674,16 @@ pub(crate) fn present(
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     // Earlier lists can still name these even though the same MVFG context now owns new copies.
     if let Some(old) = replaced_history {
+        p.retire(Box::new(old));
+    }
+    // A successful submission advanced p.sent and signalled its graphics
+    // fence. Any earlier generation using the scratch is ordered before it.
+    // Failed or skipped generation never ages the optional scaled depth.
+    if crate::mvfg::can_age_scaled_depth(ran, failure.is_some(), unscaled_mvfg)
+        && let Some(feature) = &feature
+        && let Of::Mvfg(context) = &feature.of
+        && let Some(old) = context.retire_unscaled_depth()
+    {
         p.retire(Box::new(old));
     }
     match made {

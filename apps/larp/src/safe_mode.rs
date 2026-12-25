@@ -1042,6 +1042,16 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "keep the ordinary Streamline UI ring lifetime",
         },
         Override {
+            var: "LARP_MVFG_SCALED_DEPTH_TRIM",
+            value: "0".to_owned(),
+            why: "keep the ordinary MVFG scaled depth scratch lifetime",
+        },
+        Override {
+            var: "LARP_MVFG_HISTORY_MEMBER_REUSE",
+            value: "0".to_owned(),
+            why: "experimental MVFG history copy reuse off",
+        },
+        Override {
             var: "LARP_FG_PICTURE_REUSE",
             value: "0".to_owned(),
             why: "experimental frame-generation picture reuse off",
@@ -1330,6 +1340,7 @@ mod tests {
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER_DLL"), Some(""));
         assert_eq!(value(&plan, "LARP_NIS_IDLE_COPY_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_FRAME_GENERATION"), Some("off"));
+        assert_eq!(value(&plan, "LARP_MVFG_HISTORY_MEMBER_REUSE"), Some("0"));
         assert_eq!(value(&plan, "LARP_FG_PICTURE_REUSE"), Some("0"));
         assert_eq!(value(&plan, "LARP_FG_HUDLESS_LAZY"), Some("0"));
         assert_eq!(value(&plan, "LARP_DISPLAY_MODE"), Some("windowed"));
@@ -1500,6 +1511,18 @@ mod tests {
     }
 
     #[test]
+    fn safe_recovery_disables_experimental_scaled_depth_trim() {
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_MVFG_SCALED_DEPTH_TRIM"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_MVFG_SCALED_DEPTH_TRIM").count(), 1);
+            }
+        }
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_MVFG_SCALED_DEPTH_TRIM"), None);
+    }
+
+    #[test]
     fn the_banner_lists_every_override_budget_and_console() {
         let text = banner(&safe_plan());
         for important in [
@@ -1511,6 +1534,7 @@ mod tests {
             "LARP_ADAPTIVE_CARD_HEAPS=0",
             "LARP_LOCAL_SPARE_PRESSURE_TRIM=0",
             "LARP_FRAME_GENERATION=off",
+            "LARP_MVFG_HISTORY_MEMBER_REUSE=0",
             "LARP_FG_PICTURE_REUSE=0",
             "LARP_FG_HUDLESS_LAZY=0",
             "LARP_DISPLAY_MODE=windowed",
@@ -2639,6 +2663,7 @@ mod tests {
         assert_eq!(value(&marker, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&marker, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(value(&marker, "LARP_FRAME_GENERATION"), Some("off"));
+        assert_eq!(value(&marker, "LARP_MVFG_HISTORY_MEMBER_REUSE"), Some("0"));
         assert_eq!(value(&marker, "LARP_FG_PICTURE_REUSE"), Some("0"));
         assert_eq!(value(&marker, "LARP_FG_HUDLESS_LAZY"), Some("0"));
         assert_eq!(value(&marker, "LARP_DISPLAY_MODE"), Some("windowed"));
