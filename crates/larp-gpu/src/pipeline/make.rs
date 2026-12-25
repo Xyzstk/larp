@@ -286,6 +286,16 @@ impl Pending {
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        // None of the three is kept while the card's use is past the preload
+        // ceiling (`LARP_PRELOAD_CARD_TENTHS`): it is still made, and kept if a
+        // draw asks. The card is read only for a pipeline one of them wants.
+        let card_full = (keep_drawn || keep_quad || world) && card_preload_full();
+        if card_full {
+            CARD_PRELOAD_REFUSED.fetch_add(1, Ordering::Relaxed);
+        }
+        let keep_drawn = kept_under_card_ceiling(keep_drawn, card_full);
+        let keep_quad = kept_under_card_ceiling(keep_quad, card_full);
+        let world = kept_under_card_ceiling(world, card_full);
         let always_keep = if compute {
             keep_compute(&self.key)
         } else {
@@ -363,19 +373,7 @@ impl Pending {
             done.notify_all();
             return;
         };
-        // A worker or the progress thread can pause retention while the driver builds.
-        // Check world retention under QUEUE even if it qualified for this sample:
-        // a creation or commit pause can arrive between sampling and release.
-        let keep_finished = always_keep
-            || (made.is_some()
-                && retain_built_graphics(
-                    keep_drawn || keep_quad || self.world.load(Ordering::Relaxed),
-                    &GUARDED_BUILDS,
-                    &DRAWN_COMMIT_LOW,
-                    refresh_drawn_commit_guard,
-                )
-                && (keep_drawn || keep_quad));
-        if made.is_none() || !self.release_if_unasked(keep_finished) {
+        if made.is_none() || !self.release_finished(always_keep, keep_drawn || keep_quad) {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             self.publish(made);
@@ -422,6 +420,31 @@ impl Pending {
         }
     }
 
+    /// Whether a pipeline this worker has made is released again (`true`) or
+    /// kept: the last decision of [`Pending::make_with`]. `drawn_or_quad`: a
+    /// draw of an earlier run or a quad mask variant wanted it kept when the
+    /// making began.
+    ///
+    /// The worker's own answer covers those two only, after the commit sample
+    /// and under the card's preload ceiling by its last reading. A world-load
+    /// place is not part of it on purpose: [`Pending::release_if_unasked`]
+    /// reads the place under [`QUEUE`], against the same two guards
+    /// ([`keeps_world_place`]). So a pipeline made for the world's load alone
+    /// is kept under the ceiling and released past it, as a drawn one is.
+    fn release_finished(&self, always_keep: bool, drawn_or_quad: bool) -> bool {
+        // A worker or the progress thread can pause retention while the driver builds.
+        // Check world retention under QUEUE even if it qualified for this sample:
+        // a creation or commit pause can arrive between sampling and release.
+        let keep_finished = always_keep
+            || (retain_built_graphics(
+                drawn_or_quad || self.world.load(Ordering::Relaxed),
+                &GUARDED_BUILDS,
+                &DRAWN_COMMIT_LOW,
+                refresh_drawn_commit_guard,
+            ) && kept_under_card_ceiling(drawn_or_quad, CARD_PRELOAD_FULL.load(Ordering::Relaxed)));
+        self.release_if_unasked(keep_finished)
+    }
+
     /// Leaves a disk-warmed pipeline available to be queued again. Draws and
     /// world-load creations racing the warmup observe the decision under QUEUE.
     pub(super) fn release_if_unasked(&self, keep_resident: bool) -> bool {
@@ -430,7 +453,11 @@ impl Pending {
         }
         let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if self.asked.load(Ordering::Relaxed) != u64::MAX
-            || kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
+            || keeps_world_place(
+                self.world.load(Ordering::Relaxed),
+                DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                CARD_PRELOAD_FULL.load(Ordering::Relaxed),
+            )
         {
             return false;
         }
@@ -879,6 +906,190 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 
 fn keep_drawn_pipeline(key: &str) -> bool {
     keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+}
+
+/// The card's use, in tenths of its budget, past which no more drawn
+/// pipelines, quad mask variants or world-load pipelines are kept
+/// resident ([`card_allows_preload`]). They are still made, and used when a
+/// draw asks; one nothing has asked for is released as an unasked one is,
+/// and its first draw makes it again from its blob.
+///
+/// A kept host pipeline's code lies in the card's memory, in no pool of
+/// `crate::hostmem`, and the commit guard above only sees the PC's side.
+/// `drawn-pipelines.txt` grows with every session, so a warm start keeps
+/// more than the one before: vodka-rdna saw `drawn_preloads` go from 12 to
+/// 3,804 after a 2.5 h session, and on 8-12 GB AMD cards the world's
+/// placeable copies then went to the PC's memory instead (the copies are
+/// placed on the card under four fifths of the budget,
+/// `cardmem::Snapshot::placement_cap_with_pending`). With frame generation's
+/// context on top the device was removed (0x887A0006), on warm starts only.
+/// Six tenths leaves the copies a fifth of the budget under their own cap.
+///
+/// The default with AMD's Windows driver only ([`preload_card_tenths_for`]).
+/// What a kept pipeline takes of the card is the driver's choice, and nothing
+/// larp can read tells it. NVIDIA's Windows driver counts none of it, however
+/// many are kept: there a ceiling would only bring the first-draw hitches
+/// back, as an 8 GB card in play is past six tenths nearly all the time.
+/// `LARP_PRELOAD_CARD_TENTHS` sets it on any card; 0 removes it.
+const PRELOAD_CARD_TENTHS: u64 = 6;
+
+/// How long one reading of the card's figures decides
+/// ([`card_preload_full`]): workers making thousands of pipelines a second
+/// at a warm start share it, and while no frame runs (the menu's hold) a
+/// reading can be a fresh look at the system (`crate::cardmem::figures`).
+const CARD_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Keeping is paused: the card's use passed the ceiling and has not yet
+/// fallen to the resume threshold ([`card_full_next`]), so this can stay true
+/// below the ceiling while use is in the resume band. Set at the last
+/// reading ([`card_preload_full`]). Read without a new reading where [`QUEUE`] or a
+/// title lock is held ([`Pending::release_if_unasked`],
+/// [`mark_for_world_load`]): a look must not be taken there.
+static CARD_PRELOAD_FULL: AtomicBool = AtomicBool::new(false);
+/// The ceiling was said in the log once at info ([`card_preload_full`]).
+static CARD_PRELOAD_WARNED: AtomicBool = AtomicBool::new(false);
+/// Pipelines wanted resident that the ceiling left unkept.
+static CARD_PRELOAD_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_PRELOAD_CARD_TENTHS` as read (`None`: unset, empty or not a
+/// number): 0 to 10, or the host's default: [`PRELOAD_CARD_TENTHS`] with AMD's
+/// Windows driver (`amd_windows`), no ceiling elsewhere. A value past 10 (a
+/// percentage, say) keeps the default rather than quietly lifting the
+/// ceiling past the budget.
+fn preload_card_tenths_for(asked: Option<u64>, amd_windows: bool) -> u64 {
+    match asked {
+        Some(tenths) if tenths <= 10 => tenths,
+        _ if amd_windows => PRELOAD_CARD_TENTHS,
+        _ => 0,
+    }
+}
+
+fn preload_card_tenths() -> u64 {
+    static TENTHS: OnceLock<u64> = OnceLock::new();
+    *TENTHS.get_or_init(|| {
+        let asked = larp_core::switch::number::<u64>("LARP_PRELOAD_CARD_TENTHS");
+        // (A pipeline is being made: the host's vendor is known.)
+        let amd_windows = crate::host::is_amd_on_windows();
+        let tenths = preload_card_tenths_for(asked, amd_windows);
+        if asked.is_some_and(|t| t != tenths) {
+            tracing::warn!(
+                asked = asked.unwrap_or_default(),
+                tenths,
+                "pipelines: LARP_PRELOAD_CARD_TENTHS takes 0 to 10 tenths of the card's budget; the default is kept"
+            );
+        }
+        if amd_windows || tenths != 0 {
+            tracing::info!(tenths, "pipelines: card memory ceiling on kept pipelines (LARP_PRELOAD_CARD_TENTHS; 0: none)");
+        }
+        tenths
+    })
+}
+
+/// Whether the card's `(budget, used)` leaves room to keep another pipeline
+/// resident under `tenths` of the budget ([`PRELOAD_CARD_TENTHS`]): at the
+/// ceiling it still does, past it not. Always with a `tenths` of 0 (no
+/// ceiling), with no figures, or with a budget of 0, which gives no sign of
+/// a full card (`crate::cardmem` reads it so too).
+fn card_allows_preload(card: Option<(u64, u64)>, tenths: u64) -> bool {
+    match card {
+        Some((budget, used)) if tenths != 0 && budget != 0 => used <= (budget / 10).saturating_mul(tenths),
+        _ => true,
+    }
+}
+
+/// Once past the ceiling, keeping resumes only when the card's use is this
+/// fraction of its budget under it (a twentieth: half a tenth, so 55% under
+/// the default 60%). Without a gap, the pipelines kept at a resume pushed
+/// the use straight back past the ceiling, and the next reading stopped
+/// keeping again: every [`CARD_SAMPLE_INTERVAL`] near the line, kept and
+/// unkept pipelines alternated. A twentieth is 355 MB of a 7.1 GB budget,
+/// more than the room the card's figures move by between readings (what no
+/// pool names grows with the system's budget: `cardmem`'s target keeps a
+/// thirty-second, at least 160 MB, for it) and more than a warm start's
+/// workers keep in one interval, while 55% still leaves a fair share of the
+/// card to keep pipelines in on an 8 GB card.
+const PRELOAD_CARD_RESUME_GAP: u64 = 20;
+
+/// Whether the card's use is past the ceiling after a reading of `card`
+/// (`(budget, used)`), given whether it was (`was_full`): it stops keeping
+/// past the ceiling ([`card_allows_preload`]), and resumes only at or under
+/// the ceiling less [`PRELOAD_CARD_RESUME_GAP`]ths of the budget, so that
+/// a use on the line does not switch keeping on and off every reading. Never
+/// full with a `tenths` of 0 (no ceiling), with no figures, or with a budget
+/// of 0.
+fn card_full_next(was_full: bool, card: Option<(u64, u64)>, tenths: u64) -> bool {
+    if !was_full {
+        return !card_allows_preload(card, tenths);
+    }
+    match card {
+        Some((budget, used)) if tenths != 0 && budget != 0 => {
+            used > card_resume_at(budget, tenths)
+        }
+        _ => false,
+    }
+}
+
+/// The use at or under which keeping resumes once past the ceiling
+/// ([`card_full_next`]).
+fn card_resume_at(budget: u64, tenths: u64) -> u64 {
+    (budget / 10).saturating_mul(tenths).saturating_sub(budget / PRELOAD_CARD_RESUME_GAP)
+}
+
+/// Whether the card's use is past the ceiling ([`card_full_next`]), by a
+/// reading at most [`CARD_SAMPLE_INTERVAL`] old, published in
+/// [`CARD_PRELOAD_FULL`]. Never under [`QUEUE`] or a title lock: a new
+/// reading takes the card's look. Never without a ceiling. The previous
+/// state is read and the new one stored under `LAST`'s lock, so two
+/// readers never decide from the same previous state.
+fn card_preload_full() -> bool {
+    let tenths = preload_card_tenths();
+    if tenths == 0 {
+        return false;
+    }
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    cached(&LAST, Instant::now(), CARD_SAMPLE_INTERVAL, || {
+        let card = crate::cardmem::figures().map(|f| (f.budget, f.used));
+        let full = card_full_next(CARD_PRELOAD_FULL.load(Ordering::Relaxed), card, tenths);
+        if CARD_PRELOAD_FULL.swap(full, Ordering::Relaxed) != full {
+            let (budget_mib, used_mib) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+            let ceiling_mib = card.map_or(0, |(b, _)| (b / 10).saturating_mul(tenths) >> 20);
+            let resume_mib = card.map_or(0, |(b, _)| card_resume_at(b, tenths) >> 20);
+            if full && !CARD_PRELOAD_WARNED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    card_used_mib = used_mib,
+                    card_budget_mib = budget_mib,
+                    ceiling_mib,
+                    resume_mib,
+                    tenths,
+                    "pipelines: card memory reached the preload ceiling; drawn pipelines, quad mask variants and world-load pipelines made from now on are not kept until it is back under the resume threshold (still made, and used when a draw asks)"
+                );
+            } else {
+                tracing::debug!(
+                    card_used_mib = used_mib,
+                    card_budget_mib = budget_mib,
+                    ceiling_mib,
+                    resume_mib,
+                    full,
+                    "pipelines: card memory preload ceiling"
+                );
+            }
+        }
+        full
+    })
+}
+
+/// A pipeline `wanted` resident by the drawn-pipeline, quad mask variant or
+/// world-load retention is kept: not while the card's use is past the
+/// preload ceiling (`card_full`, [`card_preload_full`]).
+fn kept_under_card_ceiling(wanted: bool, card_full: bool) -> bool {
+    wanted && !card_full
+}
+
+/// Whether a pipeline holding a world-load place (`world`) stays kept when
+/// released unasked ([`Pending::release_if_unasked`]): under both the commit
+/// guard and the card's preload ceiling.
+fn keeps_world_place(world: bool, commit_low: bool, card_full: bool) -> bool {
+    kept_under_card_ceiling(kept_under_commit_guard(world, commit_low), card_full)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -2560,7 +2771,12 @@ fn mark_for_world_load(p: &Pending) {
             // QUEUE before taking either sampling lock or calling the OS.
             continue;
         }
-        if world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+        // No new place while the card's use is past the preload ceiling, by its
+        // last reading: no look is taken here, under QUEUE.
+        if kept_under_card_ceiling(
+            world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)),
+            CARD_PRELOAD_FULL.load(Ordering::Relaxed),
+        ) {
             WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed);
             p.world.store(true, Ordering::Relaxed);
         }
@@ -3219,6 +3435,13 @@ fn progress() {
                     }
                 }
             }
+            // Past the card's preload ceiling, read again here too: a world-load
+            // creation refused a place reads the last reading only (under
+            // QUEUE), and with none marked no worker would read the card again.
+            // Under the ceiling nothing is read here.
+            if CARD_PRELOAD_FULL.load(Ordering::Relaxed) {
+                card_preload_full();
+            }
             // With `GUARD_REFRESH` released: the pause was seen here or elsewhere.
             if DXIL_EVICTION_ASKED.swap(false, Ordering::Relaxed) {
                 super::evict_dxil();
@@ -3278,6 +3501,7 @@ fn progress() {
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                        not_kept_card_ceiling = CARD_PRELOAD_REFUSED.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
@@ -6493,6 +6717,58 @@ mod tests {
         }
 
         #[test]
+        fn a_finished_world_load_pipeline_is_kept_under_the_card_ceiling_and_released_past_it() {
+            isolated(|| {
+                // Made for the world's load alone: nothing has asked for it, no
+                // draw of an earlier run and no quad mask variant wanted it kept.
+                // It takes its place while the card is under the ceiling.
+                let world_only = || {
+                    CARD_PRELOAD_FULL.store(false, Ordering::Relaxed);
+                    let p = making();
+                    queue(&p, true);
+                    assert!(p.world.load(Ordering::Relaxed));
+                    p
+                };
+
+                // Under the ceiling it is kept, with its place.
+                let kept = world_only();
+                assert!(!kept.release_finished(false, false), "world-load pipeline released under the ceiling");
+                assert!(kept.world.load(Ordering::Relaxed));
+                assert_eq!(kept.queue_state.load(Ordering::Relaxed), MAKING);
+                assert!(!kept.warmed.load(Ordering::Relaxed));
+                assert_eq!(WORLD_LOAD_MARKED.load(Ordering::Relaxed), 2);
+
+                // Past it, by the last reading, it is released and gives its place back.
+                let released = world_only();
+                assert_eq!(WORLD_LOAD_MARKED.load(Ordering::Relaxed), 3);
+                CARD_PRELOAD_FULL.store(true, Ordering::Relaxed);
+                assert!(released.release_finished(false, false), "world-load pipeline kept past the ceiling");
+                assert!(!released.world.load(Ordering::Relaxed));
+                assert_eq!(released.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+                assert!(released.warmed.load(Ordering::Relaxed));
+                assert_eq!(WORLD_LOAD_MARKED.load(Ordering::Relaxed), 2);
+
+                // A drawn one without a place goes the same two ways.
+                CARD_PRELOAD_FULL.store(false, Ordering::Relaxed);
+                assert!(!making().release_finished(false, true), "drawn pipeline released under the ceiling");
+                CARD_PRELOAD_FULL.store(true, Ordering::Relaxed);
+                assert!(making().release_finished(false, true), "drawn pipeline kept past the ceiling");
+
+                // One neither wanted is released under the ceiling as before, and
+                // the ceiling takes nothing from one kept whatever the card says,
+                // nor from one a draw has asked for.
+                CARD_PRELOAD_FULL.store(false, Ordering::Relaxed);
+                assert!(making().release_finished(false, false));
+                CARD_PRELOAD_FULL.store(true, Ordering::Relaxed);
+                assert!(!making().release_finished(true, false));
+                let asked = making();
+                asked.asked.store(1, Ordering::Relaxed);
+                assert!(!asked.release_finished(false, false));
+                assert_eq!(WORLD_LOAD_MARKED.load(Ordering::Relaxed), 2);
+            });
+        }
+
+        #[test]
         fn world_load_places_taken_at_once_never_pass_the_cap() {
             isolated(|| {
                 for places in [1, 3, 7] {
@@ -9481,6 +9757,140 @@ mod tests {
         assert!(!keeps_quad_variant(true, true));
         assert!(!keeps_quad_variant(false, false));
         assert!(!keeps_quad_variant(false, true));
+    }
+
+    #[test]
+    fn kept_pipelines_stop_past_six_tenths_of_the_card_budget() {
+        const GIB: u64 = 1 << 30;
+        // An 8 GB card's budget, as the system gives it.
+        let budget = 71 * GIB / 10;
+        let ceiling = budget / 10 * PRELOAD_CARD_TENTHS;
+        let six = PRELOAD_CARD_TENTHS;
+        assert_eq!(six, 6);
+        assert!(card_allows_preload(Some((budget, 2 * GIB)), six));
+        assert!(card_allows_preload(Some((budget, ceiling)), six), "at the ceiling");
+        assert!(!card_allows_preload(Some((budget, ceiling + 1)), six), "past it");
+        assert!(!card_allows_preload(Some((budget, budget)), six));
+        assert!(!card_allows_preload(Some((budget, 2 * budget)), six), "over budget");
+        // The world's copies keep a fifth of the budget under their own cap
+        // (four fifths, `cardmem::Snapshot::placement_cap_with_pending`).
+        assert_eq!(budget / 10 * 8 - ceiling, budget / 10 * 2);
+        // No figures, or a budget of 0: no sign of a full card.
+        assert!(card_allows_preload(None, six));
+        assert!(card_allows_preload(Some((0, 4 * GIB)), six));
+        // `LARP_PRELOAD_CARD_TENTHS=0`: no ceiling, however full the card.
+        assert!(card_allows_preload(Some((budget, 2 * budget)), 0));
+        // Another ceiling moves the line with it.
+        assert!(card_allows_preload(Some((budget, budget / 10 * 8)), 8));
+        assert!(!card_allows_preload(Some((budget, budget / 10 * 8 + 1)), 8));
+        assert!(card_allows_preload(Some((budget, budget)), 10));
+        assert!(!card_allows_preload(Some((budget, budget + 1)), 10));
+    }
+
+    /// Feeds `uses` (bytes of `budget`) through [`card_full_next`] in turn,
+    /// from not full: the state after each reading.
+    fn card_states(budget: u64, tenths: u64, uses: &[u64]) -> Vec<bool> {
+        let mut full = false;
+        uses.iter()
+            .map(|&used| {
+                full = card_full_next(full, Some((budget, used)), tenths);
+                full
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_card_ceiling_stops_past_the_line_and_resumes_a_twentieth_under_it() {
+        const GIB: u64 = 1 << 30;
+        let budget = 71 * GIB / 10;
+        let six = PRELOAD_CARD_TENTHS;
+        let ceiling = budget / 10 * six;
+        let resume = card_resume_at(budget, six);
+        assert_eq!(resume, ceiling - budget / 20, "half a tenth under the ceiling");
+        assert_eq!(resume * 100 / budget, 55, "55% of the budget");
+        // Rising: still keeping at the ceiling, stopped one byte past it.
+        assert!(!card_full_next(false, Some((budget, ceiling)), six));
+        assert!(card_full_next(false, Some((budget, ceiling + 1)), six));
+        // Not full and in the gap: keeping goes on (the gap only holds a stop).
+        assert!(!card_full_next(false, Some((budget, resume + 1)), six));
+        // Full and anywhere in the gap, the ceiling itself included: still stopped.
+        for used in [ceiling + 1, ceiling, ceiling - 1, resume + (ceiling - resume) / 2, resume + 1] {
+            assert!(card_full_next(true, Some((budget, used)), six), "{used}");
+        }
+        // Falling to the resume point, or under it: keeping resumes.
+        assert!(!card_full_next(true, Some((budget, resume)), six));
+        assert!(!card_full_next(true, Some((budget, GIB)), six));
+        // No figures, a zero budget or no ceiling end a stop.
+        assert!(!card_full_next(true, None, six));
+        assert!(!card_full_next(true, Some((0, budget)), six));
+        assert!(!card_full_next(true, Some((budget, 2 * budget)), 0));
+        assert!(!card_full_next(false, Some((budget, 2 * budget)), 0));
+        // The smallest ceiling still has a resume point at or under it.
+        assert_eq!(card_resume_at(budget, 1), budget / 10 - budget / 20);
+    }
+
+    #[test]
+    fn a_use_on_the_card_ceiling_does_not_flap() {
+        const MIB: u64 = 1 << 20;
+        let budget = 7100 * MIB;
+        let six = PRELOAD_CARD_TENTHS;
+        let ceiling = budget / 10 * six;
+        let resume = card_resume_at(budget, six);
+        // Kept pipelines push the use past the line; unkept ones let it settle
+        // just under; it wobbles round the line for a while. One stop, no flapping.
+        let wobble = [ceiling - 40 * MIB, ceiling + MIB, ceiling - MIB, ceiling + 30 * MIB, ceiling - 60 * MIB, ceiling + 5 * MIB, ceiling - 100 * MIB, ceiling];
+        let states = card_states(budget, six, &wobble);
+        assert_eq!(states, [false, true, true, true, true, true, true, true]);
+        // The single-reading rule alone would have switched six times.
+        let flips_without_gap = wobble.windows(2).filter(|w| (w[0] > ceiling) != (w[1] > ceiling)).count();
+        assert!(flips_without_gap >= 6, "{flips_without_gap}");
+        // Only a fall past the gap resumes, and a later rise past the line stops again.
+        let states = card_states(budget, six, &[ceiling + MIB, resume + MIB, resume, resume + MIB, ceiling, ceiling + MIB]);
+        assert_eq!(states, [true, true, false, false, false, true]);
+    }
+
+    #[test]
+    fn the_card_ceiling_reads_zero_to_ten_tenths() {
+        // Unset: six tenths with AMD's Windows driver, no ceiling on any other host.
+        for (amd_windows, default) in [(true, 6), (false, 0)] {
+            assert_eq!(preload_card_tenths_for(None, amd_windows), default);
+            for tenths in 0..=10 {
+                assert_eq!(preload_card_tenths_for(Some(tenths), amd_windows), tenths);
+            }
+            // A percentage is not taken for tenths: the default stands.
+            for past in [11, 60, u64::MAX] {
+                assert_eq!(preload_card_tenths_for(Some(past), amd_windows), default, "{past}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_card_ceiling_stops_only_the_retention_it_guards() {
+        // Under the ceiling every retention is as it was.
+        for wanted in [false, true] {
+            assert_eq!(kept_under_card_ceiling(wanted, false), wanted);
+        }
+        assert!(!kept_under_card_ceiling(true, true));
+        assert!(!kept_under_card_ceiling(false, true));
+        // A world-load place is kept under both the commit guard and the card.
+        assert!(keeps_world_place(true, false, false));
+        assert!(!keeps_world_place(true, true, false), "commit low");
+        assert!(!keeps_world_place(true, false, true), "card past the ceiling");
+        assert!(!keeps_world_place(false, false, false));
+        // Under the ceiling a world place reads exactly as the commit guard alone.
+        for (world, low) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(keeps_world_place(world, low, false), kept_under_commit_guard(world, low));
+        }
+    }
+
+    #[test]
+    fn a_pipeline_a_draw_asked_for_is_kept_past_the_card_ceiling() {
+        // The ceiling only decides `keep_resident`: an asked pipeline is never
+        // released by `release_if_unasked`, whatever it is told.
+        let p = Pending::new(Vec::new(), None);
+        p.asked.store(7, Ordering::Relaxed);
+        assert!(!p.needs_blob_only(kept_under_card_ceiling(true, true)));
+        assert!(!p.release_if_unasked(kept_under_card_ceiling(true, true)));
     }
 
     #[test]

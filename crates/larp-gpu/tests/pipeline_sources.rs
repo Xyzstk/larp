@@ -18,6 +18,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("barriers", "runtime resource state transition emission on command lists"),
     ("bufobj", "buffer allocation and GPU address placement, not PSO descriptions"),
     ("capture", "runtime frame capture triggers and PIX/RenderDoc markers"),
+    ("cardmem", "runtime card-memory budget and usage readings; the preload ceiling decides whether a pipeline is kept, never its description"),
     ("cardzones", "VRAM heap allocation zone counters and logging"),
     ("commit_pressure", "runtime Windows system-commit headroom sampler for mip and texture-heap trimming"),
     ("constcheck", "diagnostics-only constant buffer content validation"),

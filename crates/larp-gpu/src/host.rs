@@ -177,6 +177,11 @@ pub(crate) fn is_nvidia_on_windows() -> bool {
     nvidia_driver_for_host(on_wine(), Some(host_vendor()), None)
 }
 
+/// Whether the host is an AMD card on AMD's own Windows driver (not under Wine).
+pub(crate) fn is_amd_on_windows() -> bool {
+    crate::hwinfo::Vendor::of(host_vendor()) == crate::hwinfo::Vendor::Amd && !on_wine()
+}
+
 /// [`is_intel`] and [`is_intel_vendor`] of an adapter's vendor id, under Wine or not.
 fn intel_for(vendor: u32, wine: bool) -> (bool, bool) {
     (vendor == INTEL && !wine, vendor == INTEL)
