@@ -5947,7 +5947,8 @@ impl MockTakenForTest {
             },
         );
 
-        let mut staging_backing = vec![0xFFu8; 4096];
+        // Room for sixteen whole uploads: nothing is given back during a test.
+        let mut staging_backing = vec![0xFFu8; 4096.max(16 * len)];
         let staging_ptr = staging_backing.as_mut_ptr();
         let prev_staging = {
             let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -9412,6 +9413,72 @@ mod tests {
         assert!(mock.queued());
         mock.drain_into(&mut gpu);
         assert_eq!(gpu[..], title[..]);
+    }
+
+    /// The same with a buffer large enough to be compared, and compared already:
+    /// what goes up while another lock is open leaves the baseline behind, so the
+    /// next close with none open sends the whole buffer, and only then are
+    /// changes alone sent again.
+    #[test]
+    fn a_compared_copy_starts_over_after_closes_beside_an_open_lock() {
+        const LEN: usize = 64 << 10;
+        const AT: usize = 32 << 10;
+        let mut title = vec![0x11u8; LEN];
+        let base = title.as_ptr() as usize;
+        crate::regions::reserved(base, LEN, 0x2000_3000, 0x283, 0x2404, false);
+        let mock = MockTakenForTest::with_mirror(base, LEN, Some(crate::dirty_upload::Mirror::default()));
+        let close = |window: Option<(usize, usize)>| {
+            assert_eq!(taken_lock_written(base as u64, window), Some(true));
+        };
+        // The bytes that go up, on a ground of 0xEE.
+        let sent = || {
+            assert!(mock.queued());
+            let mut up = vec![0xEEu8; LEN];
+            mock.drain_into(&mut up);
+            up
+        };
+        let only = |title: &[u8], a: usize, b: usize| {
+            let mut up = vec![0xEEu8; LEN];
+            up[a..b].copy_from_slice(&title[a..b]);
+            up
+        };
+        let baseline = || mock.copy.mirror.as_ref().unwrap().lock().unwrap().baseline().to_vec();
+
+        // Warm: the fourth close makes the baseline, the fifth is compared with it.
+        for _ in 0..4 {
+            close(None);
+            assert!(sent() == title);
+        }
+        assert!(baseline() == title);
+        title[100..104].fill(2);
+        close(None);
+        assert!(sent() == only(&title, 100, 104));
+        close(None);
+        assert!(!mock.queued(), "nothing changed");
+
+        let resource = crate::wcheap::Resource { mem_flags: 4, bind: 0x80, memory: base, len: LEN };
+        let sibling = crate::wcheap::Lock { ptr: base + AT, size: 16, mode: 2, resource: Some(resource) };
+        crate::wcheap::locked(sibling);
+        let before = baseline();
+        title[..16].fill(3);
+        close(Some((base, 16)));
+        assert!(sent() == only(&title, 0, 16), "an exact close sends its own window");
+        title[200..204].fill(4);
+        close(None);
+        assert!(sent() == title, "one without an extent sends the whole copy");
+        title[AT..AT + 16].fill(5);
+        crate::wcheap::unlocking(sibling);
+        assert!(sent() == only(&title, AT, AT + 16));
+        assert!(baseline() == before, "no close beside an open lock is compared or kept");
+
+        // Back to what the old baseline holds: compared with that, these bytes would stay behind.
+        title[..16].fill(0x11);
+        close(None);
+        assert!(sent() == title, "the first close with no lock open sends everything");
+        assert!(baseline() == title);
+        title[300..304].fill(6);
+        close(None);
+        assert!(sent() == only(&title, 300, 304));
     }
 
     #[test]
