@@ -576,28 +576,53 @@ pub(crate) fn bound_split(
     src: (&ID3D12Resource, u64),
     plan: SplitPlan,
 ) -> Option<(ID3D12Resource, u64)> {
-    let spec = (2, PART_BYTES as u32, 1);
-    validate_layout(spec, src.1, None)?;
+    bound(list, (2, PART_BYTES as u32, 1), src, None, plan.mode.bytes(), IN_PARTS)
+}
+
+/// The same for the records of an indirect call that runs as the title made it, of the kind, the
+/// stride and the most records in `spec`, with the title's `count` of them if it gives one: used
+/// while the numbers may be old memory (`crate::unwritten`). They lie in the scratch buffer as
+/// the title's do in its own. The buffer and where they begin.
+pub(crate) fn bound_call(
+    list: &HostList,
+    spec: (u32, u32, u32),
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, at)| at))?;
+    bound(list, spec, src, count, bytes, 0)
+}
+
+/// The clamp of [`bound_split`] and [`bound_call`] into `bytes` of the scratch buffer.
+fn bound(
+    list: &HostList,
+    spec: (u32, u32, u32),
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    bytes: u64,
+    how: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    validate_layout(spec, src.1, count.map(|(_, at)| at))?;
     let c = clamp()?;
     if crate::barriers::scoped_rt_barriers() {
         // Validate slot and clamp addresses before touching `list.budget()`, so a
         // list where no clamp actually dispatches never zeroes or reads back `card_budget`.
-        let Some((dst, at)) = list.indirect_slot(plan.mode.bytes()) else {
+        let Some((dst, at)) = list.indirect_slot(bytes) else {
             #[cfg(feature = "diagnostics")]
             list.note_budget_clamp_skipped();
             return None;
         };
-        if !can_record_clamp_at((&dst, at), src, None, spec) {
+        if !can_record_clamp_at((&dst, at), src, count, spec) {
             #[cfg(feature = "diagnostics")]
             list.note_budget_clamp_skipped();
             return None;
         }
         let budget = list.budget()?;
-        return clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at));
+        return clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how).then_some((dst, at));
     }
     let budget = list.budget()?;
-    let (dst, at) = list.indirect_slot(plan.mode.bytes())?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.

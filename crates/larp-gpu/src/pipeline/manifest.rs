@@ -457,6 +457,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_RECORD_PRIORITY",
     // The bound on the title's per-frame object list; no pipeline input.
     "LARP_INSTANCE_LIST_GUARD",
+    // Whether indirect calls are bounded while a compute program is missing (`crate::unwritten`).
+    "LARP_INDIRECT_MISSING_GUARD",
     // Which threads translate recorded lists; scheduling only, not a PSO input.
     "LARP_DEFER_LISTS",
     // How long a command allocator lives.
@@ -2382,6 +2384,7 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FRAMES"));
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FULL"));
         assert!(!affects_blobs(OsStr::new("LARP_COMPUTE_RUN")));
+        assert!(!affects_blobs(OsStr::new("LARP_INDIRECT_MISSING_GUARD")));
         assert!(!affects_blobs(OsStr::new("LARP_MVFG_SCALED_DEPTH_TRIM")));
         assert!(affects_blobs(OsStr::new("LARP_MVFG_SCALED_DEPTH_TRIM_EXTRA")));
         assert!(RUNTIME_ONLY.contains(&"LARP_RECORD_POOL"));

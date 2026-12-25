@@ -8849,6 +8849,7 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             list.draw_counts.dropped();
+            crate::pipeline::note_unwritten(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -8871,6 +8872,7 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             list.draw_counts.dropped();
+            crate::pipeline::note_unwritten(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -11863,8 +11865,15 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> Prepare {
+        const DRAW: u32 = 0;
+        const INDEXED: u32 = 1;
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            if kind == DISPATCH {
+                crate::pipeline::note_unwritten(self.pipeline as This);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -11877,10 +11886,6 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) {
             return Prepare::Dropped;
         }
-        const DRAW: u32 = 0;
-        const INDEXED: u32 = 1;
-        const DISPATCH: u32 = 2;
-        const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
             return Prepare::MaskedOut;
@@ -11892,6 +11897,9 @@ impl State {
         let p = match crate::pipeline::host_pipeline_for_draw(self.pipeline as This) {
             Ok(p) => p,
             Err(why) => {
+                if kind == DISPATCH {
+                    crate::pipeline::note_unwritten(self.pipeline as This);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::pipeline::note_drop(self.pipeline as This);
@@ -11984,9 +11992,16 @@ impl State {
         } else {
             None
         };
+        // While a compute program is missing, what this reads may be old memory.
+        let numbers = if parts.is_none() && max != 0 {
+            crate::unwritten::numbers()
+        } else {
+            crate::unwritten::Numbers::Written
+        };
         #[cfg(feature = "diagnostics")]
-        let exempt = facts.filter(|_| parts.is_none()).map(|facts| facts.bound);
-        let (bounded, at) = {
+        let mut exempt = facts.filter(|_| parts.is_none()).map(|facts| facts.bound);
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+        let (bounded, at, unclamped) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
@@ -12002,17 +12017,35 @@ impl State {
             // record changed the counts of none. The list's budget does not
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
-            // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
-            let bounded = if let Some((_, plan, _)) = &parts {
-                crate::barriers::flush_lazy(list);
-                list.leave_mesh();
-                crate::indirect::bound_split(list, (&args.buffer, offset), *plan)
-            } else {
-                Some((args.buffer.clone(), offset))
+            // records into a place of a scratch buffer. So is any record
+            // while a dispatch waits for its program or went without
+            // (`crate::unwritten`): no writer stands behind it then.
+            let own = parts.is_none().then(|| (args.buffer.clone(), offset));
+            let clamped = match &parts {
+                Some((_, plan, _)) => {
+                    crate::barriers::flush_lazy(list);
+                    list.leave_mesh();
+                    crate::indirect::bound_split(list, (&args.buffer, offset), *plan)
+                }
+                None if numbers != crate::unwritten::Numbers::Written => {
+                    crate::barriers::flush_lazy(list);
+                    list.leave_mesh();
+                    let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                    crate::indirect::bound_call(list, (kind, stride, max), (&args.buffer, offset), count)
+                }
+                None => None,
             };
+            let unclamped = clamped.is_none();
+            #[cfg(feature = "diagnostics")]
+            if !unclamped {
+                exempt = None;
+            }
+            let bounded = clamped.or(own.filter(|_| numbers != crate::unwritten::Numbers::Missing));
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                if kind == DISPATCH {
+                    crate::pipeline::note_unwritten(self.pipeline as This);
+                }
                 return self.lost(Lost::Arguments);
             };
             #[cfg(feature = "diagnostics")]
@@ -12033,7 +12066,7 @@ impl State {
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at)
+            (bounded, at, unclamped)
         };
         let prepared = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -12075,8 +12108,8 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if parts.is_some() {
-                    Err("clamped into the scratch buffer in parts: not read".to_owned())
+                host: if !unclamped {
+                    Err("clamped into the scratch buffer: not read".to_owned())
                 } else {
                     Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
                 },
@@ -12161,7 +12194,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
-        self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        self.note_views(list, kind == DISPATCH, Some(unclamped.then_some((arguments, len))));
         if kind == DISPATCH {
             list.draw_counts.dispatched();
         } else {

@@ -164,11 +164,12 @@ impl Pending {
             .get_or_init(|| Box::new(super::grace::Grace::new()))
     }
 
-    /// Pre-populated ready [`Pending`] for CPU unit tests (no D3D12 device).
+    /// Pre-populated ready [`Pending`] for CPU unit tests (no D3D12 device):
+    /// made, or refused with no `host`.
     #[cfg(test)]
-    pub(crate) fn ready_for_test(shaders: Vec<Arc<Shader>>, host: HostPipeline) -> Arc<Self> {
+    pub(crate) fn ready_for_test(shaders: Vec<Arc<Shader>>, host: Option<HostPipeline>) -> Arc<Self> {
         let p = Self::with_key(shaders, None, String::new());
-        let _ = p.made.set(Some(host));
+        let _ = p.made.set(host);
         Arc::new(p)
     }
 
@@ -1368,6 +1369,9 @@ fn run_first_use_wait(
     wait_for: impl FnOnce(),
     budgeted_wait: impl FnOnce(),
 ) {
+    // (What indirect calls recorded meanwhile read may not be written.)
+    let _waits = (pending.computes() && super::writes_buffers(&pending.shaders))
+        .then(crate::unwritten::waits);
     // Derive the base/quad relationship here so tests exercise the same decision
     // that `ready` makes, rather than passing a precomputed boolean.
     if pending.base.is_none() && super::requires_cull_wait(&pending.shaders) {
@@ -6646,6 +6650,24 @@ mod tests {
         run_first_use_wait(&ordinary, || waited = true, || budgeted = true);
         assert!(!waited);
         assert!(budgeted);
+    }
+
+    /// (In a process of its own: what is counted is the whole process's.)
+    #[test]
+    fn indirect_calls_are_told_while_a_dispatch_waits_for_its_program() {
+        use crate::unwritten::{Numbers, numbers};
+        super::super::isolated_pipeline_test(&[("LARP_INDIRECT_MISSING_GUARD", "")], || {
+            for (stage, expected) in [("compute", Numbers::Waited), ("pixel", Numbers::Written)] {
+                for cull in [false, true] {
+                    let program = Pending::new(vec![shader_with_cull(stage, "a program", cull)], None);
+                    let seen = std::cell::RefCell::new(Vec::new());
+                    let see = || seen.borrow_mut().push(numbers());
+                    run_first_use_wait(&program, see, see);
+                    assert_eq!(seen.into_inner(), [expected], "{stage}, a culling program: {cull}");
+                    assert_eq!(numbers(), Numbers::Written, "{stage}: after the wait");
+                }
+            }
+        });
     }
 
     #[test]

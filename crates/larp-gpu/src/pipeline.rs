@@ -1279,6 +1279,27 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
+/// Whether a program of `shaders` may store into a buffer, and so write the
+/// numbers of an indirect call: so taken for one not translated (yet).
+fn writes_buffers(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|shader| {
+        shader.translated.get().and_then(Option::as_ref).is_none_or(|t| t.stores || t.stores_by_address)
+    })
+}
+
+/// A dispatch of `this` is left out because its program is not there: what it
+/// writes stays old memory (`crate::unwritten`). Nothing set writes nothing.
+#[cold]
+pub(crate) fn note_unwritten(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let shaders = &pipeline(this).shaders;
+    if writes_buffers(shaders) {
+        crate::unwritten::left_out(shaders.first().map_or("?", |shader| shader.hash.as_str()));
+    }
+}
+
 /// Why a draw was left out, noted where it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lost {
@@ -2141,6 +2162,31 @@ pub(crate) fn test_ready_pipeline(
     test_ready_pipeline_with_stores_images(compute, hash, user_dwords, false)
 }
 
+/// A test compute [`Pipeline`] the host refused, whose program stores into
+/// buffers with `stores`, else into textures only.
+#[cfg(test)]
+pub(crate) fn test_refused_pipeline(hash: &str, stores: bool) -> Box<Pipeline> {
+    let stage = test_stage_with_root_uavs(hash, Vec::new(), stores);
+    let shaders = vec![stage.shader];
+    let host = make::Pending::ready_for_test(shaders.clone(), None);
+    test_pipeline_of(shaders, host)
+}
+
+#[cfg(test)]
+fn test_pipeline_of(shaders: Vec<Arc<Shader>>, host: Arc<make::Pending>) -> Box<Pipeline> {
+    let boxed = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        shaders,
+        bound: std::sync::atomic::AtomicBool::new(false),
+        host,
+        quad: OnceLock::new(),
+        builder: false,
+    });
+    object::add_ref(std::ptr::from_ref(&*boxed).cast());
+    boxed
+}
+
 /// The same mock pipeline with the translated stage's image-store fact set.
 #[cfg(test)]
 pub(crate) fn test_ready_pipeline_with_stores_images(
@@ -2148,6 +2194,22 @@ pub(crate) fn test_ready_pipeline_with_stores_images(
     hash: &str,
     user_dwords: u32,
     stores_images: bool,
+) -> Box<Pipeline> {
+    use crate::host::pix_test_support::{mock_pso, mock_root_signature};
+    test_ready_pipeline_on(compute, hash, user_dwords, stores_images, (mock_pso(), mock_root_signature()))
+}
+
+/// The same on the given host objects, which may be a device's own.
+#[cfg(test)]
+pub(crate) fn test_ready_pipeline_on(
+    compute: bool,
+    hash: &str,
+    user_dwords: u32,
+    stores_images: bool,
+    (pso, root): (
+        windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+        windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+    ),
 ) -> Box<Pipeline> {
     let mut host_shader = larp_shader::emit::HostShader {
         stage: if compute { larp_shader::HwStage::Cs } else { larp_shader::HwStage::Vs },
@@ -2207,8 +2269,8 @@ pub(crate) fn test_ready_pipeline_with_stores_images(
         compute,
         group_base: None,
         mesh: false,
-        pso: crate::host::pix_test_support::mock_pso(),
-        root: crate::host::pix_test_support::mock_root_signature(),
+        pso,
+        root,
         stages: vec![stage],
         first_stage_facts: None,
         slots: 0,
@@ -2223,18 +2285,8 @@ pub(crate) fn test_ready_pipeline_with_stores_images(
         plain: OnceLock::new(),
     };
     let shaders = vec![shader];
-    let host = make::Pending::ready_for_test(shaders.clone(), host_pipeline);
-    let boxed = Box::new(Pipeline {
-        object: Object::new(&FUNCTIONS),
-        packet: [0; 8],
-        shaders,
-        bound: std::sync::atomic::AtomicBool::new(false),
-        host,
-        quad: OnceLock::new(),
-        builder: false,
-    });
-    object::add_ref(std::ptr::from_ref(&*boxed).cast());
-    boxed
+    let host = make::Pending::ready_for_test(shaders.clone(), Some(host_pipeline));
+    test_pipeline_of(shaders, host)
 }
 
 /// A compute stage for tests of what a bind may skip (`crate::draw`): no
