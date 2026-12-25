@@ -38,10 +38,57 @@ const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
 
 // The URL rule.
 
+// Fast UTF-16 prefix checks let common local paths bypass String conversion.
+
+fn is_sep_wide(unit: u16) -> bool {
+    unit == b'\\' as u16 || unit == b'/' as u16
+}
+
+fn drive_prefix(url: &[u16]) -> bool {
+    url.get(1).copied() == Some(b':' as u16)
+        && url
+            .first()
+            .is_some_and(|&unit| unit <= 0x7F && (unit as u8).is_ascii_alphabetic())
+}
+
+fn has_scheme_prefix(url: &[u16]) -> bool {
+    let mut len = 0;
+    for &unit in url {
+        if unit == b':' as u16 {
+            return len > 1
+                && url[..len].iter().all(|&unit| {
+                    unit <= 0x7F && {
+                        let byte = unit as u8;
+                        byte.is_ascii_alphanumeric() || b"+-.".contains(&byte)
+                    }
+                });
+        }
+        if is_sep_wide(unit) {
+            return false;
+        }
+        len += 1;
+    }
+    false
+}
+
 /// Where a resolver may read `url` from: `Ok` with the NUL-terminated
 /// string to hand to the host, or `Err((scheme, host))` for anything that
 /// is not a local file.
 fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
+    let verbatim = url.get(..4).is_some_and(|p| {
+        is_sep_wide(p[0]) && is_sep_wide(p[1]) && p[2] == b'?' as u16 && is_sep_wide(p[3])
+    });
+    let unc = url
+        .get(..2)
+        .is_some_and(|p| is_sep_wide(p[0]) && is_sep_wide(p[1]));
+    let is_drive = drive_prefix(url);
+    if !verbatim && !unc && !is_drive && !has_scheme_prefix(url) {
+        return Ok(with_nul(url));
+    }
+    if is_drive && url.iter().all(|&unit| unit <= 0x7F) {
+        return Ok(files::translate(url).unwrap_or_else(|| with_nul(url)));
+    }
+
     let text = String::from_utf16_lossy(url);
     let drive = |s: &str| {
         let b = s.as_bytes();
@@ -501,7 +548,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{local, with_nul};
+    use super::{files, local, with_nul};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -509,6 +556,15 @@ mod tests {
 
     #[test]
     fn allows_local_paths_and_local_file_urls() {
+        let drive = wide(r"C:\game\video.mp4");
+        assert_eq!(
+            local(&drive).unwrap(),
+            files::translate(&drive).unwrap_or_else(|| with_nul(&drive))
+        );
+
+        let relative = wide(r"movies\cut:scene.mp4");
+        assert_eq!(local(&relative).unwrap(), with_nul(&relative));
+
         for url in [
             r"C:\game\video.mp4",
             "file:///C:/game/video.mp4",
