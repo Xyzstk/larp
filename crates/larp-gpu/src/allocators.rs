@@ -85,6 +85,12 @@ fn per_list() -> bool {
             tracing::info!(
                 "command allocators: one allocator per host list (LARP_ALLOCATOR_PER_LIST=0: share per thread/frame)"
             );
+        } else if per_list_for(None, crate::host::is_intel(), crate::host::is_intel_xe_hpg()) {
+            // Only a set value leads here: often one kept from an older version's advice.
+            tracing::warn!(
+                "command allocators: LARP_ALLOCATOR_PER_LIST turns off the guard against a lost device on this Intel \
+                 card; take it out of user.env"
+            );
         }
         on
     })

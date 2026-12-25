@@ -7879,7 +7879,7 @@ pub fn probe_device_native16(
             true
         }
         Err(why) => {
-            tracing::info!("native 16-bit translation: off, the host device failed the check ({ms:.1} ms): {why}");
+            tracing::info!("native 16-bit translation: off, the host device failed the check ({ms:.1} ms): {why}; the usual form is used, the picture is the same");
             false
         }
     }
