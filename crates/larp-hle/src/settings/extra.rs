@@ -64,6 +64,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("direct", "look.controls.direct"), ("mnk", "look.controls.mnk"), ("pad", "look.controls.pad")],
         first: Some("LARP_CONTROLS"),
     },
+    Start { key: "native_kbm", store: Store::Menu, values: OFF_ON, first: Some("LARP_NATIVE_KBM") },
     Start {
         key: "prompts",
         store: Store::Menu,

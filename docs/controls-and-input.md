@@ -22,6 +22,32 @@ Direct defaults include Q/E for previous/next vehicle radio, J/L for aircraft ro
 
 Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our **Enhanced Fork (v2+)** adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
 
+### Native keyboard and mouse (`LARP_NATIVE_KBM`)
+
+Off by default, experimental, build 1.0.2.1 only. Turn it on with `LARP_NATIVE_KBM=1` or in
+**F10 → Controls**, then start the game again.
+
+The other modes turn keys and mouse into a pad. This one attaches the engine's own keyboard and
+mouse device beside the pad and maps keys to the game's actions, so:
+
+- a key can do different things in different places (Q: cover on foot, radio in a car), and what
+  a prompt on screen asks for goes to that prompt;
+- the mouse turns the camera without a stick's dead zone or speed limit, with the game's own mouse
+  sensitivity rows (Settings, Controls; look and aim, each per axis) and its invert option;
+- the pad and the keyboard can be used in turn, and the game follows the last one used;
+- in minigames that read how far a trigger is pushed, the mouse buttons press slowly; roll the
+  wheel to hold the pressure;
+- a reel is turned by moving the mouse in circles, or with A, S, D and W; with
+  `LARP_NATIVE_REEL_MOUSE=0` the mouse stays the camera's there.
+
+While it is on, `LARP_CONTROLS=direct` and the direct mouse camera do nothing, and the stand-in
+pad presses nothing for the keyboard; its hotkeys (`F5`, `F6`, `F11`, `[`, `]`) are off. If the
+device cannot be attached, the stand-in pad goes on as before. If the build or one byte at an
+address the mode uses is not as expected, the whole mode stays off and the log says why.
+
+The default keys are in [key-tables.md](key-tables.md). They are Windows' virtual keys: they follow
+the letters of your layout, not their place on the keyboard.
+
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. A stick or trigger that rests off centre without moving does not count as active, up to half of its way. `mnk` keeps the configured bindings available regardless of past controller input.
 - While captured, every sampled button/trigger press reaches the game, also through a hitch: a press and release between two of the game's reads arrives as one press, several as that many (down, up, down, ...), each mouse wheel notch is a press of its own, and a click whose down and up messages arrive together still counts. A press waits up to 1 s for the game to read it, at most 8 per button. This does not change key bindings or extend mouse movement.
@@ -32,7 +58,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 - **Direct camera in `controls.ini`:** `native_aim = 0` puts the mouse on the right stick instead of the direct camera (`1` forces the direct camera; unset, `LARP_MOUSE_CAMERA` decides), read at start. `aim_sensitivity` sets the direct camera's radians per mouse count (default `0.0015`, range `0.00005`-`0.05`; `LARP_MOUSE_CAMERA_SENS` when unset) and applies live; `sensitivity` and `[` / `]` still multiply it. VODKA's `NativeAim` and `AimSensitivity` lines are read too, so they can be copied over.
 - **Reload on save (opt-in):** with `live_reload = 1` and the gamepad-mapped keyboard (Automatic or `mnk`), `controls.ini` is read again about a second after it is saved. Under `direct`, the Key bindings tab in F10 applies its changes live; restart after editing the file by hand. Key bindings, the profile, `sensitivity`, `invert_y`, `wheel_invert`, `vehicle_auto_center`, `keyboard_driving` and `aim_sensitivity` change at once; other options wait for the next start. A save caught while the file is still being written is read again on the next check, even if the file does not change after that. `play.log` says `controls.ini changed on disk`.
 - **Slow frames:** a frame of up to 250 ms while you keep moving the mouse keeps its motion on the camera (before, anything over 100 ms dropped it and sent the mouse to the right stick for a moment). When the game locks the look (both look scales zero, as in some minigames), the direct camera adds nothing either.
-- **Mouse on the game's menus (opt-in):** `menu_hover = 1` in `controls.ini` (or `LARP_MENU_HOVER=1`), read at start, build 1.0.2.1, with the gamepad-mapped keyboard (Automatic or `mnk`; under `direct` it is not installed, and `play.log` says `menu hover: not with LARP_CONTROLS=direct`). While a menu of the game's is up (pause, shop, frontend, a prompt), moving the mouse shows the Windows pointer and selects the entry under it; left click is A, right click B, the wheel D-pad up / down and the side buttons LB / RB. A click made while the pointer is still hidden only shows it. The mouse is captured again when the menu closes. `play.log` says `menu hover: hover-to-select hook installed` when it is on, and `menu hover: the pointer selected its first menu entry of this kind` the first time it selects each kind of entry (`kind`: a widget or a list item, of a focus controller or a focus manager).
+- **Mouse on the game's menus (opt-in):** `menu_hover = 1` in `controls.ini` (or `LARP_MENU_HOVER=1`), read at start, build 1.0.2.1, with the gamepad-mapped keyboard (Automatic or `mnk`; under `direct` it is not installed, and `play.log` says `menu hover: not with LARP_CONTROLS=direct`; nor with the native keyboard and mouse, which has a pointer of its own). While a menu of the game's is up (pause, shop, frontend, a prompt), moving the mouse shows the Windows pointer and selects the entry under it; left click is A, right click B, the wheel D-pad up / down and the side buttons LB / RB. A click made while the pointer is still hidden only shows it. The mouse is captured again when the menu closes. `play.log` says `menu hover: hover-to-select hook installed` when it is on, and `menu hover: the pointer selected its first menu entry of this kind` the first time it selects each kind of entry (`kind`: a widget or a list item, of a focus controller or a focus manager).
 - **Look sensitivity:** while the mouse is captured, each press of **`]`** multiplies it by 1.15 and each press of **`[`** divides it by 1.15, so one undoes the other (0.05 to 10). The new value is saved to `controls.ini` as `sensitivity`.
 
 ### Default PC Keyboard & Mouse Bindings
@@ -97,7 +123,7 @@ When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the 
 Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. With both held, the mouse moves only the stick whose key was pressed last and the other stays where it was left, so two-stick puzzles such as hotwiring are set one stick at a time. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
 
 ### Analog Trigger Keys (`F11`)
-A key presses a trigger all the way, but some minigames want a trigger held part of the way: the safe drill wants both triggers held at different pressures. **`F11`** turns the analog trigger keys on; a note on the screen and a system sound say whether they are on or off. **F10 → Controls → Analog trigger keys (F11)** does the same. While they are on:
+A key presses a trigger all the way, but some minigames want a trigger held part of the way: the safe drill wants both triggers held at different pressures. **`F11`** turns the analog trigger keys on; a note on the screen and a system sound say whether they are on or off. **F10 → Controls → Analog trigger keys (F11)** does the same for the gamepad-mapped keyboard. In native keyboard and mouse mode this stand-in-pad option is hidden; partial trigger pressure there is controlled by `LARP_TRIGGER_PRESSURE`. While the stand-in keys are on:
 - the **move right / move left** keys (`D` / `A` by default) raise and lower the **left trigger**, and the **D-pad up / down** keys (`Up` / `Down`, also `1` / `2`) raise and lower the **right trigger**;
 - a trigger stays where it is when no key is held;
 - those keys no longer move the left stick or press the D-pad, and the mouse buttons press no trigger.

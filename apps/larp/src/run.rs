@@ -160,6 +160,10 @@ pub fn run(
         return Ok(());
     }
 
+    // The title's own keyboard and mouse input (`LARP_NATIVE_KBM`, build 1.0.2.1
+    // only). Before the direct mode and the prompts, which ask whether it is on.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::nativekbm::install(&hash, image.base(), image.info().size_of_image as usize) };
     if larp_hle::modules::gameinput::mouse::direct_actions_active() {
         // SAFETY: startup has identified the title and no title thread has started.
         unsafe { larp_hle::modules::gameinput::install_actions(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
@@ -1263,6 +1267,7 @@ pub(crate) fn menu_choices_from_settings(
             "pad" => Some("pad"),
             _ => None,
         }),
+        ("native_kbm", "LARP_NATIVE_KBM", |v| (v == "1").then_some("1")),
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),

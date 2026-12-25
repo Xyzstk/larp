@@ -109,7 +109,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["first_person_on_foot", "first_person_vehicle", "+vehicle_auto_center"],
             ),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+native_kbm", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
@@ -167,8 +167,18 @@ fn untested_tab(key: &str) -> usize {
     }
 }
 
+/// F11 analog trigger keys steer the stand-in pad only. Native keyboard
+/// and mouse uses its own trigger pressure handling, not that switch.
+fn extra_item(key: &str, native: bool) -> Option<Item> {
+    if native && key == "analog_triggers" {
+        return None;
+    }
+    super::extra::start(key).map(Item::Start)
+}
+
 /// The tabs with the options there are, every option in one of them.
 fn tabs(s: &State) -> Vec<Tab> {
+    let native = crate::nativekbm::on();
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
     let mut tabs: Vec<Tab> = LAYOUT
@@ -213,7 +223,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::KeyboardDriving);
                             }
                             if let Some(key) = k.strip_prefix('+') {
-                                return super::extra::start(key).map(Item::Start);
+                                return extra_item(key, native);
                             }
                             if k == "*console" {
                                 return Some(Item::Console);
@@ -2480,6 +2490,21 @@ pub(super) mod tests {
             "setting.weather_rain_sky.about",
         ] {
             assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
+        }
+    }
+
+    #[test]
+    fn only_the_legacy_trigger_row_is_hidden_while_native_keys_are_on() {
+        let controls = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.controls").unwrap();
+        assert!(controls.1.iter().any(|(_, items)| items.contains(&"+analog_triggers")));
+        for start in super::super::extra::STARTS {
+            let item = super::super::extra::start(start.key).map(Item::Start);
+            assert_eq!(extra_item(start.key, false), item, "{}", start.key);
+            assert_eq!(
+                extra_item(start.key, true),
+                if start.key == "analog_triggers" { None } else { item },
+                "{}", start.key,
+            );
         }
     }
 

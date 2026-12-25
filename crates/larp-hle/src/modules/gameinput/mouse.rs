@@ -69,8 +69,10 @@ pub fn controls_mode() -> ControlsMode {
     })
 }
 
+/// The direct mode serves the keyboard and mouse. The native mode takes its
+/// place when both were asked for.
 pub fn direct_actions_active() -> bool {
-    direct_actions_for(controls_mode())
+    direct_actions_for(controls_mode()) && !crate::nativekbm::on()
 }
 
 fn direct_actions_for(mode: ControlsMode) -> bool {
@@ -345,6 +347,14 @@ static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The capture was let go because a menu of the title reads the mouse (native
+/// keyboard and mouse, `crate::nativekbm::ui`); taken back when it closes.
+static TITLE_MENU_RELEASED: AtomicBool = AtomicBool::new(false);
+/// A [`WM_LARP_MOUSE_SYNC`] is on its way.
+static SYNC_POSTED: AtomicBool = AtomicBool::new(false);
+/// Posted to the title's window: let the mouse go or take it back as the
+/// title's menus want it ([`request_sync`]).
+const WM_LARP_MOUSE_SYNC: u32 = 0x8000 + 0x5c;
 /// Cached map-open flag updated every 8 ms poll so high-rate `WM_INPUT` packets
 /// avoid calling `mapmouse::is_map_active()` during live captured gameplay (with
 /// a 50 ms staleness guard for hybrid `HOST_PAD_USED` sessions).
@@ -3554,6 +3564,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
+    PostMenuSync(usize),
     RestoreSettingsCursor(usize),
 }
 
@@ -3708,17 +3719,38 @@ fn os_post_cursor_sync(hwnd: usize) {
     }
 }
 
+/// Posts [`WM_LARP_MOUSE_SYNC`]; false when the window is gone.
+fn os_post_menu_sync(hwnd: usize) -> bool {
+    #[cfg(all(windows, test))]
+    if with_mock_os(|mock| mock.ops.push(MockOsOp::PostMenuSync(hwnd))).is_some() {
+        return true;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+    // SAFETY: a plain post; a window that is gone makes it fail.
+    unsafe { PostMessageW(hwnd as _, WM_LARP_MOUSE_SYNC, 0, 0) != 0 }
+}
+
 #[cfg(windows)]
 fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     #[cfg(test)]
     if let Some(delta) = with_mock_os(|mock| mock.raw_mouse_delta) {
         return delta;
     }
+    const MOUSE_MOVE_ABSOLUTE: u16 = 1;
+    let m = os_raw_mouse(lparam)?;
+    (m.usFlags & MOUSE_MOVE_ABSOLUTE == 0).then_some((m.lLastX, m.lLastY))
+}
+
+/// The mouse's data of a `WM_INPUT` message, `None` for another device's.
+#[cfg(windows)]
+fn os_raw_mouse(lparam: isize) -> Option<windows_sys::Win32::UI::Input::RAWMOUSE> {
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
     };
     let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
     let mut size = size_of::<RAWINPUT>() as u32;
+    // SAFETY: the buffer is a whole `RAWINPUT` of `size` bytes; a handle that
+    // is not a packet's makes the call fail.
     let got = unsafe {
         GetRawInputData(
             lparam as HRAWINPUT,
@@ -3731,15 +3763,10 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     if got == u32::MAX {
         return None;
     }
+    // SAFETY: plain integers, zeroed and then filled by the call.
     let raw = unsafe { raw.assume_init() };
-    if raw.header.dwType != RIM_TYPEMOUSE {
-        return None;
-    }
-    let m = unsafe { raw.data.mouse };
-    if (m.usFlags & 1) != 0 {
-        return None;
-    }
-    Some((m.lLastX, m.lLastY))
+    // SAFETY: the packet's type says that the union holds the mouse's data.
+    (raw.header.dwType == RIM_TYPEMOUSE).then(|| unsafe { raw.data.mouse })
 }
 
 #[cfg(windows)]
@@ -4056,6 +4083,19 @@ pub(super) fn retake_after_release() {
         );
         return;
     }
+    // A title menu that closed while the map or our menu was up: nobody asked
+    // for the mouse again. Taken since by a click: nothing is owed any more.
+    if TITLE_MENU_RELEASED.load(Ordering::Relaxed) {
+        if is_captured() {
+            TITLE_MENU_RELEASED.store(false, Ordering::Relaxed);
+        } else if crate::nativekbm::ui::free_reason().is_none()
+            && os_is_foreground(hwnd)
+            && super::maps_keys()
+            && !crate::mapmouse::is_map_active()
+        {
+            request_sync();
+        }
+    }
     let pending = MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
         || FOCUS_RELEASED.load(Ordering::Relaxed);
@@ -4099,6 +4139,142 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
+/// Asks the window's thread to let the mouse go or take it back as the title's
+/// menus want it now. Any thread: the cursor's calls belong to the window's.
+pub(crate) fn request_sync() {
+    let hwnd = raw_input_hwnd();
+    if hwnd == 0 || SYNC_POSTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if !os_post_menu_sync(hwnd) {
+        SYNC_POSTED.store(false, Ordering::Release);
+    }
+}
+
+/// What the title's menus change about the capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuCapture {
+    LetGo,
+    TakeBack,
+    Keep,
+}
+
+/// `wanted`: a title menu reads the mouse. `released`: it was let go for one.
+/// The world map and our own menu have their own rules and come first.
+fn menu_capture(wanted: bool, captured: bool, released: bool, elsewhere: bool, usable: bool) -> MenuCapture {
+    match (wanted, captured) {
+        _ if elsewhere => MenuCapture::Keep,
+        (true, true) => MenuCapture::LetGo,
+        (false, false) if released && usable => MenuCapture::TakeBack,
+        _ => MenuCapture::Keep,
+    }
+}
+
+/// On the window's thread: does what [`request_sync`] asked for.
+#[cfg(windows)]
+fn sync_menu_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use crate::nativekbm::ui;
+    SYNC_POSTED.store(false, Ordering::Release);
+    let target = hwnd as usize;
+    let wanted = ui::free_reason().is_some();
+    let elsewhere = crate::settings::is_open() || crate::mapmouse::is_map_active();
+    let usable = os_is_foreground(target) && super::maps_keys();
+    match menu_capture(wanted, owns_capture(target), TITLE_MENU_RELEASED.load(Ordering::Relaxed), elsewhere, usable) {
+        MenuCapture::LetGo => {
+            set_capture(hwnd, false);
+            TITLE_MENU_RELEASED.store(true, Ordering::Relaxed);
+        }
+        MenuCapture::TakeBack => {
+            if set_capture(hwnd, true) {
+                TITLE_MENU_RELEASED.store(false, Ordering::Relaxed);
+            }
+        }
+        MenuCapture::Keep => {}
+    }
+    if let Some(cursor) = ui::CURSOR.get() {
+        (cursor.refresh_arrow)(target);
+        (cursor.apply_pad_cursor)();
+    }
+}
+
+/// Loss notifications can arrive in different orders; all use the same release path.
+#[cfg(windows)]
+fn window_loses_input(message: u32, wparam: usize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_KILLFOCUS => true,
+        wm::WM_ACTIVATE => wparam & 0xffff == wm::WA_INACTIVE as usize || wparam >> 16 != 0,
+        wm::WM_ACTIVATEAPP => wparam == 0,
+        wm::WM_SIZE => wparam == wm::SIZE_MINIMIZED as usize,
+        _ => false,
+    }
+}
+
+/// The native keyboard and mouse's share of a window message, before any
+/// other handling; `true`: the message is done.
+#[cfg(windows)]
+fn native_message(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if message == WM_LARP_MOUSE_SYNC {
+        sync_menu_capture(hwnd);
+        return true;
+    }
+    // Every way the window can lose the keyboard: what is held is let go.
+    if match message {
+        wm::WM_KILLFOCUS | wm::WM_DESTROY => true,
+        wm::WM_ACTIVATE => wparam & 0xFFFF == 0,
+        wm::WM_ACTIVATEAPP => wparam == 0,
+        _ => false,
+    } {
+        crate::nativekbm::focus_lost();
+    }
+    if crate::input_state::activation_click(message, wparam, lparam) {
+        // The click that brought the window back presses nothing, but in play
+        // it takes the mouse like a click into the game.
+        if message == wm::WM_LBUTTONDOWN
+            && mnk_enabled()
+            && !is_captured()
+            && !crate::settings::is_open()
+            && !crate::mapmouse::is_map_active()
+            && super::maps_keys()
+            && !crate::nativekbm::ui::wants_clicks()
+            && set_capture(hwnd, true)
+        {
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        }
+        return true;
+    }
+    crate::input_state::note_message(hwnd, message, wparam, lparam);
+    crate::nativekbm::ui::CURSOR
+        .get()
+        .is_some_and(|cursor| (cursor.on_message)(hwnd as usize, message, wparam, lparam))
+}
+
+/// The wheel's turn in a raw mouse packet: 120 a notch, forward positive.
+#[cfg(windows)]
+fn os_raw_mouse_wheel(lparam: isize) -> Option<i32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::RI_MOUSE_WHEEL;
+    #[cfg(test)]
+    if with_mock_os(|_| ()).is_some() {
+        return None;
+    }
+    let mouse = os_raw_mouse(lparam)?;
+    // SAFETY: both views of the union are plain integers.
+    let buttons = unsafe { mouse.Anonymous.Anonymous };
+    (u32::from(buttons.usButtonFlags) & RI_MOUSE_WHEEL != 0).then(|| i32::from(buttons.usButtonData as i16))
+}
+
+/// The window's hotkeys that still act: with the keys in the title's own table
+/// F6, `[` and `]` are title keys, and F5 and F11 only steer the stand-in pad.
+fn hotkey_on(vk: usize, native_keys: bool) -> bool {
+    !(native_keys && matches!(vk, 0x74 /* F5 */ | 0x75 /* F6 */ | 0x7A /* F11 */ | 0xDB /* [ */ | 0xDD /* ] */))
+}
+
 #[cfg(windows)]
 pub fn handle_keyboard_message(message: u32, wparam: usize, lparam: isize) {
     super::host::keyboard_message(message, wparam, lparam);
@@ -4123,6 +4299,9 @@ pub fn handle_window_message(
     } else {
         false
     };
+    if crate::nativekbm::on() && native_message(hwnd, message, wparam, lparam) {
+        return true;
+    }
     if pad_cursor::handle(hwnd, message, wparam, lparam) {
         return true;
     }
@@ -4130,8 +4309,7 @@ pub fn handle_window_message(
     // Clear analog levels for the owning window even when KB+M was disabled
     // before its focus or teardown message arrived.
     let loses_owning_focus = match message {
-        wm::WM_KILLFOCUS => owns_window_focus(capture_hwnd(), raw_input_hwnd(), target),
-        wm::WM_ACTIVATE if (wparam & 0xFFFF) == 0 => {
+        _ if window_loses_input(message, wparam) => {
             owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         }
         wm::WM_DESTROY | wm::WM_NCDESTROY => {
@@ -4158,6 +4336,18 @@ pub fn handle_window_message(
         }
         return message == pad_cursor::SETTINGS_OPENED
             || pad_cursor::hide_client_cursor(hwnd, message, lparam);
+    }
+    if window_loses_input(message, wparam) {
+        if loses_owning_focus {
+            if direct_actions_active() { super::actions::reset_gestures(); }
+            note_focus_release(target);
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            crate::mapmouse::on_focus_lost();
+            crate::menuhover::on_focus_lost();
+            set_capture(hwnd, false);
+        }
+        return false;
     }
     if target != 0
         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
@@ -4267,9 +4457,10 @@ pub fn handle_window_message(
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
-        || (FOCUS_RELEASED.load(Ordering::Relaxed) && os_is_foreground(target)))
+        || FOCUS_RELEASED.load(Ordering::Relaxed))
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT | wm::WM_NULL)
         && !menu_open
+        && os_is_foreground(target)
         && (message == wm::WM_NULL
             || !pad_last_active()
             || (message == wm::WM_MOUSEMOVE && uncaptured_mouse_moved(lparam) && {
@@ -4277,11 +4468,18 @@ pub fn handle_window_message(
                 true
             }))
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
-        && set_capture(hwnd, true)
     {
-        MAP_RELEASED.store(false, Ordering::Relaxed);
-        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-        FOCUS_RELEASED.store(false, Ordering::Relaxed);
+        // Back in a menu of the title that reads the mouse: it stays let go
+        // until that menu closes too (`sync_menu_capture`).
+        let title_menu = crate::nativekbm::ui::free_reason().is_some();
+        if title_menu {
+            TITLE_MENU_RELEASED.store(true, Ordering::Relaxed);
+        }
+        if title_menu || set_capture(hwnd, true) {
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            FOCUS_RELEASED.store(false, Ordering::Relaxed);
+        }
     }
 
     if !menu_open
@@ -4314,34 +4512,12 @@ pub fn handle_window_message(
             }
             false
         }
-        wm::WM_KILLFOCUS => {
-            if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-                if direct_actions_active() { super::actions::reset_gestures(); }
-                note_focus_release(target);
-                MAP_RELEASED.store(false, Ordering::Relaxed);
-                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-                crate::mapmouse::on_focus_lost();
-                set_capture(hwnd, false);
-            }
-            false
-        }
         wm::WM_ACTIVATE => {
-            if (wparam & 0xFFFF) == 0 {
-                if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-                    if direct_actions_active() { super::actions::reset_gestures(); }
-                    note_focus_release(target);
-                    MAP_RELEASED.store(false, Ordering::Relaxed);
-                    MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-                    crate::mapmouse::on_focus_lost();
-                    set_capture(hwnd, false);
-                }
-            } else {
-                if target != 0 {
-                    let _ = register_raw_mouse_for(target);
-                }
-                if owns_capture(target) {
-                    os_clip_center(hwnd);
-                }
+            if target != 0 {
+                let _ = register_raw_mouse_for(target);
+            }
+            if owns_capture(target) {
+                os_clip_center(hwnd);
             }
             false
         }
@@ -4371,7 +4547,7 @@ pub fn handle_window_message(
                 return false;
             }
             if !owns_capture(target) {
-                if super::maps_keys() && set_capture(hwnd, true) {
+                if super::maps_keys() && !crate::nativekbm::ui::wants_clicks() && set_capture(hwnd, true) {
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     return true;
                 }
@@ -4500,6 +4676,7 @@ pub fn handle_window_message(
             } else if !is_repeat
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
+                && hotkey_on(wparam, crate::keymap::pad_keys_off())
             {
                 if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
@@ -4544,7 +4721,14 @@ pub fn handle_window_message(
                 return false;
             }
             keep_clipped(hwnd, false);
+            let native = crate::nativekbm::on();
+            if native && let Some(turn) = os_raw_mouse_wheel(lparam) {
+                crate::input_state::note_raw_wheel(turn);
+            }
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+                if native {
+                    crate::nativekbm::add_motion(dx, dy);
+                }
                 accumulate_mouse_motion(dx, dy);
             }
             false
@@ -5768,9 +5952,50 @@ fn is_armed_aiming(on_foot: bool, wheel_open: bool, unarmed: Option<bool>, left_
     on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5
 }
 
+/// The stand-in pad while the title's own keyboard and mouse device has the
+/// keys, buttons, wheel and movement: only the world map's presses, so that no
+/// key acts twice and the title does not take the stand-in for a pad in use.
+fn native_pad() -> PadState {
+    MAP_OPEN_HINT.store(crate::mapmouse::is_map_active(), Ordering::Relaxed);
+    LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+    crate::mousehook::refresh_hud_state_cache();
+    // What came in meanwhile must not act once the stand-in has it again.
+    discard_motion();
+    MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
+    let mut pad = PadState::default();
+    apply_map_presses(&mut pad.buttons, &mut pad.left_trigger, &mut pad.right_trigger);
+    pad
+}
+
+/// The world map's clicks (`crate::mapmouse`): short presses of A, B, X, LB,
+/// RB and the triggers.
+fn apply_map_presses(buttons: &mut u32, left_trigger: &mut f32, right_trigger: &mut f32) {
+    let map = crate::mapmouse::pad();
+    for (pressed, bit) in [
+        (map.a, A),
+        (map.b, B),
+        (map.x, X),
+        (map.left_shoulder, LEFT_SHOULDER),
+        (map.right_shoulder, RIGHT_SHOULDER),
+    ] {
+        if pressed {
+            *buttons |= bit;
+        }
+    }
+    if map.left_trigger {
+        *left_trigger = 1.0;
+    }
+    if map.right_trigger {
+        *right_trigger = 1.0;
+    }
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     reload_if_saved();
+    if crate::keymap::pad_keys_off() {
+        return native_pad();
+    }
     let cfg = load_config();
 
     // Snapshot the clear generation before reading `CAPTURED` / `wheel_open`:
@@ -5937,26 +6162,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let pedals = driving && !wheel_open && !map_open && !ANALOG_TRIGGERS.load(Ordering::Relaxed);
     [left_trigger, right_trigger] = super::pedals::poll([left_trigger, right_trigger], pedals, super::now);
 
-    // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
-    // LB, RB and the triggers.
-    let map = crate::mapmouse::pad();
-    for (pressed, bit) in [
-        (map.a, A),
-        (map.b, B),
-        (map.x, X),
-        (map.left_shoulder, LEFT_SHOULDER),
-        (map.right_shoulder, RIGHT_SHOULDER),
-    ] {
-        if pressed {
-            buttons |= bit;
-        }
-    }
-    if map.left_trigger {
-        left_trigger = 1.0;
-    }
-    if map.right_trigger {
-        right_trigger = 1.0;
-    }
+    apply_map_presses(&mut buttons, &mut left_trigger, &mut right_trigger);
     // The title's menus' clicks (`menu_hover`; nothing while it is off).
     #[cfg(windows)]
     menu_pointer::press(&mut buttons);
@@ -6071,6 +6277,51 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A title menu lets the mouse go and gives back only what it took; the
+    /// world map and our own menu keep their own rules.
+    #[test]
+    fn a_title_menu_gives_back_only_the_mouse_it_took() {
+        use MenuCapture::{Keep, LetGo, TakeBack};
+        // (wanted, captured, released, elsewhere, usable)
+        for (state, want) in [
+            ((true, true, false, false, true), LetGo),
+            ((true, false, true, false, true), Keep),
+            ((false, false, true, false, true), TakeBack),
+            ((false, false, true, false, false), Keep),
+            ((false, false, false, false, true), Keep),
+            ((false, true, false, false, true), Keep),
+            ((true, true, false, true, true), Keep),
+            ((false, false, true, true, true), Keep),
+        ] {
+            let (wanted, captured, released, elsewhere, usable) = state;
+            assert_eq!(menu_capture(wanted, captured, released, elsewhere, usable), want, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn the_stand_ins_hotkeys_are_title_keys_in_the_native_mode() {
+        for vk in [0x74, 0x75, 0x7A, 0xDB, 0xDD] {
+            assert!(hotkey_on(vk, false) && !hotkey_on(vk, true), "{vk:#x}");
+        }
+        for vk in [0x79 /* F10 */, 0x1B] {
+            assert!(hotkey_on(vk, true), "{vk:#x}");
+        }
+    }
+
+    /// With the title's own device attached the stand-in pad stays at rest
+    /// whatever is held, and keeps nothing for later.
+    #[test]
+    fn the_stand_in_pad_rests_while_the_title_has_the_device() {
+        let _guard = test_lock();
+        let before = MOUSE_BUTTONS.swap(0b11 | 0b11 << PRESSED_SHIFT, Ordering::Relaxed);
+        wheel_queue().push(120);
+        let pad = native_pad();
+        assert!(!pad.pressed(), "{:#x}", pad.buttons);
+        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed), 0b11, "held stays, the short presses go");
+        assert_eq!(wheel_queue().len, 0);
+        MOUSE_BUTTONS.store(before, Ordering::Relaxed);
+    }
 
     fn ini(text: &str) -> HashMap<String, String> {
         parse_ini_text(text)
@@ -7349,6 +7600,20 @@ mod tests {
             0
         ));
         assert_released();
+
+        for (message, param) in [
+            (wm::WM_ACTIVATEAPP, 0),
+            (wm::WM_SIZE, wm::SIZE_MINIMIZED as usize),
+            (wm::WM_ACTIVATE, (1 << 16) | wm::WA_ACTIVE as usize),
+        ] {
+            assert!(set_capture(owner, true));
+            seed_levels();
+            assert!(!handle_window_message(other, message, param, 0));
+            assert!(owns_capture(OWNER));
+            assert!(!handle_window_message(owner, message, param, 0));
+            assert!(!owns_capture(OWNER));
+            assert_released();
+        }
 
         // The disabled-KB+M fast path must not bypass the trigger reset.
         assert!(set_capture(owner, true));
@@ -8782,6 +9047,8 @@ mod tests {
         rebind_action_capture: bool,
         rebind_mouse_vk: u8,
         map_released: bool,
+        title_menu_released: bool,
+        sync_posted: bool,
         map_active_for_test: bool,
         map_open_hint: bool,
         last_map_poll_us: u64,
@@ -8829,6 +9096,8 @@ mod tests {
                 rebind_action_capture: REBIND_ACTION_CAPTURE.load(Ordering::Relaxed),
                 rebind_mouse_vk: REBIND_MOUSE_VK.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                title_menu_released: TITLE_MENU_RELEASED.load(Ordering::Relaxed),
+                sync_posted: SYNC_POSTED.load(Ordering::Relaxed),
                 map_active_for_test: crate::mapmouse::map_active_for_test(),
                 map_open_hint: MAP_OPEN_HINT.load(Ordering::Relaxed),
                 last_map_poll_us: LAST_MAP_POLL_US.load(Ordering::Relaxed),
@@ -8852,6 +9121,8 @@ mod tests {
             REBIND_ACTION_CAPTURE.store(false, Ordering::Relaxed);
             REBIND_MOUSE_VK.store(0, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            TITLE_MENU_RELEASED.store(false, Ordering::Relaxed);
+            SYNC_POSTED.store(false, Ordering::Relaxed);
             crate::mapmouse::set_map_active_for_test(false);
             MAP_OPEN_HINT.store(false, Ordering::Relaxed);
             LAST_MAP_POLL_US.store(0, Ordering::Relaxed);
@@ -8891,6 +9162,8 @@ mod tests {
             REBIND_ACTION_CAPTURE.store(self.rebind_action_capture, Ordering::Relaxed);
             REBIND_MOUSE_VK.store(self.rebind_mouse_vk, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            TITLE_MENU_RELEASED.store(self.title_menu_released, Ordering::Relaxed);
+            SYNC_POSTED.store(self.sync_posted, Ordering::Relaxed);
             crate::mapmouse::set_map_active_for_test(self.map_active_for_test);
             MAP_OPEN_HINT.store(self.map_open_hint, Ordering::Relaxed);
             LAST_MAP_POLL_US.store(self.last_map_poll_us, Ordering::Relaxed);
@@ -9072,6 +9345,7 @@ mod tests {
 
         const TEST_RAW: usize = 0x1001;
         let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
         assert!(set_capture(hwnd, true));
 
         // Non-F10 system key (VK_MENU / Alt) must leave capture intact.
@@ -9114,6 +9388,7 @@ mod tests {
         assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
         crate::settings::set_menu_open_for_test(true);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        MockOsGuard::set_foreground(0x2222);
         assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
         crate::settings::set_menu_open_for_test(false);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
@@ -9131,6 +9406,7 @@ mod tests {
         let _mock = MockOsGuard::install();
         let _reset = CaptureStateReset::save_and_reset(false);
         let hwnd = 0x1001usize as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(hwnd as usize);
         assert!(set_capture(hwnd, true));
         PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
         assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
@@ -9238,6 +9514,82 @@ mod tests {
         assert!(!mouse_captured());
         assert!(!pad_last_active());
         assert!(MAP_RELEASED.load(Ordering::Relaxed));
+    }
+
+    /// `menu_hover`: whichever message says that the window lost the keyboard, a move or
+    /// wheel notch still waiting for the title's menu is dropped; another window's is not ours.
+    #[cfg(windows)]
+    #[test]
+    fn a_lost_focus_drops_what_the_pointer_queued_for_the_title_menu() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1005;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        let other = (TEST_RAW + 1) as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+        set_capture(hwnd, false);
+        for (message, wparam) in [
+            (wm::WM_KILLFOCUS, 0),
+            (wm::WM_ACTIVATE, wm::WA_INACTIVE as usize),
+            (wm::WM_ACTIVATEAPP, 0),
+            (wm::WM_SIZE, wm::SIZE_MINIMIZED as usize),
+        ] {
+            let _queued = crate::menuhover::queue_move_on_menu_for_test();
+            assert!(!handle_window_message(other, message, wparam, 0));
+            assert_eq!(crate::menuhover::pending_for_test(), (true, true, true), "{message:#x}");
+            assert!(!handle_window_message(hwnd, message, wparam, 0));
+            let (moved, wheel, _) = crate::menuhover::pending_for_test();
+            assert!(!moved && !wheel, "{message:#x}");
+        }
+    }
+
+    /// A menu of the title let the mouse go and closed while the map or F10
+    /// was up. The poll asks once the way is free; the window takes it back.
+    #[cfg(windows)]
+    #[test]
+    fn a_title_menu_that_closed_behind_the_map_gives_the_mouse_back() {
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1004;
+        const ASKED: [MockOsOp; 1] = [MockOsOp::PostMenuSync(TEST_RAW)];
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        let polled = || {
+            let _ = MockOsGuard::take_ops();
+            retake_after_release();
+            MockOsGuard::take_ops()
+        };
+        assert!(set_capture(hwnd, true));
+        set_capture(hwnd, false);
+        assert_eq!(polled(), [], "let go for nothing the poll looks after");
+        TITLE_MENU_RELEASED.store(true, Ordering::Relaxed);
+
+        crate::mapmouse::set_map_active_for_test(true);
+        assert_eq!(polled(), [], "the map is up");
+        crate::mapmouse::set_map_active_for_test(false);
+        crate::settings::set_menu_open_for_test(true);
+        assert_eq!(polled(), [], "F10 is up");
+        crate::settings::set_menu_open_for_test(false);
+        MockOsGuard::set_foreground(TEST_RAW + 1);
+        assert_eq!(polled(), [], "another window is in front");
+        MockOsGuard::set_foreground(TEST_RAW);
+
+        assert_eq!(polled(), ASKED);
+        assert_eq!(polled(), [], "one message at a time");
+        sync_menu_capture(hwnd);
+        assert!(mouse_captured() && !TITLE_MENU_RELEASED.load(Ordering::Relaxed));
+        assert_eq!(polled(), []);
+
+        // A click took it back before the poll looked: nothing is owed.
+        TITLE_MENU_RELEASED.store(true, Ordering::Relaxed);
+        assert_eq!(polled(), []);
+        assert!(mouse_captured() && !TITLE_MENU_RELEASED.load(Ordering::Relaxed));
     }
 
     #[cfg(windows)]
@@ -9469,6 +9821,19 @@ mod tests {
         MockOsGuard::set_foreground(TEST_RAW);
         FOCUS_RELEASED.store(false, Ordering::Relaxed);
 
+        // A queued map/F10 nudge can also arrive before focus loss was delivered.
+        for (map, menu) in [(true, MENU_CAP_IDLE), (false, MENU_CAP_OPEN)] {
+            MAP_RELEASED.store(map, Ordering::Relaxed);
+            MENU_CAPTURE.store(menu, Ordering::Relaxed);
+            MockOsGuard::set_foreground(0x2222);
+            assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+            assert!(!mouse_captured());
+            MockOsGuard::set_foreground(TEST_RAW);
+            assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+            assert!(owns_capture(TEST_RAW));
+            set_capture(hwnd, false);
+        }
+
         // F10 opens between the nudge and its arrival: no capture, and the let-go
         // waits for the menu to close.
         nudged_after_map_let_go();
@@ -9692,6 +10057,16 @@ mod tests {
         assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
         assert!(MockOsGuard::take_ops().is_empty());
 
+        // Nor can the presenter while another program is in front.
+        assert!(!larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_MOUSEMOVE,
+            0,
+            0,
+        ));
+        assert!(!mouse_captured());
+
+        MockOsGuard::set_foreground(PRESENTER_RAW);
         assert!(!larp_gpu::dispatch_presenter_message(
             presenter_hwnd,
             wm::WM_MOUSEMOVE,

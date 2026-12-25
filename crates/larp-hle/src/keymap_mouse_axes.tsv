@@ -1,0 +1,19 @@
+# Right-stick axes of the contexts that switch the camera off, and the aircraft's roll and pitch,
+# fed by the mouse: action, mouse axis (X/Y), contexts (hashes), mode. Format: docs/key-tables.md.
+# position-click: the look stick is also the trigger there, so the centred stick is sent only
+# while the left button is held.
+INPUT_LOCKPICK_RIGHT_LR	X	479A57FA,D8F9E406	position:D8F9E406
+INPUT_LOCKPICK_RIGHT_UD	Y	479A57FA,D8F9E406	position:D8F9E406
+INPUT_SCRIPT_RIGHT_AXIS_X	X	243F5354	delta
+INPUT_SCRIPT_RIGHT_AXIS_Y	Y	243F5354	delta
+INPUT_MINIGAME_ROTATE_RIGHT_STICK_X	X	1A773CEE,237445ED	delta
+INPUT_MINIGAME_ROTATE_RIGHT_STICK_Y	Y	1A773CEE,237445ED	delta
+INPUT_MINIGAME_POOL_ADJUST_AIM_LR	X	58D7DA3C	delta
+INPUT_LOCKPICK_SINGLE_STICK_LR	X	F4FDC93B	position:F4FDC93B
+INPUT_LOCKPICK_SINGLE_STICK_UD	Y	F4FDC93B	position:F4FDC93B
+INPUT_VEH_FLY_ROLL_LR	X	5B9AE1EA	flight
+INPUT_VEH_FLY_PITCH_UD	Y	5B9AE1EA	flight
+INPUT_VEH_PLANE_ROLL_LR	X	50343D6E	flight
+INPUT_VEH_PLANE_PITCH_UD	Y	50343D6E	flight
+INPUT_LOOK_LR	X	C8A2CAC4,A21D5243	position-click:C8A2CAC4,A21D5243
+INPUT_LOOK_UD	Y	C8A2CAC4,A21D5243	position-click:C8A2CAC4,A21D5243

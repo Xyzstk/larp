@@ -58,10 +58,6 @@ fn route(message: u32, captured: bool, pad_active: bool, raw_counts: u32) -> Men
 /// handling goes on with it; `Some(answer)`: it is done, with that answer.
 pub(super) fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> Option<bool> {
     let target = hwnd as usize;
-    if message == wm::WM_KILLFOCUS || (message == wm::WM_ACTIVATE && (wparam & 0xFFFF) == 0) {
-        crate::menuhover::on_focus_lost();
-        return None;
-    }
     let captured = super::owns_capture(target);
     let raw_counts = if captured && message == wm::WM_INPUT {
         super::os_raw_mouse_delta(lparam)

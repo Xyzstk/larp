@@ -884,6 +884,11 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !*WANTED {
         return;
     }
+    if crate::nativekbm::on() {
+        // The title's own mouse is on, with its own pointer for the menus.
+        tracing::info!("menu hover: not with LARP_NATIVE_KBM; not installed");
+        return;
+    }
     if crate::modules::gameinput::mouse::direct_actions_active() {
         // Under `direct` the keyboard-and-mouse poll that reports an open
         // menu (`note_poll`) does not run, so the hook could never act.

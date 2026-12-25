@@ -52,6 +52,7 @@ mod console_insn;
 mod crash;
 mod crash_dump;
 mod detour;
+mod hookset;
 pub mod frame_batch_take;
 mod hooks;
 pub mod prepare;
@@ -77,6 +78,7 @@ pub use crash::{
 };
 pub use crash_dump::crash_dump_helper;
 pub use after::call_after;
+pub use hookset::{HookSet, HookSetError, Placed};
 pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use detour::entry_now;

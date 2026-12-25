@@ -547,6 +547,12 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
+/// A pad of the host (not the keyboard's stand-in) was used in the last 0.3 s.
+pub(crate) fn host_pad_recent() -> bool {
+    let now = now();
+    ACTIVITY.until.iter().any(|until| now < until.load(Ordering::Relaxed))
+}
+
 /// Both native HID and packet-based backends reach this before any keyboard
 /// mapping, once per reading. True while a hand is on the pad.
 fn observe_host_pad(slot: usize, pad: &PadState) -> bool {
@@ -2889,22 +2895,107 @@ mod host {
 
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
-        if !focused() {
-            super::keyboard_state::focus_lost_if_active();
-            return Vec::new();
-        }
-        if !super::keyboard_state::enabled() {
-            // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-            let held = (0x08..=0xFE_u8)
-                .filter(|vk| !(0x10..=0x12).contains(vk))
-                // SAFETY: plain queries.
-                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-            return SHARED_KEYS.key_states(held);
+        static AT_FOCUS: Mutex<HeldAtFocus> = Mutex::new(HeldAtFocus::new());
+        SHARED_KEYS.key_states(held_keys(&AT_FOCUS, &System).into_iter())
+    }
+
+    /// What [`held_keys`] asks, so that a test can stand in for it.
+    trait KeySource {
+        fn focused(&self) -> bool;
+        /// Whether the title gets its own keys (`LARP_NATIVE_KBM`).
+        fn native(&self) -> bool;
+        /// Whether the key cache is on (`LARP_KEY_CACHE`).
+        fn cached(&self) -> bool;
+        fn forget_cache(&self);
+        fn cache(&self) -> Vec<u8>;
+        fn poll(&self) -> Vec<u8>;
+    }
+
+    struct System;
+
+    impl KeySource for System {
+        fn focused(&self) -> bool {
+            focused()
         }
 
-        let words = super::keyboard_state::snapshot();
-        let held = super::keyboard_state::held_vks(words);
-        SHARED_KEYS.key_states(held)
+        fn native(&self) -> bool {
+            crate::nativekbm::on()
+        }
+
+        fn cached(&self) -> bool {
+            super::keyboard_state::enabled()
+        }
+
+        fn forget_cache(&self) {
+            super::keyboard_state::focus_lost_if_active();
+        }
+
+        fn cache(&self) -> Vec<u8> {
+            super::keyboard_state::held_vks(super::keyboard_state::snapshot()).collect()
+        }
+
+        fn poll(&self) -> Vec<u8> {
+            // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
+            (0x08..=0xFE_u8)
+                .filter(|vk| !(0x10..=0x12).contains(vk))
+                // SAFETY: plain queries.
+                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                .collect()
+        }
+    }
+
+    /// The keys that are held for the title. Without the focus both states are forgotten,
+    /// whichever of them is in use. The title's own keys are polled even with the key cache
+    /// on: what counts for them is every key that is down when the window comes to the front.
+    fn held_keys(at_focus: &Mutex<HeldAtFocus>, source: &impl KeySource) -> Vec<u8> {
+        if !source.focused() {
+            source.forget_cache();
+            lock(at_focus).unfocused();
+            return Vec::new();
+        }
+        if source.native() {
+            return lock(at_focus).keep(source.poll());
+        }
+        if source.cached() { source.cache() } else { source.poll() }
+    }
+
+    /// The keys that are not the title's until they were released: those that
+    /// were down when the window came to the front (Alt and Tab of an
+    /// Alt+Tab, pressed for another window), and Enter, Tab or F4 pressed
+    /// while Alt was down. Those three are the window's, as for the stand-in
+    /// pad (`mouse::is_alt_system_chord`); in the title's own keys Enter is
+    /// "accept" and Tab the weapon wheel.
+    struct HeldAtFocus {
+        focused: bool,
+        ignored: Vec<u8>,
+        /// What was held at the last look.
+        before: Vec<u8>,
+    }
+
+    impl HeldAtFocus {
+        const fn new() -> Self {
+            Self { focused: false, ignored: Vec::new(), before: Vec::new() }
+        }
+
+        fn unfocused(&mut self) {
+            self.focused = false;
+        }
+
+        /// The keys of `held` that are the title's.
+        fn keep(&mut self, held: Vec<u8>) -> Vec<u8> {
+            if !std::mem::replace(&mut self.focused, true) {
+                self.ignored.clone_from(&held);
+            }
+            self.ignored.retain(|vk| held.contains(vk));
+            if held.iter().any(|vk| matches!(vk, 0xA4 | 0xA5)) {
+                // Not until Alt is up: it may be let go before the other key.
+                // One that was down before Alt is the title's still.
+                let chord = held.iter().filter(|vk| matches!(vk, 0x0D | 0x09 | 0x73) && !self.before.contains(vk));
+                self.ignored.extend(chord);
+            }
+            self.before.clone_from(&held);
+            held.into_iter().filter(|vk| !self.ignored.contains(vk)).collect()
+        }
     }
 
     // Set 1 scan codes of the numeric keypad, which sits in the same place
@@ -3047,7 +3138,115 @@ mod host {
 
     #[cfg(test)]
     mod tests {
+        use std::cell::Cell;
+
         use super::*;
+
+        #[test]
+        fn keys_down_at_the_focus_wait_for_their_release() {
+            const ALT: u8 = 0xA4;
+            const TAB: u8 = 0x09;
+            let mut at = HeldAtFocus::new();
+            assert!(at.keep(vec![ALT, TAB]).is_empty());
+            assert_eq!(at.keep(vec![ALT, TAB, b'W']), [b'W']);
+            assert!(at.keep(vec![ALT]).is_empty());
+            assert!(at.keep(Vec::new()).is_empty());
+            assert_eq!(at.keep(vec![TAB]), [TAB], "pressed again");
+            assert!(at.keep(Vec::new()).is_empty());
+            assert_eq!(at.keep(vec![ALT]), [ALT]);
+            at.unfocused();
+            assert!(at.keep(vec![ALT]).is_empty(), "the next focus counts anew");
+        }
+
+        /// The keys that are down, and what was asked of the key cache.
+        struct Keys {
+            focused: Cell<bool>,
+            native: bool,
+            cached: bool,
+            down: Cell<&'static [u8]>,
+            cache_read: Cell<u32>,
+            cache_forgotten: Cell<u32>,
+        }
+
+        impl KeySource for Keys {
+            fn focused(&self) -> bool {
+                self.focused.get()
+            }
+
+            fn native(&self) -> bool {
+                self.native
+            }
+
+            fn cached(&self) -> bool {
+                self.cached
+            }
+
+            fn forget_cache(&self) {
+                self.cache_forgotten.set(self.cache_forgotten.get() + 1);
+            }
+
+            fn cache(&self) -> Vec<u8> {
+                self.cache_read.set(self.cache_read.get() + 1);
+                self.poll()
+            }
+
+            fn poll(&self) -> Vec<u8> {
+                self.down.get().to_vec()
+            }
+        }
+
+        #[test]
+        fn both_key_states_are_forgotten_without_the_focus() {
+            for (native, cached) in [(false, false), (false, true), (true, false), (true, true)] {
+                let at = Mutex::new(HeldAtFocus::new());
+                let keys = Keys {
+                    focused: Cell::new(true),
+                    native,
+                    cached,
+                    down: Cell::new(b""),
+                    cache_read: Cell::new(0),
+                    cache_forgotten: Cell::new(0),
+                };
+                let held = || held_keys(&at, &keys);
+                assert!(held().is_empty());
+                keys.down.set(b"W");
+                assert_eq!(held(), b"W", "native {native}, cached {cached}");
+                assert_eq!(keys.cache_read.get(), if cached && !native { 2 } else { 0 }, "native keys are polled");
+                assert_eq!(keys.cache_forgotten.get(), 0);
+
+                keys.focused.set(false);
+                assert!(held().is_empty(), "no key without the focus");
+                assert_eq!(keys.cache_forgotten.get(), 1);
+                assert!(!lock(&at).focused, "native {native}, cached {cached}");
+
+                // Back with W still down and D pressed for another window.
+                keys.focused.set(true);
+                keys.down.set(b"DW");
+                assert_eq!(held(), if native { &b""[..] } else { b"DW" });
+                keys.down.set(b"");
+                assert!(held().is_empty());
+                keys.down.set(b"W");
+                assert_eq!(held(), b"W", "pressed again");
+            }
+        }
+
+        #[test]
+        fn alt_with_enter_tab_or_f4_is_the_windows() {
+            for alt in [0xA4u8, 0xA5] {
+                for key in [0x0Du8, 0x09, 0x73] {
+                    let mut at = HeldAtFocus::new();
+                    assert!(at.keep(Vec::new()).is_empty());
+                    assert_eq!(at.keep(vec![b'W', alt]), [b'W', alt]);
+                    assert_eq!(at.keep(vec![key, b'W', alt]), [b'W', alt]);
+                    assert_eq!(at.keep(vec![key, b'W']), [b'W'], "Alt was let go first");
+                    assert_eq!(at.keep(vec![b'W']), [b'W']);
+                    assert_eq!(at.keep(vec![key, b'W']), [key, b'W'], "pressed without Alt");
+                    assert_eq!(at.keep(vec![key, b'W', alt]), [key, b'W', alt], "down before Alt");
+                    assert!(at.keep(Vec::new()).is_empty());
+                    assert_eq!(at.keep(vec![key, alt]), [alt], "both since the last look");
+                }
+            }
+        }
 
         #[test]
         fn key_states_preserve_order_and_virtual_keys() {

@@ -146,7 +146,17 @@ fn keep(r: Region, now: u64, ttl: u64) {
             regions.swap_remove(i);
         }
     }
+    // The whole room at the first one: hooks that run every frame come here.
+    let room = MOST_REGIONS - regions.len();
+    regions.reserve_exact(room);
     regions.push(r);
+}
+
+/// The kernel was asked about the region of `at` and the answer is kept.
+#[cfg(test)]
+pub(crate) fn asked_about(at: usize) -> bool {
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    regions.iter().any(|r| (r.start..r.end).contains(&at))
 }
 
 /// The kernel's answer for the page of `at` (committed only), kept.

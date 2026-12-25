@@ -41,13 +41,13 @@ The action-name check reads the executable itself.
 |---|---|---|---|
 | `contexts.xml` | `--contexts` | your copy, step 1 | always |
 | `ui.xml` | `--ui` | your copy, step 1 | always |
-| a full `keymap_default.tsv` | `--key-table` | a file supplied for the same build (not tracked on current `main`) | needed for the filtered `inputrules` table; optional for unfiltered discovery |
+| a full `keymap_default.tsv` | `--key-table` | `crates/larp-hle/src/keymap_default.tsv` | needed for the filtered `inputrules` table; optional for unfiltered discovery |
 | `keymap_context_actions.tsv` and `keymap_ui_menu_contexts.tsv` | `--out` | `crates/larp-hle/src/` (tracked on current `main`, read by `inputrules.rs`) | compared by `--check` |
 | candidate names | `--names` | any text file | never: names are labels |
 
 On current `main`, the two generated output tables are tracked in `crates/larp-hle/src/` and read by
-`inputrules.rs`; the full `keymap_default.tsv` is not tracked. For a filtered rebuild/check, supply a
-full key table from the same build with `--key-table`. Without it, the tool writes every context and
+`inputrules.rs`, as is `keymap_default.tsv`. For a filtered rebuild/check, pass that key table with
+`--key-table`. Without it, the tool writes every context and
 action: useful for discovery, but not comparable to the filtered table used by `inputrules.rs`.
 `--check` reports a table missing from `--out` as `MISSING` or a different table as `DIFFERENT`
 (exit 1). A `--names` file that does not exist is bad input (exit 2), so leave `--names` out when

@@ -636,7 +636,9 @@ pub unsafe fn install(base: usize) {
         return;
     }
     IMAGE_BASE.store(base, Ordering::Release);
-    if !*WANTED {
+    // With the native mode the title's own look node turns the camera
+    // (`crate::mouselook`).
+    if !*WANTED || crate::nativekbm::on() {
         return;
     }
     let stub = match callhook::after_stub(look_returned) {
