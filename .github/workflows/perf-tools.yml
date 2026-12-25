@@ -1,0 +1,137 @@
+name: Performance tools
+
+on:
+  pull_request:
+    branches: [main, amd-test, linux-test, 'release/**', 'arc/**', 'agent/gpt6-cycle20-pr3377-perf-tooling-20261219']
+    paths:
+      - 'tools/perf/**'
+      - '.github/workflows/perf-tools.yml'
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+concurrency:
+  group: perf-tools-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # merge_group has no path filter; keep the scarce Windows runner idle for unrelated groups.
+  scope:
+    name: Decide whether performance tools changed
+    if: github.event_name == 'merge_group'
+    runs-on: [self-hosted, larp-linux-fast]
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      # The whole history: without stored credentials a later step cannot fetch the base.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect relevant merge-group paths
+        id: scope
+        shell: bash
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          run=true
+          if ! changed=$(git diff --name-only "$BASE" "$HEAD"); then
+            echo "Could not list the changed files: running the checks."
+          elif ! grep -Eq '^(tools/perf/|\.github/workflows/perf-tools\.yml$)' <<< "$changed"; then
+            echo "No performance-tool files changed in this merge group; skipping the Windows runner job."
+            run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+  perf-tools:
+    name: Capture scripts and profile-summary
+    needs: scope
+    # Not `always()`: a run that a newer push cancels must not start this job.
+    # A scope job that failed answers nothing; the checks then run, as a skipped job counts as passed.
+    if: ${{ !cancelled() && (github.event_name != 'merge_group' || needs.scope.result != 'success' || needs.scope.outputs.run == 'true') }}
+    runs-on: [self-hosted, larp-win]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require performance tool sources
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $required = @(
+            'tools/perf/capture-helpers.ps1',
+            'tools/perf/capture-larp-metrics.ps1',
+            'tools/perf/kernel-session.ps1',
+            'tools/perf/native-output.ps1',
+            'tools/perf/profile-larp-cpu.ps1',
+            'tools/perf/profile-larp-cpu-elevated.ps1',
+            'tools/perf/tests/capture-helpers.Tests.ps1',
+            'tools/perf/tests/kernel-session.Tests.ps1',
+            'tools/perf/tests/native-output.Tests.ps1',
+            'tools/perf/profile-summary/Cargo.toml',
+            'tools/perf/profile-summary/src/main.rs'
+          )
+          $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+          if ($missing.Count -gt 0) {
+            throw "Required performance tool files missing: $($missing -join ', ')"
+          }
+      - name: Parse PowerShell scripts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem -LiteralPath 'tools/perf' -Filter '*.ps1' -Recurse -File | Sort-Object FullName)
+          if ($files.Count -eq 0) { throw 'No PowerShell scripts found.' }
+          foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Host "$($file.FullName):$($_.Extent.StartLineNumber): $($_.Message)" }
+              throw "PowerShell parse failed: $($file.Name)"
+            }
+          }
+      - name: Run capture tool regression tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tests = @(Get-ChildItem -LiteralPath 'tools/perf/tests' -Filter '*.Tests.ps1' -File | Sort-Object Name)
+          if ($tests.Count -eq 0) { throw 'No PowerShell regression tests found.' }
+          # A process of its own for each script: `exit` in a script and the exit code
+          # of a program it ran last stay in that script and say nothing about the next.
+          $failed = @()
+          foreach ($test in $tests) {
+            Write-Host "Running $($test.Name)"
+            & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -File $test.FullName
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "FAILED: $($test.Name) (exit code $LASTEXITCODE)"
+              $failed += $test.Name
+            }
+          }
+          if ($failed.Count -gt 0) { throw "PowerShell regression tests failed: $($failed -join ', ')" }
+          exit 0
+      - name: Install pinned Rust toolchain
+        shell: powershell
+        run: rustup toolchain install
+      # No cache step: the downloaded packages stay in CARGO_HOME on the runner,
+      # and the runners of one machine share that folder. A cache unpacked into
+      # it by one job broke a package another job was reading (ci.yml, #959).
+      - name: Format, test, lint and build profile-summary
+        shell: powershell
+        env:
+          CARGO_TERM_COLOR: always
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = 'tools/perf/profile-summary/Cargo.toml'
+          cargo fmt --manifest-path $manifest -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path $manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --manifest-path $manifest --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --manifest-path $manifest
+          exit $LASTEXITCODE
