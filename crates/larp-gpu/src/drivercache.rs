@@ -37,7 +37,8 @@
 //! shader translation or pipeline cache keys (`Cache: NONE`).
 //!
 //! Whatever that switch says, [`check_early`] has the driver open its cache file
-//! as soon as the host device exists (`LARP_DRIVER_CACHE_EARLY=0` leaves that out).
+//! as soon as the host device exists (`LARP_DRIVER_CACHE_EARLY=0` leaves that out,
+//! `wait` holds the start until the file is read).
 //! The pages read stay in the working set as after the same read in play; the
 //! trimmer, where it is on, takes them out.
 
@@ -46,9 +47,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+
 /// Environment variable controlling NVIDIA driver cache working-set trimming.
 const SWITCH: &str = "LARP_DRIVER_CACHE_TRIM";
-/// Environment variable that turns [`check_early`] off.
+/// Environment variable that turns [`check_early`] off, or has the start wait for it ([`Early`]).
 const EARLY: &str = "LARP_DRIVER_CACHE_EARLY";
 /// Periodic address-space walk interval, in milliseconds.
 const PERIOD_MS: u64 = 60_000;
@@ -535,7 +538,12 @@ pub(crate) fn watched<T>(make: impl FnOnce() -> T) -> T {
 /// So one no cache holds is made here, on a thread of its own, with the
 /// watchdog fed. A pipeline of the title's that comes before the read has ended
 /// waits for it as it would have anyway, but while the title loads.
-pub(crate) fn check_early() {
+///
+/// Called while the host with `device` is being made. With [`Early::First`] the
+/// read ends before this returns, so every thread that asks for the host waits
+/// for it and no pipeline of the title's comes before it; the title's window
+/// stands still meanwhile.
+pub(crate) fn check_early(device: &ID3D12Device) {
     if !crate::host::is_nvidia_on_windows() {
         return;
     }
@@ -544,37 +552,73 @@ pub(crate) fn check_early() {
     if !in_tests::ASKED.load(Ordering::Relaxed) {
         return;
     }
-    if larp_core::switch::asked_in(EARLY, std::env::var_os(EARLY).as_deref()) == Some(false) {
-        tracing::info!("driver shader cache: not opened ahead (LARP_DRIVER_CACHE_EARLY=0)");
-        return;
-    }
-    let spawned = std::thread::Builder::new().name("larp-driver-cache-check".into()).spawn(|| {
-        // (Waits for the host being made, which started this thread.)
-        let Some(host) = crate::host::host() else {
-            return;
-        };
-        let feed = Feed::start();
-        let began = Instant::now();
-        let salt = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u32);
-        let made = crate::host::make_unseen_pipeline(&host.device, salt);
-        let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match made {
-            Ok(()) if ms >= 5_000 => tracing::warn!(
-                ms,
-                "driver shader cache: NVIDIA's driver read its whole cache file before the first pipeline; a smaller \
-                 file or a faster disk makes this shorter (larp nv-profile --dxcache-dir)"
-            ),
-            Ok(()) => tracing::info!(ms, "driver shader cache: opened ahead of the title's first frame"),
-            Err(error) => tracing::warn!(%error, ms, "driver shader cache: not opened ahead"),
+    match Early::read(std::env::var_os(EARLY).as_deref()) {
+        Early::Off => {
+            tracing::info!("driver shader cache: not opened ahead (LARP_DRIVER_CACHE_EARLY=0)");
         }
-        drop(feed);
-        #[cfg(test)]
+        Early::First => open_ahead(device, true),
+        Early::Beside => {
+            let spawned = std::thread::Builder::new().name("larp-driver-cache-check".into()).spawn(|| {
+                // (Waits for the host being made, which started this thread.)
+                if let Some(host) = crate::host::host() {
+                    open_ahead(&host.device, false);
+                }
+            });
+            if let Err(error) = spawned {
+                tracing::warn!(%error, "driver shader cache: no thread to open it ahead");
+            }
+        }
+    }
+}
+
+/// What `LARP_DRIVER_CACHE_EARLY` asks of [`check_early`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Early {
+    /// An off word: the driver opens its file at the first pipeline it looks up itself.
+    Off,
+    /// Unset, an on word or an unknown one: on a thread of its own, beside the title's start.
+    Beside,
+    /// `wait`: before any thread gets the host.
+    First,
+}
+
+impl Early {
+    fn read(value: Option<&OsStr>) -> Self {
+        if value.and_then(OsStr::to_str).is_some_and(|v| larp_core::switch::match_word(v, &["wait"]).is_some()) {
+            return Early::First;
+        }
+        match larp_core::switch::asked_in(EARLY, value) {
+            Some(false) => Early::Off,
+            Some(true) | None => Early::Beside,
+        }
+    }
+}
+
+/// Makes the pipeline of [`check_early`] on this thread, with the watchdog fed, and says how
+/// long it took. `start_waits`: whether the title's start waits for it.
+fn open_ahead(device: &ID3D12Device, start_waits: bool) {
+    let feed = Feed::start();
+    let began = Instant::now();
+    let salt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u32);
+    let made = crate::host::make_unseen_pipeline(device, salt);
+    let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match made {
+        Ok(()) if ms >= 5_000 => tracing::warn!(
+            ms,
+            start_waits,
+            "driver shader cache: NVIDIA's driver read its whole cache file before the first pipeline; a smaller \
+             file or a faster disk makes this shorter (larp nv-profile --dxcache-dir)"
+        ),
+        Ok(()) => tracing::info!(ms, start_waits, "driver shader cache: opened ahead of the title's first frame"),
+        Err(error) => tracing::warn!(%error, ms, start_waits, "driver shader cache: not opened ahead"),
+    }
+    drop(feed);
+    #[cfg(test)]
+    {
+        let _ = in_tests::BY.set(std::thread::current().id());
         in_tests::DONE.store(true, Ordering::Release);
-    });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "driver shader cache: no thread to open it ahead");
     }
 }
 
@@ -587,6 +631,8 @@ pub(crate) mod in_tests {
     pub(crate) static ASKED: AtomicBool = AtomicBool::new(false);
     /// The check has ended. Its Release store pairs with the test's Acquire load.
     pub(crate) static DONE: AtomicBool = AtomicBool::new(false);
+    /// The thread that made the check's pipeline.
+    pub(crate) static BY: super::OnceLock<std::thread::ThreadId> = super::OnceLock::new();
 }
 
 /// Notifies the trimmer that a host pipeline was just created, scheduling a
@@ -1404,6 +1450,20 @@ mod tests {
         // Decoy mapped view and private buffer remain untouched and readable.
         assert_eq!(private_decoy[0], 9);
         assert_eq!(decoy_view.touch_all_pages(), 3 * (decoy_len / PAGE) as u64);
+    }
+
+    #[test]
+    fn only_wait_holds_the_start_for_the_early_read() {
+        let read = |value: Option<&str>| Early::read(value.map(OsStr::new));
+        for beside in [None, Some(""), Some("1"), Some("on"), Some("waits"), Some("wait 1")] {
+            assert_eq!(read(beside), Early::Beside, "{beside:?}");
+        }
+        for first in ["wait", "WAIT", " wait "] {
+            assert_eq!(read(Some(first)), Early::First, "{first:?}");
+        }
+        for off in ["0", "off", "false", "no"] {
+            assert_eq!(read(Some(off)), Early::Off, "{off:?}");
+        }
     }
 
     #[test]

@@ -6894,7 +6894,7 @@ pub(crate) fn host() -> Option<&'static Host> {
                     Ok(()) => {
                         host.ahead_owner = crate::ahead::claim_host_owner();
                         crate::drivercache::start();
-                        crate::drivercache::check_early();
+                        crate::drivercache::check_early(&host.device);
                         crate::driverthreads::start(background_work_off(
                             std::env::var("LARP_D3D12_BACKGROUND").ok().as_deref(),
                             is_intel(),
@@ -9743,6 +9743,46 @@ mod driver_cache_in_play_test {
         if let Some((before, after)) = around_a_new_pipeline(false) {
             assert_ne!(before, after, "the driver opened its cache file earlier: is this the second start?");
         }
+    }
+
+    /// Makes the host with the early check asked for; the thread that did the check, once it has
+    /// ended, and whether it had when the host was there. `None` where there is nothing to test.
+    fn checked_by() -> Option<(std::thread::ThreadId, bool)> {
+        in_tests::ASKED.store(true, Ordering::Relaxed);
+        if host().filter(|_| is_nvidia_on_windows()).is_none() {
+            println!("skipped: no NVIDIA card with its Windows driver");
+            return None;
+        }
+        let at_once = in_tests::DONE.load(Ordering::Acquire);
+        // Bounded: a check that never ends fails here and does not hang.
+        for _ in 0..1_800 {
+            if in_tests::DONE.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Some((*in_tests::BY.get().expect("the early check's end, in 180 s"), at_once))
+    }
+
+    #[test]
+    fn with_wait_the_host_is_there_only_after_the_early_check() {
+        let envs = [("LARP_DRIVER_CACHE_EARLY", "wait")];
+        alone_in_process::alone(module_path!(), "with_wait_the_host_is_there_only_after_the_early_check", &envs, || {
+            if let Some((by, at_once)) = checked_by() {
+                assert!(at_once, "the host was there before the check had ended");
+                assert_eq!(by, std::thread::current().id());
+            }
+        });
+    }
+
+    #[test]
+    fn without_a_word_the_early_check_has_a_thread_of_its_own() {
+        let envs = [("LARP_DRIVER_CACHE_EARLY", "")];
+        alone_in_process::alone(module_path!(), "without_a_word_the_early_check_has_a_thread_of_its_own", &envs, || {
+            if let Some((by, _)) = checked_by() {
+                assert_ne!(by, std::thread::current().id());
+            }
+        });
     }
 }
 
