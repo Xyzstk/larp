@@ -8150,7 +8150,12 @@ fn create() -> windows::core::Result<Host> {
                  it); the AMD workarounds stay off"
             );
         }
-        if let Some(programs) = larp_shader::emit::no_live_quads_key() {
+        if larp_shader::emit::no_live_quads_key().as_deref() == Some("export") {
+            tracing::info!(
+                "shader translation: killed pixels run on to the export with their quad, which is not asked \
+                 (LARP_NO_LIVE_QUADS=export; all: they leave at the kill)"
+            );
+        } else if let Some(programs) = larp_shader::emit::no_live_quads_key() {
             tracing::info!(
                 programs,
                 "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"

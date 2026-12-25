@@ -948,8 +948,10 @@ pub fn differs_by_diagnostics_hash(hash: u64) -> bool {
 /// On Intel Arc cards under Windows (a B580 in the report, #2246) Intel's compiler
 /// (`igc-default64.dll`) read a null pointer in `CreatePipelineState` of mesh and pixel
 /// pipelines, and the process ended while the pipelines were made; with every program in the
-/// other form (`LARP_NO_LIVE_QUADS=all`, set by hand) all 22,867 pipelines were made. So an
-/// Intel host under Windows takes them by default as an AMD one does.
+/// other form (`LARP_NO_LIVE_QUADS=all`, set by hand) all 22,867 pipelines were made. But the
+/// quad partners of a killed lane then take their texture detail from a lane that is gone:
+/// grainy fences and leaves, green or magenta glass. The third form, [`NoLiveQuads::Unasked`],
+/// has none of the code the compiler fails on and keeps those partners ([`WINDOWS_INTEL_UNASKED`]).
 ///
 /// The other form is the one a program falls back to when the first does not translate:
 /// a killed lane is no quad partner past the kill, so derivatives at the edge of an
@@ -957,9 +959,17 @@ pub fn differs_by_diagnostics_hash(hash: u64) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
     /// Not set, or not readable: every such program on an AMD host under Windows where
-    /// [`WINDOWS_AMD_DEFAULTS`] says so and on an Intel host under Windows, none on another
-    /// (nor under Wine, [`live_quads_host`]).
+    /// [`WINDOWS_AMD_DEFAULTS`] says so and on an Intel host under Windows ([`live_quads_host`]),
+    /// or there as [`NoLiveQuads::Unasked`] ([`unasked_quads_host`]); none on another, nor under
+    /// Wine.
     ByHost,
+    /// `export`: the killed lanes go on, but no quad is asked whether it still has a live lane:
+    /// every lane goes on past the kill, and the killed ones are discarded at the export
+    /// ([`lower::with_kills_going_on`]). What is drawn is that of the first form; a quad killed
+    /// whole runs to its end where the first form has it leave. So a program that reads nothing
+    /// of its quad after its kills ([`reads_quad_after_kill`]) has its lanes leave there. By
+    /// Lima Stanier and lezmox (Arc VI's larp-on-arc, `070bb4a4`, `e8f60e6f`).
+    Unasked,
     /// `0`, `off`, `none`, `false`, `no`.
     None,
     /// `1`, `on`, `all`, `true`, `yes`, also as one entry of a list (`all,<hash>`).
@@ -997,6 +1007,9 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
     if names_all(v) {
         return (NoLiveQuads::All, Vec::new());
     }
+    if v.eq_ignore_ascii_case("export") {
+        return (NoLiveQuads::Unasked, Vec::new());
+    }
     let hash = |h: &str| {
         let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
         (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
@@ -1032,16 +1045,27 @@ impl NoLiveQuads {
     fn takes(&self, host: bool, hash: u64) -> bool {
         match self {
             NoLiveQuads::ByHost => host,
-            NoLiveQuads::None => false,
+            NoLiveQuads::None | NoLiveQuads::Unasked => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
         }
     }
 
+    /// Whether kills ask no quad ([`NoLiveQuads::Unasked`]). `host`: whether that is the
+    /// host's default ([`unasked_quads_host`]).
+    fn unasked(&self, host: bool) -> bool {
+        *self == NoLiveQuads::Unasked || *self == NoLiveQuads::ByHost && host
+    }
+
     /// What the translation cache keys: nothing when no program is taken, so the keys of
-    /// the hosts and runs it changes nothing for stay as they were.
-    fn key(&self, host: bool) -> Option<String> {
+    /// the hosts and runs it changes nothing for stay as they were. `host` as for
+    /// [`NoLiveQuads::takes`], `unasked` as for [`NoLiveQuads::unasked`].
+    fn key(&self, host: bool, unasked: bool) -> Option<String> {
+        if self.unasked(unasked) {
+            return Some("export".to_owned());
+        }
         match self {
+            NoLiveQuads::Unasked => None,
             NoLiveQuads::ByHost => host.then(|| "all".to_owned()),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
@@ -1068,10 +1092,10 @@ pub fn no_live_quads_unread() -> &'static [String] {
 }
 
 /// `LARP_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
-/// cache's key and the log: `all`, a list of hashes, or nothing. The host's vendor is read
+/// cache's key and the log: `all`, `export`, a list of hashes, or nothing. The host's vendor is read
 /// at each call (`set_host_amd` and `set_host_intel`, when the host device is made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
-    no_live_quads().key(live_quads_host())
+    no_live_quads().key(live_quads_host(), unasked_quads_host())
 }
 
 /// `LARP_KILLS_GO_ON`: the pixel programs every lane of which runs on past its kills to the
@@ -1134,7 +1158,12 @@ impl KillsGoOn {
         let mode = match mode {
             NoLiveQuads::All => KillsGoOn::All,
             NoLiveQuads::Named(named) => KillsGoOn::Named(named),
-            _ => KillsGoOn::Off,
+            // `export` is a word of the other switch.
+            NoLiveQuads::Unasked => {
+                unread.push(v.to_owned());
+                KillsGoOn::Off
+            }
+            NoLiveQuads::ByHost | NoLiveQuads::None => KillsGoOn::Off,
         };
         (mode, unread)
     }
@@ -1183,21 +1212,120 @@ fn kills_removed_the_device() -> bool {
     lower::host_is_amd() && !on_wine()
 }
 
-/// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD or an Intel card, under Windows
-/// only. The device losses it avoids were AMD's Windows driver's (`amdxc64`) and the compiler
-/// crash Intel's (`igc-default64`, #2246); under Wine the programs go to vkd3d-proton and
-/// RADV/ACO or ANV, which run the first form, and the other form there gives the quad partners
-/// of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT under
+/// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD card, under Windows only. The
+/// device losses it avoids were AMD's Windows driver's (`amdxc64`); under Wine the programs go to
+/// vkd3d-proton and RADV/ACO, which run the first form, and the other form there gives the quad
+/// partners of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT under
 /// Proton). As `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`, measured on Windows only.
 fn live_quads_host() -> bool {
     live_quads_host_for(lower::host_is_amd(), lower::host_is_intel(), on_wine())
 }
 
 /// [`live_quads_host`] of a host: whether its card is AMD's, whether Intel's, whether the
-/// process runs under Wine. AMD's only where [`WINDOWS_AMD_DEFAULTS`] says so; another
-/// vendor's host (NVIDIA) is never one.
+/// process runs under Wine. AMD's only where [`WINDOWS_AMD_DEFAULTS`] says so, Intel's as long as
+/// [`WINDOWS_INTEL_UNASKED`] does not; another vendor's host is never one.
 fn live_quads_host_for(amd: bool, intel: bool, wine: bool) -> bool {
-    ((WINDOWS_AMD_DEFAULTS && amd) || intel) && !wine
+    ((WINDOWS_AMD_DEFAULTS && amd) || (!WINDOWS_INTEL_UNASKED && intel)) && !wine
+}
+
+/// Whether an Intel card under Windows has the form [`NoLiveQuads::Unasked`] without being asked
+/// for it. Off until such a card has made all of the title's pipelines with it
+/// (`LARP_NO_LIVE_QUADS=export`): its compiler ends the process on code it cannot take, and no
+/// test of ours runs on it. Then this becomes true, and the row in
+/// `docs/environment-variables.md` says so. Until then the card has the form of `all`.
+const WINDOWS_INTEL_UNASKED: bool = false;
+
+/// The host whose kills ask no quad by default ([`NoLiveQuads::Unasked`]): an Intel card, under
+/// Windows only, where [`WINDOWS_INTEL_UNASKED`] says so. The compiler that fails on the first form is Intel's Windows one
+/// (`igc-default64`, #2246); under Wine the programs go to ANV, which runs it.
+fn unasked_quads_host() -> bool {
+    unasked_quads_host_for(lower::host_is_intel(), cfg!(windows), on_wine())
+}
+
+fn unasked_quads_host_for(intel: bool, windows: bool, wine: bool) -> bool {
+    WINDOWS_INTEL_UNASKED && intel && windows && !wine
+}
+
+/// Whether `p`, a pixel program, may read another lane of a quad after one of its kills, whose
+/// live masks are `sources` ([`structure::live_quad_sources`]): a sample or gather that takes
+/// its level from the quad, a quad or lane permutation, a lane read. True as well where an
+/// indirect jump follows a kill, since what it leads to is not known. Where none can be reached,
+/// a killed lane that leaves at its kill changes nothing that is drawn, and saves the rest of its
+/// run.
+/// After Arc VI's larp-on-arc (`ceb60306`).
+fn reads_quad_after_kill(p: &ir::Program, sources: &std::collections::HashSet<ir::Value>) -> bool {
+    let reads = |inst: &ir::Inst| {
+        let name = inst.name();
+        if name.starts_with("image_sample") || name.starts_with("image_gather4") {
+            // `_l`, `_lz` and `_d` forms bring their level or derivatives with them.
+            return !name.split('_').any(|part| matches!(part, "l" | "lz" | "d"));
+        }
+        name.starts_with("image_get_lod")
+            || name.starts_with("v_readlane")
+            || name.starts_with("v_readfirstlane")
+            || name.starts_with("v_perm")
+            || match &inst.fields {
+                crate::gfx10::Fields::Ds { .. } => true,
+                crate::gfx10::Fields::Valu(v) => v.dpp.is_some(),
+                _ => false,
+            }
+    };
+    let unknown = |b: usize| p.blocks[b].exit == ir::Exit::Indirect;
+    let next = |b: usize| match p.blocks[b].exit {
+        ir::Exit::Jump(t) => Some([t, t]),
+        ir::Exit::Branch { taken, not_taken } => Some([taken, not_taken]),
+        ir::Exit::End | ir::Exit::Indirect => None,
+    };
+    let mut seen = vec![false; p.blocks.len()];
+    let mut work = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        let kill = block.insts.iter().position(|i| i.writes.iter().any(|(_, v)| sources.contains(v)));
+        if let Some(at) = kill {
+            if unknown(b) || block.insts[at + 1..].iter().any(reads) {
+                return true;
+            }
+            work.extend(next(b).into_iter().flatten());
+        }
+    }
+    while let Some(b) = work.pop() {
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        if unknown(b) || p.blocks[b].insts.iter().any(reads) {
+            return true;
+        }
+        work.extend(next(b).into_iter().flatten());
+    }
+    false
+}
+
+/// What a pixel program's killed lanes do where the title has them stay with their quad
+/// ([`structure::live_quad_sources`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillForm {
+    /// As the title has it: they go on while their quad has a live lane, which it is asked.
+    AskQuad,
+    /// They go on to the export ([`lower::with_kills_going_on`]).
+    GoOn,
+    /// They leave at the kill ([`structure::without_live_quads`]).
+    Leave,
+}
+
+/// The form of one program. `go_on`: whether `LARP_KILLS_GO_ON` takes it, which comes first.
+/// `leave` and `unasked`: what `LARP_NO_LIVE_QUADS` says ([`NoLiveQuads::takes`],
+/// [`NoLiveQuads::unasked`]). `reads`: whether it reads its quad after a kill.
+fn kill_form(go_on: bool, leave: bool, unasked: bool, reads: impl FnOnce() -> bool) -> KillForm {
+    if go_on {
+        KillForm::GoOn
+    } else if leave {
+        KillForm::Leave
+    } else if !unasked {
+        KillForm::AskQuad
+    } else if reads() {
+        KillForm::GoOn
+    } else {
+        KillForm::Leave
+    }
 }
 
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
@@ -1311,25 +1439,27 @@ fn translate_kills_hashed(
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, hash, native, p));
     }
-    if kills_go_on().takes(kills_removed_the_device(), hash) && !structure::live_quad_sources(p).is_empty() {
-        return match lower::with_kills_going_on(|| translate_structured(c, hash, native, p)) {
-            Err(e) => {
-                FELL_BACK.with(|f| f.set(Some(e)));
-                structure::without_live_quads(|| translate_structured(c, hash, native, p))
-            }
-            done => done,
-        };
+    let sources = structure::live_quad_sources(p);
+    if sources.is_empty() {
+        return translate_structured(c, hash, native, p);
     }
-    if no_live_quads().takes(live_quads_host(), hash) && !structure::live_quad_sources(p).is_empty() {
-        return structure::without_live_quads(|| translate_structured(c, hash, native, p));
-    }
-    match translate_structured(c, hash, native, p) {
-        Err(e) if !structure::live_quad_sources(p).is_empty() => {
-            FELL_BACK.with(|f| f.set(Some(e)));
-            structure::without_live_quads(|| translate_structured(c, hash, native, p))
-        }
-        r => r,
-    }
+    let leaving = || structure::without_live_quads(|| translate_structured(c, hash, native, p));
+    let asked = no_live_quads();
+    let form = kill_form(
+        kills_go_on().takes(kills_removed_the_device(), hash),
+        asked.takes(live_quads_host(), hash),
+        asked.unasked(unasked_quads_host()),
+        || reads_quad_after_kill(p, &sources),
+    );
+    let first = match form {
+        KillForm::Leave => return leaving(),
+        KillForm::GoOn => lower::with_kills_going_on(|| translate_structured(c, hash, native, p)),
+        KillForm::AskQuad => translate_structured(c, hash, native, p),
+    };
+    first.or_else(|e| {
+        FELL_BACK.with(|f| f.set(Some(e)));
+        leaving()
+    })
 }
 
 thread_local! {
@@ -3000,9 +3130,11 @@ mod kills_go_on_tests {
 
     #[test]
     fn invalid_entries_are_reported_without_enabling_the_switch() {
-        let (off, unread) = KillsGoOn::read(Some("trees"));
-        assert_eq!(off, KillsGoOn::Off);
-        assert_eq!(unread, vec!["trees".to_owned()]);
+        for unknown in ["trees", "export"] {
+            let (off, unread) = KillsGoOn::read(Some(unknown));
+            assert_eq!(off, KillsGoOn::Off);
+            assert_eq!(unread, vec![unknown.to_owned()]);
+        }
         let (mixed, unread) = KillsGoOn::read(Some("43fc2af1f70920f1,trees"));
         assert_eq!(mixed, KillsGoOn::Off);
         assert_eq!(unread, vec!["trees".to_owned()]);
@@ -3037,7 +3169,10 @@ mod kills_go_on_tests {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{NoLiveQuads, live_quads_host_for, parse_no_live_quads, read_no_live_quads};
+    use super::{
+        NoLiveQuads, live_quads_host_for, parse_no_live_quads, read_no_live_quads,
+        unasked_quads_host_for,
+    };
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
@@ -3120,7 +3255,7 @@ mod no_live_quads_tests {
     /// one it changes something for is never served the other form's.
     #[test]
     fn the_cache_key_differs_exactly_where_the_translations_do() {
-        let key = |value: Option<&str>, amd: bool| parse_no_live_quads(value).key(amd);
+        let key = |value: Option<&str>, amd: bool| parse_no_live_quads(value).key(amd, false);
         // As before the switch: another vendor's host with it unset or off, an AMD host with it off.
         assert_eq!(key(None, false), None);
         assert_eq!(key(Some("0"), false), None);
@@ -3143,80 +3278,125 @@ mod no_live_quads_tests {
             for amd in [false, true] {
                 let asked = parse_no_live_quads(value);
                 let takes_some = asked.takes(amd, A) || asked.takes(amd, B);
-                assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
+                assert_eq!(asked.key(amd, false).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
     }
 
-    /// The default by vendor: AMD and Intel cards under Windows take every such program, any
-    /// other card (NVIDIA: neither flag set) and every card under Wine take none.
+    /// The default by vendor under Windows: an AMD card takes every such program where its
+    /// defaults are on, an Intel card does or its kills ask no quad; any other card, and every card
+    /// under Wine, has the first form.
     #[test]
-    fn the_default_takes_programs_on_amd_and_intel_under_windows_only() {
-        // (amd, intel, wine, taken)
+    fn the_default_is_by_vendor_and_under_windows_only() {
+        // (amd, intel, windows, wine, key)
+        let amd = super::WINDOWS_AMD_DEFAULTS.then_some("all");
+        let intel = Some(if super::WINDOWS_INTEL_UNASKED { "export" } else { "all" });
         let hosts = [
-            (false, false, false, false), // NVIDIA or unknown, Windows
-            (false, false, true, false),  // NVIDIA or unknown, Wine
-            (true, false, false, super::WINDOWS_AMD_DEFAULTS), // AMD, Windows
-            (true, false, true, false),   // AMD, Wine
-            (false, true, false, true),   // Intel, Windows
-            (false, true, true, false),   // Intel, Wine
+            (false, false, true, false, None), // NVIDIA or unknown, Windows: no key, as before the switch
+            (false, false, true, true, None),  // NVIDIA or unknown, Wine
+            (true, false, true, false, amd),   // AMD, Windows
+            (true, false, true, true, None),   // AMD, Wine
+            (false, true, true, false, intel), // Intel, Windows
+            (false, true, true, true, None),   // Intel, Wine
         ];
-        for (amd, intel, wine, taken) in hosts {
-            let host = live_quads_host_for(amd, intel, wine);
-            assert_eq!(host, taken, "amd={amd} intel={intel} wine={wine}");
-            let unset = parse_no_live_quads(None);
-            assert_eq!(unset, NoLiveQuads::ByHost);
-            assert_eq!(unset.takes(host, A), taken, "amd={amd} intel={intel} wine={wine}");
-            assert_eq!(unset.key(host).as_deref(), taken.then_some("all"), "amd={amd} intel={intel} wine={wine}");
+        let unset = parse_no_live_quads(None);
+        for (amd, intel, windows, wine, key) in hosts {
+            let (leaves, unasked) = (
+                live_quads_host_for(amd, intel, wine),
+                unasked_quads_host_for(intel, windows, wine),
+            );
+            assert_eq!(
+                unset.takes(leaves, A),
+                key == Some("all"),
+                "amd={amd} intel={intel} windows={windows} wine={wine}"
+            );
+            assert_eq!(
+                unset.unasked(unasked),
+                key == Some("export"),
+                "amd={amd} intel={intel} windows={windows} wine={wine}"
+            );
+            assert_eq!(
+                unset.key(leaves, unasked).as_deref(),
+                key,
+                "amd={amd} intel={intel} windows={windows} wine={wine}"
+            );
         }
     }
 
-    /// An explicit value wins over the Intel default, as over the AMD one.
+    /// Without a question to the quad, only a program that reads its quad after a kill has the
+    /// killed lanes go on.
     #[test]
-    fn an_explicit_value_wins_on_an_intel_host() {
-        let intel = live_quads_host_for(false, true, false);
-        assert!(intel);
-        for off in ["0", "off", "none", "false", "no"] {
-            let asked = parse_no_live_quads(Some(off));
-            assert!(!asked.takes(intel, A), "{off:?}");
-            assert_eq!(asked.key(intel), None, "{off:?}");
-        }
-        let named = parse_no_live_quads(Some("c10e7d95d8266d2a"));
-        assert!(named.takes(intel, A) && !named.takes(intel, B));
-        assert_eq!(named.key(intel).as_deref(), Some("c10e7d95d8266d2a"));
-        assert_eq!(parse_no_live_quads(Some("all")).key(intel).as_deref(), Some("all"));
+    fn a_quad_is_read_after_a_kill_only_by_what_follows_it() {
+        const KILL: [u32; 3] = [
+            0x7D84_0080, // v_cmp_eq_u32 vcc_lo, 0, v0
+            0x8000_0000 | 0x0E << 23 | 106 << 8 | 126, // s_and_b32 s0, exec_lo, vcc_lo
+            0xBE80_0000 | 126 << 16 | 0x09 << 8, // s_wqm_b32 exec_lo, s0
+        ];
+        const SWIZZLE: [u32; 2] = [0x36 << 26 | 0x35 << 18 | 0x8055, 1 << 24]; // ds_swizzle_b32 v1, v0
+        const BRANCH: [u32; 1] = [0xBF82_0000]; // s_branch to the next instruction
+        const EXPORT: [u32; 3] = [0xF800_180F, 0x0101_0101, 0xBF81_0000]; // exp mrt0 done; s_endpgm
+        let reads = |parts: &[&[u32]]| {
+            let code: Vec<u8> = parts.concat().into_iter().flat_map(u32::to_le_bytes).collect();
+            let p = crate::ir::build(&code, false, 4).unwrap();
+            let sources = crate::structure::live_quad_sources(&p);
+            assert!(!sources.is_empty());
+            super::reads_quad_after_kill(&p, &sources)
+        };
+        assert!(!reads(&[&KILL, &EXPORT]));
+        assert!(!reads(&[&SWIZZLE, &KILL, &EXPORT]), "read before the kill");
+        assert!(reads(&[&KILL, &SWIZZLE, &EXPORT]));
+        assert!(reads(&[&KILL, &BRANCH, &SWIZZLE, &EXPORT]), "in a block after it");
+
+        const FIRST_LANE: [u32; 1] = [0x7E08_0500]; // v_readfirstlane_b32 s4, v0
+        assert!(reads(&[&KILL, &FIRST_LANE, &EXPORT]));
+        assert!(reads(&[&KILL, &BRANCH, &FIRST_LANE, &EXPORT]), "in a block after it");
+        assert!(!reads(&[&FIRST_LANE, &KILL, &EXPORT]), "read before the kill");
+
+        // What an indirect jump leads to is not known.
+        const JUMP: [u32; 1] = [0xBE80_2004]; // s_setpc_b64 s[4:5]
+        assert!(reads(&[&KILL, &JUMP]));
+        assert!(reads(&[&KILL, &BRANCH, &JUMP]), "in a block after it");
+
+        // image_gather4 v[1:4], v[2:3], s[0:7], s[8:11] dmask:0x1 dim:2d, and its _lz form.
+        let gather = |op: u32| [0xF000_0108 | op << 18, 2 << 21 | 1 << 8 | 2];
+        assert!(reads(&[&KILL, &gather(0x40), &EXPORT]), "its level is the quad's");
+        assert!(!reads(&[&KILL, &gather(0x47), &EXPORT]), "level zero");
     }
 
-    /// What the translation cache is keyed with on a host that is not Intel's does not depend
-    /// on the Intel flag's existence: for every value, an NVIDIA host's and an AMD host's key
-    /// input is what it was when only AMD was asked (`amd && !wine`), and an Intel host's
-    /// default is keyed as an AMD host's is (`all`), so the two share translations.
+    /// `LARP_KILLS_GO_ON` comes first; without it `export` has the lanes go on only in a program that
+    /// reads its quad after a kill, and nothing else looks for such a read.
     #[test]
-    fn the_key_of_a_host_that_is_not_intel_is_unchanged() {
-        let before = |amd: bool, wine: bool| super::WINDOWS_AMD_DEFAULTS && amd && !wine;
-        let values =
-            [None, Some("0"), Some("1"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk"), Some("all,junk")];
-        for value in values {
-            let asked = parse_no_live_quads(value);
-            for amd in [false, true] {
-                for wine in [false, true] {
-                    let now = live_quads_host_for(amd, false, wine);
-                    assert_eq!(now, before(amd, wine), "amd={amd} wine={wine}");
-                    assert_eq!(asked.key(now), asked.key(before(amd, wine)), "{value:?} amd={amd} wine={wine}");
-                    for hash in [A, B] {
-                        assert_eq!(
-                            asked.takes(now, hash),
-                            asked.takes(before(amd, wine), hash),
-                            "{value:?} amd={amd} wine={wine}"
-                        );
-                    }
-                }
+    fn the_form_of_a_program_with_both_switches() {
+        use super::{KillForm, kill_form};
+        for reads in [false, true] {
+            for (leave, unasked) in [(false, false), (true, false), (false, true)] {
+                assert_eq!(kill_form(true, leave, unasked, || panic!("looked")), KillForm::GoOn);
             }
+            assert_eq!(kill_form(false, false, true, || reads), if reads { KillForm::GoOn } else { KillForm::Leave });
         }
-        // NVIDIA, Windows, unset: no key input at all, as before the switch existed.
-        assert_eq!(parse_no_live_quads(None).key(live_quads_host_for(false, false, false)), None);
-        // Intel's default is keyed `all`, as AMD's is where it is on.
-        assert_eq!(parse_no_live_quads(None).key(live_quads_host_for(false, true, false)).as_deref(), Some("all"));
+        assert_eq!(kill_form(false, true, false, || panic!("looked")), KillForm::Leave);
+        assert_eq!(kill_form(false, false, false, || panic!("looked")), KillForm::AskQuad);
+    }
+
+    /// A set value wins over the Intel default, and `export` asks for that form on any card.
+    #[test]
+    fn a_set_value_wins_over_the_intel_default() {
+        for (value, key) in [
+            ("0", None),
+            ("none", None),
+            ("all", Some("all")),
+            ("c10e7d95d8266d2a", Some("c10e7d95d8266d2a")),
+        ] {
+            let asked = parse_no_live_quads(Some(value));
+            assert!(!asked.unasked(true), "{value}");
+            assert_eq!(asked.key(false, true).as_deref(), key, "{value}");
+        }
+        let export = parse_no_live_quads(Some(" Export "));
+        assert_eq!(export, NoLiveQuads::Unasked);
+        for host in [false, true] {
+            assert!(export.unasked(host) && !export.takes(host, A));
+            assert_eq!(export.key(host, host).as_deref(), Some("export"));
+        }
     }
 }
 

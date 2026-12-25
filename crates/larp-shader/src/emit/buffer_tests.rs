@@ -7138,6 +7138,20 @@ pub(super) mod gpu {
             quad_ops, 2,
             "quad_live must emit exactly 2x quadOp.i32 (AcrossX + AcrossY), got {quad_ops}: {ops:?}"
         );
+
+        // The form of an Intel card under Windows: the kill asks nothing, every lane goes on, and
+        // the killed ones are discarded at the export (Intel's compiler fails on the asking).
+        let (lowered, ops) = lower::with_kills_going_on(|| lowered_pixel(words));
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = lowered.dxil.clone();
+            v.validate(&mut copy).expect("the form without a question must validate");
+        }
+        for asked in ["isHelperLane.i1", "quadOp.i32", "quadReadLaneAt.i32"] {
+            assert!(!ops.iter().any(|o| o == asked), "{asked}: {ops:?}");
+        }
+        // (The second is the end of the lanes that skip the export.)
+        let ends: Vec<_> = ops.iter().filter(|o| *o == "discard" || o.starts_with("storeOutput")).collect();
+        assert_eq!(ends, ["discard", "storeOutput.f32", "storeOutput.f32", "storeOutput.f32", "storeOutput.f32", "discard"]);
     }
 
     /// The words lowered as a mesh program of 128 threads with `LARP_LOOP_EXIT` as given, and

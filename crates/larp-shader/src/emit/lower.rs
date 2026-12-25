@@ -5739,7 +5739,7 @@ thread_local! {
 /// `f` with every lane of a pixel program going on past its kills to the export, which discards
 /// the killed ones ([`Lower::quad_live`] true, no lane asked for its quad's), as where a quad's
 /// lanes may be apart at the kill. A killed lane then stays its quad's partner in what is
-/// sampled after it.
+/// sampled after it. Also for a compiler that fails on the asking (Intel's under Windows).
 pub(super) fn with_kills_going_on<T>(f: impl FnOnce() -> T) -> T {
     crate::scope::with_cell(&KILLS_GO_ON, true, f)
 }
@@ -6864,7 +6864,7 @@ thread_local! {
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`), for the one
-/// default that follows it: `LARP_NO_LIVE_QUADS` under Windows (`super::live_quads_host`).
+/// default that follows it: `LARP_NO_LIVE_QUADS` under Windows (`super::unasked_quads_host`).
 /// Nothing else of the translation reads it.
 pub fn set_host_intel(on: bool) {
     HOST_IS_INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -14471,7 +14471,7 @@ impl<'a> Lower<'a> {
     /// a quad's lanes may be apart at the kill (in a per-lane branch), a lane cannot ask
     /// the others: there every lane goes on, the killed ones until the export, which
     /// discards them (approximate: the lanes of a quad without a live lane run on where the
-    /// console's are out of EXEC).
+    /// console's are out of EXEC). So does every kill inside [`with_kills_going_on`].
     fn quad_live(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&q) = self.quad_live.get(&v) {
             return Ok(q);
