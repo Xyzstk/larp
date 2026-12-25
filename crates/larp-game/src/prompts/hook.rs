@@ -379,10 +379,41 @@ unsafe fn write_input_icons(out: *mut InputIcons, ids: &[u32]) {
     unsafe { std::ptr::addr_of_mut!((*out).count).write(ids.len() as u32) };
 }
 
+/// The icons of a prompt with the native mode on, in place of the ones the
+/// title's resolver gave (its answer is `original`), which stay for any
+/// token the mode has no key for.
+///
+/// # Safety
+/// `token` is null or `length` readable bytes, and `out` is null or the list
+/// the title's resolver has just been given.
+unsafe fn resolve_native(
+    title: &ActionTitle, token: *const c_char, length: usize, out: *mut InputIcons, style: i32, original: i32,
+) -> i32 {
+    if token.is_null() || out.is_null() || length > TEXT_BUFFER_BYTES { return original; }
+    // SAFETY: the caller's list, readable for this call.
+    let count = unsafe { std::ptr::addr_of!((*out).count).read_unaligned() };
+    // An action with keys and no pad button gets no icon of the title's; its
+    // list is then empty. Any other count is not a list this layout fits.
+    let fits = if original > 0 { (1..=super::actions::MAX_ICONS as u32).contains(&count) } else { count == 0 };
+    if !fits { return original; }
+    // SAFETY: the caller's text, `length` bytes long.
+    let token = unsafe { std::slice::from_raw_parts(token.cast::<u8>(), length) };
+    let Some(ids) = super::native::input_icons(token, style, |token| group_members(title, token)) else {
+        return original;
+    };
+    // SAFETY: the caller's list, which holds as many icons as are ever given.
+    unsafe { write_input_icons(out, &ids) };
+    ids.len() as i32
+}
+
 extern "system" fn resolve_input(this: *mut c_void, token: *const c_char, length: usize, out: *mut InputIcons, style: i32, mode: u8) -> i32 {
     let Some(title) = TITLE.get().and_then(|title| title.actions.as_ref()) else { return 0 };
     // SAFETY: forward the UI service's original arguments before replacing any display-only icon IDs.
     let original = unsafe { (title.resolve_input)(this, token, length, out, style, mode) };
+    if super::native::configured() {
+        // SAFETY: the caller's token and list, both alive for this call.
+        return unsafe { resolve_native(title, token, length, out, style, original) };
+    }
     if original <= 0 || out.is_null() { return original; }
     // SAFETY: the successful original resolver initialised the output record.
     let native = unsafe { std::ptr::read_unaligned(out) };

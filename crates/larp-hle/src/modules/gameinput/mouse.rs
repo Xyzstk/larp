@@ -1148,7 +1148,7 @@ fn key_label(vk: u8, layout_char: Option<char>) -> String {
 /// punctuation key, if it has one. Layouts are per thread, and the one the
 /// player switches is the game window's, not this thread's.
 #[cfg(windows)]
-fn layout_char(vk: u8) -> Option<char> {
+pub(crate) fn layout_char(vk: u8) -> Option<char> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
     };
@@ -1169,7 +1169,7 @@ fn layout_char(vk: u8) -> Option<char> {
 }
 
 #[cfg(not(windows))]
-fn layout_char(_vk: u8) -> Option<char> {
+pub(crate) fn layout_char(_vk: u8) -> Option<char> {
     None
 }
 

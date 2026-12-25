@@ -817,7 +817,7 @@ pub(crate) fn render_mouse_icon(button: MouseButton, shapes: &[u16]) -> Option<V
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws mouse prompt icons")
 )]
-fn render_mouse_layers(icon: &MouseLayers, shapes: &[u16]) -> Option<Vec<ShapeBody>> {
+pub(super) fn render_mouse_layers(icon: &MouseLayers, shapes: &[u16]) -> Option<Vec<ShapeBody>> {
     match *shapes {
         [casing, inactive, active, ref rest @ ..] => {
             let mut bodies = Vec::with_capacity(shapes.len());
@@ -1044,6 +1044,41 @@ pub(crate) fn move_layers(dir: MouseMove) -> MouseLayers {
         inactive: round_contours(&panels),
         active: round_contours(&active),
     }
+}
+
+/// A mouse inside a ring of two turning arrows, for a stick turned round.
+/// The whole picture ends inside the title's round hold ring.
+pub(super) fn circle_layers() -> MouseLayers {
+    const MIDDLE: f64 = 640.0;
+    let (mouse, panels) = neutral_mouse_at(656.0, MIDDLE, 660.0);
+    let turned = |from: f64| (turning_arrow([MIDDLE; 2], from, true), turning_arrow([MIDDLE; 2], from, false));
+    let (first, second) = (turned(-1.25), turned(-1.25 + PI));
+    MouseLayers {
+        casing: round_contours(&[mouse, first.0, second.0]),
+        inactive: round_contours(&panels),
+        active: round_contours(&[first.1, second.1]),
+    }
+}
+
+/// A bent arrow that starts `from` radians past three o'clock and runs
+/// clockwise round `centre`; as a casing, wider on every side.
+fn turning_arrow([cx, cy]: Twips, from: f64, casing: bool) -> Contour<Twips> {
+    const RADIUS: f64 = 505.0;
+    const LENGTH: f64 = 1.75;
+    const HEAD: f64 = 0.34;
+    const STEPS: u32 = 16;
+    let grow = if casing { 26.0 } else { 0.0 };
+    let turn = grow / RADIUS;
+    let (half, head_half) = (30.0 + grow, 76.0 + grow);
+    let (tail, neck, tip) = (from - turn, from + LENGTH, from + LENGTH + HEAD + 1.4 * turn);
+    let at = |angle: f64, radius: f64| [cx + radius * angle.cos(), cy + radius * angle.sin()];
+    let along = |step: u32| tail + (neck - tail) * f64::from(step) / f64::from(STEPS);
+    let mut points: Vec<Twips> = (0..=STEPS).map(|step| at(along(step), RADIUS + half)).collect();
+    let back = neck - 0.4 * turn;
+    points.extend([at(back, RADIUS + head_half), at(tip, RADIUS), at(back, RADIUS - head_half)]);
+    points.extend((0..=STEPS).rev().map(|step| at(along(step), RADIUS - half)));
+    let start = points[0];
+    Contour { start, edges: points[1..].iter().copied().chain([start]).map(Edge::Line).collect() }
 }
 
 /// Renders a directional vector mouse-movement icon for `dir` into the

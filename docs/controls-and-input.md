@@ -45,6 +45,18 @@ pad presses nothing for the keyboard; its hotkeys (`F5`, `F6`, `F11`, `[`, `]`) 
 device cannot be attached, the stand-in pad goes on as before. If the build or one byte at an
 address the mode uses is not as expected, the whole mode stays off and the log says why.
 
+Prompts show the key of the action they name:
+
+- the keys that move something are one picture (`W` `A` `S` `D` as a cluster), mouse movement and
+  the wheel have their own, and an action without a key shows `--`;
+- a prompt you hold a key for has a round cap that fits its ring;
+- changing between keyboard and pad changes the prompts on screen; with the pad they are the ones
+  you have without the mode;
+- a key you set later shows at once, except that a new pair or cluster shows as single keys until
+  the next start;
+- sign keys show what your keyboard layout prints on them, as it was at the start;
+- with a fixed pad style (`LARP_PROMPTS=xbox`, `playstation` or `nintendo`) the prompts keep it.
+
 The default keys are in [key-tables.md](key-tables.md). They are Windows' virtual keys: they follow
 the letters of your layout, not their place on the keyboard.
 

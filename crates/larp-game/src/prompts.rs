@@ -27,6 +27,7 @@ mod font;
 #[cfg(windows)]
 pub mod hook;
 mod mouse_icons;
+pub mod native;
 mod nintendo;
 mod playstation;
 mod actions;
@@ -261,6 +262,7 @@ pub fn parameter_label(parameter: u32) -> Option<String> {
         0x100b => "Mouse Y",
         0x00..=0xff => {
             let vk = u8::try_from(parameter).ok()?;
+            if let Some(sign) = printed_sign(vk) { return Some(sign.to_string()); }
             let specific = match vk {
                 0xa0 => Some("L Shift"),
                 0xa1 => Some("R Shift"),
@@ -317,6 +319,40 @@ static PRINTED: OnceLock<[u8; 26]> = OnceLock::new();
 /// Called before the hook is placed; `false` when given already.
 pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
+}
+
+/// What the player's keyboard prints on its sign keys, by virtual key: a
+/// sign of the US layout can be a letter on another (`Ö`, `É`). Unset: the
+/// US signs.
+static PRINTED_SIGNS: OnceLock<Vec<(u8, char)>> = OnceLock::new();
+
+/// The virtual keys whose print depends on the layout, letters and digits
+/// aside.
+pub const SIGN_KEYS: [u8; 13] = [0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE2];
+
+/// Has the prompts name the keys of [`SIGN_KEYS`] as `printed` gives them,
+/// by virtual key; other keys are ignored. Called before the hook is
+/// placed; `false` when given already.
+pub fn use_printed_signs(printed: Vec<(u8, char)>) -> bool {
+    PRINTED_SIGNS.set(usable_signs(printed)).is_ok()
+}
+
+/// The signs as key caps print them: letters as capitals, except one whose
+/// capital is two letters.
+fn usable_signs(printed: Vec<(u8, char)>) -> Vec<(u8, char)> {
+    printed
+        .into_iter()
+        .filter(|(key, sign)| SIGN_KEYS.contains(key) && !sign.is_control() && !sign.is_whitespace())
+        .map(|(key, sign)| {
+            let mut upper = sign.to_uppercase();
+            let one = if upper.len() == 1 { upper.next() } else { None };
+            (key, one.unwrap_or(sign))
+        })
+        .collect()
+}
+
+fn printed_sign(virtual_key: u8) -> Option<char> {
+    PRINTED_SIGNS.get()?.iter().find(|(key, _)| *key == virtual_key).map(|&(_, sign)| sign)
 }
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
@@ -2078,6 +2114,12 @@ mod tests {
                 .iter()
                 .all(|contour| contour.start.y == contours[0].start.y)
         );
+    }
+
+    #[test]
+    fn sign_keys_take_the_print_of_the_players_keyboard() {
+        let printed = vec![(0xBA, 'ü'), (0xC0, 'ö'), (0xDB, 'ß'), (0xBC, ','), (0x41, 'q'), (0xBD, '\u{8}'), (0xBF, ' ')];
+        assert_eq!(super::usable_signs(printed), [(0xBA, 'Ü'), (0xC0, 'Ö'), (0xDB, 'ß'), (0xBC, ',')]);
     }
 
     #[test]

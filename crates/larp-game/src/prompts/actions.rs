@@ -9,12 +9,12 @@ use super::{BLACK, Glyph, Refusal, WHITE, cap, icon_number, label, parameter_lab
 pub(super) const FIRST_ICON: u32 = 1024;
 pub(super) const MOUSE_LEFT: u32 = 0x1000;
 const GYM_SPACE_ICON: u32 = 10003;
-const UNBOUND_ICON: u32 = 8192;
+pub(super) const UNBOUND_ICON: u32 = 8192;
 pub(super) const MOVE_CLUSTER: u32 = 0x2000;
 const LOOK_CLUSTER: u32 = 0x2001;
 const MOUSE_MOVE: u32 = 0x2004;
 const UP_DOWN_ICON: u32 = 0x2002;
-const SCROLL_ICON: u32 = 0x2003;
+pub(super) const SCROLL_ICON: u32 = 0x2003;
 pub(super) const MAX_ICONS: usize = 6;
 
 struct Bindings {
@@ -191,9 +191,11 @@ pub(super) fn minigame_trigger_active() -> bool {
         && BINDINGS.get().is_some_and(|bindings| (bindings.active)())
 }
 
-pub(super) fn configured() -> bool { BINDINGS.get().is_some() }
+pub(super) fn configured() -> bool { BINDINGS.get().is_some() || super::native::configured() }
 
 pub(super) fn set_ready(ready: bool) { READY.store(ready, Ordering::Release); }
+
+pub(super) fn is_ready() -> bool { READY.load(Ordering::Acquire) }
 
 fn parameters() -> impl Iterator<Item = u32> {
     (0..=0xff).chain([0x1000, 0x1001, 0x1002, 0x1003, 0x1004, 0x1008, 0x1009, 0x100a, 0x100b])
@@ -327,6 +329,7 @@ fn draw(movie: &[u8], glyph: &dyn Fn(char) -> Option<Glyph>) -> Result<(Vec<u8>,
         gfx::shape(0, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?,
         gfx::shape(0, BLACK, &contours).ok_or(Refusal::Unreadable)?,
     ]));
+    symbols.extend(super::native::pictures(&drawn, &glyphs).into_iter().map(|(number, shapes)| (format!("{prefix}{number}"), shapes)));
     let movie = icons.movie.append_symbols(&symbols).ok_or(Refusal::Unreadable)?;
     Ok((movie, drawn))
 }
@@ -344,30 +347,35 @@ fn action_hash(token: &[u8]) -> Option<u32> {
     u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
 }
 
-fn select(
-    token: &[u8], bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>,
-    mut group: impl FnMut(&[u8]) -> Option<Vec<u32>>,
-) -> Option<Vec<u32>> {
-    let mut icons = Vec::new();
-    let mut any_action = false;
+/// The actions a prompt's token names, in order; `None` for a token that
+/// names a controller icon by its number, or none that `group` knows.
+pub(super) fn token_actions(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<Vec<u32>>) -> Option<Vec<u32>> {
+    let mut actions = Vec::new();
     for part in token.split(|&b| b == b',') {
         if part.strip_prefix(b"INPUT_").is_some_and(|s| !s.is_empty() && s.iter().all(u8::is_ascii_digit)) { return None; }
-        let hashes = if part.starts_with(b"INPUTHC_") {
-            vec![action_hash(part)?]
+        if part.starts_with(b"INPUTHC_") {
+            actions.push(action_hash(part)?);
         } else if part.starts_with(b"ACTION") || part.starts_with(b"INPUT") {
-            group(part)?
-        } else { return None };
-        for hash in hashes {
-            let sources = bindings.get(&hash)?;
-            any_action = true;
-            for parameter in sources {
-                if !drawn.contains(parameter) { return None; }
-                let icon = FIRST_ICON + parameter;
-                if !icons.contains(&icon) && icons.len() < MAX_ICONS { icons.push(icon); }
-            }
+            actions.extend(group(part)?);
+        } else { return None }
+    }
+    Some(actions)
+}
+
+fn select(
+    token: &[u8], bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>,
+    group: impl FnMut(&[u8]) -> Option<Vec<u32>>,
+) -> Option<Vec<u32>> {
+    let actions = token_actions(token, group)?;
+    if actions.is_empty() { return None; }
+    let mut icons = Vec::new();
+    for hash in actions {
+        for parameter in bindings.get(&hash)? {
+            if !drawn.contains(parameter) { return None; }
+            let icon = FIRST_ICON + parameter;
+            if !icons.contains(&icon) && icons.len() < MAX_ICONS { icons.push(icon); }
         }
     }
-    if !any_action { return None; }
     if icons.is_empty() { icons.push(UNBOUND_ICON); }
     Some(icons)
 }

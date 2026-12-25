@@ -36,6 +36,9 @@ const PARTS: &[Part] = &[
     crate::mouselook::PART,
     crate::mousesens::PART,
     crate::playerstate::PART,
+    crate::firstbinding::PART,
+    crate::promptwatch::PART,
+    crate::nativeprompts::PART,
     crate::titletext::PART,
 ];
 
@@ -145,6 +148,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         }
     }
     ON.store(true, Ordering::Release);
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::on_report(crate::nativeprompts::report_slow_path);
     for part in PARTS {
         (part.placed)(&image);
     }
