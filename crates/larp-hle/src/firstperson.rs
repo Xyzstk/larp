@@ -50,6 +50,10 @@ static START_VIEW_DIRTY: AtomicBool = AtomicBool::new(false);
 static START_VIEW_VALUE: AtomicBool = AtomicBool::new(false);
 static ON_FOOT_ALLOWED: AtomicBool = AtomicBool::new(true);
 static VEHICLE_ALLOWED: AtomicBool = AtomicBool::new(true);
+/// Whether the title's toggle check is hooked ([`hook_toggle_check`]).
+static TOGGLE_CHECK_HOOKED: AtomicBool = AtomicBool::new(false);
+/// What [`note_toggle_check`] saw in the update that is running: [`take_leavable_view`].
+static LEAVABLE_VIEW: AtomicBool = AtomicBool::new(false);
 static VS_RT: OnceLock<ViewStateRuntime> = OnceLock::new();
 
 thread_local! {
@@ -117,9 +121,55 @@ pub fn toggle_current() -> bool {
     true
 }
 
+/// Records an explicit player exit through a title camera button.
+pub fn left_by_player() {
+    ON.store(false, Ordering::Release);
+    START_VIEW_VALUE.store(false, Ordering::Release);
+    APPLIED.store(false, Ordering::Relaxed);
+    START_VIEW_DIRTY.store(true, Ordering::Release);
+}
+
 /// Whether the active gameplay view is first-person.
 pub fn on() -> bool {
     ON.load(Ordering::Acquire)
+}
+
+/// Says whether the title's toggle check is hooked. Only then is the view
+/// recorded for it; without such a hook nothing is read that nobody asks for.
+pub fn hook_toggle_check(hooked: bool) {
+    TOGGLE_CHECK_HOOKED.store(hooked, Ordering::Release);
+    LEAVABLE_VIEW.store(false, Ordering::Release);
+}
+
+/// For a hook of the title's toggle check ([`hook_toggle_check`]), which
+/// follows the view-state step in the same `view_state::Update`: whether the
+/// view is first person there and the player's to leave. Under a director
+/// override it is not: that first-person camera is the title's own, and its own
+/// handler refuses the prompt then. Answered once for each update, from the
+/// object that update runs on, so a hook has no pointer of the title's to keep
+/// between updates.
+pub fn take_leavable_view() -> bool {
+    LEAVABLE_VIEW.swap(false, Ordering::AcqRel)
+}
+
+/// Records the view as the title's toggle check is about to find it, where that
+/// check is hooked: called after the view-state step in each update (public for
+/// the tests of such a hook).
+///
+/// # Safety
+/// `vs` is the live view-state object matching `layout` on the update thread.
+pub unsafe fn note_toggle_check(vs: *const u8, layout: &ViewStateLayout) {
+    if !TOGGLE_CHECK_HOOKED.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: the caller's.
+    let (mode, director_override) = unsafe {
+        (
+            vs.add(layout.mode_at).cast::<u32>().read_unaligned(),
+            vs.add(layout.director_override_at).read(),
+        )
+    };
+    LEAVABLE_VIEW.store(mode == FIRST_PERSON && director_override == 0, Ordering::Release);
 }
 
 fn ptr_ok(addr: u64) -> bool {
@@ -310,10 +360,7 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
                         mode_ptr.write_unaligned(FIRST_PERSON);
                     }
                 } else {
-                    ON.store(false, Ordering::Release);
-                    START_VIEW_VALUE.store(false, Ordering::Release);
-                    APPLIED.store(false, Ordering::Relaxed);
-                    START_VIEW_DIRTY.store(true, Ordering::Release);
+                    left_by_player();
                 }
             }
             return;
@@ -404,7 +451,10 @@ unsafe extern "C" fn view_state_pre_toggle_returned(_rax: u64, slot: *mut u64) {
         native_fp_pressed: title_native_fp_pressed,
     };
     // SAFETY: `vs` is the live view-state object on the update thread.
-    unsafe { step_view_state(vs as *mut u8, &rt.layout, &OPS) };
+    unsafe {
+        step_view_state(vs as *mut u8, &rt.layout, &OPS);
+        note_toggle_check(vs as *const u8, &rt.layout);
+    }
 }
 
 fn should_inject_native_fp_prompt(
@@ -780,6 +830,40 @@ mod tests {
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
         assert!(!on());
         assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
+    }
+
+    #[test]
+    fn the_toggle_check_is_told_the_view_of_its_own_update() {
+        // Nobody hooked the check: the view state is not read. The address is
+        // no memory, so a read of it would end the test process.
+        hook_toggle_check(false);
+        unsafe { note_toggle_check(0x1000 as *const u8, &TEST_LAYOUT) };
+        assert!(!take_leavable_view());
+
+        hook_toggle_check(true);
+        let mut vs = make_vs();
+        // Third person: nothing to leave.
+        unsafe { note_toggle_check(vs.as_ptr(), &TEST_LAYOUT) };
+        assert!(!take_leavable_view());
+
+        // First person in play is the player's to leave, and the answer is for one update.
+        wr32(&mut vs, 0x98, FIRST_PERSON);
+        unsafe { note_toggle_check(vs.as_ptr(), &TEST_LAYOUT) };
+        assert!(take_leavable_view());
+        assert!(!take_leavable_view(), "an update that did not come here has no view to leave");
+
+        // A first-person camera under a director override is the title's own.
+        vs[0xE9] = 1;
+        unsafe { note_toggle_check(vs.as_ptr(), &TEST_LAYOUT) };
+        assert!(!take_leavable_view());
+
+        // The update after a view was left does not carry the old answer.
+        vs[0xE9] = 0;
+        unsafe { note_toggle_check(vs.as_ptr(), &TEST_LAYOUT) };
+        wr32(&mut vs, 0x98, THIRD_PERSON);
+        unsafe { note_toggle_check(vs.as_ptr(), &TEST_LAYOUT) };
+        assert!(!take_leavable_view());
+        hook_toggle_check(false);
     }
 
     #[test]

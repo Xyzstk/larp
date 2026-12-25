@@ -90,6 +90,49 @@ pub unsafe fn detour(
     unsafe { detour_in(&PAGES, target, displaced, rip_relative, hook, original) }
 }
 
+/// What a [`detour`] of the function at `target` displaces now, and the offsets
+/// of the RIP-relative displacements in it: the title's own `entry`, or the
+/// jump of an earlier detour of ours over the same instructions. With that one
+/// the new hook runs first and its `original` is the earlier hook, which keeps
+/// its own. Anything else at `target` is refused, also a jump that is not ours
+/// and one that displaced other code than `entry`.
+///
+/// # Safety
+/// `target` is mapped code of `entry.len()` bytes or more, and `entry` fits
+/// [`detour`]'s contract and holds no RIP-relative operand.
+pub unsafe fn entry_now(target: usize, entry: &[u8]) -> Result<(Vec<u8>, &'static [usize]), DetourError> {
+    let len = entry.len();
+    if !(5..=MAX_DISPLACED).contains(&len) {
+        return Err(DetourError::Length(len));
+    }
+    // SAFETY: mapped code, by contract.
+    let now = unsafe { std::slice::from_raw_parts(target as *const u8, len) };
+    if now == entry {
+        return Ok((entry.to_vec(), &[]));
+    }
+    let other = Err(DetourError::OtherCode(target));
+    if now[0] != 0xE9 {
+        return other;
+    }
+    // The jump and its traps; what is left of `entry` behind them is the title's.
+    let covered = 5 + now[5..].iter().take_while(|&&byte| byte == 0xCC).count();
+    if now[covered..] != entry[covered..] {
+        return other;
+    }
+    let jump = i32::from_le_bytes([now[1], now[2], now[3], now[4]]);
+    let relay = (target + 5).wrapping_add_signed(jump as isize);
+    let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    if !pages.iter().any(|&(page, used)| relay >= page && relay + SLOT <= page + used) {
+        return other;
+    }
+    // SAFETY: a used slot of a page of ours, which stays mapped and readable.
+    let slot = unsafe { std::slice::from_raw_parts(relay as *const u8, SLOT) };
+    if slot[..JUMP.len()] != JUMP || slot[JUMP_LEN..JUMP_LEN + covered] != entry[..covered] {
+        return other;
+    }
+    Ok((now[..covered].to_vec(), &[1]))
+}
+
 unsafe fn detour_in(
     pages_pool: &Mutex<Vec<(usize, usize)>>,
     target: usize,
@@ -450,6 +493,89 @@ mod tests {
         CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
         MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree,
     };
+
+    /// `push r15; push r14; push r13; push r12`, the pops, and an answer of 7.
+    const PUSHES: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+    const REST: [u8; 14] = [0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0xB8, 7, 0, 0, 0, 0xC3];
+
+    /// A page of code: [`PUSHES`] and [`REST`] every 64 bytes. Never freed:
+    /// detours of it stay.
+    fn functions() -> usize {
+        // SAFETY: a page of the test's own.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            for at in (0..PAGE).step_by(64) {
+                std::ptr::copy_nonoverlapping(PUSHES.as_ptr(), (page + at) as *mut u8, PUSHES.len());
+                std::ptr::copy_nonoverlapping(REST.as_ptr(), (page + at + PUSHES.len()) as *mut u8, REST.len());
+            }
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            page
+        }
+    }
+
+    type Answer = unsafe extern "system" fn() -> i32;
+
+    #[test]
+    fn a_function_detoured_by_us_takes_a_second_detour() {
+        static FIRST: AtomicUsize = AtomicUsize::new(0);
+        static SECOND: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn first() -> i32 {
+            // SAFETY: the function as it was.
+            10 * unsafe { std::mem::transmute::<usize, Answer>(FIRST.load(Ordering::Acquire))() }
+        }
+        unsafe extern "system" fn second() -> i32 {
+            // SAFETY: the function as the first detour left it.
+            1 + unsafe { std::mem::transmute::<usize, Answer>(SECOND.load(Ordering::Acquire))() }
+        }
+        let page = functions();
+        // The first detour displaces fewer instructions than the second knows, as many, and more.
+        for (at, theirs, ours) in [(0, 6, 8), (64, 8, 8), (128, 8, 6)] {
+            let target = page + at;
+            // SAFETY: the test's own functions, which no thread runs meanwhile.
+            unsafe {
+                assert_eq!(entry_now(target, &PUSHES[..ours]).unwrap(), (PUSHES[..ours].to_vec(), &[][..]));
+                detour(target, &PUSHES[..theirs], &[], first as *const () as usize, &FIRST).unwrap();
+                let (now, relative) = entry_now(target, &PUSHES[..ours]).unwrap();
+                assert_eq!((now.len(), relative), (theirs.min(ours), &[1][..]));
+                detour(target, &now, relative, second as *const () as usize, &SECOND).unwrap();
+                assert_eq!(std::mem::transmute::<usize, Answer>(target)(), 71, "{theirs} {ours}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_that_is_not_an_earlier_detour_of_the_same_code_is_refused() {
+        unsafe extern "system" fn hook() -> i32 {
+            0
+        }
+        let original = AtomicUsize::new(0);
+        let page = functions();
+        let refused = |target: usize, entry: &[u8]| {
+            // SAFETY: the test's own code.
+            let now = unsafe { entry_now(target, entry) };
+            matches!(now, Err(DetourError::OtherCode(at)) if at == target)
+        };
+        // SAFETY: the test's own functions, which no thread runs.
+        unsafe {
+            // Someone else's jump, to no page of ours.
+            patch(page, &PUSHES[..6], &[0xE9, 0x40, 0, 0, 0, 0xCC]).unwrap();
+            assert!(refused(page, &PUSHES));
+            // Ours, over other instructions than the ones asked for.
+            detour(page + 64, &PUSHES[..6], &[], hook as *const () as usize, &original).unwrap();
+            let mut other = PUSHES;
+            other[1] = 0x50;
+            assert!(refused(page + 64, &other));
+            other = PUSHES;
+            other[7] = 0x50;
+            assert!(refused(page + 64, &other));
+            // Ours for good: there is no function left to go on to.
+            replace(page + 128, &PUSHES[..6], hook as *const () as usize).unwrap();
+            assert!(refused(page + 128, &PUSHES));
+        }
+        assert!(refused(page + 192, &[0x90; 8]), "no jump at all");
+    }
 
     #[test]
     fn detour_failed_target_protect_leaves_original_and_pages_unchanged() {

@@ -596,6 +596,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FRAME_WAITABLE_TIMER",
     "LARP_DENORMALS",
     "LARP_TITLE_PRIORITY_MAX",
+    "LARP_FP_PORT",
     "LARP_TITLE_PRIORITY_MIN",
     // Background upload heap/arena pre-creation and single-maker coalescing
     // (`ahead`): changes when upload memory is created, never pipeline descriptions.

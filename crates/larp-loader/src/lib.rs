@@ -79,6 +79,7 @@ pub use crash_dump::crash_dump_helper;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
+pub use detour::entry_now;
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};

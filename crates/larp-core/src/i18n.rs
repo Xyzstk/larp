@@ -211,6 +211,12 @@ pub fn lookup(key: &str) -> Option<&'static str> {
     lookup_in(current_catalog(), key)
 }
 
+/// As [`lookup`], in the language `tag` names and not the selected one: for a
+/// text shown among another program's own. English where we have none for it.
+pub fn lookup_for(tag: &str, key: &str) -> Option<&'static str> {
+    lookup_in(&CATALOGS[find_index(tag).unwrap_or(ENGLISH)], key)
+}
+
 pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }

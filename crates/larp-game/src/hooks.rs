@@ -2509,6 +2509,36 @@ const HOOKS: &[Hooks] = &[Hooks {
             use_pref_dist_at: 0xE8,
             director_override_at: 0xE9,
         },
+            text_lookup: Function {
+                rva: 0x375_80d0,
+                entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+                rip_relative: &[],
+            },
+            vis_check: Function {
+                rva: 0x23a_36d0,
+                entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28],
+                rip_relative: &[],
+            },
+            cond_attr_id_at: 0x98c_bba0,
+            input_call: FirstPersonCall { rva: 0x422_42de, bytes: [0xe8, 0xbd, 0x86, 0xf2, 0xfb] },
+            has_input_action: 0x014_c9a0,
+            cycle_call: FirstPersonCall { rva: 0x422_43d9, bytes: [0xe8, 0xe2, 0x01, 0x00, 0x00] },
+            cycle_view_mode: 0x422_45c0,
+            enforce_call: FirstPersonCall { rva: 0x422_4467, bytes: [0xe8, 0xb4, 0x01, 0x00, 0x00] },
+            enforce_restrictions: 0x422_4620,
+            follow_vehicle_ptr_at: 0x98c_16c0,
+            is_hood_cam: Function {
+                rva: 0x510_c6b0,
+                entry: &[0x80, 0xb9, 0xdc, 0x00, 0x00, 0x00, 0x01],
+                rip_relative: &[],
+            },
+            attach_pos: Function {
+                rva: 0x427_e590,
+                entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0xc5, 0xf8, 0x57, 0xc0],
+                rip_relative: &[],
+            },
+            head_pos: 0x427_e850,
+            pitch_offset: 0x427_f050,
     }),
     frame_batch_take: Some(FrameBatchTake {
         pool: 0x99A_AD38,
@@ -2591,6 +2621,20 @@ pub struct ViewStateLayout {
     pub director_override_at: usize,
 }
 
+/// A validated five-byte relative call site used by the native view-mode port.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonCall {
+    pub rva: usize,
+    pub bytes: [u8; 5],
+}
+
+impl FirstPersonCall {
+    /// Absolute RVA targeted by this E8 rel32 call instruction.
+    pub const fn target(&self) -> usize {
+        let disp = i32::from_le_bytes([self.bytes[1], self.bytes[2], self.bytes[3], self.bytes[4]]);
+        (self.rva + 5).wrapping_add_signed(disp as isize)
+    }
+}
 /// The title's first-person view (`larp_hle::firstperson`), driven through the
 /// title's native `view_state::Update` transition path (`title+0x42240E0`)
 /// instead of overwriting `view_mode` every frame from the camera selector.
@@ -2636,6 +2680,34 @@ pub struct FirstPerson {
     /// `UpdatePresets(view_state *this)` helper that refreshes view-mode preset slots.
     pub update_presets: usize,
     pub view_state_layout: ViewStateLayout,
+    /// CText::TryGet fallback strings for unlocked native first-person settings.
+    pub text_lookup: Function,
+    /// Settings visibility check that unlocks native first-person camera settings.
+    pub vis_check: Function,
+    /// Global condition attribute JOAAT ID.
+    pub cond_attr_id_at: usize,
+    /// View-toggle input check call site inside camViewModeManager::Update.
+    pub input_call: FirstPersonCall,
+    /// HasInputAction helper.
+    pub has_input_action: usize,
+    /// View-mode cycle call site inside camViewModeManager::Update.
+    pub cycle_call: FirstPersonCall,
+    /// CycleViewMode helper.
+    pub cycle_view_mode: usize,
+    /// First-person restriction enforcement call site.
+    pub enforce_call: FirstPersonCall,
+    /// EnforceFirstPersonRestrictions helper.
+    pub enforce_restrictions: usize,
+    /// Global current follow-vehicle pointer.
+    pub follow_vehicle_ptr_at: usize,
+    /// IsHoodCam, suppressed while native first-person view is active.
+    pub is_hood_cam: Function,
+    /// camFirstPersonPositionBehavior attach-position function.
+    pub attach_pos: Function,
+    /// Ped head/eye bone transform helper.
+    pub head_pos: usize,
+    /// First-person pitch offset curve helper.
+    pub pitch_offset: usize,
 }
 
 /// The title's take of a frame batch context (issue #2989). Each parallel
@@ -2856,6 +2928,18 @@ mod tests {
         assert!(phases.names.contains(&(78, "g-buffer, ray-tracing structures")));
         for pair in phases.names.windows(2) {
             assert!(pair[0].0 < pair[1].0, "phase IDs must stay strictly sorted and unique");
+        }
+    }
+    #[test]
+    fn first_person_call_sites_reach_their_targets() {
+        for h in HOOKS {
+            let Some(fp) = h.first_person else { continue };
+            assert_eq!(fp.input_call.bytes[0], 0xE8);
+            assert_eq!(fp.input_call.target(), fp.has_input_action);
+            assert_eq!(fp.cycle_call.bytes[0], 0xE8);
+            assert_eq!(fp.cycle_call.target(), fp.cycle_view_mode);
+            assert_eq!(fp.enforce_call.bytes[0], 0xE8);
+            assert_eq!(fp.enforce_call.target(), fp.enforce_restrictions);
         }
     }
 }

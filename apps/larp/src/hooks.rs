@@ -2,6 +2,8 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
+mod fp_port;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
@@ -3851,6 +3853,7 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     unsafe {
         larp_hle::firstperson::install_view_state(base, p);
     }
+    fp_port::install(blake3_hex, base);
 }
 
 /// Takes out the title's limit on the camera's turn between two frames. It
