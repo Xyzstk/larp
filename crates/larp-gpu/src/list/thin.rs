@@ -65,6 +65,35 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
+#[cfg(feature = "diagnostics")]
+#[repr(align(64))]
+struct WorkerActive(AtomicBool);
+
+#[cfg(feature = "diagnostics")]
+static ACTIVE: [WorkerActive; MOST_THREADS] =
+    [const { WorkerActive(AtomicBool::new(false)) }; MOST_THREADS];
+
+#[cfg(feature = "diagnostics")]
+static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "diagnostics")]
+struct ActiveGuard<'a>(&'a WorkerActive);
+
+#[cfg(feature = "diagnostics")]
+impl<'a> ActiveGuard<'a> {
+    fn enter(worker: &'a WorkerActive) -> Self {
+        worker.0.store(true, Relaxed);
+        Self(worker)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.0.store(false, Relaxed);
+    }
+}
+
 /// Buffer compute calls until their first chunk can be classified. Keep
 /// translation on the caller unless deferred translation was requested.
 pub(super) fn native_compute(kind: u32) -> bool {
@@ -972,6 +1001,23 @@ fn threads() -> usize {
     threads_for(cpus, explicit, cap_16t)
 }
 
+/// The queue and each worker's mark are read one after the other, not at one
+/// moment. A worker counts from the start of a recording to its end, its waits
+/// for locks and the driver included; what a title thread translates itself
+/// is in no count here.
+#[cfg(feature = "diagnostics")]
+fn worker_report() {
+    let queued = held(&READY).len();
+    let pool_workers_translating = ACTIVE.iter().filter(|worker| worker.0.load(Relaxed)).count();
+    let started = STARTED.load(Relaxed);
+    tracing::info!(
+        started,
+        pool_workers_translating,
+        queued,
+        "deferred-list worker snapshot"
+    );
+}
+
 #[cfg(test)]
 #[test]
 fn thin_worker_sizing_preserves_defaults_and_only_caps_requested_cpu_range() {
@@ -1007,13 +1053,20 @@ fn start() {
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                 };
+                #[cfg(feature = "diagnostics")]
+                let _active = ActiveGuard::enter(&ACTIVE[i]);
                 recording.run_guarded();
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("larp-list-{i}")).spawn(worker) {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
+        } else {
+            #[cfg(feature = "diagnostics")]
+            STARTED.fetch_add(1, Relaxed);
         }
     }
+    #[cfg(feature = "diagnostics")]
+    crate::host::on_report(worker_report);
     tracing::info!(threads = n, "deferred lists: list calls are written down and translated by threads of ours (unset or LARP_DEFER_LISTS=0 turns this off)");
 }
 
@@ -4412,5 +4465,16 @@ mod order_tests {
             front.external(false);
             assert_eq!(held(&front.recording.as_ref().unwrap().live).serial(), 0);
         });
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn active_guard_marks_and_clears_its_slot() {
+        let worker = WorkerActive(AtomicBool::new(false));
+        assert!(!worker.0.load(Relaxed));
+        let guard = ActiveGuard::enter(&worker);
+        assert!(worker.0.load(Relaxed));
+        drop(guard);
+        assert!(!worker.0.load(Relaxed));
     }
 }

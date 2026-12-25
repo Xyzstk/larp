@@ -6,6 +6,8 @@
 //! already awake are meant to take on their own (the queue's `backlog`).
 
 use std::collections::VecDeque;
+#[cfg(feature = "diagnostics")]
+use std::sync::Weak;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Which of a pool's workers a thread is, and so which wake-up it sleeps on.
@@ -246,6 +248,24 @@ fn close<T, M: Monitor<State = QueueState<T>>>(monitor: &M) {
     monitor.wake_all();
 }
 
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+struct QueueStats {
+    queued: usize,
+    /// [`QueueState::active`]: workers claimed and not up yet are in it.
+    awake: usize,
+    sleeping: usize,
+    /// Of `awake`, the helpers not up yet. (A claimed lead is not told apart.)
+    claimed_helpers: usize,
+    capacity: Option<usize>,
+    wake_backlog: usize,
+}
+
+#[cfg(feature = "diagnostics")]
+trait PoolSnapshot: Send + Sync {
+    fn snapshot(&self) -> QueueStats;
+}
+
 /// Shared MPMC queue of a worker pool ([`spawn_pool`]).
 ///
 /// The mutex is only held to push or pop a single item and never across worker
@@ -274,6 +294,18 @@ impl<T> WorkQueue<T> {
     fn worker(&self, seat: Seat) -> Worker<'_, T> {
         self.seats.with(|queue| queue.active += 1);
         Worker { queue: self, seat }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn stats(&self) -> QueueStats {
+        self.seats.with(|queue| QueueStats {
+            queued: queue.items.len(),
+            awake: queue.active,
+            sleeping: queue.helpers_asleep + if queue.lead_asleep { 1 } else { 0 },
+            claimed_helpers: queue.helpers_claimed,
+            capacity: queue.cap,
+            wake_backlog: queue.backlog,
+        })
     }
 
     /// Marks the queue closed and wakes all waiting workers so they exit once
@@ -308,6 +340,67 @@ impl<T> Drop for Worker<'_, T> {
         if let Some(seat) = wake {
             self.queue.seats.wake_one(seat);
         }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl<T: Send + 'static> PoolSnapshot for WorkQueue<T> {
+    fn snapshot(&self) -> QueueStats {
+        self.stats()
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+type RegisteredPool = (String, Weak<dyn PoolSnapshot>);
+
+#[cfg(feature = "diagnostics")]
+fn registered_pools() -> &'static Mutex<Vec<RegisteredPool>> {
+    static POOLS: OnceLock<Mutex<Vec<RegisteredPool>>> = OnceLock::new();
+    POOLS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(feature = "diagnostics")]
+static REPORT_REGISTERED: OnceLock<()> = OnceLock::new();
+
+#[cfg(feature = "diagnostics")]
+fn register_pool<T: Send + 'static>(name: &str, queue: &Arc<WorkQueue<T>>) {
+    REPORT_REGISTERED.get_or_init(|| crate::host::on_report(report_worker_pools));
+
+    let erased: Arc<dyn PoolSnapshot> = queue.clone();
+    registered_pools()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push((name.to_owned(), Arc::downgrade(&erased)));
+}
+
+#[cfg(feature = "diagnostics")]
+fn report_worker_pools() {
+    let pools = {
+        let mut registered = registered_pools()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registered.retain(|(_, pool)| pool.strong_count() != 0);
+        registered
+            .iter()
+            .map(|(name, pool)| (name.clone(), pool.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    for (name, pool) in pools {
+        let Some(pool) = pool.upgrade() else { continue };
+        let stats = pool.snapshot();
+        tracing::info!(
+            pool = %name,
+            queued = stats.queued,
+            awake = stats.awake,
+            sleeping = stats.sleeping,
+            claimed_helpers = stats.claimed_helpers,
+            // (a thread still in the pool's `on_start` has no seat yet)
+            seats_taken = stats.awake + stats.sleeping,
+            capacity = ?stats.capacity,
+            wake_backlog = stats.wake_backlog,
+            "CPU worker queue snapshot"
+        );
     }
 }
 
@@ -425,6 +518,8 @@ fn spawn_pool_with<T: Send + 'static>(
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    register_pool(prefix, &queue);
     Some(queue)
 }
 
@@ -820,5 +915,49 @@ mod tests {
             |_, _| Err(std::io::Error::other("all failed")),
         );
         assert!(none.is_none());
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn stats_snapshot_reports_queue_and_worker_state() {
+        let queue = WorkQueue::new(Some(4), 2);
+        queue.push(7);
+        let sleeping = queue.stats();
+        assert_eq!(sleeping.queued, 1);
+        assert_eq!(sleeping.awake, 0);
+        assert_eq!(sleeping.sleeping, 0);
+        assert_eq!(sleeping.claimed_helpers, 0);
+        assert_eq!(sleeping.capacity, Some(4));
+        assert_eq!(sleeping.wake_backlog, 2);
+
+        let worker = queue.worker(Seat::Lead);
+        assert_eq!(queue.stats().awake, 1);
+        drop(worker);
+        assert_eq!(queue.stats().awake, 0);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn stats_count_a_claimed_worker_as_awake_before_it_is_up() {
+        let queue = WorkQueue::new(None, 0);
+        let workers = [queue.worker(Seat::Lead), queue.worker(Seat::Helper)];
+        let counts = || {
+            let s = queue.stats();
+            (s.awake, s.sleeping, s.claimed_helpers)
+        };
+        assert_eq!(counts(), (2, 0, 0));
+        queue.seats.with(|q| {
+            q.lie_down(Seat::Lead);
+            q.lie_down(Seat::Helper);
+        });
+        assert_eq!(counts(), (0, 2, 0));
+        assert!(queue.push(1));
+        assert_eq!(counts(), (1, 1, 0), "the lead is claimed first, and counted as awake only");
+        assert!(queue.push(2));
+        assert_eq!(counts(), (2, 0, 1));
+        assert!(queue.seats.with(|q| q.rise(Seat::Helper)));
+        assert_eq!(counts(), (2, 0, 0));
+        drop(workers);
+        assert_eq!(counts(), (0, 0, 0));
     }
 }
