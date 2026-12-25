@@ -61,6 +61,7 @@ mod registry;
 pub mod playtime;
 pub mod population;
 pub mod rainrange;
+pub mod reflection_size;
 pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;

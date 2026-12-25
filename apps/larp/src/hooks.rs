@@ -2446,13 +2446,16 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// In place of `frame_post_frame_token(token)`, which the render thread
 /// calls as it begins a frame: the frame takes its number
 /// (`larp_gpu::reflex`), a change of upscaler not yet taken asks for the
-/// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), then
+/// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), the
+/// reflections' upscale byte is held with the GI tier
+/// (`larp_hle::reflection_size`, which counts on this thread), then
 /// the function, which posts the item the submit thread runs.
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    larp_hle::reflection_size::frame();
     crate::hud_virtual::frame_begins();
     original(token)
 }

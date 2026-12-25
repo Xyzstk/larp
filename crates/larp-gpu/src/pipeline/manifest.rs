@@ -469,6 +469,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // reaches no pipeline's description, and its off and on runs must start
     // from the same warm manifest to be compared at all.
     "LARP_WATER_DISTURBER_ORDER",
+    // The size of the title's own reflection textures at GI High
+    // (`larp_hle::reflection_size`): three dwords and a byte of the title's
+    // globals and one hook on its CPU code. No pipeline's description or
+    // translation follows from it, so its off switch keeps the warm manifest.
+    "LARP_RT_HIGH_FULL_REFLECTIONS",
     // How many people and cars the title places (`larp_hle::population`):
     // hooks on its CPU code, which leave PSOs unchanged.
     "LARP_CROWD_DENSITY",
@@ -1982,6 +1987,24 @@ mod tests {
         for value in ["1", "0", "probe"] {
             assert_eq!(with(Some(("LARP_WATER_DISTURBER_ORDER", value))), base, "LARP_WATER_DISTURBER_ORDER={value}");
         }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// The reflection size at GI High sets globals of the title only, so a player who
+    /// switches it off keeps the warm manifest. A description input still changes the identity.
+    #[test]
+    fn reflection_size_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["0", "1"] {
+            assert_eq!(with(Some(("LARP_RT_HIGH_FULL_REFLECTIONS", value))), base, "LARP_RT_HIGH_FULL_REFLECTIONS={value}");
+        }
+        assert!(!affects_blobs(OsStr::new("LARP_RT_HIGH_FULL_REFLECTIONS")));
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 

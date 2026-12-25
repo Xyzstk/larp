@@ -332,6 +332,10 @@ pub fn run(
     // SAFETY: the mapped title image of this hash; no title thread runs yet.
     unsafe { larp_hle::population::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
+    // Ray-traced reflections at the full render size at GI High (build 1.0.2.1 only), before
+    // the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::reflection_size::install(&hash, image.base()) };
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only) and the opt-in rain switches
     // (`weather_rain_sky` or `LARP_WEATHER_RAIN_SKY`, `LARP_WEATHER_RAIN_LINEAR`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
