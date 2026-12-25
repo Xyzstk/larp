@@ -2411,10 +2411,45 @@ fn oversized_blob_is_refused_not_wrapped() {
     assert_eq!(reportable_size(16 * 1024 * 1024), Some(16 * 1024 * 1024));
 }
 
+#[cfg(all(test, windows))]
+fn mark_sparse(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+    let set_sparse = 1u8;
+    let mut returned = 0u32;
+    // SAFETY: the file is a valid writable handle, and the input points to a
+    // live one-byte FILE_SET_SPARSE_BUFFER-compatible BOOLEAN.
+    let result = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            (&raw const set_sparse).cast(),
+            std::mem::size_of_val(&set_sparse) as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+fn mark_sparse(_file: &std::fs::File) -> std::io::Result<()> {
+    // Extending a file without writing creates a sparse extent on Unix.
+    Ok(())
+}
+
 /// The by-name read path (`read_blobs` and `read_async` both go through
 /// `read_blob` then `layout`) refuses a blob past `u32::MAX` from its
-/// metadata, before allocating. `set_len` extends the file without writing
-/// any data, and the check fails before any byte is read. Before the fix the
+/// metadata, before allocating. The test marks the file sparse before
+/// extending it, so Windows does not reserve 4 GiB on the runner. Before the fix the
 /// file was read whole and `layout` wrote `len as u32`, which is 1 here.
 #[cfg(test)]
 #[test]
@@ -2427,6 +2462,7 @@ fn oversized_blob_read_is_refused_before_allocating() {
     std::fs::create_dir_all(&dir).unwrap();
     let big = dir.join("0");
     let f = std::fs::File::create(&big).unwrap();
+    mark_sparse(&f).expect("mark oversized fixture sparse");
     f.set_len(u64::from(u32::MAX) + 2).unwrap();
     drop(f);
     let small = dir.join("1");
