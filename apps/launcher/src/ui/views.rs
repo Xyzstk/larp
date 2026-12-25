@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The screens, after owsware's mockups: three-step onboarding, then the main
+//! The screens, after owsware's mockups: the steps of the first setup, then the main
 //! window with Home, Mods, Achievements, Settings and Console, plus Versions
 //! and About. Every control has a text name and is reachable with Tab, and no
 //! state is shown by colour alone.

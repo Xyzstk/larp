@@ -58,6 +58,7 @@ impl Page {
     }
 }
 
+pub mod first_window;
 pub mod window;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +183,9 @@ pub struct App {
     /// The Larp folder this launcher sits in.
     pub own_folder: own_folder::OwnFolder,
     pub page: Page,
+    /// The place in `setup_steps`.
     pub onboarding_step: usize,
+    pub first_window: first_window::FirstWindow,
     pub path_input: String,
     pub onboarding_error: Option<String>,
     pub game: Option<game::GameInfo>,
@@ -357,6 +360,7 @@ impl App {
             },
             page: Page::Home,
             onboarding_step: 0,
+            first_window: Default::default(),
             onboarding_error: None,
             stats,
             releases,
@@ -601,6 +605,8 @@ impl App {
         self.backups = saves::list(&self.dirs.save_backups());
         self.edits.clear();
         self.look_for_old_cache_again();
+        self.write_first_window();
+        self.see_whether_window_is_asked();
     }
 
     pub fn save_cfg(&mut self) {
@@ -742,6 +748,8 @@ impl App {
 
     pub fn finish_onboarding(&mut self) {
         self.cfg.onboarded = true;
+        let answer = &self.first_window;
+        self.cfg.first_full_screen = answer.asked.then_some(answer.full_screen);
         // The first choice of console, and only for a player who starts from nothing: the
         // two consoles do not share all they keep, so a folder with saves decides for itself.
         if self.gpu.needs_series_s() && !saves::any(&self.places().data) {
@@ -757,6 +765,7 @@ impl App {
             Page::Versions
         };
         self.save_cfg();
+        self.write_first_window();
         if !self.larp_installed() {
             self.refresh_releases(false);
         }
@@ -912,10 +921,10 @@ impl App {
             Target::LinuxEnv => &mut self.linux_env,
         }
     }
-    fn save_file(&mut self, target: Target) {
+    fn save_file(&mut self, target: Target) -> bool {
         if let Some(why) = self.write_blocked(target) {
             self.notify(NoticeKind::Error, why);
-            return;
+            return false;
         }
         let root = self.larp_root();
         let at = self.places();
@@ -925,14 +934,18 @@ impl App {
             Target::Controls => root.join("controls.ini"),
             Target::LinuxEnv => match at.linux_env {
                 Some(path) => path,
-                None => return,
+                None => return false,
             },
         };
-        if let Err(e) = self.file(target).save(&path) {
-            self.notify(
-                NoticeKind::Error,
-                format!("Could not write {}: {e}", path.display()),
-            );
+        match self.file(target).save(&path) {
+            Ok(()) => true,
+            Err(e) => {
+                self.notify(
+                    NoticeKind::Error,
+                    format!("Could not write {}: {e}", path.display()),
+                );
+                false
+            }
         }
     }
     fn save_env(&mut self) {
@@ -1170,38 +1183,43 @@ impl App {
                 .map_or(value, |dir| dir.to_string_lossy().into_owned()),
         )
     }
-    /// Writes one LARP setting (`None`: remove the line, LARP's default applies).
-    pub fn set_setting(&mut self, setting: &'static Setting, value: Option<&str>) {
+    /// Writes one LARP setting (`None`: remove the line, LARP's default applies). Returns whether it was saved.
+    pub fn set_setting(&mut self, setting: &'static Setting, value: Option<&str>) -> bool {
         if let Some(entry) = self.in_game_file(setting) {
             if self.game_open() {
                 self.notify(NoticeKind::Error, Self::GAME_OPEN);
-                return;
+                return false;
             }
-            match self.write_game_file(entry, setting, value) {
-                Ok(false) => {}
-                Ok(true) => self.notify(
-                    NoticeKind::Info,
-                    format!(
-                        "{} is now kept where the F10 menu keeps it, so F10 can change it too. Its line {} was taken out of {}.",
-                        setting.label,
-                        setting.key,
-                        self.variables_file()
-                    ),
-                ),
-                Err(e) => self.notify(NoticeKind::Error, e),
-            }
-            return;
+            return match self.write_game_file(entry, setting, value) {
+                Ok(false) => true,
+                Ok(true) => {
+                    self.notify(
+                        NoticeKind::Info,
+                        format!(
+                            "{} is now kept where the F10 menu keeps it, so F10 can change it too. Its line {} was taken out of {}.",
+                            setting.label,
+                            setting.key,
+                            self.variables_file()
+                        ),
+                    );
+                    true
+                }
+                Err(e) => {
+                    self.notify(NoticeKind::Error, e);
+                    false
+                }
+            };
         }
         let Some(target) = setting.file_on(self.os) else {
             self.notify(
                 NoticeKind::Error,
                 format!("{}: {}", setting.label, settings_schema::NOT_ON_LINUX),
             );
-            return;
+            return false;
         };
         if let Some(why) = self.write_blocked(target) {
             self.notify(NoticeKind::Error, why);
-            return;
+            return false;
         }
         let stored = value.map(|v| match target {
             Target::LinuxEnv => larp::host_to_wine(v),
@@ -1218,11 +1236,14 @@ impl App {
                     setting.label
                 ),
             );
-            return;
+            return false;
         }
         match setting.write(self.file_mut(target), stored.as_deref()) {
             Ok(()) => self.save_file(target),
-            Err(e) => self.notify(NoticeKind::Error, e),
+            Err(e) => {
+                self.notify(NoticeKind::Error, e);
+                false
+            }
         }
     }
     pub fn reset_settings(&mut self) {

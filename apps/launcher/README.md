@@ -10,7 +10,7 @@ It finds your graphics card, offers the LARP build made for it, downloads and ch
 
 | Area | What you get |
 |---|---|
-| First start | Three steps, as in owsware's mockups: choose the game folder (the one with `appxmanifest.xml` and the game's executable), choose where saves and cache live, choose the light or dark look. The folder can be picked, typed (the field says at once whether the manifest is there) or found for you ("Find it for me" looks in the `XboxGames` folder of each drive). |
+| First start | Four steps, as in owsware's mockups: choose the game folder (the one with `appxmanifest.xml` and the game's executable), choose where saves and cache live, choose the light or dark look. A player without settings or saves is also asked whether the game opens in full screen or in a window. The folder can be picked, typed (the field says at once whether the manifest is there) or found for you ("Find it for me" looks in the `XboxGames` folder of each drive). |
 | Home | The game's own title, icon and banner (read from your folder, never shipped; a banner picture of your own can be chosen instead), LARP version, PLAY / STOP, console profile (Series X or Series S), playtime, last played, sessions, average FPS, and as many achievements as fit in one row. |
 | Versions | Card and system detection, the right build per card (NVIDIA, AMD, Intel Arc, Linux), pre-releases shown, install, repair, update, one step back. |
 | Downloads | HTTPS only, resumable, every file checked against its published SHA-256 before anything is unpacked. A file without a published checksum is refused. |

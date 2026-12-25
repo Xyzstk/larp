@@ -646,21 +646,12 @@ pub fn look_card(
     selected: bool,
     name: &str,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(200.0, 124.0), Sense::click());
-    let label = if selected {
-        format!("{name}, selected")
-    } else {
-        name.to_owned()
-    };
-    resp.widget_info(move || WidgetInfo::selected(WidgetType::RadioButton, true, selected, &label));
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(14), p.surface_hover);
-    let outline = if selected {
-        Stroke::new(2.5_f32, p.accent_text)
-    } else {
-        Stroke::new(1.0_f32, p.border)
-    };
-    painter.rect_stroke(rect, CornerRadius::same(14), outline, StrokeKind::Inside);
+    choice_card(ui, p, selected, name, |painter, rect| {
+        look_picture(painter, rect, p, art, dark_preview);
+    })
+}
+
+fn look_picture(painter: &egui::Painter, rect: Rect, p: &Palette, art: &Art, dark_preview: bool) {
     let win = Rect::from_center_size(rect.center(), Vec2::new(112.0, 76.0));
     let (win_bg, ink) = if dark_preview {
         (Color32::from_rgb(0x1C, 0x1A, 0x1D), Color32::WHITE)
@@ -701,6 +692,69 @@ pub fn look_card(
     line(34.0, 46.0, ink);
     line(43.0, 34.0, ink.gamma_multiply(0.55));
     line(54.0, 24.0, super::theme::ACCENT);
+}
+
+/// One of two answers to how the game opens, with a small screen that shows it.
+pub fn window_card(ui: &mut Ui, p: &Palette, full: bool, selected: bool, name: &str) -> Response {
+    choice_card(ui, p, selected, name, |painter, rect| {
+        let screen = Rect::from_center_size(rect.center() - Vec2::new(0.0, 5.0), Vec2::new(124.0, 74.0));
+        let foot = screen.center_bottom();
+        painter.rect_filled(
+            Rect::from_center_size(foot + Vec2::new(0.0, 5.0), Vec2::new(10.0, 10.0)),
+            CornerRadius::ZERO,
+            p.text_muted,
+        );
+        painter.rect_filled(
+            Rect::from_center_size(foot + Vec2::new(0.0, 11.0), Vec2::new(44.0, 4.0)),
+            CornerRadius::same(2),
+            p.text_muted,
+        );
+        painter.rect_filled(screen, CornerRadius::same(6), p.text_muted);
+        let desktop = screen.shrink(4.0);
+        painter.rect_filled(desktop, CornerRadius::same(3), p.bg);
+        let game = if full {
+            desktop
+        } else {
+            let window = Rect::from_center_size(desktop.center(), Vec2::new(70.0, 44.0));
+            painter.rect_filled(window, CornerRadius::same(3), p.text);
+            window.shrink(1.5).with_min_y(window.top() + 8.0)
+        };
+        painter.rect_filled(game, CornerRadius::same(2), super::theme::ACCENT);
+        // A hill and a sun stand for the picture of the game.
+        let at = |x: f32, y: f32| game.min + game.size() * Vec2::new(x, y);
+        painter.circle_filled(at(0.72, 0.3), game.height() * 0.12, Color32::WHITE);
+        painter.add(egui::Shape::convex_polygon(
+            vec![at(0.06, 0.94), at(0.36, 0.38), at(0.66, 0.94)],
+            Color32::WHITE.gamma_multiply(0.85),
+            Stroke::NONE,
+        ));
+    })
+}
+
+/// A picture to choose, as one of several radio buttons.
+fn choice_card(
+    ui: &mut Ui,
+    p: &Palette,
+    selected: bool,
+    name: &str,
+    picture: impl FnOnce(&egui::Painter, Rect),
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(200.0, 124.0), Sense::click());
+    let label = if selected {
+        format!("{name}, selected")
+    } else {
+        name.to_owned()
+    };
+    resp.widget_info(move || WidgetInfo::selected(WidgetType::RadioButton, true, selected, &label));
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(14), p.surface_hover);
+    let outline = if selected {
+        Stroke::new(2.5_f32, p.accent_text)
+    } else {
+        Stroke::new(1.0_f32, p.border)
+    };
+    painter.rect_stroke(rect, CornerRadius::same(14), outline, StrokeKind::Inside);
+    picture(painter, rect);
     if selected {
         // A check badge in the corner: the choice is a mark, not only a border colour.
         let c = rect.right_top() + Vec2::new(-16.0, 16.0);

@@ -44,6 +44,9 @@ pub enum WhilePlaying {
 #[serde(default)]
 pub struct Config {
     pub onboarded: bool,
+    /// The answer of the first setup, whether the game opens over the whole screen, as
+    /// long as there is no LARP whose settings can have it.
+    pub first_full_screen: Option<bool>,
     pub theme: Theme,
     /// Folder with appxmanifest.xml and the game's executable.
     pub game_dir: String,
@@ -103,6 +106,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             onboarded: false,
+            first_full_screen: None,
             theme: Theme::Dark,
             game_dir: String::new(),
             larp_root: String::new(),

@@ -32,10 +32,11 @@ struct Tour {
     mods: Vec<larpcity_launcher::core::mods::Mod>,
 }
 
-const SCREENS: [&str; 27] = [
+const SCREENS: [&str; 28] = [
     "onboarding-1-folder",
     "onboarding-2-game",
-    "onboarding-3-look",
+    "onboarding-3-window",
+    "onboarding-4-look",
     "home",
     "mods",
     "mods-browse",
@@ -119,6 +120,8 @@ impl Tour {
         app.search_open = false;
         app.notices.clear();
         app.cfg.onboarded = !screen.starts_with("onboarding");
+        // The demo player has saves; force the question into onboarding screenshots.
+        app.first_window.asked = !app.cfg.onboarded;
         app.cfg.text_scale = if screen.ends_with("150pct") { 1.5 } else { 1.0 };
         let size = if screen.ends_with("1280x720") {
             [1280.0, 720.0]
@@ -163,7 +166,8 @@ impl Tour {
         match screen {
             "onboarding-1-folder" | "onboarding-keyboard-focus" => app.onboarding_step = 0,
             "onboarding-2-game" => app.onboarding_step = 1,
-            "onboarding-3-look" => app.onboarding_step = 2,
+            "onboarding-3-window" => app.onboarding_step = 2,
+            "onboarding-4-look" => app.onboarding_step = 3,
             "settings-1280x720" | "settings-1024x640" | "settings-150pct" => {
                 app.page = Page::Settings;
             }

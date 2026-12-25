@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The three first-start steps: game folder, save and cache folders, look.
+//! The first-start steps: game folder, save and cache folders, look, and for a player
+//! without settings also how the game opens.
 
 use super::{drag_area, folder_rows, game_icon, game_title, window_buttons};
 use crate::core::config::Theme;
+use crate::ui::app::first_window::SetupStep;
 use crate::ui::app::{App, Pick};
 use crate::ui::theme::{self, Palette};
 use crate::ui::widgets::{self as w, Art};
@@ -28,15 +30,20 @@ pub fn show(ctx: &egui::Context, app: &mut App, art: &mut Art, p: &Palette) {
             let page = w::scroll().auto_shrink([false, false]).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space((full.height() * 0.14).max(8.0));
-                    match app.onboarding_step {
-                        0 => step_folder(ui, app, art, p),
-                        1 => step_game(ui, app, art, p),
-                        _ => step_look(ui, app, art, p),
+                    let steps = app.setup_steps();
+                    let at = app.onboarding_step.min(steps.len() - 1);
+                    match steps[at] {
+                        SetupStep::Folder => step_folder(ui, app, art, p),
+                        SetupStep::Game => step_game(ui, app, art, p),
+                        SetupStep::Window => step_window(ui, app, p),
+                        SetupStep::Look => step_look(ui, app, art, p),
                     }
                     ui.add_space(32.0);
                     // The pager says where you are in words as well as dots.
-                    w::pager(ui, p, app.onboarding_step, 3);
-                    w::muted(ui, p, format!("Step {} of 3", app.onboarding_step + 1));
+                    let of = app.setup_steps().len();
+                    let at = app.onboarding_step.min(of - 1);
+                    w::pager(ui, p, at, of);
+                    w::muted(ui, p, format!("Step {} of {of}", at + 1));
                     ui.add_space(16.0);
                 });
             });
@@ -165,6 +172,42 @@ fn step_game(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
     });
 }
 
+fn step_window(ui: &mut Ui, app: &mut App, p: &Palette) {
+    title(ui, "How Should the Game Open?");
+    ui.label(RichText::new("Continue uses the answer with the check mark.").color(p.text_muted));
+    ui.add_space(16.0);
+    centred_row(ui, 484.0, 200.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 24.0;
+        for (full, name, what) in [
+            (true, "Full screen", "The game fills the whole screen."),
+            (false, "Window", "The game opens in a window, and you still see your desktop around it."),
+        ] {
+            ui.allocate_ui_with_layout(
+                Vec2::new(230.0, 200.0),
+                Layout::top_down(Align::Center),
+                |ui| {
+                    let selected = app.first_window.full_screen == full;
+                    if w::window_card(ui, p, full, selected, name).clicked() {
+                        app.first_window.full_screen = full;
+                    }
+                    ui.label(theme::strong(name));
+                    ui.label(RichText::new(what).color(p.text_muted));
+                },
+            );
+        }
+    });
+    ui.label("You can change this at any time: in Settings under Window mode, or with Alt+Enter while you play.");
+    ui.add_space(16.0);
+    centred_row(ui, 282.0, 46.0, |ui| {
+        if w::secondary_pill(ui, "Back").clicked() {
+            app.onboarding_step -= 1;
+        }
+        if w::primary_pill(ui, p, "Continue", 190.0).clicked() {
+            app.onboarding_step += 1;
+        }
+    });
+}
+
 fn step_look(ui: &mut Ui, app: &mut App, art: &Art, p: &Palette) {
     let dark = app.cfg.theme == Theme::Dark;
     ui.label(RichText::new(if dark { "🌙" } else { "☀" }).size(64.0));
@@ -190,7 +233,7 @@ fn step_look(ui: &mut Ui, app: &mut App, art: &Art, p: &Palette) {
     ui.add_space(16.0);
     centred_row(ui, 282.0, 46.0, |ui| {
         if w::secondary_pill(ui, "Back").clicked() {
-            app.onboarding_step = 1;
+            app.onboarding_step = app.setup_steps().len() - 2;
         }
         if w::primary_pill(ui, p, "Get Started", 190.0).clicked() {
             app.finish_onboarding();

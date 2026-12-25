@@ -11,6 +11,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use larpcity_launcher::core::config::{AppDirs, Config, ConsoleProfile, Theme};
 use larpcity_launcher::core::gpu::{Adapter, GpuInfo, Vendor};
 use larpcity_launcher::core::net::Net;
+use larpcity_launcher::core::settings_schema::Target;
 use larpcity_launcher::demo;
 use larpcity_launcher::ui::Shell;
 use larpcity_launcher::ui::app::{App, NoticeKind, Page};
@@ -320,7 +321,8 @@ fn every_control_on_every_page_has_a_name() {
     }
     // Onboarding, each step.
     h.state_mut().app.cfg.onboarded = false;
-    for step in 0..3 {
+    h.state_mut().app.first_window.asked = true;
+    for step in 0..4 {
         h.state_mut().app.onboarding_step = step;
         h.run_steps(3);
         let mut controls = 0;
@@ -358,6 +360,192 @@ fn every_control_on_every_page_has_a_name() {
     )
     .unwrap();
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// A first start for a player who has nothing of LARP's yet but the program.
+fn new_player(tag: &str) -> (demo::Demo, AppDirs, std::path::PathBuf) {
+    let home = scratch(tag);
+    let d = demo::build(&home.join("demo"));
+    let data = App::new(d.dirs.clone(), Net::new(false), GpuInfo::default()).places().data;
+    std::fs::remove_dir_all(&data).unwrap();
+    let dirs = d.dirs.clone();
+    Config {
+        larp_root: d.larp_root.to_string_lossy().into_owned(),
+        ..Config::default()
+    }
+    .save(&dirs)
+    .unwrap();
+    (d, dirs, data.join(demo::PROFILE).join("menu_style.ini"))
+}
+
+fn first_start(dirs: &AppDirs, d: &demo::Demo) -> H {
+    let mut app = App::new(dirs.clone(), Net::new(false), GpuInfo::default());
+    app.dry_open = true;
+    app.path_input = d.game_dir.to_string_lossy().into_owned();
+    harness(app, [1400.0, 800.0])
+}
+
+fn click(h: &mut H, name: &str) {
+    h.get_by_label(name).click();
+    h.run_steps(3);
+}
+
+const QUESTION: &str = "How Should the Game Open?";
+
+#[test]
+fn a_new_player_is_asked_once_how_the_game_opens() {
+    for (answer, mode) in [(None, "borderless"), (Some("Window"), "windowed")] {
+        let (d, dirs, file) = new_player("ui-first-window");
+        let mut h = first_start(&dirs, &d);
+        assert!(has(&h, "Step 1 of 4"));
+        click(&mut h, "Use this folder");
+        assert!(has(&h, "Step 2 of 4"));
+        click(&mut h, "Continue");
+        assert!(has(&h, QUESTION) && has(&h, "Step 3 of 4"));
+        // The answer that Continue takes is marked, in words too.
+        assert!(has(&h, "Full screen, selected") && !has(&h, "Window, selected"));
+        assert!(has(&h, "in Settings under Window mode"));
+        if let Some(name) = answer {
+            // With the keyboard, there and back and there again.
+            for name in [name, "Full screen", name] {
+                tab_to(&mut h, name);
+                assert_eq!(focused(&h).unwrap().0, egui::accesskit::Role::RadioButton);
+                press(&mut h, Key::Space);
+                assert!(has(&h, &format!("{name}, selected")));
+            }
+        }
+        click(&mut h, "Continue");
+        assert!(has(&h, "Choose Your Look") && has(&h, "Step 4 of 4"));
+        click(&mut h, "Back");
+        assert!(has(&h, QUESTION), "Back leads to the question");
+        click(&mut h, "Continue");
+        assert!(!file.exists(), "nothing is written before the end");
+        click(&mut h, "Get Started");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text, format!("display_mode = {mode}\n"));
+
+        // Settings has it, it can be changed there, and it is not asked again.
+        let app = &mut h.state_mut().app;
+        let setting = larpcity_launcher::core::settings_schema::Setting::by_key("LARP_DISPLAY_MODE").unwrap();
+        assert_eq!(app.setting_value(setting).as_deref(), Some(mode));
+        app.set_setting(setting, Some("windowed"));
+        drop(h);
+        let h = first_start(&dirs, &d);
+        assert!(!has(&h, "Step 1") && !has(&h, QUESTION));
+        assert_eq!(h.state().app.cfg.first_full_screen, None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "display_mode = windowed\n");
+    }
+}
+
+#[test]
+fn a_player_with_settings_is_not_asked_and_nothing_changes() {
+    // What is there in the profile's folder, or the line in the file of variables.
+    for (name, text) in [
+        ("menu_style.ini", "style = new\n"),
+        ("settings.ini", "[picture]\nhdr = on\n"),
+        ("saves/0001/slot.bin", "a save"),
+        ("", "LARP_DISPLAY_MODE=windowed\n"),
+    ] {
+        let (d, dirs, file) = new_player("ui-first-known");
+        let env = App::new(dirs.clone(), Net::new(false), GpuInfo::default()).places().env_file;
+        let there = match name {
+            "" => env,
+            name => file.with_file_name(name),
+        };
+        std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+        std::fs::write(&there, text).unwrap();
+
+        let mut h = first_start(&dirs, &d);
+        assert!(has(&h, "Step 1 of 3"), "{name}");
+        click(&mut h, "Use this folder");
+        click(&mut h, "Continue");
+        assert!(has(&h, "Choose Your Look") && has(&h, "Step 3 of 3"), "{name}");
+        click(&mut h, "Get Started");
+        assert!(h.state().app.cfg.onboarded);
+        assert_eq!(h.state().app.cfg.first_full_screen, None);
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), text);
+        assert!(there == file || !file.exists(), "{name}");
+    }
+    // Nor is a player whose setup is over, whatever is in the folder.
+    let (d, dirs, file) = new_player("ui-first-over");
+    let mut cfg = Config::load(&dirs);
+    cfg.onboarded = true;
+    cfg.save(&dirs).unwrap();
+    let h = first_start(&dirs, &d);
+    assert!(!has(&h, QUESTION) && !has(&h, "Step 1"));
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_setup_closed_half_way_has_written_nothing_and_asks_again() {
+    let (d, dirs, file) = new_player("ui-first-closed");
+    let mut h = first_start(&dirs, &d);
+    click(&mut h, "Use this folder");
+    click(&mut h, "Continue");
+    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Window").click();
+    h.run_steps(3);
+    assert!(has(&h, "Window, selected"));
+    click(&mut h, "Continue");
+    drop(h);
+    assert!(!file.exists());
+    let cfg = Config::load(&dirs);
+    assert!(!cfg.onboarded && cfg.first_full_screen.is_none());
+
+    let mut h = first_start(&dirs, &d);
+    assert!(has(&h, "Step 1 of 4"));
+    click(&mut h, "Use this folder");
+    click(&mut h, "Continue");
+    assert!(has(&h, QUESTION) && has(&h, "Full screen, selected"));
+}
+
+#[test]
+fn first_window_choice_is_kept_when_settings_cannot_be_written() {
+    let (d, dirs, file) = new_player("ui-first-write-blocked");
+    let mut h = first_start(&dirs, &d);
+    click(&mut h, "Use this folder");
+    click(&mut h, "Continue");
+    assert!(has(&h, QUESTION));
+
+    h.state_mut()
+        .app
+        .unreadable
+        .push((Target::Env, "simulated read failure".to_owned()));
+    click(&mut h, "Continue");
+    click(&mut h, "Get Started");
+
+    assert_eq!(h.state().app.cfg.first_full_screen, Some(true));
+    assert_eq!(Config::load(&dirs).first_full_screen, Some(true));
+    assert!(!file.exists());
+}
+
+/// The setup can be over before there is a LARP: it is downloaded afterwards.
+#[test]
+fn the_answer_waits_for_a_larp_without_settings() {
+    for played in [false, true] {
+        let (d, dirs, file) = new_player("ui-first-later");
+        let away = d.home.join("not here yet");
+        std::fs::rename(&d.larp_root, &away).unwrap();
+        let mut h = first_start(&dirs, &d);
+        click(&mut h, "Use this folder");
+        click(&mut h, "Continue");
+        assert!(has(&h, QUESTION));
+        click(&mut h, "Continue");
+        click(&mut h, "Get Started");
+        drop(h);
+        assert!(!file.exists());
+        assert_eq!(Config::load(&dirs).first_full_screen, Some(true));
+
+        std::fs::rename(&away, &d.larp_root).unwrap();
+        if played {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "style = new\n").unwrap();
+        }
+        let app = App::new(dirs.clone(), Net::new(false), GpuInfo::default());
+        assert_eq!(app.cfg.first_full_screen, None);
+        assert_eq!(Config::load(&dirs).first_full_screen, None);
+        let expected = if played { "style = new\n" } else { "display_mode = borderless\n" };
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+    }
 }
 
 #[test]
@@ -415,11 +603,12 @@ fn pages_survive_large_text_and_a_small_window() {
                 "{page:?} at {scale}: the footer stays"
             );
         }
-        for step in 0..3 {
+        for step in 0..4 {
             h.state_mut().app.cfg.onboarded = false;
+            h.state_mut().app.first_window.asked = true;
             h.state_mut().app.onboarding_step = step;
             h.run_steps(3);
-            assert!(has(&h, &format!("Step {} of 3", step + 1)));
+            assert!(has(&h, &format!("Step {} of 4", step + 1)));
         }
         h.state_mut().app.cfg.onboarded = true;
     }
