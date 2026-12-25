@@ -489,7 +489,7 @@ impl ComputeCopyEngine {
         }) else {
             return false;
         };
-        barriers::compute_edge(list, &src.buffer, &dst.buffer, false);
+        barriers::compute_edge(list, src, dst, false);
         list.leave_mesh();
         // SAFETY: copy_owned checked the spans, compute_edge retained both buffers,
         // and the process owns the pipeline. No lane accesses beyond words.
@@ -502,7 +502,7 @@ impl ComputeCopyEngine {
             list.list.Dispatch(words.div_ceil(64), 1, 1);
         }
         list.internal_pass_bound();
-        barriers::compute_edge(list, &src.buffer, &dst.buffer, true);
+        barriers::compute_edge(list, src, dst, true);
         true
     }
 }

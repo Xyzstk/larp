@@ -1733,6 +1733,8 @@ pub(crate) struct Pending {
     active: std::sync::atomic::AtomicBool,
     batch: std::sync::Mutex<RtBatch>,
     work: Option<Box<Work>>,
+    /// [`crate::shadow::grids_mark`] when this recording began ([`grid_made_since`]).
+    grids_at: std::sync::atomic::AtomicU64,
 }
 
 // One recording thread, as for RT above. The relaxed flags only skip empty
@@ -1749,6 +1751,7 @@ struct Work {
 pub(crate) struct CopySide {
     // Runs store source/destination pairs in recording order.
     target: Option<ID3D12Resource>,
+    aliases: smallvec::SmallVec<[ID3D12Resource; 4]>,
     texture: Option<(u32, u32)>,
     #[cfg(feature = "diagnostics")]
     site: CopySite,
@@ -1759,7 +1762,7 @@ pub(crate) struct CopySide {
 impl CopySide {
     /// The caller has ruled out aliased placements.
     pub(crate) fn whole(resource: usize) -> Self {
-        Self { target: None, texture: None, resource, ranges: None,
+        Self { target: None, aliases: smallvec::SmallVec::new(), texture: None, resource, ranges: None,
             #[cfg(feature = "diagnostics")]
             site: CopySite::Owned,
         }
@@ -1800,6 +1803,8 @@ impl Pending {
         Self {
             compiler: crate::barrier_compiler::enabled(),
             compute_copy: *COMPUTE.get_or_init(|| larp_core::switch::on("LARP_COMPUTE_COPY_DIRECT")),
+            // A list made open records at once.
+            grids_at: crate::shadow::grids_mark().into(),
             ..Self::with_copies(rt, copies)
         }
     }
@@ -1828,6 +1833,8 @@ impl Pending {
 
     /// Discard pending work when the recording itself is discarded.
     pub(crate) fn clear(&self) {
+        // The next recording begins behind this: once a list, off every hot path.
+        self.grids_at.store(crate::shadow::grids_mark(), std::sync::atomic::Ordering::Relaxed);
         if let Some(w) = &self.work {
             w.take_copies();
         }
@@ -1922,14 +1929,23 @@ impl Work {
 
 /// Attach both directional targets or neither. The list pins the handles
 /// through execution when recording the first barrier for this pair.
-pub(crate) fn owned_pair(mut sides: [CopySide; 2], src: &crate::shadow::Shadow,
+pub(crate) fn owned_pair(sides: [CopySide; 2], src: &crate::shadow::Shadow,
     dst: &crate::shadow::Shadow) -> [CopySide; 2] {
-    if narrow_buffers() && src.buffer != dst.buffer
+    owned_pair_with(sides, src, dst, narrow_buffers(), narrow_fed_barriers())
+}
+
+fn owned_pair_with(mut sides: [CopySide; 2], src: &crate::shadow::Shadow,
+    dst: &crate::shadow::Shadow, narrow: bool, allow_grids: bool) -> [CopySide; 2] {
+    if narrow && src.buffer != dst.buffer
         && let Some((a, Some(b))) = copy_scopes(Wait::CopyBefore, false)
-        && copy_allows(src, a) && copy_allows(dst, b)
+        && copy_allows_with(src, a, allow_grids) && copy_allows_with(dst, b, allow_grids)
     {
         sides[0].target = Some(src.buffer.clone());
         sides[1].target = Some(dst.buffer.clone());
+        if allow_grids {
+            src.for_each_grid_buffer(|res| sides[0].aliases.push(res.clone()));
+            dst.for_each_grid_buffer(|res| sides[1].aliases.push(res.clone()));
+        }
     }
     sides
 }
@@ -1984,13 +2000,17 @@ pub(crate) fn mixed_copy(list: &HostList, site: CopySite, sides: Option<[CopySid
         for side in &mut *pair { side.site = site; }
         let i = usize::from(!upload);
         let access = if upload { ACCESS_COPY_DEST } else { ACCESS_COPY_SOURCE };
+        let allow_grids = narrow_fed_barriers();
         if narrow_buffers() && let Some((tex, sub, layout)) = texture
             && holds(layout, access)
             && let Some((src, Some(dst))) = copy_scopes(Wait::CopyBefore, false)
             && shadow.map_or_else(|| matches!(site, CopySite::IntoBlock),
-                |copy| copy_allows(copy, if upload { src } else { dst }))
+                |copy| copy_allows_with(copy, if upload { src } else { dst }, allow_grids))
         {
             pair[i].target = Some(buffer.clone());
+            if allow_grids && let Some(copy) = shadow {
+                copy.for_each_grid_buffer(|res| pair[i].aliases.push(res.clone()));
+            }
             pair[1-i].target = Some(tex.clone());
             pair[1-i].texture = Some((sub, layout));
         }
@@ -2030,13 +2050,23 @@ fn emit_run(list: &HostList, wait: Wait, sides: &[CopySide]) {
     let mut textures = smallvec::SmallVec::<[Texture; MAX_SIDES]>::new();
     for (i, side) in sides.iter().enumerate() {
         let resource = side.target.as_ref().expect("checked every target above");
-        if wait == Wait::CopyBefore { list.keep(resource); }
         let g = if i % 2 == 0 { src } else { dst };
         if let Some((sub, layout)) = side.texture {
+            if wait == Wait::CopyBefore { list.keep(resource); }
             textures.push(Texture { sync: g.sync, access: g.access, layout: [layout; 2],
                 resource: resource.as_raw(), sub: [sub, 0, 0, 0, 0, 0], flags: 0 });
         } else {
-            buffers.push(buffer_barrier(resource, g));
+            let mut push_unique = |res: &ID3D12Resource| {
+                let raw = res.as_raw();
+                if !buffers.iter().any(|existing| existing.pResource.as_ref().is_some_and(|r| r.as_raw() == raw)) {
+                    if wait == Wait::CopyBefore { list.keep(res); }
+                    buffers.push(buffer_barrier(res, g));
+                }
+            };
+            push_unique(resource);
+            for alias in &side.aliases {
+                push_unique(alias);
+            }
         }
     }
     list.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2506,6 +2536,61 @@ fn narrow_ownedslab() -> bool {
     *ENABLED
 }
 
+// Default-on fed-heap barrier narrowing: emits per-buffer barriers for `copy.buffer`
+// plus every initialized `on_element` alias instead of a global barrier.
+// Set `LARP_NARROW_FED_BARRIERS=0` to fall back to global barriers.
+fn narrow_fed_barriers() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| narrow_fed_barriers_from(larp_core::switch::asked("LARP_NARROW_FED_BARRIERS")));
+    *ENABLED
+}
+
+const fn narrow_fed_barriers_from(asked: Option<bool>) -> bool {
+    match asked {
+        Some(v) => v,
+        None => true,
+    }
+}
+
+/// Whether a fed heap got a buffer on another element grid
+/// (`Shadow::on_element`) since `list`'s recording began: the list goes to
+/// the card in an `ExecuteCommandLists` call of its own then
+/// (`crate::host` `Scopes::alone`).
+///
+/// A narrowed barrier names the fed heap's buffer and the grid buffers there
+/// are when it is recorded, or when its copy pair is made ([`owned_pair`]).
+/// One placed later is in none of them, and the title's next view may read
+/// through it the bytes a copy of this list wrote through the heap's own
+/// buffer. The enhanced barriers specification asks for a barrier between
+/// the two only within one `ExecuteCommandLists` scope ("Resource Aliasing":
+/// waiting and flushing are "not needed if the access occurred in a different
+/// `ExecuteCommandLists` scope"; "Barrier-Free Access": a buffer's first
+/// access in a scope needs none). So:
+/// - Lists whose recording saw no buffer placed share a scope as before:
+///   every buffer a list of that scope reads through was placed before each
+///   of them began, and is in each of their barriers.
+/// - A list that saw one placed runs alone. Inside it the order of recording
+///   holds: a view of the new buffer exists only behind its placing, so every
+///   barrier that lacks the buffer lies ahead of the list's first read through
+///   it, which is then the buffer's first access in the scope; the barrier
+///   itself still flushed the write through the heap's own buffer and waited
+///   for the stages it names, as the global barrier would have.
+///
+/// The count is the process's, not one heap's: a buffer placed on any fed
+/// heap cuts, which is a handful of times in a session. A recording that
+/// began while another thread was placing one counts as having seen it
+/// (`crate::shadow::grids_mark`). Always false with
+/// `LARP_NARROW_FED_BARRIERS=0`, where every such barrier is global.
+pub(crate) fn grid_made_since(list: &HostList) -> bool {
+    narrow_fed_barriers() && list.pending_barriers.grid_made_since(crate::shadow::grids_begun())
+}
+
+impl Pending {
+    fn grid_made_since(&self, begun: u64) -> bool {
+        crate::shadow::grids::stale(self.grids_at.load(std::sync::atomic::Ordering::Relaxed), begun)
+    }
+}
+
 fn slab_policy(slab: bool, enabled: bool) -> Result<(), Fallback> {
     if slab && !enabled { Err(Fallback::Disabled) } else { Ok(()) }
 }
@@ -2543,17 +2628,29 @@ fn compute_scopes() -> [Global; 2] {
 /// Whether both buffers satisfy the non-aliased default-heap and resource-flag
 /// requirements for a direct compute copy.
 pub(crate) fn compute_allowed(src: &crate::shadow::Shadow, dst: &crate::shadow::Shadow) -> bool {
+    compute_allowed_with(src, dst, narrow_fed_barriers())
+}
+
+fn compute_allowed_with(src: &crate::shadow::Shadow, dst: &crate::shadow::Shadow, allow_grids: bool) -> bool {
     let [a, b] = compute_scopes();
-    copy_allows(src, a) && copy_allows(dst, b)
+    copy_allows_with(src, a, allow_grids) && copy_allows_with(dst, b, allow_grids)
 }
 
 /// Compute copies are separate from pending COPY runs. Order both WAR and RAW.
-pub(crate) fn compute_edge(list: &HostList, src: &ID3D12Resource, dst: &ID3D12Resource, after: bool) {
+pub(crate) fn compute_edge(list: &HostList, src: &crate::shadow::Shadow, dst: &crate::shadow::Shadow, after: bool) {
+    compute_edge_with(list, src, dst, after, narrow_fed_barriers());
+}
+
+fn compute_edge_with(
+    list: &HostList,
+    src: &crate::shadow::Shadow,
+    dst: &crate::shadow::Shadow,
+    after: bool,
+    allow_grids: bool,
+) {
     if !after {
         flush(list);
         list.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
-        list.keep(src);
-        list.keep(dst);
     }
     let [a, b] = compute_scopes().map(|mut g| {
         if after {
@@ -2563,22 +2660,96 @@ pub(crate) fn compute_edge(list: &HostList, src: &ID3D12Resource, dst: &ID3D12Re
         g
     });
     list.noted_barrier();
-    record_with_buffers(&list.list7, &[], &[buffer_barrier(src, a), buffer_barrier(dst, b)], &[]);
+    if !allow_grids || (!src.has_grids() && !dst.has_grids()) {
+        if !after {
+            list.keep(&src.buffer);
+            list.keep(&dst.buffer);
+        }
+        record_with_buffers(
+            &list.list7,
+            &[],
+            &[buffer_barrier(&src.buffer, a), buffer_barrier(&dst.buffer, b)],
+            &[],
+        );
+    } else {
+        thread_local! {
+            static COMPUTE_BARRIERS: std::cell::RefCell<Vec<BufferBarrier>> = Default::default();
+        }
+        COMPUTE_BARRIERS.with_borrow_mut(|buffers| {
+            buffers.clear();
+            let mut push_unique = |res: &ID3D12Resource, scope: Global, is_alias: bool| {
+                let raw = res.as_raw();
+                if !buffers.iter().any(|existing| existing.pResource.as_ref().is_some_and(|r| r.as_raw() == raw)) {
+                    // Always retain aliases even when `after == true`, because another thread
+                    // may initialize a new `on_element` alias between pre- and post-dispatch.
+                    if !after || is_alias {
+                        list.keep(res);
+                    }
+                    buffers.push(buffer_barrier(res, scope));
+                }
+            };
+            push_unique(&src.buffer, a, false);
+            src.for_each_grid_buffer(|res| push_unique(res, a, true));
+            push_unique(&dst.buffer, b, false);
+            dst.for_each_grid_buffer(|res| push_unique(res, b, true));
+            record_with_buffers(&list.list7, &[], buffers, &[]);
+        });
+    }
     #[cfg(feature = "diagnostics")]
     other_barrier(list);
 }
 
+#[cfg(test)]
 fn copy_allows(copy: &crate::shadow::Shadow, g: Global) -> bool {
-    !copy.aliased_pool() && !copy.has_grids() && !copy.fed() && !copy.pieces_buffer()
-        && !copy.window() && !copy.carded() && slab_policy(copy.in_slab(), narrow_ownedslab()).is_ok()
-        && host_buffer_allows(&copy.buffer, g)
+    copy_allows_with(copy, g, false)
+}
+
+/// Whether `copy` can use narrowed buffer barriers for a copy wait of scope `g`.
+/// When `allow_grids` is true, fed-heap copies (`fed()` / `has_grids()`) are
+/// permitted because `Shadow::fed_copy` has no staging/carded/pool/slab/pieces
+/// aliasing—only `on_element` placed grid buffers in its heap, which the caller
+/// must also include in the barrier batch.
+fn copy_allows_with(copy: &crate::shadow::Shadow, g: Global, allow_grids: bool) -> bool {
+    if (!allow_grids && (copy.has_grids() || copy.fed()))
+        || copy.aliased_pool()
+        || copy.pieces_buffer()
+        || copy.window()
+        || copy.carded()
+        || slab_policy(copy.in_slab(), narrow_ownedslab()).is_err()
+        || !host_buffer_allows(&copy.buffer, g)
+    {
+        return false;
+    }
+    if allow_grids && copy.has_grids() {
+        let mut ok = true;
+        copy.for_each_grid_buffer(|res| {
+            if ok && !host_buffer_allows(res, g) {
+                ok = false;
+            }
+        });
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 /// Order an owned copy, retaining global ordering for alternate views of the same memory.
 pub(crate) fn copy_buffers(list: &HostList, wait: Wait, src: &crate::shadow::Shadow, dst: &crate::shadow::Shadow) {
+    copy_buffers_with(list, wait, src, dst, narrow_buffers(), narrow_fed_barriers());
+}
+
+fn copy_buffers_with(
+    list: &HostList,
+    wait: Wait,
+    src: &crate::shadow::Shadow,
+    dst: &crate::shadow::Shadow,
+    narrow: bool,
+    allow_grids: bool,
+) {
     list.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
     let scopes = copy_scopes(wait, src.buffer == dst.buffer)
-        .filter(|&(a, b)| narrow_buffers() && copy_allows(src, a) && b.is_none_or(|g| copy_allows(dst, g)));
+        .filter(|&(a, b)| narrow && copy_allows_with(src, a, allow_grids) && b.is_none_or(|g| copy_allows_with(dst, g, allow_grids)));
     #[cfg(feature = "diagnostics")]
     stats::copy_wait(scopes.is_some(), CopySite::Owned);
     let Some((a, b)) = scopes else {
@@ -2587,13 +2758,36 @@ pub(crate) fn copy_buffers(list: &HostList, wait: Wait, src: &crate::shadow::Sha
     };
     flush(list);
     list.noted_barrier();
-    list.keep(&src.buffer);
-    let first = buffer_barrier(&src.buffer, a);
-    if let Some(b) = b {
-        list.keep(&dst.buffer);
-        record_with_buffers(&list.list7, &[], &[first, buffer_barrier(&dst.buffer, b)], &[]);
+    if !allow_grids || (!src.has_grids() && b.is_none_or(|_| !dst.has_grids())) {
+        list.keep(&src.buffer);
+        let first = buffer_barrier(&src.buffer, a);
+        if let Some(b) = b {
+            list.keep(&dst.buffer);
+            record_with_buffers(&list.list7, &[], &[first, buffer_barrier(&dst.buffer, b)], &[]);
+        } else {
+            record_with_buffers(&list.list7, &[], &[first], &[]);
+        }
     } else {
-        record_with_buffers(&list.list7, &[], &[first], &[]);
+        thread_local! {
+            static COPY_BARRIERS: std::cell::RefCell<Vec<BufferBarrier>> = Default::default();
+        }
+        COPY_BARRIERS.with_borrow_mut(|buffers| {
+            buffers.clear();
+            let mut push_unique = |res: &ID3D12Resource, scope: Global| {
+                let raw = res.as_raw();
+                if !buffers.iter().any(|existing| existing.pResource.as_ref().is_some_and(|r| r.as_raw() == raw)) {
+                    list.keep(res);
+                    buffers.push(buffer_barrier(res, scope));
+                }
+            };
+            push_unique(&src.buffer, a);
+            src.for_each_grid_buffer(|res| push_unique(res, a));
+            if let Some(b) = b {
+                push_unique(&dst.buffer, b);
+                dst.for_each_grid_buffer(|res| push_unique(res, b));
+            }
+            record_with_buffers(&list.list7, &[], buffers, &[]);
+        });
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -2844,7 +3038,12 @@ fn valid_buffer_range(r: BufferRecord, len: u64) -> bool {
     r.offset < len && r.size != 0 && if r.size == u64::MAX { r.offset == 0 } else { r.size <= len - r.offset }
 }
 
+#[cfg(test)]
 fn exclusive_buffer(r: BufferRecord) -> Result<std::sync::Arc<crate::shadow::Shadow>, Fallback> {
+    exclusive_buffer_with(r, narrow_fed_barriers())
+}
+
+fn exclusive_buffer_with(r: BufferRecord, allow_grids: bool) -> Result<std::sync::Arc<crate::shadow::Shadow>, Fallback> {
     let object = r.resource as crate::object::This;
     if !r.resource.is_multiple_of(align_of::<usize>()) || !crate::resource::is_resource(object) {
         return Err(Fallback::Unknown);
@@ -2877,9 +3076,10 @@ fn exclusive_buffer(r: BufferRecord) -> Result<std::sync::Arc<crate::shadow::Sha
     if base > start || base.checked_add(bytes).is_none_or(|limit| end > limit) {
         return Err(Fallback::RebindSpan);
     }
-    // NO_ACCESS deactivates the entire host resource, including any neighbours.
+    // NO_ACCESS deactivates the entire host resource, including any neighbours
+    // or placed grid aliases.
     if r.access.contains(&ACCESS_NO_ACCESS)
-        && (r.offset != 0 || bytes != len || (r.size != u64::MAX && r.size != len))
+        && (copy.has_grids() || r.offset != 0 || bytes != len || (r.size != u64::MAX && r.size != len))
     {
         return Err(Fallback::Scope);
     }
@@ -2889,14 +3089,18 @@ fn exclusive_buffer(r: BufferRecord) -> Result<std::sync::Arc<crate::shadow::Sha
     // Card staging and snapshots are separate allocations used around
     // submission. Only the card buffer is bound by title commands. Require
     // an exact mirror here rather than assuming ownership of neighbouring views.
-    shadow_backing(&copy, start, len)?;
+    shadow_backing_with(&copy, start, len, allow_grids)?;
     Ok(copy)
 }
 
-fn shadow_backing(copy: &crate::shadow::Shadow, start: u64, len: u64) -> Result<(), Fallback> {
-    check_backing(copy.has_grids(), copy.pieces_buffer(), copy.window(),
+fn shadow_backing_with(copy: &crate::shadow::Shadow, start: u64, len: u64, allow_grids: bool) -> Result<(), Fallback> {
+    check_backing(copy.has_grids() && !allow_grids, copy.pieces_buffer(), copy.window(),
         copy.carded() && copy.span() != (start, len), copy.aliased_pool())?;
     slab_policy(copy.in_slab(), narrow_ownedslab())
+}
+
+fn shadow_backing(copy: &crate::shadow::Shadow, start: u64, len: u64) -> Result<(), Fallback> {
+    shadow_backing_with(copy, start, len, false)
 }
 
 /// A constants copy may order just its source if the registry still names
@@ -2931,13 +3135,72 @@ fn check_backing(grids: bool, pieces: bool, window: bool, carded: bool, pooled: 
     }
 }
 
+fn validate_target(
+    res: &ID3D12Resource,
+    uploaded: bool,
+    g: Global,
+    targets: &crate::host::FastMap<usize, usize>,
+    buffers: &[BufferBarrier],
+) -> Result<(), Fallback> {
+    if !host_buffer_allows(res, g) {
+        return Err(if uploaded { Fallback::RebindUploaded } else { Fallback::Scope });
+    }
+    if let Some(&slot) = targets.get(&(res.as_raw() as usize)) {
+        let prior = &buffers[slot];
+        let original = Global {
+            sync: [prior.SyncBefore.0 as u32, prior.SyncAfter.0 as u32],
+            access: [prior.AccessBefore.0 as u32, prior.AccessAfter.0 as u32],
+        };
+        if merge_scope(original, g).is_none() {
+            return Err(Fallback::MergeConflict);
+        }
+    }
+    Ok(())
+}
+
+fn upsert_target(
+    list: &HostList,
+    res: &ID3D12Resource,
+    g: Global,
+    targets: &mut crate::host::FastMap<usize, usize>,
+    buffers: &mut Vec<BufferBarrier>,
+) {
+    match targets.entry(res.as_raw() as usize) {
+        std::collections::hash_map::Entry::Occupied(slot) => {
+            let prior = &mut buffers[*slot.get()];
+            let original = Global {
+                sync: [prior.SyncBefore.0 as u32, prior.SyncAfter.0 as u32],
+                access: [prior.AccessBefore.0 as u32, prior.AccessAfter.0 as u32],
+            };
+            let merged = merge_scope(original, g).expect("validated before upsert");
+            *prior = buffer_barrier(res, merged);
+        }
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            list.keep(res);
+            slot.insert(buffers.len());
+            buffers.push(buffer_barrier(res, g));
+        }
+    }
+}
+
 fn narrow_entry(list: &HostList, r: BufferRecord, targets: &mut crate::host::FastMap<usize, usize>,
     buffers: &mut Vec<BufferBarrier>) -> Result<(), Fallback> {
-    if !narrow_buffers() {
+    narrow_entry_with(list, r, targets, buffers, narrow_buffers(), narrow_fed_barriers())
+}
+
+fn narrow_entry_with(
+    list: &HostList,
+    r: BufferRecord,
+    targets: &mut crate::host::FastMap<usize, usize>,
+    buffers: &mut Vec<BufferBarrier>,
+    narrow: bool,
+    allow_grids: bool,
+) -> Result<(), Fallback> {
+    if !narrow {
         return Err(Fallback::Disabled);
     }
     let mut g = buffer_scope(r)?;
-    let copy = exclusive_buffer(r)?;
+    let copy = exclusive_buffer_with(r, allow_grids)?;
     normalize_indirect_reads(&mut g, copy.span().1 >= crate::indirect::PART_BYTES && crate::indirect::may_read_arguments());
     if list.compute_list {
         compute_scope(&mut g.sync);
@@ -2945,23 +3208,19 @@ fn narrow_entry(list: &HostList, r: BufferRecord, targets: &mut crate::host::Fas
     if !buffer_access(g) {
         return Err(Fallback::Scope);
     }
-    if !host_buffer_allows(&copy.buffer, g) {
-        return Err(if copy.uploaded() { Fallback::RebindUploaded } else { Fallback::Scope });
+    validate_target(&copy.buffer, copy.uploaded(), g, targets, buffers)?;
+    // One visit for the check and for the entries: a buffer placed between
+    // two visits would be entered with no check.
+    let mut grids = smallvec::SmallVec::<[ID3D12Resource; 4]>::new();
+    if allow_grids {
+        copy.for_each_grid_buffer(|res| grids.push(res.clone()));
     }
-    match targets.entry(copy.buffer.as_raw() as usize) {
-        std::collections::hash_map::Entry::Occupied(slot) => {
-            let prior = &mut buffers[*slot.get()];
-            let original = Global {
-                sync: [prior.SyncBefore.0 as u32, prior.SyncAfter.0 as u32],
-                access: [prior.AccessBefore.0 as u32, prior.AccessAfter.0 as u32],
-            };
-            *prior = buffer_barrier(&copy.buffer, merge_scope(original, g).ok_or(Fallback::MergeConflict)?);
-        }
-        std::collections::hash_map::Entry::Vacant(slot) => {
-            list.keep(&copy.buffer);
-            slot.insert(buffers.len());
-            buffers.push(buffer_barrier(&copy.buffer, g));
-        }
+    for res in &grids {
+        validate_target(res, copy.uploaded(), g, targets, buffers)?;
+    }
+    upsert_target(list, &copy.buffer, g, targets, buffers);
+    for res in &grids {
+        upsert_target(list, res, g, targets, buffers);
     }
     Ok(())
 }
@@ -5468,12 +5727,17 @@ mod tests {
             let mut feed_batch = Read { direct: true, ..Default::default() };
             read(1, std::ptr::from_ref(&group).cast(), &mut feed_batch, false);
             prepare_buffers(&list, &mut feed_batch);
-            assert_eq!(feed_batch.buffers.len(), usize::from(narrow_buffers() && !grids));
+            let narrowed_feed = narrow_buffers() && (!grids || narrow_fed_barriers());
+            assert_eq!(feed_batch.buffers.len(), usize::from(narrowed_feed));
             if let Some(barrier) = feed_batch.buffers.first() {
                 assert_eq!(barrier.pResource.as_ref(), Some(&feed.buffer));
             }
             if grids {
-                assert!(matches!(exclusive_buffer(entries[0]), Err(Fallback::Heapfeed)));
+                if narrow_fed_barriers() {
+                    assert!(exclusive_buffer(entries[0]).is_ok());
+                } else {
+                    assert!(matches!(exclusive_buffer(entries[0]), Err(Fallback::Heapfeed)));
+                }
             }
             title_groups(&list, 1, std::ptr::from_ref(&group).cast());
         }
@@ -7535,5 +7799,548 @@ mod tests {
             after.access.reverse();
             assert!(buffer_access(after));
         }
+    }
+
+    #[test]
+    fn fed_heap_title_barriers_narrow_with_aliases_only_when_enabled() {
+        use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+        if crate::host::host().is_none() {
+            return;
+        }
+        let mut bytes = vec![0u8; 256 * 1024];
+        let start = bytes.as_ptr() as u64;
+        let len = bytes.len() as u64;
+        let object = title_buffer_at(&mut bytes);
+        let resource = object.as_raw() as usize;
+        crate::shadow::unregister(resource, start);
+        let feed = crate::shadow::Shadow::register_barrier_feed(resource, start, len, true);
+        assert!(feed.fed() && feed.has_grids());
+        // Single-target UAV helpers must keep rejecting grid-aliased backings.
+        assert_eq!(shadow_backing(&feed, start, len), Err(Fallback::Heapfeed));
+
+        let entry = BufferRecord { resource, ..buffer([SYNC_COPY; 2], [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]) };
+        let merge_entry = BufferRecord {
+            resource,
+            ..buffer([SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE])
+        };
+        let no_access = BufferRecord { resource, ..buffer([SYNC_COPY; 2], [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]) };
+
+        let mut expected_resources = vec![feed.buffer.as_raw() as usize];
+        for step in 0..3 {
+            if step == 1 {
+                let (a1, _, _) = feed.on_element(start + 4, 12).expect("alias 1");
+                expected_resources.push(a1.as_raw() as usize);
+            } else if step == 2 {
+                let (a2, _, _) = feed.on_element(start + 8, 12).expect("alias 2");
+                expected_resources.push(a2.as_raw() as usize);
+            }
+
+            // Default OFF preserves Fallback::Heapfeed.
+            assert_eq!(exclusive_buffer_with(entry, false).err(), Some(Fallback::Heapfeed));
+            let (list, log) = mock_host_list();
+            let mut targets = crate::host::FastMap::default();
+            let mut bufs = Vec::new();
+            assert_eq!(narrow_entry_with(&list, entry, &mut targets, &mut bufs, true, false), Err(Fallback::Heapfeed));
+            assert!(bufs.is_empty());
+
+            // Opt-in ON emits per-buffer barriers for primary + all initialized aliases.
+            assert!(exclusive_buffer_with(entry, true).is_ok());
+            assert_eq!(narrow_entry_with(&list, entry, &mut targets, &mut bufs, true, true), Ok(()));
+            assert_eq!(bufs.len(), expected_resources.len());
+            let got: Vec<usize> = bufs.iter().map(|b| b.pResource.as_ref().unwrap().as_raw() as usize).collect();
+            assert_eq!(got, expected_resources);
+
+            // Second record on the same fed heap coalesces without duplicating barriers.
+            assert_eq!(narrow_entry_with(&list, merge_entry, &mut targets, &mut bufs, true, true), Ok(()));
+            assert_eq!(bufs.len(), expected_resources.len());
+            for barrier in &bufs {
+                assert_eq!(barrier.SyncAfter.0 as u32, SYNC_COPY | SYNC_COMPUTE_SHADING);
+                assert_eq!(barrier.AccessAfter.0 as u32, ACCESS_COPY_SOURCE | ACCESS_SHADER_RESOURCE);
+            }
+
+            // NO_ACCESS remains a Scope fallback even when fed narrowing is enabled.
+            assert_eq!(exclusive_buffer_with(no_access, true).err(), Some(Fallback::Scope));
+
+            // Live title_groups matches the process's LARP_NARROW_FED_BARRIERS switch.
+            let group = buffers(std::slice::from_ref(&entry));
+            title_groups(&list, 1, std::ptr::from_ref(&group).cast());
+            log.assert_no_failures();
+            let ops = log.ops.lock().unwrap();
+            let scope = Global { sync: [SYNC_COPY; 2], access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] };
+            if narrow_buffers() && narrow_fed_barriers() {
+                let expected: Vec<MockListPixOp> = expected_resources
+                    .iter()
+                    .map(|&raw| MockListPixOp::BufferBarrier(raw, scope))
+                    .collect();
+                assert_eq!(*ops, expected);
+            } else {
+                assert_eq!(*ops, [MockListPixOp::Global(scope)]);
+            }
+        }
+        crate::shadow::unregister(resource, start);
+    }
+
+    #[test]
+    fn fed_heap_copy_buffers_narrow_with_aliases_only_when_enabled() {
+        use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+        if crate::host::host().is_none() {
+            return;
+        }
+        static FED_BYTES: [u8; 256 * 1024] = [0; 256 * 1024];
+        let fed = crate::shadow::Shadow::test_fed(&FED_BYTES);
+        let mut other_bytes = vec![0u8; 64 * 1024];
+        let other_start = other_bytes.as_ptr() as u64;
+        let other_obj = title_buffer_at(&mut other_bytes);
+        let other_res = other_obj.as_raw() as usize;
+        let other = crate::shadow::Shadow::register_barrier_feed(other_res, other_start, other_bytes.len() as u64, false);
+
+        // `allow_grids = false` still rejects fed heaps.
+        let (before_src, _) = copy_scopes(Wait::CopyBefore, false).unwrap();
+        assert!(!copy_allows(&fed, before_src));
+
+        let fed_start = fed.span().0;
+        let mut fed_resources = vec![fed.buffer.as_raw() as usize];
+        let other_raw = other.buffer.as_raw() as usize;
+        for step in 0..3 {
+            if step == 1 {
+                let (a1, _, _) = fed.on_element(fed_start + 4, 12).expect("alias 1");
+                fed_resources.push(a1.as_raw() as usize);
+            } else if step == 2 {
+                let (a2, _, _) = fed.on_element(fed_start + 8, 12).expect("alias 2");
+                fed_resources.push(a2.as_raw() as usize);
+            }
+
+            // Explicit OFF emits a global barrier.
+            let (list, log) = mock_host_list();
+            copy_buffers_with(&list, Wait::CopyBefore, &fed, &other, true, false);
+            copy_buffers_with(&list, Wait::CopyAfter, &fed, &other, true, false);
+            log.assert_no_failures();
+            {
+                let ops = log.ops.lock().unwrap();
+                assert_eq!(ops.len(), 2);
+                assert!(ops.iter().all(|op| matches!(op, MockListPixOp::Global(_))), "{ops:?}");
+            }
+
+            // ON emits per-buffer barriers covering primary + all initialized aliases + other.
+            let (list, log) = mock_host_list();
+            copy_buffers_with(&list, Wait::CopyBefore, &fed, &other, true, true);
+            copy_buffers_with(&list, Wait::CopyAfter, &fed, &other, true, true);
+            copy_buffers_with(&list, Wait::CopyBefore, &fed, &fed, true, true);
+            copy_buffers_with(&list, Wait::CopyBetween, &fed, &fed, true, true);
+            copy_buffers_with(&list, Wait::CopyAfter, &fed, &fed, true, true);
+            log.assert_no_failures();
+            let (before_src, before_dst) = copy_scopes(Wait::CopyBefore, false).unwrap();
+            let (after_src, after_dst) = copy_scopes(Wait::CopyAfter, false).unwrap();
+            let (self_before, _) = copy_scopes(Wait::CopyBefore, true).unwrap();
+            let (self_between, _) = copy_scopes(Wait::CopyBetween, true).unwrap();
+            let (self_after, _) = copy_scopes(Wait::CopyAfter, true).unwrap();
+            let mut expected = Vec::new();
+            for &raw in &fed_resources { expected.push(MockListPixOp::BufferBarrier(raw, before_src)); }
+            expected.push(MockListPixOp::BufferBarrier(other_raw, before_dst.unwrap()));
+            for &raw in &fed_resources { expected.push(MockListPixOp::BufferBarrier(raw, after_src)); }
+            expected.push(MockListPixOp::BufferBarrier(other_raw, after_dst.unwrap()));
+            for &raw in &fed_resources { expected.push(MockListPixOp::BufferBarrier(raw, self_before)); }
+            for &raw in &fed_resources { expected.push(MockListPixOp::BufferBarrier(raw, self_between)); }
+            for &raw in &fed_resources { expected.push(MockListPixOp::BufferBarrier(raw, self_after)); }
+            assert_eq!(*log.ops.lock().unwrap(), expected);
+
+            // Live copy_buffers respects LARP_NARROW_FED_BARRIERS.
+            let (list, log) = mock_host_list();
+            copy_buffers(&list, Wait::CopyBefore, &fed, &fed);
+            log.assert_no_failures();
+            let ops = log.ops.lock().unwrap();
+            if narrow_buffers() && narrow_fed_barriers() {
+                let expected_live: Vec<MockListPixOp> = fed_resources
+                    .iter()
+                    .map(|&raw| MockListPixOp::BufferBarrier(raw, self_before))
+                    .collect();
+                assert_eq!(*ops, expected_live);
+            } else {
+                assert!(matches!(ops.as_slice(), [MockListPixOp::Global(_)]), "{ops:?}");
+            }
+        }
+        crate::shadow::unregister(other_res, other_start);
+    }
+
+    #[test]
+    fn narrow_fed_barriers_defaults_on_and_honors_off_switch() {
+        assert!(narrow_fed_barriers_from(None));
+        assert!(narrow_fed_barriers_from(Some(true)));
+        assert!(!narrow_fed_barriers_from(Some(false)));
+        assert_eq!(
+            narrow_fed_barriers(),
+            larp_core::switch::asked("LARP_NARROW_FED_BARRIERS").unwrap_or(true)
+        );
+    }
+
+    #[test]
+    fn fed_heap_owned_pair_and_emit_run_narrow_with_aliases_only_when_enabled() {
+        use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+        if crate::host::host().is_none() {
+            return;
+        }
+        static FED_BYTES: [u8; 256 * 1024] = [0; 256 * 1024];
+        let fed = crate::shadow::Shadow::test_fed(&FED_BYTES);
+        let mut other_bytes = vec![0u8; 64 * 1024];
+        let other_start = other_bytes.as_ptr() as u64;
+        let other_obj = title_buffer_at(&mut other_bytes);
+        let other_res = other_obj.as_raw() as usize;
+        let other = crate::shadow::Shadow::register_barrier_feed(other_res, other_start, other_bytes.len() as u64, false);
+
+        let fed_start = fed.span().0;
+        let mut fed_resources = vec![fed.buffer.as_raw() as usize];
+        let other_raw = other.buffer.as_raw() as usize;
+        let (before_src, before_dst) = copy_scopes(Wait::CopyBefore, false).unwrap();
+        let (after_src, after_dst) = copy_scopes(Wait::CopyAfter, false).unwrap();
+        for step in 0..3 {
+            if step == 1 {
+                let (a1, _, _) = fed.on_element(fed_start + 4, 12).expect("alias 1");
+                fed_resources.push(a1.as_raw() as usize);
+            } else if step == 2 {
+                let (a2, _, _) = fed.on_element(fed_start + 8, 12).expect("alias 2");
+                fed_resources.push(a2.as_raw() as usize);
+            }
+            let raw_pair = || {
+                [
+                    CopySide::whole(fed.buffer.as_raw() as usize),
+                    CopySide::whole(other.buffer.as_raw() as usize),
+                ]
+            };
+
+            // Explicit OFF (`allow_grids = false`): owned_pair leaves targets None -> global waits.
+            let off_pair = owned_pair_with(raw_pair(), &fed, &other, true, false);
+            assert!(off_pair[0].target.is_none() && off_pair[1].target.is_none());
+            assert!(off_pair[0].aliases.is_empty() && off_pair[1].aliases.is_empty());
+            let (list, log) = mock_host_list();
+            emit_run(&list, Wait::CopyBefore, &off_pair);
+            finish_run(&list, &off_pair);
+            log.assert_no_failures();
+            {
+                let ops = log.ops.lock().unwrap();
+                assert_eq!(ops.len(), 2);
+                assert!(ops.iter().all(|op| matches!(op, MockListPixOp::Global(_))), "{ops:?}");
+            }
+
+            // ON (`allow_grids = true`): owned_pair attaches primary + all initialized grid aliases.
+            let mut on_pair = owned_pair_with(raw_pair(), &fed, &other, true, true);
+            assert!(on_pair[0].target.is_some() && on_pair[1].target.is_some());
+            assert_eq!(on_pair[0].aliases.len(), step);
+            assert!(on_pair[1].aliases.is_empty());
+            let (list, log) = mock_host_list();
+            emit_run(&list, Wait::CopyBefore, &on_pair);
+            finish_run(&list, &on_pair);
+            log.assert_no_failures();
+            let mut expected = Vec::new();
+            for &raw in &fed_resources { expected.push(MockListPixOp::BufferBarrier(raw, before_src)); }
+            expected.push(MockListPixOp::BufferBarrier(other_raw, before_dst.unwrap()));
+            let expected_before = expected.clone();
+            for &raw in &fed_resources { expected.push(MockListPixOp::BufferBarrier(raw, after_src)); }
+            expected.push(MockListPixOp::BufferBarrier(other_raw, after_dst.unwrap()));
+            assert_eq!(*log.ops.lock().unwrap(), expected);
+
+            // Duplicate resource pointers in aliases are deduplicated in emit_run.
+            on_pair[0].aliases.push(fed.buffer.clone());
+            let (list, log) = mock_host_list();
+            emit_run(&list, Wait::CopyBefore, &on_pair);
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), expected_before);
+
+            // Live owned_pair matches LARP_NARROW_FED_BARRIERS.
+            let live_pair = owned_pair(raw_pair(), &fed, &other);
+            assert_eq!(live_pair[0].target.is_some(), narrow_buffers() && narrow_fed_barriers());
+            assert_eq!(live_pair[0].aliases.len(), if narrow_buffers() && narrow_fed_barriers() { step } else { 0 });
+        }
+        crate::shadow::unregister(other_res, other_start);
+    }
+
+    #[test]
+    fn fed_heap_compute_copy_narrows_with_aliases_only_when_enabled() {
+        use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+        if crate::host::host().is_none() {
+            return;
+        }
+        static FED_BYTES: [u8; 256 * 1024] = [0; 256 * 1024];
+        let fed = crate::shadow::Shadow::test_fed(&FED_BYTES);
+        let mut other_bytes = vec![0u8; 64 * 1024];
+        let other_start = other_bytes.as_ptr() as u64;
+        let other_obj = title_buffer_at(&mut other_bytes);
+        let other_res = other_obj.as_raw() as usize;
+        let other = crate::shadow::Shadow::register_barrier_feed(other_res, other_start, other_bytes.len() as u64, false);
+
+        let fed_start = fed.span().0;
+        let mut fed_resources = vec![fed.buffer.as_raw() as usize];
+        let other_raw = other.buffer.as_raw() as usize;
+        let [before_src, before_dst] = compute_scopes();
+        let [after_src, after_dst] = compute_scopes().map(|mut g| {
+            g.sync.reverse();
+            g.access.reverse();
+            g
+        });
+        for step in 0..3 {
+            if step == 1 {
+                let (a1, _, _) = fed.on_element(fed_start + 4, 12).expect("alias 1");
+                fed_resources.push(a1.as_raw() as usize);
+            } else if step == 2 {
+                let (a2, _, _) = fed.on_element(fed_start + 8, 12).expect("alias 2");
+                fed_resources.push(a2.as_raw() as usize);
+            }
+
+            // Explicit OFF rejects fed heaps in compute_allowed_with.
+            assert!(!compute_allowed_with(&fed, &other, false));
+            assert!(!compute_allowed_with(&other, &fed, false));
+
+            // ON allows fed heaps and compute_edge_with emits primary + grid aliases + other.
+            assert!(compute_allowed_with(&fed, &other, true));
+            assert!(compute_allowed_with(&other, &fed, true));
+            let (list, log) = mock_host_list();
+            compute_edge_with(&list, &fed, &other, false, true);
+            compute_edge_with(&list, &fed, &other, true, true);
+            log.assert_no_failures();
+            let mut expected = Vec::new();
+            for &raw in &fed_resources { expected.push(MockListPixOp::BufferBarrier(raw, before_src)); }
+            expected.push(MockListPixOp::BufferBarrier(other_raw, before_dst));
+            for &raw in &fed_resources { expected.push(MockListPixOp::BufferBarrier(raw, after_src)); }
+            expected.push(MockListPixOp::BufferBarrier(other_raw, after_dst));
+            assert_eq!(*log.ops.lock().unwrap(), expected);
+
+            // Live compute_allowed matches LARP_NARROW_FED_BARRIERS.
+            assert_eq!(compute_allowed(&fed, &other), narrow_fed_barriers());
+            assert_eq!(compute_allowed(&other, &fed), narrow_fed_barriers());
+        }
+        crate::shadow::unregister(other_res, other_start);
+    }
+
+    /// vanya890's case on #1172: the pair is made, then the title's next view
+    /// is off the grids there are. The pair cannot name the new buffer; the
+    /// list answers for it at its submission ([`grid_made_since`]).
+    #[test]
+    fn a_grid_buffer_placed_behind_a_copy_pair_is_seen_at_the_lists_submission() {
+        use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+        use std::sync::atomic::Ordering::Relaxed;
+        // The count alone decides, whatever other tests place meanwhile.
+        let pending = Pending::default();
+        pending.grids_at.store(5, Relaxed);
+        assert!(!pending.grid_made_since(5));
+        assert!(pending.grid_made_since(6));
+        // Begun while a buffer was being placed: alone whatever the count is then.
+        pending.grids_at.store(u64::MAX, Relaxed);
+        assert!(pending.grid_made_since(5) && pending.grid_made_since(6));
+        if crate::host::host().is_none() {
+            return;
+        }
+        static FED_BYTES: [u8; 256 * 1024] = [0; 256 * 1024];
+        let fed = crate::shadow::Shadow::test_fed(&FED_BYTES);
+        let mut other_bytes = vec![0u8; 64 * 1024];
+        let other_start = other_bytes.as_ptr() as u64;
+        let other_obj = title_buffer_at(&mut other_bytes);
+        let other_res = other_obj.as_raw() as usize;
+        let other = crate::shadow::Shadow::register_barrier_feed(other_res, other_start, other_bytes.len() as u64, false);
+        let start = fed.span().0;
+        let raw_pair = || [CopySide::whole(fed.buffer.as_raw() as usize), CopySide::whole(other.buffer.as_raw() as usize)];
+        let (first, _, _) = fed.on_element(start + 4, 12).expect("first grid buffer");
+
+        // A recording begins behind the first placing: its pair names that buffer.
+        let (list, log) = mock_host_list();
+        list.pending_barriers.clear();
+        let began = list.pending_barriers.grids_at.load(Relaxed);
+        assert!(began >= 1 && !list.pending_barriers.grid_made_since(began));
+        let pair = owned_pair_with(raw_pair(), &fed, &other, true, true);
+        assert_eq!(pair[0].aliases.iter().map(|a| a.as_raw()).collect::<Vec<_>>(), [first.as_raw()]);
+        emit_run(&list, Wait::CopyBefore, &pair);
+
+        // The second buffer is placed with the pair made and its first wait recorded.
+        let (second, _, _) = fed.on_element(start + 8, 12).expect("second grid buffer");
+        assert_ne!(second.as_raw(), first.as_raw());
+        finish_run(&list, &pair);
+        log.assert_no_failures();
+        let named_second = log.ops.lock().unwrap().iter().any(|op| {
+            matches!(op, MockListPixOp::BufferBarrier(raw, _) if *raw == second.as_raw() as usize)
+        });
+        assert!(!named_second, "neither wait of the pair can name a buffer placed behind it");
+        // So the list runs in a call of its own, with the switch on.
+        assert!(list.pending_barriers.grid_made_since(crate::shadow::grids_begun()));
+        assert_eq!(grid_made_since(&list), narrow_fed_barriers());
+
+        // The next recording begins behind both: it shares its call again.
+        list.pending_barriers.clear();
+        let began = list.pending_barriers.grids_at.load(Relaxed);
+        assert!(began >= 2 && !list.pending_barriers.grid_made_since(began));
+        let pair = owned_pair_with(raw_pair(), &fed, &other, true, true);
+        assert_eq!(pair[0].aliases.len(), 2);
+        crate::shadow::unregister(other_res, other_start);
+    }
+
+    /// Run alone with LARP_D3D12_DEBUG=1 and Windows Graphics Tools: the
+    /// narrowed waits of a fed heap with grid buffers, one of them placed
+    /// between the two waits of a copy and one between the two edges of a
+    /// compute copy, and the bytes written through the heap's own buffer read
+    /// back through two grid buffers behind the wait. Then the same with a
+    /// grid buffer no wait names ([`read_past_waits_that_lack_the_grid`]).
+    #[test]
+    #[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+    fn fed_heap_grid_barriers_on_hardware() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping: no supported host");
+            return;
+        };
+        let debug = scope_hardware_test::Callback::strict(host).expect("enable LARP_D3D12_DEBUG=1");
+        static FED_BYTES: [u8; 256 * 1024] = [0; 256 * 1024];
+        static OTHER_BYTES: [u8; 64 * 1024] = [0; 64 * 1024];
+        let fed = crate::shadow::Shadow::test_fed(&FED_BYTES);
+        let other = crate::shadow::Shadow::test_fed(&OTHER_BYTES);
+        let start = fed.span().0;
+        const LEN: usize = 4096;
+        let pool = crate::hostmem::Pool::Bind;
+        let (up, data) = host.shared_buffer(pool, LEN as u64).expect("source bytes");
+        let (back, landed) = host.shared_buffer(pool, 2 * LEN as u64).expect("read back");
+        let pattern: Vec<u8> = (0..LEN).map(|i| (i * 7 + 3) as u8).collect();
+        // SAFETY: the mapped buffer has LEN bytes.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, LEN) };
+        let (first, at_first, _) = fed.on_element(start + 4, 12).expect("first grid buffer");
+        // Start recording after the first alias exists, then capture the pair.
+        let list = host.new_list().expect("direct list");
+        let before = crate::shadow::grids_begun();
+        // SAFETY: an open list; live buffers held until the synchronous submission returns.
+        unsafe { list.list.CopyBufferRegion(&other.buffer, 0, &up, 0, LEN as u64) };
+        let pair = owned_pair_with(
+            [
+                CopySide::whole(other.buffer.as_raw() as usize),
+                CopySide::whole(fed.buffer.as_raw() as usize),
+            ],
+            &other,
+            &fed,
+            true,
+            true,
+        );
+        assert!(
+            pair.iter().all(|side| side.target.is_some()),
+            "exercise the captured narrow pair",
+        );
+        assert_eq!(pair[1].aliases.len(), 1, "only the first alias is captured");
+        assert_eq!(pair[1].aliases[0].as_raw(), first.as_raw());
+        emit_run(&list, Wait::CopyBefore, &pair);
+        // SAFETY: as above.
+        unsafe { list.list.CopyBufferRegion(&fed.buffer, 0, &other.buffer, 0, LEN as u64) };
+        // Placed after pair capture and its leading wait: the trailing wait must
+        // use the captured pair, not re-enumerate and silently include this alias.
+        let (second, at_second, _) = fed.on_element(start + 8, 12).expect("second grid buffer");
+        assert!(
+            !pair[1].aliases.iter().any(|alias| alias.as_raw() == second.as_raw()),
+            "the second alias must remain absent from both captured edges",
+        );
+        assert!(
+            grid_made_since(&list),
+            "the list must be isolated after the late alias publication",
+        );
+        finish_run(&list, &pair);
+        // SAFETY: as above; each grid buffer shows the heap's bytes from the place `on_element` gave.
+        unsafe {
+            list.list.CopyBufferRegion(&back, 0, &first, at_first, (LEN - 4) as u64);
+            list.list.CopyBufferRegion(&back, LEN as u64, &second, at_second, (LEN - 8) as u64);
+        }
+        compute_edge_with(&list, &other, &fed, false, true);
+        // Placed between the two edges of a compute copy.
+        let third = fed.on_element(start + 3 * 65536 + 4, 12).map(|g| g.0);
+        compute_edge_with(&list, &other, &fed, true, true);
+        assert!(crate::shadow::grids_begun() > before);
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: synchronous submission returned and the device is live.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("submission completed");
+        debug.assert_no_warnings();
+        // SAFETY: the mapped buffer has 2 * LEN bytes, written before the submission returned.
+        let read = unsafe { std::slice::from_raw_parts(landed, 2 * LEN) };
+        assert_eq!(&read[..LEN - 4], &pattern[4..], "through the first grid buffer");
+        assert_eq!(&read[LEN..2 * LEN - 8], &pattern[8..], "through the second grid buffer");
+        eprintln!("fed heap grid barriers: {} grid buffers, bytes read through two of them", 2 + usize::from(third.is_ok()));
+        for compute in [false, true] {
+            read_past_waits_that_lack_the_grid(host, compute);
+            debug.assert_no_warnings();
+        }
+    }
+
+    /// vanya890's second look at #1172: a copy into a fed heap with the waits
+    /// a title's copy gets, and a grid buffer placed behind the copy, which
+    /// neither wait names. The pair is captured ahead of the copy and the
+    /// closing wait is the captured pair's ([`owned_pair`], [`before_copy`],
+    /// [`flush_work`]; [`CopyEnd::Mixed`] closes with its pair the same way).
+    /// With `compute` it is the dispatch of the compute copy between its two
+    /// edges, and the buffer is placed behind the second. The bytes are read
+    /// through the new buffer in the same list, and as the control by a list
+    /// in an `ExecuteCommandLists` call of its own.
+    ///
+    /// The enhanced barriers specification covers the control outright
+    /// ("Resource Aliasing": buffers accessed in separate scopes need no
+    /// barrier). On the read in the same list it has no sentence of its own;
+    /// two of its rules together cover it. The closing wait names the written
+    /// buffer, so it flushes the write, and it holds back `SYNC_ALL`, which is
+    /// all later work whatever it reads through; and the read is the new
+    /// buffer's first access in the scope, which needs no barrier
+    /// ("Barrier-Free Access"). [`grid_made_since`] relies on that, so both
+    /// reads count here.
+    fn read_past_waits_that_lack_the_grid(host: &crate::host::Host, compute: bool) {
+        const LEN: usize = 4096;
+        const READ: usize = LEN - 4;
+        let fed = crate::shadow::Shadow::test_fed(vec![0u8; 256 * 1024].leak());
+        let other = crate::shadow::Shadow::test_fed(vec![0u8; 64 * 1024].leak());
+        let pool = crate::hostmem::Pool::Bind;
+        let (up, data) = host.shared_buffer(pool, LEN as u64).expect("source bytes");
+        let (back, landed) = host.shared_buffer(pool, 2 * LEN as u64).expect("read back");
+        let step = if compute { 11 } else { 13 };
+        let pattern: Vec<u8> = (0..LEN).map(|i| (i * step + 5) as u8).collect();
+        // SAFETY: the mapped buffer has LEN bytes.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, LEN) };
+        let mut list = host.new_list().expect("direct list");
+        // Batches its copies, as with LARP_BATCH_COPY_BARRIERS=1.
+        list.pending_barriers = Pending::with_copies(false, true);
+        list.pending_barriers.clear();
+        // SAFETY: an open list; live buffers held until the synchronous submission returns.
+        unsafe { list.list.CopyBufferRegion(&other.buffer, 0, &up, 0, LEN as u64) };
+        if compute {
+            assert!(
+                crate::direct_stream_ops::ComputeCopyEngine::record(
+                    &list,
+                    host,
+                    (&other, other.span().0),
+                    (&fed, fed.span().0),
+                    LEN as u64
+                ),
+                "the compute copy takes a fed heap (LARP_NARROW_FED_BARRIERS is on unless set to 0)"
+            );
+        } else {
+            let sides = [CopySide::whole(other.buffer.as_raw() as usize), CopySide::whole(fed.buffer.as_raw() as usize)];
+            assert!(before_copy(&list, Some(owned_pair_with(sides, &other, &fed, true, true))));
+            // SAFETY: as above.
+            unsafe { list.list.CopyBufferRegion(&fed.buffer, 0, &other.buffer, 0, LEN as u64) };
+        }
+        let (late, at, _) = fed.on_element(fed.span().0 + 4, 12).expect("grid buffer");
+        if !compute {
+            let work = list.pending_barriers.work.as_ref().expect("batching enabled");
+            {
+                let run = work.copies.lock().unwrap();
+                assert_eq!(run.len(), 2);
+                assert!(run.iter().all(|side| side.target.is_some() && side.aliases.is_empty()), "the closing wait lacks the buffer");
+            }
+            flush_work(&list);
+        }
+        // The list would run in a call of its own.
+        assert!(list.pending_barriers.grid_made_since(crate::shadow::grids_begun()));
+        // SAFETY: as above; the grid buffer shows the heap's bytes from the place `on_element` gave.
+        unsafe { list.list.CopyBufferRegion(&back, 0, &late, at, READ as u64) };
+        list.close();
+        let control = host.new_list().expect("direct list");
+        // SAFETY: as above.
+        unsafe { control.list.CopyBufferRegion(&back, LEN as u64, &late, at, READ as u64) };
+        control.close();
+        host.execute(&[&list]);
+        host.execute(&[&control]);
+        // SAFETY: both synchronous submissions returned and the device is live.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("submissions completed");
+        // SAFETY: the mapped buffer has 2 * LEN bytes, written before the submissions returned.
+        let read = unsafe { std::slice::from_raw_parts(landed, 2 * LEN) };
+        assert_eq!(&read[LEN..LEN + READ], &pattern[4..], "from another ExecuteCommandLists call, compute {compute}");
+        assert_eq!(&read[..READ], &pattern[4..], "in the same list, compute {compute}");
+        let by = if compute { "a dispatch" } else { "a copy" };
+        eprintln!("bytes written by {by} read through a grid buffer no wait names: in the same list and in a call of its own");
     }
 }

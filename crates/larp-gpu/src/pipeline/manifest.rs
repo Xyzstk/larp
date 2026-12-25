@@ -534,6 +534,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_DRAW_BIND",
     "LARP_SKIP_REPEATED_TARGETS",
     "LARP_FAST_HEAP_TABLES",
+    // Fed-heap buffer barrier narrowing (`barriers`, default on with `=0` off
+    // switch): changes only D3D12 barrier granularity for the fed heap and its
+    // `on_element` aliases, never shader translation or PSO descriptions.
+    "LARP_NARROW_FED_BARRIERS",
     // How the heap buffer views pass has its list hold the copies it only
     // holds (`draw`): one set or each copy alone. No pipeline's description
     // or translation follows from it.
@@ -2255,6 +2259,8 @@ mod tests {
             assert!(!affects_blobs(OsStr::new(knob)));
             assert!(affects_blobs(OsStr::new(&format!("{knob}_EXTRA"))));
         }
+        assert!(RUNTIME_ONLY.contains(&"LARP_NARROW_FED_BARRIERS"));
+        assert!(!affects_blobs(OsStr::new("LARP_NARROW_FED_BARRIERS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_COALESCE_COPY_SUBMIT"));
         assert!(!affects_blobs(OsStr::new("LARP_COALESCE_COPY_SUBMIT")));
         assert!(RUNTIME_ONLY.contains(&"LARP_FAST_BIND_DIRTY"));

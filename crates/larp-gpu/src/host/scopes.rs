@@ -54,6 +54,21 @@ impl Scopes {
         }
     }
 
+    /// The list about to be pushed at `at` runs in an `ExecuteCommandLists`
+    /// call of its own: a fed heap got a buffer on another element grid while
+    /// it was recorded, which its narrowed barriers may lack
+    /// (`crate::barriers::grid_made_since`). Behind its own
+    /// [`Scopes::title_with_rr`], whose cut, if any, is at or before `at`.
+    pub(super) fn alone(&mut self, at: usize) {
+        if self.cuts.last() != Some(&at) {
+            self.cuts.push(at);
+        }
+        self.cuts.push(at + 1);
+        // The next list begins a scope that holds nothing yet.
+        self.named.clear();
+        self.rr_guides = false;
+    }
+
     pub(super) fn copyback<T>(
         &mut self,
         lists: &mut Vec<T>,
@@ -167,6 +182,59 @@ mod tests {
                 vec![],
                 41,
             )
+        );
+    }
+
+    #[test]
+    fn a_list_recorded_across_a_new_grid_buffer_runs_alone() {
+        use Event::*;
+        let lists = ["before", "across", "after", "last"];
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(7, [false; 2])]);
+        scopes.title(1, [(7, [false; 2])]);
+        scopes.alone(1);
+        // What the list named ends with its scope: 7 from nothing cuts no more.
+        scopes.title(2, [(7, [true, false])]);
+        scopes.title(3, [(8, [false; 2])]);
+        assert_eq!(
+            submit(&scopes, &lists, &[]).0,
+            [
+                Execute(vec!["before"]),
+                Execute(vec!["across"]),
+                Execute(vec!["after", "last"]),
+                Signal(41)
+            ]
+        );
+        // The fence groups stay as they are: no signal more, none moved.
+        assert_eq!(
+            submit(&scopes, &lists, &[2]),
+            (
+                vec![
+                    Execute(vec!["before"]),
+                    Execute(vec!["across"]),
+                    Signal(41),
+                    Execute(vec!["after", "last"]),
+                    Signal(42)
+                ],
+                vec![41],
+                42,
+            )
+        );
+        // A list cut from the ones ahead by its own barrier gets one call, not an empty one.
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(7, [false; 2])]);
+        scopes.title(1, [(7, [true, false])]);
+        scopes.alone(1);
+        scopes.alone(2);
+        assert_eq!(
+            submit(&scopes, &lists, &[]).0,
+            [
+                Execute(vec!["before"]),
+                Execute(vec!["across"]),
+                Execute(vec!["after"]),
+                Execute(vec!["last"]),
+                Signal(41)
+            ]
         );
     }
 

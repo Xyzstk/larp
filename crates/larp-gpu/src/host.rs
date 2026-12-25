@@ -24283,6 +24283,12 @@ impl Host {
                         list.rr.uses_guides(),
                     );
                 }
+                // A fed heap got a buffer on another element grid while this
+                // list was recorded: its narrowed barriers may lack it, and
+                // it shares its call with no list that reads through it.
+                if crate::barriers::grid_made_since(list) {
+                    scopes.alone(lists.len());
+                }
                 list.layouts_submitted();
                 // The guides it converts are a later frame's to stand in only from here on.
                 list.rr.guides_submitted();

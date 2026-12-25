@@ -53,6 +53,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod grids;
 pub(crate) mod off_lock;
 
 /// A title buffer's host copy.
@@ -206,12 +207,18 @@ pub(crate) struct Shadow {
 }
 
 /// Whether making a buffer view can succeed later on the same copy.
+#[derive(Debug)]
 pub(crate) enum BufferFailure {
     /// The requested view is incompatible with this copy.
     Refused,
     /// The host could not create a required resource this time.
     Retry,
 }
+
+/// Maximum number of `on_element` alias buffers tracked inline without locking.
+/// 12-byte element grids use at most 4 offsets (2 below [`LEAD`], 2 above);
+/// 8 covers larger element strides too. Any further aliases spill to `made`.
+const INLINE_GRIDS: usize = 8;
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
 /// and the buffers placed in it from another 64 KiB line on
@@ -224,6 +231,27 @@ struct Lines {
     /// end. Made at the first view that needs it and kept while the copy
     /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// Lock-free mirror of the first [`INLINE_GRIDS`] entries in `made`,
+    /// populated under `made`'s lock before `on_element` returns the alias.
+    inline: grids::Mirror<AtomicU64, OnceLock<ID3D12Resource>, INLINE_GRIDS>,
+}
+
+/// The buffers placed on another element grid of a fed heap so far, in the
+/// whole process ([`Shadow::on_element`]).
+static GRIDS: grids::Counts<AtomicU64> = grids::Counts::new();
+
+/// How many placings of [`Shadow::on_element`] have begun. A barrier that
+/// names a fed heap's buffers one by one names those there were when it was
+/// recorded: a list recorded while this count moved may lack one in a barrier
+/// (`crate::barriers` `grid_made_since`).
+pub(crate) fn grids_begun() -> u64 {
+    GRIDS.begun()
+}
+
+/// What a recording notes as it begins, to compare with [`grids_begun`] at
+/// its submission ([`grids::stale`]).
+pub(crate) fn grids_mark() -> u64 {
+    GRIDS.mark()
 }
 
 /// Bytes of a fed heap's host heap below its copy's buffer: two 64 KiB
@@ -4183,7 +4211,12 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines {
+            heap,
+            bytes: size,
+            made: Mutex::new(Vec::new()),
+            inline: grids::Mirror::new(),
+        });
         Some((shadow, mapped))
     }
 
@@ -4191,6 +4224,28 @@ impl Shadow {
     /// grid ([`Shadow::on_element`]): the fed heap.
     pub(crate) fn has_grids(&self) -> bool {
         self.lines.is_some()
+    }
+
+    /// Visits every `on_element` alias buffer initialized on this copy's heap.
+    /// Lock-free and zero-allocation on the fast path (`count <= INLINE_GRIDS`);
+    /// never holds `lines.made` across `visit`.
+    pub(crate) fn for_each_grid_buffer(&self, mut visit: impl FnMut(&ID3D12Resource)) {
+        let Some(lines) = &self.lines else {
+            return;
+        };
+        if lines.inline.visit(&mut visit) {
+            return;
+        }
+        let all: Vec<ID3D12Resource> = lines
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, buffer)| buffer.clone())
+            .collect();
+        for buffer in &all {
+            visit(buffer);
+        }
     }
 
     /// A host buffer showing the copy's bytes in which title address
@@ -4249,7 +4304,13 @@ impl Shadow {
             bytes >> 20,
             end >> 20
         );
-        made.push((from, buffer.clone()));
+        // Counted around its publication, ahead of the first view of the
+        // buffer ([`grids_mark`]).
+        GRIDS.place(|| {
+            let number = made.len();
+            made.push((from, buffer.clone()));
+            lines.inline.publish(number, buffer.clone());
+        });
         Ok((buffer, at, bytes))
     }
 
@@ -10560,6 +10621,70 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+
+    #[test]
+    fn grid_buffers_tracks_initialized_aliases_lock_free() {
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return;
+        }
+        // 1 MiB backing so offsets can place > INLINE_GRIDS (8) distinct grids.
+        static BYTES: [u8; 1024 * 1024] = [0; 1024 * 1024];
+        let fed = crate::shadow::Shadow::test_fed(&BYTES);
+        let collect = || {
+            let mut raw = Vec::new();
+            fed.for_each_grid_buffer(|res| raw.push(res.as_raw() as usize));
+            raw
+        };
+        assert!(collect().is_empty(), "no aliases before on_element");
+
+        // First two 12-byte grid aliases (offsets in first line -> below LEAD).
+        let (a1, _, _) = fed.on_element(fed.start + 4, 12).expect("alias 1");
+        assert_eq!(collect(), vec![a1.as_raw() as usize]);
+
+        // Repeated lookup of the same grid reuses the existing alias.
+        let (a1_again, _, _) = fed.on_element(fed.start + 16, 12).expect("alias 1 reuse");
+        assert_eq!(a1_again.as_raw(), a1.as_raw());
+        assert_eq!(collect(), vec![a1.as_raw() as usize]);
+
+        let (a2, _, _) = fed.on_element(fed.start + 8, 12).expect("alias 2");
+        assert_ne!(a2.as_raw(), a1.as_raw());
+        assert_eq!(collect(), vec![a1.as_raw() as usize, a2.as_raw() as usize]);
+
+        // Offsets past 2*LINE also create lines above LEAD (3rd & 4th distinct grids).
+        let (a3, _, _) = fed.on_element(fed.start + 3 * LINE + 4, 12).expect("alias 3");
+        let (a4, _, _) = fed.on_element(fed.start + 3 * LINE + 8, 12).expect("alias 4");
+        let mut expected = vec![
+            a1.as_raw() as usize,
+            a2.as_raw() as usize,
+            a3.as_raw() as usize,
+            a4.as_raw() as usize,
+        ];
+        let got = collect();
+        assert_eq!(got.len(), expected.len());
+        for raw in &expected {
+            assert!(got.contains(raw));
+        }
+
+        // Force overflow past INLINE_GRIDS (8) so `for_each_grid_buffer` locks `made`.
+        // Using element = 12 * LINE ensures `offset = k * LINE` uniquely selects `from = LEAD + k * LINE`.
+        let mut k = 1u64;
+        while expected.len() <= super::INLINE_GRIDS {
+            let (alias, _, _) = fed.on_element(fed.start + k * LINE, 12 * LINE).expect("overflow alias");
+            let raw = alias.as_raw() as usize;
+            if !expected.contains(&raw) {
+                expected.push(raw);
+            }
+            k += 1;
+            assert!(k <= 12, "failed to create > INLINE_GRIDS distinct aliases");
+        }
+        let overflow_got = collect();
+        assert_eq!(overflow_got.len(), expected.len());
+        assert!(overflow_got.len() > super::INLINE_GRIDS);
+        for raw in &expected {
+            assert!(overflow_got.contains(raw), "missing alias {raw:#x} after overflow");
+        }
     }
 }
 
