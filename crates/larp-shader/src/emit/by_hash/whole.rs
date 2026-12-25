@@ -268,4 +268,14 @@
     // tile). Wave-wide values: the lane counts of VCC (0x1308-0x1330) that choose the whole
     // tile's path, and the tile's sums over all 64 lanes (0x602c-0x60c4). Same source.
     (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+    // CS_RayPrePass_Opaque_SSR (7168dd781ca7efb9) and CS_RayPrePass_Alpha (d2b169b82f67ec5b):
+    // both read lane 0 and lane 32 of one console wave (`v_readlane_b32` at 0x2dc4/0x2e8c and
+    // 0x0fa8/0x106c) beside a count over all 64 lanes (`v_mbcnt_hi_u32_b32` at 0x2dec/0x2eb4 and
+    // 0x0fd0/0x1094). With the entry the whole console wave is tried first. Without it the
+    // first runs each host wave on its own (`lower::wave_local` takes its reads for the
+    // allocation idiom) and the second runs without the skips, its two host waves exchanging;
+    // both of those forms count as exact. Still in `IDLE_LDS_READS` and `STRIPPED_GONE` for when
+    // the wide form does not translate.
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

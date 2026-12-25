@@ -1972,6 +1972,17 @@ mod tests {
     }
 
     #[test]
+    fn ssr_prepass_hashes_resolve_to_wave_wide() {
+        for h in [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b] {
+            for (nvidia, light) in [(false, false), (false, true), (true, false), (true, true)] {
+                assert_eq!(rule_for_host(h, nvidia, light), Some(Rule::WaveWide), "{h:#018x}");
+            }
+            assert!(idle_lds_reads_of(h), "{h:#018x}");
+            assert!(stripped_gone_of(h), "{h:#018x}");
+        }
+    }
+
+    #[test]
     fn uint_image_names_water_distance_baker_slots_only() {
         assert_eq!(lowering_of(0x6daa_3425_0391_4b24).uint_image, Some((4, 0)));
         assert_eq!(lowering_of(0x2dc3_0032_8b06_cea3).uint_image, Some((4, 8)));
