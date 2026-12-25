@@ -36473,6 +36473,10 @@ impl Host {
                     }
                     any
                 });
+                // Neither of them for this frame: the back buffer as it is
+                // now, panels included, and an empty interface.
+                let at = to_present.map_or(D3D12_RESOURCE_STATE_PRESENT, |(before, _)| before);
+                crate::slfg::draw_stand_in(self, list, [width, height], p.format, &back, at, over.is_empty(), overlay_blocks_ui);
             }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
