@@ -36,6 +36,20 @@ pub fn home(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
                 }
             });
         }
+        if app.sys.preflight.power_saver_active == Some(true) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(
+                        "Warning: Windows Power Saver is active. It throttles CPU boost clocks and can increase frame-time stutter. Switch to Balanced or High Performance.",
+                    )
+                    .color(p.text),
+                );
+                if w::text_button(ui, "Open Windows Power Settings").clicked() {
+                    app.open_power_settings();
+                }
+            });
+        }
+
         if app.game.is_none() {
             ui.label(
                 RichText::new(

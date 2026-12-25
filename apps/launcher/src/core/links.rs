@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Opening web pages, folders and the player's own settings file, and asking the
-//! desktop for a folder. Only `https://` addresses, existing folders and that one file
-//! are ever handed to the system, and never through a shell.
+//! desktop for a folder. Only `https://` addresses, existing folders, that one file,
+//! and the fixed Windows Power Settings URI are handed to the system, never through a shell.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -85,6 +85,25 @@ fn start(
 pub fn open_url(url: &str, failed: Failed) -> Result<(), String> {
     check_web_url(url)?;
     start(opener(), &[url.as_ref()], url, opened, failed)
+}
+
+/// The one Windows Settings URI exposed by the launcher; never accept an arbitrary scheme.
+pub const POWER_SETTINGS_URI: &str = "ms-settings:powersleep";
+
+#[cfg(windows)]
+pub fn open_power_settings(failed: Failed) -> Result<(), String> {
+    start(
+        opener(),
+        &[OsStr::new(POWER_SETTINGS_URI)],
+        "Windows Power Settings",
+        opened,
+        failed,
+    )
+}
+
+#[cfg(not(windows))]
+pub fn open_power_settings(_failed: Failed) -> Result<(), String> {
+    Err("Windows Power Settings are only available on Windows".to_owned())
 }
 
 pub fn open_folder(dir: &Path, failed: Failed) -> Result<(), String> {
@@ -322,3 +341,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "links_power_tests.rs"]
+mod power_settings_tests;

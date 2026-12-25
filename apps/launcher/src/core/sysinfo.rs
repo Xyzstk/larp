@@ -8,6 +8,7 @@ pub struct SystemInfo {
     pub os: String,
     pub cpu: String,
     pub ram_mb: u64,
+    pub(crate) preflight: super::preflight::PreflightInfo,
 }
 
 #[cfg(windows)]
@@ -47,7 +48,13 @@ pub fn read() -> SystemInfo {
             }
         }
     };
-    SystemInfo { os, cpu, ram_mb }
+    let preflight = super::preflight::read();
+    SystemInfo {
+        os,
+        cpu,
+        ram_mb,
+        preflight,
+    }
 }
 
 #[cfg(not(windows))]
@@ -72,6 +79,7 @@ pub fn read() -> SystemInfo {
         os: format!("{os} (kernel {})", kernel.trim()),
         cpu,
         ram_mb,
+        ..SystemInfo::default()
     }
 }
 
@@ -90,6 +98,14 @@ pub fn report(sys: &SystemInfo, gpu: &GpuInfo, build_line: &str, profile: &str) 
         sys.cpu,
         sys.ram_mb
     );
+    let on_off =
+        |value: Option<bool>| value.map_or("unknown", |enabled| if enabled { "on" } else { "off" });
+    out.push_str(&format!(
+        "VBS: {}\r\nHVCI: {}\r\nPower Saver: {}\r\n",
+        on_off(sys.preflight.vbs_enabled),
+        on_off(sys.preflight.hvci_enabled),
+        on_off(sys.preflight.power_saver_active),
+    ));
     if gpu.adapters.is_empty() {
         out.push_str("Graphics: none recognised\r\n");
     }
@@ -187,3 +203,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "sysinfo_preflight_tests.rs"]
+mod preflight_report_tests;

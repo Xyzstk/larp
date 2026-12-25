@@ -1923,6 +1923,15 @@ impl App {
         };
         self.report(result, |_| String::new());
     }
+    pub fn open_power_settings(&mut self) {
+        let result = if self.dry_open {
+            self.opened.push(links::POWER_SETTINGS_URI.to_owned());
+            Ok(())
+        } else {
+            links::open_power_settings(self.open_failed())
+        };
+        self.report(result, |_| String::new());
+    }
     pub fn open_folder(&mut self, dir: &Path) {
         let _ = std::fs::create_dir_all(dir);
         let result = if self.dry_open {
