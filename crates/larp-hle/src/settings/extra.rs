@@ -610,6 +610,7 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     }
     menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
     println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
+    menu::refresh(s);
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
@@ -1404,6 +1405,34 @@ mod tests {
         assert_eq!(after_again.as_deref(), Some("borderless"));
         assert_eq!(after_off, None);
         assert!(!file_off.contains("display_mode"), "{file_off:?}");
+    }
+
+    /// An open menu shows the mode Alt+Enter switched to at once; a closed one stays closed.
+    #[test]
+    fn alt_enter_shows_an_open_menu_again() {
+        if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
+            return; // LARP_DISPLAY_MODE set where the tests run: the option is fixed
+        }
+        let dir = std::env::temp_dir().join(format!("larp-extra-alt-enter-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let mut shown = |open: bool, borderless: bool| {
+            s.menu.open = open;
+            let before = menu::SHOW_COUNT.get();
+            alt_enter_switched(&mut s, borderless);
+            menu::SHOW_COUNT.get() - before
+        };
+        let counts = [shown(false, true), shown(true, false), shown(true, true)];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(counts, [0, 1, 1]);
     }
 
     #[test]

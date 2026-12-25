@@ -167,7 +167,7 @@ struct Rebind {
 
 #[derive(Default)]
 pub(super) struct Menu {
-    open: bool,
+    pub(super) open: bool,
     /// Earliest instant a debounced `When::Reset` block change may be handed
     /// over while F10 remains open (`None` when idle or flushed on menu close).
     pub(super) reset_hold_until: Option<Instant>,
@@ -1667,9 +1667,25 @@ fn show_rows(mut rows: Vec<Row>, s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often the menu was shown, for the tests.
+    pub(super) static SHOW_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Shows an open menu again after something else than its own input changed
+/// what is in it: it is painted only when told to.
+pub(super) fn refresh(s: &mut State) {
+    if s.menu.open {
+        show(s);
+    }
+}
+
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &mut State) {
+    #[cfg(test)]
+    SHOW_COUNT.set(SHOW_COUNT.get() + 1);
     s.menu.playtime = crate::playtime::minutes(Instant::now());
     if s.menu.review.is_some() {
         super::recommend::show(s);
