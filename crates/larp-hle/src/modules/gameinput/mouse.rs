@@ -2012,6 +2012,15 @@ fn load_config() -> Arc<Bindings> {
     })
 }
 
+/// The wheel's second signal goes by the names of action 74, in the order of
+/// the catalog: a line for the action itself is before the pad binding's.
+fn extra_action_aliases(name: &str) -> &'static [&'static str] {
+    match name {
+        "action_hash_c294bf44" => &["input_open_wheel_menu", "action_74", "weapon_wheel", "lb"],
+        _ => &[],
+    }
+}
+
 fn build_action_bindings(custom: &HashMap<String, String>) -> Result<Vec<super::actions::Binding>, String> {
     let mut entries = HashMap::new();
     for &(name, _, default, _, aliases) in super::actions::CATALOG {
@@ -2019,7 +2028,12 @@ fn build_action_bindings(custom: &HashMap<String, String>) -> Result<Vec<super::
         entries.insert(name.to_owned(), value.map_or(default, String::as_str).to_owned());
     }
     for &(name, default) in super::actions::EXTRA_CATALOG {
-        entries.insert(name.to_owned(), custom.get(name).map_or(default, String::as_str).to_owned());
+        let value = custom.get(name).or_else(|| {
+            extra_action_aliases(name)
+                .iter()
+                .find_map(|alias| custom.get(*alias))
+        });
+        entries.insert(name.to_owned(), value.map_or(default, String::as_str).to_owned());
     }
     for (name, value) in custom {
         if (name.starts_with("input_") || name.starts_with("action_hash_")) && !entries.contains_key(name) {
@@ -2043,12 +2057,103 @@ fn direct_action_alias_overrides_the_default_without_changing_gamepad_bindings()
 fn additional_actions_accept_user_overrides_and_numeric_aliases() {
     let custom = HashMap::from([
         ("action_535".to_owned(), "E".to_owned()),
+        ("weapon_wheel".to_owned(), "J".to_owned()),
         ("action_hash_c294bf44".to_owned(), "G".to_owned()),
     ]);
     let bindings = build_action_bindings(&custom).unwrap();
-    for (name, vk) in [("input_interact_lockon_pos_alternate", b'E'), ("action_hash_c294bf44", b'G')] {
+    for (name, vk) in [
+        ("input_interact_lockon_pos_alternate", b'E'),
+        ("input_open_wheel_menu", b'J'),
+        ("action_hash_c294bf44", b'G'),
+    ] {
         let binding = bindings.iter().find(|binding| binding.name == name).unwrap();
         assert_eq!(binding.sources, vec![(1.0, super::actions::Source::Key(vk))]);
+    }
+}
+
+#[test]
+fn weapon_wheel_rebinding_updates_both_open_signals_but_not_quick_equip() {
+    let custom = HashMap::from([("weapon_wheel".to_owned(), "J".to_owned())]);
+    let bindings = build_action_bindings(&custom).unwrap();
+    for name in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+        let wheel = bindings.iter().find(|binding| binding.name == name).unwrap();
+        assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'J'))]);
+    }
+    let quick_equip = bindings
+        .iter()
+        .find(|binding| binding.name == "input_quick_equip_item")
+        .unwrap();
+    assert_eq!(quick_equip.sources, vec![(1.0, super::actions::Source::Key(0x09))]);
+
+    // The numeric action_74 alias must update the native hash signal too;
+    // otherwise the old default key would continue to open the wheel.
+    let numeric = HashMap::from([("action_74".to_owned(), "M".to_owned())]);
+    let numeric_bindings = build_action_bindings(&numeric).unwrap();
+    for name in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+        let wheel = numeric_bindings.iter().find(|binding| binding.name == name).unwrap();
+        assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'M'))]);
+    }
+
+    let legacy = HashMap::from([("lb".to_owned(), "K".to_owned())]);
+    let legacy_bindings = build_action_bindings(&legacy).unwrap();
+    for name in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+        let wheel = legacy_bindings.iter().find(|binding| binding.name == name).unwrap();
+        assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'K'))]);
+    }
+}
+
+#[test]
+fn the_settings_row_of_the_weapon_wheel_moves_both_open_signals() {
+    let mut entries = HashMap::from([("weapon_wheel".to_owned(), "K".to_owned())]);
+    let mut text = "weapon_wheel = K\n".to_owned();
+    edit_action_values(&mut entries, &mut text, &[(74, "J".to_owned())]);
+    let bindings = build_action_bindings(&entries).unwrap();
+    for name in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+        let wheel = bindings.iter().find(|binding| binding.name == name).unwrap();
+        assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'J'))], "{name}");
+    }
+    // The second key of the row reaches both too.
+    edit_action_values(&mut entries, &mut text, &[(74, "J, M".to_owned())]);
+    let bindings = build_action_bindings(&entries).unwrap();
+    for name in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+        let wheel = bindings.iter().find(|binding| binding.name == name).unwrap();
+        let keys = [b'J', b'M'].map(|vk| (1.0, super::actions::Source::Key(vk)));
+        assert_eq!(wheel.sources, keys, "{name}");
+    }
+}
+
+/// `controls.example.ini` has a line for `weapon_wheel`, so many files do: a line
+/// for the action itself, which counted before that one did, still counts.
+#[test]
+fn a_line_for_the_wheel_action_is_before_the_pad_bindings() {
+    for name in ["action_74", "input_open_wheel_menu"] {
+        let custom = parse_ini_text(&format!("weapon_wheel = TAB\n{name} = J\n"));
+        let bindings = build_action_bindings(&custom).unwrap();
+        for signal in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+            let wheel = bindings.iter().find(|binding| binding.name == signal).unwrap();
+            assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'J'))], "{name}: {signal}");
+        }
+    }
+}
+
+/// The row of the direct mode moves the direct mode's key; the wheel of the
+/// pad modes stays where the player has it.
+#[test]
+fn the_settings_row_of_the_weapon_wheel_leaves_the_pad_binding() {
+    for pad_name in ["weapon_wheel", "lb"] {
+        let mut text = format!("{pad_name} = K\naction_74 = G\n");
+        let mut entries = parse_ini_text(&text);
+        edit_action_values(&mut entries, &mut text, &[(74, "J".to_owned())]);
+        for entries in [&entries, &parse_ini_text(&text)] {
+            let pad = build_bindings(entries);
+            assert!(pad.buttons.contains(&(b'K', LEFT_SHOULDER)), "{pad_name}: {text}");
+            assert!(!entries.contains_key("action_74"), "{text}");
+            let direct = build_action_bindings(entries).unwrap();
+            for signal in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+                let wheel = direct.iter().find(|binding| binding.name == signal).unwrap();
+                assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'J'))], "{signal}");
+            }
+        }
     }
 }
 
@@ -2486,9 +2591,14 @@ pub(crate) fn set_action_values(values: &[(usize, String)]) -> Result<PathBuf, S
 fn edit_action_values(entries: &mut HashMap<String, String>, text: &mut String, values: &[(usize, String)]) {
     for (index, value) in values {
         let (key, aliases) = if *index == super::actions::VEHICLE_MENU_INDEX { ("input_veh_open_vehicle_menu", &[][..]) } else { let (key, _, _, _, aliases) = super::actions::CATALOG[*index]; (key, aliases) };
-        for alias in aliases { entries.remove(*alias); }
+        // A name of a pad binding stays: the other modes read that line, and here
+        // the action's own name is before it.
+        let aliases: Vec<&str> = aliases.iter().copied()
+            .filter(|alias| !CONTROLS.iter().any(|m| m.key == *alias || m.aliases.contains(alias)))
+            .collect();
+        for alias in &aliases { entries.remove(*alias); }
         entries.insert(key.to_owned(), value.clone());
-        *text = upsert_ini_key(text, key, aliases, value);
+        *text = upsert_ini_key(text, key, &aliases, value);
     }
 }
 

@@ -80,7 +80,7 @@ pub(crate) const CATALOG: &[(&str, &str, &str, &str, &[&str])] = &[
     ("input_duck", "[071] Duck", "Ctrl", "Action 71. PC convention; not individually gameplay-verified.", &["action_71"]),
     ("input_toggle_holster", "[072] Toggle Holster", "Tab", "Action 72. PC convention; not individually gameplay-verified.", &["action_72"]),
     ("action_73", "[073] Unidentified action", "Tab", "Action 73. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3008; independently editable.", &[]),
-    ("input_open_wheel_menu", "[074] Open Wheel Menu", "Tab", "Action 74. PC convention; not individually gameplay-verified.", &["action_74"]),
+    ("input_open_wheel_menu", "[074] Open Wheel Menu", "Tab", "Action 74. PC convention; not individually gameplay-verified.", &["action_74", "weapon_wheel", "lb"]),
     ("action_75", "[075] Unidentified action", "Tab", "Action 75. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3008; independently editable.", &[]),
     ("action_76", "[076] Unidentified action", "F", "Action 76. Meaning unverified. Suggested PC binding inferred from native input source(s) 0x3004; independently editable.", &[]),
     ("input_pickup", "[077] Pickup", "E", "Action 77. PC convention; not individually gameplay-verified.", &["action_77"]),
@@ -1066,17 +1066,21 @@ impl SprintGesture {
     }
 }
 
+fn source_value(source: Source, keys: &[KeyState], buttons: u32, dx: f32, dy: f32, wheel: i32) -> f32 {
+    match source {
+        Source::Key(vk) => if mouse::bound_vk_held(keys, buttons, vk) { 1.0 } else { 0.0 },
+        Source::MouseX => dx,
+        Source::MouseY => dy,
+        Source::WheelUp => if wheel > 0 { 1.0 } else { 0.0 },
+        Source::WheelDown => if wheel < 0 { 1.0 } else { 0.0 },
+    }
+}
+
 fn evaluate(binding: &Binding, keys: &[KeyState], buttons: u32, dx: f32, dy: f32, wheel: i32) -> f32 {
     let mut positive = 0.0f32;
     let mut negative = 0.0f32;
     for &(sign, source) in &binding.sources {
-        let value = match source {
-            Source::Key(vk) => if mouse::bound_vk_held(keys, buttons, vk) { 1.0 } else { 0.0 },
-            Source::MouseX => dx,
-            Source::MouseY => dy,
-            Source::WheelUp => if wheel > 0 { 1.0 } else { 0.0 },
-            Source::WheelDown => if wheel < 0 { 1.0 } else { 0.0 },
-        } * sign;
+        let value = source_value(source, keys, buttons, dx, dy, wheel) * sign;
         positive = positive.max(value);
         negative = negative.min(value);
     }
@@ -2175,8 +2179,102 @@ fn flight_action_uses_pad(seat: crate::vehicle::Seat, hash: u32, hashes: &[u32])
 }
 
 fn native_wheel(bindings: &[Binding], hashes: &[u32], keys: &[KeyState], buttons: u32) -> bool {
-    [74, 560].into_iter().any(|index| binding_value(bindings, hashes, index, keys, buttons) > 0.0)
+    // Quick Equip Item (560) remains a separate tap action; it must not open the wheel.
+    binding_value(bindings, hashes, 74, keys, buttons) > 0.0
         || named_value(bindings, "action_hash_c294bf44", keys, buttons) > 0.0
+}
+
+fn native_pad_action(hash: u32, hashes: &[u32]) -> bool {
+    [25, 74].into_iter().any(|index| Some(hash) == hashes.get(index).copied())
+}
+
+/// Whether the title gets the action through the pad's buttons and not under its own hash.
+fn action_is_handled_natively(binding: &Binding, hash: u32, hashes: &[u32]) -> bool {
+    binding.name == "action_hash_c294bf44" || native_pad_action(hash, hashes)
+}
+
+/// Return the physical virtual keys represented by a logical modifier binding.
+fn physical_key_variants(vk: u8) -> ([u8; 2], usize) {
+    match vk {
+        0x10 => ([0xA0, 0xA1], 2), // VK_SHIFT -> left/right Shift
+        0x11 => ([0xA2, 0xA3], 2), // VK_CONTROL -> left/right Control
+        0x12 => ([0xA4, 0xA5], 2), // VK_MENU -> left/right Alt
+        _ => ([vk, 0], 1),
+    }
+}
+
+fn wheel_consumes_physical_key(
+    physical_vk: u8,
+    wheel_action: Option<&Binding>,
+    wheel_alias: Option<&Binding>,
+    wheel_keys: &[KeyState],
+    wheel_buttons: u32,
+) -> bool {
+    if !mouse::bound_vk_held(wheel_keys, wheel_buttons, physical_vk) {
+        return false;
+    }
+
+    [wheel_action, wheel_alias].into_iter().flatten().any(|binding| {
+        binding.sources.iter().any(|&(sign, source)| {
+            sign > 0.0
+                && matches!(source, Source::Key(wheel_vk) if {
+                    let (variants, count) = physical_key_variants(wheel_vk);
+                    variants[..count].contains(&physical_vk)
+                })
+        })
+    })
+}
+
+/// Evaluate Quick Equip while the native wheel is open, removing only the physical
+/// key/button contributions that are actively bound to the wheel. Non-key sources
+/// and an unconsumed side of a generic modifier remain available to the title.
+fn evaluate_quick_equip_while_wheel_open(
+    binding: &Binding,
+    bindings: &[Binding],
+    hashes: &[u32],
+    action_keys: &[KeyState],
+    action_buttons: u32,
+    dx: f32,
+    dy: f32,
+    wheel: i32,
+    wheel_keys: &[KeyState],
+    wheel_buttons: u32,
+) -> f32 {
+    let wheel_action = target_binding(bindings, hashes, 74)
+        .filter(|binding| evaluate(binding, wheel_keys, wheel_buttons, 0.0, 0.0, 0) > 0.0);
+    let wheel_alias = bindings.iter()
+        .find(|binding| binding.name == "action_hash_c294bf44")
+        .filter(|binding| evaluate(binding, wheel_keys, wheel_buttons, 0.0, 0.0, 0) > 0.0);
+    let mut positive = 0.0f32;
+    let mut negative = 0.0f32;
+
+    for &(sign, source) in &binding.sources {
+        let evaluated_source = match source {
+            Source::Key(vk) => {
+                let (variants, count) = physical_key_variants(vk);
+                if variants[..count].iter().any(|&physical_vk| {
+                    mouse::bound_vk_held(action_keys, action_buttons, physical_vk)
+                        && !wheel_consumes_physical_key(
+                            physical_vk,
+                            wheel_action,
+                            wheel_alias,
+                            wheel_keys,
+                            wheel_buttons,
+                        )
+                }) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            _ => source_value(source, action_keys, action_buttons, dx, dy, wheel),
+        };
+        let value = evaluated_source * sign;
+        positive = positive.max(value);
+        negative = negative.min(value);
+    }
+
+    (positive + negative).clamp(-1.0, 1.0)
 }
 
 pub(super) fn wheel_opening(keys: &[KeyState], buttons: u32, enabled: bool) -> bool {
@@ -2495,8 +2593,8 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     let on_map = scene != Scene::Photo && crate::mapmouse::is_map_active();
     let map_events = on_map && crate::mapmouse::native_events_available();
     let world_mouse = mouse::mouse_captured() && !on_map && crate::mousehook::camera_live();
-    let wheel_active = crate::mousehook::is_radial_wheel_active()
-        || (mouse::mouse_captured() && native_wheel(&bindings, hashes, action_keys, buttons));
+    let wheel_held = native_wheel(&bindings, hashes, action_keys, buttons);
+    let wheel_active = crate::mousehook::is_radial_wheel_active() || (mouse::mouse_captured() && wheel_held);
     larp_game::prompts::wheel_heal_prompt(enabled && heal_prompt_context(scene, contexts, wheel_active, on_map));
     thread_local! {
         static PHOTO_DIALOG: std::cell::RefCell<PhotoDialogGate> = std::cell::RefCell::new(PhotoDialogGate::default());
@@ -2546,7 +2644,6 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             if scene == Scene::Fishing && hashes.get(658..=660).is_some_and(|axes| axes.contains(&hash)) { continue; }
             // Shooting is exclusively supplied by the existing right-trigger path.
             if Some(hash) == hashes.get(51).copied() { continue; }
-            if binding.name == "action_hash_c294bf44" { continue; }
             if seat != crate::vehicle::Seat::None && binding.name == "input_veh_open_vehicle_menu" { continue; }
             if !allow_dialog_cancel && Some(hash) == hashes.get(671).copied() { continue; }
             if !allow_dialog_confirm && Some(hash) == hashes.get(670).copied() { continue; }
@@ -2563,7 +2660,7 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
                 && phone_action_suppressed(index, phone, incoming_call, phone_wait_release)) { continue; }
             if scene == Scene::VehicleAudio && [393, 443, 444, 450, 799, 800, 825, 826, 828, 829]
                 .into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
-            if [25, 74, 560].into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
+            if action_is_handled_natively(binding, hash, hashes) { continue; }
             if wheel_active && [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 36, 37].into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
             if flight_action_uses_pad(seat, hash, hashes) { continue; }
             if map_events && (Some(hash) == hashes.get(517).copied() || Some(hash) == hashes.get(519).copied()) { continue; }
@@ -2572,7 +2669,17 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             let action_buttons = gym_action_buttons(hash, hashes, if counter_mouse { buttons & !mouse::MB_LEFT } else { buttons }, gym_enabled);
             let binding_keys = if scene == Scene::GrappleCounter { counter_filtered.as_slice() } else { game_keys };
             let action_wheel = if scene == Scene::Fishing { 0 } else { wheel };
-            let mut value = evaluate(binding, binding_keys, action_buttons, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dx }, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dy }, action_wheel);
+            let action_dx = if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dx };
+            let action_dy = if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dy };
+            let mut value = if wheel_held && Some(hash) == hashes.get(560).copied() {
+                evaluate_quick_equip_while_wheel_open(
+                    binding, &bindings, hashes,
+                    binding_keys, action_buttons, action_dx, action_dy, action_wheel,
+                    action_keys, buttons,
+                )
+            } else {
+                evaluate(binding, binding_keys, action_buttons, action_dx, action_dy, action_wheel)
+            };
             if phone && [393, 443, 444, 450].into_iter().any(|index| Some(hash) == hashes.get(index).copied())
                 && (mouse::bound_vk_held(game_keys, 0, 0x26) || mouse::bound_vk_held(game_keys, 0, 0x28)) { value = 0.0; }
             if !counter_mouse && [309, 310].into_iter().any(|index| Some(hash) == hashes.get(index).copied())
@@ -3169,7 +3276,7 @@ mod tests {
     }
 
     #[test]
-    fn wheel_opening_uses_either_configured_action_without_requiring_aim() {
+    fn wheel_opening_uses_open_action_and_named_alias_but_not_quick_equip() {
         let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
         let bindings = vec![
             Binding { name: "action_52".into(), sources: parse_sources("Mouse2").unwrap() },
@@ -3179,8 +3286,231 @@ mod tests {
         assert!(native_wheel(&bindings, &hashes, &[tab], 2));
         assert!(native_wheel(&bindings, &hashes, &[tab], 0));
         assert!(!native_wheel(&bindings, &hashes, &[], 2));
+        let quick_equip = vec![Binding {
+            name: "action_560".into(),
+            sources: parse_sources("Tab").unwrap(),
+        }];
+        assert!(!native_wheel(&quick_equip, &hashes, &[tab], 0));
         let extra = vec![Binding { name: "action_hash_c294bf44".into(), sources: parse_sources("Tab").unwrap() }];
         assert!(native_wheel(&extra, &hashes, &[tab], 0));
+    }
+
+    /// The actions `keys` hand to the title under their own hashes.
+    fn handed_off(bindings: &[Binding], hashes: &[u32], keys: &[KeyState]) -> Vec<u32> {
+        let wheel_held = native_wheel(bindings, hashes, keys, 0);
+        bindings.iter().filter_map(|binding| {
+            let hash = resolved_hash(&binding.name, hashes)?;
+            if action_is_handled_natively(binding, hash, hashes) {
+                return None;
+            }
+            let value = if wheel_held && Some(hash) == hashes.get(560).copied() {
+                evaluate_quick_equip_while_wheel_open(
+                    binding, bindings, hashes, keys, 0, 0.0, 0.0, 0, keys, 0,
+                )
+            } else {
+                evaluate(binding, keys, 0, 0.0, 0.0, 0)
+            };
+            (value != 0.0).then_some(hash)
+        }).collect()
+    }
+
+    fn quick_equip_value(
+        bindings: &[Binding],
+        hashes: &[u32],
+        action_keys: &[KeyState],
+        action_buttons: u32,
+        dx: f32,
+        dy: f32,
+        wheel: i32,
+        wheel_keys: &[KeyState],
+        wheel_buttons: u32,
+    ) -> f32 {
+        let binding = bindings.iter().find(|binding| binding.name == "action_560").unwrap();
+        evaluate_quick_equip_while_wheel_open(
+            binding, bindings, hashes, action_keys, action_buttons, dx, dy, wheel,
+            wheel_keys, wheel_buttons,
+        )
+    }
+
+    /// On one key the title reads tap and hold from the shoulder button alone; it must not see
+    /// Quick Equip pressed beside it for as long as the wheel is held open.
+    #[test]
+    fn quick_equip_on_the_wheels_own_key_stays_with_the_shoulder_button() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let bindings = vec![
+            Binding { name: "action_74".into(), sources: parse_sources("Tab").unwrap() },
+            Binding { name: "action_hash_c294bf44".into(), sources: parse_sources("Tab").unwrap() },
+            Binding { name: "action_560".into(), sources: parse_sources("Tab, X").unwrap() },
+        ];
+        let tab = [KeyState { virtual_key: 0x09, ..KeyState::default() }];
+        let x = [KeyState { virtual_key: b'X', ..KeyState::default() }];
+        assert!(native_wheel(&bindings, &hashes, &tab, 0));
+        assert!(handed_off(&bindings, &hashes, &tab).is_empty());
+        // The independent second key still triggers Quick Equip while the wheel key is held.
+        let tab_and_x = [tab[0], x[0]];
+        assert_eq!(handed_off(&bindings, &hashes, &tab_and_x), [hashes[560]]);
+        // Its second key is not the wheel's: there it is an action of its own.
+        assert!(!native_wheel(&bindings, &hashes, &x, 0));
+        assert_eq!(handed_off(&bindings, &hashes, &x), [hashes[560]]);
+    }
+
+    #[test]
+    fn quick_equip_is_handed_to_the_title_when_the_wheel_is_rebound() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let bindings = vec![
+            Binding { name: "action_74".into(), sources: parse_sources("J").unwrap() },
+            Binding { name: "action_hash_c294bf44".into(), sources: parse_sources("J").unwrap() },
+            Binding { name: "action_560".into(), sources: parse_sources("Tab").unwrap() },
+        ];
+        let tab = [KeyState { virtual_key: 0x09, ..KeyState::default() }];
+        let j = [KeyState { virtual_key: b'J', ..KeyState::default() }];
+
+        assert_eq!(handed_off(&bindings, &hashes, &tab), [hashes[560]]);
+        assert!(!native_wheel(&bindings, &hashes, &tab, 0));
+        assert!(native_wheel(&bindings, &hashes, &j, 0));
+        // A separate Quick Equip key remains usable while the wheel key is held.
+        let both = [tab[0], j[0]];
+        assert_eq!(handed_off(&bindings, &hashes, &both), [hashes[560]]);
+        let wheel_shoulder = |keys: &[KeyState]| {
+            if native_wheel(&bindings, &hashes, keys, 0) { super::super::LEFT_SHOULDER } else { 0 }
+        };
+        assert_eq!(wheel_shoulder(&tab) & super::super::LEFT_SHOULDER, 0);
+    }
+
+    #[test]
+    fn quick_equip_mouse_axis_remains_independent_while_wheel_key_is_held() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let bindings = vec![
+            Binding { name: "action_74".into(), sources: parse_sources("Tab").unwrap() },
+            Binding { name: "action_560".into(), sources: parse_sources("MouseX").unwrap() },
+        ];
+        let tab = [KeyState { virtual_key: 0x09, ..KeyState::default() }];
+
+        assert!(native_wheel(&bindings, &hashes, &tab, 0));
+        assert_eq!(quick_equip_value(&bindings, &hashes, &tab, 0, -0.5, 0.0, 0, &tab, 0), -0.5);
+    }
+
+    #[test]
+    fn quick_equip_filters_wheel_key_but_preserves_signed_axis_source() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let bindings = vec![
+            Binding { name: "action_74".into(), sources: parse_sources("Tab").unwrap() },
+            Binding { name: "action_560".into(), sources: parse_sources("Tab, MouseX").unwrap() },
+        ];
+        let tab = [KeyState { virtual_key: 0x09, ..KeyState::default() }];
+
+        assert!(native_wheel(&bindings, &hashes, &tab, 0));
+        assert_eq!(quick_equip_value(&bindings, &hashes, &tab, 0, -0.5, 0.0, 0, &tab, 0), -0.5);
+        assert_eq!(quick_equip_value(&bindings, &hashes, &tab, 0, 0.5, 0.0, 0, &tab, 0), 0.5);
+    }
+
+    #[test]
+    fn quick_equip_uses_named_wheel_alias_sources_too() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let bindings = vec![
+            Binding { name: "action_74".into(), sources: parse_sources("J").unwrap() },
+            Binding { name: "action_hash_c294bf44".into(), sources: parse_sources("Tab").unwrap() },
+            Binding { name: "action_560".into(), sources: parse_sources("Tab, X").unwrap() },
+        ];
+        let tab = KeyState { virtual_key: 0x09, ..KeyState::default() };
+        let x = KeyState { virtual_key: b'X', ..KeyState::default() };
+
+        assert!(native_wheel(&bindings, &hashes, &[tab], 0));
+        assert_eq!(quick_equip_value(&bindings, &hashes, &[tab], 0, 0.0, 0.0, 0, &[tab], 0), 0.0);
+        assert_eq!(quick_equip_value(&bindings, &hashes, &[tab, x], 0, 0.0, 0.0, 0, &[tab, x], 0), 1.0);
+    }
+
+    #[test]
+    fn quick_equip_modifier_aliases_consume_only_the_shared_physical_side() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let left = KeyState { virtual_key: 0xA0, ..KeyState::default() };
+        let right = KeyState { virtual_key: 0xA1, ..KeyState::default() };
+
+        let wheel_left_quick_generic = vec![
+            Binding { name: "action_74".into(), sources: vec![(1.0, Source::Key(0xA0))] },
+            Binding { name: "action_560".into(), sources: vec![(1.0, Source::Key(0x10))] },
+        ];
+        assert_eq!(quick_equip_value(&wheel_left_quick_generic, &hashes, &[left], 0, 0.0, 0.0, 0, &[left], 0), 0.0);
+        // LShift opens the wheel, but RShift remains an independent physical source.
+        assert_eq!(quick_equip_value(&wheel_left_quick_generic, &hashes, &[left, right], 0, 0.0, 0.0, 0, &[left, right], 0), 1.0);
+
+        let wheel_generic_quick_left = vec![
+            Binding { name: "action_74".into(), sources: vec![(1.0, Source::Key(0x10))] },
+            Binding { name: "action_560".into(), sources: vec![(1.0, Source::Key(0xA0))] },
+        ];
+        assert_eq!(quick_equip_value(&wheel_generic_quick_left, &hashes, &[left], 0, 0.0, 0.0, 0, &[left], 0), 0.0);
+
+        for (wheel_vk, quick_vk, physical_vk) in [(0x11, 0xA3, 0xA3), (0x12, 0xA4, 0xA4)] {
+            let bindings = vec![
+                Binding { name: "action_74".into(), sources: vec![(1.0, Source::Key(wheel_vk))] },
+                Binding { name: "action_560".into(), sources: vec![(1.0, Source::Key(quick_vk))] },
+            ];
+            let key = KeyState { virtual_key: physical_vk, ..KeyState::default() };
+            assert_eq!(quick_equip_value(&bindings, &hashes, &[key], 0, 0.0, 0.0, 0, &[key], 0), 0.0);
+        }
+    }
+
+    #[test]
+    fn quick_equip_consumes_only_the_same_mouse_button_as_the_wheel() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let same_button = vec![
+            Binding { name: "action_74".into(), sources: vec![(1.0, Source::Key(0x01))] },
+            Binding { name: "action_560".into(), sources: vec![(1.0, Source::Key(0x01))] },
+        ];
+        assert_eq!(quick_equip_value(&same_button, &hashes, &[], mouse::MB_LEFT, 0.0, 0.0, 0, &[], mouse::MB_LEFT), 0.0);
+
+        let different_button = vec![
+            Binding { name: "action_74".into(), sources: vec![(1.0, Source::Key(0x01))] },
+            Binding { name: "action_560".into(), sources: vec![(1.0, Source::Key(0x02))] },
+        ];
+        assert_eq!(quick_equip_value(&different_button, &hashes, &[], mouse::MB_RIGHT, 0.0, 0.0, 0, &[], mouse::MB_LEFT), 1.0);
+    }
+
+    #[test]
+    fn quick_equip_uses_raw_wheel_keys_and_contextual_action_keys() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let bindings = vec![
+            Binding { name: "action_74".into(), sources: vec![(1.0, Source::Key(0x10))] },
+            Binding { name: "action_560".into(), sources: vec![(1.0, Source::Key(0x10))] },
+        ];
+        let left = KeyState { virtual_key: 0xA0, ..KeyState::default() };
+        let right = KeyState { virtual_key: 0xA1, ..KeyState::default() };
+
+        assert!(native_wheel(&bindings, &hashes, &[left], 0));
+        // The context-filtered Quick Equip state contains RShift only; the raw wheel state
+        // contains LShift only, so the independent RShift contribution must survive.
+        assert_eq!(quick_equip_value(&bindings, &hashes, &[right], 0, 0.0, 0.0, 0, &[left], 0), 1.0);
+    }
+
+    #[test]
+    fn inactive_wheel_alias_does_not_consume_an_independent_quick_equip_key() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let bindings = vec![
+            Binding { name: "action_74".into(), sources: parse_sources("J").unwrap() },
+            Binding { name: "action_hash_c294bf44".into(), sources: parse_sources("Tab, -X").unwrap() },
+            Binding { name: "action_560".into(), sources: parse_sources("Tab").unwrap() },
+        ];
+        let j = KeyState { virtual_key: b'J', ..KeyState::default() };
+        let tab = KeyState { virtual_key: 0x09, ..KeyState::default() };
+        let x = KeyState { virtual_key: b'X', ..KeyState::default() };
+        let keys = [j, tab, x];
+
+        // J opens the wheel; Tab's named alias is cancelled by X and is not an active wheel source.
+        assert!(native_wheel(&bindings, &hashes, &keys, 0));
+        assert_eq!(quick_equip_value(&bindings, &hashes, &keys, 0, 0.0, 0.0, 0, &keys, 0), 1.0);
+    }
+
+    #[test]
+    fn quick_equip_scroll_remains_independent_while_wheel_key_is_held() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let bindings = vec![
+            Binding { name: "action_74".into(), sources: parse_sources("Tab").unwrap() },
+            Binding { name: "action_560".into(), sources: vec![(1.0, Source::WheelUp)] },
+        ];
+        let tab = [KeyState { virtual_key: 0x09, ..KeyState::default() }];
+
+        assert!(native_wheel(&bindings, &hashes, &tab, 0));
+        assert_eq!(quick_equip_value(&bindings, &hashes, &tab, 0, 0.0, 0.0, 120, &tab, 0), 1.0);
     }
 
     #[test]
