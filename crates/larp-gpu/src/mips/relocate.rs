@@ -184,6 +184,15 @@ fn collect_heap_accounting(mips: &Mips, target_heaps: &[u64]) -> HashMap<u64, He
             acc.pinned = true;
             continue;
         }
+        // A shown texture must fit in one copy batch before the heap can
+        // ever be emptied by relocation. Moving just its smaller neighbours
+        // would spend copy work and discard cache without releasing the heap.
+        // This is a fresh live observation, not a blacklist: a texture that
+        // leaves on its own can be counted as retiring on the next look.
+        if p.bytes() > MAX_COPY_BYTES {
+            acc.pinned = true;
+            continue;
+        }
         let handle = handle_of(idx as u32, slot.generation);
         let ptr = Arc::as_ptr(hosted) as usize;
         let job = acc.live.entry(ptr).or_insert_with(|| {
@@ -726,6 +735,68 @@ mod tests {
         let picked =
             select_block(&blocks, &acc, &HashMap::new(), 0).expect("heap 2 should be picked");
         assert_eq!(picked.heap, 2);
+    }
+
+    #[test]
+    fn a_shown_texture_too_large_to_move_pins_its_heap_until_it_leaves() {
+        use super::super::{Kind, Range, Record, Slot};
+
+        let key = [3, 0, 0, 0, 256, 0, 256, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let shape = crate::texevents::handle_shape(&key, 0).expect("plain 256x256 layout");
+        let mut mips = Mips::default();
+        // Both heaps fit the 40% occupancy test on 64 MiB blocks.
+        // Heap 1 would win by live bytes (24 < 25 MiB), but its 20 MiB
+        // texture can never be moved by a 16 MiB batch.
+        for (i, (heap, bytes)) in [(1, 4 * MIB), (1, 20 * MIB), (2, MAX_COPY_BYTES), (2, 9 * MIB)].into_iter().enumerate() {
+            let hosted = Hosted::test_placed_mip(heap, bytes, 0);
+            mips.slots.push(Slot {
+                generation: 1,
+                record: Some(Record {
+                    range: Range {
+                        kind: Kind::Whole, texinfo: i + 1, class: 0, desc: key,
+                        first: 0, size: bytes, cpu_read: false, shifted: false, content: None,
+                    },
+                    key,
+                    shown: Some((0, shape.clone(), hosted)),
+                    shown_name: None,
+                    shown_whole: true,
+                    shown_hashes: None,
+                    target: 0,
+                    changes: Default::default(),
+                    next_change: 0,
+                    short: false,
+                    again_failed: 0,
+                    cpu_slices: Default::default(),
+                    cpu_image: None,
+                    loaded: None,
+                }),
+            });
+        }
+        let mut blocks = [
+            LiveBlock { pool: 0, heap: 1, taken: 24 * MIB, retiring: 0 },
+            LiveBlock { pool: 0, heap: 2, taken: 25 * MIB, retiring: 0 },
+        ];
+        let failed = HashMap::new();
+        let accounting = collect_heap_accounting(&mips, &[1, 2]);
+        assert!(accounting[&1].pinned, "the current shown oversized job prevents emptying");
+        assert_eq!(accounting[&1].live_bytes, 4 * MIB);
+        assert_eq!(accounting[&1].live.len(), 1, "do not construct a job for the oversized texture");
+        assert!(!accounting[&2].pinned);
+        assert_eq!(accounting[&2].live_bytes, 25 * MIB);
+        assert_eq!(accounting[&2].live.len(), 2, "the exact batch limit is movable");
+        assert!(select_block(&blocks[..1], &accounting, &failed, 0).is_none());
+        assert_eq!(select_block(&blocks, &accounting, &failed, 0).expect("all-small heap").heap, 2);
+
+        // The large texture leaves naturally. The allocator can still hold
+        // its bytes for a submission; those retiring bytes are not live jobs.
+        drop(mips.slots[1].record.take());
+        blocks[0].retiring = 20 * MIB;
+        let mut accounting = collect_heap_accounting(&mips, &[1, 2]);
+        assert!(!accounting[&1].pinned, "recheck from current inventory");
+        assert_eq!(select_block(&blocks, &accounting, &failed, 0).expect("retiring heap").heap, 1);
+        let batch = take_batch(accounting.get_mut(&1).expect("heap 1"));
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].bytes, 4 * MIB);
     }
 
     #[test]
