@@ -1459,6 +1459,22 @@ fn keep_span(list: &HostList, span: &Option<Arc<Span>>) {
     }
 }
 
+/// Keeps a structure's own backing through a recording, not only the buffer it lies in.
+fn keep_storage(
+    list: &HostList,
+    resource: &ID3D12Resource,
+    lease: &Option<Arc<Lease>>,
+    span: &Option<Arc<Span>>,
+) {
+    list.keep(resource);
+    keep_span(list, span);
+    if let Some(lease) = lease
+        && list.first(Arc::as_ptr(lease) as usize)
+    {
+        list.hold(Box::new(lease.clone()));
+    }
+}
+
 /// The record at `at` ends, as the title gives the memory there back (counted: a structure
 /// was there, or none was).
 fn end_at(at: u64) {
@@ -1557,8 +1573,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         if narrow {
             note_top_bound(list, &s.resource, &ready.copies.pool, &ready.counts);
         }
-        list.keep(&s.resource);
-        keep_span(list, &s.span);
+        keep_storage(list, &s.resource, &s.lease, &s.span);
         if let Some(holds) = &s.holds {
             keep_holds(list, holds);
         }
@@ -1600,6 +1615,7 @@ const SLAB_OWN: u64 = SLAB / 2;
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
 struct Slab {
     resource: ID3D12Resource,
+    sparse: Option<Arc<Sparse>>,
     gpu: u64,
     len: u64,
     free: Runs,
@@ -1644,45 +1660,121 @@ struct Lease {
     len: u64,
     /// The range's card address.
     gpu: u64,
+    /// A sparse range's tile users live as long as every holder of the lease.
+    _span: Option<Span>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Lease {}
 
-impl Lease {
-    /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
-    /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
-    fn take(size: u64) -> Option<(Lease, ID3D12Resource)> {
-        let len = size.max(1).next_multiple_of(256);
-        let mut s = slabs();
-        let found = if len > SLAB_OWN {
-            None
-        } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+/// A logical range and its resource, not exposed to a recording before its backing is acquired.
+struct ReservedLease {
+    lease: Lease,
+    resource: ID3D12Resource,
+    sparse: Option<Arc<Sparse>>,
+}
+
+impl ReservedLease {
+    fn backed(self) -> Option<(Lease, ID3D12Resource)> {
+        let Self { lease, resource, sparse } = self;
+        let lease = match sparse {
+            Some(sparse) => lease.with_backing(|at, len| sparse.span(at, len))?,
+            None => lease,
         };
-        let (id, at) = match found {
-            Some(f) => f,
-            None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
-                let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
-                crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
-                // SAFETY: a live buffer.
-                let gpu = unsafe { resource.GetGPUVirtualAddress() };
+        Some((lease, resource))
+    }
+}
+
+impl Slabs {
+    /// A range of the first slab with room; without `sparse`, of the first with memory of its own.
+    fn existing(&mut self, len: u64, sparse: bool) -> Option<ReservedLease> {
+        if len > SLAB_OWN {
+            return None;
+        }
+        let (id, at) = self
+            .by_id
+            .iter_mut()
+            .filter(|(_, b)| sparse || b.sparse.is_none())
+            .find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))?;
+        self.reserved(id, at, len)
+    }
+
+    fn reserved(&mut self, id: u64, at: u64, len: u64) -> Option<ReservedLease> {
+        let b = self.by_id.get_mut(&id)?;
+        b.used += len;
+        let (resource, gpu, sparse) = (b.resource.clone(), b.gpu + at, b.sparse.clone());
+        self.leases += 1;
+        self.leased += len;
+        Some(ReservedLease { lease: Lease { slab: id, at, len, gpu, _span: None }, resource, sparse })
+    }
+}
+
+/// Shared prebuilt slabs are reserved where supported only when explicitly requested.
+fn sparse_prebuilt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sparse_prebuilt_value(std::env::var_os("LARP_RT_SPARSE_PREBUILT").as_deref()))
+}
+
+fn sparse_prebuilt_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_RT_SPARSE_PREBUILT", value).unwrap_or(false)
+}
+
+impl Lease {
+    /// A range for a structure: in the first slab with room, else in a new one;
+    /// over SLAB_OWN bytes, a slab of its own. None when backing could not be made.
+    ///
+    /// Where a tile range gets no memory (no heap for its chunk), the range is taken in a slab
+    /// with memory of its own, as without the switch: refused, the structure would be missing
+    /// from every trace until the title loads it again.
+    fn take(size: u64) -> Option<(Lease, ID3D12Resource)> {
+        let len = size.max(1).checked_next_multiple_of(256)?;
+        let sparse = len <= SLAB_OWN && sparse_prebuilt();
+        if sparse && let Some(range) = Self::take_in(len, true) {
+            return Some(range);
+        }
+        Self::take_in(len, false)
+    }
+
+    /// [`Self::take`] once: with `sparse` in any slab, a new one being of tiles; without, only
+    /// in a slab with memory of its own.
+    fn take_in(len: u64, sparse: bool) -> Option<(Lease, ID3D12Resource)> {
+        let existing = slabs().existing(len, sparse);
+        if let Some(range) = existing {
+            return range.backed();
+        }
+
+        // Driver allocation and tile acquisition are outside SLABS. Another thread can give
+        // a range back, or install a slab, while the driver allocates; check again before use.
+        let whole = if len <= SLAB_OWN { SLAB } else { len };
+        let candidate = structure_buffer(whole, "ray tracing prebuilt structures", sparse);
+        let candidate = candidate.map(|(resource, sparse)| {
+            crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { resource.GetGPUVirtualAddress() };
+            (resource, sparse, gpu)
+        });
+        let range = {
+            let mut s = slabs();
+            if let Some(range) = s.existing(len, sparse) {
+                range
+            } else {
+                let (resource, sparse, gpu) = candidate?;
                 let mut free = Runs::new(whole);
                 let at = free.take(len)?;
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
+                s.by_id.insert(id, Slab { resource, sparse, gpu, len: whole, free, used: 0 });
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
-                (id, at)
+                s.reserved(id, at, len)?
             }
         };
-        let b = s.by_id.get_mut(&id)?;
-        b.used += len;
-        let (resource, gpu) = (b.resource.clone(), b.gpu + at);
-        s.leases += 1;
-        s.leased += len;
-        Some((Lease { slab: id, at, len, gpu }, resource))
+        range.backed()
+    }
+
+    /// On failure the logical reservation is returned by Drop, before any caller sees it.
+    fn with_backing(mut self, acquire: impl FnOnce(u64, u64) -> Option<Span>) -> Option<Lease> {
+        self._span = Some(acquire(self.at, self.len)?);
+        Some(self)
     }
 }
 
@@ -1703,7 +1795,12 @@ impl Drop for Lease {
         };
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire_held(b.resource, crate::host::retire_reference);
+            if let Some(sparse) = b.sparse {
+                // Its last mapped tiles are unmapped by the sparse registry after retirement.
+                crate::host::retire_held((b.resource, sparse), crate::host::retire);
+            } else {
+                crate::host::retire_held(b.resource, crate::host::retire_reference);
+            }
         }
     }
 }
@@ -1721,8 +1818,8 @@ fn slab_counts() -> (u64, u64, usize, u64, usize) {
 // Lock order: the title's arena lock (taken inside its size and owns entries, `crate::bvh`)
 // is never taken while a lock of this module is held; [`BLOCKS`] is taken alone, or before
 // [`MAP`]'s ([`range_at`] lets it go first; [`freed`] takes them one after the other); the
-// slabs' lock ([`SLABS`]) is held while a structure buffer is made, which takes no other lock
-// of this module. A structure dropped under [`MAP`]'s lock gives its range back ([`SLABS`], the
+// slabs' lock ([`SLABS`]) only reserves a range; driver allocation and sparse backing are
+// acquired after letting it go. A structure dropped under [`MAP`]'s lock gives its range back ([`SLABS`], the
 // positions' pool): those are taken after [`MAP`]'s there and never before it. The reserved
 // buffers' lock (`crate::sparse`) comes after every lock of this module: a span is taken or
 // dropped under any of them or none (a record, a range, what a top level holds or a heap slot
@@ -2038,21 +2135,36 @@ fn block_counts() -> (u64, u64, u64, u64) {
 // what the slot keeps ([`shown_built`]). (Before the first build the address holds no
 // structure D3D12 may trace; the title's window test leaves the view's address as it is.)
 
-/// A top level, as a heap slot shows it and keeps it: its buffer, the span of its bytes in a
-/// reserved block, and the bottom levels it holds.
+/// A top level, as a heap slot shows it and keeps it: its buffer, its own lease or span,
+/// and the bottom levels it holds.
 #[derive(Clone)]
 struct Shown {
     resource: ID3D12Resource,
     gpu: u64,
+    lease: Option<Arc<Lease>>,
     span: Option<Arc<Span>>,
     holds: Option<Arc<Holds>>,
 }
 
 impl Shown {
+    fn new(
+        resource: &ID3D12Resource,
+        gpu: u64,
+        lease: &Option<Arc<Lease>>,
+        span: &Option<Arc<Span>>,
+        holds: &Option<Arc<Holds>>,
+    ) -> Shown {
+        Shown { resource: resource.clone(), gpu, lease: lease.clone(), span: span.clone(), holds: holds.clone() }
+    }
+
+    fn keep_storage(&self, list: &HostList) {
+        keep_storage(list, &self.resource, &self.lease, &self.span);
+    }
+
     fn retire(self) {
-        // Spans and bottom-level holds return leases and schedule sparse unmaps
+        // Own leases, spans and bottom-level holds return ranges or schedule unmaps
         // at completion. Only a bare view reference is release-only.
-        if self.span.is_some() || self.holds.is_some() {
+        if self.lease.is_some() || self.span.is_some() || self.holds.is_some() {
             crate::host::retire_held(self, crate::host::retire);
         } else {
             crate::host::retire_held(self.resource, crate::host::retire_reference);
@@ -2105,6 +2217,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
         made().map(|r| Shown {
             resource: r.empty.clone(),
             gpu: r.empty_gpu,
+            lease: None,
             span: None,
             holds: None,
         })
@@ -2140,18 +2253,12 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     Some(resource)
 }
 
-/// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`: if
+/// The top level at `dest` was built on `l` into `shown`'s backing: if
 /// the slots of `dest` do not show it yet (its first build), they show it once `l`'s
 /// submission has finished ([`Remake`]), the empty top level until then; else they keep what
 /// it holds now.
-fn shown_built(
-    l: &HostList,
-    dest: u64,
-    resource: &ID3D12Resource,
-    gpu: u64,
-    span: &Option<Arc<Span>>,
-    holds: &Option<Arc<Holds>>,
-) {
+fn shown_built(l: &HostList, dest: u64, shown: Shown) {
+    let gpu = shown.gpu;
     {
         let mut slots = heap_slots();
         if let Some(s) = slots.as_mut()
@@ -2160,15 +2267,21 @@ fn shown_built(
             // Built in place: the slots show this buffer already, and keep what it holds now
             // (the bottom levels of before go once the submissions running now have finished;
             // a list that binds the slots keeps them too, `heap_structures`).
-            let shown = s.built.get_mut(&dest).into_iter().chain(
+            let views = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
             let mut retired = Vec::new();
-            for now in shown.filter(|n| n.gpu == gpu) {
-                let old = std::mem::replace(&mut now.holds, holds.clone());
-                let span = std::mem::replace(&mut now.span, span.clone());
-                if old.is_some() || span.is_some() {
-                    retired.push((old, span));
+            for now in views.filter(|n| n.gpu == gpu) {
+                let holds = std::mem::replace(&mut now.holds, shown.holds.clone());
+                let span = std::mem::replace(&mut now.span, shown.span.clone());
+                // A rehydrate into its standing range already keeps this lease.
+                let lease = if now.lease.as_ref().zip(shown.lease.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)) {
+                    None
+                } else {
+                    std::mem::replace(&mut now.lease, shown.lease.clone())
+                };
+                if holds.is_some() || span.is_some() || lease.is_some() {
+                    retired.push((holds, span, lease));
                 }
             }
             drop(slots);
@@ -2178,7 +2291,6 @@ fn shown_built(
             return;
         }
     }
-    let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
         H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
         crate::host::retire(Remake { dest, shown: Some(shown.clone()) });
@@ -2263,8 +2375,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         for (title, now) in s.by_handle.values() {
             if let Some(now) = now {
                 shown += 1;
-                list.keep(&now.resource);
-                keep_span(list, &now.span);
+                now.keep_storage(list);
                 if let Some(holds) = &now.holds {
                     keep_holds(list, holds);
                 }
@@ -2277,8 +2388,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     if let Some(m) = map_read().as_ref() {
         for title in &titles {
             if let Some(s) = m.get(title).filter(|s| s.top) {
-                list.keep(&s.resource);
-                keep_span(list, &s.span);
+                keep_storage(list, &s.resource, &s.lease, &s.span);
                 if let Some(holds) = &s.holds {
                     keep_holds(list, holds);
                 }
@@ -5404,8 +5514,7 @@ fn record_jobs(
     let mut pending = PendingBuilds::<Structure>::new();
     // The structures the layer is to compact (job, name, range, compacted size's qword).
     let mut to_compact: Vec<(usize, u64, Arc<Lease>, (Arc<PostBuild>, u32))> = Vec::new();
-    #[allow(clippy::type_complexity)]
-    let mut tops: Vec<(usize, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let mut tops: Vec<(usize, Shown)> = Vec::new();
     {
         let mut table_cursor = 0;
         'jobs: for (k, job) in jobs.iter_mut().enumerate() {
@@ -5632,7 +5741,7 @@ fn record_jobs(
                 to_compact.push((k, job.dest, lease.clone(), slot.clone()));
             }
             if job.top {
-                tops.push((k, resource.clone(), gpu, span.clone(), holds.clone()));
+                tops.push((k, Shown::new(&resource, gpu, &lease, &span, &holds)));
             }
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
@@ -5895,8 +6004,8 @@ fn record_jobs(
         .then_some(uav_targets.as_slice());
         record_build_post_barrier_scoped(l, post_targets);
     }
-    for (k, resource, gpu, span, holds) in &tops {
-        shown_built(l, jobs[*k].dest, resource, *gpu, span, holds);
+    for (k, shown) in tops {
+        shown_built(l, jobs[k].dest, shown);
     }
     give_sizes(l, post.as_ref(), jobs, &descs);
     compact::built(l, to_compact.into_iter().map(|(_, name, range, slot)| (name, range, slot)).collect());
@@ -8456,7 +8565,7 @@ pub(crate) fn report(frames: f64) {
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
         tracing::debug!(
             "  host ray tracing, prebuilt structures (rehydrated, ended with their memory): ranges held {leases} ({:.1} MB) \
-             in {slabs} buffers of the layer's ({:.1} MB; of them {own} of one structure); per frame: buffers made \
+             in {slabs} buffers of the layer's ({:.1} MB address ranges; of them {own} of one structure); per frame: buffers made \
              {:.2}, released {:.2}; structures ended with their memory {:.2} (of them in no such buffer {:.2}); \
              rehydrates at an address where a structure stands {:.2}; instances of top-level builds naming a \
              structure ended with its memory {:.2} (must be 0)",
@@ -8603,7 +8712,7 @@ pub(crate) fn report(frames: f64) {
             per(C_SCRATCH_UNALIGNED),
         );
     }
-    for (class, what) in [(Class::Positions, "the positions' pool"), (Class::Structures, "blocks of the title's structure memory")] {
+    for (class, what) in [(Class::Positions, "the positions' pool"), (Class::Structures, "title and prebuilt structure memory")] {
         let n = crate::sparse::counts(class);
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
         tracing::debug!(
@@ -12279,6 +12388,174 @@ mod batched_read_tests {
                 (0, REH_BASE, 0xCAFE_0000, Ok(Header { top: false, flags: 0x24, count: 3, descs: 0x8888_0000 })),
                 (1, REH_BASE + 48, 0xBEEF_0000, Ok(Header { top: false, flags: 0x24, count: 9, descs: 0x8888_0000 })),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod top_lease_tests {
+    use super::*;
+    use crate::host::pix_test_support::{mock_host_list, mock_resource};
+
+    fn seed() {
+        // A sentinel keeps the mock slab from retiring a host resource.
+        slabs().by_id.insert(
+            0,
+            Slab { resource: mock_resource(), sparse: None, gpu: 1 << 40, len: SLAB, free: Runs::new(SLAB), used: 256 },
+        );
+    }
+
+    fn take() -> (Option<Arc<Lease>>, ID3D12Resource) {
+        let (lease, resource) = Lease::take(4096).expect("mock slab has room");
+        (Some(Arc::new(lease)), resource)
+    }
+
+    #[test]
+    fn prebuilt_sparse_enables_only_recognized_on_words() {
+        use std::ffi::OsStr;
+        for value in ["1", "on", "true", "yes", " YES ", "\"1\""] {
+            assert!(sparse_prebuilt_value(Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"),
+            Some("0 "), Some("\"0\""), Some("maybe"), Some("2"), Some("disabled"),
+        ] {
+            assert!(!sparse_prebuilt_value(value.map(OsStr::new)), "{value:?}");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let value = std::ffi::OsString::from_wide(&[0x31, 0xD800]);
+            assert!(!sparse_prebuilt_value(Some(&value)), "invalid UTF-16 must stay off");
+        }
+    }
+
+    #[test]
+    fn prebuilt_sparse_backing_failure_returns_range_and_span_lives_with_lease() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "prebuilt_sparse_backing_failure_returns_range_and_span_lives_with_lease",
+            &[],
+            || {
+                seed();
+                let (lease, _) = Lease::take(4096).expect("mock slab has room");
+                let at = lease.at;
+                assert!(lease.with_backing(|offset, len| {
+                    assert_eq!((offset, len), (at, 4096));
+                    None
+                }).is_none());
+                let (lease, _) = Lease::take(4096).expect("range returns after failure");
+                assert_eq!(lease.at, at);
+                let (span, weak) = Span::unregistered();
+                let lease = Arc::new(lease.with_backing(|_, _| Some(span)).expect("mock tile span"));
+                let list_holder = lease.clone();
+                drop(lease);
+                assert_eq!(weak.strong_count(), 1);
+                drop(list_holder);
+                assert_eq!(weak.strong_count(), 0);
+                assert_eq!(take().0.as_ref().unwrap().at, at);
+            },
+        );
+    }
+
+    /// The older slab is of tiles and has room, but no memory can be had for them (its buffer
+    /// is in no registry): the structure lies in the slab with memory of its own, and the room
+    /// asked for in the first is free again.
+    #[test]
+    fn prebuilt_range_without_tiles_lies_in_a_slab_with_memory_of_its_own() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "prebuilt_range_without_tiles_lies_in_a_slab_with_memory_of_its_own",
+            &[("LARP_RT_SPARSE_PREBUILT", "1")],
+            || {
+                let (_span, tiles) = Span::unregistered();
+                let slab = |sparse, gpu| Slab {
+                    resource: mock_resource(),
+                    sparse,
+                    gpu,
+                    len: SLAB,
+                    free: Runs::new(SLAB),
+                    // (a sentinel, as in `seed`)
+                    used: 256,
+                };
+                {
+                    let mut s = slabs();
+                    s.by_id.insert(0, slab(tiles.upgrade(), 1 << 40));
+                    s.by_id.insert(1, slab(None, 2 << 40));
+                }
+                let (first, _) = Lease::take(4096).expect("the slab with memory has room");
+                let (second, _) = Lease::take(4096).expect("and room for another");
+                for lease in [&first, &second] {
+                    assert_eq!(lease.slab, 1);
+                    assert!(lease._span.is_none());
+                }
+                assert_ne!(first.at, second.at);
+                {
+                    let s = slabs();
+                    assert_eq!((s.by_id[&0].used, s.by_id[&1].used), (256, 256 + 2 * 4096));
+                    assert_eq!((s.leases, s.leased), (2, 2 * 4096));
+                }
+                // (a statement of its own: the range's drop takes the lock again)
+                let wide = slabs().existing(SLAB_OWN, true);
+                assert_eq!(wide.expect("the first slab's room is free again").lease.at, 0);
+            },
+        );
+    }
+
+    #[test]
+    fn prebuilt_top_range_lives_through_direct_binding() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "prebuilt_top_range_lives_through_direct_binding",
+            &[],
+            || {
+                seed();
+                let (owner, resource) = take();
+                let lease = owner.as_ref().unwrap();
+                let at = lease.at;
+                let weak = Arc::downgrade(lease);
+                let (direct, _log) = mock_host_list();
+                keep_storage(&direct, &resource, &owner, &None);
+                keep_storage(&direct, &resource, &owner, &None);
+                drop(owner);
+                assert_eq!(weak.strong_count(), 1, "a direct binding keeps its own range once");
+                let (other, _) = take();
+                assert_ne!(other.as_ref().unwrap().at, at, "the recorded list still owns its range");
+                drop(other);
+                drop(direct);
+                assert_eq!(weak.strong_count(), 0, "the range returns when the list is gone");
+                assert_eq!(take().0.as_ref().unwrap().at, at, "the range can be handed out again");
+            },
+        );
+    }
+
+    #[test]
+    fn prebuilt_top_range_lives_through_heap_view_and_binding() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "prebuilt_top_range_lives_through_heap_view_and_binding",
+            &[],
+            || {
+                seed();
+                let (owner, resource) = take();
+                let lease = owner.as_ref().unwrap();
+                let (gpu, at) = (lease.gpu, lease.at);
+                let weak = Arc::downgrade(lease);
+                let built = Shown::new(&resource, gpu, &owner, &None, &None);
+                let slot = built.clone();
+                drop(owner);
+                drop(built);
+                assert_eq!(weak.strong_count(), 1, "a view keeps the top's lease after its map record");
+                let (heap, _log) = mock_host_list();
+                slot.keep_storage(&heap);
+                drop(slot);
+                assert_eq!(weak.strong_count(), 1, "the recorded heap binding keeps its own range");
+                let (other, _) = take();
+                assert_ne!(other.as_ref().unwrap().at, at);
+                drop(other);
+                drop(heap);
+                assert_eq!(weak.strong_count(), 0);
+                assert_eq!(take().0.as_ref().unwrap().at, at, "the range can be handed out again");
+            },
         );
     }
 }

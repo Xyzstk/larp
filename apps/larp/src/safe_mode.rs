@@ -1020,6 +1020,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "windowed, so a swap-chain or fullscreen mode is not the cause",
         },
         Override {
+            var: "LARP_RT_SPARSE_PREBUILT",
+            value: "0".to_owned(),
+            why: "restore whole prebuilt ray tracing slabs instead of experimental tile backing",
+        },
+        Override {
             var: PIPELINE_CACHE_VAR,
             value: pipelines_dir(cache_dir).to_string_lossy().into_owned(),
             why: "a separate pipeline cache; stale or corrupt normal caches are not read",
@@ -1310,6 +1315,26 @@ mod tests {
         assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&plan, "LARP_UPSCALER"), Some("off"));
+    }
+
+    #[test]
+    fn safe_recovery_disables_experimental_sparse_prebuilt() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_RT_SPARSE_PREBUILT"), None);
+        for safe in [
+            plan(true, false, &cache(), Given::default()),
+            plan(true, true, &cache(), Given::default()),
+            plan(false, true, &cache(), Given::default()),
+            plan(true, false, &cache(), Given::default()).from_previous_crash(false),
+            plan(true, false, &cache(), Given::default()).from_previous_crash(true),
+            plan(true, true, &cache(), Given::default()).from_previous_crash(false),
+        ] {
+            let entries: Vec<_> = safe.overrides.iter()
+                .filter(|o| o.var == "LARP_RT_SPARSE_PREBUILT")
+                .map(|o| o.value.as_str())
+                .collect();
+            assert_eq!(entries, ["0"]);
+        }
     }
 
     #[test]

@@ -622,7 +622,7 @@ mod tests {
             // `used` counts one range more than is taken, so the slab is never let go.
             slabs().by_id.insert(
                 0,
-                Slab { resource: mock_resource(), gpu: SLAB_GPU, len: SLAB, free: Runs::new(SLAB), used: 256 },
+                Slab { resource: mock_resource(), sparse: None, gpu: SLAB_GPU, len: SLAB, free: Runs::new(SLAB), used: 256 },
             );
             let range = |len| {
                 let (lease, resource) = Lease::take(len).expect("the slab has room");
@@ -701,6 +701,23 @@ mod tests {
     /// qword that says it ran is written.
     #[test]
     fn a_compaction_copy_says_its_size_on_the_card() {
+        compaction_copy_on_card(false);
+    }
+
+    /// The reserved-slab path must preserve a neighboring structure and a compacted copy
+    /// through changes in the mappings of other tiles.
+    #[test]
+    #[ignore = "physical tiled-resource ray tracing device"]
+    fn a_sparse_prebuilt_compaction_preserves_neighbors_on_the_card() {
+        // Do not invoke raw sparse mapping around the layer's Wine driver guards.
+        if crate::host::on_wine() {
+            eprintln!("skipped: use the layer's sparse policy under Wine");
+            return;
+        }
+        compaction_copy_on_card(true);
+    }
+
+    fn compaction_copy_on_card(sparse: bool) {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
         let mut device: Option<ID3D12Device5> = None;
@@ -714,6 +731,37 @@ mod tests {
             eprintln!("skipped: no ray tracing");
             return;
         }
+        if sparse {
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory4};
+            // SAFETY: plain DXGI queries on the device and its adapter.
+            let desc = unsafe {
+                CreateDXGIFactory1::<IDXGIFactory4>()
+                    .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+                    .and_then(|adapter| adapter.GetDesc1())
+            };
+            let Ok(desc) = desc else {
+                eprintln!("skipped: adapter identity is unavailable");
+                return;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                eprintln!("skipped: software adapter");
+                return;
+            }
+            eprintln!("physical adapter: {}", String::from_utf16_lossy(&desc.Description).trim_end_matches('\0'));
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            // SAFETY: a plain feature query of the declared struct size.
+            let queried = unsafe { device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            ) };
+            if queried.is_err() || options.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_1.0 {
+                eprintln!("skipped: no tiled resources");
+                return;
+            }
+        }
+        // The heap outlives every resource in the buffers collection.
+        let mut heap: Option<ID3D12Heap> = None;
         let buffers = std::cell::RefCell::new(Vec::new());
         let buffer = |kind, size: u64, state, flags| {
             let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
@@ -739,16 +787,16 @@ mod tests {
         let structure = |size| buffer(D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, uav);
         // SAFETY: objects of this test alone, alive until the queue is idle.
         unsafe {
-            const TRIANGLES: u32 = 256;
+            let triangles: u32 = if sparse { 1 } else { 256 };
             let vertices = buffer(
                 D3D12_HEAP_TYPE_UPLOAD,
-                u64::from(TRIANGLES) * 36,
+                u64::from(triangles) * 36,
                 D3D12_RESOURCE_STATE_GENERIC_READ,
                 D3D12_RESOURCE_FLAG_NONE,
             );
             let mut data = std::ptr::null_mut();
             vertices.Map(0, None, Some(&mut data)).unwrap();
-            let floats = std::slice::from_raw_parts_mut(data.cast::<f32>(), TRIANGLES as usize * 9);
+            let floats = std::slice::from_raw_parts_mut(data.cast::<f32>(), triangles as usize * 9);
             for (i, t) in floats.chunks_exact_mut(9).enumerate() {
                 let x = i as f32;
                 t.copy_from_slice(&[x, 0.0, 0.0, x + 0.5, 0.0, 0.0, x, 0.5, 1.0]);
@@ -760,7 +808,7 @@ mod tests {
                 Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                     Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                         VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
-                        VertexCount: TRIANGLES * 3,
+                        VertexCount: triangles * 3,
                         VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
                             StartAddress: vertices.GetGPUVirtualAddress(),
                             StrideInBytes: 12,
@@ -772,12 +820,77 @@ mod tests {
             let inputs = host_inputs(false, ALLOW_COMPACTION, 1, &geometry, 0);
             let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
             device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
-            let from = structure(info.ResultDataMaxSizeInBytes);
             let scratch =
                 buffer(D3D12_HEAP_TYPE_DEFAULT, info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_COMMON, uav);
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
                 .unwrap();
+            const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
+            let neighbor_at = info.ResultDataMaxSizeInBytes.next_multiple_of(256);
+            let from = if sparse {
+                if neighbor_at == 0 || neighbor_at > TILE / 2 {
+                    eprintln!("skipped: the device's minimal BLAS does not fit twice in one tile");
+                    return;
+                }
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 3 * TILE,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: uav,
+                    ..Default::default()
+                };
+                let mut out: Option<ID3D12Resource> = None;
+                device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, None, &mut out)
+                    .expect("reserved AS buffer on a tiled-resource ray tracing device");
+                let out = out.expect("reserved resource returned");
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: 3 * TILE,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                };
+                device.CreateHeap(&desc, &mut heap).expect("three physical AS tiles");
+                assert!(heap.is_some(), "heap returned");
+                buffers.borrow_mut().push(out.clone());
+                out
+            } else {
+                structure(info.ResultDataMaxSizeInBytes)
+            };
+            // Fence mapping on the same queue, before allocating the next list. If the
+            // mapping is not known to be complete, do not release its resource or heap.
+            let mapping_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mapping_runs = std::cell::Cell::new(0u64);
+            let map_tile = |tile: u32, mapped: bool| {
+                let event = CreateEventW(None, false, false, None).unwrap();
+                let coord = D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 };
+                let size = D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), ..Default::default() };
+                let flag = if mapped { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+                queue.UpdateTileMappings(
+                    &from, 1, Some(&coord), Some(&size), if mapped { heap.as_ref() } else { None },
+                    1, Some(&flag), Some(&tile), Some(&1), D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+                let run = mapping_runs.get() + 1;
+                mapping_runs.set(run);
+                let asked = queue.Signal(&mapping_fence, run).and_then(|()| mapping_fence.SetEventOnCompletion(run, event));
+                let ended = (0..30).any(|_| {
+                    WaitForSingleObject(event, 1_000);
+                    mapping_fence.GetCompletedValue() >= run || device.GetDeviceRemovedReason().is_err()
+                });
+                if !ended {
+                    std::mem::forget((buffers.take(), heap.clone(), queue.clone(), mapping_fence.clone(), device.clone()));
+                    panic!("the card is not known to have finished tile mapping after 30 s ({asked:?})");
+                }
+                CloseHandle(event).unwrap();
+                asked.unwrap();
+                device.GetDeviceRemovedReason().unwrap();
+            };
+            if sparse {
+                map_tile(0, true);
+            }
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let mut runs = 0;
             // Records into a list of its own, runs it, and gives the qword it wrote.
@@ -809,7 +922,7 @@ mod tests {
                 });
                 if !ended {
                     // Never released, nor is the event closed.
-                    std::mem::forget((buffers.take(), allocator, list, queue.clone(), fence.clone(), device.clone()));
+                    std::mem::forget((buffers.take(), heap.clone(), allocator, list, queue.clone(), fence.clone(), device.clone()));
                     panic!("the card is not known to have finished the list after 30 s ({asked:?})");
                 }
                 CloseHandle(event).unwrap();
@@ -819,14 +932,16 @@ mod tests {
                 back.Map(0, None, Some(&mut data)).unwrap();
                 data.cast::<u64>().read_unaligned()
             };
-            let compacted = run(&|list, post| {
-                list.ResourceBarrier(&[transition(
+            let from_gpu = from.GetGPUVirtualAddress();
+            let build_at = |list: &ID3D12GraphicsCommandList4, post: &ID3D12Resource, gpu: u64| {
+                // A prior build may have written the shared scratch.
+                list.ResourceBarrier(&[uav_barrier(), transition(
                     post,
                     D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
                 let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                    DestAccelerationStructureData: from.GetGPUVirtualAddress(),
+                    DestAccelerationStructureData: gpu,
                     Inputs: inputs,
                     SourceAccelerationStructureData: 0,
                     ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
@@ -836,14 +951,48 @@ mod tests {
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 };
                 list.BuildRaytracingAccelerationStructure(&desc, Some(&[size]));
-            });
+            };
+            let compacted = run(&|list, post| build_at(list, post, from_gpu));
             assert!(compacted > 0 && compacted <= info.ResultDataMaxSizeInBytes, "{compacted}");
-            let to = structure(compacted.next_multiple_of(256));
+            let read_size = |list: &ID3D12GraphicsCommandList4, post: &ID3D12Resource, gpu: u64| {
+                list.ResourceBarrier(&[uav_barrier(), transition(
+                    post, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                let info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: post.GetGPUVirtualAddress(),
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
+                };
+                list.EmitRaytracingAccelerationStructurePostbuildInfo(&info, &[gpu]);
+            };
+            let (to, to_gpu) = if sparse {
+                let neighbor = from_gpu + neighbor_at;
+                let neighbor_compacted = run(&|list, post| build_at(list, post, neighbor));
+                assert!(neighbor_compacted > 0 && neighbor_compacted <= info.ResultDataMaxSizeInBytes);
+                let before = run(&|list, post| read_size(list, post, neighbor));
+                assert!(before > 0 && before <= info.ResultDataMaxSizeInBytes);
+                map_tile(1, true);
+                assert_eq!(run(&|list, post| read_size(list, post, neighbor)), before, "mapping another tile preserves the neighbor");
+                (None, from_gpu + TILE)
+            } else {
+                let to = structure(compacted.next_multiple_of(256));
+                let gpu = to.GetGPUVirtualAddress();
+                (Some(to), gpu)
+            };
             let written = run(&|list, post| {
-                let copy = [(from.GetGPUVirtualAddress(), to.GetGPUVirtualAddress())];
-                record_copies(list, post, &copy, &[post.GetGPUVirtualAddress()]);
+                record_copies(list, post, &[(from_gpu, to_gpu)], &[post.GetGPUVirtualAddress()]);
             });
             assert!(written > 0 && written <= compacted, "{written} of {compacted}");
+            if sparse {
+                // Both original structures are now unused; the compacted one is on tile 1.
+                map_tile(0, false);
+                map_tile(2, true);
+                let other = run(&|list, post| build_at(list, post, from_gpu + 2 * TILE));
+                assert!(other > 0 && other <= info.ResultDataMaxSizeInBytes);
+                assert_eq!(run(&|list, post| read_size(list, post, to_gpu)), written, "unmap/map of adjacent tiles preserves compacted AS");
+                map_tile(1, false);
+                map_tile(2, false);
+            }
+            drop(to);
         }
     }
 }

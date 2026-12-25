@@ -325,6 +325,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_D3D12_DEFERRED_RT_BARRIERS",
     // Where prebuilt ray-tracing structures lie and how large they are (`rt::compact`).
     "LARP_RT_COMPACT_PREBUILT",
+    "LARP_RT_SPARSE_PREBUILT",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
