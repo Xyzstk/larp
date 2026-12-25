@@ -6752,6 +6752,16 @@ mod held_texture_tests {
     /// there, lists nothing: the box is dropped at once.
     #[test]
     fn a_texture_not_handed_out_is_never_listed() {
+        // In a process of its own: the whole table is compared, and other tests list textures too.
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_texture_not_handed_out_is_never_listed",
+            &[],
+            refused_creations_list_nothing,
+        );
+    }
+
+    fn refused_creations_list_nothing() {
         let _alone = alone();
         let heap = heap();
         let (listed, before) = (textures().clone(), LISTED_AT_DROP.load(Relaxed));
@@ -6776,8 +6786,21 @@ mod held_texture_tests {
     /// gets it once it is gone, and each is dropped once, off the tables. (It
     /// cannot see an aliasing rule broken: that is the order
     /// [`a_released_texture_leaves_the_tables_before_a_box_owns_it`] checks.)
+    ///
+    /// In a process of its own: other tests make textures without [`alone`],
+    /// and one made at the address a round has just freed is listed there with
+    /// a width of its own.
     #[test]
     fn holding_a_texture_races_its_last_release() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "holding_a_texture_races_its_last_release",
+            &[],
+            holders_race_the_last_release,
+        );
+    }
+
+    fn holders_race_the_last_release() {
         const ROUNDS: usize = 4_000;
         const HOLDERS: usize = 3;
         const TRIES: usize = 256;
