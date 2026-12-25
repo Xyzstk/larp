@@ -6,8 +6,9 @@
 //! action stays where the key table has it.
 //!
 //! While such a prompt is on screen, a press of the carry key is the prompt's alone. A key
-//! that went down before the prompt came up stays the title's until it is let go. "On
-//! screen" is the title's own word: it stamps a shown world prompt with its frame count
+//! that went down before the prompt came up stays the title's until it is let go, and one
+//! held on after its prompt is gone is no press for the next prompt. "On screen" is the
+//! title's own word: it stamps a shown world prompt with its frame count
 //! ([`Worlds::update`]). Without a stamp that moves, the key does what it always does, so
 //! reload can be pressed whatever the prompt's text says.
 //!
@@ -216,14 +217,18 @@ fn remap_active() -> bool {
 }
 
 const NO_KEY: u32 = u32::MAX;
+/// How far the bits of the keys whose prompt is gone are from their own, in one value so that
+/// a release and an update never see half of it.
+const OVER: u32 = 4;
 
 /// The keys that carry, and which of them are down. Read on any thread.
 struct CarryKeys {
     keys: [AtomicU32; 2],
     /// Went down as the prompt's and held since, a bit for each of `keys`: the mapper was not
-    /// told, and is not told of the release.
+    /// told, and is not told of the release. The same bits shifted by [`OVER`]: held on after
+    /// that prompt was gone, so no longer a press for the next one.
     taken: AtomicU8,
-    /// Any of them taken at the mapper's last update, and at the one before.
+    /// Any of them down for a prompt at the mapper's last update, and at the one before.
     now: AtomicBool,
     before: AtomicBool,
 }
@@ -263,7 +268,7 @@ impl CarryKeys {
             return false;
         }
         if !pressed {
-            return self.taken.fetch_and(!bits, Ordering::AcqRel) & bits != 0;
+            return self.taken.fetch_and(!(bits | bits << OVER), Ordering::AcqRel) & bits != 0;
         }
         if on_screen {
             self.taken.fetch_or(bits, Ordering::AcqRel);
@@ -272,9 +277,17 @@ impl CarryKeys {
     }
 
     /// Once per update of the mapper, as the title's own actions change. The prompt reads only
-    /// what it took: a key the mapper has down is another action's.
-    fn update(&self) {
-        let down = self.taken.load(Ordering::Acquire) != 0;
+    /// what it took: a key the mapper has down is another action's. With no prompt `on_screen`
+    /// a key still held is over for the prompts, until it is let go and pressed again.
+    fn update(&self, on_screen: bool) {
+        let down = if on_screen {
+            let taken = self.taken.load(Ordering::Acquire);
+            taken & 0xf & !(taken >> OVER) != 0
+        } else {
+            let over = |taken: u8| Some(taken | (taken & 0xf) << OVER);
+            let _ = self.taken.fetch_update(Ordering::AcqRel, Ordering::Acquire, over);
+            false
+        };
         self.before.store(self.now.swap(down, Ordering::AcqRel), Ordering::Release);
     }
 
@@ -308,8 +321,9 @@ pub(crate) fn tick() {
     if KEYS_FROM.swap(generation, Ordering::AcqRel) != generation {
         KEYS.set(prompt_keys(&keymap::in_mapper().bindings).unwrap_or_default());
     }
-    KEYS.update();
-    ON_SCREEN.store(WORLDS.update(), Ordering::Release);
+    let on_screen = WORLDS.update();
+    KEYS.update(on_screen);
+    ON_SCREEN.store(on_screen, Ordering::Release);
 }
 
 /// Called from `nativekbm::deliver()` for every key. `true`: the key's press or release is
@@ -998,7 +1012,7 @@ mod tests {
     fn a_key_held_since_before_the_prompt_is_not_the_prompts() {
         let keys = keys([Some(R), None]);
         let read = |keys: &CarryKeys| {
-            keys.update();
+            keys.update(true);
             keys.now.load(Ordering::Relaxed)
         };
         assert!(!keys.event(R, true, false), "reload gets the press");
@@ -1040,7 +1054,7 @@ mod tests {
             if let Some((key, pressed)) = event {
                 keys.event(key, pressed, true);
             }
-            keys.update();
+            keys.update(true);
             read(&keys)
         };
         assert_eq!(step(Some((R, true))), [true, false]);
@@ -1052,12 +1066,37 @@ mod tests {
     }
 
     #[test]
+    fn a_key_held_for_a_prompt_that_is_gone_is_not_the_next_ones() {
+        let keys = keys([Some(R), Some(G)]);
+        let step = |on_screen| {
+            keys.update(on_screen);
+            [keys.now.load(Ordering::Relaxed), keys.before.load(Ordering::Relaxed)]
+        };
+        assert!(keys.event(R, true, true));
+        assert_eq!(step(true), [true, false]);
+        assert_eq!(step(false), [false, true], "the first prompt is gone");
+        assert_eq!(step(false), [false, false]);
+        for _ in 0..3 {
+            assert!(keys.event(R, true, true), "a repeat of the held key is not reload's");
+            assert_eq!(step(true), [false, false], "nor a press for the next prompt");
+        }
+        assert!(keys.event(G, true, true));
+        assert_eq!(step(true), [true, false], "the other key is a new press");
+        assert!(keys.event(G, false, true));
+        assert_eq!(step(true), [false, true]);
+        assert!(keys.event(R, false, true), "reload does not get the release");
+        assert_eq!(step(true), [false, false]);
+        assert!(keys.event(R, true, true));
+        assert_eq!(step(true), [true, false], "pressed anew it carries");
+    }
+
+    #[test]
     fn a_lost_focus_and_other_keys_let_go() {
         let keys = keys([Some(R), None]);
         for let_go in [|k: &CarryKeys| k.release(), |k: &CarryKeys| k.set([Some(G), None])] {
             keys.set([Some(R), None]);
             assert!(keys.event(R, true, true));
-            keys.update();
+            keys.update(true);
             let_go(&keys);
             assert!(!keys.now.load(Ordering::Relaxed));
             assert!(!keys.event(R, false, true));
