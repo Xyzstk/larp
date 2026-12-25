@@ -66,8 +66,12 @@ const WSAID_WSASENDMSG: Guid = Guid(
 type Socket = usize;
 type Handle = *mut c_void;
 
-/// Logs `what` for `destination` the first time (no payload, ever).
-fn once(what: &'static str, destination: String) {
+/// Logs `what` once, building the destination only when debug is enabled.
+fn once(what: &'static str, destination: impl FnOnce() -> String) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    let destination = destination();
     static SEEN: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.iter().any(|(w, d)| *w == what && *d == destination) {
@@ -148,7 +152,7 @@ fn reachable(what: &'static str, addr: *const u8, len: i32) -> bool {
     match socket_addr(addr, len) {
         Some(a) if loopback(a.ip()) => true,
         a => {
-            once(what, shown(a));
+            once(what, || shown(a));
             wsa_error(WSAENETUNREACH);
             false
         }
@@ -161,7 +165,7 @@ fn reachable_name(name: Option<String>) -> bool {
     match name {
         Some(name) if !loopback_name(&name) => {
             let literal = name.parse::<IpAddr>().is_ok();
-            once("connect blocked", name);
+            once("connect blocked", || name);
             wsa_error(if literal {
                 WSAENETUNREACH
             } else {
@@ -183,7 +187,7 @@ fn resolvable(name: Option<String>) -> bool {
                 || name.eq_ignore_ascii_case("localhost")
                 || name.parse::<IpAddr>().is_ok()) =>
         {
-            once("name lookup blocked", name);
+            once("name lookup blocked", || name);
             wsa_error(WSAHOST_NOT_FOUND);
             false
         }
@@ -196,7 +200,7 @@ fn reverse_resolvable(ip: Option<IpAddr>) -> bool {
     match ip {
         Some(ip) if loopback(ip) => true,
         ip => {
-            once("reverse lookup blocked", shown(ip));
+            once("reverse lookup blocked", || shown(ip));
             false
         }
     }
@@ -518,7 +522,7 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
     match socket_addr(name, len) {
         Some(a) if loopback(a.ip()) => host_bind(s, name, len),
         Some(a) if a.ip().is_unspecified() => {
-            once("bind narrowed to loopback", a.to_string());
+            once("bind narrowed to loopback", || a.to_string());
             // SAFETY: `socket_addr` checked `len` readable bytes.
             let mut local = unsafe { std::slice::from_raw_parts(name, len as usize) }.to_vec();
             match a {
@@ -528,7 +532,7 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
             host_bind(s, local.as_ptr(), len)
         }
         a => {
-            once("bind blocked", shown(a));
+            once("bind blocked", || shown(a));
             wsa_error(WSAEADDRNOTAVAIL);
             SOCKET_ERROR
         }
@@ -653,7 +657,7 @@ pub extern "system" fn WSALookupServiceBeginA(
         // SAFETY: a non-null lookup points to the caller's handle slot.
         unsafe { lookup.write(std::ptr::null_mut()) };
     }
-    once("name-space query blocked", "any".into());
+    once("name-space query blocked", || "any".into());
     wsa_error(WSASERVICE_NOT_FOUND);
     SOCKET_ERROR
 }
@@ -744,7 +748,7 @@ pub extern "system" fn WinHttpConnect(
     if let Some(name) = wide(server)
         && !loopback_name(&name)
     {
-        once("HTTP connection blocked", format!("{name}:{port}"));
+        once("HTTP connection blocked", || format!("{name}:{port}"));
         // SAFETY: no pointers.
         unsafe { SetLastError(ERROR_WINHTTP_CANNOT_CONNECT) };
         return std::ptr::null_mut();
@@ -764,7 +768,7 @@ pub extern "system" fn WinHttpOpen(
     flags: u32,
 ) -> Handle {
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
-        once("HTTP proxy ignored", format!("access type {access}"));
+        once("HTTP proxy ignored", || format!("access type {access}"));
     }
     host!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle)(
         agent,
@@ -783,7 +787,7 @@ pub extern "system" fn WinHttpSetOption(
     len: u32,
 ) -> i32 {
     if option == WINHTTP_OPTION_PROXY {
-        once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
+        once("HTTP proxy ignored", || "WINHTTP_OPTION_PROXY".into());
         return 1;
     }
     host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32)(
@@ -793,7 +797,7 @@ pub extern "system" fn WinHttpSetOption(
 
 /// Proxy auto-detection asks the network (DHCP, DNS, a PAC download).
 fn no_auto_proxy() -> u32 {
-    once("HTTP proxy auto-detection blocked", "WPAD/PAC".into());
+    once("HTTP proxy auto-detection blocked", || "WPAD/PAC".into());
     ERROR_WINHTTP_AUTODETECTION_FAILED
 }
 
@@ -901,6 +905,17 @@ mod tests {
     use std::net::Ipv6Addr;
 
     #[test]
+    fn once_defers_destination_formatting_until_debug_is_enabled() {
+        let called = std::cell::Cell::new(false);
+        let debug_enabled = tracing::enabled!(tracing::Level::DEBUG);
+        once("lazy destination test", || {
+            called.set(true);
+            "destination".to_owned()
+        });
+        assert_eq!(called.get(), debug_enabled);
+    }
+
+    #[test]
     fn blocked_name_space_queries_clear_the_handle() {
         let begins: [extern "system" fn(*const c_void, u32, *mut Handle) -> i32; 2] =
             [WSALookupServiceBeginA, WSALookupServiceBeginW];
@@ -908,7 +923,10 @@ mod tests {
             let mut lookup: Handle = std::ptr::dangling_mut::<c_void>().cast();
             assert_eq!(begin(std::ptr::null(), 0, &mut lookup), SOCKET_ERROR);
             assert!(lookup.is_null());
-            assert_eq!(begin(std::ptr::null(), 0, std::ptr::null_mut()), SOCKET_ERROR);
+            assert_eq!(
+                begin(std::ptr::null(), 0, std::ptr::null_mut()),
+                SOCKET_ERROR
+            );
         }
     }
 
@@ -986,7 +1004,10 @@ mod tests {
             Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443))
         );
         let raw_v6 = Ipv6Addr::LOCALHOST.octets();
-        assert_eq!(raw_ip(raw_v6.as_ptr().cast(), 15, i32::from(AF_INET6)), None);
+        assert_eq!(
+            raw_ip(raw_v6.as_ptr().cast(), 15, i32::from(AF_INET6)),
+            None
+        );
         assert!(raw_ip(raw_v6.as_ptr().cast(), 16, i32::from(AF_INET6)).is_some());
         assert_eq!(socket_addr(v4.as_ptr(), -1), None);
         assert_eq!(raw_ip(v4.as_ptr().cast(), -1, i32::from(AF_INET)), None);
