@@ -880,6 +880,17 @@ fn footer_links_settings_and_mods() {
     );
 }
 
+#[test]
+fn settings_opens_the_players_own_file() {
+    let mut h = harness(demo_app("ui-own-file"), [1400.0, 800.0]);
+    h.state_mut().app.page = Page::Settings;
+    h.run_steps(3);
+    let name = h.state().app.variables_file();
+    click_in_view(&mut h, &format!("Open {name}"));
+    let opened = h.state().app.opened.clone();
+    assert!(opened.len() == 1 && opened[0].ends_with(name), "{opened:?}");
+}
+
 /// What LARP's Linux start script does not read is shown switched off, with the
 /// reason. The system is a field of the app, so this is checked on any system.
 #[test]

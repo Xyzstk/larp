@@ -118,6 +118,7 @@ pub struct Task {
 }
 
 pub mod own_folder;
+mod own_settings;
 pub mod verify;
 
 /// The two halves of the Mods page.
@@ -156,6 +157,7 @@ pub enum Action {
     OpenMods,
     BrowseMods,
     OpenLarp,
+    OpenVariables,
     CheckFiles,
     CheckUpdates,
     RefreshReleases,
@@ -1097,28 +1099,68 @@ impl App {
     }
     const GAME_OPEN: &'static str = "The game is open. Change this in its F10 menu, or close the game first: while it runs it would write over what the launcher sets.";
 
+    /// Read the variables that an F10 edit may remove, not a cached copy.
+    fn read_game_file_env(&self) -> Result<(PathBuf, KeyValueFile), String> {
+        if let Some(why) = self.write_blocked(Target::Env) {
+            return Err(why);
+        }
+        let path = self.places().env_file;
+        let env = KeyValueFile::load(&path, larp::env_dialect(self.os))
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        Ok((path, env))
+    }
+
     /// Writes `value` to F10's file and takes the variable of the same meaning out.
-    /// Returns whether there was one. The file goes first: when it cannot be written
-    /// the variable still holds the choice. All files are read again before that.
+    /// This is an explicit new choice made by the player, not a migration.
     fn write_game_file(
         &mut self,
         entry: &'static Shared,
         setting: &'static Setting,
         value: Option<&str>,
     ) -> Result<bool, String> {
-        if let Some(why) = self.write_blocked(Target::Env) {
-            return Err(why);
-        }
-        let path = self.places().env_file;
-        let mut env = KeyValueFile::load(&path, larp::env_dialect(self.os))
-            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        let (path, env) = self.read_game_file_env()?;
+        self.write_game_file_from_env(entry, setting, value, &path, env)
+    }
+
+    /// Moves a variable without changing its value. Read each variable again,
+    /// even if the earlier list had another value or the player removed it.
+    fn move_game_file_variable(
+        &mut self,
+        entry: &'static Shared,
+        setting: &'static Setting,
+    ) -> Result<Option<&'static str>, String> {
+        let (path, env) = self.read_game_file_env()?;
+        let Some(value) = env
+            .get(setting.key)
+            .filter(|raw| !raw.trim().is_empty())
+            .and_then(|raw| entry.listed(&raw))
+        else {
+            // There is nothing F10 can represent now; leave the file alone.
+            self.env = env;
+            return Ok(None);
+        };
+        self.write_game_file_from_env(entry, setting, Some(value), &path, env)?;
+        Ok(Some(value))
+    }
+
+    /// The file goes first: when it cannot be written the freshly read
+    /// variable still holds the player's choice.
+    fn write_game_file_from_env(
+        &mut self,
+        entry: &'static Shared,
+        setting: &'static Setting,
+        value: Option<&str>,
+        path: &Path,
+        mut env: KeyValueFile,
+    ) -> Result<bool, String> {
         self.reload_game_settings();
-        if let Some(files) = &mut self.game_settings {
-            files.write(entry, value)?;
-        }
+        let Some(files) = &mut self.game_settings else {
+            return Err("The game's settings folder is no longer available.".to_owned());
+        };
+        files.write(entry, value)?;
         let had = env.remove(setting.key);
         if had {
-            env.save(&path)
+            env.save(path)
                 .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
         }
         self.env = env;
@@ -1130,17 +1172,23 @@ impl App {
             self.notify(NoticeKind::Error, Self::GAME_OPEN);
             return;
         }
+        self.reread_variables();
+        if let Some(why) = self.write_blocked(Target::Env) {
+            self.notify(NoticeKind::Error, why);
+            return;
+        }
         let mut moved = Vec::new();
-        for (setting, value) in self.fixed_by_variables() {
+        for (setting, _) in self.fixed_by_variables() {
             let Some(entry) = self.in_game_file(setting) else {
                 continue;
             };
-            match self.write_game_file(entry, setting, Some(value)) {
-                Ok(_) => moved.push(format!(
+            match self.move_game_file_variable(entry, setting) {
+                Ok(Some(value)) => moved.push(format!(
                     "{} ({})",
                     setting.label,
                     setting.describe(Some(value))
                 )),
+                Ok(None) => {}
                 Err(e) => {
                     self.notify(NoticeKind::Error, e);
                     break;
@@ -1217,6 +1265,9 @@ impl App {
             );
             return false;
         };
+        if target == Target::Env {
+            self.reread_variables();
+        }
         if let Some(why) = self.write_blocked(target) {
             self.notify(NoticeKind::Error, why);
             return false;
@@ -1251,6 +1302,7 @@ impl App {
             self.notify(NoticeKind::Error, Self::GAME_OPEN);
             return;
         }
+        self.reread_variables();
         let mut n = 0;
         // F10's files first. A setting with a line among the variables as well is
         // counted there.
@@ -1314,6 +1366,7 @@ impl App {
             );
             return;
         }
+        self.reread_variables();
         preset.apply(&mut self.env);
         self.save_env();
     }
@@ -1918,10 +1971,12 @@ impl App {
                 self.look_for_safe_mode(began);
             }
         }
-        // While Settings is open it follows what is changed in the F10 menu.
+        // While Settings is open it follows what is changed in the F10 menu, and in the
+        // player's own file by hand.
         if self.page == Page::Settings
             && self.game_settings_read.elapsed() > std::time::Duration::from_secs(1)
         {
+            self.reread_variables();
             self.reload_game_settings();
         }
         if let Some(ended) = self.running.as_mut().and_then(|r| r.poll()) {
@@ -2077,6 +2132,12 @@ impl App {
                 Action::OpenLarp,
             ),
             e(
+                "Open my settings file",
+                &format!("{} edit variables own text", self.variables_file()),
+                "File",
+                Action::OpenVariables,
+            ),
+            e(
                 "Check game files",
                 "verify damaged corrupt missing broken rpf crash repair",
                 "Action",
@@ -2159,6 +2220,7 @@ impl App {
                 self.section_pick = Some(FOLDERS_SECTION);
             }
             Action::OpenLarp => self.open_folder(&self.larp_root()),
+            Action::OpenVariables => self.open_variables_file(),
             Action::CheckFiles => {
                 self.page = Page::Settings;
                 self.jump_to = Some(FOLDERS_SECTION);

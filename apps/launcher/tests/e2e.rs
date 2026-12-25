@@ -1331,6 +1331,58 @@ fn folder_edits_keep_the_other_runtime_override_and_refuse_unreadable_files() {
     }
 }
 
+/// The button for the player's own file makes it once, and what is written there by
+/// hand while the launcher is open is neither lost nor overlooked.
+#[test]
+fn the_players_own_settings_file_is_made_once_and_hand_edits_are_kept() {
+    for (os, name, comment) in [(Os::Windows, "user.env", '#'), (Os::Linux, "launch.ini", ';')] {
+        let (_, mut app) = app_here(name);
+        app.os = os;
+        let path = app.places().env_file;
+        assert_eq!(path.file_name().unwrap(), name);
+        let _ = std::fs::remove_file(&path);
+        app.reload_files();
+
+        app.open_variables_file();
+        assert_eq!(app.opened.last().unwrap(), &path.to_string_lossy());
+        let made = read(&path);
+        assert!(made.starts_with(comment) && made.lines().count() == 1, "{made}");
+        assert!(app.env.keys().is_empty(), "a comment sets nothing");
+
+        // Written by hand while the launcher is open, then a row is changed.
+        std::fs::write(&path, format!("{made}LARP_MINE=7\n")).unwrap();
+        assert!(app.set_setting(setting("LARP_PRELOAD_THREADS"), Some("low")));
+        let both = read(&path);
+        assert!(
+            both.contains("LARP_MINE=7") && both.contains("LARP_PRELOAD_THREADS"),
+            "{both}"
+        );
+        // Opened again, the file is as it was.
+        app.open_variables_file();
+        assert_eq!(read(&path), both);
+
+        // Settings follows the file while it is open.
+        std::fs::write(&path, "LARP_PRELOAD_THREADS=high\n").unwrap();
+        app.page = Page::Settings;
+        wait(&mut app, "the value written by hand", |a| {
+            a.setting_value(setting("LARP_PRELOAD_THREADS")).as_deref() == Some("high")
+        });
+
+        // A file that is no text any more is left alone.
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(!app.set_setting(setting("LARP_PRELOAD_THREADS"), Some("low")));
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, 0x00]);
+    }
+
+    // With no LARP there is no folder to put it in.
+    let (d, mut app) = app_here("own-file-no-larp");
+    let empty = d.home.join("nothing here");
+    app.cfg.larp_root = empty.to_string_lossy().into_owned();
+    app.open_variables_file();
+    assert_eq!(last_kind(&app), NoticeKind::Error);
+    assert!(app.opened.is_empty() && !empty.exists());
+}
+
 #[test]
 fn settings_and_statistics_that_cannot_be_read_are_not_written_over() {
     let home = scratch("own-files-kept");
@@ -1627,6 +1679,67 @@ fn a_choice_in_the_launcher_leaves_f10_free_to_change_it() {
     );
     assert_eq!(read(&own.with_file_name("menu_style.ini")), "");
     assert_eq!(read(&env), "# My own switches\r\nLARP_DLSS_PRESET=K\r\n");
+}
+
+/// The parser's cached preview can be stale if the editor saved just before
+/// the player asks to move values to F10, rather than choosing new values.
+#[test]
+fn moving_variables_to_f10_uses_the_hand_edited_value() {
+    let (d, mut app) = windows_app("f10-move-fresh");
+    let env = d.larp_root.join("user.env");
+    let own = app.saves_folder().join("settings.ini");
+    assert_eq!(
+        app.setting_value(setting("LARP_FRAME_GENERATION")).as_deref(),
+        Some("2x")
+    );
+    let before = read(&env);
+    assert!(before.contains("LARP_FRAME_GENERATION=2x"));
+    let changed = before.replace("LARP_FRAME_GENERATION=2x", "LARP_FRAME_GENERATION=4x");
+    std::fs::write(&env, format!("{changed}LARP_MINE=7\r\n")).unwrap();
+    // Do not poll/reload: the app still has 2x in its preview.
+    assert_eq!(
+        app.setting_value(setting("LARP_FRAME_GENERATION")).as_deref(),
+        Some("2x")
+    );
+    app.free_for_f10();
+    let text = read(&own);
+    assert!(text.contains("frame_generation = 4x"), "{text}");
+    assert!(!text.contains("frame_generation = 2x"), "{text}");
+    let kept = read(&env);
+    assert!(!kept.contains("LARP_FRAME_GENERATION="), "{kept}");
+    assert!(kept.contains("LARP_MINE=7"), "{kept}");
+}
+
+#[test]
+fn moving_variables_to_f10_leaves_new_unlisted_or_unreadable_values_alone() {
+    for (tag, replacement) in [
+        ("f10-move-unlisted", "LARP_FRAME_GENERATION=not-a-choice\r\n"),
+        ("f10-move-empty", "LARP_FRAME_GENERATION=\r\n"),
+        ("f10-move-removed", ""),
+    ] {
+        let (d, mut app) = windows_app(tag);
+        let env = d.larp_root.join("user.env");
+        let own = app.saves_folder().join("settings.ini");
+        let before = read(&env);
+        assert!(before.contains("LARP_FRAME_GENERATION=2x\r\n"));
+        let changed = before.replace("LARP_FRAME_GENERATION=2x\r\n", replacement);
+        std::fs::write(&env, &changed).unwrap();
+        app.free_for_f10();
+        let text = read(&own);
+        assert!(!text.contains("frame_generation"), "{text}");
+        assert!(text.contains("reflex = boost"), "{text}");
+        assert_eq!(read(&env), changed.replace("LARP_REFLEX=boost\r\n", ""));
+    }
+
+    let (d, mut app) = windows_app("f10-move-unreadable");
+    let env = d.larp_root.join("user.env");
+    let own = app.saves_folder().join("settings.ini");
+    let bytes = [0xff, 0xfe, 0x00];
+    std::fs::write(&env, bytes).unwrap();
+    app.free_for_f10();
+    assert_eq!(last_kind(&app), NoticeKind::Error);
+    assert_eq!(std::fs::read(&env).unwrap(), bytes);
+    assert!(!own.exists());
 }
 
 /// Lines already in user.env, from the launcher of v1.4-rc.3 or from the player.

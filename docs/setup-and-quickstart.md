@@ -24,8 +24,8 @@ Larp\
 ├── series-s.cmd
 ├── series-x.cmd
 ├── options.ini
-├── user.env              (optional — your own LARP_* variables, one NAME=value a line; copy user.example.env. Updates keep it)
-├── user.ps1              (optional — your own launch settings in PowerShell; copy user.example.ps1. Updates keep it)
+├── user.env              (optional — your own LARP_* variables, one NAME=value a line. The launcher's Settings has a button that makes and opens it. The game does not read user.example.env. Updates keep it)
+├── user.ps1              (optional — your own launch settings in PowerShell; copy user.example.ps1, which the game does not read. Updates keep it)
 ├── controls.ini          (optional — see docs/controls.example.ini)
 ├── game-dir.txt          (created by configure.cmd)
 ├── cache\, data\, logs\  (created by series-s.cmd / series-x.cmd: shader cache, saves and settings, play.log)

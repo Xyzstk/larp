@@ -3,6 +3,7 @@
 //! the control to its right. Jump links at the top lead to the sections.
 
 use super::{folder_rows, recommend};
+use crate::core::Os;
 use crate::core::config::{Theme, WhilePlaying};
 use crate::core::larp::InputPreset;
 use crate::core::settings_schema::{self, Kind, Setting};
@@ -410,6 +411,24 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             });
         },
     );
+    let own = app.variables_file();
+    let help = match app.os {
+        Os::Windows => {
+            "For LARP_ lines of your own that have no row here. The game reads user.env and not user.example.env, which only shows examples. What you write counts at the next start."
+        }
+        Os::Linux => {
+            "For LARP_ lines of your own that have no row here. What you write counts at the next start."
+        }
+    };
+    w::field(ui, p, "Your own settings file", "", help, "", |ui, _| {
+        if ui
+            .button(format!("Open {own}"))
+            .on_hover_text("Opens it in a text editor, and makes the file first if there is none")
+            .clicked()
+        {
+            app.run_action(Action::OpenVariables);
+        }
+    });
     if switch_row(
         ui,
         p,

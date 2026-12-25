@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Opening web pages and folders, and asking the desktop for a folder. Only
-//! `https://` addresses and existing folders are ever handed to the system, and
-//! never through a shell.
+//! Opening web pages, folders and the player's own settings file, and asking the
+//! desktop for a folder. Only `https://` addresses, existing folders and that one file
+//! are ever handed to the system, and never through a shell.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -95,6 +95,26 @@ pub fn open_folder(dir: &Path, failed: Failed) -> Result<(), String> {
         opener(),
         &[dir.as_os_str()],
         &dir.to_string_lossy(),
+        opened,
+        failed,
+    )
+}
+
+/// Opens a text file for editing. Windows knows no program for a name like `user.env`
+/// and would ask for one, so there it is Notepad, which every Windows has.
+pub fn open_text_file(path: &Path, failed: Failed) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("{} does not exist yet.", path.display()));
+    }
+    let editor = if cfg!(windows) {
+        "notepad.exe"
+    } else {
+        opener()
+    };
+    start(
+        editor,
+        &[path.as_os_str()],
+        &path.to_string_lossy(),
         opened,
         failed,
     )
@@ -213,6 +233,7 @@ mod tests {
             assert!(check_web_url(bad).is_err(), "{bad}");
         }
         assert!(open_folder(Path::new("Z:\\no\\such\\folder\\here"), Box::new(|_| {})).is_err());
+        assert!(open_text_file(Path::new("Z:\\no\\such\\user.env"), Box::new(|_| {})).is_err());
     }
 
     #[test]

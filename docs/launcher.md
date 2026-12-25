@@ -83,6 +83,8 @@ Each switch of [Environment variables](environment-variables.md) that players us
 
 Your comments, the order of your lines and the file's line endings are kept. **Default** removes a line so LARP's own default applies, and **Reset LARP settings to defaults** does that for every row while leaving lines the launcher does not manage. Switches that are not in every build are marked **[Experimental]**.
 
+**Open user.env** (Linux: **Open launch.ini**), under **Game and folders**, opens that file in a text editor for lines of your own, and makes it first if there is none. The game reads `user.env` and not `user.example.env`, which only shows examples. The launcher reads the file again before it changes it, so lines you add meanwhile stay.
+
 ### Recommended settings
 
 **Use recommended settings**, at the top of the page, looks up your card in the same table as **Recommend settings for my PC** in the F10 menu (see [Recommended settings](recommended-settings.md)). A window lists every change: what it will be, what it is now, and why. Untick a line to keep your own choice. The console is not ticked when you already have saves. Nothing is written before you choose **Set these**.
