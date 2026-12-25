@@ -92,8 +92,8 @@ pub(crate) struct Watcher {
     pub shown_instead: fn(&Built) -> Option<u32>,
 }
 
-/// The modules that follow prompts: the key routes and the key page.
-static WATCHERS: [OnceLock<Watcher>; 2] = [const { OnceLock::new() }; 2];
+/// The modules that follow prompts: the key routes, the key page, and carry-on-R.
+static WATCHERS: [OnceLock<Watcher>; 3] = [const { OnceLock::new() }; 3];
 
 /// Adds a watcher; `false` when there is no room for another.
 pub(crate) fn watch(watcher: Watcher) -> bool {
@@ -179,6 +179,7 @@ unsafe extern "system" fn text_hook(prompt: usize, b: usize, c: usize, d: usize)
 /// # Safety
 /// The title's call.
 unsafe extern "system" fn world_hook(world: usize, prompt: usize, c: usize, d: usize) -> usize {
+    let _carry = crate::carryprobe::world_scope(world);
     // SAFETY: the title's call of the function hooked.
     unsafe { build(&ORIGINAL_WORLD, Building { prompt, widget: 0, world }, [world, prompt, c, d]) }
 }

@@ -73,6 +73,7 @@ mod mousesens;
 pub mod nativekbm;
 pub mod nativeprompts;
 mod playerstate;
+mod carryprobe;
 mod promptwatch;
 mod titletext;
 mod triggerpressure;

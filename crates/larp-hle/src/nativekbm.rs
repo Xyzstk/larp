@@ -320,6 +320,7 @@ pub(crate) fn add_motion(dx: i32, dy: i32) {
 /// next update lets go of every key and button.
 pub(crate) fn focus_lost() {
     if on() {
+        crate::carryprobe::on_focus_lost();
         crate::fishing_mouse::consumer::clear();
         LET_GO.store(true, Ordering::Release);
     }
@@ -395,6 +396,7 @@ fn before_update() {
     send_motion();
     crate::playerstate::tick();
     crate::keymap::prompt_world_tick();
+    crate::carryprobe::tick();
 }
 
 /// The counts since the last update as `MOUSE_X/Y`: the flight stick's
@@ -589,6 +591,10 @@ fn deliver(key: u32, level: f32, event: Event) {
     }
     if crate::fishing_mouse::KEYS.contains(&key) && level == 0.0 && down_as.is_some() {
         reel::key_edge(key, key, false);
+    }
+    if (down_as.is_none() || level == 0.0) && crate::carryprobe::takes_key(key, level > 0.0) {
+        lock(&SOURCES).forget(key);
+        return;
     }
     if forward(&Event { id: (param << 8) | (event.id & 0xff), ..event }) {
         lock(&SOURCES).queued(key, param, level);

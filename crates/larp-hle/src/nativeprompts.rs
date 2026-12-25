@@ -26,6 +26,7 @@ use std::sync::{Arc, OnceLock, Weak, atomic::AtomicU64};
 use larp_game::prompts::native::{self, Direction, KeyRow, Sources, Stick};
 use larp_loader::HookSet;
 
+use crate::carryprobe;
 use crate::firstbinding;
 use crate::fishing_mouse;
 use crate::inputrules::{self, AxisMode, MouseAxis};
@@ -293,7 +294,21 @@ fn key_rows(bindings: &[keymap::Binding]) -> Vec<KeyRow> {
         keys: [Some(if row.axis == MouseAxis::X { MOUSE_X } else { MOUSE_Y }), None],
         ..mouse_row(crate::namehash::joaat(row.action), row.contexts.clone())
     });
-    bindings.iter().filter_map(key_row).chain(mouse_rows).collect()
+    bindings.iter().filter_map(key_row).chain(mouse_rows).chain(carry_row(bindings)).collect()
+}
+
+/// The carry prompt, which `crate::carryprobe` gives a key of its own.
+fn carry_row(bindings: &[keymap::Binding]) -> Option<KeyRow> {
+    Some(KeyRow {
+        action: carryprobe::CARRY_TOKEN_HASH,
+        direction: None,
+        keys: carryprobe::prompt_keys(bindings)?,
+        contexts: Vec::new(),
+        stick: None,
+        buttons: Vec::new(),
+        pad_sources: Vec::new(),
+        menu: false,
+    })
 }
 
 /// An action the mouse's movement does.
@@ -1039,6 +1054,22 @@ mod tests {
                 assert_eq!((row.direction, row.keys[0], row.stick), (None, Some(source), Some(Stick::Right)), "{action}");
             }
         }
+    }
+
+    /// The text of a carry prompt names a hash the title has no action for: without a row the
+    /// prompts would show the pad's button.
+    #[test]
+    fn the_carry_prompt_shows_the_players_key_for_it() {
+        let mut table = default_table();
+        let keys = |table: &[keymap::Binding]| {
+            let rows = key_rows(table);
+            rows.iter().find(|row| row.action == carryprobe::CARRY_TOKEN_HASH).map(|row| row.keys[0])
+        };
+        assert_eq!(keys(&table), Some(Some(u32::from(b'R'))));
+        for binding in table.iter_mut().filter(|b| b.action == "INPUT_PICKUP_CARRIABLE") {
+            binding.keys = [Some(u32::from(b'G')), None];
+        }
+        assert_eq!(keys(&table), Some(Some(u32::from(b'G'))));
     }
 
     #[test]

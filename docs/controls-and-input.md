@@ -38,7 +38,10 @@ mouse device beside the pad and maps keys to the game's actions, so:
 - in minigames that read how far a trigger is pushed, the mouse buttons press slowly; roll the
   wheel to hold the pressure;
 - a reel is turned by moving the mouse in circles, or with A, S, D and W; with
-  `LARP_NATIVE_REEL_MOUSE=0` the mouse stays the camera's there.
+  `LARP_NATIVE_REEL_MOUSE=0` the mouse stays the camera's there;
+- while a prompt to carry somebody is on screen, the key for it (R, or the one you set) does that
+  and does not reload; looting stays on E. This knows the English and the Chinese prompt; in other
+  languages carrying is on E too. `LARP_CARRY_ON_R=0` puts it on E everywhere.
 
 While it is on, `LARP_CONTROLS=direct` and the direct mouse camera do nothing, and the stand-in
 pad presses nothing for the keyboard; its hotkeys (`F5`, `F6`, `F11`, `[`, `]`) are off. If the

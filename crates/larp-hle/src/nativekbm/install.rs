@@ -41,6 +41,7 @@ const PARTS: &[Part] = &[
     crate::firstbinding::PART,
     crate::promptwatch::PART,
     crate::nativeprompts::PART,
+    crate::carryprobe::PART,
     crate::titletext::PART,
 ];
 
