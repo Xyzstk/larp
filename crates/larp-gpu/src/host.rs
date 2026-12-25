@@ -8693,6 +8693,9 @@ pub(crate) struct HostList {
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
+    /// The frame the list was opened in, or for the part after a cut the one
+    /// its recording began in ([`HostList::records_in_frame_of`]).
+    frame: std::sync::atomic::AtomicU64,
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
@@ -19906,6 +19909,7 @@ impl Host {
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
+                frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
@@ -25259,6 +25263,8 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        // Here and not at the reset alone: a list from the pool is opened without one.
+        self.frame.store(crate::frame::current(), Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -27763,6 +27769,23 @@ impl HostList {
     /// The list's number since its last reset ([`HostList::id`]).
     pub(crate) fn id(&self) -> u64 {
         self.id.load(Ordering::Relaxed)
+    }
+
+    /// The frame token shared by every RR observation made while this
+    /// command-list recording is being built.
+    pub(crate) fn frame(&self) -> u64 {
+        self.frame.load(Ordering::Relaxed)
+    }
+
+    /// The list goes on with the recording of `earlier`, which is cut there: one
+    /// recording has one frame token, in whichever part of it a pass is drawn.
+    pub(crate) fn records_in_frame_of(&self, earlier: &HostList) {
+        self.frame.store(earlier.frame(), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_frame_for_test(&self, frame: u64) {
+        self.frame.store(frame, Ordering::Relaxed);
     }
 
     /// What `crate::barriers` keeps of the list's draws and barrier calls.
@@ -41680,6 +41703,7 @@ pub(crate) mod pix_test_support {
             card_declared: Mutex::default(),
             card_closed: Mutex::default(),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
+            frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),

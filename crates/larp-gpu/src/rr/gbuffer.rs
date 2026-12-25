@@ -18,10 +18,13 @@
 //! check for a candidate, a submitted list one atomic load; a lock is taken
 //! for the pass alone, about once a frame.
 
-use std::sync::Mutex;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use super::Fallback;
 use crate::host::HostList;
+use crate::resource::HostTexture;
 
 /// One render target of a bind: the title's texture (its object's address),
 /// the host texture that stood for it at the bind (to tell a reused title
@@ -31,6 +34,10 @@ use crate::host::HostList;
 pub(crate) struct Target {
     pub(crate) title: usize,
     pub(crate) host: usize,
+    /// Unique host texture identity, distinct from a recycled COM address.
+    pub(crate) host_id: u64,
+    /// The host allocation can overlap another alias-pool resource.
+    pub(crate) pooled: bool,
     pub(crate) format: u32,
     pub(crate) size: [u32; 2],
 }
@@ -68,6 +75,13 @@ pub(crate) struct Bound {
     /// The submission that ran that recording; 0 while it is the list's
     /// alone.
     pub(crate) submission_seq: u64,
+    /// Number of alias barriers before this pass in its recording.
+    alias_event_count: usize,
+    /// Global alias generation at the point this pass was submitted.
+    alias_global_generation: u64,
+    /// Alias generation and activation state at the point this pass was drawn.
+    alias_generation: [u64; READ],
+    alias_active: [bool; READ],
 }
 
 /// What there is for a render size.
@@ -126,7 +140,7 @@ impl Bind {
         let [first, second, third, ..] = self.targets;
         let targets = [first, second, third];
         let size = first.size;
-        let whole = |t: &Target| t.title != 0 && t.host != 0 && t.size == size;
+        let whole = |t: &Target| t.title != 0 && t.host != 0 && t.host_id != 0 && t.size == size;
         if size[0] == 0
             || size[1] == 0
             || !targets.iter().all(whole)
@@ -215,6 +229,155 @@ impl Forgotten {
     }
 }
 
+/// State of one placed texture across aliasing barriers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AliasState {
+    generation: u64,
+    active: bool,
+}
+
+impl Default for AliasState {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            active: true,
+        }
+    }
+}
+
+/// Per-resource activation state and a global generation for NULL alias barriers.
+#[derive(Default)]
+struct AliasTracker {
+    resources: HashMap<u64, AliasState>,
+    global_generation: u64,
+    /// Cumulative totals shared by the independent minute and diagnostic reports.
+    #[cfg(any(feature = "diagnostics", test))]
+    barriers: AliasingBarriers,
+}
+
+/// The title's aliasing barriers that can retire a G-buffer pass, by form,
+/// counted on the list that records them and summed as it is submitted.
+#[cfg(any(feature = "diagnostics", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AliasingBarriers {
+    /// With a NULL side: it may hand over any texture in the alias pool.
+    pub(crate) null_side: u64,
+    /// Without a NULL side, naming a texture in the alias pool.
+    pub(crate) pooled: u64,
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+impl AliasingBarriers {
+    fn add(&mut self, other: AliasingBarriers) {
+        self.null_side = self.null_side.saturating_add(other.null_side);
+        self.pooled = self.pooled.saturating_add(other.pooled);
+    }
+
+    pub(crate) fn any(self) -> bool {
+        self.null_side != 0 || self.pooled != 0
+    }
+}
+
+/// An aliasing barrier in recording order. The host references keep the
+/// tracked textures alive until the command list is submitted and accounted.
+#[derive(Clone, Default)]
+struct AliasEvent {
+    before: Option<u64>,
+    after: Option<u64>,
+    /// A NULL operand can alias any target sharing the pool. Independent
+    /// host allocations cannot overlap it.
+    wildcard: bool,
+    _before: Option<Arc<HostTexture>>,
+    _after: Option<Arc<HostTexture>>,
+}
+
+impl std::fmt::Debug for AliasEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AliasEvent")
+            .field("before", &self.before)
+            .field("after", &self.after)
+            .field("wildcard", &self.wildcard)
+            .finish()
+    }
+}
+
+impl AliasEvent {
+    fn of(
+        before: Option<Arc<HostTexture>>,
+        after: Option<Arc<HostTexture>>,
+        wildcard: bool,
+    ) -> Self {
+        Self {
+            before: before.as_ref().map(|host| host.id()),
+            after: after.as_ref().map(|host| host.id()),
+            wildcard,
+            _before: before,
+            _after: after,
+        }
+    }
+
+    #[cfg(test)]
+    fn ids(before: Option<u64>, after: Option<u64>) -> Self {
+        Self {
+            before,
+            after,
+            wildcard: before.is_none() || after.is_none(),
+            _before: None,
+            _after: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn touches(&self, id: u64, pooled: bool) -> bool {
+        (self.wildcard && pooled) || self.names(id)
+    }
+
+    /// Whether the barrier hands the memory of texture `id` over, to it or
+    /// from it. One naming the same texture on both sides hands nothing over.
+    fn names(&self, id: u64) -> bool {
+        self.before != self.after && (self.before == Some(id) || self.after == Some(id))
+    }
+
+    fn apply_to(&self, id: u64, state: &mut AliasState) {
+        if self.before == Some(id) && self.after != Some(id) {
+            state.generation = state.generation.wrapping_add(1);
+            state.active = false;
+        }
+        if self.after == Some(id) && self.before != Some(id) {
+            state.generation = state.generation.wrapping_add(1);
+            state.active = true;
+        }
+        if self.lets_any_be_active() && self.before != Some(id) {
+            state.active = true;
+        }
+    }
+
+    /// The side after is NULL, or outside the pool behind a NULL before: the title
+    /// may go on in any texture of the pool but the one it gives away here. What
+    /// was drawn into it before stays retired by its generation.
+    fn lets_any_be_active(&self) -> bool {
+        self.wildcard && self.after.is_none()
+    }
+
+    fn apply(&self, aliases: &mut AliasTracker) {
+        if self.wildcard {
+            aliases.global_generation = aliases.global_generation.wrapping_add(1);
+        }
+        if self.lets_any_be_active() {
+            for (&id, state) in &mut aliases.resources {
+                if self.before != Some(id) {
+                    self.apply_to(id, state);
+                }
+            }
+        }
+        if self.before != self.after {
+            for id in [self.before, self.after].into_iter().flatten() {
+                self.apply_to(id, aliases.resources.entry(id).or_default());
+            }
+        }
+    }
+}
+
 /// What one recording did to the pass: what it forgot, then what it drew
 /// behind that ([`super::OnList`] keeps it).
 #[derive(Clone, Debug, Default)]
@@ -224,6 +387,10 @@ pub(crate) struct OnList {
     forgotten: Forgotten,
     /// The list's own passes that nothing behind them made it forget.
     passes: Slots,
+    /// Aliasing barriers in their command-list recording order.
+    alias_events: Vec<AliasEvent>,
+    #[cfg(any(feature = "diagnostics", test))]
+    barriers: AliasingBarriers,
 }
 
 impl OnList {
@@ -238,12 +405,77 @@ impl OnList {
                 frame,
                 recording_id,
                 submission_seq: 0,
+                alias_event_count: self.alias_events.len(),
+                alias_global_generation: 0,
+                alias_generation: [0; READ],
+                alias_active: [true; READ],
             },
         );
         // The one before the list is older still.
         if let Some(old) = pushed_out {
             self.forgotten.add(old.size);
         }
+    }
+
+    /// An aliasing barrier on this list. Called for every queue because
+    /// compute/copy work can invalidate a previously submitted G-buffer too.
+    pub(crate) fn aliasing_barrier(
+        &mut self,
+        before: Option<Arc<HostTexture>>,
+        after: Option<Arc<HostTexture>>,
+        wildcard: bool,
+    ) {
+        self.record(AliasEvent::of(before, after, wildcard));
+    }
+
+    /// Keeps `event` if it can retire a pass: it has a NULL side or names a
+    /// pooled texture (the only ones a barrier's operands are resolved to).
+    fn record(&mut self, event: AliasEvent) {
+        let names = event.before.is_some() || event.after.is_some();
+        #[cfg(any(feature = "diagnostics", test))]
+        if event.wildcard {
+            self.barriers.null_side += 1;
+        } else if names {
+            self.barriers.pooled += 1;
+        }
+        if event.wildcard || names {
+            self.alias_events.push(event);
+        }
+    }
+
+    /// The current list's own G-buffer remains usable only if the list itself did
+    /// not give its targets away before the draw, and no later alias barrier reuses
+    /// them. Err: why not, [`Fallback::AliasedWildcard`] when only a barrier with a
+    /// NULL side does. What is submitted so far says nothing here: the list that
+    /// hands a target its memory back may be recorded and still wait to run ahead.
+    pub(crate) fn alias_check_here(&self, bound: &Bound) -> Result<(), Fallback> {
+        let later = self
+            .alias_events
+            .get(bound.alias_event_count..)
+            .unwrap_or_default();
+        let mut pooled = false;
+        for target in &bound.targets {
+            let mut state = AliasState::default();
+            for event in self.alias_events.iter().take(bound.alias_event_count) {
+                event.apply_to(target.host_id, &mut state);
+            }
+            if !state.active || later.iter().any(|event| event.names(target.host_id)) {
+                return Err(Fallback::Aliased);
+            }
+            pooled |= target.pooled;
+        }
+        wildcard_verdict(later.iter().any(|event| event.wildcard), pooled)
+    }
+
+    #[cfg(test)]
+    fn alias_valid_here(&self, bound: &Bound) -> bool {
+        self.alias_check_here(bound).is_ok()
+    }
+
+    /// The aliasing barriers it recorded, by form.
+    #[cfg(test)]
+    pub(crate) fn aliasing_barriers(&self) -> AliasingBarriers {
+        self.barriers
     }
 
     /// The list bound the pass without a target it needs.
@@ -273,17 +505,30 @@ impl OnList {
 
 /// The latest submitted pass per size; one static instance ([`SUBMITTED`]),
 /// and one per test.
-struct Recorder(Mutex<Slots>);
+struct Recorder {
+    slots: Mutex<Slots>,
+    aliases: OnceLock<Mutex<AliasTracker>>,
+}
 
 static SUBMITTED: Recorder = Recorder::new();
 
 impl Recorder {
     const fn new() -> Self {
-        Recorder(Mutex::new([None; SLOTS]))
+        Recorder {
+            slots: Mutex::new([None; SLOTS]),
+            aliases: OnceLock::new(),
+        }
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn aliases(&self) -> std::sync::MutexGuard<'_, AliasTracker> {
+        self.aliases
+            .get_or_init(|| Mutex::new(AliasTracker::default()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// [`submitted`], while `active` says so under the lock: whoever turns
@@ -295,13 +540,33 @@ impl Recorder {
         list: &OnList,
         submission: u64,
     ) -> Option<Bound> {
+        // Alias barriers and passes are interleaved by their recording index.
+        // Submission order, not recording time across command lists, decides
+        // which resource is active when a pass becomes visible to RR.
+        let mut aliases = self.aliases();
         let mut slots = self.slots();
         if !active() {
             return None;
         }
+        #[cfg(any(feature = "diagnostics", test))]
+        aliases.barriers.add(list.barriers);
         list.forgotten.drop_from(&mut slots);
+
+        let mut passes = list.passes;
+        passes.sort_by_key(|pass| pass.map_or(usize::MAX, |bound| bound.alias_event_count));
+        let mut applied = 0;
         let mut kept = None;
-        for &pass in list.passes.iter().flatten() {
+        for mut pass in passes.into_iter().flatten() {
+            while applied < pass.alias_event_count {
+                list.alias_events[applied].apply(&mut aliases);
+                applied += 1;
+            }
+            pass.alias_global_generation = aliases.global_generation;
+            for (i, target) in pass.targets.iter().enumerate() {
+                let state = aliases.resources.get(&target.host_id).copied().unwrap_or_default();
+                pass.alias_generation[i] = state.generation;
+                pass.alias_active[i] = state.active;
+            }
             let pass = Bound {
                 submission_seq: submission,
                 ..pass
@@ -309,7 +574,48 @@ impl Recorder {
             put(&mut slots, pass);
             kept = Some(pass);
         }
+        while applied < list.alias_events.len() {
+            list.alias_events[applied].apply(&mut aliases);
+            applied += 1;
+        }
         kept
+    }
+
+    fn alias_check(&self, bound: &Bound) -> Result<(), Fallback> {
+        let aliases = self.aliases();
+        let mut pooled = false;
+        for (i, target) in bound.targets.iter().enumerate() {
+            let state = aliases
+                .resources
+                .get(&target.host_id)
+                .copied()
+                .unwrap_or_default();
+            if !(bound.alias_active[i]
+                && state.active
+                && state.generation == bound.alias_generation[i])
+            {
+                return Err(Fallback::Aliased);
+            }
+            pooled |= target.pooled;
+        }
+        wildcard_verdict(
+            bound.alias_global_generation != aliases.global_generation,
+            pooled,
+        )
+    }
+
+    #[cfg(test)]
+    fn alias_valid(&self, bound: &Bound) -> bool {
+        self.alias_check(bound).is_ok()
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn barriers(&self) -> AliasingBarriers {
+        self.aliases().barriers
+    }
+
+    fn forget_resource(&self, id: u64) {
+        self.aliases().resources.remove(&id);
     }
 
     fn latest_for(&self, render: [u32; 2]) -> Found {
@@ -322,7 +628,13 @@ impl Recorder {
     }
 
     fn reset(&self, keep: Option<u64>) {
-        for slot in self.slots().iter_mut() {
+        let mut aliases = self.aliases();
+        let mut slots = self.slots();
+        if keep.is_none() {
+            aliases.resources.clear();
+            aliases.global_generation = 0;
+        }
+        for slot in slots.iter_mut() {
             if keep.is_none_or(|k| slot.is_some_and(|b| b.frame < k)) {
                 *slot = None;
             }
@@ -370,6 +682,43 @@ pub(crate) fn latest_submitted_for(render: [u32; 2]) -> Found {
     SUBMITTED.latest_for(render)
 }
 
+/// Whether a submitted pass still names the active incarnation of every
+/// target: a barrier after it that hands a target over retires it
+/// ([`Fallback::Aliased`]), and so does one with a NULL side if a target lies
+/// in the alias pool ([`Fallback::AliasedWildcard`]).
+pub(crate) fn alias_check(bound: &Bound) -> Result<(), Fallback> {
+    SUBMITTED.alias_check(bound)
+}
+
+/// The verdict on a pass whose targets no later barrier names, when a barrier
+/// with a NULL side came after it (`wildcard`): refused if a target lies in the
+/// alias pool, the only memory such a barrier can hand over; kept otherwise,
+/// and counted as kept.
+fn wildcard_verdict(wildcard: bool, pooled: bool) -> Result<(), Fallback> {
+    if !wildcard {
+        return Ok(());
+    }
+    if pooled {
+        return Err(Fallback::AliasedWildcard);
+    }
+    #[cfg(any(feature = "diagnostics", test))]
+    super::kept_past_null_barrier();
+    Ok(())
+}
+
+/// The aliasing barriers of all submitted lists since startup.
+#[cfg(any(feature = "diagnostics", test))]
+pub(crate) fn aliasing_barriers() -> AliasingBarriers {
+    SUBMITTED.barriers()
+}
+
+/// Called when the host-side texture identity is destroyed. A pass that read it stays
+/// the latest of its size: no later texture has the identity, so it is refused as
+/// [`Fallback::Reused`], for which the guides of the frame before stand in.
+pub(crate) fn forget_resource(id: u64) {
+    SUBMITTED.forget_resource(id);
+}
+
 /// Forgets the submitted passes: every one for `None`, else those drawn
 /// before frame `keep`.
 pub(crate) fn reset(keep: Option<u64>) {
@@ -388,12 +737,47 @@ pub(super) fn candidate_at_for_test(base: usize, size: [u32; 2]) -> GbufferCandi
     let target = |i: usize| Target {
         title: base + i,
         host: base + 0x1000 + i,
+        host_id: base as u64 + 0x2000 + i as u64,
+        pooled: true,
         format: super::PASS.formats[i],
         size,
     };
     GbufferCandidate {
         targets: std::array::from_fn(target),
         size,
+    }
+}
+
+/// [`candidate_for_test`] into pool host textures `hosts` (their ids).
+#[cfg(test)]
+pub(crate) fn candidate_on_hosts_for_test(hosts: [u64; READ], size: [u32; 2]) -> GbufferCandidate {
+    let mut candidate = candidate_for_test(size);
+    for (target, id) in candidate.targets.iter_mut().zip(hosts) {
+        target.host_id = id;
+    }
+    candidate
+}
+
+/// [`candidate_at_for_test`] with no target in the alias pool.
+#[cfg(test)]
+pub(super) fn unpooled_candidate_at_for_test(base: usize, size: [u32; 2]) -> GbufferCandidate {
+    let mut candidate = candidate_at_for_test(base, size);
+    for target in &mut candidate.targets {
+        target.pooled = false;
+    }
+    candidate
+}
+
+/// A list with aliasing barriers alone, each naming host texture ids before
+/// and after (`None`: a NULL side), for other modules' tests.
+#[cfg(test)]
+pub(super) fn barriers_for_test(barriers: &[(Option<u64>, Option<u64>)]) -> OnList {
+    OnList {
+        alias_events: barriers
+            .iter()
+            .map(|&(before, after)| AliasEvent::ids(before, after))
+            .collect(),
+        ..OnList::default()
     }
 }
 
@@ -422,6 +806,8 @@ mod tests {
             let mut target = Target {
                 title: base + i * 0x100,
                 host: base + 0x10 + i,
+                host_id: base as u64 + 0x1000 + i as u64,
+                pooled: true,
                 format,
                 size,
             };
@@ -466,6 +852,244 @@ mod tests {
             }
             _ => None,
         }
+    }
+
+    #[test]
+    fn aliasing_before_a_pass_is_snapshotted_and_after_a_pass_invalidates_it() {
+        let r = Recorder::new();
+        let id = 0xabc_u64;
+        let mut list = OnList::default();
+        list.alias_events.push(AliasEvent::ids(None, Some(id)));
+        let mut candidate = candidate_at_for_test(0x1000, MAIN);
+        candidate.targets[0].host_id = id;
+        list.drew(candidate, 5, 71);
+
+        let bound = r.submitted(|| true, &list, 9).expect("submitted G-buffer");
+        assert!(r.alias_valid(&bound), "activation before the pass is valid");
+
+        let mut reuse = OnList::default();
+        reuse.alias_events.push(AliasEvent::ids(Some(id), None));
+        r.submitted(|| true, &reuse, 10);
+        assert!(
+            !r.alias_valid(&bound),
+            "aliasing after the pass invalidates it"
+        );
+    }
+
+    #[test]
+    fn a_pass_drawn_into_an_inactive_alias_is_rejected() {
+        let r = Recorder::new();
+        let id = 0xdef_u64;
+        let mut list = OnList::default();
+        list.alias_events.push(AliasEvent::ids(Some(id), None));
+        let mut candidate = candidate_at_for_test(0x1000, MAIN);
+        candidate.targets[0].host_id = id;
+        list.drew(candidate, 5, 71);
+
+        let bound = r.submitted(|| true, &list, 9).expect("submitted G-buffer");
+        assert!(!r.alias_valid(&bound), "the target was the before-resource");
+    }
+
+    #[test]
+    fn aliasing_after_an_inline_pass_is_rejected_in_recording_order() {
+        let mut list = OnList::default();
+        let mut candidate = candidate_at_for_test(0x1000, MAIN);
+        candidate.targets[0].host_id = 0x1234;
+        list.drew(candidate, 5, 71);
+        list.alias_events.push(AliasEvent::ids(None, Some(0x1234)));
+
+        let bound = list.own(MAIN).expect("inline G-buffer");
+        assert!(
+            !list.alias_valid_here(&bound),
+            "the target was reused after drawing"
+        );
+    }
+
+    #[test]
+    fn wildcard_only_invalidates_passes_with_a_pooled_read() {
+        let _alone = crate::rr::Alone::new();
+        let recorder = Recorder::new();
+        let independent = bind_with(0x1000, MAIN, |_, t| t.pooled = false);
+        let mixed = bind_with(0x5000, AUX, |i, t| t.pooled = i == 1);
+        let mut draws = OnList::default();
+        draws.drew(candidate(&independent), 5, 71);
+        draws.drew(candidate(&mixed), 5, 71);
+        let _ = recorder.submitted(|| true, &draws, 9);
+        let main = recorder.latest_for(MAIN).pass().expect("independent pass");
+        let aux = recorder.latest_for(AUX).pass().expect("one pooled target");
+        assert!(recorder.alias_valid(&main) && recorder.alias_valid(&aux));
+        let mut sibling = OnList::default();
+        sibling.aliasing_barrier(None, None, true);
+        let _ = recorder.submitted(|| true, &sibling, 10);
+        assert!(!recorder.alias_valid(&aux));
+        assert!(recorder.alias_valid(&main));
+
+        draws.alias_events.push(AliasEvent::ids(None, Some(0xdead)));
+        assert!(!draws.alias_valid_here(&draws.own(AUX).unwrap()));
+        assert!(draws.alias_valid_here(&draws.own(MAIN).unwrap()));
+    }
+
+    #[test]
+    fn a_null_side_refusal_is_told_from_a_named_one_and_its_barriers_are_counted() {
+        let _alone = crate::rr::Alone::new();
+        let r = Recorder::new();
+        let mut list = OnList::default();
+        list.drew(candidate(&pass(0x1000, MAIN)), 5, 71);
+        list.drew(
+            candidate(&bind_with(0x5000, AUX, |_, t| t.pooled = false)),
+            5,
+            71,
+        );
+        list.aliasing_barrier(None, None, true);
+        let main = list.own(MAIN).expect("pooled pass");
+        let aux = list.own(AUX).expect("independent pass");
+        assert_eq!(list.alias_check_here(&main), Err(Fallback::AliasedWildcard));
+        assert_eq!(list.alias_check_here(&aux), Ok(()), "no target in the pool");
+        // A later barrier naming a target retires it as aliased all the same.
+        list.record(AliasEvent::ids(Some(main.targets[1].host_id), Some(0xdead)));
+        assert_eq!(list.alias_check_here(&main), Err(Fallback::Aliased));
+        // A barrier with a NULL side and a pooled texture counts as the former.
+        list.record(AliasEvent::ids(None, Some(0xbeef)));
+        list.record(AliasEvent::of(None, None, false));
+        assert_eq!(
+            list.alias_events.len(),
+            3,
+            "one naming nothing pooled is not kept"
+        );
+        assert_eq!(
+            list.barriers,
+            AliasingBarriers {
+                null_side: 2,
+                pooled: 1
+            }
+        );
+
+        assert_eq!(
+            r.barriers(),
+            AliasingBarriers::default(),
+            "nothing submitted yet"
+        );
+        let _ = r.submitted(|| true, &list, 9);
+        let _ = r.submitted(|| true, &list, 10);
+        assert_eq!(
+            r.barriers(),
+            AliasingBarriers {
+                null_side: 4,
+                pooled: 2
+            },
+            "once per submission"
+        );
+        let before = r.barriers();
+        let _ = r.submitted(|| false, &list, 11);
+        assert_eq!(
+            r.barriers(),
+            before,
+            "not while inactive"
+        );
+    }
+
+    /// The list ahead that hands the memory back is recorded beside this one and
+    /// not submitted yet, so what is submitted so far says nothing of the pass.
+    #[test]
+    fn a_pass_drawn_here_is_judged_by_its_own_lists_barriers_alone() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        const ID: u64 = 0x7100;
+        const OTHER: u64 = 0xdead;
+        let draw = |list: &mut OnList| list.drew(candidate_on_hosts_for_test([ID, 0x7101, 0x7102], MAIN), 5, 71);
+        // The frame before ended with the target's memory given away.
+        submitted(&barriers_for_test(&[(Some(ID), Some(OTHER))]), 1);
+        let mut list = OnList::default();
+        draw(&mut list);
+        let own = list.own(MAIN).expect("the pass drawn");
+        assert_eq!(list.alias_check_here(&own), Ok(()));
+        // At the submission the list ahead has given it back.
+        submitted(&barriers_for_test(&[(Some(OTHER), Some(ID))]), 2);
+        submitted(&list, 3);
+        let bound = latest_submitted_for(MAIN).pass().expect("the pass submitted");
+        assert_eq!(alias_check(&bound), Ok(()));
+        // Its own barrier ahead of the pass does say it.
+        let mut given_away = barriers_for_test(&[(Some(ID), Some(OTHER))]);
+        draw(&mut given_away);
+        let own = given_away.own(MAIN).expect("the pass drawn");
+        assert_eq!(given_away.alias_check_here(&own), Err(Fallback::Aliased));
+    }
+
+    /// NULL after stands for any texture of the pool, so also for one that gave
+    /// its memory away before. A pass drawn before that stays retired.
+    #[test]
+    fn a_null_side_after_lets_a_texture_given_away_be_drawn_into_again() {
+        const ID: u64 = 0x7100;
+        const OTHER: u64 = 0xdead;
+        let draw = |list: &mut OnList| list.drew(candidate_on_hosts_for_test([ID, 0x7101, 0x7102], MAIN), 5, 71);
+        for (first, second, usable) in [
+            (Some(OTHER), None, true),
+            (None, None, true),
+            // It names the texture itself as the one that gives its memory away.
+            (Some(ID), None, false),
+            (None, Some(OTHER), false),
+        ] {
+            let r = Recorder::new();
+            let mut drawn = OnList::default();
+            draw(&mut drawn);
+            let old = r.submitted(|| true, &drawn, 1).expect("the first pass");
+            let mut list = barriers_for_test(&[(Some(ID), Some(OTHER)), (first, second)]);
+            draw(&mut list);
+            let own = list.own(MAIN).expect("the pass drawn");
+            assert_eq!(list.alias_valid_here(&own), usable, "{first:?} to {second:?}, on the list");
+            let new = r.submitted(|| true, &list, 2).expect("the second pass");
+            assert_eq!(r.alias_valid(&new), usable, "{first:?} to {second:?}, submitted");
+            assert!(!r.alias_valid(&old), "{first:?} to {second:?}, the pass before");
+        }
+    }
+
+    /// A host texture's drop ([`crate::resource::HostTexture`]) takes what is known
+    /// of its aliasing, and that alone.
+    #[test]
+    fn a_dropped_host_texture_takes_its_alias_state() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let copy = crate::resource::copyback_tests::host_texture();
+        const OTHER: u64 = 0x7000;
+        submitted(&barriers_for_test(&[(Some(copy.id()), Some(OTHER))]), 1);
+        let known = || {
+            let mut ids: Vec<u64> = SUBMITTED.aliases().resources.keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        };
+        let mut both = [copy.id(), OTHER];
+        both.sort_unstable();
+        assert_eq!(known(), both, "positive control");
+        drop(copy);
+        assert_eq!(known(), [OTHER]);
+    }
+
+    #[test]
+    fn a_null_aliasing_barrier_invalidates_prior_pooled_passes_but_not_a_later_one() {
+        let r = Recorder::new();
+        drawn(&r, &pass(0x1000, MAIN), 5);
+        drawn(&r, &pass(0x5000, AUX), 5);
+        let Found::Matched(main) = r.latest_for(MAIN) else {
+            panic!("the main pass was submitted");
+        };
+        let Found::Matched(aux) = r.latest_for(AUX) else {
+            panic!("the auxiliary pass was submitted");
+        };
+
+        let mut barrier = OnList::default();
+        barrier.aliasing_barrier(None, None, true);
+        assert_eq!(barrier.alias_events.len(), 1, "both NULL operands are kept");
+        assert!(AliasEvent::ids(None, Some(0xdead)).touches(0xbeef, true), "one NULL operand is a wildcard too");
+        assert!(!AliasEvent::ids(Some(1), Some(1)).touches(1, true));
+        let _ = r.submitted(|| true, &barrier, 6);
+        assert!(!r.alias_valid(&main), "the global barrier invalidates main");
+        assert!(!r.alias_valid(&aux), "the global barrier invalidates auxiliary");
+
+        let mut after = OnList::default();
+        after.aliasing_barrier(None, None, true);
+        after.drew(candidate(&pass(0x9000, MAIN)), 6, 72);
+        let current = r.submitted(|| true, &after, 7).expect("pass after barrier");
+        assert!(r.alias_valid(&current), "a pass after the barrier gets its new generation");
     }
 
     #[test]
@@ -643,6 +1267,8 @@ mod tests {
             one.push(Target {
                 title: host,
                 host,
+                host_id: host as u64,
+                pooled: false,
                 format: 28,
                 size: MAIN,
             });
@@ -670,6 +1296,8 @@ mod tests {
         seven.push(Target {
             title: 1,
             host: 1,
+            host_id: 1,
+            pooled: false,
             format: 28,
             size: MAIN,
         });

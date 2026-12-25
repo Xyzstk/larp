@@ -6252,7 +6252,7 @@ impl State {
             return;
         }
         if let Some(pass) = self.pending_gbuffer.take() {
-            list.rr.note_gbuffer(pass, crate::frame::current(), list.id());
+            list.rr.note_gbuffer(pass, list.frame(), list.id());
         }
     }
 
@@ -11449,7 +11449,8 @@ impl State {
                 && let Some(View::Shader(hit, _)) = crate::descriptor::view(hit_slot)
                 && let Some(View::Shader(owners, _)) = crate::descriptor::view(owners_slot)
             {
-                let frame = crate::frame::current();
+                // Match the list token used by RR preflight even across a present.
+                let frame = list.frame();
                 if let Some(route) = crate::rr::hit::note(list, hit, owners, depth, frame) {
                     list.rr.note_hit(route);
                     self.after_foreign(list);
@@ -11955,9 +11956,12 @@ fn gbuffer_target(
 ) -> crate::rr::gbuffer::Target {
     // SAFETY: a live host texture.
     let size = host.map(|t| unsafe { t.GetDesc() }).map_or([0; 2], |d| [u32::try_from(d.Width).unwrap_or(0), d.Height]);
+    let copy = host.and_then(|_| crate::resource::host_copy(title));
     crate::rr::gbuffer::Target {
         title: title as usize,
         host: host.map_or(0, |t| t.as_raw() as usize),
+        host_id: copy.as_ref().map_or(0, |host| host.id()),
+        pooled: copy.as_ref().is_some_and(|host| host.pooled()),
         format: first_level_format(view),
         size,
     }

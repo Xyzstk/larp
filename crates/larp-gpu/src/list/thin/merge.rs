@@ -364,6 +364,7 @@ fn boundary_with(list: This, pipeline: This, open: impl FnOnce() -> Option<crate
             ));
         };
         host.close();
+        fresh.records_in_frame_of(host);
         fresh.rr.records_for(0);
         crate::cardzones::own(&fresh, crate::cardzones::START);
         let done = back.host.replace(fresh).expect("open host checked above");
@@ -933,11 +934,13 @@ mod tests {
         let (first, old_log) = mock_host_list();
         let (next, new_log) = mock_host_list();
         first.mark_hudless(42);
+        first.set_frame_for_test(1007);
         let mut back = list_for_test(Object::new(&LIST_FUNCTIONS), Some(first));
         boundary_with(ptr(&mut back), std::ptr::null(), || Some(next));
         assert_eq!(back.earlier.len(), 1);
         assert_eq!(back.earlier[0].host.hudless(), 42);
         assert_eq!(back.host.as_ref().unwrap().hudless(), 0);
+        assert_eq!(back.host.as_ref().unwrap().frame(), 1007);
         let stream = guest();
         assert!(
             translate(

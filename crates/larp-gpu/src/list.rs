@@ -599,6 +599,12 @@ fn host_for_state<'a>(this: This) -> Option<&'a crate::host::HostList> {
     Some(host)
 }
 
+/// The recording's frame token. Deferred title lists record on a back list,
+/// the same one the upscaler will use through `with_state`.
+pub(crate) fn frame_of(this: This) -> Option<u64> {
+    host_for_barriers(thin::for_external(this)).map(|host| host.frame())
+}
+
 /// Only BarrierX can consume the previous command's full synchronization.
 fn host_for_barriers<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
@@ -995,6 +1001,7 @@ fn maybe_cut(this: This, units: u32) {
         });
         return;
     };
+    fresh.records_in_frame_of(current);
     crate::barriers::flush_work(current);
     let open = crate::query::hand_over(current);
     close_part(current, &list.state);
@@ -1349,6 +1356,7 @@ fn cut_with(
         return;
     };
     // The title's queries open here go on in the next part.
+    fresh.records_in_frame_of(current);
     crate::barriers::flush_work(current);
     let open = crate::query::hand_over(current);
     close_part(current, &list.state);
@@ -1466,6 +1474,7 @@ fn end_at_write_with(
         return;
     };
     // The title's queries open here go on in the next part.
+    fresh.records_in_frame_of(current);
     crate::barriers::flush_work(current);
     let open = crate::query::hand_over(current);
     current.end_at_write();
@@ -2459,11 +2468,43 @@ fn host_barrier(
             Some(LegacyBarrierHost::Null)
         }
     };
-    resolve_legacy_barrier(
+    let host = resolve_legacy_barrier(
         b,
         resolve,
         |twin| list.holds_twin(&twin),
         |copy| list.hold(Box::new(copy)),
+    );
+    // Ray reconstruction alone reads the title's sides, and only while it runs.
+    // Each is asked for by itself: with a buffer on one the host has no barrier,
+    // but the texture on the other changes hands all the same. One with no host
+    // copy yet was never drawn into.
+    if b.kind == 1 && crate::rr::active() {
+        let mut pooled = Vec::new();
+        for title in [b.first, b.second as This] {
+            if let Some(copy) = crate::resource::host_copy_made(title).filter(|copy| copy.pooled()) {
+                pooled.push((title as usize, copy));
+            }
+        }
+        let (before, after, wildcard) = aliasing_operands(b, &pooled);
+        list.rr.note_aliasing_barrier(before, after, wildcard);
+    }
+    host
+}
+
+/// What ray reconstruction tracks of legacy aliasing barrier `b`: the pool
+/// textures it hands memory from and to, found in `pooled` by the title's
+/// address, and whether a side is NULL, which may stand for any of them.
+fn aliasing_operands<H: Clone>(b: &Barrier, pooled: &[(usize, H)]) -> (Option<H>, Option<H>, bool) {
+    let find = |title: usize| {
+        pooled
+            .iter()
+            .find(|(t, _)| *t == title)
+            .map(|(_, host)| host.clone())
+    };
+    (
+        find(b.first as usize),
+        find(b.second as usize),
+        b.first.is_null() || b.second == 0,
     )
 }
 
@@ -5931,6 +5972,33 @@ mod pix_table_tests {
         );
     }
 
+    /// A list from the pool still has the frame of its last recording. A pass drawn
+    /// in it after a cut is of the frame the title's recording began in.
+    #[test]
+    fn the_parts_of_a_cut_recording_share_its_frame() {
+        let (part0, _log0) = mock_host_list();
+        part0.set_frame_for_test(1007);
+        let mut list = test_list(part0);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let mut word: u64 = 0;
+        let address = (&raw mut word) as u64;
+        let from_the_pool = || {
+            let (host, _) = mock_host_list();
+            host.set_frame_for_test(3);
+            Some(host)
+        };
+        list.host.as_ref().unwrap().defer_write(address as *mut u8, Written::Value(1), 4);
+        let wait = ValueWait { address: 0, comparison: 0, reference: 0, mask: None };
+        cut_with(this, wait, false, |_| from_the_pool());
+        assert_eq!(list.earlier.len(), 1);
+        assert_eq!(list.host.as_ref().unwrap().frame(), 1007);
+        assert_eq!(frame_of(this), Some(1007));
+
+        end_at_write_with(this, address, Written::Value(2), 4, false, |_| from_the_pool());
+        assert_eq!(list.earlier.len(), 2);
+        assert_eq!(frame_of(this), Some(1007));
+    }
+
     #[test]
     fn list_event_cap_keeps_open_events_and_host_pix_depth_in_sync() {
         let (host, log) = mock_host_list();
@@ -6098,7 +6166,10 @@ mod pix_table_tests {
 
 #[cfg(test)]
 mod legacy_barrier_tests {
-    use super::{Barrier, LegacyBarrierHost, This, UAV_BARRIER, legacy_barrier_records, resolve_legacy_barrier};
+    use super::{
+        Barrier, LegacyBarrierHost, This, UAV_BARRIER, aliasing_operands, host_barrier,
+        legacy_barrier_records, resolve_legacy_barrier,
+    };
     use std::sync::Arc;
 
     #[test]
@@ -6202,6 +6273,134 @@ mod legacy_barrier_tests {
         assert_eq!(out_uav.first, host_a);
         assert_eq!(Arc::strong_count(&owned_a), 3);
         assert_eq!(Arc::strong_count(&owned_b), 2);
+    }
+
+    #[test]
+    fn aliasing_operands_keep_pooled_sides_and_tell_a_null_one() {
+        let pooled = [(0x1000usize, 'a'), (0x2000usize, 'b')];
+        let barrier = |first: usize, second: u64| Barrier {
+            kind: 1,
+            flags: 0,
+            first: first as This,
+            second,
+            last: 0,
+        };
+        for (first, second, expected) in [
+            (0, 0, (None, None, true)),
+            (0, 0x2000, (None, Some('b'), true)),
+            (0x1000, 0, (Some('a'), None, true)),
+            (0x1000, 0x2000, (Some('a'), Some('b'), false)),
+            // A side outside the pool is never resolved to one.
+            (0x1000, 0x3000, (Some('a'), None, false)),
+            (0x3000, 0x4000, (None, None, false)),
+        ] {
+            assert_eq!(
+                aliasing_operands(&barrier(first, second), &pooled),
+                expected,
+                "before {first:#x}, after {second:#x}"
+            );
+        }
+    }
+
+    /// A legacy aliasing barrier of the title's, recorded on a list
+    /// ([`host_barrier`]), over a pass the list drew into pool texture `a`:
+    /// what ray reconstruction then makes of the pass, in each form of NULL
+    /// side, and how the list counts the barrier.
+    #[test]
+    fn a_legacy_aliasing_barrier_reaches_ray_reconstruction_in_each_null_form() {
+        use crate::resource::copyback_tests::{
+            host_texture, pooled_host_texture, title_texture_hosted_by,
+        };
+        use crate::rr::{Fallback, gbuffer, gbuffer::AliasingBarriers};
+        use windows::core::Interface;
+        const RENDER: [u32; 2] = [72, 40];
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        // `a` and `b` lie in the alias pool, `c` and `d` outside it.
+        let [a, b] = [(); 2].map(|()| pooled_host_texture());
+        let [c, d] = [(); 2].map(|()| host_texture());
+        let titles = [&a, &b, &c, &d].map(|copy| title_texture_hosted_by(Arc::clone(copy)));
+        let [ta, tb, tc, td] = titles.each_ref().map(|t| t.as_raw() as u64);
+        let null_side = AliasingBarriers {
+            null_side: 1,
+            pooled: 0,
+        };
+        let pooled = AliasingBarriers {
+            null_side: 0,
+            pooled: 1,
+        };
+        for (first, second, verdict, counted) in [
+            (0, 0, Err(Fallback::AliasedWildcard), null_side),
+            (ta, 0, Err(Fallback::Aliased), null_side),
+            (0, ta, Err(Fallback::Aliased), null_side),
+            (tb, 0, Err(Fallback::AliasedWildcard), null_side),
+            (0, tc, Err(Fallback::AliasedWildcard), null_side),
+            (tb, ta, Err(Fallback::Aliased), pooled),
+            (tc, ta, Err(Fallback::Aliased), pooled),
+            // Positive controls: one handing over another pool texture only,
+            // and one between textures outside the pool, which is not kept.
+            (tb, tc, Ok(()), pooled),
+            (tc, td, Ok(()), AliasingBarriers::default()),
+        ] {
+            let what = format!("before {first:#x}, after {second:#x}");
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            list.rr.records_for(0);
+            let candidate = gbuffer::candidate_on_hosts_for_test([a.id(), 0x7001, 0x7002], RENDER);
+            list.rr.note_gbuffer(candidate, 5, list.id());
+            let drawn = list.rr.own_gbuffer(RENDER).expect("the pass drawn");
+            let barrier = Barrier {
+                kind: 1,
+                flags: 0,
+                first: first as This,
+                second,
+                last: 0,
+            };
+            let host = host_barrier(&list, &barrier, &mut Vec::new()).unwrap_or_else(|| panic!("{what}: kept"));
+            // A title texture's host copy is named by enhanced barriers alone.
+            assert_eq!((host.first, host.second), (std::ptr::null(), 0), "{what}");
+            assert_eq!(list.rr.alias_check_here(&drawn), verdict, "{what}");
+            let events = list.rr.gbuffer_events().expect("the pass drawn");
+            assert_eq!(events.aliasing_barriers(), counted, "{what}");
+        }
+        drop(titles);
+    }
+
+    /// A buffer leaves the host no barrier to record. The pool texture on the
+    /// other side is handed over all the same, whichever side it is on.
+    #[test]
+    fn an_aliasing_barrier_with_a_buffer_counts_for_the_texture_on_its_other_side() {
+        use crate::resource::copyback_tests::{pooled_host_texture, title_buffer, title_texture_hosted_by};
+        use crate::rr::{Fallback, gbuffer};
+        use windows::core::Interface;
+        const RENDER: [u32; 2] = [72, 40];
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let a = pooled_host_texture();
+        let (texture, buffer) = (title_texture_hosted_by(Arc::clone(&a)), title_buffer());
+        let [texture_at, buffer_at] = [&texture, &buffer].map(|t| t.as_raw() as u64);
+        let handed = |first: u64, second: u64, submission| {
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            let barrier = Barrier { kind: 1, flags: 0, first: first as This, second, last: 0 };
+            assert!(host_barrier(&list, &barrier, &mut Vec::new()).is_none(), "the host has no such barrier");
+            gbuffer::submitted(&list.rr.gbuffer_events().expect("kept for the texture"), submission);
+        };
+        let drawn = |submission| {
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            list.rr.records_for(0);
+            let candidate = gbuffer::candidate_on_hosts_for_test([a.id(), 0x7001, 0x7002], RENDER);
+            list.rr.note_gbuffer(candidate, 5, list.id());
+            gbuffer::submitted(&list.rr.gbuffer_events().expect("the pass drawn"), submission);
+            match gbuffer::latest_submitted_for(RENDER) {
+                gbuffer::Found::Matched(bound) => bound,
+                found => panic!("{found:?}"),
+            }
+        };
+        let before = drawn(1);
+        handed(texture_at, buffer_at, 2);
+        assert_eq!(gbuffer::alias_check(&before), Err(Fallback::Aliased));
+        handed(buffer_at, texture_at, 3);
+        let after = drawn(4);
+        assert_eq!(gbuffer::alias_check(&after), Ok(()), "drawn after the texture has its memory again");
     }
 
     #[test]
@@ -8248,9 +8447,12 @@ mod dropped_pool_tests {
             let host = spare();
             assert!(host.released());
             let native = host.list.as_raw();
+            let now = crate::frame::current();
+            host.set_frame_for_test(now + 1000);
             give_back_cancelled(std::iter::once(host), &IDLE, &KEPT_DROPPED);
             let opened = title_host(0, || panic!("pool miss")).expect("reused list");
             assert_eq!(opened.list.as_raw(), native);
+            assert_eq!(opened.frame(), now, "the frame it is opened in, not its last recording's");
             assert!(
                 !opened.released(),
                 "production title acquisition reopened the pooled list"

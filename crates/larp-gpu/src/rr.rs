@@ -540,8 +540,8 @@ pub(crate) enum Fallback {
     /// No G-buffer pass in the list or in one submitted before it (loading
     /// screens and menus: not said).
     NoGbuffer,
-    /// The last G-buffer pass is older than [`FRESH_FRAMES`], or of a frame
-    /// ahead of the dispatch's.
+    /// The last G-buffer pass is more than [`FRESH_FRAMES`] away from the
+    /// dispatch's frame.
     Stale,
     /// A target is not at the render size.
     Size,
@@ -551,6 +551,10 @@ pub(crate) enum Fallback {
     /// drew the pass and dispatches has it. (For another list's pass that is
     /// known only at the submission: [`Place::PreludeGivenAway`].)
     Aliased,
+    /// A target lies in the alias pool and an aliasing barrier with a NULL
+    /// side, which may hand over any of the pool's memory, came after the
+    /// pass.
+    AliasedWildcard,
     /// A target is in no known layout, in one a compute shader cannot read
     /// it from, or used by the list in a way that leaves neither the list nor
     /// its submission a place to convert it ([`Place`]).
@@ -575,12 +579,13 @@ pub(crate) enum Fallback {
 }
 
 impl Fallback {
-    const ALL: [Fallback; 13] = [
+    const ALL: [Fallback; 14] = [
         Fallback::NoGbuffer,
         Fallback::Stale,
         Fallback::Size,
         Fallback::Reused,
         Fallback::Aliased,
+        Fallback::AliasedWildcard,
         Fallback::Layout,
         Fallback::Queue,
         Fallback::Conversion,
@@ -600,6 +605,7 @@ impl Fallback {
             Fallback::Size => "G-buffer not at the render size",
             Fallback::Reused => "G-buffer target reused",
             Fallback::Aliased => "G-buffer target aliased",
+            Fallback::AliasedWildcard => "G-buffer target aliased by a barrier with a NULL side",
             Fallback::Layout => "G-buffer target in no readable layout",
             Fallback::Queue => "dispatch not on the graphics queue",
             Fallback::Conversion => "guides not made",
@@ -620,6 +626,7 @@ impl Fallback {
             | Fallback::Size
             | Fallback::Reused
             | Fallback::Aliased
+            | Fallback::AliasedWildcard
             | Fallback::Layout
             | Fallback::Queue
             | Fallback::RingFull => "status.rr_why_unreadable",
@@ -646,6 +653,7 @@ impl Fallback {
             Fallback::Stale
                 | Fallback::Reused
                 | Fallback::Aliased
+                | Fallback::AliasedWildcard
                 | Fallback::Layout
                 | Fallback::RingFull
         )
@@ -678,6 +686,8 @@ static STOOD_IN: [AtomicU64; Fallback::COUNT] = [const { AtomicU64::new(0) }; Fa
 /// frames with it are; one whose submission then reads nothing is among the
 /// preludes skipped too.
 static LEFT_GIVEN_AWAY: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(feature = "diagnostics", test))]
+static KEPT_PAST_NULL_BARRIER: AtomicU64 = AtomicU64::new(0);
 /// The reasons said, a bit each by [`Fallback::index`].
 static WARNED: AtomicU32 = AtomicU32::new(0);
 /// The reasons said for which a frame next to it gave a frame its guides
@@ -706,6 +716,14 @@ pub(crate) fn fell_back(why: Fallback) {
 /// A frame's place in [`LATELY`].
 fn frame_told(without: bool) {
     let _ = LATELY.fetch_update(Relaxed, Relaxed, |bits| Some(bits << 1 | u64::from(without)));
+}
+
+/// A check kept a pass although an aliasing barrier with a NULL side came
+/// after it, none of its targets lying in the alias pool
+/// ([`gbuffer::alias_check`]).
+#[cfg(any(feature = "diagnostics", test))]
+fn kept_past_null_barrier() {
+    KEPT_PAST_NULL_BARRIER.fetch_add(1, Relaxed);
 }
 
 /// A frame was upscaled with ray reconstruction.
@@ -796,6 +814,10 @@ struct Counts {
     water_refused: u64,
     left_given_away: u64,
     stood_in: [u64; Fallback::COUNT],
+    #[cfg(any(feature = "diagnostics", test))]
+    barriers: gbuffer::AliasingBarriers,
+    #[cfg(any(feature = "diagnostics", test))]
+    kept_past_null_barrier: u64,
 }
 
 impl Counts {
@@ -809,6 +831,10 @@ impl Counts {
         water_refused: 0,
         left_given_away: 0,
         stood_in: [0; Fallback::COUNT],
+        #[cfg(any(feature = "diagnostics", test))]
+        barriers: gbuffer::AliasingBarriers { null_side: 0, pooled: 0 },
+        #[cfg(any(feature = "diagnostics", test))]
+        kept_past_null_barrier: 0,
     };
 
     /// The totals since the start.
@@ -823,6 +849,10 @@ impl Counts {
             water_refused: WATER_REFUSED.load(Relaxed),
             left_given_away: LEFT_GIVEN_AWAY.load(Relaxed),
             stood_in: std::array::from_fn(|i| STOOD_IN[i].load(Relaxed)),
+            #[cfg(any(feature = "diagnostics", test))]
+            barriers: gbuffer::aliasing_barriers(),
+            #[cfg(any(feature = "diagnostics", test))]
+            kept_past_null_barrier: KEPT_PAST_NULL_BARRIER.load(Relaxed),
         }
     }
 
@@ -842,6 +872,13 @@ impl Counts {
             stood_in: std::array::from_fn(|i| {
                 self.stood_in[i].wrapping_sub(earlier.stood_in[i])
             }),
+            #[cfg(any(feature = "diagnostics", test))]
+            barriers: gbuffer::AliasingBarriers {
+                null_side: self.barriers.null_side.wrapping_sub(earlier.barriers.null_side),
+                pooled: self.barriers.pooled.wrapping_sub(earlier.barriers.pooled),
+            },
+            #[cfg(any(feature = "diagnostics", test))]
+            kept_past_null_barrier: self.kept_past_null_barrier.wrapping_sub(earlier.kept_past_null_barrier),
         }
     }
 }
@@ -959,6 +996,22 @@ fn write_counts(line: &mut String, c: &Counts) {
             c.left_given_away
         );
     }
+    #[cfg(any(feature = "diagnostics", test))]
+    if c.barriers.any() {
+        let _ = write!(
+            line,
+            ", aliasing barriers: {} with a NULL side, {} naming pooled textures",
+            c.barriers.null_side, c.barriers.pooled
+        );
+    }
+    #[cfg(any(feature = "diagnostics", test))]
+    if c.kept_past_null_barrier != 0 {
+        let _ = write!(
+            line,
+            ", {} checks kept a pass past a NULL-side barrier (no target in the pool)",
+            c.kept_past_null_barrier
+        );
+    }
 }
 
 /// The guides of a frame, at the render size, in the common layout once
@@ -1038,6 +1091,45 @@ impl OnList {
 
     pub(crate) fn is_graphics(&self) -> bool {
         self.graphics.load(Relaxed)
+    }
+
+    /// A pooled aliasing barrier can invalidate a pass recorded on any queue.
+    pub(crate) fn note_aliasing_barrier(
+        &self,
+        before: Option<Arc<crate::resource::HostTexture>>,
+        after: Option<Arc<crate::resource::HostTexture>>,
+        wildcard: bool,
+    ) {
+        if !active() || !(wildcard || before.is_some() || after.is_some()) {
+            return;
+        }
+        #[cfg(any(feature = "diagnostics", test))]
+        {
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            let (kind, what) = if wildcard {
+                (
+                    1,
+                    "with a NULL side, which retire the passes drawn into pooled textures before them",
+                )
+            } else {
+                (2, "naming pooled textures")
+            };
+            if SAID.load(Relaxed) & kind == 0 && SAID.fetch_or(kind, Relaxed) & kind == 0 {
+                tracing::debug!(
+                    "ray reconstruction: the title records aliasing barriers {what} (said once)"
+                );
+            }
+        }
+        // Not `noting`: the water's capture is a copy the list made before, which
+        // no barrier of the title's takes back.
+        self.noted.store(true, Relaxed);
+        self.events().aliasing_barrier(before, after, wildcard);
+    }
+
+    /// Whether a pass drawn on this list is still the active alias occupant;
+    /// Err: why not ([`gbuffer::OnList::alias_check_here`]).
+    pub(crate) fn alias_check_here(&self, bound: &gbuffer::Bound) -> Result<(), Fallback> {
+        self.events().alias_check_here(bound)
     }
 
     /// The list bound the pass without a target it needs: no pass drawn
@@ -1283,6 +1375,9 @@ fn usable(bound: &gbuffer::Target, now: Facts, render: [u32; 2]) -> Result<(), F
 /// stands for the title texture it did at the bind.
 fn hold(target: &gbuffer::Target, render: [u32; 2]) -> Result<HeldTexture, Fallback> {
     let held = crate::resource::held_texture(target.title).ok_or(Fallback::Reused)?;
+    if held.host.id() != target.host_id {
+        return Err(Fallback::Reused);
+    }
     let now = Facts {
         host: held.resource.as_raw() as usize,
         size: [held.width, held.height],
@@ -1360,8 +1455,8 @@ impl Seen {
         }
     }
 
-    /// Err for no layout, so no contents: another texture of the pool has the
-    /// memory now, or nothing was ever written.
+    /// A missing transition is not evidence of a layout. The only implicit
+    /// RENDER_TARGET case is a write recorded by this list in `place`.
     fn known(self, layout: Option<u32>) -> Result<u32, Fallback> {
         layout
             .filter(|&l| l != LAYOUT_UNDEFINED)
@@ -1383,7 +1478,8 @@ enum Place {
     /// submission.
     Prelude,
     /// As [`Place::Prelude`], for a pass with a target the lists submitted so
-    /// far left in no layout, its memory the alias pool's: whether a list
+    /// far left in no layout, its memory the alias pool's, or gave to another
+    /// texture by an aliasing barrier since an earlier frame drew it: whether a list
     /// still to be submitted ahead of the dispatch's draws it again is known
     /// at the submission alone, where [`settle`] reads the layout it is in
     /// then and refuses it in none.
@@ -1432,7 +1528,8 @@ fn place(
         for (s, from) in seen.into_iter().zip(&mut from) {
             let layout = match s.own {
                 Some(own) => s.known(Some(own))?,
-                None => s.known(s.submitted).map(|_| LAYOUT_RENDER_TARGET)?,
+                None if s.written => LAYOUT_RENDER_TARGET,
+                None => s.known(s.submitted)?,
             };
             *from = match read(layout)? {
                 ReadBracket::AlreadyReadable => None,
@@ -1463,12 +1560,29 @@ fn place(
     })
 }
 
-/// [`place`] for the targets `held` as `list` has them now.
+/// [`place`] for the targets `held` of the pass `bound` as `list` has them now, for a
+/// dispatch of `frame`.
 fn place_in(
     list: &HostList,
+    bound: &gbuffer::Bound,
     held: &[HeldTexture; gbuffer::READ],
     drawn_here: bool,
+    frame: u64,
 ) -> Result<Place, Fallback> {
+    // Another list's pass is the latest submitted so far. One of an earlier frame that
+    // a barrier has retired since is no refusal yet: the list that draws this frame's
+    // may still wait to be submitted ahead, and [`settle`] takes the latest pass there,
+    // refused if it is retired too. One of the dispatch's own frame is gone.
+    let retired = if drawn_here {
+        list.rr.alias_check_here(bound)?;
+        false
+    } else {
+        match gbuffer::alias_check(bound) {
+            Ok(()) => false,
+            Err(why) if bound.frame >= frame => return Err(why),
+            Err(_) => true,
+        }
+    };
     if !held
         .iter()
         .all(|h| crate::barriers::takes_compute_read(&h.host))
@@ -1476,7 +1590,10 @@ fn place_in(
         return Err(Fallback::Layout);
     }
     let seen = held.each_ref().map(|h| Seen::of(list, h));
-    place(drawn_here, list.rr.uses_guides(), seen)
+    Ok(match place(drawn_here, list.rr.uses_guides(), seen)? {
+        Place::Prelude if retired => Place::PreludeGivenAway,
+        place => place,
+    })
 }
 
 /// Whether the dispatch of `frame` at `render` pixels, recorded into `list`
@@ -1511,11 +1628,13 @@ pub(crate) fn preflight(
         None if list.rr.forgot_gbuffer(render) => return Err(Fallback::NoGbuffer),
         None => gbuffer::latest_submitted_for(render).pass()?,
     };
-    if !fresh(bound.frame, frame) {
+    // Not [`fresh`], as in [`reconcile`]: both are the frames their lists were opened
+    // in, and the one that drew the pass may be opened after the dispatch's.
+    if bound.frame.abs_diff(frame) > FRESH_FRAMES {
         return Err(Fallback::Stale);
     }
     let (held, reads) = readable(&bound.targets, render)?;
-    let as_ = match place_in(list, &held, drawn_here)? {
+    let as_ = match place_in(list, &bound, &held, drawn_here, frame)? {
         Place::Inline(_) => convert::Use::Convert,
         Place::Prelude | Place::PreludeGivenAway => convert::Use::ConvertOrClear,
     };
@@ -1546,7 +1665,7 @@ pub(crate) fn gather(
 ) -> Result<Guides, Fallback> {
     // Worked out again: a submission of another list may have left a target
     // in no layout since the preflight.
-    let place = place_in(list, &sources.held, sources.drawn_here)?;
+    let place = place_in(list, &sources.bound, &sources.held, sources.drawn_here, sources.frame)?;
     for h in &sources.held {
         list.keep(&h.resource);
     }
@@ -1723,6 +1842,7 @@ fn reconcile(
     frame: u64,
 ) -> Result<Latest, Fallback> {
     let now = found.pass()?;
+    gbuffer::alias_check(&now)?;
     if now.frame.abs_diff(frame) > FRESH_FRAMES {
         return Err(Fallback::Stale);
     }
@@ -1868,6 +1988,16 @@ mod tests {
     use super::*;
 
     const RENDER: [u32; 2] = [2560, 1440];
+
+    #[test]
+    fn wildcard_alias_reports_an_unreadable_target_without_losing_the_precise_log_reason() {
+        assert_eq!(Fallback::AliasedWildcard.told(), Fallback::Aliased.told());
+        assert_eq!(Fallback::AliasedWildcard.told(), "status.rr_why_unreadable");
+        assert_ne!(Fallback::AliasedWildcard.label(), Fallback::Aliased.label());
+        // The guides of the frame before stand in for both.
+        assert!(Fallback::Aliased.earlier_guides_stand_in());
+        assert!(Fallback::AliasedWildcard.earlier_guides_stand_in());
+    }
 
     #[test]
     fn ready_from_requires_every_need_and_no_stop() {
@@ -2236,6 +2366,8 @@ mod tests {
         let bound = gbuffer::Target {
             title: 0x100,
             host: 0x200,
+            host_id: 1,
+            pooled: false,
             format: 28,
             size: RENDER,
         };
@@ -2439,6 +2571,77 @@ mod tests {
     }
 
     #[test]
+    fn an_untracked_submitted_gbuffer_layout_is_refused() {
+        let seen = submitted_in(6);
+        let unknown = Seen {
+            submitted: None,
+            ..seen
+        };
+        assert_eq!(unknown.known(unknown.submitted), Err(Fallback::Layout));
+        assert_eq!(place(false, false, [unknown; 3]), Err(Fallback::Layout));
+    }
+
+    #[test]
+    fn an_explicitly_undefined_gbuffer_layout_is_refused() {
+        let submitted = submitted_in(LAYOUT_UNDEFINED);
+        assert_eq!(place(false, false, [submitted; 3]), Err(Fallback::Layout));
+        assert_eq!(place(true, false, [submitted; 3]), Err(Fallback::Layout));
+
+        let own = Seen {
+            own: Some(LAYOUT_UNDEFINED),
+            ..submitted_in(6)
+        };
+        assert_eq!(place(true, false, [own; 3]), Err(Fallback::Layout));
+    }
+
+    /// Host copies may be independent while the title hands their memory on.
+    /// The physical-pool wildcard tracker must not replace the title's alias
+    /// classification when choosing the conversion's prelude.
+    #[test]
+    fn discarded_title_alias_with_unpooled_host_reaches_prelude() {
+        use crate::resource::copyback_tests::{host_texture, listed_title_texture_hosted_by};
+        use windows::core::Interface;
+        let _alone = Alone::new();
+        let copy = host_texture();
+        let title = listed_title_texture_hosted_by(Arc::clone(&copy));
+        let mut held = crate::resource::held_texture(title.as_raw() as usize).expect("held texture");
+        assert!(!held.host.pooled() && !held.alias);
+        held.host.stated(crate::barriers::WHOLE, LAYOUT_UNDEFINED);
+        let (list, _) = crate::host::pix_test_support::mock_host_list();
+        let ordinary = Seen::of(&list, &held);
+        assert_eq!(place(false, false, [ordinary; 3]), Err(Fallback::Layout));
+
+        // The title-pool classification itself is covered by resource's
+        // a_texture_in_the_titles_pool_is_handed_on_without_shared_host_memory.
+        held.alias = true;
+        let discarded = Seen::of(&list, &held);
+        assert_eq!(place(false, false, [discarded; 3]), Ok(Place::PreludeGivenAway));
+    }
+
+    #[test]
+    fn a_written_gbuffer_uses_render_target_layout_inline() {
+        let written = Seen {
+            alias: false,
+            own: None,
+            written: true,
+            submitted: None,
+        };
+        assert_eq!(
+            place(true, false, [written; 3]),
+            Ok(Place::Inline([Some(LAYOUT_RENDER_TARGET); 3]))
+        );
+    }
+
+    #[test]
+    fn an_explicitly_tracked_layout_is_preserved() {
+        let common = submitted_in(crate::barriers::LAYOUT_COMMON);
+        assert_eq!(
+            common.known(common.submitted),
+            Ok(crate::barriers::LAYOUT_COMMON)
+        );
+    }
+
+    #[test]
     fn another_lists_pass_with_a_target_given_away_is_left_to_the_submission() {
         let at = |seen| place(false, false, seen);
         let readable = submitted_in(6);
@@ -2499,6 +2702,85 @@ mod tests {
         }
     }
 
+    /// The dispatch is recorded before its frame's G-buffer is submitted, and the
+    /// frame before gave the targets' memory away at its end.
+    #[test]
+    fn a_pass_of_an_earlier_frame_retired_by_a_barrier_is_left_to_the_submission() {
+        use crate::resource::copyback_tests::{listed_title_texture_hosted_by, pooled_host_texture};
+        use windows::core::Interface;
+        let alone = Alone::new();
+        alone.active();
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let copies = [(); 3].map(|()| pooled_host_texture());
+        let titles = copies.each_ref().map(|copy| listed_title_texture_hosted_by(Arc::clone(copy)));
+        let held = titles.each_ref().map(|t| crate::resource::held_texture(t.as_raw() as usize).expect("held"));
+        let ids = copies.each_ref().map(|copy| copy.id());
+        let draw = |frame| {
+            let mut events = gbuffer::OnList::default();
+            events.drew(gbuffer::candidate_on_hosts_for_test(ids, RENDER), frame, 1);
+            gbuffer::submitted(&events, frame);
+            gbuffer::latest_submitted_for(RENDER).pass().expect("the pass")
+        };
+        let place_for = |bound: gbuffer::Bound, frame: u64| {
+            place_in(&list, &bound, &held, false, frame)
+        };
+        for (barrier, why) in [
+            ((Some(ids[NORMALS]), Some(0xdead)), Fallback::Aliased),
+            ((None, None), Fallback::AliasedWildcard),
+        ] {
+            let before = draw(10);
+            assert_eq!(place_for(before, 11), Ok(Place::Prelude), "nothing given away");
+            gbuffer::submitted(&gbuffer::barriers_for_test(&[barrier]), 10);
+            assert_eq!(place_for(before, 11), Ok(Place::PreludeGivenAway), "{why:?}");
+            // The dispatch's own frame drew it: no other list brings it back.
+            assert_eq!(place_for(before, 10), Err(why));
+            // The submission refuses it, unless its frame's pass came in ahead.
+            let latest = || gbuffer::latest_submitted_for(RENDER);
+            assert_eq!(reconcile(latest(), &before, 11), Err(why));
+            gbuffer::submitted(&gbuffer::barriers_for_test(&[(Some(0xdead), Some(ids[NORMALS]))]), 11);
+            draw(11);
+            assert_eq!(reconcile(latest(), &before, 11), Ok(Latest::Picked), "{why:?}");
+        }
+        drop(titles);
+    }
+
+    /// The title made its targets anew: the pass was drawn, only not into a texture
+    /// that is still there, and the guides of the frame before stand in for that.
+    #[test]
+    fn a_pass_whose_texture_is_gone_is_told_as_reused() {
+        let alone = Alone::new();
+        alone.active();
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let ask = || preflight(&list, Some(0), RENDER, 5, None).err();
+        let copy = crate::resource::copyback_tests::host_texture();
+        let mut events = gbuffer::OnList::default();
+        events.drew(gbuffer::candidate_on_hosts_for_test([copy.id(), 0x7001, 0x7002], RENDER), 5, 1);
+        gbuffer::submitted(&events, 1);
+        assert_eq!(ask(), Some(Fallback::Reused), "no live title texture");
+        drop(copy);
+        assert_eq!(ask(), Some(Fallback::Reused), "nor its host texture");
+        assert!(Fallback::Reused.earlier_guides_stand_in());
+        assert!(!Fallback::NoGbuffer.earlier_guides_stand_in());
+    }
+
+    /// A list's frame is the one it was opened in: the dispatch's may be opened before
+    /// the title starts a frame and the one that draws the pass after.
+    #[test]
+    fn a_pass_of_a_list_opened_a_frame_later_is_not_stale() {
+        let alone = Alone::new();
+        alone.active();
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let ask = |frame| preflight(&list, Some(0), RENDER, frame, None).err();
+        gbuffer::submit_for_test(RENDER, 11);
+        // Past the frames, its title textures are no live ones.
+        for frame in [9, 10, 11, 13] {
+            assert_eq!(ask(frame), Some(Fallback::Reused), "dispatched in {frame}");
+        }
+        for frame in [8, 14] {
+            assert_eq!(ask(frame), Some(Fallback::Stale), "dispatched in {frame}");
+        }
+    }
+
     #[test]
     fn a_dispatch_without_a_usable_pass_is_turned_away() {
         let alone = Alone::new();
@@ -2524,9 +2806,9 @@ mod tests {
             "three frames old"
         );
         assert_eq!(
-            ask(Some(0), RENDER, 4),
+            ask(Some(0), RENDER, 2),
             Some(Fallback::Stale),
-            "of a later frame"
+            "of three frames later"
         );
         // Fresh and of the size, but its title textures are no live ones.
         assert_eq!(ask(Some(0), RENDER, 7), Some(Fallback::Reused));
@@ -2538,7 +2820,7 @@ mod tests {
         // Its own pass is, and the one it is asked about.
         list.rr
             .note_gbuffer(gbuffer::candidate_for_test(RENDER), 9, list.id());
-        assert_eq!(ask(Some(0), RENDER, 7), Some(Fallback::Stale));
+        assert_eq!(ask(Some(0), RENDER, 5), Some(Fallback::Stale));
         assert_eq!(ask(Some(0), RENDER, 9), Some(Fallback::Reused));
     }
 
@@ -2770,6 +3052,115 @@ mod tests {
              aliased 1 frames",
             "counted even where it is not asked for any more"
         );
+
+        // Aliasing barriers alone are worth a line; each refusal by its own words.
+        let mut fell_back = [0; Fallback::COUNT];
+        fell_back[Fallback::Aliased.index()] = 1;
+        fell_back[Fallback::AliasedWildcard.index()] = 2;
+        let barriers = Counts {
+            barriers: gbuffer::AliasingBarriers {
+                null_side: 5,
+                pooled: 0,
+            },
+            ..none
+        };
+        let mut line = String::new();
+        write_report(&mut line, false, &barriers);
+        assert_eq!(
+            line,
+            "ray reconstruction: 0 frames with it, aliasing barriers: 5 with a NULL side, 0 naming pooled textures"
+        );
+        let refused = Counts {
+            fell_back,
+            kept_past_null_barrier: 3,
+            ..barriers
+        };
+        let mut line = String::new();
+        write_report(&mut line, false, &refused);
+        assert_eq!(
+            line,
+            "ray reconstruction: 0 frames with it, without it: G-buffer target aliased 1 frames, G-buffer target \
+             aliased by a barrier with a NULL side 2 frames, aliasing barriers: 5 with a NULL side, 0 naming pooled \
+             textures, 3 checks kept a pass past a NULL-side barrier (no target in the pool)"
+        );
+    }
+
+    /// A target names the title texture at an address and, by id, the host
+    /// copy that stood for it at the bind: a host copy with another id is
+    /// another texture, even at the same title and host addresses.
+    #[test]
+    fn a_target_is_held_only_while_its_host_copy_is_the_one_bound() {
+        use crate::resource::copyback_tests::{host_texture, listed_title_texture_hosted_by};
+        use windows::core::Interface;
+        let _alone = Alone::new();
+        // The fixture's host texture is 1x1 with one level.
+        const SIZE: [u32; 2] = [1, 1];
+        let copy = host_texture();
+        let title = listed_title_texture_hosted_by(Arc::clone(&copy));
+        let bound = gbuffer::Target {
+            title: title.as_raw() as usize,
+            host: copy.texture.as_raw() as usize,
+            host_id: copy.id(),
+            pooled: false,
+            format: 0,
+            size: SIZE,
+        };
+        let held = hold(&bound, SIZE).expect("the host copy bound");
+        assert_eq!(held.host.id(), copy.id());
+        drop(held);
+        let earlier = host_texture();
+        let recycled = gbuffer::Target {
+            host_id: earlier.id(),
+            ..bound
+        };
+        assert_eq!(hold(&recycled, SIZE).err(), Some(Fallback::Reused));
+        // Released by the title, the texture is no longer there to hold.
+        drop(title);
+        assert_eq!(hold(&bound, SIZE).err(), Some(Fallback::Reused));
+    }
+
+    #[test]
+    fn a_null_side_barrier_ahead_of_the_submission_retires_pooled_passes_only() {
+        let alone = Alone::new();
+        alone.active();
+        let mut line = String::new();
+        report_into(&mut line);
+        let latest = || gbuffer::latest_submitted_for(RENDER);
+        gbuffer::submitted(&pass_of(0x1000, 10), 1);
+        let picked = latest().pass().expect("the recording's");
+        assert_eq!(reconcile(latest(), &picked, 10), Ok(Latest::Picked));
+        // A list of any queue, submitted ahead, has a barrier with a NULL side.
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        list.rr.note_aliasing_barrier(None, None, true);
+        gbuffer::submitted(&list.rr.gbuffer_events().expect("the barrier"), 2);
+        assert_eq!(
+            reconcile(latest(), &picked, 10),
+            Err(Fallback::AliasedWildcard)
+        );
+        // One naming a target retires the pass as aliased, whatever came before.
+        let named =
+            gbuffer::barriers_for_test(&[(Some(picked.targets[ALBEDO].host_id), Some(0xdead))]);
+        gbuffer::submitted(&named, 3);
+        assert_eq!(reconcile(latest(), &picked, 10), Err(Fallback::Aliased));
+
+        // A pass with no target in the pool is kept past one, and counted.
+        let mut independent = gbuffer::OnList::default();
+        independent.drew(
+            gbuffer::unpooled_candidate_at_for_test(0x5000, RENDER),
+            11,
+            2,
+        );
+        gbuffer::submitted(&independent, 4);
+        let own = latest().pass().expect("the independent pass");
+        gbuffer::submitted(&list.rr.gbuffer_events().expect("the barrier"), 5);
+        assert_eq!(reconcile(latest(), &own, 11), Ok(Latest::Picked));
+        line.clear();
+        report_into(&mut line);
+        assert_eq!(
+            line,
+            "ray reconstruction: 0 frames with it, aliasing barriers: 2 with a NULL side, 0 naming pooled textures, \
+             1 checks kept a pass past a NULL-side barrier (no target in the pool)"
+        );
     }
 
     #[test]
@@ -2850,7 +3241,13 @@ mod tests {
         line.clear();
         note_used();
         fell_back(Fallback::RingFull);
-        let counted = "1 frames with it, without it: guide views all in flight 1 frames";
+        let mut events = gbuffer::OnList::default();
+        events.aliasing_barrier(None, None, true);
+        gbuffer::submitted(&events, 1);
+        kept_past_null_barrier();
+        let counted = "1 frames with it, without it: guide views all in flight 1 frames, \
+            aliasing barriers: 1 with a NULL side, 0 naming pooled textures, \
+            1 checks kept a pass past a NULL-side barrier (no target in the pool)";
         assert_eq!(
             minute_line(),
             Some(format!("ray reconstruction: since the last line {counted}"))

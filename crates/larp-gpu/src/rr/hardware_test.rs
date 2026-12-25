@@ -191,6 +191,8 @@ fn draw_pass(list: &HostList, [albedo, normals, specular]: [&TitleTarget; 3]) {
         bind.push(gbuffer::Target {
             title: t.title(),
             host: t.1.texture.as_raw() as usize,
+            host_id: t.1.id(),
+            pooled: t.1.pooled(),
             format: PASS.formats[i],
             size: [desc.Width as u32, desc.Height],
         });

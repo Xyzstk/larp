@@ -2485,7 +2485,10 @@ struct RrInputs {
     scene: usize,
     /// The title's type of the list the dispatch is in (`crate::list::kind_of`).
     list_kind: Option<u32>,
+    // G-buffer draws publish the command list's frame; the water capture guard
+    // owns the present-frame token from dispatch entry, even on an early return.
     frame: u64,
+    water_frame: Option<u64>,
     /// The card's free bytes, if known (`crate::cardmem::headroom`).
     headroom: Option<u64>,
     /// The camera's two planes, field of view and depth direction.
@@ -2568,9 +2571,9 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, m
             guides
         }
     };
-    let water = crate::rr::water::enabled().then(|| {
+    let water = rr.water_frame.map(|frame| {
         rr.depth_inverted && !pass.title_reset && crate::rr::water::apply(
-            list, state, &guides, view.as_ref(), rr.scene, inputs.depth, inputs.render, rr.frame,
+            list, state, &guides, view.as_ref(), rr.scene, inputs.depth, inputs.render, frame,
         ).is_some()
     });
     let outcome = evaluate_guided(pass, state, &feature, &guides, view, mask);
@@ -3083,7 +3086,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let rr = crate::rr::active().then(|| RrInputs {
         scene: depth as usize,
         list_kind: crate::list::kind_of(title_list),
-        frame: water.as_ref().map_or_else(crate::frame::current, |w| w.0),
+        frame: crate::list::frame_of(title_list).unwrap_or_else(crate::frame::current),
+        water_frame: water.as_ref().map(|w| w.0),
         headroom: crate::cardmem::headroom(),
         planes,
         fov,
@@ -3817,7 +3821,7 @@ mod tests {
     }
 
     fn rr_inputs(list_kind: Option<u32>) -> super::RrInputs {
-        super::RrInputs { scene: 0, list_kind, frame: 10, headroom: None, planes: [0.1, 0.0], fov: 1.0, depth_inverted: true }
+        super::RrInputs { scene: 0, list_kind, frame: 10, water_frame: crate::rr::water::enabled().then_some(10), headroom: None, planes: [0.1, 0.0], fov: 1.0, depth_inverted: true }
     }
 
     const NO_MASK: super::Mask =

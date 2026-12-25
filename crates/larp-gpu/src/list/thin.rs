@@ -4127,6 +4127,22 @@ mod kind_tests {
     use super::super::*;
 
     #[test]
+    fn ray_reconstruction_reads_the_recording_frame_of_a_deferred_list() {
+        let (host, _log) = crate::host::pix_test_support::mock_host_list();
+        let frame = host.frame();
+        let mut back = super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), Some(host));
+        let recording = std::sync::Arc::new(super::Recording::new(0));
+        super::held(&recording.inner).back = std::ptr::from_mut(&mut *back) as usize;
+        let mut title = super::list_for_test(Object::new(&NEWER_THIN_FUNCTIONS), None);
+        title.thin.recording = Some(recording.clone());
+        let this: This = std::ptr::from_mut(&mut *title).cast();
+        let token = frame_of(this);
+        // The fixture owns the back list, so it must not enter the pool.
+        super::held(&recording.inner).back = 0;
+        assert_eq!(token, Some(frame));
+    }
+
+    #[test]
     fn compute_front_selects_its_back_list_kind_from_the_complete_stream() {
         for graphics in [false, true] {
             let mut list = boxed(2, std::ptr::null(), Made::Front);

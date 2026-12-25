@@ -668,6 +668,22 @@ mod tests {
         assert!(list.own_gbuffer(SIZE).is_some());
     }
 
+    /// The capture is a copy in textures of the layer's own, made ahead of the barrier.
+    #[test]
+    fn an_aliasing_barrier_behind_the_capture_leaves_it_its_water() {
+        let alone = super::super::Alone::new();
+        alone.active();
+        let list = super::super::OnList::default();
+        list.records_for(0);
+        let producer = Arc::new(Producer::default());
+        *list.water_producer.lock().unwrap() = Some(producer.clone());
+        list.water_noted.store(true, Relaxed);
+        list.note_aliasing_barrier(None, None, true);
+        assert!(list.gbuffer_events().is_some(), "the barrier is kept");
+        assert!(producer.superseded.get().is_none());
+        assert!(list.water_noted.load(Relaxed));
+    }
+
     #[test]
     fn replay_invalidates_a_previously_selected_pair() {
         let producer = Arc::new(Producer::default());

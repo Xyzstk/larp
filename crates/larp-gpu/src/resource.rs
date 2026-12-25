@@ -1481,6 +1481,8 @@ struct Resource {
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 pub(crate) struct HostTexture {
+    /// Monotonic identity for alias tracking; COM addresses can be recycled.
+    id: u64,
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
@@ -2620,6 +2622,7 @@ pub(crate) fn census() -> Census {
 
 /// Host textures alive (the title's and the twins) and the bytes the host
 /// gives them, for the memory line.
+static NEXT_HOST_TEXTURE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -2642,6 +2645,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
+            id: NEXT_HOST_TEXTURE_ID.fetch_add(1, Relaxed),
             layouts: std::sync::Mutex::new(Layouts::new(layout)),
             shape: shape_of(&texture, &desc),
             pooled: crate::poolheap::pooled(&texture),
@@ -2676,6 +2680,11 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         self.bytes = 0;
         self
+    }
+
+    /// Stable identity used by temporal reconstruction's alias tracker.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// The state it rests in, if it is a texture of the layer's own
@@ -2802,6 +2811,7 @@ impl crate::host::ReleasePayload for std::sync::Arc<HostTexture> {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        crate::rr::gbuffer::forget_resource(self.id);
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if !self.casts.is_empty() {
@@ -4719,6 +4729,16 @@ pub(crate) mod copyback_tests {
         guest
     }
 
+    /// A title buffer: a barrier that names it finds no host texture.
+    pub(crate) fn title_buffer() -> ID3D12Resource {
+        let mut buffer = resource();
+        buffer.desc.dimension = BUFFER;
+        let mut raw = std::ptr::null();
+        assert_eq!(object::hand_out(RESOURCE, buffer, &RESOURCE_IIDS[0], &RESOURCE_IIDS, &mut raw), S_OK);
+        // SAFETY: as in `flagged_interface`.
+        unsafe { ID3D12Resource::from_raw(raw.cast_mut().cast()) }
+    }
+
     /// Wrap a test resource already in its legacy resting state.
     pub(crate) fn resting_texture(texture: ID3D12Resource, rest: u32) -> Arc<HostTexture> {
         Arc::new(HostTexture::own(texture, rest))
@@ -4734,6 +4754,7 @@ pub(crate) mod copyback_tests {
     pub(crate) fn host_texture() -> Arc<HostTexture> {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Arc::new(HostTexture {
+            id: NEXT_HOST_TEXTURE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             texture: resource_interface(),
             layouts: std::sync::Mutex::new(Layouts::new(0)),
             shape: [1; 3],
@@ -4758,6 +4779,30 @@ pub(crate) mod copyback_tests {
         Arc::get_mut(&mut texture).expect("not shared yet").flags =
             windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
         texture
+    }
+
+    /// [`host_texture`] placed in the alias pool's heap.
+    pub(crate) fn pooled_host_texture() -> Arc<HostTexture> {
+        let mut texture = host_texture();
+        Arc::get_mut(&mut texture).expect("fresh fixture").pooled = true;
+        texture
+    }
+
+    /// A title texture whose host copy `copy` is made already: a use
+    /// ([`host_side`]) finds it without a device.
+    pub(crate) fn title_texture_hosted_by(copy: Arc<HostTexture>) -> ID3D12Resource {
+        let title = resource_interface();
+        let this: This = title.as_raw().cast_const().cast();
+        assert!(super::resource(this).host.made.set(Some((copy, None))).is_ok());
+        title
+    }
+
+    /// [`title_texture_hosted_by`], listed as a live title texture, as one
+    /// the title created is: [`held_texture`] finds it at its address.
+    pub(crate) fn listed_title_texture_hosted_by(copy: Arc<HostTexture>) -> ID3D12Resource {
+        let title = title_texture_hosted_by(copy);
+        super::list_texture(title.as_raw().cast_const().cast());
+        title
     }
 
     #[test]
