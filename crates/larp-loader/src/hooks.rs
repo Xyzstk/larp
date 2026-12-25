@@ -104,8 +104,8 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     },
     KnownEnd {
         rvas: &[0x2279daa],
-        cause: "the title's own streaming deadlock check: it was paused for a scripted prestream while its stream pool was full, which happens when the pool's budget is far below what the title is sized for (6 GB and 8 GB cards, or a low `stream_budget`)",
-        what_helps: "set `stream_budget = default` in options.ini (never below the automatic value); on 6 GB and 8 GB cards start with series-s.cmd and lower Texture Detail in F10 instead",
+        cause: "the title's own streaming deadlock check: it was paused for a scripted prestream while its stream pool was full, which happens when the pool's budget is far below what the title is sized for (6 GB and 8 GB cards, or a low `stream_budget`); larp sends the title on behind this check, so it ends the run only with LARP_STREAM_STOP=0 or where play.log says the check was not found",
+        what_helps: "remove LARP_STREAM_STOP=0 if it is set; set `stream_budget = default` in options.ini (never below the automatic value); on 6 GB and 8 GB cards start with series-s.cmd and lower Texture Detail in F10 instead",
     },
     KnownEnd {
         rvas: &[0x2215c35, WATCHDOG_TRAP],

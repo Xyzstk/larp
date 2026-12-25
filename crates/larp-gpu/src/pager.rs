@@ -100,7 +100,12 @@
 //! again, against the ceiling as it is then. Deciding block by block would
 //! refuse halfway, and roll back, a map the title waits on in the very pause
 //! the loan is for. With no figures of the card nothing is lent and
-//! nothing held. A map refused after its loans (a
+//! nothing held. Where the pause comes to the break all the same, the title is
+//! sent on behind it (`larp_loader::stream_stop`, `LARP_STREAM_STOP`) and waits
+//! on: each time the ceiling is at least the use and
+//! [`crate::cardmem::PAUSE_LEAST`], so that what it waits for can come in, and
+//! the wait is named in the log ([`stop_tick`], [`streaming_wait`]). A map
+//! refused after its loans (a
 //! later chunk that finds no room, the arena not open) takes them back
 //! ([`Locked::unlend`]): only what is handed out stays lent. Once the pause
 //! is over the budget goes back to the lowered one at every hand-out and
@@ -1818,6 +1823,14 @@ static CEILING: AtomicU64 = AtomicU64::new(0);
 /// The count of looks at the card ([`crate::cardmem::room`]) that
 /// [`CEILING`] was last set at.
 static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
+/// The count of the title's stops passed ([`stops`]) that [`CEILING`] was last
+/// set at.
+static CEILING_STOPS: AtomicU64 = AtomicU64::new(0);
+/// How often the title was sent on behind its stop over a streaming that
+/// stands still ([`stops_with`]).
+static STOPS: OnceLock<fn() -> u64> = OnceLock::new();
+/// The count of them from which the wait is said next: the 1st, 2nd, 4th...
+static STOPS_SAY: AtomicU64 = AtomicU64::new(1);
 /// Loans made since the start ([`Locked::lend`]).
 static LOANS: AtomicU64 = AtomicU64::new(0);
 /// What was said in the streaming pause held now ([`SAID_LENT`],
@@ -1870,6 +1883,57 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
     ASKED.store(budget.unwrap_or(0), Relaxed);
+}
+
+/// The title's stop over a streaming that stands still is passed, `passed`
+/// saying how often (module comment, **The loan**).
+pub fn stops_with(passed: fn() -> u64) {
+    let _ = STOPS.set(passed);
+}
+
+fn stops() -> u64 {
+    STOPS.get().map_or(0, |passed| passed())
+}
+
+/// What the title waits for while it holds the game until the streaming around
+/// a point is in; `None` while it does not. For a line about a run that
+/// stands still.
+pub(crate) fn streaming_wait() -> Option<String> {
+    let t = TITLE.get()?;
+    // SAFETY: as [`Locked::streaming_pause`].
+    if t.pause == 0 || unsafe { (t.pause as *const u8).read_volatile() } & STREAMING_PAUSE == 0 {
+        return None;
+    }
+    let (used, budget) = title_use();
+    Some(format!(
+        "the title holds the game until the streaming around a point is in, with {} MB of its pool of {} MB in use and \
+         {} loads refused for its budget since the start; its own stop over such a wait was passed {} times",
+        used >> 20,
+        budget >> 20,
+        REFUSED_FOR_BUDGET.load(Relaxed),
+        stops()
+    ))
+}
+
+/// The count from which a line is due after one at `n`: the next power of two.
+fn say_next(n: u64) -> u64 {
+    n.saturating_add(1).checked_next_power_of_two().unwrap_or(u64::MAX)
+}
+
+/// Once a frame: says that the title was sent on behind its stop, and what it
+/// waits for, the 1st, 2nd, 4th... time.
+pub(crate) fn stop_tick() {
+    let n = stops();
+    // Relaxed: only the thread of the frames says it.
+    if n < STOPS_SAY.load(Relaxed) {
+        return;
+    }
+    STOPS_SAY.store(say_next(n), Relaxed);
+    let waits = streaming_wait().unwrap_or_else(|| "the wait is over".to_owned());
+    tracing::warn!(
+        "streamed memory: the title took a wait for its streaming for deadlocked and is kept from ending the run \
+         ({n} so far; LARP_STREAM_STOP=0 lets it): {waits}"
+    );
 }
 
 /// Automatic pool budget, or zero to keep the title's. The 10 GiB gate
@@ -2313,15 +2377,24 @@ impl Locked {
     /// again with the use grown since would count that growth twice before
     /// the card shows it, so only a new look moves the ceiling, and only
     /// down: the pool's own loads, once on the card, take from the room what
-    /// they add to the use, and leave the sum where it was.
+    /// they add to the use, and leave the sum where it was. The one rise is
+    /// for a stop of the title's that was passed since: under this ceiling
+    /// nothing it waits for came in, so there is the least room again.
     fn pause_ceiling(&self, look: u64, room: u64) -> u64 {
         let ceiling = CEILING.load(Relaxed);
-        if ceiling != 0 && CEILING_LOOK.load(Relaxed) == look {
+        let stops = stops();
+        let stood = CEILING_STOPS.swap(stops, Relaxed) != stops;
+        if ceiling != 0 && CEILING_LOOK.load(Relaxed) == look && !stood {
             return ceiling;
         }
         let used = self.used();
         let fresh = loan_ceiling(used, OWN.load(Relaxed), Some(room));
         let ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(used) };
+        let ceiling = if stood {
+            ceiling.max(loan_ceiling(used, OWN.load(Relaxed), Some(crate::cardmem::PAUSE_LEAST)))
+        } else {
+            ceiling
+        };
         CEILING.store(ceiling, Relaxed);
         CEILING_LOOK.store(look, Relaxed);
         ceiling
@@ -6654,7 +6727,73 @@ mod tests {
         unarm_lend();
         unarm_chunk();
         crate::cardmem::set_room(Some(4096 * MIB));
+        stops_with(|| TEST_STOPS.load(Relaxed));
+        TEST_STOPS.store(0, Relaxed);
+        CEILING_STOPS.store(0, Relaxed);
         serial
+    }
+
+    static TEST_STOPS: AtomicU64 = AtomicU64::new(0);
+
+    /// A pause at its ceiling refuses until the title takes it for
+    /// deadlocked; each stop passed gives the least room past the use then,
+    /// once, never past the title's own budget.
+    #[test]
+    fn a_stop_passed_gives_the_wait_the_least_room_again() {
+        const LEAST: u64 = crate::cardmem::PAUSE_LEAST;
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(LEAST));
+        let t = Locked::take();
+        assert!(t.lend(LEAST));
+        TEST_USED.store(2000 * MIB + LEAST, Relaxed);
+        assert!(!t.lend(MIB), "at the ceiling");
+        assert!(!t.lend(MIB), "and there it stays");
+
+        TEST_STOPS.store(1, Relaxed);
+        assert!(t.lend(100 * MIB));
+        assert_eq!(CEILING.load(Relaxed), 2000 * MIB + 2 * LEAST);
+        TEST_USED.store(2100 * MIB + LEAST, Relaxed);
+        t.settle();
+        assert_eq!(CEILING.load(Relaxed), 2000 * MIB + 2 * LEAST, "one stop raises it once");
+
+        TEST_USED.store(3900 * MIB, Relaxed);
+        TEST_STOPS.store(3, Relaxed);
+        t.settle();
+        assert_eq!(CEILING.load(Relaxed), 3977 * MIB, "the title's own budget");
+    }
+
+    #[test]
+    fn a_wait_for_the_streaming_is_named_while_it_lasts() {
+        let _serial = title_of_statics(1234 * MIB, 2345 * MIB);
+        assert_eq!(streaming_wait(), None);
+        T_PAUSE.store(1, Relaxed);
+        assert_eq!(streaming_wait(), None, "another kind of pause");
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        TEST_STOPS.store(7, Relaxed);
+        let named = streaming_wait().expect("the wait");
+        for part in ["until the streaming", "1234 MB of its pool of 2345 MB", "passed 7 times"] {
+            assert!(named.contains(part), "{named}");
+        }
+        T_PAUSE.store(0, Relaxed);
+    }
+
+    #[test]
+    fn a_wait_that_does_not_end_is_said_at_every_doubling() {
+        let mut next = 1;
+        let said: Vec<u64> = (1..=40)
+            .filter(|&n| {
+                let due = n >= next;
+                if due {
+                    next = say_next(n);
+                }
+                due
+            })
+            .collect();
+        assert_eq!(said, [1, 2, 4, 8, 16, 32]);
+        // Several stops between two looks.
+        assert_eq!(say_next(5), 8);
+        assert_eq!(say_next(u64::MAX), u64::MAX);
     }
 
     #[test]

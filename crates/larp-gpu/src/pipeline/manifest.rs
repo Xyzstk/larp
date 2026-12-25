@@ -476,6 +476,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RECORD_POOL",
     // How far the streamed pool's budget may rise; no pipeline input.
     "LARP_STREAM_ELASTIC",
+    // Whether a breakpoint of the title's streaming is passed
+    // (`larp_loader::stream_stop`): its CPU code alone.
+    "LARP_STREAM_STOP",
     // The input mapping and button prompts, and the mouse and driving knobs
     // with them: the play launchers set different values of the first four
     // (mnk/pad, keys/xbox/playstation) and of the last two between them, and

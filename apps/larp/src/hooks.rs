@@ -2319,6 +2319,34 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     Ok(())
 }
 
+/// Has the title pass its own stop over a wait for its streaming that stands
+/// still, in the image of `size` bytes at `base`, if it is a build we have it
+/// for (`larp_loader::stream_stop`; `LARP_STREAM_STOP=0` leaves it). Call
+/// before the title runs, after [`stream_pager`].
+///
+/// # Safety
+/// The image is mapped at `base` and stays so.
+pub unsafe fn stream_stop(blake3_hex: &str, base: usize, size: usize) {
+    const WITHOUT: &str = "a wait for the streaming that stands still ends the run (0x80000003)";
+    if larp_core::switch::asked("LARP_STREAM_STOP") == Some(false) {
+        tracing::info!("streamed memory: the title's own stop is left to it (LARP_STREAM_STOP): {WITHOUT}");
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_pager) else {
+        tracing::debug!("hook: none for this build (stream stop): {WITHOUT}");
+        return;
+    };
+    // SAFETY: by contract; the `int3` is a debugger's: the title's function
+    // returns behind it.
+    match unsafe { larp_loader::stream_stop::install(std::slice::from_raw_parts(base as *const u8, size), p.stop) } {
+        Ok(()) => {
+            larp_hle::pager::stops_with(larp_loader::stream_stop::passed);
+            tracing::debug!("hook: the title's stop over its streaming at title+{:#x} is passed", p.stop);
+        }
+        Err(e) => tracing::warn!("hook: the title's stop over its streaming at title+{:#x}: {e}: {WITHOUT}", p.stop),
+    }
+}
+
 /// The title's function that calls a render phase, as it was; the offset
 /// of the phase's number in its record; and for each number the names of
 /// its zone on the card's rows and of its zone on the recording thread.

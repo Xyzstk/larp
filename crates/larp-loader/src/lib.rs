@@ -54,6 +54,7 @@ mod crash_dump;
 mod detour;
 mod hookset;
 pub mod frame_batch_take;
+pub mod stream_stop;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;

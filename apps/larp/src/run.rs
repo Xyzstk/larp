@@ -332,6 +332,8 @@ pub fn run(
     crate::hooks::frame_batch_take(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    // SAFETY: the mapped title image, which is never unmapped.
+    unsafe { crate::hooks::stream_stop(&hash, image.base(), image.info().size_of_image as usize) };
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());

@@ -454,7 +454,8 @@ pub(crate) fn start() {
                 }
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
-                    say(&format!("no frame begun for {s} s (frame {frame})"));
+                    let waits = crate::pager::streaming_wait().map_or_else(String::new, |w| format!("; {w}"));
+                    say(&format!("no frame begun for {s} s (frame {frame}){waits}"));
                     if let Some(reason) = stack_reason(said) {
                         stacks(reason);
                     }

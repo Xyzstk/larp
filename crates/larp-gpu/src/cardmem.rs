@@ -327,27 +327,41 @@ pub(crate) fn pause_room() -> (u64, Option<u64>) {
 /// budget (module comment), so it is not more than needed.
 pub(crate) const PAUSE_SPILL: u64 = 512 << 20;
 
+/// The least the pool may grow by in that pause, whatever the card and the
+/// system have: with nothing at all the title waits for what cannot come. It
+/// is small beside what either has when it calls itself full: the commit is
+/// critical from 1.5 GB of growable room down (`crate::commit_pressure`), and
+/// the spill already takes the card twice as far.
+pub(crate) const PAUSE_LEAST: u64 = 256 << 20;
+
 /// What the pool may grow by in the title's streaming pause: its room
 /// ([`pool_room`]) and [`PAUSE_SPILL`], as far as the memory shared with the
 /// card has that free under its last 5%. A card past its target already has
-/// used that much of it. Nothing is added on UMA, where both are one memory,
+/// used that much of it. The spill is not added on UMA, where both are one memory,
 /// with no figures of the shared memory, or with the system's `commit`
 /// nearly out or not known (`None`: `LARP_COMMIT_PRESSURE` off, as under
-/// Wine, or not read yet): the shared memory is the PC's own.
+/// Wine, or not read yet): the shared memory is the PC's own. Never less than
+/// [`PAUSE_LEAST`], except with commit nearly out ([`Critical`]): there only
+/// measured room is lent. Under Wine nobody reads the commit, so a figure not
+/// known keeps the least: without it a scripted load on a full card stands
+/// still.
+///
+/// [`Critical`]: crate::commit_pressure::CommitPressure::Critical
 pub(crate) fn pause_room_of(
     s: Snapshot,
     pending: u64,
     free: u64,
     commit: Option<crate::commit_pressure::CommitPressure>,
 ) -> u64 {
-    let enough = commit.is_some_and(|c| c != crate::commit_pressure::CommitPressure::Critical);
-    let spill = if s.discrete && enough {
+    use crate::commit_pressure::CommitPressure::Critical;
+    let spill = if s.discrete && commit.is_some_and(|c| c != Critical) {
         let most = s.non_local_budget - s.non_local_budget / NON_LOCAL_MARGIN_DIVISOR;
         PAUSE_SPILL.min(most.saturating_sub(s.non_local_used))
     } else {
         0
     };
-    pool_room(s.local, pending, free.saturating_add(spill))
+    let room = pool_room(s.local, pending, free.saturating_add(spill));
+    if commit == Some(Critical) { room } else { room.max(PAUSE_LEAST) }
 }
 
 /// What the title's streamed memory may grow by with the card's use kept at
@@ -1091,6 +1105,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     drop(g);
     crate::pager::elastic_tick(room, card_over);
+    crate::pager::stop_tick();
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -2673,7 +2688,8 @@ mod tests {
 
     /// In the title's streaming pause a full card still has the spill for
     /// room, less what it is past its target by, and only as far as the
-    /// memory shared with the card has it free.
+    /// memory shared with the card has it free; never less than
+    /// [`PAUSE_LEAST`], except with commit nearly out.
     #[test]
     fn the_streaming_pause_has_a_spill_past_a_full_cards_target() {
         use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
@@ -2690,19 +2706,23 @@ mod tests {
         assert_eq!(room(target, 400 * MB), 400 * MB + PAUSE_SPILL);
         // What the card is past its target by is taken from it, to nothing.
         assert_eq!(room(target + 200 * MB, 0), PAUSE_SPILL - 200 * MB);
-        assert_eq!(room(target + PAUSE_SPILL + MB, 0), 0);
+        assert_eq!(room(target + PAUSE_SPILL + MB, 0), PAUSE_LEAST);
         // The shared memory's last 5% is not for it.
-        assert_eq!(pause_room_of(at(target, [16000 * MB, 15100 * MB], false), 0, 0, Some(Normal)), 100 * MB);
-        assert_eq!(pause_room_of(at(target, [16000 * MB, 15900 * MB], false), 0, 0, Some(Normal)), 0);
-        // Nor is there any on UMA, with no figures of it, or with commit
-        // nearly out; a tight commit still has it.
-        assert_eq!(pause_room_of(at(target, shared, true), 0, 0, Some(Normal)), 0);
-        assert_eq!(pause_room_of(at(target, [0, 0], false), 0, 0, Some(Normal)), 0);
+        assert_eq!(pause_room_of(at(target, [16000 * MB, 14900 * MB], false), 0, 0, Some(Normal)), 300 * MB);
+        assert_eq!(pause_room_of(at(target, [16000 * MB, 15900 * MB], false), 0, 0, Some(Normal)), PAUSE_LEAST);
+        // No spill on UMA, without figures of the shared memory, or with
+        // commit nearly out, where the least goes too; a tight commit still
+        // has both.
+        assert_eq!(pause_room_of(at(target, shared, true), 0, 0, Some(Normal)), PAUSE_LEAST);
+        assert_eq!(pause_room_of(at(target, [0, 0], false), 0, 0, Some(Normal)), PAUSE_LEAST);
         assert_eq!(pause_room_of(at(target, shared, false), 0, 0, Some(Critical)), 0);
+        assert_eq!(pause_room_of(at(target - 100 * MB, shared, false), 0, 0, Some(Critical)), 100 * MB);
         assert_eq!(pause_room_of(at(target, shared, false), 0, 0, Some(Tight)), PAUSE_SPILL);
-        // A commit nobody reads is not one that is fine: only the card's own room.
-        assert_eq!(pause_room_of(at(target, shared, false), 0, 0, None), 0);
-        assert_eq!(pause_room_of(at(target - 100 * MB, shared, false), 0, 0, None), 100 * MB);
+        // A commit nobody reads (Wine) is not one that is fine: the card's own
+        // room, and the least that keeps the load going.
+        assert_eq!(pause_room_of(at(target, shared, false), 0, 0, None), PAUSE_LEAST);
+        assert_eq!(pause_room_of(at(target - 100 * MB, shared, false), 0, 0, None), PAUSE_LEAST);
+        assert_eq!(pause_room_of(at(target - 300 * MB, shared, false), 0, 0, None), 300 * MB);
     }
 
     /// Figures that are not there, or with no budget, are no full card.
