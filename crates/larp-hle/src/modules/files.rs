@@ -129,21 +129,34 @@ const PATH_CAP: usize = 32_768;
 /// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
 /// here (`..` stops at the root).
 fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
+    let clean = clean_tail(tail);
+    verbatim_clean(root, &clean)
+}
+
+fn verbatim_clean(root: &[u16], clean: &[u16]) -> Vec<u16> {
     let backslash = u16::from(b'\\');
-    let mut out = if root.starts_with(&VERBATIM) {
-        root.to_vec()
+    let prefix_len = if root.starts_with(&VERBATIM) {
+        root.len()
     } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        let mut out = VERBATIM.to_vec();
+        VERBATIM.len() + 4 + unc.len()
+    } else {
+        VERBATIM.len() + root.len()
+    };
+    let mut out = Vec::with_capacity(prefix_len + clean.len());
+    if root.starts_with(&VERBATIM) {
+        out.extend_from_slice(root);
+    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
+        out.extend_from_slice(&VERBATIM);
         out.extend("UNC\\".encode_utf16());
         out.extend_from_slice(unc);
-        out
     } else {
-        [&VERBATIM[..], root].concat()
-    };
+        out.extend_from_slice(&VERBATIM);
+        out.extend_from_slice(root);
+    }
     while out.last() == Some(&backslash) {
         out.pop();
     }
-    out.extend(clean_tail(tail));
+    out.extend_from_slice(clean);
     out
 }
 
@@ -177,7 +190,7 @@ fn clean_tail(tail: &[u16]) -> Vec<u16> {
 
 /// Rewrites the title's `tail` against the host `root`, returning a
 /// NUL-terminated UTF-16 host path. The tail is cleaned either way
-/// ([`clean_tail`], [`verbatim`]): `X:\..\..` stays inside the folder the
+/// ([`clean_tail`], [`verbatim_clean`]): `X:\..\..` stays inside the folder the
 /// drive stands for.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
     let mut base = root;
@@ -188,7 +201,7 @@ fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> 
     }
     let clean = clean_tail(tail);
     if is_verbatim || base.len() + clean.len() >= LONG {
-        let mut out = verbatim(root, tail);
+        let mut out = verbatim_clean(root, &clean);
         out.push(0);
         return out;
     }
@@ -1158,6 +1171,9 @@ mod tests {
         let iters = 1_000_000u32;
         let unmounted_w = utf16(r"A:\Windows\System32\kernel32.dll");
         let mounted_w = utf16(r"Q:\data\levels\world\textures.rpf");
+        let mounted_verbatim_w = utf16(r"\\?\Q:\data\levels\world\textures.rpf");
+        let long_tail = "a".repeat(LONG - utf16(r"C:\LarpTestRoot").len() - 1);
+        let mounted_long_w = utf16(&format!("Q:\\{long_tail}"));
         let unmounted_a = std::ffi::CString::new(r"A:\Windows\System32\kernel32.dll").unwrap();
         let mounted_a = std::ffi::CString::new(r"Q:\data\levels\world\textures.rpf").unwrap();
 
@@ -1170,6 +1186,8 @@ mod tests {
         };
         time("wide unmounted", &|| translate(&unmounted_w));
         time("wide mounted", &|| translate(&mounted_w));
+        time("wide mounted verbatim", &|| translate(&mounted_verbatim_w));
+        time("wide mounted long", &|| translate(&mounted_long_w));
         time("narrow unmounted", &|| narrow(unmounted_a.as_ptr()));
         time("narrow mounted", &|| narrow(mounted_a.as_ptr()));
     }
