@@ -63,7 +63,7 @@ fn background_work_is_off_on_intel_unless_asked() {
     assert!(background_work_off(Some(" 0 "), false));
 }
 
-/// Whether the host card is an RDNA 3 one ([`is_rdna3_device`]) on AMD's Windows driver:
+/// Whether the host takes the repairs for RDNA 3 ([`takes_rdna3_repairs`]) on AMD's Windows driver:
 /// stored once when the device is made, read without making a host.
 static WINDOWS_RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -89,6 +89,70 @@ fn rdna3_is_amd_device_0x7440_to_0x749f() {
     // RDNA 2, RDNA 4 and an integrated RDNA 3.
     for id in [0x73bf, 0x7422, 0x7550, 0x7590, 0x15bf] {
         assert!(!is_rdna3_device(0x1002, id), "{id:#x}");
+    }
+}
+
+/// The RDNA 2 graphics inside AMD's processors, by PCI device id: Van Gogh and Sephiroth (the Steam
+/// Deck's), Rembrandt (Radeon 660M and 680M), Raphael, Granite Ridge and Mendocino (Radeon 610M).
+///
+/// The names are those of the public list of PCI ids, the generations (GC 10.3 here, GC 11.0 and
+/// 11.5 in [`INTEGRATED_RDNA3`]) those of the Linux kernel's table of AMD processors.
+const INTEGRATED_RDNA2: [u32; 7] = [0x163f, 0x1435, 0x164d, 0x1681, 0x164e, 0x13c0, 0x1506];
+
+/// The RDNA 3 and 3.5 graphics inside AMD's processors, by PCI device id: Phoenix and Hawk Point
+/// (Radeon 740M to 780M), Strix (880M, 890M), Strix Halo (8050S, 8060S) and Krackan (820M to 860M).
+const INTEGRATED_RDNA3: [u32; 9] = [0x15bf, 0x15c8, 0x164f, 0x1900, 0x1901, 0x150e, 0x1586, 0x1114, 0x1902];
+
+/// Whether an adapter of `vendor` and `device_id` takes the repairs made for RX 7000 cards: such a
+/// card ([`is_rdna3_device`]), or a chip of its generation inside a processor. Those run on the
+/// same driver, whose faults the repairs are for.
+fn takes_rdna3_repairs(vendor: u32, device_id: u32) -> bool {
+    is_rdna3_device(vendor, device_id) || vendor == 0x1002 && INTEGRATED_RDNA3.contains(&device_id)
+}
+
+/// [`takes_rdna3_repairs`] of the repairs made for RX 6000 cards ([`is_rx_6000`]), for an AMD
+/// adapter's device id.
+fn takes_rdna2_repairs(device_id: u32) -> bool {
+    is_rx_6000(device_id) || INTEGRATED_RDNA2.contains(&device_id)
+}
+
+#[cfg(test)]
+#[test]
+fn a_radeon_inside_a_processor_takes_the_repairs_of_its_generation() {
+    // Name and generation, from pci.ids and the kernel's table.
+    let rdna2 = [
+        (0x163f, "Van Gogh"),
+        (0x1435, "Sephiroth"),
+        (0x164d, "Rembrandt"),
+        (0x1681, "Rembrandt, Radeon 680M"),
+        (0x164e, "Raphael"),
+        (0x13c0, "Granite Ridge"),
+        (0x1506, "Mendocino"),
+    ];
+    let rdna3 = [
+        (0x15bf, "Phoenix, Radeon 780M"),
+        (0x15c8, "Phoenix 2, Radeon 740M"),
+        (0x164f, "Phoenix"),
+        (0x1900, "Hawk Point, Radeon 780M"),
+        (0x1901, "Hawk Point 2, Radeon 740M"),
+        (0x150e, "Strix, Radeon 890M"),
+        (0x1586, "Strix Halo, Radeon 8060S"),
+        (0x1114, "Krackan, Radeon 860M"),
+        (0x1902, "Krackan 2, Radeon 840M"),
+    ];
+    let repairs = |id: u32| (takes_rdna2_repairs(id), takes_rdna3_repairs(0x1002, id));
+    for (id, name) in rdna2 {
+        assert_eq!(repairs(id), (true, false), "{name}");
+    }
+    for (id, name) in rdna3 {
+        assert_eq!(repairs(id), (false, true), "{name}");
+        assert!(!takes_rdna3_repairs(0x8086, id), "{name}: another vendor's");
+    }
+    // The cards, as before: RX 6800 XT, RX 6500 XT, RX 7900 XTX, RX 7600.
+    assert_eq!([0x73bf, 0x743f, 0x744c, 0x7480].map(repairs), [(true, false), (true, false), (false, true), (false, true)]);
+    // Older and newer ones, cards and chips: Raven, Renoir, Cezanne (Vega), RX 5700 XT, RX 9070 XT.
+    for id in [0x15dd, 0x1636, 0x1638, 0x731f, 0x7550] {
+        assert_eq!(repairs(id), (false, false), "{id:#x}");
     }
 }
 
@@ -8146,7 +8210,7 @@ fn create() -> windows::core::Result<Host> {
             Ordering::Relaxed,
         );
         WINDOWS_RDNA3.store(
-            !on_wine() && desc.as_ref().is_some_and(|d| is_rdna3_device(d.VendorId, d.DeviceId)),
+            !on_wine() && desc.as_ref().is_some_and(|d| takes_rdna3_repairs(d.VendorId, d.DeviceId)),
             Ordering::Relaxed,
         );
         INTEL_BATTLEMAGE.store(
@@ -8198,7 +8262,7 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(ok = set.is_ok(), "host device: the runtime's background shader work is off (LARP_D3D12_BACKGROUND)");
         }
         larp_shader::emit::set_host_amd(is_amd);
-        larp_shader::emit::set_host_rdna2(is_amd && desc.is_some_and(|d| is_rx_6000(d.DeviceId)));
+        larp_shader::emit::set_host_rdna2(is_amd && desc.is_some_and(|d| takes_rdna2_repairs(d.DeviceId)));
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
