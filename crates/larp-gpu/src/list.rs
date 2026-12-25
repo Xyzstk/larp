@@ -8438,6 +8438,125 @@ mod dropped_pool_tests {
         list
     }
 
+    /// Exercise selector/accounting without a D3D12 device. Only the stored
+    /// queue-kind metadata is varied on the mocks; this does not assert that
+    /// a mock implements a native COMPUTE interface (see the hardware test).
+    #[test]
+    fn idle_pool_retains_other_kind_identity_and_upload_charge() {
+        use super::Idle;
+        use crate::host::pix_test_support::mock_host_list;
+
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "idle_pool_retains_other_kind_identity_and_upload_charge",
+            &[],
+            || {
+                let specs = [(true, 23), (false, 31), (true, 43), (false, 59)];
+                let mut expected = Vec::new();
+                for (compute, bytes) in specs {
+                    let (mut list, _) = mock_host_list();
+                    list.compute_list = compute;
+                    list.is_direct = !compute;
+                    expected.push((compute, list.list.as_raw(), bytes));
+                    let mut idle = IDLE.lock().unwrap();
+                    idle.0.push(Idle(list, bytes));
+                    idle.1 += bytes;
+                }
+
+                for wanted in [true, true, true, false, false, false] {
+                    let before = expected.len();
+                    let at = expected.iter().rposition(|(c, _, _)| *c == wanted);
+                    let actual = idle_list(wanted);
+                    match at {
+                        Some(i) => {
+                            let (_, id, _) = expected.swap_remove(i);
+                            let list = actual.expect("matching list");
+                            assert_eq!((list.compute_list, list.list.as_raw()), (wanted, id));
+                        }
+                        None => assert!(actual.is_none(), "must not consume the opposite kind"),
+                    }
+                    let idle = IDLE.lock().unwrap();
+                    assert_eq!(idle.0.len(), before - usize::from(at.is_some()));
+                    assert_eq!(idle.1, expected.iter().map(|(_, _, bytes)| *bytes).sum::<u64>());
+                }
+                assert!(expected.is_empty());
+            },
+        );
+    }
+
+    /// Exercise the real pooled path: an idle DIRECT list must never satisfy a
+    /// COMPUTE request (or vice versa), even with a wrong-kind list on top.
+    #[test]
+    #[ignore = "requires a D3D12 hardware device and Graphics Tools"]
+    fn native_idle_pool_recycles_only_the_requested_d3d12_type() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_COMPUTE as COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT as DIRECT,
+            D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE, ID3D12CommandQueue, ID3D12Fence,
+        };
+
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "native_idle_pool_recycles_only_the_requested_d3d12_type",
+            &[("LARP_D3D12_DEBUG", "1"), ("LARP_ONE_QUEUE", "0"), ("LARP_NATIVE_COMPUTE_QUEUE", "1")],
+            || {
+                let host = crate::host::host().expect("a D3D12 hardware host");
+                assert!(!matches!(crate::host::host_vendor(), 0 | 0x1414), "physical adapter required");
+                assert_eq!(crate::queues::compute_type(), COMPUTE);
+                let callback = crate::barriers::scope_hardware_test::Callback::strict(host)
+                    .expect("install Graphics Tools for the strict D3D12 debug callback");
+                assert!(IDLE.lock().unwrap().0.is_empty());
+
+                let compute = host.counted_list(false, crate::allocators::COMPUTE).expect("compute");
+                let direct = host.counted_list(false, crate::allocators::DIRECT).expect("direct");
+                let ids = (compute.list.as_raw(), direct.list.as_raw());
+                give_back_cancelled(std::iter::once(direct), &IDLE, &KEPT_DROPPED);
+                assert!(idle_list(true).is_none(), "must not consume the only DIRECT list");
+                give_back_cancelled(std::iter::once(compute), &IDLE, &KEPT_DROPPED);
+
+                let direct = idle_list(false).expect("DIRECT below COMPUTE");
+                assert_eq!(direct.list.as_raw(), ids.1);
+                // SAFETY: the retained COM list is live; GetType is read-only.
+                assert_eq!(unsafe { direct.list.GetType() }, DIRECT);
+                assert!(idle_list(false).is_none(), "must not consume the only COMPUTE list");
+                let compute = idle_list(true).expect("COMPUTE was retained");
+                assert_eq!(compute.list.as_raw(), ids.0);
+                // SAFETY: the retained COM list is live; GetType is read-only.
+                assert_eq!(unsafe { compute.list.GetType() }, COMPUTE);
+                assert!(IDLE.lock().unwrap().0.is_empty());
+                assert_eq!(IDLE.lock().unwrap().1, 0, "no retained upload charge after drain");
+
+                direct.open();
+                compute.open();
+                direct.close();
+                compute.close();
+                // Host::execute is a synchronous *graphics* helper irrespective of list type.
+                // Keep this test about the pool: each real list is sent to its matching real
+                // queue and kept alive until its fence completes. No scheduler behavior inferred.
+                for (list, kind) in [(&direct, DIRECT), (&compute, COMPUTE)] {
+                    // SAFETY: the live device creates a matching typed queue and fresh fence.
+                    let (queue, fence): (ID3D12CommandQueue, ID3D12Fence) = unsafe {
+                        (
+                            host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                                Type: kind, ..Default::default()
+                            }).unwrap(),
+                            host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(),
+                        )
+                    };
+                    // SAFETY: GetType above established this closed list's queue type;
+                    // a null event blocks on this dedicated fence; all objects stay alive.
+                    unsafe {
+                        queue.ExecuteCommandLists(&[Some(list.list.cast().unwrap())]);
+                        queue.Signal(&fence, 1).unwrap();
+                        fence.SetEventOnCompletion(1, Default::default()).unwrap();
+                    }
+                }
+                // SAFETY: both queues completed and the device is live.
+                unsafe { host.device.GetDeviceRemovedReason() }.expect("submission completed");
+                callback.assert_no_warnings();
+            },
+        );
+    }
+
     /// Opening a list takes an allocator from the card.
     #[test]
     #[ignore = "requires a D3D12 host"]
