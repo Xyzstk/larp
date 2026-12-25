@@ -325,6 +325,38 @@ impl<T: Clone> HudlessState<T> {
         }
     }
 
+    /// Keep one UI slot and its provider-facing format; only surplus, idle
+    /// textures enter the ordinary retirement path.
+    fn retire_ui_spares_at(&mut self, completed: u64, present_completed: Option<u64>) -> bool {
+        if self.check_completed_value(completed).is_none() {
+            return false;
+        }
+        if present_completed.is_some_and(fence_device_removed) {
+            self.device_removed = true;
+            return false;
+        }
+        if self.ring.len() <= 1
+            || self.drawn.is_some()
+            || self.pending_slot.is_some()
+            || !self.pending_sources.is_empty()
+            || !self.quarantined_sources.is_empty()
+            || self.needs_recovery_signal
+            || self.ring.iter().any(|slot| {
+                slot_is_busy(slot.busy_until, slot.present_busy_until, completed, present_completed)
+            })
+        {
+            return false;
+        }
+        self.retired.extend(self.ring.drain(1..).map(|s| (s.texture, s.busy_until, s.present_busy_until)));
+        self.next = 0;
+        self.generation = self.generation.saturating_add(1);
+        true
+    }
+
+    fn provider_format(&self) -> u32 {
+        if self.ring.is_empty() { 0 } else { self.format as u32 }
+    }
+
     fn claim_slot(&mut self, idx: usize) -> T {
         self.next = (idx + 1) % self.ring.len();
         self.pending_slot = Some(idx);
@@ -452,6 +484,37 @@ pub(crate) fn reclaim_idle_rings() {
     }
     reclaim_ring_if_idle(&HUDLESS);
     reclaim_ring_if_idle(&UI);
+}
+
+/// Called on a sustained accepted null-UI tag run, under the presenter lock.
+/// Driver queries and drops stay outside the UI ring mutex.
+fn reclaim_ui_spares() {
+    let (generation, fence) = {
+        let Ok(held) = UI.try_lock() else { return };
+        if held.ring.len() <= 1 || held.device_removed {
+            return;
+        }
+        (held.generation, held.fence.clone())
+    };
+    if !crate::cardmem::last_figures().is_some_and(crate::cardmem::Figures::over_target) {
+        return;
+    }
+    let Some(fence) = fence else { return };
+    let (completed, present_completed) = query_fence_values(Some(&fence));
+    let Ok(mut held) = UI.try_lock() else { return };
+    let count = held.ring.len().saturating_sub(1);
+    if held.generation != generation || !held.retire_ui_spares_at(completed, present_completed) {
+        return;
+    }
+    // (With the spares go textures of an earlier size and sources that waited
+    // for their fence: not counted, for they are not of this size.)
+    let dropped = held.age_retired_at(completed, present_completed);
+    let [width, height] = held.size;
+    drop(held);
+    drop(dropped);
+    // Four bytes a pixel ([`UI_FORMAT`]).
+    let mib = (count as u64 * u64::from(width) * u64::from(height) * 4) >> 20;
+    tracing::info!(count, width, height, mib, "Streamline: let go of interface textures no present needs, with the card over its target");
 }
 
 fn ensure_fence_unlocked(mutex: &Mutex<Hudless>, host: &crate::host::Host) -> Option<ID3D12Fence> {
@@ -1202,8 +1265,7 @@ fn take_hudless() -> Option<(ID3D12Resource, [u32; 2])> {
 /// The format of the interface alone (`DXGI_FORMAT`), 0
 /// before the first is drawn: `ui_buffer_format` for `slDLSSGSetOptions`.
 fn ui_format() -> u32 {
-    let held = UI.lock().unwrap_or_else(|e| e.into_inner());
-    if held.ring.is_empty() { 0 } else { held.format as u32 }
+    UI.lock().unwrap_or_else(|e| e.into_inner()).provider_format()
 }
 
 /// Presents in a row with the interface tagged before DLSS-G is asked to
@@ -2448,6 +2510,11 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
 /// The swap chain was let go: nothing presents on the present queue until
 /// [`swap_chain_made`] says so of the next one.
 pub(crate) fn swap_chain_retired() {
+    if ui_idle_trim_on() {
+        if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            state.ui_idle_run = 0;
+        }
+    }
     OWN_PRESENT_ACTIVE.store(false, Release);
     clear_token_cache();
     reclaim_ring_if_idle(&HUDLESS);
@@ -2660,6 +2727,8 @@ struct State {
     recompose_refused: bool,
     ui_run: u32,
     last_rejected: Option<(bool, u32, bool, i32)>,
+    /// Confirmed consecutive presents without a UI output in the Copy route.
+    ui_idle_run: u32,
     /// The input copies tagged last: kept until a later present.
     kept: std::collections::VecDeque<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -2857,15 +2926,16 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(device: &ID3D12Device, frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(device: &ID3D12Device, frame: u64, size: [u32; 2]) -> bool {
+    let copy_bare = ui_idle_trim_on() && HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).kind == Some(Bare::Copy);
     // Consume pending resources before any early return. A missing Reflex
     // token or disabled Streamline path must not carry a stale tag forward.
     let hudless = std::cell::RefCell::new(take_hudless());
     let ui = std::cell::RefCell::new(take_ui().filter(|_| hudless.borrow().is_some()));
     if !live() {
-        return;
+        return false;
     }
-    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return false };
     PRESENTS.fetch_add(1, Relaxed);
     // The host's presenter lock serializes all writers, including resize
     // (same presenter -> submitted / present_sync order as prepare_swap_chain_change_for).
@@ -2899,17 +2969,18 @@ pub(crate) fn before_present(device: &ID3D12Device, frame: u64, size: [u32; 2]) 
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
         apply(state, false);
-        return;
+        return false;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
         apply(state, false);
-        return;
+        return false;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
 
     let ui_tagged = std::cell::Cell::new(false);
+    let copy_null_accepted = std::cell::Cell::new(false);
     let tag = |f: &crate::dlssfg::ForStreamline| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -2967,6 +3038,7 @@ pub(crate) fn before_present(device: &ID3D12Device, frame: u64, size: [u32; 2]) 
             return false;
         }
         ui_tagged.set(ui_texture.is_some());
+        copy_null_accepted.set(accepted_copy_null_tag(copy_bare, bare.is_some(), ui_texture.is_some(), code));
         once!(
             info,
             render = ?f.render,
@@ -3014,6 +3086,7 @@ pub(crate) fn before_present(device: &ID3D12Device, frame: u64, size: [u32; 2]) 
             apply(state, on);
         },
     );
+    ui_idle_tag_eligible(copy_null_accepted.get(), state)
 }
 
 /// Only successfully tagged inputs can enable generation for this present.
@@ -3337,12 +3410,47 @@ fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
     if is_live { fg_per.load(Relaxed).max(1) } else { 1 }
 }
 
+fn ui_idle_trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SL_UI_IDLE_SPARES").unwrap_or(false))
+}
+
+fn accepted_copy_null_tag(copy_bare: bool, has_bare: bool, has_ui: bool, code: i32) -> bool {
+    copy_bare && has_bare && !has_ui && code == 0
+}
+
+fn ui_idle_tag_eligible(copy_null_accepted: bool, state: &State) -> bool {
+    copy_null_accepted && state.on && !state.recompose && !state.recompose_eligible
+        && state.last_rejected.is_none() && !state.restart_pending
+}
+
+fn ui_idle_present_qualifies(tag: bool, presented: bool, signals_ok: bool, hudless_signalled: bool, live: bool) -> bool {
+    tag && presented && signals_ok && hudless_signalled && live
+}
+
+fn ui_idle_step(run: &mut u32, qualifying: bool) -> bool {
+    if !qualifying {
+        *run = 0;
+        return false;
+    }
+    *run = run.saturating_add(1);
+    // First opportunity at 120 successful presents, then at most every 60.
+    if *run >= 120 {
+        *run = 60;
+        true
+    } else {
+        false
+    }
+}
+
 /// After the present, behind which the present queue signalled `signalled`
 /// ([`signal_present_queue`], 0: none): what it gave frame generation waits
 /// for that value ([`stamp_present`]), and what DLSS-G says it showed is
 /// counted.
-pub(crate) fn after_present(host: &crate::host::Host, own_present: bool, signalled: u64) {
-    for (mutex, label) in [(&HUDLESS, "HUD-less"), (&UI, "UI")] {
+pub(crate) fn after_present(host: &crate::host::Host, own_present: bool, signalled: u64, presented: bool, ui_idle: bool) {
+    let mut signals_ok = !own_present || signalled != 0;
+    let mut hudless_signalled = false;
+    for (index, (mutex, label)) in [(&HUDLESS, "HUD-less"), (&UI, "UI")].into_iter().enumerate() {
         let fence = {
             let held = mutex.lock().unwrap_or_else(|e| e.into_inner());
             if held.device_removed || (held.pending_slot.is_none() && !held.needs_recovery_signal) {
@@ -3369,8 +3477,21 @@ pub(crate) fn after_present(host: &crate::host::Host, own_present: bool, signall
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .finish_signal(generation, idx, val, present_val, ok);
+        signals_ok &= ok;
+        if index == 0 { hudless_signalled = ok; }
     }
     stamp_present(signalled);
+    if ui_idle_trim_on() {
+        let trim = {
+            let mut held = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            held.as_mut().is_some_and(|state| {
+                ui_idle_step(&mut state.ui_idle_run, ui_idle_present_qualifies(ui_idle, presented, signals_ok, hudless_signalled, live()))
+            })
+        };
+        if trim {
+            reclaim_ui_spares();
+        }
+    }
     if !live() {
         apply_after_present_state(&FG_PER, None);
         return;
@@ -4583,4 +4704,126 @@ fn age_retired_at_rebuild_vs_in_place_throughput() {
         "retired queue ({ENTRIES} busy entries): rebuild {rebuild_best:.0} ns/pass,          in-place {in_place_best:.0} ns/pass, {:.2}x",
         rebuild_best / in_place_best
     );
+}
+
+#[cfg(test)]
+mod ui_idle_spares_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn ring() -> HudlessState<Arc<u32>> {
+        let mut h = HudlessState::new();
+        h.format = 28;
+        h.size = [3840, 2160];
+        h.generation = 7;
+        h.next = 4;
+        for i in 0..5 {
+            h.ring.push(RingSlot { texture: Arc::new(i), busy_until: 5, present_busy_until: 9 });
+        }
+        h
+    }
+
+    #[test]
+    fn retained_member_format_and_off_lock_drops() {
+        let mut h = ring();
+        let fmt = h.provider_format();
+        let survivor = h.ring[0].texture.clone();
+        let weak: Vec<_> = h.ring[1..].iter().map(|s| Arc::downgrade(&s.texture)).collect();
+        assert!(h.retire_ui_spares_at(5, Some(9)));
+        assert_eq!(h.ring.len(), 1);
+        assert!(Arc::ptr_eq(&survivor, &h.ring[0].texture));
+        assert_eq!(h.provider_format(), fmt);
+        assert_eq!(fmt, 28);
+        assert_eq!(h.size, [3840,2160]);
+        assert_eq!((h.next, h.generation), (0, 8));
+        assert!(weak.iter().all(|w| w.upgrade().is_some()));
+        let dropped = h.age_retired_at(5, Some(9));
+        assert_eq!(dropped.len(), 4);
+        assert!(weak.iter().all(|w| w.upgrade().is_some()), "returned objects still kept for off-lock drop");
+        drop(dropped);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+        assert!(!h.retire_ui_spares_at(5, Some(9)));
+        assert_eq!(select_or_grow_slot(&[(5,9)], 0, 5, Some(9), max_ring_len(4)), SlotAction::Reuse(0));
+        assert_eq!(select_or_grow_slot(&[(6,10)], 0, 5, Some(9), max_ring_len(4)), SlotAction::Grow);
+    }
+
+    #[test]
+    fn no_trim_until_both_fences_and_no_quarantine_or_removal() {
+        for (gfx, pres) in [(4,Some(9)), (5,Some(8)), (5,None), (QUARANTINED,Some(9)), (5,Some(QUARANTINED))] {
+            let mut h = ring();
+            assert!(!h.retire_ui_spares_at(gfx,pres));
+            assert_eq!(h.ring.len(), 5);
+            assert!(h.retired.is_empty());
+        }
+        let mut h = ring();
+        h.ring[4].busy_until = QUARANTINED;
+        assert!(!h.retire_ui_spares_at(5,Some(9)));
+        let mut h = ring();
+        h.ring[4].present_busy_until = QUARANTINED;
+        assert!(!h.retire_ui_spares_at(5,Some(9)));
+        let mut h = ring();
+        for r in &mut h.ring { r.present_busy_until = 0; }
+        assert!(h.retire_ui_spares_at(5,None));
+    }
+
+    #[test]
+    fn no_trim_during_draw_or_unfenced_sources() {
+        for blocker in 0..6 {
+            let mut h = ring();
+            match blocker {
+                0 => { h.pending_slot = Some(2); }
+                1 => { h.pending_sources.push(Arc::new(1)); }
+                2 => { h.quarantined_sources.push(Arc::new(1)); }
+                3 => h.needs_recovery_signal = true,
+                4 => { h.drawn = Some((Arc::new(1), h.size)); }
+                _ => h.device_removed = true,
+            }
+            assert!(!h.retire_ui_spares_at(5,Some(9)), "blocker {blocker}");
+            assert_eq!(h.ring.len(), 5);
+            assert!(h.retired.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_accepted_copy_null_ui_tag_qualifies() {
+        for mask in 0..16 {
+            let code = if mask & 8 != 0 { 0 } else { -1 };
+            assert_eq!(accepted_copy_null_tag(mask&1!=0,mask&2!=0,mask&4!=0,code),mask==11);
+        }
+    }
+
+    #[test]
+    fn eligibility_requires_tag_and_accepted_provider_disable() {
+        for mask in 0..64 {
+            let state = State {
+                on: mask & 1 != 0,
+                recompose: mask & 2 != 0,
+                recompose_eligible: mask & 4 != 0,
+                last_rejected: (mask & 8 != 0).then_some((true,1,false,-1)),
+                restart_pending: mask & 16 != 0,
+                ..State::default()
+            };
+            assert_eq!(ui_idle_tag_eligible(mask & 32 != 0, &state), mask == 33, "mask {mask}");
+        }
+    }
+
+    #[test]
+    fn only_successful_signalled_live_presents_age_and_retry() {
+        for mask in 0..32 {
+            let qualify = ui_idle_present_qualifies(mask&1!=0, mask&2!=0, mask&4!=0, mask&8!=0, mask&16!=0);
+            assert_eq!(qualify, mask==31);
+            if mask!=31 {
+                let mut run=119;
+                assert!(!ui_idle_step(&mut run,qualify));
+                assert_eq!(run,0);
+            }
+        }
+        let mut run=0;
+        for _ in 0..119 { assert!(!ui_idle_step(&mut run,true)); }
+        assert!(ui_idle_step(&mut run,true));
+        for _ in 0..59 { assert!(!ui_idle_step(&mut run,true)); }
+        assert!(ui_idle_step(&mut run,true));
+        assert!(!ui_idle_step(&mut run,false));
+        assert_eq!(run,0);
+    }
 }

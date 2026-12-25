@@ -36410,12 +36410,11 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                if streamline {
-                    crate::slfg::before_present(&self.device, reflex.pin(), [width, height]);
-                }
+                let ui_idle = streamline && crate::slfg::before_present(&self.device, reflex.pin(), [width, height]);
                 // The present queue's fence value behind the present (0: the
                 // frames' own queue presents).
                 let mut signalled = 0;
+                let present_succeeded;
                 if let Some(queue) = own_queue {
                     // The present queue runs the present and frame
                     // generation's work for it behind the copy into the back
@@ -36439,7 +36438,7 @@ impl Host {
                     // presenter's lock.
                     let mut present_took = None;
                     let flags = present_flags(p.tearing);
-                    presented(self.warm_pipeline_release.present(|| reflex.present(|| {
+                    present_succeeded = presented(self.warm_pipeline_release.present(|| reflex.present(|| {
                         let started = crate::cardzones::times().then(std::time::Instant::now);
                         let hr = p.swap_chain.Present(0, flags);
                         present_took = started.map(|started| started.elapsed());
@@ -36459,10 +36458,10 @@ impl Host {
                         );
                     }
                 } else {
-                    presented(self.present_with_tearing(&p.swap_chain, p.tearing, Some(&mut reflex)));
+                    present_succeeded = presented(self.present_with_tearing(&p.swap_chain, p.tearing, Some(&mut reflex)));
                 }
                 if streamline {
-                    crate::slfg::after_present(self, own_queue.is_some(), signalled);
+                    crate::slfg::after_present(self, own_queue.is_some(), signalled, present_succeeded, ui_idle);
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());

@@ -172,7 +172,7 @@ fn copy_and_resize_with_pending_ring_fences() {
             gfx.Wait(&open.0, 1).unwrap();
             gfx.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
         });
-        after_present(host, true, 1);
+        after_present(host, true, 1, true, false);
         let presented = fence();
 
         swap.ResizeBuffers(2, 128, 64, format, DXGI_SWAP_CHAIN_FLAG(0))
@@ -382,7 +382,7 @@ fn whole_and_resize_with_pending_ring_fences() {
             gfx.Wait(&open.0, 1).unwrap();
             gfx.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
         });
-        after_present(host, true, 1);
+        after_present(host, true, 1, true, false);
         let presented = fence();
 
         swap.ResizeBuffers(2, 128, 64, format, DXGI_SWAP_CHAIN_FLAG(0))

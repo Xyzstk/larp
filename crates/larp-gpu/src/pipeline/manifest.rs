@@ -359,6 +359,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // (`slfg` `ui_wanted`): a texture of larp's own, beside the title's
     // pipelines, so no pipeline's description or translation follows from it.
     "LARP_SL_UI",
+    "LARP_SL_UI_IDLE_SPARES",
     // Whether Streamline's swap chain presents on its own direct queue
     // (`slfg` `own_present_queue`): queue and present synchronization only;
     // no pipeline's description or translation follows from it.
@@ -1788,6 +1789,8 @@ mod tests {
             ("LARP_STABILISE_LAZY_HISTORY", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),
             ("LARP_KEPT_MIPS_MB", "0"),
+            ("LARP_SL_UI_IDLE_SPARES", "0"),
+            ("LARP_SL_UI_IDLE_SPARES", "1"),
             ("LARP_COMMIT_PRESSURE", "0"),
             ("LARP_COMMIT_PRESSURE", "1"),
             ("LARP_DESCRIPTOR_STRIPES", "0"),

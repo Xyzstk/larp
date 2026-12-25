@@ -1035,6 +1035,12 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             value: "off".to_owned(),
             why: "frame generation off; its path touches the upscaler and reflex hooks",
         },
+        // It only saves card memory, so it is off while recovering.
+        Override {
+            var: "LARP_SL_UI_IDLE_SPARES",
+            value: "0".to_owned(),
+            why: "keep the ordinary Streamline UI ring lifetime",
+        },
         Override {
             var: "LARP_FG_PICTURE_REUSE",
             value: "0".to_owned(),
@@ -1317,6 +1323,7 @@ mod tests {
         assert_eq!(value(&plan, "LARP_FG_PICTURE_REUSE"), Some("0"));
         assert_eq!(value(&plan, "LARP_FG_HUDLESS_LAZY"), Some("0"));
         assert_eq!(value(&plan, "LARP_DISPLAY_MODE"), Some("windowed"));
+        assert_eq!(value(&plan, "LARP_SL_UI_IDLE_SPARES"), Some("0"));
         assert_eq!(
             value(&plan, "LARP_PIPELINE_CACHE_DIR"),
             Some(cache().join("safe-pipelines").to_string_lossy().as_ref())
