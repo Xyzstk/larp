@@ -394,15 +394,16 @@ pub(super) fn create_snapshot_texture(
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
     // SAFETY: complete default-heap texture descriptor; initial state matches
     // the resting state expected by `rr::convert` and the copy bracket below.
     unsafe {
         device
             .CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                },
+                &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -412,6 +413,9 @@ pub(super) fn create_snapshot_texture(
             .ok()?;
     }
     let resource = resource?;
+    // The shared reflection/water factory tags each newly committed object
+    // once, so cache/list/route references all keep its accounting alive.
+    crate::hostmem::committed_on_device(crate::hostmem::Pool::RayReconstruction, &heap, &resource, device);
     crate::host::name(&resource, || format!("{label} {}x{}", grid[0], grid[1]));
     Some(resource)
 }
@@ -961,6 +965,82 @@ pub(super) fn record_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run alone in a fresh test process. Two tiny WARP committed textures,
+    /// no host initialization, shaders, command lists or residency claim.
+    #[test]
+    #[ignore = "standalone WARP D3D12 COM lifetime, run exact test alone"]
+    fn committed_snapshot_account_tracks_actual_resources_and_partial_pair_failure() {
+        use crate::hostmem::{self, Pool};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+        assert!(crate::host::host_if_initialized().is_none());
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: the live WARP adapter is used only to create our device.
+        unsafe {
+            let factory = CreateDXGIFactory1::<IDXGIFactory4>().expect("DXGI factory");
+            let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP");
+            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut device).expect("WARP device");
+        }
+        let device = device.expect("D3D12 device");
+        let account = || hostmem::now().pools[Pool::RayReconstruction as usize];
+        let base = account();
+        let check = |bytes| assert_eq!(account(), [base[0] + bytes, base[1]]);
+        let grid = [64, 64];
+        let make = |format| create_snapshot_texture(&device, grid, format, "RR account test");
+        let allocation = |resource: &ID3D12Resource| {
+            // SAFETY: descriptor/allocation-info queries on the same live device.
+            let (desc, info) = unsafe {
+                let desc = resource.GetDesc();
+                (desc, device.GetResourceAllocationInfo(0, &[desc]))
+            };
+            assert_eq!([desc.Width, u64::from(desc.Height)], grid.map(u64::from));
+            assert!(info.SizeInBytes >= 64 * 64 * 4 && info.SizeInBytes != u64::MAX);
+            info.SizeInBytes
+        };
+        for [first, second] in [
+            [DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_UINT],
+            [crate::rr::water::SURFACE, crate::rr::water::DEPTH],
+        ] {
+            let a = make(first).expect("first snapshot");
+            let a_bytes = allocation(&a);
+            check(a_bytes);
+            let b = make(second).expect("second snapshot");
+            let b_bytes = allocation(&b);
+            check(a_bytes + b_bytes);
+            let pair = Arc::new(SnapshotPair { grid, textures: [a, b] });
+            let route_or_list = pair.clone();
+            let last_com = pair.textures[0].clone();
+            drop(pair);
+            check(a_bytes + b_bytes);
+            drop(route_or_list);
+            check(a_bytes);
+            drop(last_com);
+            check(0);
+
+            // The hit tuple and water array both clean up a first success
+            // when the second allocation fails. Inject only that failure.
+            let partial_hit = (|| {
+                let first = make(first)?;
+                check(allocation(&first));
+                let second: Option<ID3D12Resource> = None;
+                let (Some(a), Some(b)) = (Some(first), second) else { return None };
+                Some(SnapshotPair { grid, textures: [a, b] })
+            })();
+            assert!(partial_hit.is_none());
+            check(0);
+            let partial_water = (|| {
+                let first = make(first)?;
+                check(allocation(&first));
+                let second: Option<ID3D12Resource> = None;
+                Some(SnapshotPair { grid, textures: [first, second?] })
+            })();
+            assert!(partial_water.is_none());
+            check(0);
+        }
+        assert!(crate::host::host_if_initialized().is_none());
+    }
 
     fn sample_route(host: usize, grid: [u32; 2], render: [u32; 2], frame: u64) -> Route {
         Route {

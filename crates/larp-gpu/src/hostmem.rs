@@ -88,7 +88,7 @@ pub(crate) enum Pool {
     /// The stabiliser's copy of the upscaled picture and its histories
     /// (`crate::stabilise`).
     Stabilise,
-    /// Ray reconstruction's guide textures.
+    /// Ray reconstruction's guides and committed reflection/water snapshots.
     RayReconstruction,
     /// Upload and staging memory the CPU fills for the card to read.
     Upload,
@@ -198,14 +198,34 @@ fn sub(pool: usize, place: usize, bytes: u64) {
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
+    committed_with(pool, heap, resource, || crate::host::host().map(|host| &host.device));
+}
+
+/// As committed(), but a caller that created the resource on this device
+/// need not look up or initialize the global host for texture accounting.
+pub(crate) fn committed_on_device(
+    pool: Pool,
+    heap: &D3D12_HEAP_PROPERTIES,
+    resource: &ID3D12Resource,
+    device: &ID3D12Device,
+) {
+    committed_with(pool, heap, resource, || Some(device));
+}
+
+fn committed_with<'a>(
+    pool: Pool,
+    heap: &D3D12_HEAP_PROPERTIES,
+    resource: &ID3D12Resource,
+    device: impl FnOnce() -> Option<&'a ID3D12Device>,
+) {
     // SAFETY: a plain query of a live resource.
     let desc = unsafe { resource.GetDesc() };
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         desc.Width.next_multiple_of(64 << 10)
     } else {
-        let Some(host) = crate::host::host() else { return };
+        let Some(device) = device() else { return };
         // SAFETY: a plain query on a live device.
-        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+        unsafe { device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
     tag(resource, pool, place_of(heap), bytes);
 }
