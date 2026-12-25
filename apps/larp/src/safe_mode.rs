@@ -1030,6 +1030,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "windowed, so a swap-chain or fullscreen mode is not the cause",
         },
         Override {
+            var: "LARP_FG_HUDLESS_LAZY",
+            value: "0".to_owned(),
+            why: "experimental leased HUD-less capture off",
+        },
+        Override {
             var: "LARP_RT_SPARSE_PREBUILT",
             value: "0".to_owned(),
             why: "restore whole prebuilt ray tracing slabs instead of experimental tile backing",
@@ -1286,6 +1291,7 @@ mod tests {
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER_DLL"), Some(""));
         assert_eq!(value(&plan, "LARP_FRAME_GENERATION"), Some("off"));
         assert_eq!(value(&plan, "LARP_FG_PICTURE_REUSE"), Some("0"));
+        assert_eq!(value(&plan, "LARP_FG_HUDLESS_LAZY"), Some("0"));
         assert_eq!(value(&plan, "LARP_DISPLAY_MODE"), Some("windowed"));
         assert_eq!(
             value(&plan, "LARP_PIPELINE_CACHE_DIR"),
@@ -1418,6 +1424,7 @@ mod tests {
             "LARP_ADAPTIVE_CARD_HEAPS=0",
             "LARP_FRAME_GENERATION=off",
             "LARP_FG_PICTURE_REUSE=0",
+            "LARP_FG_HUDLESS_LAZY=0",
             "LARP_DISPLAY_MODE=windowed",
             "LARP_STAGING_CARD_CAP=0",
             "safe-pipelines",
@@ -2544,6 +2551,7 @@ mod tests {
         assert_eq!(value(&marker, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(value(&marker, "LARP_FRAME_GENERATION"), Some("off"));
         assert_eq!(value(&marker, "LARP_FG_PICTURE_REUSE"), Some("0"));
+        assert_eq!(value(&marker, "LARP_FG_HUDLESS_LAZY"), Some("0"));
         assert_eq!(value(&marker, "LARP_DISPLAY_MODE"), Some("windowed"));
 
         let text = banner(&marker);

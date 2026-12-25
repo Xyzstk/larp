@@ -5428,6 +5428,7 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
+    let hudless_resource = hudless.as_ref().map(|capture| capture.texture());
     // Set where a generator is given a frame; stays empty if none is.
     let mut without_interface = None;
     let mut replaced_history = None;
@@ -5493,7 +5494,7 @@ pub(crate) fn present(
                 list.ResourceBarrier(&to_write);
                 // The colour without the interface, read by the evaluation
                 // (ours, a copy's destination at rest).
-                if let Some(hudless) = &hudless {
+                if let Some(hudless) = hudless_resource {
                     list.ResourceBarrier(&[transition(
                         hudless,
                         D3D12_RESOURCE_STATE_COPY_DEST,
@@ -5512,7 +5513,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset: decision,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless_resource,
                         };
                         without_interface = Some(WithoutInterface::of(evaluation.hudless.is_some(), false));
                         for index in 1..=each {
@@ -5533,7 +5534,7 @@ pub(crate) fn present(
                         let ready = || ditto && crate::mvfg::interface_ready();
                         // The pass that puts the interface back takes a table:
                         // without a free one, the title's picture is given.
-                        let candidate = bare_picture(hudless.as_ref(), &pictures.kept, ready);
+                        let candidate = bare_picture(hudless_resource, &pictures.kept, ready);
                         let bare =
                             candidate.filter(|_| crate::mvfg::Ledger::fits(tables_in_use, 1));
                         #[cfg(feature = "diagnostics")]
@@ -5567,7 +5568,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: fsr_hudless_input(ditto, hudless.as_ref(), bare),
+                            hudless: fsr_hudless_input(ditto, hudless_resource, bare),
                             distortion,
                         };
                         without_interface = Some(WithoutInterface::of(frame.hudless.is_some(), bare.is_some()));
@@ -5585,7 +5586,7 @@ pub(crate) fn present(
                         // no generation this frame when none do.
                         let ready = || mvfg_interface_on() && crate::mvfg::interface_ready();
                         let outputs = pictures.generated.len();
-                        let candidate = bare_picture(hudless.as_ref(), &pictures.kept, ready);
+                        let candidate = bare_picture(hudless_resource, &pictures.kept, ready);
                         let pick = crate::mvfg::pick(tables_in_use, outputs, candidate.is_some());
                         let bare = candidate.filter(|_| pick.bare());
                         if pick == crate::mvfg::Pick::Full {
@@ -5627,7 +5628,7 @@ pub(crate) fn present(
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
                 list.ResourceBarrier(&to_show);
-                if let Some(hudless) = &hudless {
+                if let Some(hudless) = hudless_resource {
                     list.ResourceBarrier(&[transition(
                         hudless,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -5662,7 +5663,12 @@ pub(crate) fn present(
     if let Some(old) = car_old {
         p.retire(Box::new(old));
     }
-    // What the list names, until it has run.
+    // What the list names, until it has run. A failed manual run may
+    // have submitted the commands but not signalled the new fence: its
+    // preceding fence cannot prove this capture's read complete.
+    if !ran && let Some(capture) = &hudless {
+        crate::hudless::quarantine(capture);
+    }
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     // Earlier lists can still name these even though the same MVFG context now owns new copies.
     if let Some(old) = replaced_history {

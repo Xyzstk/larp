@@ -36334,7 +36334,7 @@ impl Host {
             // (`crate::slfg::draw_hudless`), for DLSS-G to keep the
             // interface out of what it generates. Taken every present.
             if streamline {
-                let copy = crate::hudless::presented(texture);
+                let copy = crate::hudless::presented_streamline(texture);
                 // The picture is readable as `reads` above made it: a copy's
                 // source when copied whole, else by pixel shaders.
                 let scene = match (over.is_empty(), whole) {

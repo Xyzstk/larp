@@ -345,6 +345,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Whether two passes of AMD's FSR frame generation are swapped for ours
     // (`fgcar`): pipelines of the runtime's own context, none of the title's.
     "LARP_FG_CAR_FIX",
+    // Runtime capture texture ownership, not a title pipeline description.
+    "LARP_FG_HUDLESS_LAZY",
     "LARP_FG_EDGE_FIX",
     // Whether MVFG is given the picture without the interface (`dlssfg`
     // `mvfg_interface_on`): which picture an internal pass reads. No title
@@ -1773,6 +1775,8 @@ mod tests {
             ("LARP_FG_MIDFRAME", "0"),
             ("LARP_FG_PICTURE_REUSE", "1"),
             ("LARP_FG_PICTURE_REUSE", "0"),
+            ("LARP_FG_HUDLESS_LAZY", "1"),
+            ("LARP_FG_HUDLESS_LAZY", "0"),
             ("LARP_SL_PRESENT_QUEUE", "1"),
             ("LARP_SL_PRESENT_QUEUE", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),

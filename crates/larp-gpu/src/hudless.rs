@@ -19,7 +19,7 @@
 //! discards its target's submitted copies without tagging a frame.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -69,7 +69,7 @@ static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// A copy of a presented texture taken in front of the interface composite.
-pub(crate) struct Copied<T = ID3D12Resource> {
+pub(crate) struct Copied<T = Capture> {
     /// The recording's identifier on the command list.
     pub(crate) id: u64,
     /// The host texture copied (its address).
@@ -84,15 +84,262 @@ static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// The textures the copies go to in turn (a present reads one while later
-/// lists may already be recorded), with their size and format.
+const CAPTURE_SLOTS: usize = 4;
+
+/// A raw capture and its lease. The manual path holds the same Arc from
+/// recording through the last consumer's completed graphics fence.
+pub(crate) type Capture = Arc<CaptureTexture>;
+
+/// The owned texture with a marker for conservative lease handling.
+pub(crate) struct CaptureTexture {
+    texture: ID3D12Resource,
+    leased: bool,
+}
+
+impl CaptureTexture {
+    /// The raw captured colour, for recording its read.
+    pub(crate) fn texture(&self) -> &ID3D12Resource {
+        &self.texture
+    }
+}
+
+enum LeaseSlot<T> {
+    Empty,
+    Allocating,
+    Ready(Arc<T>),
+}
+
+enum LeaseClaim<T> {
+    Reuse(Arc<T>),
+    Allocate(usize),
+    Full,
+}
+
+/// The sole-owner slot is safe to write: no recording, queued capture or
+/// consumer holds it. Claim/clone occurs while the pool lock is held, and
+/// a reservation counts toward the cap while allocation runs unlocked.
+struct LeasePool<T> {
+    slots: [LeaseSlot<T>; CAPTURE_SLOTS],
+    generation: Arc<()>,
+}
+
+impl<T> LeasePool<T> {
+    fn new() -> Self {
+        Self { slots: std::array::from_fn(|_| LeaseSlot::Empty), generation: Arc::new(()) }
+    }
+
+    fn claim(&mut self, start: usize) -> LeaseClaim<T> {
+        let start = start % CAPTURE_SLOTS;
+        for i in 0..CAPTURE_SLOTS {
+            let at = (start + i) % CAPTURE_SLOTS;
+            if let LeaseSlot::Ready(texture) = &self.slots[at]
+                && Arc::strong_count(texture) == 1
+            {
+                return LeaseClaim::Reuse(texture.clone());
+            }
+        }
+        for i in 0..CAPTURE_SLOTS {
+            let at = (start + i) % CAPTURE_SLOTS;
+            if matches!(self.slots[at], LeaseSlot::Empty) {
+                self.slots[at] = LeaseSlot::Allocating;
+                return LeaseClaim::Allocate(at);
+            }
+        }
+        LeaseClaim::Full
+    }
+
+    fn finish(&mut self, generation: &Arc<()>, at: usize, made: Option<T>) -> Option<Arc<T>> {
+        if !Arc::ptr_eq(&self.generation, generation) || !matches!(self.slots[at], LeaseSlot::Allocating) {
+            return None;
+        }
+        let made = made.map(Arc::new);
+        self.slots[at] = made.as_ref().map_or(LeaseSlot::Empty, |texture| LeaseSlot::Ready(texture.clone()));
+        made
+    }
+
+    /// The textures made so far, in use or not.
+    fn ready(&self) -> usize {
+        self.slots.iter().filter(|slot| matches!(slot, LeaseSlot::Ready(_))).count()
+    }
+}
+
+enum CapturePool {
+    Legacy([Capture; CAPTURE_SLOTS]),
+    Leased(LeasePool<CaptureTexture>),
+}
+
+impl CapturePool {
+    fn leased(&self) -> bool {
+        matches!(self, Self::Leased(_))
+    }
+}
+
+#[cfg(test)]
+mod lease_pool_tests {
+    use super::{CAPTURE_SLOTS, LeaseClaim, LeasePool};
+    use std::sync::Arc;
+
+    fn take(pool: &mut LeasePool<u32>, id: usize, allocs: &mut u32) -> Arc<u32> {
+        match pool.claim(id) {
+            LeaseClaim::Reuse(texture) => texture,
+            LeaseClaim::Allocate(at) => {
+                *allocs += 1;
+                let generation = pool.generation.clone();
+                pool.finish(&generation, at, Some(*allocs)).unwrap()
+            }
+            LeaseClaim::Full => panic!("expected free capture"),
+        }
+    }
+
+    #[test]
+    fn one_sequential_capture_allocates_once_and_two_in_flight_only_allocate_two() {
+        let mut pool = LeasePool::new();
+        let mut allocs = 0;
+        for id in 0..1000 {
+            let capture = take(&mut pool, id, &mut allocs);
+            assert_eq!(*capture, 1);
+            drop(capture);
+        }
+        assert_eq!(allocs, 1);
+        let mut previous = take(&mut pool, 0, &mut allocs);
+        for id in 1..1000 {
+            let next = take(&mut pool, id, &mut allocs);
+            assert!(!Arc::ptr_eq(&previous, &next), "an earlier read still holds its capture");
+            previous = next;
+        }
+        assert_eq!(allocs, 2);
+        assert_eq!(pool.ready(), 2, "what the log says a run needs");
+    }
+
+    #[test]
+    fn recording_and_last_consumer_hold_independent_leases_even_if_pending_is_discarded() {
+        let mut pool = LeasePool::new();
+        let mut allocs = 0;
+        let capture = take(&mut pool, 0, &mut allocs);
+        let recorded_list = capture.clone();
+        let present_consumer = capture.clone();
+        drop(capture); // pending/submitted record gone
+        let mut blockers: Vec<_> = (1..CAPTURE_SLOTS).map(|id| take(&mut pool, id, &mut allocs)).collect();
+        assert_eq!(allocs, CAPTURE_SLOTS as u32);
+        assert!(matches!(pool.claim(0), LeaseClaim::Full));
+        drop(recorded_list); // producing list done, consumer still reads
+        assert!(matches!(pool.claim(0), LeaseClaim::Full));
+        drop(present_consumer); // actual last consumer fence completed
+        let returned = take(&mut pool, 0, &mut allocs);
+        assert_eq!(*returned, 1);
+        assert_eq!(allocs, CAPTURE_SLOTS as u32);
+        blockers.clear();
+    }
+
+    #[test]
+    fn reservations_count_toward_cap_and_failed_allocation_can_retry() {
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        let mut positions = Vec::new();
+        for id in 0..CAPTURE_SLOTS {
+            let LeaseClaim::Allocate(at) = pool.claim(id) else { panic!("expected claim") };
+            positions.push(at);
+        }
+        assert!(matches!(pool.claim(0), LeaseClaim::Full));
+        let generation = pool.generation.clone();
+        assert!(pool.finish(&generation, positions[0], None).is_none());
+        let LeaseClaim::Allocate(at) = pool.claim(0) else { panic!("failure must give back reservation") };
+        assert_eq!(at, positions[0]);
+        assert_eq!(*pool.finish(&generation, at, Some(99)).unwrap(), 99);
+    }
+
+    #[test]
+    fn a_resolution_or_provider_replacement_cannot_publish_an_old_allocation_or_reuse_a_live_capture() {
+        let mut old = LeasePool::new();
+        let mut allocs = 0;
+        let live = take(&mut old, 0, &mut allocs);
+        let weak = Arc::downgrade(&live);
+        let LeaseClaim::Allocate(at) = old.claim(1) else { panic!("expected another allocation") };
+        let old_generation = old.generation.clone();
+
+        let mut new: LeasePool<u32> = LeasePool::new();
+        let LeaseClaim::Allocate(new_at) = new.claim(at) else { panic!("new pool") };
+        assert!(new.finish(&old_generation, new_at, Some(100)).is_none());
+        let new_generation = new.generation.clone();
+        assert_eq!(*new.finish(&new_generation, new_at, Some(101)).unwrap(), 101);
+        drop(old);
+        assert!(weak.upgrade().is_some(), "consumer owns the old capture after detachment");
+        drop(live);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_failed_signal_quarantine_never_allows_the_capture_to_be_written_again() {
+        let mut pool = LeasePool::new();
+        let mut allocs = 0;
+        let capture = take(&mut pool, 0, &mut allocs);
+        let quarantine = capture.clone();
+        drop(capture);
+        for id in 1..100 {
+            let next = take(&mut pool, id, &mut allocs);
+            assert!(!Arc::ptr_eq(&next, &quarantine));
+        }
+        assert_eq!(allocs, 2);
+    }
+}
+
+/// The textures the copies go to in turn, with their size and format.
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    pool: CapturePool,
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+
+/// Sticky after a Streamline present: a detached manual pool must never
+/// be reused when the present provider changes. Updated under HUD_TEXTURES;
+/// the provider may skip that lock only after an Acquire observes detachment.
+static STREAMLINE_SEEN: AtomicBool = AtomicBool::new(false);
+
+// A failed manual run may have submitted work before failing to signal.
+// Retain those leases until shutdown, not the preceding fence's value.
+static QUARANTINED: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
+
+fn lazy_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_FG_HUDLESS_LAZY", value).unwrap_or(false)
+}
+
+fn lazy_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| lazy_value(std::env::var_os("LARP_FG_HUDLESS_LAZY").as_deref()))
+}
+
+fn leased_allowed(requested: bool, streamline_ready: bool, streamline_seen: bool) -> bool {
+    requested && !streamline_ready && !streamline_seen
+}
+
+// Called under the pool lock. Publish the sticky flag only after detach;
+// a second Streamline present may then bypass that lock.
+fn detach_for_streamline(slot: &mut Option<HudlessTextures>, seen: &AtomicBool) -> Option<HudlessTextures> {
+    let old = if slot.as_ref().is_some_and(|t| t.pool.leased()) { slot.take() } else { None };
+    seen.store(true, Ordering::Release);
+    old
+}
+
+#[cfg(feature = "diagnostics")]
+static LEASE_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static LEASE_REUSED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static LEASE_DISCARDED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static LEASE_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// A failed submission did not prove the capture's last read completed.
+/// Keep its lease even if the presentation's ordinary retirement runs.
+pub(crate) fn quarantine(capture: &Capture) {
+    if capture.leased {
+        let mut held = lock(&QUARANTINED);
+        if !held.iter().any(|other| Arc::ptr_eq(other, capture)) {
+            held.push(capture.clone());
+        }
+    }
+}
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
@@ -186,9 +433,14 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
     // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    unsafe { list.list.CopyResource(copy.texture(), texture) };
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-    list.keep(&copy);
+    list.keep(copy.texture());
+    if copy.leased {
+        // A dropped/evicted pending entry cannot release a still-recorded
+        // or in-flight capture: the actual host list owns its lease too.
+        list.hold(Box::new(copy.clone()));
+    }
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
@@ -219,7 +471,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
 /// still names), made like `target` in the swap chain's format; `None` if
 /// `target` is no plain 2D texture of a format that is shown, or all four
 /// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Capture> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -241,35 +493,128 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
+    let mut ours = desc;
+    ours.Format = format;
+    ours.Flags = D3D12_RESOURCE_FLAG_NONE;
+    ours.Alignment = 0;
+    let make = |leased| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)
+        .map(|texture| CaptureTexture { texture, leased });
+
     let mut slot = lock(&HUD_TEXTURES);
-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
-        let mut ours = desc;
-        ours.Format = format;
-        ours.Flags = D3D12_RESOURCE_FLAG_NONE;
-        ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
-            .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
-    }
-    let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
-    let pending = lock(&HUD_PENDING);
-    let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+    let leased = leased_allowed(lazy_requested(), crate::slfg::ready(), STREAMLINE_SEEN.load(Ordering::Relaxed));
+    let old = if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0 || t.pool.leased() != leased) {
+        let pool = if leased {
+            CapturePool::Leased(LeasePool::new())
+        } else {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if lazy_requested() && !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "frame generation: LARP_FG_HUDLESS_LAZY has no effect here, as the device goes or went \
+                     through Streamline: the four textures for the colour without the interface are made at once (said once)"
+                );
+            }
+            // Previous eager pool, with the same four-slot rotation.
+            let textures = (0..CAPTURE_SLOTS)
+                .map(|_| make(false).map(Arc::new))
+                .collect::<Option<Vec<_>>>()?;
+            CapturePool::Legacy(textures.try_into().ok()?)
+        };
+        slot.replace(HudlessTextures { size, format: format.0, pool })
+    } else {
+        None
     };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
+
+    match &mut slot.as_mut()?.pool {
+        CapturePool::Leased(pool) => {
+            let claim = pool.claim(id as usize);
+            let generation = pool.generation.clone();
+            drop(slot);
+            drop(old);
+            match claim {
+                LeaseClaim::Reuse(texture) => {
+                    #[cfg(feature = "diagnostics")]
+                    LEASE_REUSED.fetch_add(1, Ordering::Relaxed);
+                    Some(texture)
+                }
+                LeaseClaim::Allocate(at) => {
+                    // Allocation can enter the driver. A resize or provider
+                    // switch may have detached this pool while we were there.
+                    let made = make(true);
+                    #[cfg(feature = "diagnostics")]
+                    if made.is_some() {
+                        LEASE_ALLOCATED.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        LEASE_FAILED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let mut slot = lock(&HUD_TEXTURES);
+                    let Some(HudlessTextures { pool: CapturePool::Leased(pool), .. }) = slot.as_mut() else {
+                        drop(slot);
+                        #[cfg(feature = "diagnostics")]
+                        if made.is_some() {
+                            LEASE_DISCARDED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        drop(made);
+                        return None;
+                    };
+                    if !Arc::ptr_eq(&pool.generation, &generation) {
+                        drop(slot);
+                        #[cfg(feature = "diagnostics")]
+                        if made.is_some() {
+                            LEASE_DISCARDED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        drop(made);
+                        return None;
+                    }
+                    let made = pool.finish(&generation, at, made);
+                    let textures = pool.ready();
+                    drop(slot);
+                    // At most four to a size: the highest number is what a run needs of them.
+                    if made.is_some() {
+                        tracing::info!(
+                            textures,
+                            most = CAPTURE_SLOTS,
+                            width = size[0],
+                            height = size[1],
+                            format = format.0,
+                            "frame generation: one more texture made for the colour without the interface \
+                             (LARP_FG_HUDLESS_LAZY)"
+                        );
+                    }
+                    made
+                }
+                LeaseClaim::Full => {
+                    HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            "frame generation: the four textures for the colour without the interface are all in \
+                             use, so the interface is not kept out of this generated frame (LARP_FG_HUDLESS_LAZY; \
+                             said once, counted)"
+                        );
+                    }
+                    None
+                }
+            }
+        }
+        CapturePool::Legacy(textures) => {
+            // A texture a copy still to be presented names is not written over.
+            let pending = lock(&HUD_PENDING);
+            let submitted = lock(&HUD_SUBMITTED);
+            let busy = |t: &Capture| {
+                let at = t.texture().as_raw() as usize;
+                pending.iter().chain(submitted.iter()).any(|c| c.texture.texture().as_raw() as usize == at)
+            };
+            let found = (0..CAPTURE_SLOTS)
+                .map(|i| (id as usize % CAPTURE_SLOTS + i) % CAPTURE_SLOTS)
+                .find(|&at| !busy(&textures[at]))
+                .map(|at| textures[at].clone());
+            drop((submitted, pending, slot, old));
+            if found.is_none() {
+                HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
+            }
+            found
         }
     }
-    drop((pending, submitted));
-    HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
-    None
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -324,7 +669,7 @@ pub(crate) fn take_presented_copy<T>(
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Capture> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
@@ -344,6 +689,14 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         *report = Some(now);
         drop(report);
         let take = |n: usize| HUD_COUNTS[n].swap(0, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        tracing::debug!(
+            allocated = LEASE_ALLOCATED.swap(0, Ordering::Relaxed),
+            reused = LEASE_REUSED.swap(0, Ordering::Relaxed),
+            discarded = LEASE_DISCARDED.swap(0, Ordering::Relaxed),
+            failed = LEASE_FAILED.swap(0, Ordering::Relaxed),
+            "hudless: leased capture allocations and reuses, last ten seconds"
+        );
         tracing::debug!(
             copies = take(HUD_COPIES),
             tagged = take(HUD_TAGGED),
@@ -358,7 +711,21 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     first
 }
 
-/// Releases the four HUD-less capture textures once frame generation is off and
+/// The Streamline consumer still uses its existing source-retirement fences.
+/// If routing ever changes, detach the entire leased pool before the captured
+/// source is handed to that consumer. It cannot then be selected for reuse.
+pub(crate) fn presented_streamline(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+    if !STREAMLINE_SEEN.load(Ordering::Acquire) {
+        let old = {
+            let mut slot = lock(&HUD_TEXTURES);
+            detach_for_streamline(&mut slot, &STREAMLINE_SEEN)
+        };
+        drop(old);
+    }
+    presented(shown).map(|capture| capture.texture().clone())
+}
+
+/// Releases the HUD-less capture textures once frame generation is off and
 /// no pending or submitted copies still reference them.
 pub(crate) fn reclaim_idle_textures() {
     if wanted() {
@@ -375,8 +742,10 @@ pub(crate) fn reclaim_idle_textures() {
     }
     let old = slot.take();
     drop((submitted, pending, slot));
-    if let Some(old) = old {
-        crate::host::retire_references(old.textures.into());
+    if let Some(HudlessTextures { pool: CapturePool::Legacy(textures), .. }) = old {
+        // Preserve the legacy path's retirement. Leased captures are held
+        // by their actual producers/consumers and need no extra pool hold.
+        crate::host::retire_references(textures.iter().map(|t| t.texture().clone()).collect());
     }
 }
 
@@ -420,7 +789,9 @@ mod tests {
             };
             let make = || crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).expect("test texture");
             let (a, b, copy_b, future) = (make(), make(), make(), make());
-            let record = |id, target: &ID3D12Resource, texture| Copied { id, target: target.as_raw() as usize, texture };
+            let record = |id, target: &ID3D12Resource, texture| Copied {
+                id, target: target.as_raw() as usize, texture: Arc::new(CaptureTexture { texture, leased: false }),
+            };
             let recordings = [
                 record(20, &a, make()),
                 record(21, &b, copy_b.clone()),
@@ -439,10 +810,10 @@ mod tests {
             discard_skipped_present(&a);
             assert_eq!((stats(), shown()), before);
             assert_eq!(queued(), [21]);
-            assert_eq!(presented(&a), None);
-            assert_eq!(presented(&b), Some(copy_b));
+            assert!(presented(&a).is_none());
+            assert_eq!(presented(&b).map(|c| c.texture().clone()), Some(copy_b));
             submitted(22);
-            assert_eq!(presented(&a), Some(future));
+            assert_eq!(presented(&a).map(|c| c.texture().clone()), Some(future));
             assert!(lock(&HUD_PENDING).is_empty());
             assert!(lock(&HUD_SUBMITTED).is_empty());
         });
@@ -465,6 +836,33 @@ mod tests {
         assert_eq!(ids(&discard_submitted_for_target(&mut submitted, 0)), [3, 6, 9]);
         assert_eq!(ids(&submitted), [5, 8]);
         assert_eq!(take_presented_copy(&mut submitted, 0).0, None);
+    }
+
+    #[test]
+    fn a_streamline_handoff_detaches_the_leased_pool_and_permanently_disables_reuse() {
+        let seen = AtomicBool::new(false);
+        let mut slot = Some(HudlessTextures { size: [1920, 1080], format: 28, pool: CapturePool::Leased(LeasePool::new()) });
+        assert!(leased_allowed(true, false, false));
+        assert!(!leased_allowed(true, true, false), "guard even before a Streamline present");
+        assert!(!leased_allowed(false, false, false));
+        let detached = detach_for_streamline(&mut slot, &seen);
+        assert!(detached.is_some());
+        assert!(slot.is_none());
+        assert!(seen.load(Ordering::Acquire));
+        assert!(!leased_allowed(true, false, seen.load(Ordering::Acquire)), "still disabled after provider fallback");
+        assert!(detach_for_streamline(&mut slot, &seen).is_none());
+    }
+
+    #[test]
+    fn lazy_capture_requires_an_explicit_on_word() {
+        use std::ffi::OsStr;
+        assert!(!lazy_value(None));
+        for value in ["", "0", "off", " false ", "no", "maybe", "2"] {
+            assert!(!lazy_value(Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in ["1", "on", " true ", "yes"] {
+            assert!(lazy_value(Some(OsStr::new(value))), "{value:?}");
+        }
     }
 
     #[test]
