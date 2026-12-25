@@ -22,11 +22,23 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 /// The least picture a copy is made of. A smaller one costs less to fetch
 /// than the copy is worth.
 const LEAST: u64 = 256 << 10;
+const IDLE_TRIM_MS: u64 = 5000;
 
 /// `LARP_OVERLAY_CARD_COPY`.
 pub(super) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_OVERLAY_CARD_COPY"))
+}
+
+/// Experimental retirement of idle duplicate card copies, separate from the
+/// existing opt-in: the normal card-copy cache is unchanged unless both ask.
+pub(super) fn trim_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| trim_value(std::env::var_os("LARP_OVERLAY_CARD_IDLE_TRIM").as_deref()))
+}
+
+fn trim_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_OVERLAY_CARD_IDLE_TRIM", value).unwrap_or(false)
 }
 
 /// A newly written picture no list has drawn yet.
@@ -57,11 +69,14 @@ pub(super) struct CardCopy<B = ID3D12Resource> {
     state: AtomicU8,
     /// As large as the slot, so it serves every picture the slot holds.
     buffer: OnceLock<B>,
+    /// First sweep finding the old pooled slot solely owned by its cache.
+    /// Accessed only under exclusive slot ownership, cleared on every checkout.
+    idle_since: Option<u64>,
 }
 
 impl<B> CardCopy<B> {
     pub(super) const fn new() -> Self {
-        Self { state: AtomicU8::new(NEW), buffer: OnceLock::new() }
+        Self { state: AtomicU8::new(NEW), buffer: OnceLock::new(), idle_since: None }
     }
 
     /// What the next list reads a picture of `bytes` from.
@@ -97,6 +112,28 @@ impl<B> CardCopy<B> {
     /// Another picture goes into the slot. No list or presenter holds it.
     pub(super) fn rewritten(&mut self) {
         *self.state.get_mut() = NEW;
+        self.idle_since = None;
+    }
+
+    /// The caller has sole ownership of a pooled, non-current upload slot,
+    /// so no list can still read or fill this duplicate. Keep the upload
+    /// itself and release only the card buffer, after leaving the cache lock.
+    pub(super) fn take_idle(&mut self, now: u64, need: bool) -> Option<B> {
+        self.buffer.get()?;
+        let since = *self.idle_since.get_or_insert(now);
+        if !need || now.saturating_sub(since) < IDLE_TRIM_MS {
+            return None;
+        }
+        let old = self.buffer.take();
+        self.rewritten();
+        old
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_buffer_for_test(buffer: B) -> Self {
+        let copy = Self::new();
+        assert!(copy.buffer.set(buffer).is_ok());
+        copy
     }
 
     pub(super) fn buffer(&self) -> Option<&B> {
@@ -173,6 +210,29 @@ fn make(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_card_trim_requires_explicit_on_and_keeps_recheckout_behavior() {
+        use std::ffi::OsStr;
+        assert!(!trim_value(None));
+        for v in ["", "0", "false", "off", "no", "unknown"] {
+            assert!(!trim_value(Some(OsStr::new(v))), "{v}");
+        }
+        for v in ["1", "on", "true", "yes"] {
+            assert!(trim_value(Some(OsStr::new(v))), "{v}");
+        }
+        let mut copy = CardCopy::with_buffer_for_test(7);
+        assert!(copy.take_idle(100, true).is_none());
+        assert!(copy.take_idle(5099, true).is_none());
+        copy.rewritten();
+        assert!(copy.take_idle(5100, true).is_none());
+        assert!(copy.take_idle(10100, false).is_none());
+        assert_eq!(copy.take_idle(10100, true), Some(7));
+        assert!(copy.buffer().is_none());
+        assert_eq!(copy.next(LEAST), Read::Upload);
+        assert_eq!(copy.next(LEAST), Read::Fill);
+        assert_eq!(copy.next(LEAST), Read::Upload);
+    }
 
     #[test]
     fn the_card_is_read_only_after_the_filling_list_finished() {

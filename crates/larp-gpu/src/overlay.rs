@@ -1013,7 +1013,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::{can_record_into_ui, record, record_into_ui, sent};
+pub(crate) use copy::{can_record_into_ui, reclaim_idle_card_copies, record, record_into_ui, sent};
 pub use copy::{request_stop, shutdown};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
@@ -2553,6 +2553,174 @@ mod copy {
         Busy(Option<Snapshot<S>>),
     }
     static DRAWN: [Mutex<Cache>; PLACES.len()] = [const { Mutex::new(Cache::Available(None)) }; PLACES.len()];
+
+    fn idle_card_debt(figures: Option<crate::cardmem::Figures>) -> u64 {
+        figures
+            .filter(|f| f.budget != 0 && f.budget < crate::cardmem::SMALL_CARD)
+            .map_or(0, |f| f.used.saturating_sub(f.target()))
+    }
+
+    /// Only old pooled slots can be reclaimed. A visible current snapshot,
+    /// busy presenter or slot still held by either GPU queue stays unchanged.
+    /// The caller retains the removed buffers until after leaving the lock.
+    fn take_idle_card_copies<S, B>(
+        cache: &mut Cache<S>,
+        now: u64,
+        debt: &mut u64,
+        card: impl Fn(&mut S) -> (&mut CardCopy<B>, u64),
+    ) -> (Vec<B>, u64) {
+        let Cache::Available(Some(drawn)) = cache else { return (Vec::new(), 0) };
+        let mut released = Vec::new();
+        let mut released_bytes = 0u64;
+        for slot in &mut drawn.pool {
+            // Held snapshots and list retirement both own an Arc. Pooled
+            // slots have no other way to be checked out without this lock.
+            let Some(slot) = Arc::get_mut(slot) else { continue };
+            let (card, bytes) = card(slot);
+            if let Some(buffer) = card.take_idle(now, *debt != 0) {
+                *debt = debt.saturating_sub(bytes);
+                released_bytes = released_bytes.saturating_add(bytes);
+                released.push(buffer);
+            }
+        }
+        (released, released_bytes)
+    }
+
+    /// Existing host sweep: trim only duplicate card copies, never the upload
+    /// slot or the current picture. One sampled debt is shared across places.
+    pub(crate) fn reclaim_idle_card_copies(now: u64) {
+        if !super::card::trim_wanted() || !super::card::wanted() {
+            return;
+        }
+        let mut debt = idle_card_debt(crate::cardmem::last_figures());
+        let mut bytes = 0u64;
+        for place in &DRAWN {
+            let Ok(mut cache) = place.try_lock() else { continue };
+            let (released, logical_bytes) = take_idle_card_copies(&mut cache, now, &mut debt, |slot| {
+                (&mut slot.card, slot.capacity)
+            });
+            drop(cache);
+            drop(released);
+            bytes = bytes.saturating_add(logical_bytes);
+        }
+        if bytes != 0 {
+            tracing::debug!("overlay: idle duplicate card copies reclaimed {bytes} logical bytes");
+        }
+    }
+
+    #[cfg(test)]
+    mod idle_card_trim_tests {
+        use super::*;
+
+        struct TestSlot {
+            upload: u32,
+            card: CardCopy<u32>,
+            capacity: u64,
+        }
+
+        fn slot(n: u32) -> Arc<TestSlot> {
+            Arc::new(TestSlot { upload: n, card: CardCopy::with_buffer_for_test(n), capacity: 4 << 20 })
+        }
+
+        fn output() -> Output {
+            Output {
+                width: 1920, height: 1080, format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                squeeze: (4096, 4096), scale: 1.0f32.to_bits(), hdr: None,
+                mode: Mode::Blend, epoch: 1, language: "en",
+            }
+        }
+
+        fn cache() -> Cache<TestSlot> {
+            let mut drawn = Drawn::new(output());
+            drawn.pool = (1..=4).map(slot).collect();
+            drawn.buffer = Some((slot(99), D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()));
+            Cache::Available(Some(drawn))
+        }
+
+        fn trim(cache: &mut Cache<TestSlot>, now: u64, debt: &mut u64) -> Vec<u32> {
+            take_idle_card_copies(cache, now, debt, |s| (&mut s.card, s.capacity)).0
+        }
+
+        #[test]
+        fn idle_overlay_trim_skips_current_and_busy_and_caps_across_places() {
+            let mut a = cache();
+            let mut b = cache();
+            let Cache::Available(Some(drawn)) = &mut a else { unreachable!() };
+            let held = drawn.pool[0].clone();
+            let mut no_debt = 0;
+            assert!(trim(&mut a, 0, &mut no_debt).is_empty());
+            assert!(trim(&mut b, 0, &mut no_debt).is_empty());
+            let mut debt = 5 << 20;
+            assert!(trim(&mut a, 4999, &mut debt).is_empty());
+            assert_eq!(trim(&mut a, 5000, &mut debt), [2, 3]);
+            assert_eq!(debt, 0);
+            assert!(trim(&mut b, 5000, &mut debt).is_empty());
+            assert_eq!(held.card.buffer(), Some(&1));
+            let Cache::Available(Some(drawn)) = &a else { unreachable!() };
+            assert_eq!(drawn.buffer.as_ref().unwrap().0.card.buffer(), Some(&99));
+            assert_eq!(drawn.pool[1].upload, 2);
+            assert!(drawn.pool[1].card.buffer().is_none());
+
+            drop(held);
+            let mut debt = 64 << 20;
+            assert_eq!(trim(&mut a, 5000, &mut debt), [4]);
+            assert!(trim(&mut a, 9999, &mut debt).is_empty());
+            assert_eq!(trim(&mut a, 10000, &mut debt), [1]);
+
+            let Cache::Available(Some(drawn)) = b else { unreachable!() };
+            let snap = drawn.snapshot();
+            let mut busy = Cache::Busy(snap);
+            assert!(trim(&mut busy, 10000, &mut debt).is_empty());
+            assert!(drawn.pool.iter().all(|slot| slot.card.buffer().is_some()));
+        }
+
+        #[test]
+        fn idle_overlay_card_drops_happen_after_cache_lock() {
+            use std::sync::Weak;
+            struct ProbeSlot {
+                card: CardCopy<Probe>,
+            }
+            struct Probe {
+                cache: Weak<Mutex<Cache<ProbeSlot>>>,
+            }
+            impl Drop for Probe {
+                fn drop(&mut self) {
+                    if let Some(cache) = self.cache.upgrade() {
+                        assert!(cache.try_lock().is_ok(), "card buffer dropped under cache lock");
+                    }
+                }
+            }
+            let cache = Arc::new(Mutex::new(Cache::Available(None)));
+            let mut drawn = Drawn::new(output());
+            drawn.pool.push(Arc::new(ProbeSlot {
+                card: CardCopy::with_buffer_for_test(Probe { cache: Arc::downgrade(&cache) }),
+            }));
+            *cache.lock().unwrap() = Cache::Available(Some(drawn));
+            let mut debt = 1;
+            let mut guard = cache.lock().unwrap();
+            let (released, bytes) = take_idle_card_copies(&mut guard, 0, &mut debt, |s| (&mut s.card, 4));
+            assert!(released.is_empty());
+            assert_eq!(bytes, 0);
+            let (released, bytes) = take_idle_card_copies(&mut guard, 5000, &mut debt, |s| (&mut s.card, 4));
+            assert_eq!(released.len(), 1);
+            assert_eq!(bytes, 4);
+            assert_eq!(debt, 0);
+            drop(guard);
+            drop(released);
+        }
+
+        #[test]
+        fn idle_overlay_card_trim_requires_positive_known_small_debt() {
+            use crate::cardmem::{Figures, SMALL_CARD};
+            let f = |budget, used| Some(Figures { budget, system: budget, used });
+            let low = f(4 << 30, 0).unwrap();
+            assert_eq!(idle_card_debt(None), 0);
+            assert_eq!(idle_card_debt(f(0, u64::MAX)), 0);
+            assert_eq!(idle_card_debt(f(SMALL_CARD, u64::MAX)), 0);
+            assert_eq!(idle_card_debt(f(low.budget, low.target())), 0);
+            assert_eq!(idle_card_debt(f(low.budget, low.target() + 1)), 1);
+        }
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {

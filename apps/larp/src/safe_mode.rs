@@ -985,6 +985,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "keep the ordinary spare-pool retention policy",
         },
         Override {
+            var: "LARP_OVERLAY_CARD_IDLE_TRIM",
+            value: "0".to_owned(),
+            why: "keep the ordinary overlay card-copy retention policy",
+        },
+        Override {
             var: "LARP_NO_MODS",
             value: "1".to_owned(),
             why: "no mods are loaded; a mod can crash the title",
@@ -1557,6 +1562,18 @@ mod tests {
         assert!(text.contains("LARP_SHADER_REPLACE=0"), "{text}");
         assert!(text.contains("LARP_AGILITY"), "{text}");
         assert!(text.contains("not changed"), "{text}");
+    }
+
+    #[test]
+    fn safe_recovery_turns_off_overlay_idle_card_trim() {
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.from_previous_crash(false)] {
+                assert_eq!(value(&p, "LARP_OVERLAY_CARD_IDLE_TRIM"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_OVERLAY_CARD_IDLE_TRIM").count(), 1);
+            }
+        }
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_OVERLAY_CARD_IDLE_TRIM"), None);
     }
 
     #[test]

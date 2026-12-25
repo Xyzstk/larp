@@ -420,6 +420,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_WATCHDOG",
     // Where the layer's own panels are read from (`overlay::card`).
     "LARP_OVERLAY_CARD_COPY",
+    "LARP_OVERLAY_CARD_IDLE_TRIM",
     // Shader dump output only; the saved containers are not inputs to a pipeline.
     "LARP_SHADER_SAVE",
     "LARP_SUBMIT_AHEAD",
@@ -2351,6 +2352,8 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_FRAME_WAITABLE_TIMER"));
         assert!(!affects_blobs(OsStr::new("LARP_NIS_IDLE_COPY_TRIM")));
         assert!(RUNTIME_ONLY.contains(&"LARP_BIND_SPARE_TRIM"));
+        assert!(!affects_blobs(OsStr::new("LARP_OVERLAY_CARD_IDLE_TRIM")));
+        assert!(affects_blobs(OsStr::new("LARP_OVERLAY_CARD_IDLE_TRIM_EXTRA")));
         assert!(!affects_blobs(OsStr::new("LARP_FRAME_WAITABLE_TIMER")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
         assert!(!affects_blobs(OsStr::new("LARP_MIP_REUSE_FOOTPRINTS")));
