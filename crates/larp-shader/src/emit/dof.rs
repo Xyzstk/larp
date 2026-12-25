@@ -132,6 +132,12 @@ pub(super) fn in_focus(native: &NativeProgram, expected: usize) -> Option<Native
     Some(out)
 }
 
+/// `native` as `LARP_DEPTH_OF_FIELD` asks for it: with its circle of confusion made 0, or `None`
+/// when it stays the title's.
+pub fn without_depth_of_field(hash: u64, native: &NativeProgram) -> Option<NativeProgram> {
+    in_focus(native, clamps_to_zero(hash)?)
+}
+
 /// What `LARP_DEPTH_OF_FIELD` does to the program `hash`: `None` when it leaves it alone,
 /// `Some(true)` when its circle of confusion is made 0, and `Some(false)` when that was asked
 /// for and the program has not the clamps it should, so it stays the title's.

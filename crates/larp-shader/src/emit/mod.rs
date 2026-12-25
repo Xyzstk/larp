@@ -145,7 +145,7 @@ mod container;
 mod bary_gs;
 mod counted;
 mod dof;
-pub use dof::depth_of_field_left_out;
+pub use dof::{depth_of_field_left_out, without_depth_of_field};
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod fp16_probe;
 #[cfg(any(feature = "host", all(test, windows)))]
@@ -796,7 +796,7 @@ pub fn translate_native(
     with_diag: bool,
 ) -> Result<(HostShader, Option<(u32, [u32; 3])>), ShaderError> {
     // Every form and retry below starts from the program without its blur, if that was asked for.
-    let in_focus = dof::clamps_to_zero(hash).and_then(|clamps| dof::in_focus(native, clamps));
+    let in_focus = without_depth_of_field(hash, native);
     let native = in_focus.as_ref().unwrap_or(native);
     let run = || {
         let p = crate::spill::build(native)?;

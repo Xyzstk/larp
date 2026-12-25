@@ -656,18 +656,29 @@ fn translate(
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
-    translate_programs(&container, &hash, programs, &example, t, checks);
+    translate_programs(&container, &hash, emit::container_hash(&container), programs, &example, t, checks);
 }
 
+/// `hash64`: the container's hash as the layer takes it ([`emit::container_hash`]).
 fn translate_programs(
     container: &Container,
     hash: &str,
+    hash64: u64,
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
     checks: &mut Checks,
 ) {
-    for p in programs {
+    for mut p in programs {
+        // As the layer does with `LARP_DEPTH_OF_FIELD` off (`emit::translate_native`).
+        let left_out = emit::depth_of_field_left_out(hash64, &p);
+        if let Some(in_focus) = emit::without_depth_of_field(hash64, &p) {
+            p = in_focus;
+        }
+        if t.list && let Some(left_out) = left_out {
+            let what = if left_out { "translated without its blur" } else { "not as expected, keeps its blur" };
+            t.lines.push(format!("{} {:?}  {what}", example(), p.stage));
+        }
         // A pixel program whose killed lanes go on with their quad and does not translate so:
         // once more with them leaving at the kill, as `emit::translate` does
         // (`structure::without_live_quads`).
@@ -1148,5 +1159,112 @@ mod host_max_wave_tests {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_of_field_tests {
+    use super::*;
+    use larp_shader::native::{ComputeIo, StageIo};
+    use larp_shader::{ResourceType, RootParam, UsedResource};
+
+    /// A program that clamps to the circle of confusion's range and stores the result.
+    fn clamps_and_stores() -> NativeProgram {
+        let words: [u32; 12] = [
+            0xbe85_0380, // s_mov_b32 s5, 0: the upper half of the table's address
+            0xf408_0202,
+            0xfa00_0000, // load the buffer's descriptor into s8..11
+            0x7e02_0c00, // v_cvt_f32_u32 v1, s0
+            0xbe8c_03ff,
+            (-23.0f32).to_bits(), // s_mov_b32 s12, -23.0
+            0xd557_0000,
+            0xff << 18 | 12 << 9 | 257,
+            23.0f32.to_bits(), // v_med3_f32 v0, v1, s12, 23.0
+            0xe070_0000,
+            0x8002_0000, // store v0
+            0xbf81_0000,
+        ];
+        let param = |root, sgprs, user_data, slot| RootParam {
+            root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot,
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![param(RootType::Constants, 4, 0, 0), param(RootType::Table, 1, 4, 1)],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// `larp translate` and the game's path (`emit::translate_native`) give the same program,
+    /// with `LARP_DEPTH_OF_FIELD` off and without it. A process reads the switch once, so each
+    /// value has a process of its own.
+    #[test]
+    fn the_offline_command_leaves_the_blur_out_as_the_game_does() {
+        const DIR: &str = "TEST_TRANSLATE_DEPTH_OF_FIELD_DIR";
+        const SWITCH: &str = "LARP_DEPTH_OF_FIELD";
+        const DUMP: &str = "LARP_EMIT_DUMP";
+        let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+            let dir = std::env::temp_dir().join(format!("larp-translate-dof-{}", std::process::id()));
+            for value in [None, Some("1"), Some("0")] {
+                std::fs::create_dir_all(&dir).expect("a folder for the translations");
+                let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+                cmd.args([
+                    "--exact",
+                    "translate::depth_of_field_tests::the_offline_command_leaves_the_blur_out_as_the_game_does",
+                ])
+                .env(DIR, &dir)
+                .env(DUMP, &dir)
+                .env("LARP_SHADER_REPLACE", "0")
+                .env_remove(SWITCH);
+                if let Some(value) = value {
+                    cmd.env(SWITCH, value);
+                }
+                let out = cmd.output().expect("run the isolated switch test");
+                let _ = std::fs::remove_dir_all(&dir);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                    "{SWITCH}={value:?}: {stdout}{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        };
+
+        // As `run` does before the first program.
+        crate::open_shader_replacements().expect("no replacements");
+        let container = Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let native = clamps_and_stores();
+        let translated = |hash64: u64| {
+            let hash = format!("{hash64:016x}");
+            let mut t = Tally { list: true, ..Tally::default() };
+            let mut checks = Checks { validator: None, host: None };
+            let programs = vec![native.clone()];
+            translate_programs(&container, &hash, hash64, programs, &|| format!("#{hash}"), &mut t, &mut checks);
+            assert_eq!(t.cs_emitted, 1, "{hash}: {:?}", t.failed);
+            let offline = std::fs::read(dir.join(format!("_{hash}_Cs.dxil"))).expect("the offline translation");
+            let (game, _) = emit::translate_native(&container, hash64, &native, false, false).expect("translate");
+            assert_eq!(offline, game.dxil, "{hash}");
+            (offline, t.lines.iter().any(|l| l.ends_with("translated without its blur")))
+        };
+        // CS_SceneColorTemporalResolveDOFAware, which has one clamp, and a program not listed.
+        const LISTED: u64 = 0x83d6_b673_93c1_aa6d;
+        let (listed, listed_said) = translated(LISTED);
+        let (other, other_said) = translated(LISTED ^ 1);
+        let out = std::env::var(SWITCH).is_ok_and(|v| v == "0");
+        assert_eq!(listed != other, out, "only the listed program changes, and only with the switch off");
+        assert_eq!((listed_said, other_said), (out, false));
     }
 }
