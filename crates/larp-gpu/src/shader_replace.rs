@@ -355,6 +355,7 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 const WAVE32_ONLY_COMPUTE: &[&str] = &[
     "2dc364df5d3278b8",
     "940c2635dc1312f4",
+    "df11dcd012cd7382",
     "e535cfd7baac93b8",
     "f0c91b4d2578f5bf",
 ];
@@ -2203,6 +2204,7 @@ mod tests {
         for hash in [
             "2dc364df5d3278b8",
             "940c2635dc1312f4",
+            "df11dcd012cd7382",
             "e535cfd7baac93b8",
             "f0c91b4d2578f5bf",
         ] {
@@ -2215,9 +2217,11 @@ mod tests {
     fn other_compute_programs_and_stages_allow_both_wave_profiles() {
         for wave32 in [false, true] {
             assert!(super::wave_profile_allowed("191ecaed66eea3b1", "compute", wave32));
+            assert!(super::wave_profile_allowed("c7feccae4e01e454", "compute", wave32));
             assert!(super::wave_profile_allowed("34fb51b8a0312e82", "compute", wave32));
             assert!(super::wave_profile_allowed("2dc364df5d3278b8", "pixel", wave32));
             assert!(super::wave_profile_allowed("940c2635dc1312f4", "pixel", wave32));
+            assert!(super::wave_profile_allowed("df11dcd012cd7382", "pixel", wave32));
             assert!(super::wave_profile_allowed("e535cfd7baac93b8", "pixel", wave32));
             assert!(super::wave_profile_allowed("f0c91b4d2578f5bf", "pixel", wave32));
         }

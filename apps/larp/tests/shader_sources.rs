@@ -717,6 +717,8 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
                 ("8bbcbda6008eaa37", false),
                 ("2dc364df5d3278b8", true),
                 ("940c2635dc1312f4", true),
+                ("c7feccae4e01e454", false),
+                ("df11dcd012cd7382", true),
             ] {
                 let mut host = interface.clone();
                 host.static_samplers.resize(8, StaticSampler::from_words([0; 4]));
