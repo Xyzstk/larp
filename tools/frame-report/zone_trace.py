@@ -88,6 +88,7 @@ class Trace:
         self.samples = defaultdict(lambda: array("Q"))
         self.worst = []
         self.summary = None
+        self.cap = None
         self.thread_names = {}
         self.totals = defaultdict(Atom)
         self.seen = 0
@@ -98,8 +99,8 @@ class Trace:
                     record = json.loads(line)
                     if type(record) is not dict:
                         raise ValueError("expected JSON object")
-                    if self.summary is not None:
-                        raise ValueError("data after final summary")
+                    if self.summary is not None or self.cap is not None:
+                        raise ValueError("data after final summary or cap")
                     if record["kind"] == "summary":
                         self.summary = record
                         self.frames = record["frames"]
@@ -128,13 +129,19 @@ class Trace:
                                         raise ValueError(f"invalid summary plot {name!r}.{stat}")
                         # Includes late deltas and frames missed by the file writer.
                         self.totals = atoms(record, self.thread_names)
+                    elif record["kind"] == "cap":
+                        reason = record["reason"]
+                        count = record["recorded_frames"]
+                        if reason not in ("bytes", "time") or type(count) is not int or count != self.seen:
+                            raise ValueError("invalid trace cap")
+                        self.cap = reason
                     elif record["kind"] == "frame":
                         self._frame(record, number, hitches, collect_samples)
                     else:
                         raise ValueError("unknown record kind")
                 except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
                     raise ValueError(f"{path}:{number}: {error}") from error
-        if not self.frames:
+        if not self.frames and self.cap is None:
             raise ValueError(f"{path}: no presented frames")
 
     def _frame(self, record, number, hitches, collect_samples):
@@ -201,7 +208,9 @@ def overview(trace):
     print(f"frames={trace.frames} recorded={trace.seen} "
           f"dropped_frames={counts.get('dropped_frames', 'unknown')} "
           f"late_deltas={counts.get('late_deltas', 'unknown')}")
-    if trace.summary is None:
+    if trace.cap is not None:
+        print(f"Capture capped ({trace.cap}). Means cover recorded frames only.")
+    elif trace.summary is None:
         print("No final summary. Means cover recorded frames only.")
     else:
         extras = [
@@ -221,6 +230,8 @@ def overview(trace):
 
 def report(trace, top):
     overview(trace)
+    if not trace.frames:
+        return
     for title, kind, lanes in (("CPU", "cpu", False), ("CPU by thread", "cpu", True),
                                ("GPU by queue", "gpu", True)):
         print(f"\n{title}")
@@ -251,6 +262,10 @@ def report(trace, top):
 
 
 def compare(base, candidate):
+    if not base.frames or not candidate.frames:
+        raise ValueError("compare requires recorded frames in both traces")
+    if (base.cap is None) != (candidate.cap is None):
+        raise ValueError("compare requires two capped or two uncapped traces")
     for name, trace in (("Base", base), ("Candidate", candidate)):
         print(name)
         overview(trace)

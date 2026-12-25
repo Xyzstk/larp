@@ -1539,7 +1539,7 @@ extern "system" fn present(
         hook();
     }
     // The profiler's frame: from present to present.
-    larp_tracy::frame_mark();
+    larp_tracy::present_frame_mark(frame);
     S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was

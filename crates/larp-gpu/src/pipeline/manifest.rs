@@ -281,6 +281,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_ZONE_TRACE",
+    "LARP_ZONE_TRACE_MAX_BYTES",
+    "LARP_ZONE_TRACE_MAX_SECONDS",
     "LARP_INPUT_SCRIPT",
     "LARP_WARM_MANIFEST",
     "LARP_TITLE_TEXTURES_IN_HEAPS",
@@ -2186,6 +2188,32 @@ mod tests {
             .env
             .extend(blob_env([(OsString::from("LARP_INPUT_SCRIPT_2"), OsString::from("x"))].into_iter()));
         assert!(decode(&bytes, &longer.identity()).is_none(), "a longer name changes the identity");
+    }
+
+    #[test]
+    fn trace_caps_reuse_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(9), name(2))]);
+        for (key, value) in [
+            ("LARP_ZONE_TRACE_MAX_BYTES", "128"),
+            ("Larp_Zone_Trace_Max_Bytes", "1048576"),
+            ("LARP_ZONE_TRACE_MAX_SECONDS", "1"),
+            ("Larp_Zone_Trace_Max_Seconds", "60"),
+        ] {
+            let mut run = base.clone();
+            run.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &run.identity())
+                .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&(name(9), name(2))));
+        }
+        for key in [
+            concat!("LARP_ZONE_TRACE_MAX_BYTES", "_2"),
+            concat!("LARP_ZONE_TRACE_MAX_SECONDS", "_2"),
+        ] {
+            let mut run = base.clone();
+            run.env.extend(blob_env([(OsString::from(key), OsString::from("120"))].into_iter()));
+            assert!(decode(&bytes, &run.identity()).is_none(), "{key} must affect the manifest");
+        }
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

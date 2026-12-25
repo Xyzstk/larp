@@ -55,6 +55,25 @@ class ZoneTraceTests(unittest.TestCase):
         self.assertIn("P50=10.000 P95=20.000 P99=20.000 max=20.000", text)
         self.assertIn("No final summary", text)
 
+    def test_capped_capture_keeps_recorded_totals_and_final_reason(self):
+        cap = dict(kind="cap", reason="bytes", recorded_frames=1)
+        path = self.data(frame(2, 20, [cpu(7)]), cap)
+        trace = z.Trace(path)
+        self.assertEqual(trace.mean(("cpu", None, "work")), 7)
+        self.assertEqual(trace.cap, "bytes")
+        self.assertIn("Capture capped (bytes)", self.cli(path))
+        with self.assertRaisesRegex(ValueError, "data after final"):
+            z.Trace(self.data(frame(2, 20), cap, frame(3, 10)))
+        with self.assertRaisesRegex(ValueError, "invalid trace cap"):
+            z.Trace(self.data(frame(2, 20), {**cap, "recorded_frames": 0}))
+
+    def test_capped_capture_can_explain_zero_records(self):
+        path = self.data(dict(kind="cap", reason="time", recorded_frames=0))
+        self.assertIn("Capture capped (time)", self.cli(path))
+        self.assertNotIn("self ms/f", self.cli(path))
+        with self.assertRaisesRegex(ValueError, "requires recorded frames"):
+            z.compare(z.Trace(path), z.Trace(path))
+
     def test_same_name_sites_threads_and_queues(self):
         path = self.data(
             frame(1, 10, [cpu(1), cpu(2), cpu(3, "worker", tid=2), cpu(4, "worker", tid=3)]),

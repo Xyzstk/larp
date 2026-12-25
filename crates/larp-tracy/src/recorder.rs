@@ -606,6 +606,8 @@ type GpuAtoms = BTreeMap<(Site, Arc<str>), ZoneAcc>;
 
 #[derive(Default)]
 struct Frame {
+    /// Application present call that closed this recorder epoch, if known.
+    present_frame: Option<u64>,
     thread_names: BTreeMap<u64, Arc<str>>,
     cpu: CpuAtoms,
     gpu: GpuAtoms,
@@ -683,7 +685,7 @@ impl Capture {
     // Lock order: RUN -> short REGISTRY snapshots (never holding REGISTRY
     // across inbox/queue locks or BTreeMap merges). Workers never acquire
     // another lock with their inbox held.
-    fn collect_from(&mut self, registry: &Mutex<Registry>, epoch: u64) {
+    fn collect_from(&mut self, registry: &Mutex<Registry>, epoch: u64) -> &mut Frame {
         let (threads, queues, plots) = {
             let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
             // Detach only queues with no producer BEFORE draining them.
@@ -777,6 +779,7 @@ impl Capture {
         for (&name, &value) in &frame.plots {
             self.summary.plots.entry(name).or_default().sample(value);
         }
+        frame
     }
 
     fn finish(&mut self, through: u64, output: &Output) {
@@ -810,7 +813,7 @@ impl Run {
     }
 }
 
-pub(super) fn frame_mark() {
+pub(super) fn frame_mark(present_frame: Option<u64>) {
     if STATE.load(Relaxed) != ACTIVE {
         return;
     }
@@ -831,7 +834,7 @@ pub(super) fn frame_mark() {
         }
     });
     let capture = &mut run.capture;
-    capture.collect_from(&REGISTRY, epoch);
+    capture.collect_from(&REGISTRY, epoch).present_frame = present_frame;
     capture.summary.frames = epoch;
     capture.finish(epoch - 1, &run.output);
     if !run.output.file && run.reported.elapsed() >= REPORT_INTERVAL {
@@ -928,39 +931,144 @@ fn log_writer_error(err: &std::io::Error) {
     }
 }
 
+const CAP_RECORD_ROOM: u64 = 128;
+
+#[derive(Clone, Copy, Default)]
+struct Limits {
+    bytes: Option<u64>,
+    elapsed: Option<Duration>,
+}
+
+impl Limits {
+    fn parse(bytes: Option<&str>, seconds: Option<&str>) -> Result<Self, &'static str> {
+        fn number(word: Option<&str>, var: &'static str) -> Result<Option<u64>, &'static str> {
+            match word.map(str::trim) {
+                None | Some("" | "0") => Ok(None),
+                Some(word) => word
+                    .parse()
+                    .map(|n| Some(n).filter(|&n| n != 0))
+                    .map_err(|_| var),
+            }
+        }
+        let bytes = number(bytes, "LARP_ZONE_TRACE_MAX_BYTES")?;
+        if bytes.is_some_and(|bytes| bytes < CAP_RECORD_ROOM) {
+            return Err("LARP_ZONE_TRACE_MAX_BYTES");
+        }
+        let seconds = number(seconds, "LARP_ZONE_TRACE_MAX_SECONDS")?;
+        if seconds.is_some_and(|seconds| seconds > 86_400) {
+            return Err("LARP_ZONE_TRACE_MAX_SECONDS");
+        }
+        Ok(Self {
+            bytes,
+            elapsed: seconds.map(Duration::from_secs),
+        })
+    }
+
+    fn from_env() -> Result<Self, &'static str> {
+        fn word(name: &'static str) -> Result<Option<String>, &'static str> {
+            std::env::var_os(name)
+                .map(|s| s.into_string().map_err(|_| name))
+                .transpose()
+        }
+        let bytes = word("LARP_ZONE_TRACE_MAX_BYTES")?;
+        let seconds = word("LARP_ZONE_TRACE_MAX_SECONDS")?;
+        Self::parse(bytes.as_deref(), seconds.as_deref())
+    }
+}
+
 fn write_trace<W: std::io::Write>(
     mut sink: Option<W>,
     items: &mpsc::Receiver<TraceItem>,
     last: &mpsc::Receiver<Capture>,
+    limits: Limits,
+    on_cap: impl FnOnce(),
 ) -> std::io::Result<()> {
     let is_file = sink.is_some();
-    let mut emit = |mut line: String| -> std::io::Result<()> {
+    let mut started: Option<Instant> = None;
+    let mut bytes = 0u64;
+    let mut recorded_frames = 0u64;
+    let mut emit = |mut line: String,
+                    frame,
+                    last,
+                    started: Option<Instant>|
+     -> std::io::Result<Option<&'static str>> {
         if let Some(file) = &mut sink {
+            if started
+                .zip(limits.elapsed)
+                .is_some_and(|(start, limit)| start.elapsed() >= limit)
+            {
+                return Ok(Some("time"));
+            }
             line.push('\n');
+            let len = line.len() as u64;
+            // Keep space for a terminal record to distinguish intentional
+            // truncation from a lost writer. A final full summary needs no reserve.
+            let reserve = if last { 0 } else { CAP_RECORD_ROOM };
+            if limits
+                .bytes
+                .is_some_and(|limit| len.saturating_add(reserve) > limit.saturating_sub(bytes))
+            {
+                return Ok(Some("bytes"));
+            }
             file.write_all(line.as_bytes())?;
+            bytes = bytes.saturating_add(len);
+            recorded_frames += u64::from(frame);
         } else {
             eprintln!("zone trace: {line}");
         }
-        Ok(())
+        Ok(None)
     };
-    for item in items.iter() {
-        let line = match item {
-            TraceItem::Frame(epoch, frame) => frame.json(epoch),
-            TraceItem::Summary(summary) => summary.json(),
-        };
-        emit(line)?;
-    }
-    if let Ok(mut capture) = last.recv() {
-        capture.collect_from(&REGISTRY, FRAME_EPOCH.load(Relaxed));
-        // A partial tail contributes to totals but is not a presented frame.
-        if is_file {
-            for (epoch, frame) in capture.pending.range(..=capture.summary.frames) {
-                emit(frame.json(*epoch))?;
+    let capped = 'capture: {
+        loop {
+            let item = if let Some((start, limit)) = started.zip(limits.elapsed) {
+                let left = limit.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    break 'capture Some("time");
+                }
+                match items.recv_timeout(left) {
+                    Ok(item) => item,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break 'capture Some("time"),
+                }
+            } else {
+                let Ok(item) = items.recv() else { break };
+                if limits.elapsed.is_some() {
+                    started = Some(Instant::now());
+                }
+                item
+            };
+            let (line, frame) = match item {
+                TraceItem::Frame(epoch, frame) => (frame.json(epoch), true),
+                TraceItem::Summary(summary) => (summary.json(), false),
+            };
+            if let Some(reason) = emit(line, frame, false, started)? {
+                break 'capture Some(reason);
             }
         }
-        emit(capture.summary.json())?;
-    }
+        if let Ok(mut capture) = last.recv() {
+            capture.collect_from(&REGISTRY, FRAME_EPOCH.load(Relaxed));
+            // A partial tail contributes to totals but is not a presented frame.
+            if is_file {
+                for (epoch, frame) in capture.pending.range(..=capture.summary.frames) {
+                    if let Some(reason) = emit(frame.json(*epoch), true, false, started)? {
+                        break 'capture Some(reason);
+                    }
+                }
+            }
+            if let Some(reason) = emit(capture.summary.json(), false, true, started)? {
+                break 'capture Some(reason);
+            }
+        }
+        None
+    };
     if let Some(file) = &mut sink {
+        if let Some(reason) = capped {
+            on_cap();
+            writeln!(
+                file,
+                "{{\"kind\":\"cap\",\"reason\":\"{reason}\",\"recorded_frames\":{recorded_frames}}}"
+            )?;
+        }
         file.flush()?;
     }
     Ok(())
@@ -968,6 +1076,17 @@ fn write_trace<W: std::io::Write>(
 
 impl Output {
     fn start(mode: Mode) -> Option<Self> {
+        let limits = if matches!(&mode, Mode::File(_)) {
+            match Limits::from_env() {
+                Ok(limits) => limits,
+                Err(var) => {
+                    eprintln!("zone trace: invalid {var}, recording disabled (said once)");
+                    return None;
+                }
+            }
+        } else {
+            Limits::default()
+        };
         let sink = match mode {
             Mode::Off => return None,
             Mode::SummaryOnly => None,
@@ -986,26 +1105,40 @@ impl Output {
                 }
             },
         };
-        Self::start_with_sink(sink)
+        Self::start_with_limits(sink, limits)
     }
 
+    #[cfg(test)]
     fn start_with_sink<W: std::io::Write + Send + 'static>(sink: Option<W>) -> Option<Self> {
+        Self::start_with_limits(sink, Limits::default())
+    }
+
+    fn start_with_limits<W: std::io::Write + Send + 'static>(
+        sink: Option<W>,
+        limits: Limits,
+    ) -> Option<Self> {
         let file = sink.is_some();
         let (items, rx) = mpsc::sync_channel::<TraceItem>(256);
         // Reserve a separate slot for the summary even if all frames are backed up.
         let (final_capture, last) = mpsc::sync_channel(1);
         let (finished, done) = mpsc::sync_channel(1);
-        let writer = std::thread::Builder::new().name("larp-zone-trace".into()).spawn(move || {
-            if let Err(err) = write_trace(sink, &rx, &last) {
-                // Move ACTIVE -> STOPPED before dropping rx so producers stop immediately
-                // without hitting Disconnected or incrementing dropped_frames.
-                let _ = STATE.compare_exchange(ACTIVE, STOPPED, Relaxed, Relaxed);
-                log_writer_error(&err);
-            }
-            drop(rx);
-            drop(last);
-            let _ = finished.try_send(());
-        });
+        let writer = std::thread::Builder::new()
+            .name("larp-zone-trace".into())
+            .spawn(move || {
+                if let Err(err) = write_trace(sink, &rx, &last, limits, || {
+                    // A frame must have been received after init before the time
+                    // limit can start. Do not touch the producer's Run or its lock.
+                    let _ = STATE.compare_exchange(ACTIVE, STOPPED, Relaxed, Relaxed);
+                }) {
+                    // Move ACTIVE -> STOPPED before dropping rx so producers stop immediately
+                    // without hitting Disconnected or incrementing dropped_frames.
+                    let _ = STATE.compare_exchange(ACTIVE, STOPPED, Relaxed, Relaxed);
+                    log_writer_error(&err);
+                }
+                drop(rx);
+                drop(last);
+                let _ = finished.try_send(());
+            });
         if let Err(err) = writer {
             eprintln!("zone trace: could not start writer ({err}), tracing disabled (said once)");
             return None;
@@ -1114,6 +1247,9 @@ fn breakdown(
 impl Frame {
     fn json(&self, epoch: u64) -> String {
         let mut out = format!("{{\"kind\":\"frame\",\"frame\":{epoch}");
+        if let Some(present_frame) = self.present_frame {
+            let _ = write!(out, ",\"present_frame\":{present_frame}");
+        }
         breakdown(&mut out, &self.cpu, &self.thread_names, &self.gpu);
         for (i, (name, value)) in self.plots.iter().enumerate() {
             if i != 0 {
@@ -1159,6 +1295,124 @@ impl Summary {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn capped_file_stops_at_byte_limit_even_with_a_backed_up_writer() {
+        use std::io::{self, Write};
+
+        struct Slow {
+            bytes: Arc<Mutex<Vec<u8>>>,
+            entered: Option<mpsc::Sender<()>>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Write for Slow {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if let Some(entered) = self.entered.take() {
+                    entered.send(()).unwrap();
+                    self.release.recv_timeout(Duration::from_secs(60)).unwrap();
+                }
+                self.bytes.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (entered, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (_close, last) = mpsc::sync_channel::<Capture>(1);
+        let (stop, did_stop) = mpsc::channel();
+        let limit = Frame::default().json(1).len() as u64 + 1 + CAP_RECORD_ROOM;
+        let sink = Slow {
+            bytes: bytes.clone(),
+            entered: Some(entered),
+            release: blocked,
+        };
+        let writer = std::thread::spawn(move || {
+            write_trace(
+                Some(sink),
+                &rx,
+                &last,
+                Limits {
+                    bytes: Some(limit),
+                    elapsed: None,
+                },
+                || {
+                    stop.send(()).unwrap();
+                },
+            )
+        });
+        assert!(tx.try_send(TraceItem::Frame(1, Frame::default())).is_ok());
+        waiting.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(tx.try_send(TraceItem::Frame(2, Frame::default())).is_ok());
+        assert!(matches!(
+            tx.try_send(TraceItem::Frame(3, Frame::default())),
+            Err(TrySendError::Full(_))
+        ));
+        release.send(()).unwrap();
+        did_stop.recv_timeout(Duration::from_secs(60)).unwrap();
+        writer.join().unwrap().unwrap();
+        let contents = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert!(contents.len() as u64 <= limit);
+        let lines: Vec<_> = contents.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with(r#"{"kind":"frame","frame":1,"#));
+        assert_eq!(
+            lines[1],
+            r#"{"kind":"cap","reason":"bytes","recorded_frames":1}"#
+        );
+    }
+
+    #[test]
+    fn capped_file_expires_while_its_producer_is_idle() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (_close, last) = mpsc::sync_channel::<Capture>(1);
+        let (done, finished) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            write_trace(
+                Some(&mut out),
+                &rx,
+                &last,
+                Limits {
+                    bytes: None,
+                    elapsed: Some(Duration::from_millis(20)),
+                },
+                || {},
+            )
+            .unwrap();
+            done.send(out).unwrap();
+        });
+        assert!(tx.try_send(TraceItem::Frame(11, Frame::default())).is_ok());
+        // Keep both senders open: completion must be from the limit, not close.
+        let out = finished.recv_timeout(Duration::from_secs(60)).unwrap();
+        writer.join().unwrap();
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(
+            text.lines()
+                .last()
+                .unwrap()
+                .starts_with(r#"{"kind":"cap","reason":"time","recorded_frames":"#)
+        );
+    }
+
+    #[test]
+    fn file_cap_settings_are_opt_in_and_reject_invalid_bounds() {
+        assert!(Limits::parse(None, Some("0")).unwrap().elapsed.is_none());
+        assert!(Limits::parse(Some("00"), None).unwrap().bytes.is_none());
+        assert_eq!(
+            Limits::parse(Some("128"), Some("1")).unwrap().bytes,
+            Some(128)
+        );
+        assert!(Limits::parse(Some("127"), None).is_err());
+        assert!(Limits::parse(None, Some("86401")).is_err());
+        assert!(Limits::parse(None, Some("broken")).is_err());
+    }
 
     fn test_worker() -> TlsRecorder {
         let slot = Arc::new(ThreadSlot {
@@ -1511,6 +1765,7 @@ mod tests {
                     let lines: Vec<_> = text.lines().collect();
                     assert_eq!(lines.len(), 2, "unexpected lines: {text:?}");
                     assert!(lines[0].starts_with(r#"{"kind":"frame","frame":1,"#));
+                    assert!(!lines[0].contains(r#""present_frame""#));
                     assert!(lines[1].starts_with(r#"{"kind":"summary","frames":1,"#));
                     assert!(lines[1].contains(zone_name));
 
@@ -1566,11 +1821,14 @@ mod tests {
         let lines: Vec<_> = data.lines().collect();
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with(r#"{"kind":"frame","frame":1,"#));
+        assert!(lines[0].contains(r#""present_frame":41,"#));
         assert!(lines[0].contains("worker") && lines[0].contains("draws"));
         assert!(!lines[0].contains(r#""name":"late""#));
         assert_eq!(lines[0].matches(r#""thread":"title: records lists""#).count(), 2);
         assert!(!lines[0].contains("tail"));
         assert!(lines[1].starts_with(r#"{"kind":"frame","frame":2,"#));
+        assert!(lines[1].contains(r#""present_frame":9007199254740993,"#));
+        assert!(!lines[2].contains(r#""present_frame""#));
         assert!(lines[2].starts_with(r#"{"kind":"summary","frames":2,"#));
         assert!(lines[2].contains("tail") && lines[2].contains("late worker"));
         assert!(lines[2].contains(r#""name":"late""#));
@@ -1641,7 +1899,7 @@ mod tests {
         drop(crate::Zone::named("quoted \"λ\"\r\n"));
         crate::plot!("draws", 4);
         crate::plot!("frame ms", 36.0);
-        crate::frame_mark();
+        crate::present_frame_mark(41);
         {
             let run = RUN.lock().unwrap();
             let Some(RunState::Active(run)) = run.as_ref() else {
@@ -1659,7 +1917,7 @@ mod tests {
         }
         assert_eq!(REGISTRY.lock().unwrap().threads.len(), 2);
         crate::plot!("frame ms", 24.0);
-        crate::frame_mark();
+        crate::present_frame_mark(9_007_199_254_740_993);
         let emitted = match RUN.lock().unwrap().as_ref() {
             Some(RunState::Active(run)) => run.capture.emitted,
             _ => panic!("expected active run"),
@@ -1845,7 +2103,9 @@ mod tests {
             std::thread::scope(|scope| {
                 let _inbox = block_cpu.then(|| worker.slot.inbox.lock().unwrap());
                 let _data = (!block_cpu).then(|| queue.data.lock().unwrap());
-                scope.spawn(|| Capture::default().collect_from(&registry, 1));
+                scope.spawn(|| {
+                    Capture::default().collect_from(&registry, 1);
+                });
                 // The third reference belongs to the blocked collector's snapshot.
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while Arc::strong_count(&queue) < 3 || registry.try_lock().is_err() {

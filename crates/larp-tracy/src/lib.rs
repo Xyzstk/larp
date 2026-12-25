@@ -445,10 +445,24 @@ macro_rules! zone_fine {
 /// The end of a frame: the main frame mark (the present).
 #[inline(always)]
 pub fn frame_mark() {
+    mark_frame(None);
+}
+
+/// Ends a recorder interval at this application's present call. The token
+/// labels the boundary, not the work recorded on other threads or queues.
+#[inline(always)]
+pub fn present_frame_mark(present_frame: u64) {
+    mark_frame(Some(present_frame));
+}
+
+#[inline(always)]
+fn mark_frame(present_frame: Option<u64>) {
     #[cfg(feature = "diagnostics")]
     if recording() {
-        recorder::frame_mark();
+        recorder::frame_mark(present_frame);
     }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = present_frame;
     #[cfg(feature = "tracy")]
     if tracy_client::Client::is_connected() {
         tracy_client::frame_mark();
