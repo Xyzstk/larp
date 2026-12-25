@@ -20,8 +20,10 @@
 //!
 //! [`Adapt`] tries each way for a [`WINDOW`] in turn, [`PAIRS`] times, then
 //! keeps the faster for [`HOLD`] and tries again ([`RETRY`] after a trial
-//! that could compare too few pairs, up to [`LOST_MOST`] doublings of the hold
-//! where deferring was the slower way trial after trial). A window is scored by its
+//! that could compare too few pairs, up to [`AGAIN_MOST`] doublings of the hold
+//! where the same way was clearly the faster trial after trial). A trial after a clear
+//! one ends after its first [`CONFIRM`] pairs if they all say the same again.
+//! A window is scored by its
 //! mean frame time, plus half the mean change from one frame to the next
 //! (uneven frames count against a way even when the mean is shorter), plus a
 //! quarter of how far its longest frame lies above the mean (a way that
@@ -43,10 +45,15 @@ const SETTLE: Duration = Duration::from_millis(200);
 pub(super) const PAIRS: usize = 6;
 /// How long the better way is kept before the next trial.
 pub(super) const HOLD: Duration = Duration::from_secs(60);
-/// Where deferring is clearly slower, each trial is half a dozen seconds of
-/// worse frames: the hold doubles with each such trial in a row, this often at
-/// most (8 minutes).
-const LOST_MOST: u32 = 3;
+/// Where one way is clearly the faster, each trial is half a dozen seconds of
+/// worse frames: the hold doubles with each trial in a row that says the same, this
+/// often at most (8 minutes). For either way: with our threads the faster (an 8 GB
+/// card, 35.8 fps in the holds) a trial of 12 s in every 72 s cost 15% of the frame
+/// rate while it ran, in 42 of 44 trials, for as long as the title ran.
+const AGAIN_MOST: u32 = 3;
+/// The pairs that are enough to keep a way the trial before clearly found the faster,
+/// where every one of them finds it so again: 4 s of trial for 12.
+const CONFIRM: usize = 2;
 /// After a trial that could compare too few pairs (menus, a loading screen),
 /// how long until the next: not [`HOLD`], which kept the title's threads for
 /// the first ~33 s in the world after every start (JokieDev on #3863, -12%).
@@ -118,36 +125,62 @@ pub(super) struct Verdict {
     /// Median over the pairs of the score with our threads over the score
     /// without (below 1: deferring better).
     pub(super) ratio: f64,
-    /// The trials in a row before this one that deferring clearly lost, if
-    /// it lost this one too.
-    lost: u32,
+    /// Whether the pairs were enough to say something about the two ways.
+    decided: bool,
+    /// The trials in a row before this one that clearly found the same way the faster,
+    /// if this one did too.
+    again: u32,
 }
 
 impl Verdict {
     /// Duration until the next trial; also used by the line reporting this decision.
     pub(super) fn duration(self) -> Duration {
-        if self.pairs * 2 < PAIRS { RETRY } else { HOLD * (1 << self.lost.min(LOST_MOST)) }
+        if self.decided { HOLD * (1 << self.again.min(AGAIN_MOST)) } else { RETRY }
+    }
+
+    /// The way this trial clearly found the faster (deferring or not); `None` for a
+    /// near tie, or where nothing was decided.
+    fn clear(self) -> Option<bool> {
+        if !self.decided {
+            None
+        } else if self.defer {
+            Some(true)
+        } else {
+            (self.ratio > 1.0 + MARGIN).then_some(false)
+        }
     }
 }
 
-/// Decides from pairs of (deferring, not) windows.
-pub(super) fn verdict(pairs: &[(Window, Window)]) -> Verdict {
-    let mut ratios: Vec<f64> = pairs
-        .iter()
-        .filter_map(|(on, off)| {
-            let (a, b) = (on.score()?, off.score()?);
-            let (da, db) = (on.draws(), off.draws());
-            ((da - db).abs() <= LIKE_DRAWS * da.max(db)).then_some(a / b)
+/// The score deferring over the score not, of a (deferring, not) pair of windows;
+/// `None` if the two cannot be compared.
+fn ratio((on, off): &(Window, Window)) -> Option<f64> {
+    let (a, b) = (on.score()?, off.score()?);
+    let (da, db) = (on.draws(), off.draws());
+    ((da - db).abs() <= LIKE_DRAWS * da.max(db)).then_some(a / b)
+}
+
+/// Whether the first [`CONFIRM`] pairs of a trial all find `faster` (deferring or not)
+/// the faster way by more than [`MARGIN`].
+fn confirmed(pairs: &[(Window, Window)], faster: bool) -> bool {
+    pairs.len() == CONFIRM
+        && pairs.iter().all(|pair| {
+            ratio(pair).is_some_and(|r| if faster { r < 1.0 - MARGIN } else { r > 1.0 + MARGIN })
         })
-        .collect();
+}
+
+/// Decides from pairs of (deferring, not) windows; `confirms` where they are
+/// [`confirmed`], few as they are.
+pub(super) fn verdict(pairs: &[(Window, Window)], confirms: bool) -> Verdict {
+    let mut ratios: Vec<f64> = pairs.iter().filter_map(ratio).collect();
     let wins = ratios.iter().filter(|&&r| r < 1.0 - MARGIN).count();
     ratios.sort_by(f64::total_cmp);
     let n = ratios.len();
     let ratio = if n == 0 { 1.0 } else if n % 2 == 1 { ratios[n / 2] } else { (ratios[n / 2 - 1] + ratios[n / 2]) / 2.0 };
     // Most pairs, and at least half the trial's (a trial of few usable
     // pairs keeps the title's threads).
-    let defer = n * 2 >= PAIRS && wins * 2 > n && ratio < 1.0 - MARGIN;
-    Verdict { defer, pairs: n, wins, ratio, lost: 0 }
+    let decided = confirms || n * 2 >= PAIRS;
+    let defer = decided && wins * 2 > n && ratio < 1.0 - MARGIN;
+    Verdict { defer, pairs: n, wins, ratio, decided, again: 0 }
 }
 
 #[derive(Debug)]
@@ -168,8 +201,10 @@ pub(super) struct Adapt {
     last: Option<Instant>,
     last_ms: Option<f64>,
     drawn: Option<u64>,
-    /// The trials in a row that deferring clearly lost.
-    lost: u32,
+    /// The way the last deciding trial clearly found the faster (deferring or not).
+    faster: Option<bool>,
+    /// The trials in a row that clearly found [`Self::faster`] so.
+    again: u32,
 }
 
 impl Adapt {
@@ -181,7 +216,8 @@ impl Adapt {
             last: None,
             last_ms: None,
             drawn: None,
-            lost: 0,
+            faster: None,
+            again: 0,
         }
     }
 
@@ -235,16 +271,18 @@ impl Adapt {
                 *defer = !*defer;
                 *since = now;
                 self.defer = *defer;
-                if pairs.len() < PAIRS {
+                let confirms = self.faster.is_some_and(|faster| confirmed(pairs, faster));
+                if pairs.len() < PAIRS && !confirms {
                     return None;
                 }
-                let mut v = verdict(pairs);
+                let mut v = verdict(pairs, confirms);
                 self.defer = v.defer;
                 // (A trial of too few pairs says nothing about either way.)
-                if v.pairs * 2 >= PAIRS {
-                    let slower = v.ratio > 1.0 + MARGIN;
-                    v.lost = if slower { self.lost } else { 0 };
-                    self.lost = if slower { self.lost.saturating_add(1) } else { 0 };
+                if v.decided {
+                    let clear = v.clear();
+                    v.again = if clear.is_some() && clear == self.faster { self.again } else { 0 };
+                    self.again = if clear.is_some() { v.again.saturating_add(1) } else { 0 };
+                    self.faster = clear;
                 }
                 let next = v.duration();
                 self.phase = Phase::Keeping { until: now + next };
@@ -302,10 +340,71 @@ mod tests {
         let v = run(&mut a, &mut at, &mut drawn, 1200.0, |defer, _| (if defer { 52.0 } else { 48.0 }, 11_700));
         let holds: Vec<u64> = v.iter().map(|v| v.duration().as_secs()).collect();
         assert_eq!(holds, [60, 120, 240, 480, 480], "{v:?}");
-        // One it wins starts the count anew.
-        let v = run(&mut a, &mut at, &mut drawn, 300.0, |defer, _| (if defer { 25.0 } else { 33.0 }, 6000));
+        // The first the other way wins starts the count anew.
+        let v = run(&mut a, &mut at, &mut drawn, 600.0, |defer, _| (if defer { 25.0 } else { 33.0 }, 6000));
+        assert!(v[0].defer && v[0].pairs == PAIRS, "{v:?}");
+        assert_eq!(v[0].duration(), HOLD, "{v:?}");
+    }
+
+    /// Our threads the faster way, trial after trial: the trials cost frames too, so they
+    /// come less often and end early.
+    #[test]
+    fn a_way_that_wins_trial_after_trial_is_tried_less_often_and_shorter() {
+        let (mut at, mut drawn) = (Instant::now(), 0);
+        let mut a = Adapt::new(at);
+        let slow = std::cell::Cell::new(0.0);
+        let v = run(&mut a, &mut at, &mut drawn, 1200.0, |defer, _| {
+            if !defer {
+                slow.set(slow.get() + 33.0 / 1000.0);
+            }
+            (if defer { 25.0 } else { 33.0 }, 6000)
+        });
+        assert!(v.iter().all(|v| v.defer), "{v:?}");
+        let holds: Vec<u64> = v.iter().map(|v| v.duration().as_secs()).collect();
+        assert_eq!(holds, [60, 120, 240, 480, 480], "{v:?}");
+        let pairs: Vec<usize> = v.iter().map(|v| v.pairs).collect();
+        assert_eq!(pairs, [PAIRS, CONFIRM, CONFIRM, CONFIRM, CONFIRM], "{v:?}");
+        // The seconds in the slower way, in 20 minutes: 6 in the first trial, 2 in each after.
+        assert!((13.0..16.0).contains(&slow.get()), "{}", slow.get());
+    }
+
+    #[test]
+    fn a_trial_that_does_not_say_the_same_again_is_run_whole() {
+        let ours = |defer: bool, _: u64| (if defer { 25.0 } else { 33.0 }, 6000);
+        // Then the other way is the faster, or neither is.
+        for (other, defers) in [((40.0, 33.0), false), ((33.0, 33.0), false)] {
+            let (mut at, mut drawn) = (Instant::now(), 0);
+            let mut a = Adapt::new(at);
+            let v = run(&mut a, &mut at, &mut drawn, 14.0, ours);
+            assert!(v[0].defer, "{v:?}");
+            let v = run(&mut a, &mut at, &mut drawn, 76.0, |defer, _| (if defer { other.0 } else { other.1 }, 6000));
+            assert_eq!(v.len(), 1, "{v:?}");
+            assert_eq!((v[0].defer, v[0].pairs, v[0].duration()), (defers, PAIRS, HOLD), "{v:?}");
+        }
+    }
+
+    /// Near ties cost nothing to try, and the load may soon tell the ways apart.
+    #[test]
+    fn a_tie_trial_after_trial_keeps_the_plain_hold() {
+        let (mut at, mut drawn) = (Instant::now(), 0);
+        let mut a = Adapt::new(at);
+        let v = run(&mut a, &mut at, &mut drawn, 300.0, |_, _| (16.7, 7000));
+        assert!(v.len() >= 4 && v.iter().all(|v| v.duration() == HOLD && v.pairs == PAIRS), "{v:?}");
+    }
+
+    /// Loading screens in between decide nothing, so they do not forget what was found.
+    #[test]
+    fn a_trial_that_decides_nothing_keeps_the_count() {
+        let (mut at, mut drawn) = (Instant::now(), 0);
+        let mut a = Adapt::new(at);
+        let ours = |defer: bool, _: u64| (if defer { 25.0 } else { 33.0 }, 6000);
+        let v = run(&mut a, &mut at, &mut drawn, 14.0, ours);
+        assert_eq!(v[0].duration(), HOLD);
+        let v = run(&mut a, &mut at, &mut drawn, 74.0, |_, _| (16.0, 120));
+        assert_eq!(v.last().map(|v| v.duration()), Some(RETRY), "{v:?}");
+        let v = run(&mut a, &mut at, &mut drawn, 20.0, ours);
         assert!(v[0].defer, "{v:?}");
-        assert!(v.iter().all(|v| v.duration() == HOLD), "{v:?}");
+        assert_eq!(v[0].duration(), HOLD * 2, "{v:?}");
     }
 
     #[test]
@@ -371,7 +470,8 @@ mod tests {
     fn windows_of_unlike_load_are_not_compared() {
         let on = Window { frames: 40, ms: 40.0 * 25.0, steps: 0.0, steps_n: 39, draws: 40.0 * 4000.0, worst: 25.0 };
         let off = Window { frames: 30, ms: 30.0 * 33.0, steps: 0.0, steps_n: 29, draws: 30.0 * 9000.0, worst: 33.0 };
-        let v = verdict(&[(on, off); PAIRS]);
+        let v = verdict(&[(on, off); PAIRS], false);
+        assert!(!confirmed(&[(on, off); CONFIRM], true));
         assert_eq!(v.pairs, 0);
         assert!(!v.defer);
     }
