@@ -1928,10 +1928,12 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
     }
     // SAFETY: the title's slot, holding what `create_context` wrote.
     let ctx = if context.is_null() { std::ptr::null_mut() } else { unsafe { context.read() } };
+    let mut dlss = upscaler() == DLSS;
     if !ctx.is_null() {
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
         let ctx = unsafe { &*ctx.cast::<Context>() };
+        dlss = ctx.fsr.is_none();
         if let Some(fsr) = &ctx.fsr
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
@@ -1954,7 +1956,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            let count = jitter_phase_count(render, display);
+            let count = jitter_phase_count(render, display).max(least_phases(dlss, crate::rr::active()));
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2005,6 +2007,19 @@ fn jitter_phase_count(render: u32, display: u32) -> i32 {
     }
     let ratio = f64::from(display) / f64::from(render);
     (8.0 * ratio * ratio).ceil().clamp(1.0, f64::from(i32::MAX)) as i32
+}
+
+/// The fewest jitter positions the upscaler is to get, whatever the ratio:
+/// NVIDIA asks for "at least 16 jitter phases" (DLSS Programming Guide
+/// 310.6.0, section 2.2) and, for ray reconstruction, for "many more jitter
+/// positions (at least 32)" (DLSS-RR Integration Guide, section 3.6). FSR
+/// names none.
+fn least_phases(dlss: bool, ray_reconstruction: bool) -> i32 {
+    match (dlss, ray_reconstruction) {
+        (false, _) => 1,
+        (true, false) => 16,
+        (true, true) => 32,
+    }
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -4450,6 +4465,35 @@ mod tests {
         // Supersampling / zero guards clamp to >= 1.
         assert_eq!(super::jitter_phase_count(8192, 1080), 1);
         assert_eq!(super::jitter_phase_count(0, 2560), 1);
+    }
+
+    /// What the title is told, from its query to the answer: NVIDIA's least
+    /// counts where the ratio gives fewer, for DLSS alone.
+    #[test]
+    fn dlss_gets_at_least_the_jitter_positions_nvidia_asks_for() {
+        for (render, display, [fsr, sr, rr]) in [
+            // DLAA, Ultra Quality, Quality, Performance, Ultra Performance.
+            (2560, 2560, [8, 16, 32]),
+            (1972, 2560, [14, 16, 32]),
+            (1707, 2560, [18, 18, 32]),
+            (1280, 2560, [32, 32, 32]),
+            (1280, 3840, [72, 72, 72]),
+        ] {
+            let told = |dlss, on| super::jitter_phase_count(render, display).max(super::least_phases(dlss, on));
+            assert_eq!([told(false, false), told(true, false), told(true, true)], [fsr, sr, rr], "{render} to {display}");
+            assert_eq!(told(false, true), fsr, "ray reconstruction left on beside FSR");
+        }
+        // Through the title's call, with a DLSS context.
+        let context = Context::new(0, [2560, 1440], [2560, 1440], None);
+        let mut context = std::ptr::from_ref(&context).cast_mut().cast::<c_void>();
+        let mut told = 0i32;
+        let mut desc = [0u64; 4];
+        desc[0] = super::QUERY_PHASE_COUNT;
+        desc[2] = 2560 | 2560 << 32;
+        desc[3] = std::ptr::from_mut(&mut told) as u64;
+        assert_eq!(super::query(&mut context, desc.as_mut_ptr().cast()), super::FFX_OK);
+        // (Another test may have ray reconstruction on meanwhile.)
+        assert!(matches!(told, 16 | 32), "{told}");
     }
 
     #[test]
