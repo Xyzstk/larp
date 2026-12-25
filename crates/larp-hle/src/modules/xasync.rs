@@ -2068,6 +2068,9 @@ pub fn pending_with(
     hr
 }
 
+mod pending_status;
+pub(super) use pending_status::pending_status;
+
 /// The result of a call begun with [`finished_with`] for `identity`, as a
 /// `T` written through `out`.
 pub fn result<T>(block: *mut AsyncBlock, identity: *const c_void, out: *mut T) -> HRESULT {

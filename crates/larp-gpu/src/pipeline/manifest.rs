@@ -576,6 +576,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_MEMORY",
     // How the process ends.
     "LARP_CLEAN_EXIT",
+    "LARP_ASYNC_SAVE_COMMITS",
     "LARP_SKIP_INTRO",
     "LARP_GAME_LANGUAGE",
     "LARP_SKIP_BINK",
@@ -2240,6 +2241,7 @@ mod tests {
         assert!(RUNTIME_ONLY.contains(&"LARP_DIRTY_UPLOAD"));
         assert!(!affects_blobs(OsStr::new("LARP_DIRTY_UPLOAD")));
         assert!(!affects_blobs(OsStr::new("LARP_CLEAN_EXIT")));
+        assert!(!affects_blobs(OsStr::new("LARP_ASYNC_SAVE_COMMITS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_AB"));
         assert!(RUNTIME_ONLY.contains(&"LARP_SCOPED_RT_BARRIERS"));

@@ -774,6 +774,11 @@ fn main() -> Result<()> {
                     }
                 }));
             }
+            if execute {
+                larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(
+                    larp_hle::modules::xgamesave::drain_pending_commits,
+                ));
+            }
             let result = run::run(
                 &exe,
                 unimplemented,
@@ -784,6 +789,9 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             );
+            if execute {
+                larp_hle::modules::xgamesave::drain_pending_commits();
+            }
             if let Some(marker) = &marker {
                 marker.clear();
             }

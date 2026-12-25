@@ -23,11 +23,16 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub mod conflicts;
+mod fifo;
+#[cfg(test)]
+mod latency_bench;
+#[cfg(test)]
+mod ordered_submit_tests;
 
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
@@ -80,7 +85,41 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+static ASYNC_COMMITS: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::word("LARP_ASYNC_SAVE_COMMITS", &["0", "1"]) == Some("1"));
+// Four simultaneous 16 MiB saves may each have a small amount of metadata.
+static SAVE_FIFO: LazyLock<fifo::Fifo> = LazyLock::new(|| fifo::Fifo::new(4, 72 << 20));
+
+/// A normal function return and an orderly process shutdown both call this.
+/// Wait for accepted snapshots, not for callbacks that can reenter the title.
+pub fn drain_pending_commits() {
+    if *ASYNC_COMMITS {
+        if let Err((jobs, bytes)) = SAVE_FIFO.seal_and_drain(Duration::from_secs(2)) {
+            tracing::warn!(
+                jobs,
+                bytes,
+                "game save: shutdown drain incomplete; pending saves not confirmed"
+            );
+        }
+    }
+}
+
+struct SaveGuard {
+    // Drop in field order: finish the transaction before admitting the next turn.
+    _disk: MutexGuard<'static, ()>,
+    _turn: Option<fifo::Turn<'static>>,
+}
+fn saves_lock() -> SaveGuard {
+    let turn = (*ASYNC_COMMITS).then(|| SAVE_FIFO.observer());
+    if let Some(t) = &turn {
+        t.wait();
+    }
+    SaveGuard {
+        _disk: raw_saves_lock(),
+        _turn: turn,
+    }
+}
+fn raw_saves_lock() -> MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -778,12 +817,106 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
-struct Update {
+#[derive(Clone)]
+struct Update<D = Vec<u8>> {
     name: String,
     dir: PathBuf,
     display: Option<String>,
     /// Blob writes (`Some`) and deletions (`None`), in order.
-    changes: Vec<(String, Option<Vec<u8>>)>,
+    changes: Vec<(String, Option<D>)>,
+}
+
+/// The default mode retains the original in-place Update. With background
+/// writes enabled the title holds a copy-on-write description, so a worker
+/// never reads title-owned memory and admission copies no blob bytes.
+enum UpdateHandle {
+    Plain(Update),
+    Shared(Arc<Update<Arc<[u8]>>>),
+}
+impl UpdateHandle {
+    fn new(update: Update) -> Self {
+        if !*ASYNC_COMMITS {
+            return Self::Plain(update);
+        }
+        Self::Shared(Arc::new(Update {
+            name: update.name,
+            dir: update.dir,
+            display: update.display,
+            changes: update
+                .changes
+                .into_iter()
+                .map(|(name, data)| (name, data.map(Arc::from)))
+                .collect(),
+        }))
+    }
+    fn change(&mut self, name: String, data: Option<&[u8]>) {
+        match self {
+            Self::Plain(update) => update.changes.push((name, data.map(<[u8]>::to_vec))),
+            // Mutating a still-pending handle copies only the change descriptions;
+            // both generations share old blob allocations until they are released.
+            Self::Shared(update) => Arc::make_mut(update)
+                .changes
+                .push((name, data.map(Arc::from))),
+        }
+    }
+}
+/// Field drop order also applies when registration, activation or thread
+/// creation fails: release the retained allocation before returning its bytes.
+struct ReservedSave {
+    snapshot: Arc<Update<Arc<[u8]>>>,
+    permit: fifo::Permit<'static>,
+}
+impl ReservedSave {
+    fn activate(self) -> Result<ActiveSave, fifo::Refused> {
+        let turn = self.permit.activate()?;
+        #[cfg(test)]
+        latency_bench::ready(&self.snapshot);
+        Ok(ActiveSave { save: self, turn })
+    }
+}
+struct ActiveSave {
+    save: ReservedSave,
+    turn: fifo::Turn<'static>,
+}
+impl ActiveSave {
+    fn run(self) -> HRESULT {
+        self.turn.wait();
+        let hr = {
+            let _disk = raw_saves_lock();
+            self.save.snapshot.submit_locked()
+        };
+        drop(self);
+        hr
+    }
+}
+/// Charge retained allocation capacities (not only final blob lengths).
+/// Duplicate snapshots are pessimistically charged in full; allocator bookkeeping,
+/// thread stacks and the title's own mutable handle are not snapshot bytes.
+fn snapshot_bytes(u: &Update<Arc<[u8]>>) -> Option<usize> {
+    use std::alloc::Layout;
+    // ArcInner stores two atomic counts, then its allocation payload. Rust's
+    // requested layout includes tail padding to the header's alignment before
+    // the allocator sees it; omitting it undercounts every short shared blob.
+    let arc_bytes = |payload: Layout| {
+        Layout::new::<[std::sync::atomic::AtomicUsize; 2]>()
+            .extend(payload).ok().map(|(layout,_)| layout.pad_to_align().size())
+    };
+    let mut n = arc_bytes(Layout::new::<Update<Arc<[u8]>>>())?
+        .checked_add(u.dir.capacity())?
+        .checked_add(u.name.capacity())?
+        .checked_add(u.display.as_ref().map_or(0, String::capacity))?
+        .checked_add(
+            u.changes
+                .capacity()
+                .checked_mul(size_of::<(String, Option<Arc<[u8]>>)>())?,
+        )?;
+    for (name, data) in &u.changes {
+        n = n.checked_add(name.capacity())?;
+        if let Some(data) = data {
+            n = n.checked_add(arc_bytes(Layout::array::<u8>(data.len()).ok()?)?)?;
+        }
+    }
+    Some(n)
 }
 
 /// A handle we gave out.
@@ -873,10 +1006,17 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
     }
 }
 
-impl Update {
+impl<D: AsRef<[u8]>> Update<D> {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
+        self.submit_locked()
+    }
+
+    /// Caller holds SAVES; quotas, recovery and publication retain their existing transaction.
+    fn submit_locked(&self) -> HRESULT {
+        #[cfg(test)]
+        let _measure = latency_bench::disk(self);
         conflicts::touched(&self.dir); // the title's copy is now in memory
         let io = SaveIo::default();
         let current = match current(&io, &self.dir) {
@@ -899,7 +1039,7 @@ impl Update {
         for (name, data) in &self.changes {
             blobs.retain(|(n, _)| n != name);
             if let Some(data) = data {
-                blobs.push((name, Source::Data(data)));
+                blobs.push((name, Source::Data(data.as_ref())));
             }
         }
         blobs.sort_by(|a, b| a.0.cmp(b.0));
@@ -2014,28 +2154,28 @@ extern "system" fn create_update(
     _: This,
     container: *const Container,
     display: *const c_char,
-    out: *mut *mut Update,
+    out: *mut *mut UpdateHandle,
 ) -> HRESULT {
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
     put(
         out,
-        give(Update {
+        give(UpdateHandle::new(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
             display: text(display),
             changes: Vec::new(),
-        }),
+        })),
     )
 }
-extern "system" fn close_update(_: This, update: *mut Update) {
+extern "system" fn close_update(_: This, update: *mut UpdateHandle) {
     take(update);
 }
 
 extern "system" fn write_blob(
     _: This,
-    update: *mut Update,
+    update: *mut UpdateHandle,
     name: *const c_char,
     data: *const u8,
     size: usize,
@@ -2051,29 +2191,62 @@ extern "system" fn write_blob(
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
-        Vec::new()
+        &[]
     } else {
-        // SAFETY: the title passes `size` bytes.
-        unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
+        // SAFETY: the title passes `size` bytes, copied by change before return.
+        unsafe { std::slice::from_raw_parts(data, size) }
     };
-    update.changes.push((name, Some(data)));
+    update.change(name, Some(data));
     S_OK
 }
 
-extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
+extern "system" fn delete_blob(_: This, update: *mut UpdateHandle, name: *const c_char) -> HRESULT {
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            update.change(name, None);
             S_OK
         }
         _ => E_INVALIDARG,
     }
 }
 
-extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+extern "system" fn submit_async(
+    _: This,
+    update: *const UpdateHandle,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    let id = (&raw const SUBMIT).cast();
+    let Some(update) = get(update) else {
+        return xasync::finished(block, id, E_INVALIDARG);
+    };
+    let data = match update {
+        UpdateHandle::Shared(data) => data,
+        UpdateHandle::Plain(data) => {
+            #[cfg(test)]
+            latency_bench::ready(data);
+            return xasync::finished(block, id, data.submit());
+        }
+    };
+    // Reserve BEFORE retaining the snapshot. No disk access and no FIFO ticket
+    // during registration of an XAsync block (old providers can run cleanup).
+    let Some(permit) = snapshot_bytes(data).and_then(|bytes| SAVE_FIFO.reserve(bytes).ok()) else {
+        // The bounds are reached, or the title is ending: written here, in its
+        // turn, as without the switch. The title waits for the disk then, and no
+        // save is refused that the disk would have taken. (A turn is never held
+        // across the title's code, so this wait ends.)
+        return xasync::finished(block, id, data.submit());
+    };
+    let reserved = ReservedSave {
+        snapshot: Arc::clone(data),
+        permit,
+    };
+    xasync::pending_status(block, id, move || {
+        let snapshot = Arc::clone(&reserved.snapshot);
+        // (The title began to end since: the same, and the call ends with it.)
+        let active = reserved.activate().map_err(|_| snapshot.submit())?;
+        Ok(move || active.run())
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
