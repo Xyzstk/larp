@@ -87,6 +87,9 @@
 //   zero. The median at 0x474 has ordered constant bounds: clamp.
 // - Every other legacy multiply, min, max and median keeps the console's form: that no operand is infinite
 //   or NaN, or that the sign of a zero is not read, is not shown.
+// Not the console's: where the slices are stored. The console's chosen lane stores them at its own pixel's cell
+// (0x1360-0x1394). With more cells than groups, the lane here stores them at every cell of its group
+// (haze_cells.hlsli); with a cell for each group or fewer it stores the console's cell alone.
 // Meetings kept (data between lanes), each one barrier, the host waves' parts in their own dwords: the LDS
 // max (0x3ec, 0x404; LDS dword 0 is written again only in the next copy, after a meeting); the least and
 // greatest light (0x21f4-0x2294) in one; the sums and the count (0x3eac-0x415c, and the two after the
@@ -101,6 +104,7 @@
 //   then the two are added (the translation's order).
 
 #include "view_heap_layout.hlsli"
+#include "haze_cells.hlsli"
 
 #define P precise
 
@@ -387,7 +391,7 @@ struct Setup
     float g750;                      // v40
     float wave_k;                    // v52
     float j49, j50, j51, j53;        // v49, v50, v51, v53
-    uint fx, fy;                     // v31, v35
+    uint2 fx, fy;                    // v31, v35: the volumes' cells the group stores, [first, end)
     bool below;                      // v128 18/19: -cbB1c0[0xc8] >= level
     // uniform values
     float sun_r, sun_g, sun_b;       // s74, s75, s82
@@ -880,8 +884,9 @@ Setup setup(uint lx, uint ly, uint3 gid)
     k.casc3 = casc == 3;                                          // 0x11f4
     k.f3c3 = s36 == 3.0f;                                         // 0x136c
     k.f778 = k.s778 > 0.0f;                                       // 0x1380
-    k.fx = uint(lmul(c1d0.x, k.u));                               // 0x1360, 0x1394 v31
-    k.fy = uint(lmul(c1d0.y, k.v));                               // 0x1364, 0x1388 v35
+    // 0x1360, 0x1394 v31; 0x1364, 0x1388 v35: the pixel's cell.
+    k.fx = haze_cells(uint(lmul(c1d0.x, k.u)), gid.x, asfloat(cbv_u(b1e0, 0x28u)), c1d0.x);
+    k.fy = haze_cells(uint(lmul(c1d0.y, k.v)), gid.y, asfloat(cbv_u(b1e0, 0x2cu)), c1d0.y);
     k.wave_k = sat(lmul(k.c760.x, wk));                           // 0x138c v52
     k.ph_da = mad(asfloat(0x3e0e9a52u), k.s72c, -p48);            // 0x1398 v54
     return k;
@@ -1687,8 +1692,9 @@ int slice_of(float t)
     return int(x);
 }
 
-// The chosen lane's stores of the averages into slices lo..min(hi + 1, 67) (0x41ec-0x4270 and the two after).
-void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count, uint fx, uint fy)
+// The chosen lane's stores of the averages into slices lo..min(hi + 1, 67) (0x41ec-0x4270 and the two after)
+// of the cells fx, fy, each [first, end).
+void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count, uint2 fx, uint2 fy)
 {
     int top = min(hi1 + 1, 67);
     if (lo > top) return;
@@ -1699,8 +1705,12 @@ void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count, uint fx
     RWTexture3D<float4> v140 = ResourceDescriptorHeap[sB_140];
     int z = lo;
     for (;;) {                                                    // at most 68 slices
-        v120[uint3(fx, fy, uint(z))] = float4(aS, 0.0f);
-        v140[uint3(fx, fy, uint(z))] = float4(aT, 0.0f);
+        for (uint y = fy.x; y < fy.y; y++) {                      // at most 8 x 8 cells
+            for (uint x = fx.x; x < fx.y; x++) {
+                v120[uint3(x, y, uint(z))] = float4(aS, 0.0f);
+                v140[uint3(x, y, uint(z))] = float4(aT, 0.0f);
+            }
+        }
         if (z >= top) break;
         z++;
     }
