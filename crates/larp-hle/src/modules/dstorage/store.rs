@@ -376,9 +376,17 @@ impl Room {
     }
 }
 
-fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
+fn read_all_at(file: &std::fs::File, out: &mut [u8], at: u64) -> std::io::Result<()> {
+    read_all_at_with(out, at, |buf, at| file.seek_read(buf, at))
+}
+
+fn read_all_at_with(
+    mut out: &mut [u8],
+    mut at: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> std::io::Result<()> {
     while !out.is_empty() {
-        match file.seek_read(out, at)? {
+        match read(out, at)? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => {
                 out = &mut out[n..];
@@ -1135,7 +1143,11 @@ impl Wanted<'_> {
             if record.len() < need {
                 record.resize(need, 0);
             }
-            let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
+            let ok = super::io_tally::measure(super::io_tally::Kind::StoreRecord, |tally| {
+                read_all_at_with(&mut record[..need], loc.offset, |buf, at| {
+                    tally.read(buf, |buf| file.seek_read(buf, at))
+                })
+            }).is_ok();
             (record, Some(ok))
         });
         let Some(read) = read else {
@@ -1282,6 +1294,27 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn record_read_tally_preserves_partial_bytes_on_eof() {
+        let mut tally = super::super::io_tally::ReadTally::default();
+        let mut output = [0; 8];
+        let mut calls = Vec::new();
+        let result = read_all_at_with(&mut output, 100, |buf, at| {
+            calls.push(at);
+            tally.read(buf, |out| match calls.len() {
+                1 => {
+                    out[..2].copy_from_slice(b"bc");
+                    Ok(2)
+                }
+                _ => Ok(0),
+            })
+        });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(calls, [100, 102]);
+        assert_eq!(tally.counts(), (2, 2));
+        assert_eq!(&output[..2], b"bc");
+    }
+
     use super::*;
 
     const GB: u64 = 1 << 30;

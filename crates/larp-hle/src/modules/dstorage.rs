@@ -36,6 +36,7 @@ use larp_gpu::mips::Destination;
 mod completion;
 mod destinations;
 mod file_io;
+mod io_tally;
 mod packed_reuse;
 mod poll_wait;
 mod ready;
@@ -2056,15 +2057,18 @@ fn read_uncached(request: &Request, size: usize) -> Option<Vec<u8>> {
     sectors.resize(wanted.div_ceil(SECTOR), Sector([0; SECTOR]));
     // SAFETY: initialized arrays of bytes, one after another, with no padding.
     let bytes = unsafe { std::slice::from_raw_parts_mut(sectors.as_mut_ptr().cast::<u8>(), sectors.len() * SECTOR) };
-    let mut done = 0;
-    while done < wanted {
-        let n = file.seek_read(&mut bytes[done..], start + done as u64).ok()?;
-        done += n;
-        // The file's last sector comes short; nothing can be read after it.
-        if n == 0 || (n % SECTOR != 0 && done < wanted) {
-            return None;
+    io_tally::measure_optional(io_tally::Kind::AssetUncachedRetry, |tally| {
+        let mut done = 0;
+        while done < wanted {
+            let n = tally.read(&mut bytes[done..], |buf| file.seek_read(buf, start + done as u64)).ok()?;
+            done += n;
+            // The file's last sector comes short; nothing can be read after it.
+            if n == 0 || (n % SECTOR != 0 && done < wanted) {
+                return None;
+            }
         }
-    }
+        Some(())
+    })?;
     let mut read = Vec::new();
     read.try_reserve_exact(size).ok()?;
     read.extend_from_slice(&bytes[skip..wanted]);
@@ -2338,13 +2342,15 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let read = read_whole(
-        out,
-        request.offset,
-        |buf, at| file.seek_read(buf, at),
-        std::thread::sleep,
-        std::time::Instant::now,
-    );
+    let read = io_tally::measure(io_tally::Kind::Asset, |tally| {
+        read_whole(
+            out,
+            request.offset,
+            |buf, at| tally.read(buf, |buf| file.seek_read(buf, at)),
+            std::thread::sleep,
+            std::time::Instant::now,
+        )
+    });
     if let Some(reader) = reader {
         state.return_reader(reader);
     }
@@ -2672,6 +2678,47 @@ mod queue_tests {
 
         let mut empty = [];
         assert_eq!(run(0..0, &mut empty), (Ok(()), 0, Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn file_read_tally_keeps_partial_bytes_across_retry_and_eof() {
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut tally = io_tally::ReadTally::default();
+        let mut output = [0; 8];
+        let mut calls = Vec::new();
+        let result = read_whole_with_policy(
+            &mut output,
+            40,
+            |buf, at| {
+                calls.push(at);
+                tally.read(buf, |out| match calls.len() {
+                    1 => {
+                        out[..3].copy_from_slice(b"abc");
+                        Ok(3)
+                    }
+                    2 => Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)),
+                    _ => Ok(0),
+                })
+            },
+            |delay| clock.set(clock.get() + delay),
+            || clock.get(),
+            || false,
+        );
+
+        assert_eq!(result, Err(END_OF_FILE));
+        assert_eq!(calls, [40, 43, 43]);
+        assert_eq!(tally.counts(), (3, 3));
+        assert_eq!(&output[..3], b"abc");
+        let empty = read_whole_with_policy(
+            &mut [],
+            0,
+            |_, _| unreachable!("no call required for an empty read"),
+            |_| unreachable!("no retry required for an empty read"),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(empty, Ok(()));
+        assert_eq!(tally.counts(), (3, 3));
     }
 
     #[test]

@@ -460,6 +460,7 @@ mod on {
             take(&DEPTH),
             take(&REFUSED)
         );
+        super::super::io_tally::report();
         store::report();
     }
 
