@@ -24,10 +24,11 @@
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
 //!
-//! The direct feed (`LARP_FEED_DIRECT`; with `auto`, on cards of 12 GB and
-//! more, [`direct_over`]), where the host
-//! has D3D12 GPU upload heaps: the card buffer lies in one and stays mapped,
-//! and announced bytes are written from title memory straight into it, by a
+//! The direct feed (`LARP_FEED_DIRECT`; with `auto`, on large cards with
+//! D3D12 GPU upload heaps; with an explicit on word, also over NVAPI CVV when
+//! `LARP_CVV=1` or the F10 `nvapi_cvv` setting has enabled it and BAR1 has
+//! room): the card buffer lies in memory the CPU maps and stays mapped, and
+//! announced bytes are written from title memory straight into it, by a
 //! thread of ours or by the submission that needs them ([`feeder`]). No
 //! upload memory is cut, nothing is queued and no submission waits for the
 //! copy queue on the heap's account.
@@ -1182,7 +1183,9 @@ pub(crate) enum DirectAsked {
     /// game on a card of [`DIRECT_CARD`] or more; `auto` is to take its
     /// place then.
     Off,
-    /// An on word: on a card of any size.
+    /// An on word: on a card of any size, using GPU_UPLOAD or an explicitly
+    /// enabled NVAPI CVV mapping (`LARP_CVV=1` or F10 `nvapi_cvv`) when the
+    /// host can make one.
     On,
     /// `auto`: the card decides.
     Auto,
@@ -1222,17 +1225,18 @@ pub(crate) const DIRECT_CARD: u64 = crate::cardmem::SMALL_CARD;
 /// How the fed heap's card buffer is made ([`direct_over`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Direct {
-    /// Not wanted (an off word, or nothing asked), or left to the card on a
-    /// host with no GPU upload heaps: a buffer no CPU maps, fed through the
-    /// copy queue.
+    /// Not wanted (an off word, or nothing asked), or left to the card when
+    /// `auto` has no GPU_UPLOAD heap: a buffer no CPU maps, fed through the
+    /// copy queue. `auto` never selects NVAPI CVV.
     Unasked,
     /// Left to the card, which has GPU upload heaps and under [`DIRECT_CARD`]
     /// of memory, or an unknown amount: as [`Direct::Unasked`], and a line
     /// says so ([`direct_left`]).
     SmallCard,
-    /// In a GPU upload heap, mapped, written straight from title memory
+    /// In CPU-visible card memory (GPU_UPLOAD or opt-in NVAPI CVV), mapped,
+    /// written straight from title memory
     /// ([`fill_direct`]).
-    Mapped,
+    Mapped(CardMapping),
     /// Asked for and refused, for the reason given: fed through the copy
     /// queue.
     Refused(&'static str),
@@ -1244,12 +1248,13 @@ pub(crate) enum Direct {
 /// bytes (`memory`, `crate::cardmem::known_card_memory`; 0: not known; asked
 /// only where the card decides).
 ///
-/// Only over D3D12 GPU upload heaps: NVAPI's CPU-visible memory is small and
-/// shared with everything else that maps the card's. An on word takes them on
-/// a card of any size. With `auto` the card decides: it has them and at
-/// least [`DIRECT_CARD`] of memory, which it says itself: a card that does not
-/// say its memory keeps the copy queue, whatever `--card-budget` names. With
-/// nothing asked the copy queue stays.
+/// `auto` uses only D3D12 GPU_UPLOAD heaps on cards with at least
+/// [`DIRECT_CARD`] of memory; it never selects NVAPI CVV because BAR1 is
+/// limited and shared with other CPU-visible mappings. An explicit on word
+/// may also use NVAPI CVV, but only when the host has already enabled it
+/// (`LARP_CVV=1` or the F10 `nvapi_cvv` setting), verified a BAR1 size over
+/// 256 MiB and reserved enough free BAR1 for the whole heap. Both switches
+/// are opt-in; if neither mapping is available, the copy queue stays in use.
 pub(crate) fn direct_over(
     asked: DirectAsked,
     kind: impl FnOnce() -> Option<CardMapping>,
@@ -1264,10 +1269,12 @@ pub(crate) fn direct_over(
         const CHECK: &str = "LARP_HEAP_CHECK=1 compares title memory with the copies queued";
         return if by_card { Direct::Unasked } else { Direct::Refused(CHECK) };
     }
-    if kind() != Some(CardMapping::GpuUpload) {
-        return if by_card { Direct::Unasked } else { Direct::Refused("the host has no D3D12 GPU upload heaps") };
-    }
-    if by_card && memory() < DIRECT_CARD { Direct::SmallCard } else { Direct::Mapped }
+    let kind = match kind() {
+        Some(kind) if !by_card || kind == CardMapping::GpuUpload => kind,
+        _ if by_card => return Direct::Unasked,
+        _ => return Direct::Refused("the host has no CPU-visible card mapping"),
+    };
+    if by_card && memory() < DIRECT_CARD { Direct::SmallCard } else { Direct::Mapped(kind) }
 }
 
 /// The direct feed was wanted (asked for, or by the card under `auto`) and its card
@@ -1332,9 +1339,9 @@ pub(crate) unsafe fn fill_direct(shadow: &Arc<Shadow>, mapped: NonNull<u8>) -> b
     RANGE[1].store(end as u64, Ordering::Release);
     drop(feed);
     tracing::info!(
-        "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, mapped for the CPU in a GPU upload heap \
-         and written straight from title memory at the title's announcements (LARP_FEED_DIRECT); nothing queued, nothing \
-         copied on the card"
+        "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, mapped for the CPU in CPU-visible card memory \
+         (D3D12 GPU_UPLOAD or opt-in NVAPI CVV) and written straight from title memory at the title's announcements \
+         (LARP_FEED_DIRECT); nothing queued, nothing copied on the card"
     );
     true
 }
@@ -4034,18 +4041,33 @@ mod tests {
         // A 16 GB card with GPU upload heaps: the copy queue unless asked.
         let large = |asked| direct_over(asked, || Some(CardMapping::GpuUpload), || 16 << 30);
         assert_eq!(large(DirectAsked::of(None)), Direct::Unasked);
-        assert_eq!(large(Auto), Direct::Mapped);
-        assert_eq!(large(On), Direct::Mapped);
+        assert_eq!(large(Auto), Direct::Mapped(CardMapping::GpuUpload));
+        assert_eq!(large(On), Direct::Mapped(CardMapping::GpuUpload));
     }
 
-    /// `LARP_FEED_DIRECT=1` takes GPU upload heaps on a card of any size.
+    /// Explicit direct feed can use NVAPI CVV; auto never selects the limited
+    /// and shared BAR1 mapping.
     #[test]
-    fn the_direct_feed_is_for_gpu_upload_heaps_alone() {
-        const NONE: Direct = Direct::Refused("the host has no D3D12 GPU upload heaps");
+    fn the_direct_feed_uses_cvv_only_when_explicitly_enabled() {
+        const NONE: Direct = Direct::Refused("the host has no CPU-visible card mapping");
         let size = || -> u64 { panic!("the card's size was asked for though the switch decides") };
-        assert_eq!(direct_over(DirectAsked::On, || Some(CardMapping::GpuUpload), size), Direct::Mapped);
-        assert_eq!(direct_over(DirectAsked::On, || Some(CardMapping::Cvv), size), NONE);
+        assert_eq!(
+            direct_over(DirectAsked::On, || Some(CardMapping::GpuUpload), size),
+            Direct::Mapped(CardMapping::GpuUpload)
+        );
+        assert_eq!(
+            direct_over(DirectAsked::On, || Some(CardMapping::Cvv), size),
+            Direct::Mapped(CardMapping::Cvv)
+        );
         assert_eq!(direct_over(DirectAsked::On, || None, size), NONE);
+        assert_eq!(
+            direct_over(
+                DirectAsked::Auto,
+                || Some(CardMapping::Cvv),
+                || panic!("auto must not ask the card's size for CVV")
+            ),
+            Direct::Unasked
+        );
     }
 
     /// With `auto` the card decides: GPU upload heaps and 12 GB or more
@@ -4059,7 +4081,7 @@ mod tests {
         let by_card = |kind, memory: u64| direct_over(DirectAsked::Auto, || kind, || memory);
         let upload = Some(CardMapping::GpuUpload);
         for large in [DIRECT_CARD, 12 * GB, 12_282 * MB, 16 * GB, 24 * GB] {
-            assert_eq!(by_card(upload, large), Direct::Mapped, "{large}");
+            assert_eq!(by_card(upload, large), Direct::Mapped(CardMapping::GpuUpload), "{large}");
         }
         for small in [0, 4 * GB, 6 * GB, 8 * GB, 8176 * MB, 10_067 * MB, DIRECT_CARD - 1] {
             assert_eq!(by_card(upload, small), Direct::SmallCard, "{small}");
@@ -4067,7 +4089,7 @@ mod tests {
         // (`--card-budget 7178` on a 16 GB card: the lower of the two is the card's size here.)
         let known = |card, budget| by_card(upload, crate::cardmem::known_card_memory_of(card, budget));
         assert_eq!(known(16 * GB, 7178 * MB), Direct::SmallCard);
-        assert_eq!(known(16 * GB, 0), Direct::Mapped);
+        assert_eq!(known(16 * GB, 0), Direct::Mapped(CardMapping::GpuUpload));
         // A card that does not say its memory: no budget makes it a large one.
         for budget in [0, 7178 * MB, DIRECT_CARD, 24 * GB] {
             assert_eq!(known(0, budget), Direct::SmallCard, "{budget}");

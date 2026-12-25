@@ -208,6 +208,13 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
 }
 
+/// [`heap`], known to lie at `place`: a heap of `crate::nvapi`'s is in the
+/// card's memory, which its properties do not say.
+pub(crate) fn heap_at(pool: Pool, place: Place, heap: &ID3D12Heap) {
+    // SAFETY: a plain query of a live heap.
+    tag(heap, pool, place, unsafe { heap.GetDesc() }.SizeInBytes);
+}
+
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
 /// [`heap_of_pieces_gone`] when it is released.
 pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {

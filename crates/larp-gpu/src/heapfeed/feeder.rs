@@ -1336,6 +1336,18 @@ mod tests {
     #[test]
     #[ignore = "requires hardware D3D12 GPU upload heaps and LARP_D3D12_DEBUG=1; run in isolation"]
     fn the_card_reads_what_a_flush_wrote_into_a_gpu_upload_heap() {
+        the_card_reads_what_a_flush_wrote(crate::host::CardMapping::GpuUpload);
+    }
+
+    /// The same through a heap of NVAPI's CPU-visible memory, whatever the
+    /// host's own way is.
+    #[test]
+    #[ignore = "requires an NVIDIA card with a BAR1 over 256 MiB and LARP_D3D12_DEBUG=1; run in isolation"]
+    fn the_card_reads_what_a_flush_wrote_into_a_cvv_heap() {
+        the_card_reads_what_a_flush_wrote(crate::host::CardMapping::Cvv);
+    }
+
+    fn the_card_reads_what_a_flush_wrote(kind: crate::host::CardMapping) {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
@@ -1345,8 +1357,13 @@ mod tests {
             .expect("LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
         let device = &host.device;
         let len = REGION + 2 * WORD;
-        // (`_heap` holds the buffer's memory.)
-        let (fed, _heap, at) = crate::shadow::fed_mapped(host, len as u64).expect("a mapped GPU upload heap");
+        // (`_heap` holds the buffer's memory, counted as the card's.)
+        let counted = || {
+            crate::hostmem::now().pools[crate::hostmem::Pool::FedHeap as usize][crate::hostmem::Place::Card as usize]
+        };
+        let before = counted();
+        let (fed, _heap, at) = crate::shadow::fed_mapped(host, len as u64, kind).expect("a mapped heap of the card's memory");
+        assert!(counted() - before >= len as u64, "counted in the card's memory");
         // SAFETY (this block and those below): plain calls on live objects of
         // this test's own, which outlive the runs it waits for.
         let (queue, allocator, fence) = unsafe {

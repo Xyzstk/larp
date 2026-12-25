@@ -4171,12 +4171,13 @@ impl Shadow {
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
     ///
-    /// For the direct feed (`LARP_FEED_DIRECT`; with `auto`, on cards of 12 GB
-    /// and more; unset, on none) the host heap is a GPU upload heap and the
-    /// buffer is mapped for the run: where, comes back beside the copy, for
-    /// the feed alone, which writes there and reads nothing. The copy's own
-    /// CPU pointer stays null. Where that cannot be had, the copy is made as
-    /// without the direct feed, and one line says why
+    /// For the direct feed (`LARP_FEED_DIRECT`; `auto` uses GPU_UPLOAD only
+    /// on cards of 12 GB and more; an explicit on word may also use NVAPI CVV
+    /// when `LARP_CVV=1` or F10 `nvapi_cvv` enables it and BAR1 has room) the
+    /// host buffer is CPU-visible and mapped for the run: its pointer comes
+    /// back beside the copy, for the feed alone, which writes there and reads
+    /// nothing. The copy's own CPU pointer stays null. Where that cannot be
+    /// had, the copy is made as without the direct feed, and one line says why
     /// (`crate::heapfeed::direct_over`).
     fn fed_copy(start: u64, len: u64) -> Option<(Shadow, Option<NonNull<u8>>)> {
         use crate::heapfeed::Direct;
@@ -4190,7 +4191,7 @@ impl Shadow {
                 crate::heapfeed::direct_left(memory());
                 None
             }
-            Direct::Mapped => fed_mapped(host, size).inspect_err(|why| crate::heapfeed::not_direct(why)).ok(),
+            Direct::Mapped(kind) => fed_mapped(host, size, kind).inspect_err(|why| crate::heapfeed::not_direct(why)).ok(),
             Direct::Refused(why) => {
                 crate::heapfeed::not_direct(why);
                 None
@@ -8159,23 +8160,25 @@ fn lost(copy: Arc<Shadow>) {
     drop(copy);
 }
 
-/// The fed heap's card buffer of `size` bytes in a GPU upload heap, with its
-/// host heap and where the CPU writes it, or why there is none. It stays
-/// mapped until it is released (as every mapped buffer of the layer's).
+/// The fed heap's card buffer of `size` bytes in a heap of the card's memory
+/// the CPU maps, made the way `kind` says, with its host heap and where the CPU
+/// writes it, or why there is none. It stays mapped until it is released (as
+/// every mapped buffer of the layer's).
 pub(crate) fn fed_mapped(
     host: &crate::host::Host,
     size: u64,
+    kind: crate::host::CardMapping,
 ) -> Result<(ID3D12Resource, windows::Win32::Graphics::Direct3D12::ID3D12Heap, NonNull<u8>), &'static str> {
-    use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
     let (buffer, heap) = host
-        .uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD, D3D12_HEAP_TYPE_GPU_UPLOAD)
-        .ok_or("no GPU upload heap of its size could be made")?;
+        .mapped_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD, kind)
+        .ok_or("no heap of its size that the CPU maps could be made in the card's memory")?;
     let mut at = std::ptr::null_mut();
     // SAFETY: a live buffer in a heap the CPU may map; the empty range says
     // the CPU reads none of it.
     unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut at)) }
-        .map_err(|_| "its GPU upload heap could not be mapped")?;
-    let at = NonNull::new(at.cast()).ok_or("its GPU upload heap was mapped nowhere")?;
+        .map_err(|_| "its heap in the card's memory could not be mapped")?;
+    let at = NonNull::new(at.cast()).ok_or("its heap in the card's memory was mapped nowhere")?;
     Ok((buffer, heap, at))
 }
 

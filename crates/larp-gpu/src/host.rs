@@ -38518,7 +38518,7 @@ impl Host {
     ///
     /// `heap_type` is `DEFAULT`, or `GPU_UPLOAD` for card memory the CPU may
     /// map as well (write-combined), only where [`Host::card_mapping`]
-    /// says [`CardMapping::GpuUpload`].
+    /// says [`CardMapping::GpuUpload`] ([`Host::mapped_uav_buffer_in_heap`]).
     #[track_caller]
     pub(crate) fn uav_buffer_in_heap(
         &self,
@@ -38527,34 +38527,80 @@ impl Host {
         lead: u64,
         heap_type: D3D12_HEAP_TYPE,
     ) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        self.uav_buffer_in_heap_of(pool, size, lead, |total| {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: total.max(1),
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: heap_type,
+                    ..Default::default()
+                },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            unsafe { self.device.CreateHeap(&desc, &mut heap) }?;
+            heap.ok_or_else(windows::core::Error::empty)
+        })
+    }
+
+    /// [`Host::uav_buffer_in_heap`] in a heap of the card's memory the CPU may
+    /// map (write-combined), made the way `kind` ([`Host::card_mapping`]) says.
+    /// With [`CardMapping::Cvv`] none is made where BAR1 has no room for the
+    /// whole heap, and one the driver put in the PC's memory is given back
+    /// (`crate::nvapi`).
+    #[track_caller]
+    pub(crate) fn mapped_uav_buffer_in_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+        kind: CardMapping,
+    ) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        match kind {
+            CardMapping::GpuUpload => self.uav_buffer_in_heap(pool, size, lead, D3D12_HEAP_TYPE_GPU_UPLOAD),
+            CardMapping::Cvv => {
+                if crate::nvapi::stopped() || !crate::nvapi::has_room(&self.device, lead.checked_add(size)?) {
+                    return None;
+                }
+                self.uav_buffer_in_heap_of(pool, size, lead, |total| {
+                    let used = || self.video_memory_groups().map(|[card, pc]| [card[1], pc[1]]);
+                    let before = used();
+                    let heap = crate::nvapi::create_cpu_visible_heap(&self.device, total)?;
+                    crate::nvapi::check_placed(total, before, used())?;
+                    Ok(heap)
+                })
+            }
+        }
+    }
+
+    /// [`Host::uav_buffer_in_heap`] in the heap `make` makes, of the bytes it is
+    /// given, in the card's memory and zeroed.
+    #[track_caller]
+    fn uav_buffer_in_heap_of(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+        make: impl FnOnce(u64) -> windows::core::Result<ID3D12Heap>,
+    ) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let total = lead.checked_add(size)?;
         let reservation = crate::admission::begin_committed_buffer(crate::hostmem::Place::Card, total)?;
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: total.max(1),
-            Properties: D3D12_HEAP_PROPERTIES {
-                Type: heap_type,
-                ..Default::default()
-            },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
-        let heap = match made.ok().and(heap) {
-            Some(heap) => heap,
-            None => {
+        let heap = match make(total) {
+            Ok(heap) => heap,
+            Err(e) => {
                 drop(reservation);
-                tracing::warn!(size, "host buffers: no heap in the card's memory for an unordered-access buffer");
+                tracing::warn!(error = %e, size, "host buffers: no heap in the card's memory for an unordered-access buffer");
                 return None;
             }
         };
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         reservation.commit();
-        crate::hostmem::heap(pool, &heap);
+        // (Said, not read from the heap: a CVV heap's properties name the PC's pool.)
+        crate::hostmem::heap_at(pool, crate::hostmem::Place::Card, &heap);
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
