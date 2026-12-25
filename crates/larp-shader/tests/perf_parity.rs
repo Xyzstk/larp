@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{process::Command, time::Instant};
 
 use larp_shader::dxbc::{Container, FourCC, Part};
 use larp_shader::native::{
@@ -177,7 +177,9 @@ fn build_pixel(wave64: bool) -> (NativeProgram, Vec<u8>) {
     osg1.extend_from_slice(&0u32.to_le_bytes()); // stream
     osg1.extend_from_slice(&40u32.to_le_bytes()); // name_at
     osg1.extend_from_slice(&0u32.to_le_bytes()); // index
-    osg1.extend_from_slice(&66u32.to_le_bytes()); // kind = SV_Target
+    // Historical golden corpus typo: 66 is Coverage, not Target. Its bytes and
+    // recorded hashes are deliberately preserved by the legacy parity test.
+    osg1.extend_from_slice(&66u32.to_le_bytes());
     osg1.extend_from_slice(&3u32.to_le_bytes()); // comp = float
     osg1.extend_from_slice(&0u32.to_le_bytes()); // register
     osg1.extend_from_slice(&0xFu32.to_le_bytes()); // mask
@@ -292,8 +294,84 @@ fn fixtures() -> Vec<(&'static str, u32, NativeProgram, Vec<u8>)> {
     ]
 }
 
+/// The legacy byte-golden pixel fixtures contain a malformed OSG1 system value
+/// (66 = Coverage despite MRT0, SV_Target and float4). Keep those exact historical
+/// inputs for the golden hashes, but use the valid Target value (64) for validation.
+/// Both pixel cases retain their identical wave/lane instruction sequences.
+fn conformance_fixtures() -> Vec<(&'static str, u32, NativeProgram, Vec<u8>)> {
+    let mut cases = fixtures();
+    for (_, _, native, osg1) in &mut cases {
+        if native.stage == HwStage::Ps {
+            assert_eq!(osg1[20..24], 66u32.to_le_bytes());
+            osg1[20..24].copy_from_slice(&64u32.to_le_bytes());
+        }
+    }
+    cases
+}
+
+/// Check the intended target semantic as serialized, independently of the
+/// translator's internal semantic mapping and before the native validator runs.
+fn assert_pixel_target(c: &Container<'_>) {
+    let signature = c.part(FourCC::OSG1).expect("pixel output signature").data;
+    let word = |at| u32::from_le_bytes(signature[at..at + 4].try_into().unwrap());
+    assert_eq!(word(0), 1, "one output signature element");
+    assert_eq!(word(4), 8, "one standard signature row");
+    assert_eq!(word(16), 0, "target index");
+    assert_eq!(word(20), 64, "D3D_NAME_TARGET");
+    assert_eq!(word(24), 3, "float32 components");
+    assert_eq!(word(28), 0, "target register");
+    assert_eq!(signature[32] & 15, 15, "all four components");
+    assert_eq!(signature[33] & 15, 0, "all four components written");
+}
+
+// These are the translator settings supplied by the #1160 default package.
+// FAST_REPLACE selects runtime replacement files, not these synthetic translations.
+const CONFIGURED: [(&str, &str); 5] = [
+    ("LARP_FAST_BUF_ADDR", "1"),
+    ("LARP_SHADER_D2", "1"),
+    ("LARP_SHADER_OPT", "1279"),
+    ("LARP_USER_DATA_DENSE", "1"),
+    ("LARP_USER_TABLE_WORDS", "1"),
+];
+const PARITY_CHILD: &str = "LARP_TEST_PERF_PARITY_CHILD";
+
+fn parity_child(test: &str, profile: &str, configured: bool) -> String {
+    // Translation switches use process-wide OnceLocks: a child, not setting
+    // process environment from another parallel test, is the isolation boundary.
+    let mut command = Command::new(std::env::current_exe().expect("test executable"));
+    for name in larp_shader::SWITCHES {
+        command.env_remove(name);
+    }
+    for name in ["LARP_HOST_MAX_WAVE", "LARP_MAX_WAVE", "LARP_NO_LIVE_QUADS",
+        "LARP_SINGLE_RETURN", "LARP_INTEL_FORMS", "LARP_LIGHT_WAVE_FORMS",
+        "LARP_COMMITTED_GUARD", "LARP_INTEL_TABLE_ATOMICS", "LARP_INTEL_LDS_WAVE_FENCE",
+        "LARP_HEAP_NONUNIFORM", "LARP_FAST_REPLACE"] {
+        command.env_remove(name);
+    }
+    if configured {
+        command.envs(CONFIGURED);
+    }
+    let output = command
+        .env(PARITY_CHILD, profile)
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .output()
+        .expect("run isolated shader parity test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    print!("{stdout}");
+    eprint!("{stderr}");
+    assert!(output.status.success(), "{test}/{profile}: {stderr}");
+    stdout.into_owned()
+}
+
 #[test]
 fn wave32_and_wave64_dxil_parity() {
+    if std::env::var(PARITY_CHILD).as_deref() != Ok("golden") {
+        let log = parity_child("wave32_and_wave64_dxil_parity", "golden", false);
+        assert!(log.lines().any(|line| line == "PARITY_GOLDEN_COMPLETE 9"), "golden child did not run");
+        return;
+    }
+
     // The compute fixtures take their raw views through a table (a
     // RootType::Table UAV), so the t253 shift (#6328) adds one t253 load
     // per view and their DXIL grows; the pixel fixtures have no tabled raw
@@ -312,8 +390,10 @@ fn wave32_and_wave64_dxil_parity() {
         ("ps_w64_lane", 1498, "b150d01cc63218a0db163038fd252741129f49c991ec751ff7f482e2f9f6064b"),
     ];
     let mut failures = Vec::new();
+    let cases = fixtures();
+    assert_eq!(cases.len(), EXPECTED.len(), "golden corpus size");
     for ((name, host_wave, native, osg1), &(exp_name, exp_len, exp_hash)) in
-        fixtures().into_iter().zip(EXPECTED)
+        cases.into_iter().zip(EXPECTED)
     {
         assert_eq!(name, exp_name);
         emit::set_host_max_wave(host_wave);
@@ -329,6 +409,107 @@ fn wave32_and_wave64_dxil_parity() {
         }
     }
     assert!(failures.is_empty(), "DXIL drift:\n{}", failures.join("\n"));
+    println!("PARITY_GOLDEN_COMPLETE {}", EXPECTED.len());
+}
+
+/// Byte drift under the configured shader options is not semantic parity.
+/// Keep the historic golden test strict; compare each configured mode against
+/// its own baseline, require deterministic output and structurally valid DXIL.
+/// GPU execution/visual evidence belongs to independent semantic fixtures.
+#[test]
+fn configured_wave32_and_wave64_dxil_conformance() {
+    use larp_shader::{dxil::DxilProgram, emit::validator::Validator};
+    const PROFILES: [&str; 4] = ["generic", "generic16", "nvidia", "nvidia16"];
+    let profile = std::env::var(PARITY_CHILD).unwrap_or_default();
+    if profile.is_empty() {
+        for host in PROFILES {
+            let baseline = parity_child(
+                "configured_wave32_and_wave64_dxil_conformance", &format!("{host}-base"), false,
+            );
+            let configured = parity_child(
+                "configured_wave32_and_wave64_dxil_conformance", &format!("{host}-fast"), true,
+            );
+            let records = |log: &str| {
+                let mut out = Vec::new();
+                for line in log.lines() {
+                    if let Some(record) = line.strip_prefix("CONFIGURED_DXIL ") {
+                        let fields: Vec<_> = record.split_ascii_whitespace().collect();
+                        assert_eq!(fields.len(), 3, "{record}");
+                        assert_eq!(fields[2].len(), 64, "{record}");
+                        out.push((fields[0].to_owned(), fields[1].parse::<usize>().unwrap(), fields[2].to_owned()));
+                    }
+                }
+                assert_eq!(out.len(), fixtures().len(), "incomplete child corpus");
+                let validated = log.lines()
+                    .find_map(|line| line.strip_prefix("CONFIGURED_DXIL_VALIDATED "))
+                    .expect("child validation count")
+                    .parse::<usize>().expect("validation count");
+                assert!(validated == 0 || validated == out.len(), "incomplete validation");
+                out
+            };
+            let (baseline, configured) = (records(&baseline), records(&configured));
+            let mut changed = 0;
+            let mut max_delta = 0;
+            for (base, fast) in baseline.iter().zip(&configured) {
+                assert_eq!(base.0, fast.0);
+                changed += usize::from(base != fast);
+                max_delta = max_delta.max(base.1.abs_diff(fast.1));
+            }
+            println!("CONFIGURED_DXIL_SUMMARY {host}: {changed}/{} changed, max byte delta {max_delta}; no new translation failure", baseline.len());
+        }
+        return;
+    }
+
+    let (host, configured) = profile
+        .strip_suffix("-fast")
+        .map(|host| (host, true))
+        .or_else(|| profile.strip_suffix("-base").map(|host| (host, false)))
+        .expect("test child profile");
+    assert!(PROFILES.contains(&host), "{host}");
+    let nvidia = host.starts_with("nvidia");
+    let native16 = host.ends_with("16");
+    emit::set_host_nvidia(nvidia);
+    emit::set_host_native16(native16);
+    assert_eq!(emit::fast_buf_addr(), configured && nvidia);
+    assert_eq!(emit::shader_d2(), configured);
+    assert_eq!(emit::shader_opt(), if configured { 1279 } else { 127 });
+    assert_eq!(emit::user_data_dense(), configured);
+    assert_eq!(emit::user_data_layout(), (configured, configured));
+    assert_eq!(emit::native_f16(), configured && native16);
+
+    // Reuse the repository's conformance requirement policy. A missing
+    // validator is explicit, never represented as a native validation pass.
+    println!("CONFIGURED_DXIL_PROFILE {profile}");
+    let required = larp_core::switch::exact_on("DXIL_CONFORMANCE_REQUIRED", "1");
+    let mut validator = Validator::default_path().filter(|_| cfg!(windows)).map(|path| {
+        println!("CONFIGURED_DXIL_VALIDATOR {}", path.display());
+        Validator::load(Some(&path)).expect("load configured DXIL validator")
+    });
+    if validator.is_none() {
+        assert!(!required, "DXIL conformance required but validator unavailable");
+        eprintln!("CONFIGURED_DXIL_VALIDATOR unavailable; only container checks executed");
+    }
+    for (name, host_wave, native, osg1) in conformance_fixtures() {
+        emit::set_host_max_wave(host_wave);
+        let shader = translate_fixture(&native, &osg1);
+        assert_eq!(shader.stage, native.stage, "{name}");
+        let container = Container::parse(&shader.dxil).expect("DXBC container");
+        let program = DxilProgram::parse(container.part(FourCC::DXIL).expect("DXIL part").data)
+            .expect("DXIL program");
+        assert!(program.is_standard_layout(), "{name}");
+        if native.stage == HwStage::Ps {
+            assert_pixel_target(&container);
+        }
+        let hash = blake3::hash(&shader.dxil).to_hex();
+        let repeated = translate_fixture(&native, &osg1);
+        assert_eq!(shader, repeated, "nondeterministic output: {name}");
+        if let Some(validator) = &mut validator {
+            let mut bytes = shader.dxil.clone();
+            validator.validate(&mut bytes).unwrap_or_else(|e| panic!("{profile}/{name}: {e}"));
+        }
+        println!("CONFIGURED_DXIL {name} {} {hash}", shader.dxil.len());
+    }
+    println!("CONFIGURED_DXIL_VALIDATED {}", if validator.is_some() { fixtures().len() } else { 0 });
 }
 
 #[test]

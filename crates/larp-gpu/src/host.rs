@@ -40196,7 +40196,28 @@ mod lazy_touch_and_submit_tests {
     /// moves nothing, and must not hold the queues apart.
     #[test]
     fn a_depth_read_orders_the_queues_only_where_a_bridge_moves_it() {
+        alone_in_process::alone(
+            module_path!(),
+            "a_depth_read_orders_the_queues_only_where_a_bridge_moves_it",
+            &[("LARP_EXACT_UNTOLD", "0"), ("LARP_DYNAMIC_TEX_ORDER", "0")],
+            || check_depth_read_bridges(false),
+        );
+    }
+
+    #[test]
+    fn exact_depth_read_bridges_keep_dynamic_and_named_dependencies() {
+        alone_in_process::alone(
+            module_path!(),
+            "exact_depth_read_bridges_keep_dynamic_and_named_dependencies",
+            &[("LARP_EXACT_UNTOLD", "1"), ("LARP_DYNAMIC_TEX_ORDER", "0")],
+            || check_depth_read_bridges(true),
+        );
+    }
+
+    fn check_depth_read_bridges(exact: bool) {
         use crate::barriers::{ACCESS_SHADER_RESOURCE, LAYOUT_DIRECT_GENERIC_READ, LAYOUT_GENERIC_READ, WHOLE, around};
+        use crate::queues::{COMPUTE, GRAPHICS, WHY_SHARED, WHY_UNTOLD};
+        assert_eq!(exact_untold(), exact);
         const COMPUTE_READ: u32 = 0x40;
         let texture = crate::resource::copyback_tests::depth_texture();
         let key = std::sync::Arc::as_ptr(&texture) as usize;
@@ -40220,6 +40241,28 @@ mod lazy_touch_and_submit_tests {
         };
         let compute = Touch::of(&[&compute], None, &PreludeNotes::default(), 0);
         let other = Touch::of(&[&other], None, &PreludeNotes::default(), 0);
+        assert!(compute.textures.contains_key(&key));
+        assert!(!other.textures.contains_key(&key));
+        assert!(!other.dynamic_heap_texture_reads && !other.dynamic_heap_texture_writes);
+
+        // A real stage note populates the recording's opaque texture facts;
+        // the production Touch collector, not a hand-built Touch, sees them.
+        let dynamic = |stores_images: bool| {
+            let pipeline = crate::pipeline::test_ready_pipeline_with_stores_images(
+                true, "0000000000000d12", 1, stores_images,
+            );
+            let stage = &crate::pipeline::peek_host_pipeline(std::ptr::from_ref(&*pipeline).cast())
+                .expect("ready mock pipeline").stages[0];
+            let (list, _log) = pix_test_support::mock_host_list();
+            list.note_stage_bindings(stage, stage.translated());
+            let touch = Touch::of(&[&list], None, &PreludeNotes::default(), 0);
+            assert!(touch.dynamic_heap_texture_reads);
+            assert_eq!(touch.dynamic_heap_texture_writes, stores_images);
+            assert!(touch.textures.is_empty());
+            touch
+        };
+        let dynamic_read = dynamic(false);
+        let dynamic_write = dynamic(true);
 
         assert_eq!(reads_in(&draws, LAYOUT_GENERIC_READ), 0);
         assert!(draws.has_incoming_reads.load(Ordering::Relaxed));
@@ -40230,13 +40273,39 @@ mod lazy_touch_and_submit_tests {
         assert_eq!(bridges, 0);
         assert!(!meet(&still, &compute).order);
         assert_eq!((untold(&still, &other), bracketed(&other, &still, 0)), (0, 0));
+        for dynamic in [&dynamic_read, &dynamic_write] {
+            assert_eq!((untold(&still, dynamic), bracketed(dynamic, &still, 0)), (0, 0));
+            assert_eq!(across(GRAPHICS, &still, &[(4, Some(dynamic)), (7, Some(&other))], 0, 0),
+                (0, None, SharedReason::UnknownBuffer));
+        }
 
         // An earlier list left it in the other read layout.
         texture.stated(WHOLE, LAYOUT_DIRECT_GENERIC_READ);
         let (moved, bridges) = submitted(&draws);
         assert_eq!(bridges, 1);
         assert!(meet(&moved, &compute).order && meet(&compute, &moved).order);
-        assert_eq!((untold(&moved, &other), bracketed(&other, &moved, 0)), (1, 1));
+        let disjoint = u32::from(!exact);
+        assert_eq!((untold(&moved, &other), bracketed(&other, &moved, 0)), (disjoint, disjoint));
+        let named = across(GRAPHICS, &moved, &[(7, Some(&compute))], 0, 0);
+        assert_eq!(named, (7, None, SharedReason::Texture));
+        assert_eq!(flight_dependency(named.0, 0), (7, WHY_SHARED));
+        assert_eq!(across(COMPUTE, &compute, &[(7, Some(&moved))], 0, 0),
+            (7, None, SharedReason::Texture));
+
+        // The newer disjoint named list cannot hide an older opaque reader
+        // or writer. With exact waits on, the later named fence is not needed.
+        for dynamic in [&dynamic_read, &dynamic_write] {
+            assert_eq!((untold(&moved, dynamic), bracketed(dynamic, &moved, 0)), (1, 1));
+            let (shared, untold_wait, reason) =
+                across(GRAPHICS, &moved, &[(4, Some(dynamic)), (7, Some(&other))], 0, 0);
+            let fence = if exact { 4 } else { 7 };
+            assert_eq!((shared, untold_wait, reason), (0, Some((fence, [1, 0])), SharedReason::UnknownBuffer));
+            assert_eq!(flight_dependency(shared, untold_wait.unwrap().0), (fence, WHY_UNTOLD));
+            let (shared, bracket_wait, reason) =
+                across(COMPUTE, dynamic, &[(4, Some(&moved)), (7, Some(&other))], 0, 0);
+            assert_eq!((shared, bracket_wait, reason), (0, Some((4, [0, 1])), SharedReason::UnknownBuffer));
+            assert_eq!(flight_dependency(shared, bracket_wait.unwrap().0), (4, WHY_UNTOLD));
+        }
 
         // A second statement in the list that names the other read layout.
         texture.stated(WHOLE, LAYOUT_GENERIC_READ);

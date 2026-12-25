@@ -2022,6 +2022,17 @@ pub(crate) fn test_ready_pipeline(
     hash: &str,
     user_dwords: u32,
 ) -> Box<Pipeline> {
+    test_ready_pipeline_with_stores_images(compute, hash, user_dwords, false)
+}
+
+/// The same mock pipeline with the translated stage's image-store fact set.
+#[cfg(test)]
+pub(crate) fn test_ready_pipeline_with_stores_images(
+    compute: bool,
+    hash: &str,
+    user_dwords: u32,
+    stores_images: bool,
+) -> Box<Pipeline> {
     let mut host_shader = larp_shader::emit::HostShader {
         stage: if compute { larp_shader::HwStage::Cs } else { larp_shader::HwStage::Vs },
         dxil: Vec::new(),
@@ -2051,7 +2062,7 @@ pub(crate) fn test_ready_pipeline(
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
-        stores_images: false,
+        stores_images,
         threads: compute.then_some([64, 1, 1]),
         depth_first: false,
         diag: None,
