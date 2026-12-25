@@ -43,7 +43,8 @@
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
-//!   the buffer is committed whole.
+//!   the buffer is committed whole, and let go once no piece has lain in it
+//!   for [`EMPTY_MS`] ([`State::take_empty`]).
 //! - **A piece** is a range of one: on 256 bytes (a constant view's
 //!   alignment), its length the buffer's count times stride rounded up to
 //!   256. Free space per large buffer: a first-fit list in 256-byte units.
@@ -126,6 +127,10 @@ use crate::shadow::Shadow;
 pub(crate) const LARGE: u64 = 256 << 20;
 /// The bytes at the end of every buffer no piece takes.
 const TAIL: u64 = 1 << 20;
+/// How long a large buffer committed whole stays with no piece in it. Its
+/// making is an allocation of [`LARGE`] bytes, so one emptied at the end of
+/// a scene is there for the next.
+const EMPTY_MS: u64 = 30_000;
 /// A piece's alignment and unit.
 const UNIT: u64 = 256;
 /// The units of a large buffer pieces may take.
@@ -351,6 +356,9 @@ struct Buffer {
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+    /// Since when a large buffer committed whole has been seen with no piece
+    /// in it, by [`State::take_empty`]'s clock.
+    empty_since: Option<u64>,
 }
 
 /// The end of the lists live at a release, as the entry that waits for them
@@ -588,27 +596,75 @@ impl State {
                         dropped.push(SettledDrop::Span(span));
                     }
                 }
-                Rest::Own(slot) => {
-                    if let Some(b) = self.buffers.remove(&slot) {
-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-                        for s in slot..slot + b.slots {
-                            self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
-                            }
-                        }
-                        // Views staged there answer no more.
-                        let start = slot_address(slot);
-                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
-                        // Lists not yet run that still hold the host copy
-                        // keep the buffer; drop outside `STATE`.
-                        dropped.push(SettledDrop::Buffer(b));
-                    }
-                }
+                Rest::Own(slot) => dropped.extend(self.take_out(slot).map(SettledDrop::Buffer)),
             }
         }
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
         dropped
+    }
+
+    /// The bytes of the live pieces, and those of released ones that wait
+    /// for lists and for submissions. What the memory report has for geometry
+    /// past these is free space in the buffers.
+    fn held_bytes(&self) -> [u64; 3] {
+        let of = |rest: &Rest| match rest {
+            Rest::Units(_, _, n, _) => u64::from(*n) * UNIT,
+            Rest::Own(slot) => self.buffers.get(slot).map_or(0, |b| u64::from(b.slots) * LARGE),
+        };
+        [
+            self.pieces.values().map(|p| p.len).sum(),
+            self.held.iter().map(|(_, rest)| of(rest)).sum(),
+            self.resting.iter().map(|(_, rest)| of(rest)).sum(),
+        ]
+    }
+
+    /// [`State::held_bytes`] in words.
+    fn held_line(&self) -> String {
+        let [live, lists, submissions] = self.held_bytes();
+        format!(
+            "pieces: streamed geometry: {} pieces of {} MB in {} buffers; released and not free yet: {} MB wait for \
+             lists recorded before, {} MB for submissions",
+            self.pieces.len(),
+            live >> 20,
+            self.buffers.len(),
+            lists >> 20,
+            submissions >> 20,
+        )
+    }
+
+    /// The buffer at `slot`, out of the table with its slots free again: to
+    /// be dropped outside `STATE`. Lists not yet run that still hold the host
+    /// copy keep it.
+    fn take_out(&mut self, slot: u32) -> Option<Buffer> {
+        let b = self.buffers.remove(&slot)?;
+        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        for s in slot..slot + b.slots {
+            self.taken[s as usize] = false;
+            if let Some(e) = shadows.get_mut(s as usize) {
+                *e = None;
+            }
+        }
+        // Views staged there answer no more.
+        let start = slot_address(slot);
+        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+        Some(b)
+    }
+
+    /// The large buffers committed whole that had no piece in them from a
+    /// look at least [`EMPTY_MS`] before `now` on, out of the table. The space
+    /// of a released piece is free only once nothing can read it
+    /// ([`State::settle`]), so nothing reads such a buffer. (A reserved one
+    /// has no memory where no piece lies.)
+    fn take_empty(&mut self, now: u64) -> Vec<Buffer> {
+        let mut idle = Vec::new();
+        for (&slot, b) in &mut self.buffers {
+            let empty = b.sparse.is_none() && b.free.as_ref().is_some_and(|free| free.get(&0) == Some(&UNITS));
+            b.empty_since = empty.then(|| b.empty_since.unwrap_or(now));
+            if b.empty_since.is_some_and(|since| now.saturating_sub(since) >= EMPTY_MS) {
+                idle.push(slot);
+            }
+        }
+        idle.into_iter().filter_map(|slot| self.take_out(slot)).collect()
     }
 
     /// `copy` waits for the next submission. Its bytes are in `bytes` already
@@ -703,7 +759,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        self.buffers.insert(slot, Buffer { resource, slots, free, sparse, empty_since: None });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -728,6 +784,7 @@ impl State {
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
             if let Some(first) = take_units(free, n) {
+                b.empty_since = None;
                 found = Some((slot, first));
                 break;
             }
@@ -1175,15 +1232,33 @@ pub(crate) fn take(number: u64) -> Vec<QueuedCopy> {
     copies
 }
 
-/// Drops idle spare upload arenas past `IDLE_MS` outside `STATE`.
+/// These are committed whole LARGE-byte buffers, not unknown shared references.
+/// Keep the reaper's actual byte admission limit; an oversized batch falls
+/// back to dropping here, after the caller has released STATE.
+pub(crate) fn reap_empty_whole<T: Send + 'static>(buffers: Vec<T>) {
+    let bytes = buffers.len().saturating_mul(LARGE as usize);
+    crate::host::reap_now(bytes, buffers);
+}
+
+/// Drops idle spare upload arenas past `IDLE_MS`, and large buffers no piece
+/// has lain in for [`EMPTY_MS`], outside `STATE`.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let (released, stats) = match STATE.try_lock() {
+    let (released, stats, empty) = match STATE.try_lock() {
         Ok(mut g) => {
             let Some(s) = g.as_mut() else { return };
-            (s.uploads.trim(finished, now), s.uploads.stats())
+            (s.uploads.trim(finished, now), s.uploads.stats(), s.take_empty(now))
         }
         Err(_) => return,
     };
+    if !empty.is_empty() {
+        tracing::info!(
+            "pieces: {} large buffer(s) of streamed geometry, {} MB, had no piece for {} s: given back",
+            empty.len(),
+            empty.len() as u64 * (LARGE >> 20),
+            EMPTY_MS / 1000,
+        );
+        reap_empty_whole(empty.into_iter().map(SettledDrop::Buffer).collect());
+    }
     if !released.is_empty() {
         tracing::debug!(
             arenas = released.len(),
@@ -1196,10 +1271,21 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 }
 
 /// Logs periodic upload-arena allocation, reuse, and dedicated-own fallback
-/// counts without locking `STATE`.
+/// counts without locking `STATE`, and as often what the pieces take
+/// ([`State::held_line`]).
 pub(crate) fn line() {
     const EVERY_MS: u64 = 60_000;
-    if let Some(text) = UPLOAD_REPORT.take_line("pieces", crate::host::now_ms(), EVERY_MS) {
+    let now = crate::host::now_ms();
+    if let Some(text) = UPLOAD_REPORT.take_line("pieces", now, EVERY_MS) {
+        tracing::info!("{text}");
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let last = LAST.load(Relaxed);
+    if now < last + EVERY_MS || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let text = state().as_ref().filter(|s| !s.buffers.is_empty()).map(State::held_line);
+    if let Some(text) = text {
         tracing::info!("{text}");
     }
 }
@@ -2350,7 +2436,7 @@ mod tests {
         let id = {
             let mut g = state();
             let s = g.as_mut().unwrap();
-            s.buffers.insert(0, Buffer { resource, slots: 1, free: None, sparse: None });
+            s.buffers.insert(0, Buffer { resource, slots: 1, free: None, sparse: None, empty_since: None });
             s.pieces[&ADDRESS].id
         };
         let from = bytes.as_ptr() as usize;
@@ -2568,7 +2654,7 @@ mod held_tests {
         let mut s = State { taken: vec![false; 4], ..State::default() };
         s.taken[0] = true;
         let free = Some(BTreeMap::from([(0, UNITS)]));
-        s.buffers.insert(0, Buffer { resource: counted_resource().0, slots: 1, free, sparse: None });
+        s.buffers.insert(0, Buffer { resource: counted_resource().0, slots: 1, free, sparse: None, empty_since: None });
         assert!(state().replace(s).is_none());
         range
     }
@@ -2637,12 +2723,15 @@ mod held_tests {
             assert_ne!(place().0, first);
             assert!(span.upgrade().is_some());
 
+            let bytes = || state().as_ref().unwrap().held_bytes();
+            assert_eq!(bytes(), [2 * LEN, LEN, 0]);
             // The list ends with a submission running: that one is waited for.
             test_mark_submission_started(2);
             list.end();
             assert!(take(2).is_empty());
             assert_ne!(place().0, first, "the submission started before the list's end still runs");
             assert!(span.upgrade().is_some());
+            assert_eq!(bytes(), [3 * LEN, 0, LEN]);
             // The entry waits as any other now, and the check without the lock
             // stands on its number.
             assert!(!LISTS_ENDED.load(Relaxed) && NEXT_REST.load(Relaxed) == 2);
@@ -2650,6 +2739,40 @@ mod held_tests {
             assert_eq!(place().0, first, "the units come back once the list has ended and the submission has run");
             assert!(span.upgrade().is_none());
             assert!(state().as_ref().unwrap().held.is_empty());
+        });
+    }
+
+    /// A large buffer committed whole goes once it was empty for a while; a
+    /// piece in it, or one released and still waited for, keeps it.
+    #[test]
+    fn a_whole_buffer_with_no_piece_in_it_goes_after_a_while() {
+        alone("a_whole_buffer_with_no_piece_in_it_goes_after_a_while", "0", || {
+            let _range = table();
+            let look = |now| {
+                let mut g = state();
+                let s = g.as_mut().unwrap();
+                let settled = s.settle();
+                let gone = s.take_empty(now);
+                drop(g);
+                drop(settled);
+                gone.len()
+            };
+            let (first, _) = place();
+            assert_eq!((look(0), look(EMPTY_MS)), (0, 0), "a piece lies in it");
+            // Released with a submission running that may read it.
+            test_mark_submission_started(1);
+            unmade(first);
+            assert_eq!((look(EMPTY_MS), look(3 * EMPTY_MS)), (0, 0), "its space is not free yet");
+            test_finish_submission(1);
+            let empty = 4 * EMPTY_MS;
+            assert_eq!((look(empty), look(empty + EMPTY_MS - 1)), (0, 0), "not for long enough");
+            // Used again between two looks: counted anew.
+            unmade(place().0);
+            assert_eq!(look(empty + EMPTY_MS), 0);
+            assert_eq!(look(empty + 2 * EMPTY_MS), 1);
+            let g = state();
+            let s = g.as_ref().unwrap();
+            assert!(s.buffers.is_empty() && !s.taken[0], "its slot is free for the next one");
         });
     }
 
@@ -2748,7 +2871,8 @@ mod held_tests {
                 let mut g = state();
                 let s = g.as_mut().unwrap();
                 s.taken[1] = true;
-                s.buffers.insert(1, Buffer { resource: counted_resource().0, slots: 1, free: None, sparse: None });
+                let resource = counted_resource().0;
+                s.buffers.insert(1, Buffer { resource, slots: 1, free: None, sparse: None, empty_since: None });
                 put(s, 1, 0, OWN + UNIT, None)
             };
             let mut list = Live::default();

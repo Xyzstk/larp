@@ -34898,6 +34898,40 @@ mod execute_own_retirement_tests {
     }
 
     #[test]
+    fn reaper_empty_whole_geometry_is_not_charged_as_an_unknown_reference() {
+        alone_in_process::module_alone!();
+        crate::perf_flags::with_opt_release_held_override(true, || {
+            let _state = StateGuard::enter(470, 470);
+            wait_for_reaper_drained();
+            assert!(crate::pieces::LARGE as usize > REAPER_BYTE_BUDGET);
+            assert!(UNKNOWN_ENTRY_BYTES < REAPER_BYTE_BUDGET);
+
+            // A paused worker makes a broken unknown-byte enqueue deterministic:
+            // the two ordinary CPU probes cannot be dropped until it is released.
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            reap_now(UNKNOWN_ENTRY_BYTES, vec![GateDrop {
+                entered: entered.clone(),
+                release: release.clone(),
+            }]);
+            entered.wait();
+
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let before = reaper_stats();
+            crate::pieces::reap_empty_whole(vec![CountDrop(dropped.clone()), CountDrop(dropped.clone())]);
+            let inline = dropped.load(Ordering::SeqCst);
+            let after = reaper_stats();
+            release.wait();
+            wait_for_reaper_drained();
+
+            assert_eq!(inline, 2, "known oversized geometry must use the inline fallback");
+            assert_eq!(after.queued_entries, before.queued_entries);
+            assert_eq!(after.accounted_bytes, before.accounted_bytes);
+            assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
     fn reaper_grouped_unknown_releases_only_excess_inline_after_completion() {
         alone_in_process::module_alone!();
         struct Probe(Arc<AtomicUsize>, Arc<AtomicBool>);
