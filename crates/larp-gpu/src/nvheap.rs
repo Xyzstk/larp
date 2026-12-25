@@ -5,6 +5,8 @@
 
 use std::sync::OnceLock;
 
+use larp_recommend::{SHADER_HEAP_ENOUGH_MB, shader_heap_mb};
+
 /// NVIDIA's PCI vendor id, as a DXGI adapter's `VendorId`.
 const NVIDIA: u32 = 0x10DE;
 
@@ -33,13 +35,6 @@ pub enum Target {
 /// it (no NVIDIA driver).
 static HEAP: OnceLock<(Option<u32>, Target)> = OnceLock::new();
 
-/// The size from which the heap is not the suspect.
-const ROOMY_MB: u32 = 1024;
-
-/// The card memory, MiB, from which the larger heap is advised (as the
-/// first-start advice has it).
-const LARGE_CARD_MB: u64 = 11000;
-
 /// Told once by the app when it has read the driver profile.
 pub fn shader_heap_is(mb: Option<u32>, target: Target) {
     let _ = HEAP.set((mb, target));
@@ -54,17 +49,17 @@ fn heap_applies(vendor: u32, wine: bool) -> bool {
 }
 
 /// The line for a device removal: none when the heap was not read or is at
-/// least [`ROOMY_MB`]; else what it is and, for a card with `card_mb` of
+/// least [`SHADER_HEAP_ENOUGH_MB`]; else what it is and, for a card with `card_mb` of
 /// memory, how to raise it. Only larp's own profile gets the plain command,
 /// with the started executable named in full; for another one the words are
 /// those of the start's advice and the menu.
 fn note(heap: Option<&(Option<u32>, Target)>, card_mb: u64) -> Option<String> {
     let (mb, target) = heap?;
-    if mb.is_some_and(|mb| mb >= ROOMY_MB) {
+    if mb.is_some_and(|mb| mb >= SHADER_HEAP_ENOUGH_MB) {
         return None;
     }
     let is = mb.map_or_else(|| "the driver's default 512 MiB".to_owned(), |mb| format!("{mb} MiB"));
-    let advised = if card_mb < LARGE_CARD_MB { 1024 } else { 2048 };
+    let advised = shader_heap_mb(card_mb);
     let fix = match target {
         Target::Ours(Some(run)) => format!(
             "`{run} nv-profile --mb {advised}` from an Administrator PowerShell raises it (takes \

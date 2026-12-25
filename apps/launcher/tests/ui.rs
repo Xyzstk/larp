@@ -1376,6 +1376,73 @@ fn browse_mods_links_each_have_a_name() {
 }
 
 #[test]
+fn the_shader_heap_is_told_with_the_command_for_the_card() {
+    use larpcity_launcher::core::Os;
+    use larpcity_launcher::core::shaderheap::{Profile, ShaderHeap};
+    use larpcity_launcher::ui::app::shader_heap::Look;
+    let card = |vendor| {
+        GpuInfo::from_adapters(vec![Adapter {
+            name: "Example 8 GB".into(),
+            vendor,
+            vram: 8188 << 20,
+            driver: "1.0".into(),
+        }])
+    };
+    const NOTE: &str = "the NVIDIA shader heap is too small";
+    let mut app = demo_app("ui-shader-heap");
+    app.os = Os::Windows;
+    app.gpu = card(Vendor::Nvidia);
+    let exe = app.larp_exe();
+    let is = |mb| {
+        Ok(ShaderHeap {
+            mb,
+            profile: Profile::Larp,
+        })
+    };
+    app.shader_heap_read(exe.with_file_name("another.exe"), 1, is(None));
+    assert!(app.shader_heap_line().is_none(), "the answer for another folder");
+    app.shader_heap = Some(Look::pending(exe.clone(), 1));
+    app.shader_heap_read(exe.clone(), 0, is(Some(2048)));
+    assert!(app.shader_heap_pending(), "old response cannot answer the current query");
+    app.shader_heap_read(exe.clone(), 1, is(None));
+    let old_root = app.cfg.larp_root.clone();
+    app.cfg.larp_root = app.larp_root().join("uninstalled").to_string_lossy().into_owned();
+    assert!(app.shader_heap_line().is_none() && app.shader_heap_to_set().is_none() && !app.shader_heap_too_small());
+    app.cfg.larp_root = old_root;
+
+    let mut h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, NOTE));
+    h.get_by_label("Show how to set it").click();
+    h.run_steps(30);
+    assert_eq!(h.state().app.page, Page::Settings);
+    assert!(has(&h, "Not set for larp.exe") && has(&h, "(8 GB): 1024 MiB"));
+    assert!(has(&h, "larp.exe nv-profile --mb 1024"));
+    click_in_view(&mut h, "Copy the command");
+    assert!(has(&h, "Command copied."));
+
+    // Set: said, with nothing left to copy, and Home is quiet.
+    h.state_mut().app.shader_heap = Some(Look::pending(exe.clone(), 2));
+    h.state_mut().app.shader_heap_read(exe.clone(), 2, is(Some(1024)));
+    h.run_steps(3);
+    assert!(has(&h, "Set to 1024 MiB for larp.exe."));
+    assert!(!has(&h, "Copy the command") && !has(&h, "--mb"));
+    h.state_mut().app.page = Page::Home;
+    h.run_steps(3);
+    assert!(!has(&h, NOTE));
+
+    // Neither another maker's card nor Linux has this setting.
+    let app = &mut h.state_mut().app;
+    app.shader_heap = Some(Look::pending(exe.clone(), 3));
+    app.shader_heap_read(exe, 3, is(None));
+    app.gpu = card(Vendor::Amd);
+    assert!(app.shader_heap_line().is_none() && !app.shader_heap_too_small());
+    app.gpu = card(Vendor::Nvidia);
+    assert!(app.shader_heap_line().is_some());
+    app.os = Os::Linux;
+    assert!(app.shader_heap_line().is_none() && !app.shader_heap_too_small());
+}
+
+#[test]
 fn home_offers_an_old_shader_cache_until_told_no() {
     let mut app = demo_app("ui-old-cache");
     let old = app.larp_root().with_file_name("Larp rc.1");

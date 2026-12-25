@@ -227,6 +227,27 @@ pub struct Line {
     pub evidence: &'static str,
 }
 
+/// The minimum setting in MiB at which the shader heap is no longer treated
+/// as a likely suspect in the advisory checks.
+pub const SHADER_HEAP_ENOUGH_MB: u32 = 1024;
+
+/// Converts NVIDIA's DRS shader heap setting in bytes to the nearest MiB,
+/// matching the startup advice even for a fractional MiB reported by the
+/// driver. This is the configured size, not actual GPU memory residency.
+pub const fn shader_heap_mib(bytes: u32) -> u32 {
+    (((bytes as u64) + (1 << 19)) >> 20) as u32
+}
+
+/// The shader heap in MiB for an NVIDIA card with `card_mb` of memory (0:
+/// not known), as `docs/recommended-settings.md` has it. Everything that
+/// names a size to the player asks here: the F10 menu's advice, the start's
+/// advisor, the device-removal report and the launcher.
+pub const fn shader_heap_mb(card_mb: u64) -> u32 {
+    // The nominal 11 GB class can report below 11264 MiB. Keep the existing
+    // cutover at 11000 MiB of reported dedicated memory.
+    if card_mb < 11000 { 1024 } else { 2048 }
+}
+
 /// What the layer does not set itself: said, never done.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Advice {
@@ -368,8 +389,8 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
             advice.push(Advice::SmallCard);
         }
         // Advice: what the layer does not set.
-        if hw.vendor == Vendor::Nvidia && heap.is_some_and(|h| h.is_none_or(|mb| mb < 1024)) {
-            advice.push(Advice::Heap(if hw.vram_mb < 11000 { 1024 } else { 2048 }));
+        if hw.vendor == Vendor::Nvidia && heap.is_some_and(|h| h.is_none_or(|mb| mb < SHADER_HEAP_ENOUGH_MB)) {
+            advice.push(Advice::Heap(shader_heap_mb(hw.vram_mb)));
         }
         if matches!(family, Family::Rtx20 | Family::Rtx30) {
             advice.push(Advice::ThirdPartyFrameGeneration);
@@ -640,6 +661,24 @@ mod tests {
         let p = propose(&deck, None);
         assert!(p.lines.is_empty());
         assert_eq!(p.advice.first(), Some(&Advice::SteamDeck));
+    }
+
+    #[test]
+    fn the_shader_heaps_size_changes_at_11_gb() {
+        for (card_mb, heap) in [(0, 1024), (6144, 1024), (8188, 1024), (10240, 1024), (10999, 1024), (11000, 2048), (11127, 2048), (12282, 2048), (24564, 2048)] {
+            assert_eq!(shader_heap_mb(card_mb), heap, "{card_mb}");
+        }
+    }
+
+    #[test]
+    fn fractional_shader_heap_bytes_round_the_same_in_each_reader() {
+        for (bytes, mib) in [
+            (0, 0), (1_835_008, 2), ((1024 << 20) - (1 << 19) - 1, 1023),
+            ((1024 << 20) - (1 << 19), 1024), (1024 << 20, 1024),
+            (2048 << 20, 2048), (u32::MAX, 4096),
+        ] {
+            assert_eq!(shader_heap_mib(bytes), mib, "{bytes}");
+        }
     }
 
     /// The shader heap is advice (it needs Administrator), by the card's

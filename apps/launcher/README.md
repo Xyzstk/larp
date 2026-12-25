@@ -33,6 +33,7 @@ It finds your graphics card, offers the LARP build made for it, downloads and ch
 | Links | Support on Ko-fi, Website (larpcity.xyz, the one community link), About. |
 | Discord | Rich presence, off until enabled and an application ID is set; the section is shown only when already configured. |
 | Launcher updates | A notice only, from an address already configured; it never downloads or replaces the launcher. |
+| NVIDIA shader heap | Windows with an NVIDIA card: Settings says whether it is set for `larp.exe`, the size recommended for the card's memory, and has the command to copy for an administrator's PowerShell. Home has a note while it is too small. |
 
 ## Accessibility
 
@@ -71,7 +72,7 @@ The cost: egui draws its own widgets, so they do not look like system controls, 
 - No network use except: the release list of the sources in Settings (asked for at the start and in Versions, cached; "anything new?" requests only), the files you choose to install, and the update notice if you configured one.
 - A `GITHUB_TOKEN` in the environment is sent to `api.github.com` and nowhere else.
 - It does not contain, download, unpack or decrypt any game. It names no game: the title, icon and banner on screen come from your own game folder while the program runs.
-- It loads no code from its own folder or from a download: it starts LARP's own `series-x.cmd` / `series-s.cmd` (Linux: `linux/run.sh`) and nothing else.
+- It loads no code from its own folder or from a download: it starts LARP's own `series-x.cmd` / `series-s.cmd` (Linux: `linux/run.sh`), and on Windows with an NVIDIA card `larp.exe nv-profile`, which only reads the driver's shader heap. It asks for no administrator rights.
 
 ## Build, run, test
 
@@ -122,6 +123,7 @@ Set `LARPCITY_LAUNCHER_HOME` to keep all of it somewhere else (a portable copy).
 - `src/core/` has no interface code and holds the unit tests: `gpu` (card detection), `releases` (sources, build choice, checksums, cached list), `net` (HTTPS policy), `download` (resume, SHA-256), `ziputil` (safe unpacking), `install` (staged update, rollback, recovery), `failpoint` (failure injection for the recovery tests), `larp` (launch contract, process tree, where the player's files are on each system), `userenv` (whose folders: the real player's, or a made-up one for tests and the demo), `inifile` and `settings_schema` (settings files, and which of them each system reads), `gamesettings` (the F10 menu's own files), `safemode` (LARP's safe mode as its log tells it), `endreason` (why a run failed, from the end of its log), `saves`, `savesync` (`decide`: what to do, from content and history, as pure functions; `store`: the shared folder; `places`: cloud folders to offer), `mods` (the three folders, the hook beside the program), `catalog` (the Browse list), `achievements`, `stats`, `logs` (report zip, redaction), `game` (manifest reading), `update`, `discord`, `links`, `search`.
 - `src/ui/` is the interface: `app` (state and actions), `views` (the window's frame and messages) with one module a screen under `views/`, `widgets`, `theme` (palette, fonts and contrast tests).
 - `src/demo.rs` builds the made-up setup used by tests and `--demo`.
+- `src/core/shaderheap.rs` reads NVIDIA's shader heap, as `larp.exe nv-profile` tells it.
 - `tests/` has the end-to-end test (a local HTTP server and fixture releases), the interface tests and a guard that the tree names no game.
 
 ## Credits

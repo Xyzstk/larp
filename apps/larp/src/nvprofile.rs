@@ -755,11 +755,7 @@ fn apply_options<B: DrsBackend>(
 /// Bytes to MiB, rounded to nearest, so a heap the driver reports at a size
 /// that is not a whole MiB shows the closest MiB instead of a truncated one.
 fn heap_mib(bytes: u32) -> u32 {
-    // u32 bytes + half a MiB cannot overflow u64; the result fits u32.
-    // Nearest-rounding can move a non-MiB-granular size across a whole MiB
-    // (1023.5 -> 1024); driver DRS sizes are MiB-granular in practice, so
-    // this is informational only.
-    (((bytes as u64) + (1 << 19)) >> 20) as u32
+    larp_hle::settings::recommend::shader_heap_mib(bytes)
 }
 
 fn describe(value: Option<u32>) -> String {
@@ -835,6 +831,8 @@ fn report_heap(drs: &impl DrsBackend, exe: &str, report: HeapReport) -> Result<H
             }
             Err(error) => return Err(error),
         };
+        // The launcher reads this row, the one below and the note after them
+        // (`apps/launcher/src/core/shaderheap.rs`).
         println!(
             "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}{dxcache}",
             app.name,

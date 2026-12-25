@@ -30,6 +30,7 @@ pub mod saves;
 pub mod savesync;
 pub mod search;
 pub mod settings_schema;
+pub mod shaderheap;
 pub mod startup;
 pub mod stats;
 pub mod sysinfo;

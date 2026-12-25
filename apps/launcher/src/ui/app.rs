@@ -106,6 +106,7 @@ pub enum Msg {
     Files(verify::Done),
     Update(Result<Option<update::UpdateInfo>, String>),
     Folder(Pick, Option<String>),
+    ShaderHeap(PathBuf, u64, Result<crate::core::shaderheap::ShaderHeap, String>),
     /// Something started in the background went wrong: a link or folder that was
     /// not opened, a file dialog that could not be shown.
     Problem(String),
@@ -124,6 +125,7 @@ pub struct Task {
 pub mod own_folder;
 mod own_settings;
 pub mod verify;
+pub mod shader_heap;
 
 /// The two halves of the Mods page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -206,6 +208,9 @@ pub struct App {
     pub window: window::WindowForGame,
     /// What the last "Check game files" found.
     pub checked: Option<verify::Checked>,
+    /// NVIDIA's shader heap, as larp.exe last read it.
+    pub shader_heap: Option<shader_heap::Look>,
+    shader_heap_request: u64,
     pub console: ConsoleBuffer,
     pub notices: Vec<Notice>,
     pub confirm: Option<Confirm>,
@@ -376,6 +381,8 @@ impl App {
             running: None,
             window: Default::default(),
             checked: None,
+            shader_heap: None,
+            shader_heap_request: 0,
             console: ConsoleBuffer::default(),
             notices: Vec::new(),
             confirm: None,
@@ -1989,6 +1996,7 @@ impl App {
                 }
                 Msg::Folder(pick, Some(dir)) => self.folder_picked(pick, dir),
                 Msg::Folder(_, None) => {}
+                Msg::ShaderHeap(exe, request, answer) => self.shader_heap_read(exe, request, answer),
                 Msg::Problem(why) => self.notify(NoticeKind::Error, why),
             }
         }
@@ -2011,6 +2019,7 @@ impl App {
                 self.session_ended(run, ended);
             }
         }
+        self.look_at_shader_heap();
         let syncing = self.poll_sync();
         self.running.is_some() || self.task.is_some() || syncing
     }

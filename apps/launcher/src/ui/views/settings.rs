@@ -7,6 +7,7 @@ use crate::core::Os;
 use crate::core::config::{Theme, WhilePlaying};
 use crate::core::larp::InputPreset;
 use crate::core::settings_schema::{self, Kind, Setting};
+use crate::core::shaderheap;
 use crate::core::timefmt;
 use crate::ui::app::sync::Dialog;
 use crate::ui::app::{Action, App, Confirm, NoticeKind, Pick, SAVES_SECTION, SYNC_SECTION};
@@ -462,6 +463,37 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             });
         },
     );
+    if let Some(line) = app.shader_heap_line() {
+        w::field(
+            ui,
+            p,
+            "NVIDIA shader heap",
+            "",
+            "Memory the graphics driver keeps for compiled shaders. It is a setting of the driver for larp.exe, set once and only by an administrator.",
+            "",
+            |ui, _| {
+                ui.label(line);
+                let size = app.shader_heap_to_set();
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(mb) = size {
+                        if ui.button("Copy the command").clicked() {
+                            ui.ctx()
+                                .copy_text(shaderheap::command(&app.larp_exe(), mb));
+                            app.notify(NoticeKind::Success, "Command copied.");
+                        }
+                    }
+                    if ui.add_enabled(!app.shader_heap_pending(), egui::Button::new("Look again")).clicked() {
+                        app.read_shader_heap();
+                    }
+                });
+                if let Some(mb) = size {
+                    // Without the folder: it can have the player's name in it.
+                    w::muted(ui, p, format!("…\\larp.exe nv-profile --mb {mb}"));
+                    w::muted(ui, p, "Right-click Start, choose Terminal (Admin) or PowerShell (Admin), paste the command and press Enter. It counts from the next start of the game.");
+                }
+            },
+        );
+    }
     w::field(
         ui,
         p,

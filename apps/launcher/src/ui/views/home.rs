@@ -5,7 +5,7 @@ use super::{WIDE, game_icon, game_title, padded};
 use crate::core::config::{ConsoleProfile, Theme};
 use crate::core::{achievements, timefmt};
 use crate::ui::app::sync::Dialog;
-use crate::ui::app::{Action, App, Page, Pick};
+use crate::ui::app::{Action, App, FOLDERS_SECTION, Page, Pick};
 use crate::ui::theme::{self, Palette};
 use crate::ui::widgets::{self as w, Art};
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, Vec2};
@@ -24,6 +24,17 @@ pub fn home(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
             small_card_offer(ui, app, p, gb);
         } else if let Some(advice) = app.gpu.console_advice(app.console_profile()) {
             ui.label(RichText::new(advice).color(p.text_muted));
+        }
+        if app.shader_heap_too_small() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Note: the NVIDIA shader heap is too small for LARP, and the game can crash with it.")
+                        .color(p.text_muted),
+                );
+                if w::text_button(ui, "Show how to set it").clicked() {
+                    app.go_to_section(FOLDERS_SECTION);
+                }
+            });
         }
         if app.game.is_none() {
             ui.label(

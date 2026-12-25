@@ -109,6 +109,10 @@ The launcher and the F10 menu write the same line, so a choice made in the launc
 - The frame rate is the exception: the start scripts set it at every start from `options.ini`, so F10 cannot change it. Change it in the launcher.
 - On Linux, frame generation and Reflex stay in `launch.ini`, because `run.sh` sets them itself on NVIDIA cards when that file does not.
 
+### NVIDIA shader heap
+
+On Windows with an NVIDIA card, **Game and folders** says whether the driver's shader heap is set for `larp.exe` and which size is recommended for the card's memory: 1024 MiB below 11000 MiB of reported dedicated memory (the approximate 11 GB class), else 2048 MiB. This is the driver profile setting, not a reading or cap of actual VRAM residency. Setting it needs an administrator, and the launcher does not ask for those rights. **Copy the command** copies the line for a PowerShell that was opened as administrator; **Look again** reads the setting anew. It counts from the next start of the game. While it is too small, Home has a note.
+
 ### Safe mode after a crash
 
 When a run did not end cleanly, LARP asks at the next start: **Yes** starts normally, **No** starts in safe mode, which has no mods, no frame generation (`LARP_FRAME_GENERATION=off`) and a window, for that run only. The launcher shows a message when a run is in safe mode, and F10 names safe mode as what fixes those rows. Your settings are not changed. **STOP** in the launcher does not count as a crash.

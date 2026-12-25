@@ -61,7 +61,7 @@ Both the **untouched original `larp` release (`1c2a608`)** and **LarpCity** (our
    ```powershell
    .\bin\larp.exe nv-profile --mb 2048
    ```
-   Use `--mb 1024` for 8–10 GB VRAM cards. Run `.\bin\larp.exe nv-profile` from the same folder to check the setting.
+   Use `--mb 1024` for cards with 10 GB or less. Run `.\bin\larp.exe nv-profile` from the same folder to check the setting.
 4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
 5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **On the first start, let the shader compilation counter at the top of the window reach 100%.** On game build 1.0.2.1 the title's menu takes input while it counts, and after you press Start the loading screen waits until every pipeline is made; on other builds keyboard, mouse, and controller input is held until compilation finishes.
 

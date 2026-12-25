@@ -58,11 +58,11 @@ By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which c
 
 With LarpCity's `larp.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Larp\bin\larp.exe` path):
 
-- **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
+- **For cards with 11 GB or more** (RTX 2080 Ti, 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
   ```powershell
   & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
   ```
-- **For 8–10 GB VRAM cards** (RTX 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
+- **For cards with 10 GB or less** (RTX 2060, 2070, 2080, 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
   ```powershell
   & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 1024
   ```

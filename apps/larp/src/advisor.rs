@@ -1,6 +1,7 @@
 //! Startup hardware & driver health advisor for `larp`.
 //!
-//! Checks (read-only, sub-millisecond, no admin required):
+//! Checks (read-only, no admin required, and sub-millisecond but for the
+//! card's memory, which is read only when the shader heap is low):
 //! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
@@ -12,6 +13,8 @@
 //!
 //! Set `LARP_NO_ADVISOR=1` (or `on` / `true` / `yes`) to silence.
 
+#[cfg(windows)]
+use larp_hle::settings::recommend;
 use larp_hle::settings::{HeapRead, HeapTarget, nv_heap_command};
 
 /// Whether `LARP_NO_ADVISOR` silences [`check`], read with
@@ -28,10 +31,6 @@ fn silenced_for(value: Option<&std::ffi::OsStr>) -> bool {
     larp_core::switch::value_on("LARP_NO_ADVISOR", value)
 }
 
-/// The heap size the advisor's command sets.
-#[cfg(any(windows, test))]
-const ADVISED_HEAP_MB: u32 = 2048;
-
 #[cfg(windows)]
 pub fn check(heap: Option<&HeapRead>, own_exe: Option<&std::path::Path>) {
     if larp_hle::on_wine() || silenced() {
@@ -42,9 +41,10 @@ pub fn check(heap: Option<&HeapRead>, own_exe: Option<&std::path::Path>) {
     // `nv-profile` does not write gets no command: the start's NVIDIA line
     // already says so.
     if let Some(read) = heap
-        && read.mb.is_none_or(|mb| mb < 1024)
+        && read.mb.is_none_or(|mb| mb < recommend::SHADER_HEAP_ENOUGH_MB)
     {
-        let fix = heap_fix_for(own_exe, &read.target, ADVISED_HEAP_MB);
+        let mb = recommend::shader_heap_mb(recommend::hardware().vram_mb);
+        let fix = heap_fix_for(own_exe, &read.target, mb);
         if !fix.is_empty() {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
             for line in fix {
@@ -374,7 +374,9 @@ fn commit_headroom_warning(
 mod tests {
     use super::parse_smbios_ram_below_rated;
 
-    use super::{ADVISED_HEAP_MB, HeapTarget, nv_heap_command};
+    use super::{HeapTarget, nv_heap_command};
+
+    const ADVISED_HEAP_MB: u32 = 2048;
 
     #[test]
     fn no_advisor_switch_words_silence_the_advisor() {

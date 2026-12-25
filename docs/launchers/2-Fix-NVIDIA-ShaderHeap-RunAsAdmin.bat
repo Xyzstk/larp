@@ -20,8 +20,8 @@ echo  STEP 2: Set NVIDIA Driver Shader Heap for larp.exe (prevents 0x887A0005)
 echo ====================================================================
 echo.
 echo  Choose your GPU VRAM size:
-echo    [1] 2048 MiB - 12 GB+ VRAM (RTX 3060 12GB, 4070/4080/4090, 5070/5080/5090)
-echo    [2] 1024 MiB -  8-10 GB VRAM (RTX 3070, 3080 10GB, 4060/4060 Ti 8GB)
+echo    [1] 2048 MiB - 11 GB or more (RTX 2080 Ti, 3060 12GB, 4070/4080/4090, 5070/5080/5090)
+echo    [2] 1024 MiB - 10 GB or less (RTX 2060, 3070, 3080 10GB, 4060/4060 Ti 8GB)
 echo.
 choice /c 12 /n /m "Press 1 or 2: "
 if errorlevel 2 (

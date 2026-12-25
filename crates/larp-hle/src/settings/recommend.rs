@@ -16,7 +16,9 @@ use std::sync::OnceLock;
 use larp_game::settings::SETTINGS;
 use larp_gpu::hwinfo::Hardware;
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
-pub use larp_recommend::{Advice, Change, Place, Proposal, changes, propose};
+pub use larp_recommend::{
+    Advice, Change, Place, Proposal, SHADER_HEAP_ENOUGH_MB, changes, propose, shader_heap_mb, shader_heap_mib,
+};
 
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, RIGHT, UP};
 use super::{State, extra, file};
