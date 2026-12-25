@@ -12110,6 +12110,169 @@ fn take_at_least_or_create<T>(
 mod spare_tests {
     use super::*;
 
+    /// Run this ignored fixture alone in a fresh test process, on a discrete
+    /// physical adapter with ample existing headroom. It never submits GPU
+    /// work or changes the system budget. Pressure is only an input to a local
+    /// spare pool; real backing uses the production committed DEFAULT maker.
+    #[test]
+    #[ignore = "physical discrete D3D12; exact test alone, 48 MiB maximum fixture allocations"]
+    fn aged_bind_spares_refund_committed_device_buffers_on_hardware() {
+        use crate::hostmem::{self, Place};
+        use windows::core::Interface as _;
+        const MIB: u64 = 1 << 20;
+        const INDIRECT: u64 = 8 * MIB;
+        const ROOM: u64 = 512 * MIB;
+        let Some(h) = host() else {
+            eprintln!("bind spare hardware: INCONCLUSIVE no D3D12 host");
+            return;
+        };
+        let Some(adapter) = h.adapter.as_ref() else {
+            eprintln!("bind spare hardware: INCONCLUSIVE no DXGI adapter");
+            return;
+        };
+        // SAFETY: a plain identity query on a live adapter.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            eprintln!("bind spare hardware: INCONCLUSIVE no adapter identity");
+            return;
+        };
+        if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
+            || desc.DedicatedVideoMemory == 0
+            || h.uma_classification() != Some(false)
+        {
+            eprintln!("bind spare hardware: INCONCLUSIVE not a known discrete physical adapter");
+            return;
+        }
+        let Some([budget, used, _, _]) = h.video_memory() else {
+            eprintln!("bind spare hardware: INCONCLUSIVE no DXGI memory figures");
+            return;
+        };
+        if budget.saturating_sub(used) < ROOM {
+            eprintln!("bind spare hardware: INCONCLUSIVE less than 512 MiB existing local headroom");
+            return;
+        }
+        eprintln!(
+            "bind spare hardware: adapter={} luid={:08x}:{:08x} dedicated_bytes={}",
+            wait_test_support::adapter_name(h),
+            desc.AdapterLuid.HighPart,
+            desc.AdapterLuid.LowPart,
+            desc.DedicatedVideoMemory,
+        );
+        let spares = BindSpares::<ID3D12Resource>::new();
+        let account = || hostmem::now().pools[Pool::Bind as usize];
+        let base = account();
+        let card = Place::Card as usize;
+        let pc = Place::Pc as usize;
+        let started = std::time::Instant::now();
+        let sample = |stage: &str, expected: u64| {
+            assert_eq!(account()[card], base[card] + expected, "{stage}: card Tag lifetime");
+            assert_eq!(account()[pc], base[pc], "{stage}: PC Tag lifetime");
+            // Driver residency updates can trail releases. Samples are evidence,
+            // not correctness gates; no wait, reservation or eviction is imposed.
+            for n in 0..=10 {
+                eprintln!(
+                    "bind spare hardware: stage={stage} sample={n} elapsed_ms={} utc_ms={} account_bytes={:?} dxgi_bytes={:?}",
+                    started.elapsed().as_millis(),
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
+                    account(),
+                    h.video_memory(),
+                );
+                if n != 10 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        };
+        sample("baseline", 0);
+        let make = |bytes| {
+            let buffer = h.uav_buffer(Pool::Bind, bytes)?;
+            // SAFETY: a plain descriptor/allocation-info query on the live
+            // committed buffer and its device, no access to buffer contents.
+            let (desc, info) = unsafe {
+                let desc = buffer.GetDesc();
+                (desc, h.device.GetResourceAllocationInfo(0, &[desc]))
+            };
+            assert_eq!(desc.Width, bytes);
+            assert!(info.SizeInBytes >= bytes && info.SizeInBytes != u64::MAX);
+            eprintln!(
+                "bind spare hardware: created width_bytes={bytes} allocation_info_bytes={} alignment_bytes={}",
+                info.SizeInBytes, info.Alignment,
+            );
+            Some(buffer)
+        };
+        // All acquisitions happen before any return, so every handle is
+        // backed by a distinct committed allocation, not one repeated hit.
+        let consts: Vec<_> = (0..16)
+            .map(|_| spares.take_const_or_create(|| make(CARD_CONSTANTS_SIZE)).expect("1 MiB fixture allocation"))
+            .collect();
+        // The ordinary indirect route first tries a placed Card heap; test only
+        // its real committed DEFAULT fallback here to keep allocations bounded.
+        // A placed resource can refund a piece while retaining its parent heap.
+        let indirects: Vec<_> = (0..4)
+            .map(|_| {
+                spares.take_indirect_or_create(INDIRECT, || Some((Arc::new(make(INDIRECT)?), INDIRECT)))
+                    .expect("8 MiB fixture allocation").0
+            })
+            .collect();
+        sample("filled", 48 * MIB);
+        let mut recent_const = Vec::new();
+        for (i, buffer) in consts.into_iter().enumerate() {
+            if i >= 12 {
+                recent_const.push(buffer.as_raw());
+            }
+            let excess = spares.const_spare.lock().unwrap().give_bounded_at(
+                buffer, CARD_CONSTANTS_SIZE, CONST_SPARE_MOST, if i < 12 { 0 } else { 4_999 },
+            );
+            assert!(excess.rejected.is_none() && excess.evicted.is_empty());
+        }
+        let mut recent_indirect = None;
+        for (i, buffer) in indirects.into_iter().enumerate() {
+            if i == 3 {
+                recent_indirect = Some(buffer.as_raw());
+            }
+            let excess = spares.indirect_spare.lock().unwrap().give_bounded_at(
+                buffer, INDIRECT, INDIRECT_SPARE_MOST, if i < 3 { 0 } else { 4_999 },
+            );
+            assert!(excess.rejected.is_none() && excess.evicted.is_empty());
+        }
+        assert_eq!(spares.const_spare.lock().unwrap().total_bytes(), 16 * MIB);
+        assert_eq!(spares.indirect_spare.lock().unwrap().total_bytes(), 32 * MIB);
+        assert_eq!(spares.trim_card(4_999, 48 * MIB), 0);
+        assert_eq!(spares.trim_card(5_000, bind_spare_need(100 * MIB, 80 * MIB, 80 * MIB)), 0);
+        assert_eq!(account()[card], base[card] + 48 * MIB);
+        let need = bind_spare_need(100 * MIB, 96 * MIB, 80 * MIB);
+        assert_eq!(spares.trim_card(5_000, need), 20 * MIB);
+        sample("aged_partial", 28 * MIB);
+        assert_eq!(spares.trim_card(5_000, 64 * MIB), 16 * MIB);
+        sample("aged_remaining", 12 * MIB);
+        assert_eq!(spares.const_spare.lock().unwrap().total_bytes(), 4 * MIB);
+        assert_eq!(spares.indirect_spare.lock().unwrap().total_bytes(), INDIRECT);
+
+        let mut hits = Vec::new();
+        for expected in recent_const.into_iter().rev() {
+            let buffer = spares.take_const_or_create(|| panic!("recent constant unexpectedly missed")).unwrap();
+            assert_eq!(buffer.as_raw(), expected);
+            hits.push(buffer);
+        }
+        let (hit_indirect, cap) = spares.take_indirect_or_create(INDIRECT, || panic!("recent indirect unexpectedly missed")).unwrap();
+        assert_eq!(Some(hit_indirect.as_raw()), recent_indirect);
+        assert_eq!(cap, INDIRECT);
+        assert_eq!(account()[card], base[card] + 12 * MIB);
+        let misses = std::cell::Cell::new(0);
+        let new_const = spares.take_const_or_create(|| {
+            misses.set(misses.get() + 1);
+            make(CARD_CONSTANTS_SIZE)
+        }).unwrap();
+        let (new_indirect, _) = spares.take_indirect_or_create(INDIRECT, || {
+            misses.set(misses.get() + 1);
+            Some((Arc::new(make(INDIRECT)?), INDIRECT))
+        }).unwrap();
+        assert_eq!(misses.get(), 2);
+        sample("recreated", 21 * MIB);
+        drop((hits, hit_indirect, new_const, new_indirect));
+        spares.drain();
+        sample("cleanup", 0);
+        eprintln!("bind spare hardware: VERIFIED 36 MiB committed constant and indirect-fallback local Tags refunded, 5 recent hits, 2 creates, final baseline restored; DXGI is observational");
+    }
+
     #[test]
     fn bind_spare_trim_requires_an_explicit_on_word() {
         use std::ffi::OsStr;
