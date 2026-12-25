@@ -82,6 +82,8 @@ pub(crate) struct Pending {
     /// `wait_for` / inline `claim()` while a worker is building the PSO, while
     /// preserving strictly-later-frame full-wait protection (#335).
     dropped_frame: AtomicU64,
+    /// Lazy state for its grace window after a missed budget (LARP_PIPELINE_GRACE_MS).
+    grace: OnceLock<Box<super::grace::Grace>>,
     /// A title thread waited for it ([`waiting_for`]): its creation counts
     /// towards the in-play split, whichever thread made it
     /// ([`super::blobs::in_play`]).
@@ -144,10 +146,17 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            grace: OnceLock::new(),
             waited: AtomicBool::new(false),
             base: None,
             new_shaders: AtomicU64::new(0),
         }
+    }
+
+    /// Its grace state, allocated on the first missed budget only when the opt-in window is enabled.
+    fn grace(&self) -> &super::grace::Grace {
+        self.grace
+            .get_or_init(|| Box::new(super::grace::Grace::new()))
     }
 
     /// Pre-populated ready [`Pending`] for CPU unit tests (no D3D12 device).
@@ -176,6 +185,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            grace: OnceLock::new(),
             waited: AtomicBool::new(false),
             base: Some(base.clone()),
             new_shaders: AtomicU64::new(0),
@@ -1316,15 +1326,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
                     wait_for(p, frame);
                 },
                 || {
-                    match run_budgeted_wait(
+                    let grace_window = super::grace::window();
+                    match run_budgeted_wait_graced(
                         p.lasting(),
                         p.base.is_some(),
                         &p.dropped_frame,
                         frame,
                         pipeline_wait_budget(),
                         quad_variant_waits(),
+                        || grace_window.and_then(|w| p.grace.get()?.ticket(crate::host::now_ms(), w)),
                         |budget| wait_budgeted(p, frame, budget),
                         || p.made.get().is_some(),
+                        |missed, ticket| {
+                            if grace_window.is_some() {
+                                p.grace().lost_for(ticket, missed, crate::host::now_ms());
+                            }
+                        },
                     ) {
                         BudgetedWait::SkipQuadVariant => {
                             // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
@@ -1338,7 +1355,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
                             // escalating into a same-frame `wait_for` / inline `claim()`.
                         }
                         BudgetedWait::Wait(_) => {
-                            // `run_budgeted_wait` already ran `wait_budgeted` and recorded
+                            // `run_budgeted_wait_graced` already ran `wait_budgeted` and recorded
                             // `dropped_frame` if `p.made` is still empty.
                         }
                         BudgetedWait::DefaultPath => {
@@ -1430,11 +1447,13 @@ fn quad_variant_waits() -> bool {
 /// Uses a monotonic CAS (`fetch_update`) from `NO_DROPPED_FRAME` to the
 /// highest missed frame so out-of-order concurrent misses cannot regress the
 /// marker to an earlier frame and re-expose a later already-dropped frame to
-/// same-frame `DefaultPath` escalation. Because [`budgeted_wait`] only returns
-/// `Wait` while `dropped_frame == NO_DROPPED_FRAME`, only threads already
-/// inside a budgeted wait before the first miss publishes can call this; once
-/// those in-flight misses settle at `F_max`, every strictly later frame
-/// (`frame > F_max`) escalates to `DefaultPath` (#335).
+/// same-frame `DefaultPath` escalation. Without a grace window, [`budgeted_wait`]
+/// only returns `Wait` while `dropped_frame == NO_DROPPED_FRAME`, so only
+/// threads already inside a budgeted wait before the first miss publishes can
+/// call this; once those in-flight misses settle at `F_max`, every strictly
+/// later frame (`frame > F_max`) escalates to `DefaultPath` (#335). With one
+/// ([`super::grace`]), each later frame's miss is recorded here until the
+/// window is used up.
 fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
     // Clamp below the sentinel so a pathological `u64::MAX` frame can never
     // re-open `BudgetedWait::Wait`.
@@ -1448,9 +1467,13 @@ fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
     });
 }
 
-/// Evaluates [`budgeted_wait`] against a pipeline's `dropped_frame` atomic,
-/// invokes `wait_fn` on `BudgetedWait::Wait`, and records the miss via
-/// [`record_budget_miss`] if `is_ready()` is still false afterward.
+#[cfg(test)]
+/// The production [`run_budgeted_wait_graced`] with the grace window off and no
+/// loss callback: evaluates [`budgeted_wait`] against a pipeline's
+/// `dropped_frame` atomic, invokes `wait_fn` on `BudgetedWait::Wait`, and
+/// records the miss via [`record_budget_miss`] if `is_ready()` is still false
+/// afterward. The tests of the disabled path go through the live helper.
+#[allow(clippy::too_many_arguments)]
 fn run_budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
@@ -1461,17 +1484,58 @@ fn run_budgeted_wait(
     wait_fn: impl FnOnce(Duration),
     is_ready: impl FnOnce() -> bool,
 ) -> BudgetedWait {
-    let action = budgeted_wait(
+    run_budgeted_wait_graced(
         lasting,
         is_quad_variant,
-        dropped_frame.load(Ordering::Acquire),
+        dropped_frame,
         frame,
         budget,
         quad_variant_waits,
-    );
+        || None,
+        wait_fn,
+        is_ready,
+        |_, _| {},
+    )
+}
+
+/// The budgeted wait as draws take it, with the grace window (`LARP_PIPELINE_GRACE_MS`,
+/// [`super::grace`]): a non-lasting pipeline that missed the budget in an
+/// earlier frame, and would now wait in full ([`BudgetedWait::DefaultPath`]),
+/// spends only the budget again while `in_grace()` says its window is not used
+/// up. Every miss is told to `lost`, which keeps the window's frame count.
+#[allow(clippy::too_many_arguments)]
+fn run_budgeted_wait_graced(
+    lasting: bool,
+    is_quad_variant: bool,
+    dropped_frame: &AtomicU64,
+    frame: u64,
+    budget: Option<Duration>,
+    quad_variant_waits: bool,
+    in_grace: impl FnOnce() -> Option<super::grace::Ticket>,
+    wait_fn: impl FnOnce(Duration),
+    is_ready: impl FnOnce() -> bool,
+    lost: impl FnOnce(u64, super::grace::Ticket),
+) -> BudgetedWait {
+    let mut ticket = super::grace::Ticket::FIRST;
+    let dropped = dropped_frame.load(Ordering::Acquire);
+    let mut action = budgeted_wait(lasting, is_quad_variant, dropped, frame, budget, quad_variant_waits);
+    // `in_grace` runs only here, after a miss in an earlier frame; a window it
+    // finds used up starts over, so this ask waits in full ([`super::grace::Grace::ticket`]).
+    if let (BudgetedWait::DefaultPath, Some(d)) = (action, budget)
+        && !lasting
+        && !is_quad_variant
+        && dropped != NO_DROPPED_FRAME
+        && frame > dropped
+        && let Some(active) = in_grace()
+    {
+        ticket = active;
+        action = BudgetedWait::Wait(d);
+    }
     if let BudgetedWait::Wait(d) = action {
         wait_fn(d);
         if !is_ready() {
+            // The window first: a later frame that sees the miss must find it open, or it waits in full.
+            lost(frame, ticket);
             record_budget_miss(dropped_frame, frame);
         }
     }
@@ -1506,11 +1570,27 @@ fn parse_wait_budget_for(raw: Option<&str>, battlemage: bool) -> Option<Duration
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget_for(
-            std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref(),
-            crate::host::is_intel_battlemage(),
-        );
-        if let Some(d) = budget {
+        let raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
+        let set = raw.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let given = parse_wait_budget_for(raw.as_deref(), crate::host::is_intel_battlemage());
+        let window = super::grace::window();
+        let budget = super::grace::budget(given, set, window.is_some());
+        match (window, budget) {
+            (Some(w), Some(d)) => tracing::info!(
+                window_ms = w.as_millis() as u64,
+                budget_ms = d.as_millis() as u64,
+                budget_implied = given.is_none(),
+                frames = super::grace::FRAMES,
+                "pipelines: a graphics draw whose pipeline is being made stays out of later frames too, until the \
+                 window is used up (LARP_PIPELINE_GRACE_MS)"
+            ),
+            (Some(_), None) => tracing::warn!(
+                "pipelines: LARP_PIPELINE_GRACE_MS does nothing while LARP_PIPELINE_WAIT_MS gives no wait budget (0, or not a \
+                 number of milliseconds)"
+            ),
+            (None, _) => {}
+        }
+        if let (Some(d), Some(_)) = (budget, given) {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
                 "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
@@ -10618,6 +10698,141 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    /// A later frame that sees a miss asks the window at once. If the miss were recorded first,
+    /// that frame could find the window not begun yet and wait in full.
+    #[test]
+    fn the_grace_window_begins_before_a_miss_is_visible() {
+        use super::super::grace::Ticket;
+        let b = Some(Duration::from_millis(1));
+        let slow = pending("vertex", "v_grace_order");
+        let mut seen = Vec::new();
+        for frame in [10, 11] {
+            run_budgeted_wait_graced(
+                false, false, &slow.dropped_frame, frame, b, false,
+                || Some(Ticket::FIRST), |_| {}, || false,
+                |_, _| seen.push(slow.dropped_frame.load(Ordering::Acquire)),
+            );
+        }
+        assert_eq!(seen, [NO_DROPPED_FRAME, 10]);
+        assert_eq!(slow.dropped_frame.load(Ordering::Acquire), 11);
+    }
+
+    #[test]
+    fn a_pipeline_in_its_grace_window_keeps_the_budget_in_later_frames() {
+        use super::super::grace::Ticket;
+        let b = Some(Duration::from_millis(1));
+        let slow = pending("vertex", "v_grace");
+        let (mut waits, mut lost) = (0usize, Vec::new());
+        // First miss, frame 10: a budgeted wait, recorded and told to the window.
+        assert_eq!(
+            run_budgeted_wait_graced(
+                false, false, &slow.dropped_frame, 10, b, false,
+                || unreachable!("not asked on a first miss"),
+                |_| waits += 1, || false, |f, _| lost.push(f),
+            ),
+            BudgetedWait::Wait(Duration::from_millis(1))
+        );
+        // Same frame: skipped as before, no wait.
+        assert_eq!(
+            run_budgeted_wait_graced(false, false, &slow.dropped_frame, 10, b, false, || Some(Ticket::FIRST), |_| waits += 1, || false, |f, _| lost.push(f)),
+            BudgetedWait::SkipInFlight
+        );
+        // A later frame within the window: the budget again, not a full wait.
+        assert_eq!(
+            run_budgeted_wait_graced(false, false, &slow.dropped_frame, 11, b, false, || Some(Ticket::FIRST), |_| waits += 1, || false, |f, _| lost.push(f)),
+            BudgetedWait::Wait(Duration::from_millis(1))
+        );
+        assert_eq!(slow.dropped_frame.load(Ordering::Acquire), 11);
+        assert_eq!((waits, lost.as_slice()), (2, &[10, 11][..]));
+        // The window used up: a later frame waits in full (#335).
+        assert_eq!(
+            run_budgeted_wait_graced(false, false, &slow.dropped_frame, 12, b, false, || None, |_| waits += 1, || false, |f, _| lost.push(f)),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(waits, 2);
+    }
+
+    #[test]
+    fn a_late_graced_wait_cannot_reopen_the_window_the_next_draw_closed() {
+        use super::super::grace::{FRAMES, Grace, Ticket};
+
+        let g = Grace::new();
+        for f in 0..u64::from(FRAMES) {
+            g.lost(f, 0);
+        }
+        let dropped = AtomicU64::new(u64::from(FRAMES) - 1);
+        let window = Duration::from_millis(3000);
+        let budget = Duration::from_millis(1);
+        // No scheduling or sleeps: completing B from inside A's wait forces the ordering.
+        let a = run_budgeted_wait_graced(false, false, &dropped, 10, Some(budget), false,
+            || g.ticket(2999, window),
+            |_| {
+                let b = run_budgeted_wait_graced(false, false, &dropped, 11, Some(budget), false,
+                    || g.ticket(3000, window), |_| panic!("B must use the full wait"),
+                    || false, |_, _| panic!("B did not take a bounded wait"));
+                assert_eq!(b, BudgetedWait::DefaultPath);
+            },
+            || false, |frame, ticket| g.lost_for(ticket, frame, 3001));
+        assert_eq!(a, BudgetedWait::Wait(budget));
+        let next = run_budgeted_wait_graced(false, false, &dropped, 12, Some(budget), false,
+            || g.ticket(3002, window), |_| panic!("A renewed the old window"),
+            || false, |_, _| panic!("the closed window cannot lose another budgeted wait"));
+        assert_eq!(next, BudgetedWait::DefaultPath);
+
+        // A genuinely new epoch still accepts its own completion and ignores
+        // a delayed first-ever miss from the old epoch in either order.
+        g.lost(20, 3100);
+        let fresh = g.ticket(3100, window).unwrap();
+        assert_ne!(fresh, Ticket::FIRST);
+        for f in 21..28 {
+            g.lost_for(Ticket::FIRST, f, 3200);
+        }
+        let active = run_budgeted_wait_graced(false, false, &dropped, 28, Some(budget), false,
+            || g.ticket(6100, window), |_| {}, || false, |f, t| {
+                assert_eq!(t, fresh);
+                g.lost_for(t, f, 6101);
+            });
+        assert_eq!(active, BudgetedWait::Wait(budget));
+        assert_eq!(g.ticket(6102, window), Some(fresh));
+    }
+
+    #[test]
+    fn the_grace_window_never_spares_lasting_pipelines_or_works_without_a_budget() {
+        use super::super::grace::Ticket;
+        let b = Some(Duration::from_millis(1));
+        let lasting = pending("vertex", "v_lasting");
+        lasting.dropped_frame.store(10, Ordering::Release);
+        assert_eq!(
+            run_budgeted_wait_graced(true, false, &lasting.dropped_frame, 11, b, false, || Some(Ticket::FIRST), |_| panic!(), || false, |_, _| panic!()),
+            BudgetedWait::DefaultPath
+        );
+        let unbudgeted = pending("vertex", "v_unbudgeted");
+        unbudgeted.dropped_frame.store(10, Ordering::Release);
+        assert_eq!(
+            run_budgeted_wait_graced(false, false, &unbudgeted.dropped_frame, 11, None, false, || Some(Ticket::FIRST), |_| panic!(), || false, |_, _| panic!()),
+            BudgetedWait::DefaultPath
+        );
+    }
+
+    #[test]
+    fn grace_state_is_lazy_and_small_until_a_miss() {
+        let p = pending("vertex", "v_grace_lazy");
+        assert!(
+            p.grace.get().is_none(),
+            "constructing every Pending must not allocate Grace"
+        );
+        assert!(
+            std::mem::size_of::<std::sync::OnceLock<Box<super::super::grace::Grace>>>()
+                < std::mem::size_of::<super::super::grace::Grace>(),
+            "the lazy slot must be smaller than the inline state"
+        );
+        p.grace().lost(10, 0);
+        assert!(
+            p.grace.get().is_some(),
+            "the first enabled miss allocates its own state"
+        );
     }
 
     #[test]
