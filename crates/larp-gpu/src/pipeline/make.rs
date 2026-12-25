@@ -4878,13 +4878,18 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 }
 
 /// The most workers a PC's memory lets compile at once.
+///
+/// 24 workers at the ~600 MB [`default_workers_for`] counts, and the ~5 GB
+/// larp had beside its 12 in the measurement there, are about 20 GB, a third
+/// of 64 GiB. A PC with 24 threads and 64 GiB had 14.8 GB in larp and 20.5 GB
+/// still free two minutes into the whole set with 24 workers.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
-    // (A PC sold with n GiB reports a little under it: 31 for 32.)
+    // A PC sold with n GiB reports a little under it: 31 for 32, 63 for 64.
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
         Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
+        Some(gb) if gb < 60 => 16,
         Some(_) => 24,
         None => 8,
     }
@@ -7486,8 +7491,10 @@ mod tests {
         assert_eq!(default_workers_for(12, Some(23)), 6);
         assert_eq!(default_workers_for(12, Some(63)), 9);
         assert_eq!(default_workers_for(12, None), 8);
-        // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63)), 16);
+        assert_eq!(default_workers_for(32, Some(47)), 16);
+        // A large PC, from 64 GiB (reported as 63), keeps what it had without the cap.
+        assert_eq!(default_workers_for(24, Some(63)), 18);
+        assert_eq!(default_workers_for(32, Some(63)), 24);
         assert_eq!(default_workers_for(32, Some(127)), 24);
         assert_eq!(default_workers_for(64, Some(255)), 24);
         // Never fewer than 2, and memory never raises the count.
@@ -9498,7 +9505,9 @@ mod tests {
         assert_eq!(hold_workers_for(12, Some(15)), 4);
         assert_eq!(hold_workers_for(12, Some(23)), 6);
         assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
+        assert_eq!(hold_workers_for(24, Some(47)), 16);
+        assert_eq!(hold_workers_for(24, Some(63)), 24);
+        assert_eq!(hold_workers_for(32, Some(63)), 24);
         assert_eq!(hold_workers_for(64, Some(255)), 24);
         assert_eq!(hold_workers_for(1, None), 2);
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
