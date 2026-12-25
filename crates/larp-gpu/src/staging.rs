@@ -47,6 +47,8 @@ const ARENA: u64 = 16 << 20;
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// How long an idle spare arena stays pooled before `trim` releases it.
 pub(crate) const IDLE_MS: u64 = 5_000;
+/// Card-local arenas are expendable sooner while a small card is at its target.
+const CARD_IDLE_MS: u64 = 500;
 
 /// Where a ring's upload memory is made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +103,58 @@ impl RingHeap {
 fn staging_host_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_STAGING_HOST"))
+}
+
+/// Limit explicitly card-mapped staging on small effective budgets to one
+/// standard arena, across all rings. Larger bursts can use ordinary UPLOAD.
+const CARD_CAP_BUDGET: u64 = 6 << 30;
+
+fn staging_card_cap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_STAGING_CARD_CAP").unwrap_or(false))
+}
+
+fn staging_card_cap(known: u64, budget: u64) -> Option<u64> {
+    [known, budget].into_iter().any(|b| b != 0 && b <= CARD_CAP_BUDGET).then_some(ARENA)
+}
+
+/// Bytes being created but not yet handed off to the lifetime account. The
+/// mutex covers admission only, never a D3D12 call. Even uncapped allocations
+/// count while in flight so a shrinking budget cannot hide a prior ask.
+static CARD_UPLOAD_PENDING: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+struct CardUploadClaim<'a> {
+    pending: &'a std::sync::Mutex<u64>,
+    bytes: u64,
+}
+
+impl<'a> CardUploadClaim<'a> {
+    fn take(
+        pending: &'a std::sync::Mutex<u64>,
+        cap: Option<u64>,
+        bytes: u64,
+        live: impl FnOnce() -> Option<u64>,
+    ) -> Option<Self> {
+        let mut in_flight = pending.lock().unwrap_or_else(|e| e.into_inner());
+        let next = in_flight.checked_add(bytes)?;
+        if let Some(cap) = cap
+            && live()?.checked_add(next)? > cap
+        {
+            return None;
+        }
+        *in_flight = next;
+        Some(Self { pending, bytes })
+    }
+}
+
+impl Drop for CardUploadClaim<'_> {
+    fn drop(&mut self) {
+        // The successful host call has attached its lifetime tag before this
+        // handoff. A failed call leaves no live bytes to count. The same lock
+        // publishes the handoff to the next admission.
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *pending -= self.bytes;
+    }
 }
 
 /// Atomic pin counter operations abstracted so `loom` can model the exact
@@ -185,6 +239,8 @@ struct Arena<B, W: PinWord = AtomicUsize> {
     copy_until: u64,
     awaiting_signal: bool,
     idle_since: Option<u64>,
+    /// Whether this allocation actually landed in card-mapped memory.
+    card_local: bool,
     pins: PinGate<W>,
 }
 
@@ -204,6 +260,7 @@ impl<B, W: PinWord> Arena<B, W> {
             copy_until: 0,
             awaiting_signal: false,
             idle_since: None,
+            card_local: false,
             pins: PinGate::new(),
         }
     }
@@ -232,9 +289,13 @@ impl<B, W: PinWord> Arena<B, W> {
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
+        self.expired_after(finished, now, IDLE_MS)
+    }
+
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
         if self.reusable(finished) {
             let since = *self.idle_since.get_or_insert(now);
-            now.saturating_sub(since) >= IDLE_MS
+            now.saturating_sub(since) >= idle_ms
         } else {
             self.idle_since = None;
             false
@@ -278,8 +339,8 @@ enum WantKind {
 enum MadeKind<B> {
     /// Dedicated own buffer, mapped pointer, and byte capacity.
     Own(B, *mut u8, u64),
-    /// New fixed-size arena buffer and mapped base pointer.
-    Arena(B, *mut u8),
+    /// New fixed-size arena buffer, mapped base pointer and actual card-local placement.
+    Arena(B, *mut u8, bool),
 }
 
 /// Win32-free core ring managing reusable upload arenas and dedicated buffers.
@@ -402,16 +463,17 @@ impl<B: Clone> RingCore<B> {
                     None,
                 ))
             }
-            MadeKind::Arena(buffer, data) => {
+            MadeKind::Arena(buffer, data, card_local) => {
                 let Some(piece) = self.arena_piece(len) else {
-                    return Err(MadeKind::Arena(buffer, data));
+                    return Err(MadeKind::Arena(buffer, data, card_local));
                 };
                 if !keep_spare
                     && let Ok(cut) = self.cut(len, finished, pinned)
                 {
-                    return Ok((cut, Some(MadeKind::Arena(buffer, data))));
+                    return Ok((cut, Some(MadeKind::Arena(buffer, data, card_local))));
                 }
-                let slot = Arena::new(buffer, data);
+                let mut slot = Arena::new(buffer, data);
+                slot.card_local = card_local;
                 let i = self
                     .arenas
                     .iter()
@@ -492,12 +554,27 @@ impl<B: Clone> RingCore<B> {
     }
 
     fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        self.trim_with_pressure(finished, now, false)
+    }
+
+    /// While a small card is full, even its last arena may be released once idle.
+    fn trim_with_pressure(&mut self, finished: u64, now: u64, card_pressure: bool) -> Vec<B> {
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) == self.current {
+            let Some(arena) = slot.as_mut() else { continue };
+            let pressed = card_pressure && arena.card_local;
+            if Some(i) == self.current && !pressed {
                 continue;
             }
-            if slot.as_mut().is_some_and(|a| a.expired(finished, now)) {
+            let expired = if pressed {
+                arena.expired_after(finished, now, CARD_IDLE_MS)
+            } else {
+                arena.expired(finished, now)
+            };
+            if expired {
+                if Some(i) == self.current {
+                    self.current = None;
+                }
                 let mut arena = slot.take().expect("slot checked Some");
                 arena.retired();
                 released.push(arena.buffer);
@@ -510,6 +587,15 @@ impl<B: Clone> RingCore<B> {
             self.arenas.pop();
         }
         released
+    }
+
+    /// The cached small-card pressure check does not wait or call the driver.
+    fn trim_staging(&mut self, finished: u64, now: u64) -> Vec<B> {
+        if staging_card_cap_on() && crate::cardmem::small_card_full() {
+            self.trim_with_pressure(finished, now, true)
+        } else {
+            self.trim(finished, now)
+        }
     }
 
     fn stats(&self) -> (u64, u64, u64) {
@@ -737,9 +823,9 @@ impl Staging {
         self.core.signalled(value);
     }
 
-    /// Releases spare arenas idle past [`IDLE_MS`] for unlocked drop.
+    /// Releases idle spare arenas for unlocked drop; a full small card may also shed its idle current card arena.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        let released = self.core.trim(finished, now);
+        let released = self.core.trim_staging(finished, now);
         if !released.is_empty() {
             tracing::debug!(
                 arenas = released.len(),
@@ -863,9 +949,9 @@ impl PinnedStaging {
         self.core.submitted(arena, number);
     }
 
-    /// Releases spare arenas unpinned and GPU-finished for at least [`IDLE_MS`].
+    /// Releases idle, unpinned and GPU-finished arenas; while a small card is full its idle current card arena may go too.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        self.core.trim(finished, now)
+        self.core.trim_staging(finished, now)
     }
 
     /// Returns `(made_arenas, reused_arenas, made_own)`.
@@ -920,7 +1006,7 @@ impl PinnedMade {
     /// `buffer` as an arena over the bytes at `data`, which must hold an
     /// arena of the ring it goes to for as long as the ring cuts from it.
     pub(crate) fn test_arena(buffer: ID3D12Resource, data: *mut u8) -> Self {
-        Self(MadeKind::Arena(buffer, data))
+        Self(MadeKind::Arena(buffer, data, false))
     }
 }
 
@@ -938,7 +1024,7 @@ pub(crate) fn make_ahead_pinned_arena(arena_bytes: u64, name: &'static str) -> O
     let host = crate::host::host_if_initialized()?;
     let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, arena_bytes)?;
     crate::host::name(&buffer, || name.into());
-    Some(PinnedMade(MadeKind::Arena(buffer, data)))
+    Some(PinnedMade(MadeKind::Arena(buffer, data, false)))
 }
 
 /// Where a card-mapped-capable upload allocation was placed.
@@ -993,7 +1079,7 @@ fn log_placement_once(placement: Placement, bytes: u64) {
         Placement::UploadOverBudget => {
             tracing::info!(
                 bytes,
-                "staging: local card memory near budget; routing upload allocation \
+                "staging: card budget or staging allowance reached; routing upload allocation \
                  to host UPLOAD memory (said once)"
             );
         }
@@ -1070,18 +1156,18 @@ fn make_upload_with<B>(
     want_own: bool,
     len: u64,
     arena_bytes: u64,
-    alloc_arena: impl FnOnce(u64) -> Option<(B, *mut u8)>,
-    alloc_own: impl FnOnce(u64) -> Option<(B, *mut u8)>,
+    alloc_arena: impl FnOnce(u64) -> Option<(B, *mut u8, bool)>,
+    alloc_own: impl FnOnce(u64) -> Option<(B, *mut u8, bool)>,
 ) -> Option<MadeKind<B>> {
     let own_bytes = len.max(1);
     if want_own {
-        let (buffer, data) = alloc_own(own_bytes)?;
+        let (buffer, data, _) = alloc_own(own_bytes)?;
         return Some(MadeKind::Own(buffer, data, own_bytes));
     }
-    if let Some((buffer, data)) = alloc_arena(arena_bytes) {
-        return Some(MadeKind::Arena(buffer, data));
+    if let Some((buffer, data, card_local)) = alloc_arena(arena_bytes) {
+        return Some(MadeKind::Arena(buffer, data, card_local));
     }
-    let (buffer, data) = alloc_own(own_bytes)?;
+    let (buffer, data, _) = alloc_own(own_bytes)?;
     Some(MadeKind::Own(buffer, data, own_bytes))
 }
 
@@ -1096,28 +1182,46 @@ fn make_d3d12_upload(
     let host = host()?;
     let on_wine = crate::host::on_wine();
     let target = heap.target(on_wine, on_wine && staging_host_on());
-    let alloc = |bytes: u64| -> Option<(ID3D12Resource, *mut u8)> {
+    let alloc = |bytes: u64| -> Option<(ID3D12Resource, *mut u8, bool)> {
         match target {
             UploadTarget::CardMapped => {
                 let slot = std::cell::RefCell::new(None);
                 let ((buffer, data), placement) = allocate_staging(
                     || {
-                        let res = crate::cardmem::reserve_committed_card(bytes)?;
-                        *slot.borrow_mut() = Some(res);
+                        let bounded = staging_card_cap_on();
+                        let cap = if heap == RingHeap::CardMappedOnWine && bounded {
+                            staging_card_cap(
+                                crate::cardmem::known_card_memory(host),
+                                crate::cardmem::figures().map_or(0, |f| f.budget),
+                            )
+                        } else {
+                            None
+                        };
+                        let claim = if bounded {
+                            let rounded = crate::admission::committed_buffer_bytes(bytes)?;
+                            Some(CardUploadClaim::take(
+                                &CARD_UPLOAD_PENDING, cap, rounded, crate::hostmem::tracked_card_upload_bytes,
+                            )?)
+                        } else {
+                            None
+                        };
+                        // The allowance is a limit more, never a way past the ordinary one.
+                        let res = crate::cardmem::reserve_staging_card(bytes)?;
+                        *slot.borrow_mut() = Some((claim, res));
                         Some(())
                     },
                     |()| {
                         slot.borrow_mut().take();
                     },
                     || {
-                        let res = slot.borrow_mut().take()?;
+                        let (_claim, res) = slot.borrow_mut().take()?;
                         host.card_mapped_buffer_with_reservation(crate::hostmem::Pool::Upload, bytes, res)
                     },
                     || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
                 )?;
                 record_placement(&PLACEMENTS, placement);
                 log_placement_once(placement, bytes);
-                Some((buffer, data))
+                Some((buffer, data, placement == Placement::CardMapped))
             }
             UploadTarget::SystemL0 => {
                 // System memory the CPU caches, instead of the card-mapped
@@ -1130,10 +1234,10 @@ fn make_d3d12_upload(
                         .upload_buffer(crate::hostmem::Pool::Upload, bytes)
                         .map(|up| (up, Placement::UploadL0Refused)),
                 };
-                got.map(|(buf, placement)| {
+                got.map(|((buffer, data), placement)| {
                     record_placement(&PLACEMENTS, placement);
                     log_placement_once(placement, bytes);
-                    buf
+                    (buffer, data, false)
                 })
             }
             UploadTarget::Upload => {
@@ -1142,6 +1246,7 @@ fn make_d3d12_upload(
                 // (`tight_upload`), and such a read of the card's memory stalls
                 // over the bus.
                 host.upload_buffer(crate::hostmem::Pool::Upload, bytes)
+                    .map(|(buffer, data)| (buffer, data, false))
             }
         }
     };
@@ -1151,7 +1256,7 @@ fn make_d3d12_upload(
     };
     let out = make_upload_with(want_own, len, arena_bytes, alloc, alloc)?;
     match &out {
-        MadeKind::Arena(buffer, _) => {
+        MadeKind::Arena(buffer, _, _) => {
             crate::host::name(buffer, || name.into());
             made(true, arena_bytes);
         }
@@ -1214,7 +1319,7 @@ mod tests {
     }
 
     fn arena(id: u64, backing: &mut [u8]) -> MadeKind<u64> {
-        MadeKind::Arena(id, backing.as_mut_ptr())
+        MadeKind::Arena(id, backing.as_mut_ptr(), false)
     }
 
     fn waiting_ring(waiting: u32) -> RingCore<u64> {
@@ -1283,6 +1388,73 @@ mod tests {
         assert!(!slot.expired(14, idle_since));
         assert!(!slot.expired(14, idle_since + IDLE_MS - 1));
         assert!(slot.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    fn staging_card_cap_uses_the_smaller_known_budget() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(staging_card_cap(4 * GIB, 8 * GIB), Some(ARENA));
+        assert_eq!(staging_card_cap(12 * GIB, 4 * GIB), Some(ARENA));
+        assert_eq!(staging_card_cap(6 * GIB, 0), Some(ARENA));
+        assert_eq!(staging_card_cap(0, 6 * GIB), Some(ARENA));
+        assert_eq!(staging_card_cap(0, 0), None);
+        assert_eq!(staging_card_cap(8 * GIB, 6 * GIB + 1), None);
+    }
+
+    #[test]
+    fn staging_card_claim_covers_pending_and_live_buffers_across_rings() {
+        let pending = std::sync::Mutex::new(0);
+        let live = std::cell::Cell::new(0);
+        let claim = || CardUploadClaim::take(&pending, Some(ARENA), ARENA, || Some(live.get()));
+        let first = claim().expect("one arena fits");
+        assert!(claim().is_none(), "another ring cannot allocate before the first host call returns");
+        live.set(ARENA); // host attaches its lifetime tag before the claim ends
+        drop(first);
+        assert!(claim().is_none(), "retired but live host objects still occupy the cap");
+        live.set(0); // last COM reference released
+        drop(claim().expect("freed arena makes room again"));
+        assert_eq!(*pending.lock().unwrap(), 0);
+        assert!(claim().is_some(), "failed allocation also releases its claim");
+    }
+
+    #[test]
+    fn staging_card_claim_rejects_large_unknown_and_unaligned_overflow() {
+        let pending = std::sync::Mutex::new(0);
+        let rounded = crate::admission::committed_buffer_bytes(ARENA + 1).unwrap();
+        assert_eq!(rounded, ARENA + (64 << 10));
+        assert!(CardUploadClaim::take(&pending, Some(ARENA), rounded, || Some(0)).is_none());
+        assert!(CardUploadClaim::take(&pending, Some(ARENA), 1, || None).is_none());
+        assert!(CardUploadClaim::take(&pending, Some(ARENA), 1, || Some(u64::MAX)).is_none());
+        let old = CardUploadClaim::take(&pending, None, rounded, || panic!("uncapped path does not need the live count"))
+            .expect("opt-out or larger cards keep the old allocation route");
+        assert!(CardUploadClaim::take(&pending, Some(ARENA), 1, || Some(0)).is_none(), "a new smaller budget sees outstanding asks");
+        drop(old);
+        assert!(CardUploadClaim::take(&pending, Some(ARENA), ARENA, || Some(0)).is_some());
+    }
+
+    #[test]
+    fn staging_card_cap_spills_burst_without_removing_uploads() {
+        let pending = std::sync::Mutex::new(0);
+        let live = std::cell::Cell::new(0u64);
+        let slot = std::cell::RefCell::new(None);
+        for _ in 0..8 {
+            let got = allocate_staging(
+                || {
+                    *slot.borrow_mut() = Some(CardUploadClaim::take(&pending, Some(ARENA), ARENA, || Some(live.get()))?);
+                    Some(())
+                },
+                |_| { slot.borrow_mut().take(); },
+                || {
+                    let _claim = slot.borrow_mut().take()?;
+                    live.set(live.get() + ARENA);
+                    Some("card")
+                },
+                || Some("upload"),
+            );
+            assert!(got.is_some(), "all eight required uploads must still get backing");
+        }
+        assert_eq!(live.get(), ARENA, "only one 16 MiB arena is admitted");
+        assert_eq!(*pending.lock().unwrap(), 0);
     }
 
     #[test]
@@ -1632,7 +1804,7 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(c1.buffer, 1);
-        assert!(matches!(spare, Some(MadeKind::Arena(2, _))));
+        assert!(matches!(spare, Some(MadeKind::Arena(2, _, false))));
         assert_eq!(r.stats(), (1, 0, 0));
     }
 
@@ -1693,7 +1865,7 @@ mod tests {
             },
             |bytes| {
                 own_asked = Some(bytes);
-                Some((77u64, own.as_mut_ptr()))
+                Some((77u64, own.as_mut_ptr(), false))
             },
         );
         assert_eq!(arena_asked, Some(TEST_ARENA));
@@ -1794,7 +1966,7 @@ mod tests {
                 |bytes| {
                     own_asked = Some(bytes);
                     own_buf = vec![0u8; bytes as usize];
-                    Some((id, own_buf.as_mut_ptr()))
+                    Some((id, own_buf.as_mut_ptr(), false))
                 },
             )
             .expect("falls back to Own when arena allocation fails");
@@ -1812,6 +1984,71 @@ mod tests {
                 assert!(own_buf[start..start + row_bytes].iter().all(|&b| b == 0x3C));
             }
         }
+    }
+
+    #[test]
+    fn card_pressure_sheds_only_idle_card_local_arenas_including_current() {
+        let mut r = RingCore::<u64>::new(16 << 20, TEST_OWN, 16);
+        let local = |id| {
+            let mut a = Arena::new(id, std::ptr::null_mut());
+            a.card_local = true;
+            a.idle_since = Some(0);
+            a
+        };
+        let mut waiting = local(3);
+        waiting.waiting = 1;
+        let mut pending = local(4);
+        pending.sent_in = 11;
+        let mut copy = local(5);
+        copy.awaiting_signal = true;
+        let pinned = local(6);
+        let pin = pinned.pins.issue();
+        let host = Arena::new(7, std::ptr::null_mut());
+        r.arenas = vec![Some(local(1)), Some(local(2)), Some(waiting), Some(pending), Some(copy), Some(pinned), Some(host)];
+        r.current = Some(0);
+
+        assert!(r.trim(10, CARD_IDLE_MS - 1).is_empty());
+        assert!(r.trim_with_pressure(10, CARD_IDLE_MS - 1, true).is_empty());
+        let released = r.trim_with_pressure(10, CARD_IDLE_MS, true);
+        assert_eq!(released, [1, 2]);
+        assert_eq!(released.len() as u64 * r.arena_bytes, 32 << 20);
+        assert_eq!(r.current, None);
+        for (i, id) in (2..7).zip(3..8) {
+            assert_eq!(r.arenas[i].as_ref().unwrap().buffer, id);
+        }
+        // The next cut must not use a released arena index. A reusable host
+        // spare is selected, preserving the still-busy card arena indices.
+        let mut backing = vec![0; r.arena_bytes as usize];
+        r.arenas[6].as_mut().unwrap().data = backing.as_mut_ptr();
+        let cut = r.cut(TEST_OWN, || 10, true).ok().unwrap();
+        assert_eq!(cut.arena, Some(6));
+        assert_eq!(cut.buffer, 7);
+        drop((pin, cut));
+    }
+
+    #[test]
+    fn actual_arena_placement_survives_install_and_pressure_retirement() {
+        let mut backing = vec![0; TEST_ARENA as usize];
+        let made = make_upload_with(false, TEST_OWN, TEST_ARENA,
+            |_| Some((1, backing.as_mut_ptr(), true)), |_| None).unwrap();
+        let mut r = make_ring(16);
+        let cut = r.cut_with(TEST_OWN, made, || 0, false, true).ok().unwrap().0;
+        r.submitted(cut.arena, 10);
+        let index = cut.arena.unwrap();
+        assert!(r.arenas[index].as_ref().unwrap().card_local);
+        assert!(r.trim_with_pressure(10, CARD_IDLE_MS * 10, true).is_empty(), "a CPU pin holds it");
+        drop(cut);
+        let at = CARD_IDLE_MS * 10;
+        assert!(r.trim_with_pressure(10, at, true).is_empty());
+        assert_eq!(r.trim_with_pressure(10, at + CARD_IDLE_MS, true), [1]);
+        assert_eq!(r.current, None);
+
+        let made = make_upload_with(false, TEST_OWN, TEST_ARENA,
+            |_| Some((2, backing.as_mut_ptr(), false)), |_| None).unwrap();
+        let cut = r.cut_with(TEST_OWN, made, || 10, false, true).ok().unwrap().0;
+        r.submitted(cut.arena, 11);
+        drop(cut);
+        assert!(r.trim_with_pressure(11, at + 2 * IDLE_MS, true).is_empty(), "a host spill remains current");
     }
 
     #[test]

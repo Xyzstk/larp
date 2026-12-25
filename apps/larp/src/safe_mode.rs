@@ -1020,6 +1020,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "experimental frame-generation picture reuse off",
         },
         Override {
+            var: "LARP_STAGING_CARD_CAP",
+            value: "0".to_owned(),
+            why: "restore uncapped staging and normal idle retirement while recovering",
+        },
+        Override {
             var: "LARP_DISPLAY_MODE",
             value: "windowed".to_owned(),
             why: "windowed, so a swap-chain or fullscreen mode is not the cause",
@@ -1260,6 +1265,19 @@ mod tests {
     }
 
     #[test]
+    fn safe_mode_forces_staging_card_policy_off() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_STAGING_CARD_CAP"), None);
+        for strict in [false, true] {
+            let safe = plan(true, strict, &cache(), Given::default());
+            assert_eq!(value(&safe, "LARP_STAGING_CARD_CAP"), Some("0"));
+        }
+        let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
+        assert_eq!(value(&marker, "LARP_PIPELINE_CACHE_DIR"), None);
+        assert_eq!(value(&marker, "LARP_STAGING_CARD_CAP"), Some("0"));
+    }
+
+    #[test]
     fn safe_turns_off_the_optional_pieces() {
         let plan = safe_plan();
         assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
@@ -1401,6 +1419,7 @@ mod tests {
             "LARP_FRAME_GENERATION=off",
             "LARP_FG_PICTURE_REUSE=0",
             "LARP_DISPLAY_MODE=windowed",
+            "LARP_STAGING_CARD_CAP=0",
             "safe-pipelines",
             "2000 MB",
             "4096 MB",

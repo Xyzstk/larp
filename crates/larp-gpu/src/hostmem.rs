@@ -177,6 +177,16 @@ static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
+/// A refused tag leaves an unknown amount of explicitly card-mapped upload memory.
+static UNTRACKED_CARD_UPLOAD: AtomicBool = AtomicBool::new(false);
+
+/// Committed upload bytes in explicit card heaps, including retired buffers until
+/// their host objects die. None if a refused tag makes that count incomplete.
+pub(crate) fn tracked_card_upload_bytes() -> Option<u64> {
+    (!UNTRACKED_CARD_UPLOAD.load(Ordering::Relaxed))
+        .then(|| BYTES[Pool::Upload as usize][Place::Card as usize].load(Ordering::Relaxed))
+}
+
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
@@ -251,6 +261,9 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
         // `unknown` goes here and takes the bytes out again.
+        if pool == Pool::Upload && place == Place::Card {
+            UNTRACKED_CARD_UPLOAD.store(true, Ordering::Relaxed);
+        }
         if UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::warn!(error = %e, pool = pool.name(), bytes, "memory account: a host object takes no private data and is not counted (said once; counted)");
         }

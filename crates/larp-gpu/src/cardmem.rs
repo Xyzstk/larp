@@ -1168,6 +1168,25 @@ fn reserve_committed_card_with<'a, W: PlacedWord>(
     None
 }
 
+/// [`reserve_committed_card`] for a card-mapped staging arena, whatever limit
+/// staging has of its own (`LARP_STAGING_CARD_CAP`): that limit comes on top of
+/// this one. An arena can lie in ordinary upload memory instead, so it does not
+/// take the room between the placement line and the target, which required
+/// memory needs, and one released at the target is not made anew right below it.
+pub(crate) fn reserve_staging_card(size: u64) -> Option<crate::admission::Reservation<'static>> {
+    let bytes = crate::admission::committed_buffer_bytes(size)?;
+    reserve_staging_card_with(crate::admission::tracker(), &PLACED_SINCE, figures_with_looks, bytes)
+}
+
+fn reserve_staging_card_with<'a, W: PlacedWord>(
+    tracker: &'a crate::admission::Tracker,
+    placed: &W,
+    snapshot: impl FnMut() -> (Option<Snapshot>, u64, u64),
+    bytes: u64,
+) -> Option<crate::admission::Reservation<'a>> {
+    reserve_committed_card_with(tracker, placed, snapshot, bytes)
+}
+
 /// [`reserve_committed_card`] for what an optional feature can do without: only
 /// under the target ([`headroom`]), never by moving other memory out. `None`:
 /// no room, with everything reserved or made since the last look counted.
@@ -3792,6 +3811,37 @@ mod tests {
         assert!(reserve(8 * MB).is_some());
         // Without figures nothing says that the card is full.
         assert!(reserve_card_under_target_with(&tracker, &placed, || (None, look, generation), 24 * MB).is_some());
+    }
+
+    /// On a 4 GiB card the placement line is 80 % of the budget and the target
+    /// 96 %: a staging arena stops at the first, and at 75 % while the shared
+    /// memory is tight, where an arena in it would add to the spill.
+    #[test]
+    fn a_staging_arena_stays_under_the_placement_line_and_not_only_the_target() {
+        let tracker = crate::admission::Tracker::new();
+        let placed = AtomicU64::new(0);
+        let generation = tracker.begin_sample().finish(true);
+        let look = reset_placed_word(&placed);
+        let arena = 16 * MB;
+        let fits = |s: Snapshot| {
+            reserve_staging_card_with(&tracker, &placed, || (Some(s), look, generation), arena).is_some()
+        };
+        let line = 4 * GB / 10 * 8;
+        assert!(fits(local_sample(4 * GB, 2 * GB)));
+        assert!(fits(local_sample(4 * GB, line - arena)));
+        for used in [line - arena + 1, 4 * GB / 100 * 85, target(4 * GB) - arena] {
+            assert!(!fits(local_sample(4 * GB, used)), "{} MB in use", used / MB);
+            // (the target alone would have let it in)
+            let s = local_sample(4 * GB, used);
+            assert!(
+                reserve_card_under_target_with(&tracker, &placed, || (Some(s), look, generation), arena).is_some()
+            );
+        }
+        // The shared segment within its last twentieth.
+        let tight = |used| Snapshot::from_video_memory([4 * GB, used, 1000 * MB, 960 * MB], 0, Some(false));
+        assert!(!fits(tight(4 * GB / 100 * 76)));
+        assert!(fits(tight(2 * GB)));
+        assert_eq!(tracker.pending_pair().0, 0, "a reservation let go keeps nothing");
     }
 
     #[test]

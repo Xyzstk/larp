@@ -412,9 +412,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // texture is made with the same description either way, so no
     // pipeline's description or translation follows from it.
     "LARP_COMMITTED_RT_PLACED_TEST",
-    // Opt-in L0 system-RAM staging under Wine (`staging.rs`): changes upload
-    // buffer placement only, never a pipeline's description or shader code.
+    // L0 system-RAM and card staging cap under Wine (`staging.rs`): change
+    // upload buffer placement only, never a pipeline's description or shader code.
     "LARP_STAGING_HOST",
+    "LARP_STAGING_CARD_CAP",
     // The CPU convolution reverb's bypass (`larp_hle` `dsp`), the title's
     // recording-thread count (`apps/larp` `subrender`), and the opt-in
     // subrender EMA scheduler (`LARP_REA_SCHED`): none reaches a pipeline's
@@ -2187,10 +2188,10 @@ mod tests {
         assert_ne!(with(Some(("LARP_LOW_CPU_GUARD_2", "1"))), base);
     }
 
-    /// Enabling or disabling `LARP_STAGING_HOST` keeps the warm manifest:
-    /// upload buffer placement names no pipeline blob.
+    /// Enabling or disabling the upload placement switches keeps the warm
+    /// manifest: upload buffer placement names no pipeline blob.
     #[test]
-    fn staging_host_switch_keeps_the_warm_manifest() {
+    fn staging_switches_keep_the_warm_manifest() {
         let with = |extra: Option<(&str, &str)>| {
             let mut p = parts();
             let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
@@ -2198,14 +2199,13 @@ mod tests {
             p.identity()
         };
         let base = with(None);
-        for value in ["1", "0"] {
-            assert_eq!(
-                with(Some(("LARP_STAGING_HOST", value))),
-                base,
-                "LARP_STAGING_HOST={value} changed the identity"
-            );
+        for key in ["LARP_STAGING_HOST", "LARP_STAGING_CARD_CAP"] {
+            for value in ["1", "0"] {
+                assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+            }
         }
         assert_ne!(with(Some(("LARP_STAGING_HOST_2", "1"))), base);
+        assert_ne!(with(Some(("LARP_STAGING_CARD_CAP_2", "1"))), base);
     }
 
     #[test]
