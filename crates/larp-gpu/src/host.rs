@@ -29466,20 +29466,51 @@ fn say_flights_reported(flights: &[&Flight], what: &str, noted: usize, error: bo
     }
 }
 
-/// Diagnostics: the flights the card has not finished, as the line holds
-/// them now, each with its lists' pipelines and host queue, and the first
-/// one's noted commands (each host queue runs its flights in order, so the
-/// card stands in that one or in the first of the other queue's). Said
-/// when a wait for the card does not end ([`wait_card`]).
-#[cfg(feature = "diagnostics")]
+/// The first of `items` with each `key`, in their order.
+fn first_of_each<T, K: PartialEq>(items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+    let mut first: Vec<T> = Vec::new();
+    for item in items {
+        if first.iter().all(|f| key(f) != key(&item)) {
+            first.push(item);
+        }
+    }
+    first
+}
+
+/// What the card has not finished, as the line holds it now: each host queue
+/// runs its flights in order, so the card stands in the oldest of one of them.
+/// Those are said, with their lists' pipelines, when a wait for the card does
+/// not end ([`wait_card`]): a card that comes back after all leaves no other
+/// trace of what held it. A diagnostics build says every flight, and the first
+/// one's noted commands.
 fn unfinished_flights() {
-    let line = line();
+    // (Not `line()`: the wait can be one of the thread that holds it.)
+    let line = match LINE.try_lock() {
+        Ok(line) => line,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            tracing::warn!("unfinished: the line of flights is held, nothing to say of them");
+            return;
+        }
+    };
     let flights = flights_of(&line);
     if flights.is_empty() {
         tracing::warn!("unfinished: no flight in the line");
         return;
     }
+    let flights = if cfg!(feature = "diagnostics") { flights } else { first_of_each(flights, |f| f.queue) };
     say_flights(&flights, "unfinished", 1, false);
+}
+
+#[cfg(test)]
+#[test]
+fn the_oldest_flight_of_each_queue_is_said_and_a_held_line_is_not_waited_for() {
+    let line_up = vec![("graphics", 7), ("compute", 8), ("graphics", 9), ("compute", 10)];
+    assert_eq!(first_of_each(line_up, |f| f.0), [("graphics", 7), ("compute", 8)]);
+    assert!(first_of_each(Vec::<u8>::new(), |&f| f).is_empty());
+
+    let _held = line();
+    unfinished_flights();
 }
 
 /// Diagnostics: the rest of a wait for the card that already took long, in
@@ -29659,14 +29690,12 @@ fn wait_long(event: HANDLE, what: &str, started: std::time::Instant) {
                 fail(format_args!("host GPU device removed while {what} waited for the card"));
             }
             CardWaitOutcome::WaitFailed(code) => {
-                #[cfg(feature = "diagnostics")]
                 unfinished_flights();
                 fail(format_args!(
                     "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
                 ));
             }
             CardWaitOutcome::LongWait => {
-                #[cfg(feature = "diagnostics")]
                 unfinished_flights();
                 tracing::warn!(what, "card wait: still not ended after another 60 s");
             }
@@ -29705,7 +29734,6 @@ fn wait_card_with_retirement(event: HANDLE, what: &'static str, retirement: Opti
                     if let Some(wait) = retirement {
                         tracing::warn!("submission retirement: waiting for fence; {wait}");
                     }
-                    #[cfg(feature = "diagnostics")]
                     unfinished_flights();
                 }
                 res
@@ -29729,7 +29757,6 @@ fn wait_card_with_retirement(event: HANDLE, what: &'static str, retirement: Opti
                 );
             }
             CardWaitOutcome::WaitFailed(code) => {
-                #[cfg(feature = "diagnostics")]
                 unfinished_flights();
                 fail_with_retirement(
                     format_args!("WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"),
@@ -29737,7 +29764,6 @@ fn wait_card_with_retirement(event: HANDLE, what: &'static str, retirement: Opti
                 );
             }
             CardWaitOutcome::LongWait => {
-                #[cfg(feature = "diagnostics")]
                 unfinished_flights();
                 tracing::warn!(what, secs = started.elapsed().as_secs(), "card wait: still not ended; the device is still present, waiting on");
             }
