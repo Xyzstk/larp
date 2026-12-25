@@ -4311,9 +4311,13 @@ pub fn device_removed() -> bool {
 /// for the line if another thread holds it.
 pub fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SAID.swap(true, Ordering::Relaxed) {
+    // Claim admission and the one-time report together, under the same lock.
+    let Some(_report) = FLIGHT_REPORTS.begin_once(&SAID) else {
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::error!("device removal: its context is left out, the run is already ending");
+        }
         return;
-    }
+    };
     tracing::error!("device removal: {}", removal_context());
     // SAFETY: a query without arguments of the device the static host holds
     // for the run; it only reads the device's state.
@@ -4338,7 +4342,7 @@ pub fn log_removal_context() {
     };
     let flights = flights_of(&line);
     if !flights.is_empty() {
-        say_flights(&flights, "in the line at the removal", 0, true);
+        say_flights_reported(&flights, "in the line at the removal", 0, true);
     }
 }
 
@@ -5789,9 +5793,239 @@ fn fail_with_retirement(what: std::fmt::Arguments, retirement: Option<Retirement
         tracing::error!("device removal: the process ends in 6 s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})");
         std::thread::sleep(std::time::Duration::from_secs(6));
     }
+    end_run(&text)
+}
+
+/// Ends the run ([`ON_FAILURE`]), after the flight reports other threads are
+/// still writing: several threads find a removed device at once, and ending
+/// the process cuts the others' reports off. A report without its last lists
+/// reads as if the lists it did name were the only ones on the card.
+fn end_run(text: &str) -> ! {
+    if !FLIGHT_REPORTS.close_and_wait(FLIGHT_REPORT_WAIT) {
+        tracing::error!("device removal: a report of the flights was not finished; the lists above are not all of them");
+    }
     match ON_FAILURE.get() {
-        Some(report) => report(&text),
+        Some(report) => report(text),
         None => std::process::abort(),
+    }
+}
+
+/// How long [`end_run`] waits for the reports. A report is a line per list,
+/// some of them long; the bound is for a reporter that waits for a lock the
+/// failing thread holds.
+const FLIGHT_REPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The reports of flights being written now ([`say_flights`],
+/// [`log_removal_context`]). Closing admission and draining active reports use
+/// the same mutex, so a report cannot start after the drain observes zero.
+struct FlightReportState {
+    writing: usize,
+    closing: bool,
+}
+
+struct FlightReports {
+    state: Mutex<FlightReportState>,
+    changed: std::sync::Condvar,
+}
+
+impl FlightReports {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(FlightReportState { writing: 0, closing: false }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn begin(&self) -> Option<FlightReport<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closing {
+            return None;
+        }
+        state.writing += 1;
+        Some(FlightReport(self))
+    }
+
+    /// Admits and claims a one-time report under the same lock as shutdown.
+    fn begin_once(
+        &self,
+        claimed: &std::sync::atomic::AtomicBool,
+    ) -> Option<FlightReport<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closing || claimed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        state.writing += 1;
+        Some(FlightReport(self))
+    }
+
+    /// Closes report admission before waiting, so zero remains stable after it
+    /// is observed. A timeout leaves admission closed as the process exits.
+    fn close_and_wait(&self, limit: std::time::Duration) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closing = true;
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, limit, |state| state.writing != 0)
+            .unwrap_or_else(|e| e.into_inner());
+        state.writing == 0
+    }
+
+    #[cfg(test)]
+    fn is_writing(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).writing != 0
+    }
+
+    #[cfg(test)]
+    fn is_closing(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closing
+    }
+}
+
+static FLIGHT_REPORTS: FlightReports = FlightReports::new();
+
+/// One admitted report, from [`FlightReports::begin`] to its drop. A thread
+/// must not hold one when it calls [`fail`]: it would wait for itself.
+struct FlightReport<'a>(&'a FlightReports);
+
+impl Drop for FlightReport<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(state.writing != 0);
+        state.writing -= 1;
+        if state.writing == 0 {
+            self.0.changed.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod flight_report_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Whether the report held up at the recording could go on.
+    static LET_GO: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn closing_flight_reports_rejects_late_admission_race() {
+        let reports = std::sync::Arc::new(FlightReports::new());
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let finish = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker_reports = reports.clone();
+        let worker_start = start.clone();
+        let worker_finish = finish.clone();
+
+        let worker = std::thread::spawn(move || {
+            worker_start.wait();
+            let report = worker_reports.begin();
+            let admitted = report.is_some();
+            worker_finish.wait();
+            drop(report);
+            admitted
+        });
+
+        start.wait();
+        let drained = reports.close_and_wait(Duration::ZERO);
+        finish.wait();
+        let admitted = worker.join().unwrap();
+
+        assert!(!drained || !admitted, "a report cannot start after the drain observes zero");
+        assert!(reports.close_and_wait(Duration::ZERO));
+        assert!(reports.begin().is_none(), "the closing gate must remain closed");
+    }
+
+    /// A flight lent to the thread that reports it.
+    struct Lent<'a>(&'a Flight);
+
+    // SAFETY: the flight holds a mock list alone; the reporter only locks its
+    // recording and reads, and the lender does no more meanwhile.
+    unsafe impl Send for Lent<'_> {}
+
+    impl Lent<'_> {
+        fn say(self) {
+            say_flights(&[self.0], "test", 0, true);
+        }
+    }
+
+    #[test]
+    fn begin_once_claims_only_when_admitted() {
+        let reports = FlightReports::new();
+        let claimed = std::sync::atomic::AtomicBool::new(false);
+        let report = reports.begin_once(&claimed).expect("first report is admitted");
+        assert!(claimed.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(reports.begin_once(&claimed).is_none());
+        drop(report);
+        assert!(reports.close_and_wait(std::time::Duration::ZERO));
+
+        let late_claimed = std::sync::atomic::AtomicBool::new(false);
+        assert!(reports.begin_once(&late_claimed).is_none());
+        assert!(!late_claimed.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Another thread is in the middle of its report, held at a list's
+    /// recording, when this one ends the run: the report comes out whole
+    /// first. In a process of its own, as it ends it.
+    #[test]
+    fn the_run_ends_after_a_flight_report_in_progress() {
+        const NAME: &str = "TEST_ENDS_AFTER_FLIGHT_REPORT";
+        if std::env::var_os(NAME).is_none() {
+            let path = module_path!().split_once("::").unwrap().1;
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args(["--exact", &format!("{path}::the_run_ends_after_a_flight_report_in_progress"), "--nocapture"])
+                .env(NAME, "1")
+                .output()
+                .expect("the test binary started again");
+            assert_eq!(out.status.code(), Some(42), "{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        on_failure(|_| std::process::exit(if LET_GO.load(Ordering::SeqCst) { 42 } else { 43 }));
+        let (list, _) = pix_test_support::mock_host_list();
+        let flight = Flight {
+            readback: None,
+            number: 1,
+            queue: crate::queues::GRAPHICS,
+            fence: 1,
+            sends_fence: 0,
+            copies: 0,
+            feed_summary: None,
+            lists: vec![crate::list::Detached::for_test(list)],
+            order: vec![0],
+            card: None,
+            back: Vec::new(),
+            closed: Vec::new(),
+            backs: Vec::new(),
+            touch: None,
+            layers: Vec::new(),
+            sent_at: Default::default(),
+        };
+        std::thread::scope(|scope| {
+            let held = flight.lists[0].host().recording();
+            let lent = Lent(&flight);
+            scope.spawn(move || {
+                lent.say();
+                // The run ends while this thread is still here.
+                std::thread::sleep(Duration::from_secs(60));
+            });
+            let started = std::time::Instant::now();
+            while !FLIGHT_REPORTS.is_writing() {
+                if started.elapsed() > Duration::from_secs(10) {
+                    std::process::exit(44); // the report never said it began
+                }
+                std::thread::yield_now();
+            }
+            scope.spawn(|| -> () { end_run("test") });
+            let started = std::time::Instant::now();
+            while !FLIGHT_REPORTS.is_closing() {
+                if started.elapsed() > Duration::from_secs(10) {
+                    std::process::exit(45); // shutdown never closed report admission
+                }
+                std::thread::yield_now();
+            }
+            LET_GO.store(true, Ordering::SeqCst);
+            drop(held);
+        });
     }
 }
 
@@ -28780,11 +29014,21 @@ fn flights_of(line: &Line) -> Vec<&Flight> {
 /// (`LARP_D3D12_DRED`). `what` heads every line; `error` says them as
 /// errors, else as warnings.
 fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
+    let Some(_report) = FLIGHT_REPORTS.begin() else {
+        tracing::warn!("{what}: a report of {} flights is left out, the run is already ending", flights.len());
+        return;
+    };
+    say_flights_reported(flights, what, noted, error);
+}
+
+/// Writes flight details for a caller that already holds a report admission.
+fn say_flights_reported(flights: &[&Flight], what: &str, noted: usize, error: bool) {
     macro_rules! say {
         ($($t:tt)*) => {
             if error { tracing::error!($($t)*) } else { tracing::warn!($($t)*) }
         };
     }
+
     let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
     say!("{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}", flights.len());
     for (i, f) in flights.iter().enumerate() {

@@ -236,9 +236,9 @@ pub fn loop_report() -> bool {
 
 /// Whether the translator switches made for AMD's Windows driver alone are on by default
 /// on native Windows: `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES` (every vendor),
-/// `LARP_HEAP_FIRST_LANE` and `LARP_NO_LIVE_QUADS` (AMD cards). Off: they change the
-/// translation for every card they reach, and AMD's Windows defaults belong
-/// with that driver's own measurements. Each switch still turns on when asked for (`1`,
+/// `LARP_HEAP_FIRST_LANE`, `LARP_NO_LIVE_QUADS` and `LARP_COMMITTED_GUARD` (AMD
+/// cards). Off: they change the translation for every card they reach, and AMD's
+/// Windows defaults belong with that driver's own measurements. Each switch still turns on when asked for (`1`,
 /// `all`). Under Wine they are off by default either way. `larp-gpu`'s compiler guard
 /// (`LARP_COMPILER_GUARD`) and its AMD worker cap follow it too, and so do these
 /// switches' rows in `docs/environment-variables.md`.
@@ -272,6 +272,13 @@ fn windows_switch_for(name: &str, value: Option<&std::ffi::OsStr>, on_wine: bool
 /// translation: the shader cache keys on it
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
 pub fn loop_exit() -> bool {
+    // Not while a program is lowered as lane pairs: the flag of a stopped lane is a write that
+    // the pairing refuses (two console lanes would share it). A host of 64-lane waves then took
+    // the split form, whose two host waves can wait for each other for good at a group barrier
+    // ([`paired_or_refused`]).
+    if lower::in_lane_pairs() {
+        return false;
+    }
     #[cfg(test)]
     if let Some(on) = LOOP_EXIT_FOR_TEST.get() {
         return on;

@@ -6885,10 +6885,11 @@ pub fn host_is_intel() -> bool {
     HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The forms of a translation that are for an Intel card under Windows only (Intel's driver
+/// The forms of a translation that are for an Intel card under Windows (Intel's driver
 /// and its compiler `igc-default64.dll`; #2246), one bit each. Every other host (NVIDIA, AMD,
 /// and Intel under Wine, where the programs go to vkd3d-proton and ANV) has none, and its
-/// translations are what they were without them.
+/// translations are what they were without them; but this one is AMD's too, where
+/// [`super::WINDOWS_AMD_DEFAULTS`] says so ([`forms_for`]).
 pub const INTEL_COMMITTED_GUARD: u8 = 1;
 /// See [`table_atomics`].
 pub const INTEL_TABLE_ATOMICS: u8 = 2;
@@ -6912,6 +6913,22 @@ fn intel_form_asked(name: &str) -> Option<bool> {
 /// An Intel form as it comes out: as `asked`, else on an Intel card not under Wine.
 fn intel_form_for(asked: Option<bool>, intel: bool, wine: bool) -> bool {
     asked.unwrap_or(intel && !wine)
+}
+
+/// [`intel_forms`] of a host: `asked` for the committed guard, the table atomics, the LDS
+/// wave fence, the light forms and the free lane width (the last two no card's by default),
+/// in that order; whether its card is Intel's; whether it is an AMD card in a build with
+/// AMD's Windows defaults
+/// ([`super::WINDOWS_AMD_DEFAULTS`]), which takes the committed guard and none of the others:
+/// AMD's Windows driver hangs the device at an unguarded read of the committed instance after
+/// a miss (#6320).
+fn forms_for(asked: [Option<bool>; 5], intel: bool, amd_defaults: bool, wine: bool) -> u8 {
+    let hosts = [intel || amd_defaults, intel, intel, false, false];
+    let bits = [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_LDS_ANY_WIDTH];
+    bits.into_iter()
+        .zip(asked.into_iter().zip(hosts))
+        .filter(|&(_, (asked, host))| intel_form_for(asked, host, wine))
+        .fold(0, |forms, (bit, _)| forms | bit)
 }
 
 /// `LARP_LDS_WAVE_FENCE` ([`INTEL_LDS_WAVE_FENCE`]): a shared-memory fence (`dx.op.barrier`
@@ -6939,8 +6956,10 @@ thread_local! {
 }
 
 /// The Intel forms that are on (`INTEL_*` bits): 0 on any host that is not an Intel card
-/// under Windows unless a form's variable asks for it. Part of the translation cache's key
-/// where it is not 0 (`larp-gpu` `shader_cache`), so the keys of other hosts do not hold it.
+/// under Windows unless a form's variable asks for it, or it is an AMD card under Windows
+/// in a build with [`super::WINDOWS_AMD_DEFAULTS`] (the committed guard alone). Part of the
+/// translation cache's key where it is not 0 (`larp-gpu` `shader_cache`), so the keys of
+/// other hosts do not hold it.
 /// The variables are read once; the host is asked at each call (it is told when the device
 /// is made, before any translation).
 pub fn intel_forms() -> u8 {
@@ -6959,24 +6978,17 @@ pub fn intel_forms() -> u8 {
             Some(intel_form_asked("LARP_LDS_ANY_WIDTH") == Some(true)),
         ]
     });
-    let (intel, wine) = (host_is_intel(), super::on_wine());
-    let mut forms = 0;
-    let bits = [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_LDS_ANY_WIDTH];
-    for (bit, asked) in bits.into_iter().zip(asked) {
-        if intel_form_for(*asked, intel, wine) {
-            forms |= bit;
-        }
-    }
-    forms
+    forms_for(*asked, host_is_intel(), super::WINDOWS_AMD_DEFAULTS && host_is_amd(), super::on_wine())
 }
 
 /// `LARP_COMMITTED_GUARD` ([`INTEL_COMMITTED_GUARD`]): an inline ray query's `Committed*`
 /// getters are read in a block that only a committed triangle hit enters (`rayquery.rs`),
-/// not in every lane with the result selected after. Both are defined D3D12 (a getter of
-/// a query that committed nothing returns a value nobody uses), but Intel's Xe2 driver
+/// not in every lane with the result selected after. The second is not valid DXR: of a query
+/// that committed nothing only `CommittedStatus` and `CommittedRayT` may be asked. Intel's Xe2 driver
 /// (B570 and B580, 32.0.101.9175) hung the device in the title's ray-query passes with the
 /// second (`DXGI_ERROR_DEVICE_HUNG` at a dispatch of the first world frames, #2246), found
-/// by MaxiMaster3557 (cnf-larp-arc-b580 `55edfe65`).
+/// by MaxiMaster3557 (cnf-larp-arc-b580 `55edfe65`). AMD's Windows driver hangs it with the
+/// second too, where the committed instance is read after a miss (#6320).
 pub(super) fn committed_guard() -> bool {
     intel_forms() & INTEL_COMMITTED_GUARD != 0
 }
@@ -29889,7 +29901,37 @@ mod post_dominators_tests {
 
 #[cfg(test)]
 mod intel_form_tests {
-    use super::{INTEL_COMMITTED_GUARD, TEST_INTEL_FORMS, committed_guard, intel_form_for};
+    use super::{
+        INTEL_COMMITTED_GUARD, INTEL_LDS_ANY_WIDTH, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_TABLE_ATOMICS,
+        TEST_INTEL_FORMS, committed_guard, forms_for, intel_form_for,
+    };
+
+    /// A build with AMD's Windows defaults takes the committed guard on an AMD card under
+    /// Windows, and that form only; a build without them, and Wine, take none there. Intel's
+    /// forms do not depend on it, and a variable decides on any host.
+    #[test]
+    fn amd_windows_defaults_take_the_committed_guard_alone() {
+        const UNSET: [Option<bool>; 5] = [None; 5];
+        let all = INTEL_COMMITTED_GUARD | INTEL_TABLE_ATOMICS | INTEL_LDS_WAVE_FENCE;
+        assert_eq!(forms_for(UNSET, false, true, false), INTEL_COMMITTED_GUARD);
+        assert_eq!(forms_for(UNSET, false, true, true), 0, "not under Wine");
+        assert_eq!(forms_for(UNSET, false, false, false), 0, "not without the defaults");
+        assert_eq!(forms_for(UNSET, true, false, false), all);
+        assert_eq!(forms_for(UNSET, true, false, true), 0);
+        assert_eq!(forms_for([Some(false), None, None, None, None], false, true, false), 0);
+        assert_eq!(forms_for([Some(true), None, None, None, None], false, false, true), INTEL_COMMITTED_GUARD);
+        let light = INTEL_COMMITTED_GUARD | INTEL_LIGHT_FORMS;
+        assert_eq!(forms_for([None, None, None, Some(true), None], false, true, false), light);
+        let any_width = INTEL_COMMITTED_GUARD | INTEL_LDS_ANY_WIDTH;
+        assert_eq!(forms_for([None, None, None, None, Some(true)], false, true, false), any_width);
+        // (asked for, the free lane width comes beside an Intel card's own forms, and alone elsewhere)
+        const WIDTH: [Option<bool>; 5] = [None, None, None, None, Some(true)];
+        assert_eq!(forms_for(WIDTH, true, false, false), all | INTEL_LDS_ANY_WIDTH);
+        assert_eq!(forms_for(WIDTH, false, false, false), INTEL_LDS_ANY_WIDTH);
+        for (intel, amd_defaults) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(forms_for(WIDTH, intel, amd_defaults, true), INTEL_LDS_ANY_WIDTH, "under Wine");
+        }
+    }
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable
     /// decides on any host.

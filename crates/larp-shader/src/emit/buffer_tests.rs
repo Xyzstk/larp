@@ -3329,6 +3329,26 @@ pub(super) mod gpu {
         );
     }
 
+    /// `LARP_LOOP_EXIT` leaves the pairing alone: the flag it gives a stopped lane would have
+    /// the pairs refused, and a host of 64-lane waves, retrying with 32, then runs the split form,
+    /// whose two host waves can wait for each other for good.
+    #[test]
+    fn the_loop_exit_switch_does_not_cost_a_program_its_lane_pairs() {
+        let body = rank_loop();
+        let paired = |on| {
+            let was = super::super::LOOP_EXIT_FOR_TEST.replace(Some(on));
+            let native = cs_native(&body, false, test_cs_io([64, 1, 1]), true, None, 0);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let c = no_container();
+            let r = super::super::lane_pairs(&c, super::super::by_hash::hash(&c), &native, &p);
+            super::super::LOOP_EXIT_FOR_TEST.set(was);
+            r.map(|(shader, wave)| (shader.dxil, wave))
+        };
+        let off = paired(false).expect("lane pairs without the switch");
+        assert_eq!(off.1, Some(32));
+        assert_eq!(paired(true), Ok(off));
+    }
+
     /// [`rank_loop`] with the program's own `s_barrier` at the top of the loop's head, a block of
     /// the loop other than its test. Lowered as two host waves, the barrier waits there while
     /// lanes 32..63 go around 32 rounds after lanes 0..31 have left; `emit` takes the program as

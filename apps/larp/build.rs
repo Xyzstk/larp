@@ -414,7 +414,7 @@ fn replacements() -> Vec<String> {
         // A source that reads a ray query's committed hit has those reads behind a branch
         // under `LARP_COMMITTED_GUARD` (its own, or `trace_shadow_rays.hlsli`'s): compiled
         // with it into `intel/`, the builds a host with the committed guard on takes: an
-        // Intel card under Windows by default, AMD under Windows when `LARP_COMMITTED_GUARD=1`
+        // Intel card under Windows by default, AMD there in the AMD package's build or when `LARP_COMMITTED_GUARD=1`
         // asks (`larp-gpu` `shader_replace::host_build`). Without the define the source is what
         // it was, and so are the other folders' files.
         let needs_intel = source.contains(INTEL_DEFINE)

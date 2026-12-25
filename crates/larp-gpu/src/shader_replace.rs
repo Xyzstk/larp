@@ -475,8 +475,8 @@ pub fn committed_guard_hashes() -> &'static [&'static str] {
 
 /// Whether this host takes the replacements' builds with the ray queries' `Committed*`
 /// getters behind a branch: where the translator's own ray queries have them so
-/// (`larp_shader::emit::intel_forms`: an Intel card under Windows, or any host
-/// where `LARP_COMMITTED_GUARD` asks, AMD included). Asked at each call: the host is known once its device is.
+/// (`larp_shader::emit::intel_forms`: an Intel card under Windows, an AMD card there
+/// in a build with AMD's Windows defaults, or any host where `LARP_COMMITTED_GUARD` asks). Asked at each call: the host is known once its device is.
 fn committed_guard() -> bool {
     larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_COMMITTED_GUARD != 0
 }

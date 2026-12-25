@@ -769,7 +769,7 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
                 let path = shader_replace::apply(hash, "compute", &mut host, true).unwrap_or_else(|| {
                     panic!("{hash} missing for {lanes} lanes, heap limit {limit}")
                 });
-                // With the committed guard on (on AMD only when `LARP_COMMITTED_GUARD=1` asks for
+                // With the committed guard on (here only when `LARP_COMMITTED_GUARD=1` asks for
                 // it), a replacement whose source has `LARP_COMMITTED_GUARD` forms must come from its
                 // `intel/` build: a missing one would send AMD back to the form that hangs it (#6320).
                 let name = format!("{hash}.compute.dxil");

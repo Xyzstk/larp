@@ -65,8 +65,8 @@ A source that reads a ray query's committed hit has those reads twice: as they w
 `#ifdef LARP_COMMITTED_GUARD` inside a `[branch]` that only a committed triangle hit enters (so does
 `trace_shadow_rays.hlsli`). The build compiles such a source once more with the define into `intel/`
 (and `intel/heap-2097152/`), and the loader takes that build wherever the committed guard is on: by
-default on an Intel card under Windows, and on AMD under Windows only when `LARP_COMMITTED_GUARD=1`
-asks for it (`LARP_COMMITTED_GUARD`). The other form hung the device (#2246 on Intel; #6320 on AMD, where
+default on an Intel card under Windows and, in the AMD package's build, on an AMD card under Windows,
+and anywhere else when `LARP_COMMITTED_GUARD=1` asks for it. The other form hung the device (#2246 on Intel; #6320 on AMD, where
 `CommittedInstanceIndex` and the other getters of the committed instance hang after a miss against a
 top level with no active instance). The folder keeps its name. Without the define the source
 preprocesses to what it was: the files of the other folders do not change with it. Keep both forms in
