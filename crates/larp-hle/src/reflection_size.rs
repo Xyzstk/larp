@@ -20,24 +20,23 @@
 //! case the title writes the byte back. GI's own values in the High row
 //! (probe spacing, passes, roughness) stay High's.
 //!
-//! On whose thread: the GI setting is one whose change waits for the title's
-//! frame reset (`larp_game::settings::When::Reset`), which the render thread
-//! runs at a frame's end: it commits the setting and then has the targets
-//! made again. So the commit, the reset and the next frame's begin follow one
-//! another on that thread, and both places here are on it. A place on the
-//! update side is not: a reset can run while the update thread builds the
-//! next frame (`larp_gpu::dlss`). That `SR_RESET` is run there follows from
-//! this and is checked in every run: should a reset come on another thread
-//! than the frames, [`frame`] leaves the globals alone from then on and only
-//! the reset's entry writes, where the title itself is about to read them.
+//! Why both places: the GI setting is one whose change waits for the title's
+//! frame reset (`larp_game::settings::When::Reset`), and the title runs that
+//! reset on another thread than its frames, in every run looked at. Nor is the
+//! setting always there yet when `SR_RESET` is entered: at the start with GI at
+//! High the entry still found Medium, while the textures came out at the full
+//! size. The byte then stayed at 1 for the whole run, as a frame's begin left it
+//! alone after a reset on another thread: blue and black stripes on cars and
+//! metal. So the frames keep it in step whatever thread the resets are on. A
+//! frame that begins between the commit of the setting and its reset has the
+//! byte of the new size over textures of the old one; that ends with the reset.
 //!
 //! `LARP_RT_HIGH_FULL_REFLECTIONS=0` is the game's own path at every tier:
 //! nothing of the image is read, changed or hooked, so High stays at half
 //! size and Ultra keeps the game's upscale byte.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
-use std::thread::ThreadId;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 use larp_loader::callhook::{self, Regs};
 
@@ -89,20 +88,15 @@ fn start(wanted: bool, blake3_hex: &str) -> Start {
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The GI tier [`say_tier`] last said in the log (`i32::MIN` before the first).
 static LOGGED_TIER: AtomicI32 = AtomicI32::new(i32::MIN);
-/// The thread the title begins its frames on ([`frame`]), its render thread.
-static FRAMES_ON: OnceLock<ThreadId> = OnceLock::new();
-/// A reset or a frame came on another thread than [`FRAMES_ON`]: [`frame`] touches nothing any more.
-static APART: AtomicBool = AtomicBool::new(false);
 /// Serializes [`sync`]'s read of the tier and write of the upscale byte across its two callers,
-/// the `SR_RESET` entry hook and [`frame`]. Both are the render thread's once frames begin; at the
-/// start, and in a title that does otherwise ([`APART`]), they need not be, and unserialized one
+/// the `SR_RESET` entry hook and [`frame`], which are not on one thread. Unserialized one
 /// could read the old tier, the other change it, size the textures and write the new byte, and the
 /// first then write its stale one over it (full-size Ultra textures through the half-size upscale:
-/// the dot grid). It orders our two callers and nothing of the title's: that is what their place is
-/// for (module comment). Held only around those reads and that write: no title call, wait or log
-/// line under it. [`frame`] takes it only when the byte has to change ([`in_step`]); the reset's
-/// entry always does: were it to leave a byte that fits alone, a frame already in its step with the
-/// old tier could still write over it.
+/// the dot grid). It orders our two callers and nothing of the title's: a tier the title commits
+/// after both have looked is the next frame's to find (module comment). Held only around those
+/// reads and that write: no title call, wait or log line under it. [`frame`] takes it only when the
+/// byte has to change ([`in_step`]); the reset's entry always does: were it to leave a byte that
+/// fits alone, a frame already in its step with the old tier could still write over it.
 static SYNC: Mutex<()> = Mutex::new(());
 
 /// `LARP_RT_HIGH_FULL_REFLECTIONS`: on unless an off word.
@@ -237,24 +231,9 @@ fn serialized(
     (tier, full)
 }
 
-/// Whether a reset or a frame has come on another thread than the frames
-/// began on (`frames_on`), this call's among them. Said once.
-fn apart(frames_on: ThreadId) -> bool {
-    if std::thread::current().id() != frames_on && !APART.swap(true, Relaxed) {
-        tracing::warn!(
-            "RT reflection size: the reflection reset is not on the thread the frames begin on; the upscale byte is set at the reset alone from here on"
-        );
-    }
-    APART.load(Relaxed)
-}
-
 unsafe extern "C" fn on_sr_reset(_regs: *mut Regs) {
     let base = BASE.load(Relaxed);
     if base != 0 {
-        // Before the first frame there is no other place to be apart from.
-        if let Some(&frames_on) = FRAMES_ON.get() {
-            apart(frames_on);
-        }
         // SAFETY: set by `install` after its checks.
         unsafe { sync(base) };
     }
@@ -265,7 +244,7 @@ unsafe extern "C" fn on_sr_reset(_regs: *mut Regs) {
 /// Nothing before [`install`] placed the hook.
 pub fn frame() {
     let base = BASE.load(Relaxed);
-    if base != 0 && !apart(*FRAMES_ON.get_or_init(|| std::thread::current().id())) {
+    if base != 0 {
         // SAFETY: set by `install` after its checks.
         unsafe {
             if !in_step(base) {
@@ -455,13 +434,10 @@ mod tests {
         unsafe { on_sr_reset(std::ptr::null_mut()) };
     }
 
-    /// The commit of the setting, the reset and the frames' begins on one thread, the title's
-    /// render thread: the byte is the tier's at each of them.
+    /// The byte is the tier's after each reset and at each frame's begin.
     #[test]
-    fn the_render_threads_resets_and_frames_keep_the_byte_with_the_tier() {
+    fn resets_and_frames_keep_the_byte_with_the_tier() {
         with_image(|tier, upscale| {
-            // A reset of the start, on whatever thread the title starts on, is no reason to
-            // leave the frames out.
             tier.store(1, Relaxed);
             std::thread::scope(|s| s.spawn(reset).join().unwrap());
             assert_eq!(upscale.load(Relaxed), 1);
@@ -481,7 +457,6 @@ mod tests {
                 frame();
                 assert_eq!(upscale.load(Relaxed), byte, "tier {to}");
             }
-            assert!(!APART.load(Relaxed));
         });
     }
 
@@ -541,35 +516,25 @@ mod tests {
                 }
                 drop(call);
             });
-            assert!(!APART.load(Relaxed));
         });
     }
 
-    /// Were the resets not on the frames' thread, nothing would order a frame's begin with the
-    /// title's own write of the tier: from the first such reset on only the resets write.
+    /// The title's resets are on another thread than its frames, and one may be entered before
+    /// the setting it is for is there: the next frame finds the tier, after any number of resets.
     #[test]
-    fn a_reset_on_another_thread_ends_the_frames_part() {
+    fn a_tier_that_comes_after_its_reset_on_another_thread_is_the_next_frames_to_find() {
         with_image(|tier, upscale| {
-            tier.store(2, Relaxed);
-            frame();
-            assert_eq!(upscale.load(Relaxed), 0);
             tier.store(1, Relaxed);
-            std::thread::scope(|s| s.spawn(reset).join().unwrap());
-            assert_eq!(
-                upscale.load(Relaxed),
-                1,
-                "the reset's own entry always writes"
-            );
-            // The next change, committed on that other thread and its reset still to come.
-            tier.store(3, Relaxed);
             frame();
-            assert_eq!(
-                upscale.load(Relaxed),
-                1,
-                "a frame's begin touches nothing any more"
-            );
-            std::thread::scope(|s| s.spawn(reset).join().unwrap());
-            assert_eq!(upscale.load(Relaxed), 0);
+            for (to, byte) in [(2, 0), (1, 1), (3, 0), (0, 1)] {
+                let before = upscale.load(Relaxed);
+                std::thread::scope(|s| s.spawn(reset).join().unwrap());
+                assert_eq!(upscale.load(Relaxed), before, "the reset still finds the old tier");
+                tier.store(to, Relaxed);
+                frame();
+                assert_eq!(upscale.load(Relaxed), byte, "tier {to}");
+                assert_eq!(LOGGED_TIER.load(Relaxed), to, "and the log says it");
+            }
         });
     }
 
