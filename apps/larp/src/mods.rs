@@ -310,6 +310,7 @@ fn note_fg_tools() {
         tracing::info!(path = %dll.display(), ini = ini.is_some(), "OptiScaler found beside larp.exe (not part of larp; docs/frame-generation.md)");
     }
     let backend = std::env::var("LARP_FG_BACKEND").ok().filter(|v| !v.trim().is_empty());
+    let upscaler = std::env::var("LARP_UPSCALER").ok();
     let streamline = larp_hle::slfg::find_runtime();
     let plan = crate::fgtools::plan(
         found.optiscaler.as_ref().map(|(_, ini)| ini.as_ref()),
@@ -317,6 +318,7 @@ fn note_fg_tools() {
             unlocker,
             arch: larp_hle::mfg::arch(),
             backend: backend.as_deref(),
+            upscaler: upscaler.as_deref(),
             streamline: streamline.as_ref().map(|_| ()),
         },
     );

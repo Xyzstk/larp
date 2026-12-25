@@ -158,8 +158,8 @@ pub fn identify(path: &Path) -> Option<Tool> {
     identify_rsrc(&rsrc)
 }
 
-/// What `OptiScaler.ini` says of frame generation; `None` where a key is
-/// not there or left at `auto`.
+/// What `OptiScaler.ini` says of frame generation and upscaling; `None`
+/// where a key is not there or left at `auto`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OptiScaler {
     /// `[FrameGen] Enabled`.
@@ -174,6 +174,14 @@ pub struct OptiScaler {
     /// preset is not the default (0): OptiScaler then picks DLSS's preset,
     /// not larp.
     pub dlss_preset: Option<u32>,
+    /// `[Upscalers] Dx12Upscaler`, where explicitly named.
+    pub dx12_upscaler: Option<String>,
+    /// `[Inputs] EnableFfxInputs`.
+    pub enable_ffx_inputs: Option<bool>,
+    /// `[Inputs] UseFfxInputs`.
+    pub use_ffx_inputs: Option<bool>,
+    /// `[Inputs] EnableHotSwapping`.
+    pub enable_hot_swapping: Option<bool>,
 }
 
 /// Reads `OptiScaler.ini` ([`OptiScaler`]). Sections and keys without regard
@@ -198,14 +206,41 @@ pub fn parse_ini(text: &str) -> OptiScaler {
         };
         let key = key.trim().to_ascii_lowercase();
         let value = value.trim().to_ascii_lowercase();
-        if value.is_empty() || value == "auto" {
-            continue;
-        }
         let truth = match value.as_str() {
             "true" | "1" => Some(true),
             "false" | "0" => Some(false),
             _ => None,
         };
+        // OptiScaler's input booleans accept true/false, not numeric aliases.
+        let input_truth = match value.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        };
+        // In these keys a later auto or empty value also clears the explicit
+        // request; never warn from an earlier conflicting value.
+        match (section.as_str(), key.as_str()) {
+            ("upscalers", "dx12upscaler") => {
+                found.dx12_upscaler = (!value.is_empty() && value != "auto").then_some(value);
+                continue;
+            }
+            ("inputs", "enableffxinputs") => {
+                found.enable_ffx_inputs = input_truth;
+                continue;
+            }
+            ("inputs", "useffxinputs") => {
+                found.use_ffx_inputs = input_truth;
+                continue;
+            }
+            ("inputs", "enablehotswapping") => {
+                found.enable_hot_swapping = input_truth;
+                continue;
+            }
+            _ => {}
+        }
+        if value.is_empty() || value == "auto" {
+            continue;
+        }
         match (section.as_str(), key.as_str()) {
             ("framegen", "enabled") => found.enabled = truth,
             ("framegen", "fginput") => found.input = Some(value),
@@ -365,12 +400,15 @@ pub struct Run<'a> {
     pub arch: Arch,
     /// `LARP_FG_BACKEND`, where the user named a backend.
     pub backend: Option<&'a str>,
+    /// `LARP_UPSCALER`, where the user named an input upscaler.
+    pub upscaler: Option<&'a str>,
     /// Streamline's files: found, or the first one missing and where it was
     /// looked for (`larp_hle::slfg::find_runtime`).
     pub streamline: Result<(), &'a larp_hle::slfg::MissingFile>,
 }
 
 const GUIDE: &str = "docs/frame-generation.md";
+const XESS_GUIDE: &str = "docs/frame-generation.md#xess-super-resolution-on-intel-arc-experimental";
 
 /// What larp does about the tools found. `optiscaler` is `None` without
 /// OptiScaler, `Some(None)` with OptiScaler and no `OptiScaler.ini`.
@@ -380,6 +418,8 @@ const GUIDE: &str = "docs/frame-generation.md";
 ///   Streamline file, or `LARP_FG_BACKEND=ngx`, is warned of, since
 ///   OptiScaler then never sees frame generation.
 /// - OptiScaler generating by itself: said, with what to set in F10.
+/// - An explicit XeSS DX12 output is reported as an external request, and
+///   conflicting FidelityFX input settings are warned of.
 /// - A DLSS preset forced in `OptiScaler.ini`: said (it is OptiScaler's
 ///   choice then, not larp's, and the first thing to undo when the picture
 ///   shimmers after installing a pack).
@@ -482,6 +522,48 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
                     plan.note = Some(format!(
                         "OptiScaler: generates by itself (FGInput={input}); keep this setting off."
                     ));
+                }
+            }
+            if ini.dx12_upscaler.as_deref() == Some("xess") {
+                say(
+                    Level::Info,
+                    format!(
+                        "OptiScaler: XeSS super resolution requested as its DX12 output; not verified active. For its FidelityFX input, set F10 upscaler to FSR (not a native XeSS option), and confirm the output in OptiScaler's Insert menu ({XESS_GUIDE})"
+                    ),
+                );
+                if ini.enable_ffx_inputs == Some(false) {
+                    say(
+                        Level::Warn,
+                        format!(
+                            "OptiScaler: [Inputs] EnableFfxInputs=false disables its FidelityFX hooks; set it to true or auto for the FSR-to-XeSS experiment ({XESS_GUIDE}) (said once)"
+                        ),
+                    );
+                }
+                if ini.use_ffx_inputs == Some(false) && ini.enable_hot_swapping == Some(true) {
+                    say(
+                        Level::Warn,
+                        format!(
+                            "OptiScaler: [Inputs] UseFfxInputs=false with EnableHotSwapping=true passes the dispatch through to FSR rather than XeSS; set UseFfxInputs=true for the experiment ({XESS_GUIDE}) (said once)"
+                        ),
+                    );
+                }
+                if let Some(upscaler) = run.upscaler {
+                    let upscaler = upscaler.trim();
+                    if upscaler.eq_ignore_ascii_case("xess") {
+                        say(
+                            Level::Warn,
+                            format!(
+                                "OptiScaler: LARP_UPSCALER=xess is not a native larp upscaler. For the FidelityFX experiment use LARP_UPSCALER=fsr, leaving XeSS selected in OptiScaler.ini ({XESS_GUIDE}) (said once)"
+                            ),
+                        );
+                    } else if upscaler.eq_ignore_ascii_case("off") || upscaler == "0" {
+                        say(
+                            Level::Warn,
+                            format!(
+                                "OptiScaler: LARP_UPSCALER=off leaves the title's own upscaler unhooked; the FSR-to-XeSS route has no FidelityFX input ({XESS_GUIDE}) (said once)"
+                            ),
+                        );
+                    }
                 }
             }
             if let Some(preset) = ini.dlss_preset {
@@ -635,6 +717,8 @@ mod tests {
                 output: Some("xefg".into()),
                 interpolation: Some(4),
                 dlss_preset: Some(1),
+                dx12_upscaler: Some("dlss".into()),
+                ..OptiScaler::default()
             }
         );
         assert_eq!(ini.route(), Route::ThroughStreamline);
@@ -735,6 +819,7 @@ mod tests {
             unlocker,
             arch,
             backend: None,
+            upscaler: None,
             streamline: Ok(()),
         }
     }
@@ -850,6 +935,105 @@ mod tests {
         assert!(!said(&plan(None, run(false, Arch::AmpereTuring))));
         assert!(!said(&plan(None, run(true, Arch::Ada))));
         assert!(!said(&plan(None, run(true, Arch::Blackwell))));
+    }
+
+    #[test]
+    fn xess_with_explicitly_disabled_fidelityfx_inputs_is_warned_of() {
+        for key in ["EnableFfxInputs", "UseFfxInputs"] {
+            let ini = parse_ini(&format!(
+                "[Upscalers]\nDx12Upscaler = XeSS\n[Inputs]\nEnableHotSwapping=true\n{key} = false\n"
+            ));
+            let plan = plan(Some(Some(&ini)), run(false, Arch::Other));
+            let warned = warnings(&plan);
+            assert!(warned.iter().any(|w| w.contains(key)), "{warned:?}");
+            assert!(!plan.streamline);
+        }
+    }
+
+    #[test]
+    fn use_ffx_false_is_not_a_proven_passthrough_without_hot_swapping() {
+        let ini = parse_ini(
+            "[Upscalers]\nDx12Upscaler=xess\n[Inputs]\nUseFfxInputs=false\nEnableHotSwapping=false\n",
+        );
+        assert!(warnings(&plan(Some(Some(&ini)), run(false, Arch::Other))).is_empty());
+    }
+
+    #[test]
+    fn xess_configured_with_fidelityfx_inputs_is_only_an_external_request() {
+        let ini = parse_ini(
+            "[Upscalers]\nDx12Upscaler=xess\n[Inputs]\nEnableFfxInputs=auto\nUseFfxInputs=true\n",
+        );
+        let plan = plan(Some(Some(&ini)), run(false, Arch::Other));
+        assert!(warnings(&plan).is_empty());
+        assert!(!plan.streamline);
+        assert!(
+            plan.lines.iter().any(|(level, line)| {
+                *level == Level::Info && line.contains("XeSS") && line.contains("not verified")
+            }),
+            "{:?}",
+            plan.lines
+        );
+    }
+
+    #[test]
+    fn native_xess_and_off_are_not_fidelityfx_inputs() {
+        let ini = parse_ini("[Upscalers]\nDx12Upscaler=xess\n");
+        for (requested, expected) in [
+            ("XeSS", Some("not a native larp upscaler")),
+            (" off ", Some("no FidelityFX input")),
+            ("0", Some("no FidelityFX input")),
+            ("fsr", None),
+            ("2", None),
+        ] {
+            let plan = plan(
+                Some(Some(&ini)),
+                Run {
+                    upscaler: Some(requested),
+                    ..run(false, Arch::Other)
+                },
+            );
+            let warned = warnings(&plan);
+            match expected {
+                Some(expected) => {
+                    assert!(warned.iter().any(|w| w.contains(expected)), "{warned:?}")
+                }
+                None => assert!(warned.is_empty(), "{warned:?}"),
+            }
+            assert!(!plan.streamline);
+        }
+    }
+
+    #[test]
+    fn xess_inputs_use_the_last_explicit_or_auto_value() {
+        let ini = parse_ini(
+            "[Upscalers]\nDx12Upscaler=xess\nDx12Upscaler=auto\n[Inputs]\nEnableFfxInputs=false\nEnableFfxInputs=AUTO\nUseFfxInputs=false\nUseFfxInputs=true\n",
+        );
+        assert_eq!(ini.dx12_upscaler, None);
+        assert_eq!(ini.enable_ffx_inputs, None);
+        assert_eq!(ini.use_ffx_inputs, Some(true));
+    }
+
+    #[test]
+    fn numeric_input_booleans_do_not_assert_a_false_mismatch() {
+        let ini = parse_ini(
+            "[Upscalers]\nDx12Upscaler=xess\n[Inputs]\nEnableFfxInputs=0\nUseFfxInputs=0\nEnableHotSwapping=1\n",
+        );
+        assert_eq!(ini.enable_ffx_inputs, None);
+        assert_eq!(ini.use_ffx_inputs, None);
+        assert_eq!(ini.enable_hot_swapping, None);
+        assert!(warnings(&plan(Some(Some(&ini)), run(false, Arch::Other))).is_empty());
+    }
+
+    #[test]
+    fn other_dx12_upscalers_do_not_warn_about_xess_inputs() {
+        for upscaler in ["fsr31", "auto", "dlss"] {
+            let ini = parse_ini(&format!(
+                "[Upscalers]\nDx12Upscaler={upscaler}\n[Inputs]\nEnableFfxInputs=false\nUseFfxInputs=false\n"
+            ));
+            let plan = plan(Some(Some(&ini)), run(false, Arch::Other));
+            assert!(warnings(&plan).is_empty());
+            assert!(!plan.lines.iter().any(|(_, text)| text.contains("XeSS")));
+        }
     }
 
     #[test]
