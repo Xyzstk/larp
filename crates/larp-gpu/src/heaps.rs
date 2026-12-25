@@ -47,6 +47,15 @@
 //! piece is given back when the host destroys the buffer, and a [`Tiles`]
 //! only once no tile is mapped to it and no submission may use it.
 //!
+//! With the opt-in adaptive Card heap policy, a new Card heap near a small
+//! card's target for title copies or bind buffers is made in 16 or 32 MiB
+//! steps instead of 128 MiB. Ray tracing and geometry can use existing Card
+//! capacity as before but do not select smaller growth themselves. The
+//! maximum placed piece remains 32 MiB. When both mixed-size heaps become
+//! empty, the larger is the spare: ray tracing's scratch asks for its room
+//! again within frames, and its growth is 128 MiB. The spare still goes after
+//! [`SPARE_IDLE`] on a small card.
+//!
 //! **Small heaps.** With `LARP_H3_SMALL_HEAPS` on (off when unset) a heap of
 //! read-back or shared memory is [`SMALL_PC_HEAP`], not [`HEAP`]: a kind
 //! keeps its spare, and any heap one piece still lies in, so what it holds of
@@ -91,6 +100,8 @@ const MOST: u64 = 32 << 20;
 /// Smaller card/brief heap granularity on <=10 GiB GPUs (vodka#3748):
 /// keeps `MOST` (32 MiB) fully placeable while cutting stranded slack.
 const SMALL_CARD_HEAP: u64 = 32 << 20;
+/// Smallest opt-in heap for regular device-local placed buffers.
+const PRESSURED_CARD_HEAP: u64 = 16 << 20;
 /// A heap of read-back or shared memory with [`small_pc_heaps`]: [`MOST`],
 /// so that the largest piece still fits one.
 const SMALL_PC_HEAP: u64 = MOST;
@@ -183,6 +194,52 @@ fn heap_size_of(kind: Kind) -> u64 {
         Kind::Upload | Kind::ReadBack | Kind::Shared => pc_heap_for(kind, small_pc_heaps()),
         Kind::Geometry => GEOMETRY_BYTES.load(Ordering::Relaxed),
     }
+}
+
+/// Opt-in growth policy, evaluated only on a Card miss. Unknown figures fall
+/// back to the usual size; no DXGI look is taken to make this decision.
+fn adaptive_card_heap_size(base: u64, len: u64, room: Option<u64>) -> u64 {
+    if room.is_some_and(|room| room < HEAP) {
+        // Keep room for another similarly sized piece for small requests,
+        // but never refuse a request that fits the existing 32 MiB limit.
+        base.min(if len <= PRESSURED_CARD_HEAP / 2 {
+            PRESSURED_CARD_HEAP
+        } else {
+            SMALL_CARD_HEAP
+        })
+    } else {
+        base
+    }
+}
+
+static ADAPTIVE_CARD_HEAPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn adaptive_card_heaps_in(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_ADAPTIVE_CARD_HEAPS", value).unwrap_or(false)
+}
+
+fn adaptive_card_heaps() -> bool {
+    *ADAPTIVE_CARD_HEAPS.get_or_init(|| adaptive_card_heaps_in(std::env::var_os("LARP_ADAPTIVE_CARD_HEAPS").as_deref()))
+}
+
+fn adaptive_card_room(figures: Option<crate::cardmem::Figures>) -> Option<u64> {
+    figures
+        .filter(|f| f.budget != 0 && f.budget < SPARE_BUDGET_MIN)
+        .map(|f| f.target().saturating_sub(f.used))
+}
+
+fn adaptive_card_growth_eligible(kind: Kind, pool: crate::hostmem::Pool) -> bool {
+    use crate::hostmem::Pool;
+    kind == Kind::Card && matches!(pool, Pool::Copies | Pool::Bind)
+}
+
+fn growth_heap_size(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> u64 {
+    let base = heap_size_of(kind);
+    if !adaptive_card_growth_eligible(kind, pool) || !adaptive_card_heaps() {
+        return base;
+    }
+    let room = adaptive_card_room(crate::cardmem::last_figures());
+    adaptive_card_heap_size(base, len, room)
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1154,8 +1211,6 @@ fn take(
     pool: crate::hostmem::Pool,
     len: u64,
 ) -> Option<(ID3D12Heap, usize, u64)> {
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = pool;
     let gated = gated(kind);
     // Geometry is a smaller tile-only class. A future caller must not install
     // a span larger than its heap, even on an accidental route.
@@ -1171,7 +1226,7 @@ fn take(
         },
         || crate::ahead::turn(UPLOAD_GATE),
         |attempt| {
-            let heap_size = heap_size_of(kind);
+            let heap_size = growth_heap_size(kind, pool, len);
             make_heap(device, kind, attempt, heap_size).map(|h| (HostHeap(h), heap_size))
         },
         |pool| pool.wants_ahead_with(crate::host::now_ms(), crate::ahead::may_make),
@@ -1526,7 +1581,11 @@ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
 /// `Piece::release` during a buffer's last `Release`, which may execute
 /// under a title lock where `crate::cardmem::room()` forbids taking a look.
 fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
-    let released = pools()[kind as usize].put_back(heap, at, len, Instant::now);
+    let released = pools()[kind as usize].put_back_with(heap, at, len, Instant::now, || {
+        // This path holds POOLS. Growth initializes the switch before any
+        // adaptive heap can exist; never initialize it here.
+        kind == Kind::Card && ADAPTIVE_CARD_HEAPS.get().copied().unwrap_or(false)
+    });
     // pools()'s guard is dropped at the end of the statement above. Never
     // acquire maker state while POOLS is held.
     MAKER_GATES[kind as usize].notify_return();
@@ -1545,13 +1604,39 @@ impl<T, R> Pool<T, R> {
         }
     }
 
+    #[cfg(test)]
     fn put_back(&mut self, heap: usize, at: u64, len: u64, now: impl FnOnce() -> Instant) -> Option<Heap<T, R>> {
+        self.put_back_with(heap, at, len, now, || false)
+    }
+
+    fn put_back_with(
+        &mut self,
+        heap: usize,
+        at: u64,
+        len: u64,
+        now: impl FnOnce() -> Instant,
+        prefer_larger: impl FnOnce() -> bool,
+    ) -> Option<Heap<T, R>> {
         let h = self.heaps.get_mut(heap)?.as_mut()?;
         h.free.give_back(at, len);
         if !h.empty() {
             return None;
         }
-        if self.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)) {
+        let size = h.free.size;
+        let ordinary = h.ahead.is_none();
+        if let Some((other, spare)) = self.heaps.iter().enumerate().find_map(|(i, h)| {
+            let h = h.as_ref()?;
+            (i != heap && h.empty()).then_some((i, h))
+        }) {
+            // Different sizes may coexist when an earlier 128 MiB heap
+            // drains after a smaller heap was made under pressure. Whoever
+            // empties the larger one each frame would have it made anew each
+            // frame if the smaller stayed, so the larger does.
+            // Ahead reservations keep their existing lifecycle.
+            if ordinary && spare.ahead.is_none() && size > spare.free.size && prefer_larger() {
+                self.idle_spare = Some((heap, now()));
+                return self.heaps[other].take();
+            }
             return self.heaps[heap].take();
         }
         self.idle_spare = Some((heap, now()));
@@ -2637,6 +2722,195 @@ mod tests {
         ] {
             assert_eq!(card_heap_for(compact, budget), size, "{compact} {budget}");
         }
+    }
+
+    #[test]
+    fn adaptive_card_heaps_requires_an_explicit_on_word() {
+        let enabled = |value: Option<&str>| adaptive_card_heaps_in(value.map(std::ffi::OsStr::new));
+        for value in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("typo")] {
+            assert!(!enabled(value), "{value:?}");
+        }
+        for value in ["1", "on", "TRUE", "yes", " 1 ", r#""on""#] {
+            assert!(enabled(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn adaptive_card_growth_excludes_sparse_geometry_rt_and_all_other_pools() {
+        for kind in ALL_KINDS {
+            for pool in crate::hostmem::POOLS {
+                let allowed = kind == Kind::Card
+                    && [crate::hostmem::Pool::Copies, crate::hostmem::Pool::Bind].contains(&pool);
+                assert_eq!(adaptive_card_growth_eligible(kind, pool), allowed,
+                    "{kind:?} {pool:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_card_room_distinguishes_small_budget_from_unknown_or_calm() {
+        let figures = |budget, used| Some(crate::cardmem::Figures { budget, system: 12 << 30, used });
+        let small_target = (4 << 30) - (160 << 20);
+        for (f, want) in [
+            (None, None),
+            (figures(0, 0), None),
+            (figures(4 << 30, small_target), Some(0)),
+            (figures(4 << 30, small_target + STEP), Some(0)),
+            (figures(4 << 30, small_target - HEAP), Some(HEAP)),
+            (figures(8 << 30, 6 << 30), Some(1792 << 20)),
+            (figures(10 << 30, 10 << 30), None),
+            (figures(12 << 30, 12 << 30), None),
+        ] {
+            assert_eq!(adaptive_card_room(f), want);
+        }
+    }
+
+    #[test]
+    fn adaptive_card_growth_preserves_max_piece_and_uses_smaller_steps_only_under_pressure() {
+        for base in [HEAP, SMALL_CARD_HEAP] {
+            for len in (STEP..=MOST).step_by(STEP as usize) {
+                for room in [None, Some(0), Some(HEAP - 1), Some(HEAP), Some(2 * HEAP)] {
+                    let chosen = adaptive_card_heap_size(base, len, room);
+                    let want = if room.is_some_and(|r| r < HEAP) {
+                        if len <= 8 << 20 { 16 << 20 } else { 32 << 20 }
+                    } else {
+                        base
+                    };
+                    assert_eq!(chosen, want, "{base} {len} {room:?}");
+                    assert!(chosen >= len && chosen <= base);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn larger_empty_heap_replaces_small_idle_spare_when_sizes_mix() {
+        let start = Instant::now();
+        for first_small in [false, true] {
+            let (first, second) = if first_small { (PRESSURED_CARD_HEAP, HEAP) } else { (HEAP, PRESSURED_CARD_HEAP) };
+            let mut pool = Pool::<u32, ()>::new();
+            for (id, size) in [(0, first), (1, second)] {
+                pool.heaps.push(Some(Heap { heap: id, free: Free::first_taken(size, STEP), ahead: None }));
+            }
+            assert!(pool.put_back_with(0, 0, STEP, || start, || true).is_none());
+            let later = start + Duration::from_secs(1);
+            let dropped = pool.put_back_with(1, 0, STEP, || later, || true).expect("excess empty heap");
+            assert_eq!(dropped.free.size, PRESSURED_CARD_HEAP);
+            let large_slot = usize::from(first_small);
+            let kept = pool.heaps[large_slot].as_ref().expect("larger spare");
+            assert_eq!(kept.free.size, HEAP);
+            assert_eq!(pool.idle_spare, Some((large_slot, if first_small { later } else { start })));
+            assert_eq!(pool.cut(STEP).map(|(_, i, at, _, size)| (i, at, size)), Some((large_slot, 0, HEAP)));
+            assert!(pool.idle_spare.is_none());
+        }
+
+        // Opt-out must preserve the older mixed-size behavior exactly: the
+        // one that empties second goes, whatever its size.
+        for (first, second) in [(HEAP, PRESSURED_CARD_HEAP), (PRESSURED_CARD_HEAP, HEAP)] {
+            let mut pool = Pool::<u32, ()>::new();
+            for (id, size) in [(0, first), (1, second)] {
+                pool.heaps.push(Some(Heap { heap: id, free: Free::first_taken(size, STEP), ahead: None }));
+            }
+            assert!(pool.put_back(0, 0, STEP, || start).is_none());
+            assert_eq!(pool.put_back(1, 0, STEP, || start).expect("excess spare").free.size, second);
+            assert_eq!(pool.idle_spare, Some((0, start)));
+        }
+    }
+
+    /// Scratch of 40 MiB a frame, given back before the next frame asks, with
+    /// an empty small heap beside its own that bind buffers left behind.
+    #[test]
+    fn a_burst_every_frame_does_not_make_its_heap_anew_beside_a_small_spare() {
+        let start = Instant::now();
+        let mut pool = Pool::<u32, ()>::new();
+        pool.heaps.push(Some(Heap { heap: 0, free: Free::first_taken(PRESSURED_CARD_HEAP, STEP), ahead: None }));
+        assert!(pool.put_back_with(0, 0, STEP, || start, || true).is_none());
+        let mut made = 0;
+        for _ in 0..60 {
+            let mut pieces = Vec::new();
+            for len in [24 << 20, 16 << 20] {
+                let (slot, at) = if let Some((_, slot, at, ..)) = pool.cut(len) {
+                    (slot, at)
+                } else {
+                    // (ray tracing's growth stays a whole heap, whatever the room)
+                    made += 1;
+                    let heap = Heap { heap: made, free: Free::first_taken(HEAP, len), ahead: None };
+                    let slot = pool.heaps.iter().position(Option::is_none).unwrap_or(pool.heaps.len());
+                    if slot == pool.heaps.len() {
+                        pool.heaps.push(None);
+                    }
+                    pool.heaps[slot] = Some(heap);
+                    (slot, 0)
+                };
+                pieces.push((slot, at, len));
+            }
+            for (slot, at, len) in pieces {
+                drop(pool.put_back_with(slot, at, len, || start, || true));
+            }
+        }
+        assert_eq!(made, 1, "one heap serves every frame");
+    }
+
+    #[test]
+    fn mixed_spare_release_waits_for_every_piece_and_preserves_ahead_reservation() {
+        let start = Instant::now();
+        let mut pool = Pool::<u32, ()>::new();
+        pool.heaps.push(Some(Heap { heap: 0, free: Free::first_taken(HEAP, 2 * STEP), ahead: None }));
+        pool.heaps.push(Some(Heap { heap: 1, free: Free::first_taken(PRESSURED_CARD_HEAP, STEP), ahead: None }));
+        // One heap's last piece returns, but the older heap still has two.
+        assert!(pool.put_back_with(1, 0, STEP, || start, || true).is_none());
+        assert_eq!(pool.heaps[0].as_ref().expect("live pieces").free.bytes, HEAP - 2 * STEP);
+        assert!(pool.put_back_with(0, 0, STEP, || start, || true).is_none());
+        assert_eq!(pool.heaps[0].as_ref().expect("second live piece").free.bytes, HEAP - STEP);
+        let dropped = pool.put_back_with(0, STEP, STEP, || start, || true).expect("now every piece returned");
+        assert!(dropped.empty());
+        assert_eq!(dropped.free.size, PRESSURED_CARD_HEAP);
+        assert_eq!(pool.idle_spare, Some((0, start)));
+
+        let mut ahead = Pool::<u32, ()>::new();
+        ahead.heaps.push(Some(Heap {
+            heap: 0,
+            free: Free::empty_heap(HEAP),
+            ahead: Some(AheadTag { since_ms: 0, _reservation: () }),
+        }));
+        ahead.heaps.push(Some(Heap { heap: 1, free: Free::first_taken(PRESSURED_CARD_HEAP, STEP), ahead: None }));
+        let dropped = ahead.put_back_with(1, 0, STEP, || start, || true).expect("ordinary spare beside ahead");
+        assert_eq!(dropped.free.size, PRESSURED_CARD_HEAP);
+        assert!(ahead.heaps[0].as_ref().expect("ahead spare").ahead.is_some());
+    }
+
+    #[test]
+    fn adaptive_card_growth_reduces_backing_in_a_sparse_live_burst() {
+        let start = Instant::now();
+        let simulate = |room| {
+            let mut pool = Pool::<u32, ()>::new();
+            let requests = [4 << 20, 24 << 20, 28 << 20];
+            let mut pieces = Vec::new();
+            for len in requests {
+                let (slot, at) = if let Some((_, slot, at, ..)) = pool.cut(len) {
+                    (slot, at)
+                } else {
+                    let size = adaptive_card_heap_size(HEAP, len, room);
+                    let slot = pool.heaps.len();
+                    pool.heaps.push(Some(Heap { heap: slot as u32, free: Free::first_taken(size, len), ahead: None }));
+                    (slot, 0)
+                };
+                pieces.push((slot, at, len));
+            }
+            let backing = pool.heaps.iter().flatten().map(|heap| heap.free.size).sum::<u64>();
+            let creates = pool.heaps.len();
+            for (slot, at, len) in pieces {
+                drop(pool.put_back_with(slot, at, len, || start, || true));
+            }
+            let retained = pool.heaps.iter().flatten().map(|heap| heap.free.size).sum::<u64>();
+            (backing, creates, retained)
+        };
+        // Same 56 MiB of live buffers; normal/unknown figures unchanged.
+        assert_eq!(simulate(None), (128 << 20, 1, 128 << 20));
+        assert_eq!(simulate(Some(HEAP)), (128 << 20, 1, 128 << 20));
+        // Tight local headroom: three heaps, two extra creates, 48 MiB
+        // lower live backing and 96 MiB less retained empty capacity.
+        assert_eq!(simulate(Some(0)), (80 << 20, 3, 32 << 20));
     }
 
     /// The size reported is the chosen heap's own, in a pool that holds heaps

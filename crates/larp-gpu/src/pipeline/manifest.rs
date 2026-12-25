@@ -382,6 +382,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // (`dlss`): an input of the evaluation, never a pipeline.
     "LARP_DLSS_BIAS_MASK",
     "LARP_RR_WATER",
+    // Growth and retained capacity of device-local buffer heaps; no
+    // change to a pipeline description.
+    "LARP_ADAPTIVE_CARD_HEAPS",
     "LARP_COMPACT_CARD_HEAPS",
     // How much memory stands behind streamed geometry and for how long (`pieces`, `sparse`).
     "LARP_GEOMETRY_STEP_KB",
@@ -2311,6 +2314,8 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_ADAPTIVE_CARD_HEAPS"));
+        assert!(!affects_blobs(OsStr::new("LARP_ADAPTIVE_CARD_HEAPS")));
         // Storage switch stays part of conservative warm-manifest identity.
         assert!(affects_blobs(OsStr::new("LARP_PIPELINE_PACKS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_FRAME_WAITABLE_TIMER"));

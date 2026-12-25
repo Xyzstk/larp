@@ -1000,6 +1000,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "no external MFG Unlocker DLL is named",
         },
         Override {
+            var: "LARP_ADAPTIVE_CARD_HEAPS",
+            value: "0".to_owned(),
+            why: "restore normal device-local heap growth while recovering",
+        },
+        Override {
             var: "LARP_FRAME_GENERATION",
             value: "off".to_owned(),
             why: "frame generation off; its path touches the upscaler and reflex hooks",
@@ -1265,6 +1270,21 @@ mod tests {
     }
 
     #[test]
+    fn safe_mode_forces_adaptive_card_heaps_off() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_ADAPTIVE_CARD_HEAPS"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&mode, "LARP_ADAPTIVE_CARD_HEAPS"), Some("0"));
+            assert_eq!(mode.overrides.iter().filter(|o| o.var == "LARP_ADAPTIVE_CARD_HEAPS").count(), 1);
+
+        }
+        let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
+        assert_eq!(value(&marker, "LARP_ADAPTIVE_CARD_HEAPS"), Some("0"));
+        assert_eq!(marker.overrides.iter().filter(|o| o.var == "LARP_ADAPTIVE_CARD_HEAPS").count(), 1);
+    }
+
+    #[test]
     fn strict_adds_no_upscaler_and_no_replacement_shaders() {
         let plan = plan(true, true, &cache(), Given::default());
         assert!(plan.strict);
@@ -1335,6 +1355,7 @@ mod tests {
             "LARP_BIND_SPARE_TRIM=0",
             "LARP_NO_MODS=1",
             "LARP_MFG_UNLOCKER=0",
+            "LARP_ADAPTIVE_CARD_HEAPS=0",
             "LARP_FRAME_GENERATION=off",
             "LARP_FG_PICTURE_REUSE=0",
             "LARP_DISPLAY_MODE=windowed",
