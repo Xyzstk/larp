@@ -690,8 +690,8 @@ pub(crate) struct HostHeap {
     /// slot (plus `VIEW_INTEGER`/`VIEW_SIGNED` bits), for shaders that pick a
     /// buffer by index or issue buffer atomics through typed integer views
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping ([`Strides`]).
-    strides: Option<(ID3D12Resource, u64, std::sync::Arc<Strides>)>,
+    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapped owner ([`Strides`]).
+    strides: Option<(u64, std::sync::Arc<Strides>)>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
@@ -1251,7 +1251,7 @@ impl HostHeap {
                 .flatten()
         };
         let strides = table("element strides by view heap slot")
-            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Strides::new(data as *mut u32, count))));
+            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Strides::new(buffer, data as *mut u32, count))));
         let shifts = table("raw view shifts by view heap slot")
             .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
@@ -1329,7 +1329,7 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
-            let strides = h.strides.as_ref().map(|s| s.2.clone());
+            let strides = h.strides.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, strides);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
@@ -2105,7 +2105,7 @@ impl HostHeap {
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.1)
+        self.strides.as_ref().map(|s| s.0)
     }
 
     /// The GPU address of the table of raw view shifts by host slot (view
@@ -2143,12 +2143,12 @@ impl HostHeap {
     /// (`larp_shader::emit::SLOT_STRIDES`), written outside the title's view writes:
     /// kept with [`table_atomics`] only ([`write_stride`]).
     pub(crate) fn set_stride(&self, index: u32, stride_val: u32) {
-        write_stride(self.strides.as_ref().map(|s| &*s.2), index, stride_val);
+        write_stride(self.strides.as_ref().map(|s| &*s.1), index, stride_val);
     }
 
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
-        self.strides.as_ref().map(|s| &s.0)
+        self.strides.as_ref().map(|s| &s.1.buffer)
     }
 
     /// Makes host slot `index` (title slot `handle`) null again if it shows
@@ -2532,7 +2532,7 @@ impl HostHeap {
         // bits); readers of the stride mask them off.
         let kind = view.map_or(0, view_kind);
         let stride_val = stride.unwrap_or(0) | kind;
-        if let Some((_, _, strides)) = &self.strides {
+        if let Some((_, strides)) = &self.strides {
             strides.write(index, stride_val);
         }
         let word = (index as usize) >> 6;
@@ -4195,22 +4195,26 @@ fn table_atomics() -> bool {
 /// (`larp_shader::emit::SLOT_STRIDES`): the dwords shaders read, mapped, and (with
 /// `LARP_OPT_VIEW_MIRROR`, or with [`table_atomics`]) what each holds in memory of ours,
 /// so that a store of the value a dword has skips the write-combined mapping.
-pub(crate) struct Strides {
+pub(crate) struct Strides<B = ID3D12Resource> {
+    /// Owns the mapped memory, including when `stage::REGION` holds
+    /// the first heap's table after the title has released that heap.
+    buffer: B,
     card: *mut u32,
     /// The copy: of the title's slots with `LARP_OPT_VIEW_MIRROR` alone (as before the
     /// table was kept for other slots), of the whole table with [`table_atomics`], else
     /// empty (every store goes to the mapping).
     held: Box<[std::sync::atomic::AtomicU32]>,
 }
-// SAFETY: the mapping stands for the run; a slot's dword is updated atomically
-// in `held` and written volatile to the upload mapping ([`Strides::write`]).
-unsafe impl Send for Strides {}
+// SAFETY: `buffer` owns the mapping for as long as `Strides` lives; a slot's
+// dword is updated atomically in `held` and written volatile to the upload
+// mapping ([`Strides::write`]).
+unsafe impl Send for Strides<ID3D12Resource> {}
 // SAFETY: as above.
-unsafe impl Sync for Strides {}
+unsafe impl Sync for Strides<ID3D12Resource> {}
 
-impl Strides {
-    /// Over the table mapped at `card`, of a heap with `count` title slots.
-    fn new(card: *mut u32, count: u32) -> Self {
+impl<B> Strides<B> {
+    /// Over the table mapped at `card` in `buffer`, of a heap with `count` title slots.
+    fn new(buffer: B, card: *mut u32, count: u32) -> Self {
         let len = if table_atomics() {
             larp_shader::emit::SLOT_STRIDES_COUNT as usize
         } else if crate::perf_flags::opt_view_mirror() {
@@ -4218,7 +4222,11 @@ impl Strides {
         } else {
             0
         };
-        Self { card, held: (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() }
+        Self::with_held(buffer, card, len)
+    }
+
+    fn with_held(buffer: B, card: *mut u32, len: usize) -> Self {
+        Self { buffer, card, held: (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() }
     }
 
     /// Slot `index`'s dword is `val`: stored unless the copy says it holds that.
@@ -8217,6 +8225,39 @@ mod tests {
     }
 
     #[test]
+    fn strides_keeps_backing_buffer_alive_for_stage_writes_after_heap_drops() {
+        use std::cell::UnsafeCell;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Backing {
+            drops: Arc<AtomicUsize>,
+            word: Box<UnsafeCell<u32>>,
+        }
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let backing = Backing { drops: drops.clone(), word: Box::new(UnsafeCell::new(0)) };
+        let card = backing.word.get();
+        // One test word, the production mapped-owner constructor and the
+        // existing held-word path, without initializing the host or switches.
+        let heap = Arc::new(Strides::with_held(backing, card, 1));
+        let stage = Arc::clone(&heap);
+        drop(heap);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        stage.write(0, 4);
+        // SAFETY: stage owns the backing of this single mapped test word;
+        // no other thread or reader accesses it during the write.
+        assert_eq!(unsafe { stage.buffer.word.get().read_volatile() }, 4);
+        drop(stage);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn shifts_keeps_backing_buffer_alive_after_heap_handle_drops() {
         use std::rc::Rc;
         use std::sync::Arc;
@@ -8285,7 +8326,7 @@ mod tests {
         }
         let heap = HostHeap::new(false, 64).expect("a host view heap");
         let stride = |index: u32| {
-            let (_, _, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
+            let (_, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
             // SAFETY: inside the table's mapping, which the heap owns.
             unsafe { data.card.add(index as usize).read_volatile() }
         };
