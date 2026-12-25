@@ -21638,7 +21638,7 @@ impl Host {
         for (handle, hosted) in drained.unbind {
             crate::texevents::linger(handle, hosted, number);
         }
-        if !drained.uploads.is_empty() {
+        if !drained.uploads.is_empty() || !drained.unfilled.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
             let list = self.pre_list(pre, crate::queues::SEND_EVENT_TEXTURES, "the texture events' uploads");
@@ -21662,8 +21662,15 @@ impl Host {
                 .filter(|(h, _)| h.ready())
                 .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
                 .collect();
-            let to_read: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 16]> =
-                textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
+            // (One whose first copy could not be made only moves: a list may
+            // have been recorded with a view of it.)
+            let unfilled = drained.unfilled.iter().filter_map(|(_, h)| h.made());
+            let to_read: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 16]> = textures
+                .iter()
+                .map(|(_, texture)| *texture)
+                .chain(unfilled)
+                .map(|texture| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read))
+                .collect();
             // SAFETY: an open list; live textures and upload buffers (retired
             // below, held by the drain until then), footprints inside them.
             unsafe {
@@ -21692,14 +21699,24 @@ impl Host {
                 }
             }
             crate::cardzones::layer_close_deferred(&list);
+            let first: smallvec::SmallVec<[u64; 4]> =
+                drained.uploads.iter().filter(|u| u.hosted.unfilled()).map(|u| u.address).collect();
             for (h, _) in &textures {
                 h.set_sent(number);
+            }
+            crate::texevents::filled(&first);
+            for (_, h) in &drained.unfilled {
+                h.drained();
             }
         }
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.own_buffer()),
         );
+        // Before the submission's lists, which would read them.
+        for slot in crate::texevents::slots_unfilled(&drained.unfilled) {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -44050,6 +44067,9 @@ fn copy_submission_path(
         CopySubmissionPath::SeparateExecutePerRun
     }
 }
+
+#[cfg(test)]
+mod placed_drain_tests;
 
 #[cfg(test)]
 mod copy_enhanced_barrier_tests {

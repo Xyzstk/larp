@@ -5838,6 +5838,7 @@ fn make_event_found(
                 crate::texevents::Miss::Other => crate::nullviews::OTHER_DESC,
                 crate::texevents::Miss::NoMemory => crate::nullviews::NO_MEMORY,
                 crate::texevents::Miss::Creation => crate::nullviews::CREATION,
+                crate::texevents::Miss::NotFilled => crate::nullviews::NOT_FILLED,
             });
             return None;
         }
@@ -8610,6 +8611,43 @@ mod tests {
         assert!(s.make(0, By::Drain));
         assert_eq!(s.state(0), (written, new_at, None));
         assert!(!crate::texevents::test_freed(s.slot(0)));
+    }
+
+    /// A placed texture whose first copy a drain could not make is shown by no
+    /// slot: one made of it before is made null, waits though its record is a
+    /// copied one, and shows it once a copy is sent.
+    #[test]
+    fn a_slot_of_a_texture_with_no_contents_reads_null_until_its_copy_is_sent() {
+        const ADDRESS: u64 = 0x7e57_3000_0000;
+        let Some(mut s) = Streamed::new() else { return };
+        let (other, other_at) = streamed(true);
+        let other = s.handle(&other);
+        let texture = streamed_texture();
+        let at = raw(&texture);
+        let placed = crate::texevents::unfilled_tests::Placed::new(ADDRESS, STREAMED_KEY, texture);
+        let key = s.write(0, streamed_view(other), false);
+        assert!(s.make(0, By::Drain));
+        assert_eq!(s.state(0), (key, other_at, None));
+        // The slot given to the placed texture before its drain is made at once.
+        let key = s.write(0, streamed_view(ADDRESS), false);
+        assert!(s.make(0, By::Drain));
+        assert_eq!(s.state(0), (key, at, None));
+
+        placed.hosted.drained();
+        let slots = crate::texevents::slots_unfilled(&[(ADDRESS, placed.hosted.clone())]);
+        assert_eq!(slots, [s.slot(0)]);
+        s.heap.remake(0, s.slot(0), By::Drain);
+        assert_eq!(s.state(0), (0, 0, Some(false)));
+        // A bind, the slot-upkeep worker and the next drain leave it so.
+        s.make(0, By::Draw);
+        s.make(0, By::Ahead);
+        assert!(crate::texevents::due().is_empty());
+        assert_eq!(s.state(0), (0, 0, Some(false)));
+
+        placed.hosted.set_sent(1);
+        assert_eq!(crate::texevents::due(), [s.slot(0)]);
+        assert!(s.make(0, By::Drain));
+        assert_eq!(s.state(0), (key, at, None));
     }
 
     /// A placed view of a title buffer.
