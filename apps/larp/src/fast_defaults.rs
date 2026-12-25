@@ -33,6 +33,10 @@
 //!   `LARP_NATIVE_COMPUTE_QUEUE` is for, but that was only measured against
 //!   five without it. Where `auto` settles on the title's own threads, five
 //!   would do what eight do otherwise.
+//! - `LARP_MIP_AHEAD_PRESSURE`: the textures it does not make ahead are all
+//!   made by the next drain, on the thread that submits. A full card stays at
+//!   the level it acts from, so that thread would make them for most of the
+//!   run on the cards with the least room.
 
 use std::ffi::{OsStr, OsString};
 
@@ -206,6 +210,7 @@ mod tests {
             "LARP_D3D12_DEFERRED_RT_BARRIERS",
             "LARP_DRIVER_CACHE_TRIM",
             "LARP_MERGE_TITLE_LISTS",
+            "LARP_MIP_AHEAD_PRESSURE",
             "LARP_SUBRENDER_WORKERS",
         ] {
             assert!(all().iter().all(|o| o.0 != name), "{name}");

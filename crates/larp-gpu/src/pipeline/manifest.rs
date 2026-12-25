@@ -377,6 +377,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TEXHEAP_FIT",
     // Which reads a streamed texture's levels arrive by, not what they hold.
     "LARP_MIP_GAP_REPAIR",
+    // When streamed texture allocations are made, never their descriptions.
+    "LARP_MIP_AHEAD_PRESSURE",
     "LARP_COMMIT_PRESSURE",
     "LARP_FSR_VERSION",
     // Whether DLSS super resolution is given the title's reactive mask
@@ -2324,6 +2326,8 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_FRAME_WAITABLE_TIMER")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
         assert!(!affects_blobs(OsStr::new("LARP_MIP_REUSE_FOOTPRINTS")));
+        assert!(RUNTIME_ONLY.contains(&"LARP_MIP_AHEAD_PRESSURE"));
+        assert!(!affects_blobs(OsStr::new("LARP_MIP_AHEAD_PRESSURE")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DUMP_TARGETS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FRAMES"));
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FULL"));

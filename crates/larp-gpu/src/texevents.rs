@@ -741,6 +741,23 @@ fn allocator_failure_is_permanent(ready_before: bool, ready_after: bool) -> bool
     ready_before && ready_after
 }
 
+/// The zero sentinel is never a completed copy; same-queue ordering is not
+/// sufficient to retire the coarser streaming set.
+fn mip_copy_completed(sent: u64, finished: u64) -> bool {
+    sent != 0 && sent <= finished
+}
+
+#[cfg(test)]
+#[test]
+fn mip_copy_completion_requires_a_published_finished_submission() {
+    assert!(!mip_copy_completed(0, 0));
+    assert!(!mip_copy_completed(0, u64::MAX));
+    assert!(!mip_copy_completed(9, 8));
+    assert!(mip_copy_completed(9, 9));
+    assert!(mip_copy_completed(9, 10));
+    assert!(mip_copy_completed(u64::MAX, u64::MAX));
+}
+
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
@@ -919,6 +936,14 @@ impl Hosted {
     /// List-owned slots use the graphics send fence instead.
     pub(crate) fn defer_mip_visibility(&self) {
         self.wait_for_completion.store(true, Relaxed);
+    }
+
+    /// Stronger than ordered_at: a replacement mip chain may retire its
+    /// coarser sibling only after the submission carrying its complete
+    /// first copy has finished. The first drain can be only partial.
+    pub(crate) fn completed_mip_chain(&self, finished: u64) -> bool {
+        let sent = self.sent.load(Acquire);
+        mip_copy_completed(sent, finished) && !self.unmade()
     }
 
     fn ordered_at(&self, finished: u64) -> bool {
@@ -8243,6 +8268,7 @@ fn unseen_mips_publish_only_after_the_owning_submission_finishes() {
     let mut hosted = Hosted::described(Default::default(), [0; 14], MIP_HANDLE);
     hosted.streaming = true;
     assert!(hosted.unseen_mip());
+    assert!(!hosted.completed_mip_chain(u64::MAX));
     let hosted = Arc::new(hosted);
     let writer = hosted.clone();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -8265,9 +8291,15 @@ fn unseen_mips_publish_only_after_the_owning_submission_finishes() {
     assert!(!hosted.unseen_mip());
     assert!(!hosted.ordered_at(3));
     assert!(hosted.ordered_at(4));
+    assert!(!hosted.completed_mip_chain(3));
+    assert!(hosted.completed_mip_chain(4));
     let ordered = Hosted::never_made();
     ordered.set_sent(4);
     assert!(ordered.ordered_at(3));
+    // Same-queue ordering is enough for some readers, not for retiring
+    // the previously complete coarser streaming set.
+    assert!(!ordered.completed_mip_chain(3));
+    assert!(ordered.completed_mip_chain(4));
 }
 
 #[cfg(test)]

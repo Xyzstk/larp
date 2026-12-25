@@ -846,6 +846,7 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
         return;
     }
     let pressure = crate::commit_pressure::current();
+    let card_hot = ahead_card_hot();
     let mut last: Option<&Arc<Hosted>> = None;
     for op in &queued[from..] {
         let hosted = match op {
@@ -854,7 +855,7 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
         };
         // (A change's upload or copies and its showing name one texture.)
         if last.is_none_or(|l| !Arc::ptr_eq(l, hosted)) {
-            ahead(hosted, pressure);
+            ahead(hosted, pressure, card_hot);
         }
         last = Some(hosted);
     }
@@ -878,6 +879,8 @@ enum AheadEnqueue {
     Settled,
     /// Skipped before queuing because commit pressure is critical.
     CriticalPressure,
+    /// Skipped before queuing because cached streaming pressure is elevated.
+    CardPressure,
     /// Worker queue had no free slot; left to the drain (`AHEAD_NO_PLACE`).
     NoPlace,
 }
@@ -887,6 +890,7 @@ enum AheadEnqueue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AheadSkip {
     CriticalPressure,
+    CardPressure,
     Dropped,
     Settled,
 }
@@ -896,6 +900,8 @@ enum AheadSkip {
 struct AheadSkipCounters {
     critical_enqueue: AtomicU64,
     critical_worker: AtomicU64,
+    card_enqueue: AtomicU64,
+    card_worker: AtomicU64,
     dropped: AtomicU64,
     settled: AtomicU64,
 }
@@ -905,6 +911,8 @@ struct AheadSkipCounters {
 struct AheadSkips {
     critical_enqueue: u64,
     critical_worker: u64,
+    card_enqueue: u64,
+    card_worker: u64,
     dropped: u64,
     settled: u64,
 }
@@ -914,9 +922,16 @@ impl AheadSkips {
         self.critical_enqueue.saturating_add(self.critical_worker)
     }
 
+    fn card_total(self) -> u64 {
+        self.card_enqueue.saturating_add(self.card_worker)
+    }
+
+    fn pressure_total(self) -> u64 {
+        self.critical_total().saturating_add(self.card_total())
+    }
+
     fn any(self) -> bool {
-        self.critical_enqueue > 0
-            || self.critical_worker > 0
+        self.pressure_total() > 0
             || self.dropped > 0
             || self.settled > 0
     }
@@ -927,6 +942,8 @@ impl AheadSkipCounters {
         Self {
             critical_enqueue: AtomicU64::new(0),
             critical_worker: AtomicU64::new(0),
+            card_enqueue: AtomicU64::new(0),
+            card_worker: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             settled: AtomicU64::new(0),
         }
@@ -939,6 +956,7 @@ impl AheadSkipCounters {
     fn record_worker_skip(&self, skip: AheadSkip) {
         match skip {
             AheadSkip::CriticalPressure => self.critical_worker.fetch_add(1, Relaxed),
+            AheadSkip::CardPressure => self.card_worker.fetch_add(1, Relaxed),
             AheadSkip::Dropped => self.dropped.fetch_add(1, Relaxed),
             AheadSkip::Settled => self.settled.fetch_add(1, Relaxed),
         };
@@ -948,6 +966,8 @@ impl AheadSkipCounters {
         AheadSkips {
             critical_enqueue: self.critical_enqueue.swap(0, Relaxed),
             critical_worker: self.critical_worker.swap(0, Relaxed),
+            card_enqueue: self.card_enqueue.swap(0, Relaxed),
+            card_worker: self.card_worker.swap(0, Relaxed),
             dropped: self.dropped.swap(0, Relaxed),
             settled: self.settled.swap(0, Relaxed),
         }
@@ -960,10 +980,27 @@ fn ahead_allowed_under(pressure: crate::commit_pressure::CommitPressure) -> bool
     pressure != crate::commit_pressure::CommitPressure::Critical
 }
 
+/// Whether the textures are left to the drains because of the streaming
+/// pressure (`LARP_MIP_AHEAD_PRESSURE`, off by default). Their copies are
+/// queued already, so this moves their creation to the thread that submits
+/// and does not save it; a card over its target stays at this level.
+/// Cached, hysteretic streaming pressure: no budget query or allocation lock here.
+fn ahead_card_hot() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    ahead_card_hot_at(crate::cardmem::pressure_level(), || {
+        *ON.get_or_init(|| larp_core::switch::on("LARP_MIP_AHEAD_PRESSURE"))
+    })
+}
+
+fn ahead_card_hot_at(level: u32, enabled: impl FnOnce() -> bool) -> bool {
+    level >= crate::cardmem::CARD_OVER_MOST && enabled()
+}
+
 fn enqueue_ahead<T>(
     item: &Arc<T>,
     settled: bool,
     pressure: crate::commit_pressure::CommitPressure,
+    card_hot: bool,
     push: impl FnOnce(Weak<T>) -> bool,
 ) -> AheadEnqueue {
     if settled {
@@ -971,6 +1008,9 @@ fn enqueue_ahead<T>(
     }
     if !ahead_allowed_under(pressure) {
         return AheadEnqueue::CriticalPressure;
+    }
+    if card_hot {
+        return AheadEnqueue::CardPressure;
     }
     if push(Arc::downgrade(item)) {
         AheadEnqueue::Queued
@@ -983,6 +1023,9 @@ fn record_ahead_enqueue(outcome: AheadEnqueue, skips: &AheadSkipCounters, no_pla
     match outcome {
         AheadEnqueue::Queued | AheadEnqueue::Settled => {}
         AheadEnqueue::CriticalPressure => skips.record_enqueue_critical(),
+        AheadEnqueue::CardPressure => {
+            skips.card_enqueue.fetch_add(1, Relaxed);
+        }
         AheadEnqueue::NoPlace => {
             if let Some(counter) = no_place {
                 counter.fetch_add(1, Relaxed);
@@ -996,7 +1039,8 @@ fn record_ahead_enqueue(outcome: AheadEnqueue, skips: &AheadSkipCounters, no_pla
 /// made (`Host::mips_send`). Does not wait for a place in the workers'
 /// queue, nor for a worker to make anything: with no place left
 /// (diagnostics builds count the missed queue slot), under critical commit
-/// pressure (counted without bumping `AHEAD_NO_PLACE`), or with no pool, the
+/// pressure or elevated streaming pressure (counted without bumping
+/// `AHEAD_NO_PLACE`), or with no pool, the
 /// drain makes it as before. The hand-over itself pushes onto a shared queue:
 /// it shares the queue mutex with workers' pops and wakes the pool's lead
 /// worker if that sleeps, or another past [`AHEAD_BACKLOG`], so it is short,
@@ -1007,12 +1051,12 @@ fn record_ahead_enqueue(outcome: AheadEnqueue, skips: &AheadSkipCounters, no_pla
 /// the work queue mutex is leaf-only and used only for the hand-over. The
 /// workers take neither the handles' lock nor `OPS`: they hold no lock of
 /// this module while making a texture.
-fn ahead(hosted: &Arc<Hosted>, pressure: crate::commit_pressure::CommitPressure) {
+fn ahead(hosted: &Arc<Hosted>, pressure: crate::commit_pressure::CommitPressure, card_hot: bool) {
     #[cfg(feature = "diagnostics")]
     let no_place = Some(&AHEAD_NO_PLACE);
     #[cfg(not(feature = "diagnostics"))]
     let no_place = None;
-    let outcome = enqueue_ahead(hosted, hosted.settled(), pressure, |weak| {
+    let outcome = enqueue_ahead(hosted, hosted.settled(), pressure, card_hot, |weak| {
         ahead_thread().is_none_or(|queue| queue.push(weak))
     });
     record_ahead_enqueue(outcome, &AHEAD_SKIPS, no_place);
@@ -1044,6 +1088,7 @@ fn ahead_thread() -> Option<&'static AheadQueue> {
                 if let Err(skip) = make_ahead_of(
                     hosted,
                     crate::commit_pressure::current(),
+                    ahead_card_hot(),
                     Hosted::settled,
                     Hosted::make_ahead,
                 ) {
@@ -1069,16 +1114,21 @@ pub(crate) fn ahead_no_place() -> u64 {
 }
 
 /// One texture for the worker pool that makes textures ahead: made with `make`
-/// if commit pressure is not critical, it still lives, and `settled` says none
+/// if commit pressure is not critical, streaming pressure is not elevated, it still
+/// lives, and `settled` says none
 /// made it yet.
 fn make_ahead_of<T>(
     item: Weak<T>,
     pressure: crate::commit_pressure::CommitPressure,
+    card_hot: bool,
     settled: impl FnOnce(&T) -> bool,
     make: impl FnOnce(&T),
 ) -> Result<(), AheadSkip> {
     if !ahead_allowed_under(pressure) {
         return Err(AheadSkip::CriticalPressure);
+    }
+    if card_hot {
+        return Err(AheadSkip::CardPressure);
     }
     let Some(item) = item.upgrade() else { return Err(AheadSkip::Dropped) };
     if settled(&item) {
@@ -2581,6 +2631,7 @@ trait StoreTexture: Clone {
     fn same(&self, other: &Self) -> bool;
     fn unmade(&self) -> bool;
     fn bytes(&self) -> Option<u64>;
+    fn complete_for_reclaim(&self, finished: u64) -> bool;
     fn placement(&self) -> Option<&crate::texheap::Placement>;
 
     fn leaving(&self) -> bool {
@@ -2601,6 +2652,10 @@ impl StoreTexture for Arc<Hosted> {
     /// store does not keep it, nor drop a coarser one for it.)
     fn bytes(&self) -> Option<u64> {
         if self.as_ref().unmade() { None } else { self.as_ref().bytes() }
+    }
+
+    fn complete_for_reclaim(&self, finished: u64) -> bool {
+        self.as_ref().completed_mip_chain(finished) && StoreTexture::bytes(self).is_some()
     }
 
     fn placement(&self) -> Option<&crate::texheap::Placement> {
@@ -2772,14 +2827,15 @@ impl<T: StoreTexture> Store<T> {
     }
 
     /// A finer set of `name`'s source in the store that a handle of
-    /// description `key` could be given ([`Store::find`]): made, and of that
-    /// description. Only such a set lets a coarser one go.
-    /// A pending texture (unmade() == false) does not have allocated bytes yet.
+    /// description `key` could be given ([`Store::find`]): completed first
+    /// copy and of that description. Allocation or a partial drain alone
+    /// cannot safely replace a kept coarser set.
     fn has_usable_finer(&self, name: Name, key: &[u32; 14]) -> bool {
+        let finished = crate::host::finished();
         self.by_content.finer(name).any(|first| {
             self.by_name
                 .get(&Name { first, ..name })
-                .is_some_and(|s| s.key == *key && s.hosted.bytes().is_some())
+                .is_some_and(|s| s.key == *key && s.hosted.complete_for_reclaim(finished))
         })
     }
 
@@ -2834,16 +2890,18 @@ impl<T: StoreTexture> Store<T> {
 
     /// Drops older coarser kept entries (`entry.first > name.first`) for the
     /// same `(path, index)` when a finer level set is inserted or kept, if
-    /// the finer one is made, the coarser ones are of its description, and
-    /// the store is short of room ([`Store::short_of_room`]).
+    /// the finer one's first complete copy has finished, the coarser ones are
+    /// of its description, and the store is short of room ([`Store::short_of_room`]).
     /// Retaining the index in place avoids allocating a temporary name list.
     fn drop_coarser_kept(&mut self, name: Name, frame: u64) {
-        let Some(finer_key) = self.by_name.get(&name).filter(|s| s.hosted.bytes().is_some()).map(|s| s.key) else {
-            return;
-        };
         if !self.short_of_room(0) {
             return;
         }
+        let finished = crate::host::finished();
+        let Some(finer_key) = self.by_name.get(&name).filter(|s| s.hosted.complete_for_reclaim(finished)).map(|s| s.key)
+        else {
+            return;
+        };
         let key = (name.path, name.index);
         let mut empty = false;
         if let Some(levels) = self.by_content.0.get_mut(&key) {
@@ -7046,18 +7104,22 @@ fn ahead_skips_line(skips: AheadSkips) -> Option<String> {
     }
     Some(format!(
         "mip handles: mip-ahead skipped since the last line: {} jobs for critical commit pressure \
-         ({} before enqueue, {} on worker), {} dropped, {} already settled",
+         ({} before enqueue, {} on worker), {} dropped, {} already settled; \
+         {} jobs for elevated streaming pressure ({} before enqueue, {} on worker)",
         skips.critical_total(),
         skips.critical_enqueue,
         skips.critical_worker,
         skips.dropped,
         skips.settled,
+        skips.card_total(),
+        skips.card_enqueue,
+        skips.card_worker,
     ))
 }
 
 /// The periodic line, beside the allocator's (`crate::host`): in a
 /// diagnostics build the handles' counts per frame and any worker mip-ahead
-/// skips; in every build mip-ahead skips caused by critical commit pressure
+/// skips; in every build mip-ahead skips caused by critical commit or elevated streaming pressure
 /// and the premises found wrong since the start, when one of the counts moved
 /// since the line last said them, and likewise the handles left short of
 /// levels ([`SHORT`]).
@@ -7177,7 +7239,7 @@ pub(crate) fn line(frames: f64) {
                 stored - kept,
             );
         }
-        if ahead_skips.critical_total() == 0
+        if ahead_skips.pressure_total() == 0
             && let Some(skip_line) = ahead_skips_line(ahead_skips)
         {
             tracing::debug!("{skip_line}");
@@ -7185,7 +7247,7 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
-    if ahead_skips.critical_total() > 0
+    if ahead_skips.pressure_total() > 0
         && let Some(skip_line) = ahead_skips_line(ahead_skips)
     {
         tracing::info!("{skip_line}");
@@ -7218,7 +7280,8 @@ mod make_ahead_tests {
     use crate::commit_pressure::CommitPressure;
 
     use super::{
-        AheadEnqueue, AheadSkip, AheadSkipCounters, AheadSkips, ahead_skips_line, enqueue_ahead, make_ahead_of,
+        AheadEnqueue, AheadSkip, AheadSkipCounters, AheadSkips, ahead_card_hot_at, ahead_skips_line, enqueue_ahead,
+        make_ahead_of,
         record_ahead_enqueue,
     };
 
@@ -7226,7 +7289,7 @@ mod make_ahead_tests {
     fn makes_a_live_unsettled_texture_once() {
         let live = Arc::new(5u32);
         let made = Cell::new(Vec::new());
-        let ran = make_ahead_of(Arc::downgrade(&live), CommitPressure::Normal, |_| false, |v| made.set(vec![*v]));
+        let ran = make_ahead_of(Arc::downgrade(&live), CommitPressure::Normal, false, |_| false, |v| made.set(vec![*v]));
         assert_eq!(ran, Ok(()));
         assert_eq!(made.take(), vec![5]);
 
@@ -7234,6 +7297,7 @@ mod make_ahead_tests {
         let tight = make_ahead_of(
             Arc::downgrade(&live),
             CommitPressure::Tight,
+            false,
             |_| false,
             |_| calls.set(calls.get() + 1),
         );
@@ -7247,13 +7311,13 @@ mod make_ahead_tests {
         let skips = AheadSkipCounters::new();
         // Let go before a worker reached it: not upgraded, not made.
         let gone = Arc::downgrade(&Arc::new(1u32));
-        let err = make_ahead_of(gone, CommitPressure::Normal, |_| false, |_| calls.set(calls.get() + 1))
+        let err = make_ahead_of(gone, CommitPressure::Normal, false, |_| false, |_| calls.set(calls.get() + 1))
             .expect_err("dropped target should skip");
         assert_eq!(err, AheadSkip::Dropped);
         skips.record_worker_skip(err);
 
         let never: Weak<u32> = Weak::new();
-        let err = make_ahead_of(never, CommitPressure::Normal, |_| false, |_| calls.set(calls.get() + 1))
+        let err = make_ahead_of(never, CommitPressure::Normal, false, |_| false, |_| calls.set(calls.get() + 1))
             .expect_err("empty weak should skip");
         assert_eq!(err, AheadSkip::Dropped);
         skips.record_worker_skip(err);
@@ -7263,6 +7327,7 @@ mod make_ahead_tests {
         let err = make_ahead_of(
             Arc::downgrade(&settled),
             CommitPressure::Normal,
+            false,
             |_| true,
             |_| calls.set(calls.get() + 1),
         )
@@ -7273,7 +7338,7 @@ mod make_ahead_tests {
 
         assert_eq!(
             skips.take(),
-            AheadSkips { critical_enqueue: 0, critical_worker: 0, dropped: 2, settled: 1 },
+            AheadSkips { critical_enqueue: 0, critical_worker: 0, dropped: 2, settled: 1, ..AheadSkips::default() },
         );
         assert_eq!(skips.take(), AheadSkips::default());
 
@@ -7281,7 +7346,7 @@ mod make_ahead_tests {
         let live = Arc::new(3u32);
         for pressure in [CommitPressure::Normal, CommitPressure::Tight] {
             assert_eq!(
-                make_ahead_of(Arc::downgrade(&live), pressure, |v| *v != 3, |_| calls.set(calls.get() + 1)),
+                make_ahead_of(Arc::downgrade(&live), pressure, false, |v| *v != 3, |_| calls.set(calls.get() + 1)),
                 Ok(()),
             );
         }
@@ -7295,7 +7360,7 @@ mod make_ahead_tests {
         drop(strong);
         assert_eq!(weak.strong_count(), 0);
         assert_eq!(
-            make_ahead_of(weak, CommitPressure::Normal, |_| false, |_| panic!("a texture let go is never made")),
+            make_ahead_of(weak, CommitPressure::Normal, false, |_| false, |_| panic!("a texture let go is never made")),
             Err(AheadSkip::Dropped),
         );
     }
@@ -7308,7 +7373,7 @@ mod make_ahead_tests {
 
         // Enqueue-side under Critical: unsettled target is skipped and counted without touching no_place.
         let push_calls = Cell::new(0);
-        let outcome = enqueue_ahead(&live, false, CommitPressure::Critical, |_| {
+        let outcome = enqueue_ahead(&live, false, CommitPressure::Critical, false, |_| {
             push_calls.set(push_calls.get() + 1);
             true
         });
@@ -7318,7 +7383,7 @@ mod make_ahead_tests {
         assert_eq!(no_place.load(Relaxed), 0);
 
         // Decoy: already-settled target under Critical does not count as a pressure skip.
-        let settled_outcome = enqueue_ahead(&live, true, CommitPressure::Critical, |_| {
+        let settled_outcome = enqueue_ahead(&live, true, CommitPressure::Critical, false, |_| {
             push_calls.set(push_calls.get() + 1);
             true
         });
@@ -7329,7 +7394,7 @@ mod make_ahead_tests {
 
         // Queue full under non-critical pressure increments no_place, not critical skips.
         for pressure in [CommitPressure::Normal, CommitPressure::Tight] {
-            let full_outcome = enqueue_ahead(&live, false, pressure, |_| false);
+            let full_outcome = enqueue_ahead(&live, false, pressure, false, |_| false);
             assert_eq!(full_outcome, AheadEnqueue::NoPlace);
             record_ahead_enqueue(full_outcome, &skips, Some(&no_place));
         }
@@ -7341,6 +7406,7 @@ mod make_ahead_tests {
         let worker_err = make_ahead_of(
             Arc::downgrade(&live),
             CommitPressure::Critical,
+            false,
             |_| {
                 settled_checks.set(settled_checks.get() + 1);
                 false
@@ -7357,7 +7423,7 @@ mod make_ahead_tests {
         // Recovery under Tight and Normal: enqueues and runs make without incrementing skips or no_place.
         let mut recovered = Vec::new();
         for pressure in [CommitPressure::Tight, CommitPressure::Normal] {
-            let outcome = enqueue_ahead(&live, false, pressure, |weak| {
+            let outcome = enqueue_ahead(&live, false, pressure, false, |weak| {
                 recovered.push(weak);
                 true
             });
@@ -7365,7 +7431,7 @@ mod make_ahead_tests {
             record_ahead_enqueue(outcome, &skips, Some(&no_place));
             let weak = recovered.pop().expect("job queued once pressure recovered");
             assert_eq!(
-                make_ahead_of(weak, pressure, |_| false, |_| make_calls.set(make_calls.get() + 1)),
+                make_ahead_of(weak, pressure, false, |_| false, |_| make_calls.set(make_calls.get() + 1)),
                 Ok(()),
             );
         }
@@ -7373,7 +7439,7 @@ mod make_ahead_tests {
         assert_eq!(no_place.load(Relaxed), 2);
         assert_eq!(
             skips.take(),
-            AheadSkips { critical_enqueue: 1, critical_worker: 1, dropped: 0, settled: 0 },
+            AheadSkips { critical_enqueue: 1, critical_worker: 1, dropped: 0, settled: 0, ..AheadSkips::default() },
         );
     }
 
@@ -7391,18 +7457,18 @@ mod make_ahead_tests {
         };
 
         assert_eq!(
-            enqueue_ahead(&item, false, CommitPressure::Normal, |weak| push_bounded(&mut queue, weak)),
+            enqueue_ahead(&item, false, CommitPressure::Normal, false, |weak| push_bounded(&mut queue, weak)),
             AheadEnqueue::Queued,
         );
         assert_eq!(Arc::weak_count(&item), 1);
         assert_eq!(
-            enqueue_ahead(&item, false, CommitPressure::Normal, |weak| push_bounded(&mut queue, weak)),
+            enqueue_ahead(&item, false, CommitPressure::Normal, false, |weak| push_bounded(&mut queue, weak)),
             AheadEnqueue::NoPlace,
         );
 
         let queued = queue.pop_front().expect("queued job");
         let calls = Cell::new(0);
-        let err = make_ahead_of(queued, CommitPressure::Critical, |_| false, |_| calls.set(calls.get() + 1))
+        let err = make_ahead_of(queued, CommitPressure::Critical, false, |_| false, |_| calls.set(calls.get() + 1))
             .expect_err("critical pressure must skip queued job");
         assert_eq!(err, AheadSkip::CriticalPressure);
         skips.record_worker_skip(err);
@@ -7411,27 +7477,27 @@ mod make_ahead_tests {
         assert!(queue.is_empty());
 
         assert_eq!(
-            enqueue_ahead(&item, false, CommitPressure::Tight, |weak| push_bounded(&mut queue, weak)),
+            enqueue_ahead(&item, false, CommitPressure::Tight, false, |weak| push_bounded(&mut queue, weak)),
             AheadEnqueue::Queued,
         );
         assert_eq!(Arc::weak_count(&item), 1);
         let fresh = queue.pop_front().expect("queued fresh job");
         assert_eq!(
-            make_ahead_of(fresh, CommitPressure::Tight, |_| false, |_| calls.set(calls.get() + 1)),
+            make_ahead_of(fresh, CommitPressure::Tight, false, |_| false, |_| calls.set(calls.get() + 1)),
             Ok(()),
         );
         assert_eq!(calls.get(), 1);
         assert_eq!(Arc::weak_count(&item), 0);
 
         assert_eq!(
-            enqueue_ahead(&item, true, CommitPressure::Normal, |_| {
+            enqueue_ahead(&item, true, CommitPressure::Normal, false, |_| {
                 panic!("settled texture should not be queued")
             }),
             AheadEnqueue::Settled,
         );
         assert_eq!(
             skips.take(),
-            AheadSkips { critical_enqueue: 0, critical_worker: 1, dropped: 0, settled: 0 },
+            AheadSkips { critical_enqueue: 0, critical_worker: 1, dropped: 0, settled: 0, ..AheadSkips::default() },
         );
     }
 
@@ -7459,20 +7525,82 @@ mod make_ahead_tests {
             ahead_skips_line(snapshot).as_deref(),
             Some(
                 "mip handles: mip-ahead skipped since the last line: 5 jobs for critical commit pressure \
-                 (3 before enqueue, 2 on worker), 4 dropped, 5 already settled"
+                 (3 before enqueue, 2 on worker), 4 dropped, 5 already settled; \
+                 0 jobs for elevated streaming pressure (0 before enqueue, 0 on worker)"
             ),
         );
         assert_eq!(ahead_skips_line(counters.take()), None);
 
-        let non_pressure = AheadSkips { critical_enqueue: 0, critical_worker: 0, dropped: 1, settled: 2 };
+        let non_pressure = AheadSkips { critical_enqueue: 0, critical_worker: 0, dropped: 1, settled: 2, ..AheadSkips::default() };
         assert_eq!(non_pressure.critical_total(), 0);
         assert_eq!(
             ahead_skips_line(non_pressure).as_deref(),
             Some(
                 "mip handles: mip-ahead skipped since the last line: 0 jobs for critical commit pressure \
-                 (0 before enqueue, 0 on worker), 1 dropped, 2 already settled"
+                 (0 before enqueue, 0 on worker), 1 dropped, 2 already settled; \
+                 0 jobs for elevated streaming pressure (0 before enqueue, 0 on worker)"
             ),
         );
+    }
+
+    #[test]
+    fn mip_ahead_pressure_rollback_and_calm_fast_path() {
+        let boundary = crate::cardmem::CARD_OVER_MOST;
+        for level in 0..boundary {
+            assert!(!ahead_card_hot_at(level, || panic!("calm path never needs the switch")));
+        }
+        for level in [boundary, boundary + 1, u32::MAX] {
+            assert!(!ahead_card_hot_at(level, || false));
+            assert!(ahead_card_hot_at(level, || true));
+        }
+    }
+
+    #[test]
+    fn elevated_streaming_pressure_skips_only_speculation_and_recovers() {
+        let actual_queue: Vec<_> = (0..4).map(|_| Arc::new(8 * 1024 * 1024u64)).collect();
+        let mandatory = &actual_queue[0];
+        let skips = AheadSkipCounters::new();
+        let mut ahead_queue = Vec::new();
+        let bytes = Cell::new(0u64);
+        for item in &actual_queue {
+            let outcome = enqueue_ahead(item, false, CommitPressure::Normal, true, |_| {
+                panic!("no speculative queue access under elevated streaming pressure")
+            });
+            assert_eq!(outcome, AheadEnqueue::CardPressure);
+            record_ahead_enqueue(outcome, &skips, None);
+        }
+        // A job queued in a calm window is checked again by its worker.
+        assert_eq!(
+            enqueue_ahead(mandatory, false, CommitPressure::Normal, false, |weak| {
+                ahead_queue.push(weak);
+                true
+            }),
+            AheadEnqueue::Queued,
+        );
+        let err = make_ahead_of(ahead_queue.pop().unwrap(), CommitPressure::Normal, true, |_| false, |size| {
+            bytes.set(bytes.get() + *size);
+        }).expect_err("pressure rose after enqueue");
+        assert_eq!(err, AheadSkip::CardPressure);
+        skips.record_worker_skip(err);
+        assert_eq!(bytes.get(), 0);
+        // Actual title queue was not altered: its forced path can still make
+        // all 4 jobs. This counts synthetic payload, not measured VRAM.
+        for item in &actual_queue {
+            bytes.set(bytes.get() + **item);
+        }
+        assert_eq!(bytes.get(), 32 * 1024 * 1024);
+        let snapshot = skips.take();
+        assert_eq!(snapshot, AheadSkips { card_enqueue: 4, card_worker: 1, ..AheadSkips::default() });
+        assert_eq!(snapshot.pressure_total(), 5);
+        assert!(ahead_skips_line(snapshot).unwrap().ends_with("5 jobs for elevated streaming pressure (4 before enqueue, 1 on worker)"));
+        assert_eq!(skips.take(), AheadSkips::default());
+        assert_eq!(
+            make_ahead_of(Arc::downgrade(mandatory), CommitPressure::Tight, false, |_| false, |size| {
+                bytes.set(bytes.get() + *size);
+            }),
+            Ok(()),
+        );
+        assert_eq!(bytes.get(), 40 * 1024 * 1024);
     }
 
     #[test]
@@ -7494,6 +7622,7 @@ mod store_content_tests {
     struct FakeState {
         /// As `Hosted` has it: unset until its memory is asked for, then none if the host had none for it.
         bytes: std::sync::OnceLock<Option<u64>>,
+        completed: std::sync::atomic::AtomicBool,
         leaving: bool,
     }
 
@@ -7502,23 +7631,32 @@ mod store_content_tests {
 
     impl FakeTexture {
         fn made(bytes: u64) -> Self {
-            Self(Arc::new(FakeState { bytes: Some(bytes).into(), leaving: false }))
+            Self(Arc::new(FakeState { bytes: Some(bytes).into(), completed: true.into(), leaving: false }))
         }
 
         fn leaving(bytes: u64) -> Self {
-            Self(Arc::new(FakeState { bytes: Some(bytes).into(), leaving: true }))
+            Self(Arc::new(FakeState { bytes: Some(bytes).into(), completed: true.into(), leaving: true }))
         }
 
         fn unmade() -> Self {
-            Self(Arc::new(FakeState { bytes: None::<u64>.into(), leaving: false }))
+            Self(Arc::new(FakeState { bytes: None::<u64>.into(), completed: false.into(), leaving: false }))
         }
 
         fn pending() -> Self {
-            Self(Arc::new(FakeState { bytes: Default::default(), leaving: false }))
+            Self(Arc::new(FakeState { bytes: Default::default(), completed: false.into(), leaving: false }))
+        }
+
+        fn allocate(&self, bytes: u64) {
+            self.0.bytes.set(Some(bytes)).expect("pending until now");
+        }
+
+        fn complete_copy(&self) {
+            self.0.completed.store(true, Relaxed);
         }
 
         fn make(&self, bytes: u64) {
-            self.0.bytes.set(Some(bytes)).expect("pending until now");
+            self.allocate(bytes);
+            self.complete_copy();
         }
     }
 
@@ -7533,6 +7671,10 @@ mod store_content_tests {
 
         fn bytes(&self) -> Option<u64> {
             self.0.bytes.get().copied().flatten()
+        }
+
+        fn complete_for_reclaim(&self, _finished: u64) -> bool {
+            self.0.completed.load(Relaxed) && self.bytes().is_some()
         }
 
         fn placement(&self) -> Option<&crate::texheap::Placement> {
@@ -8358,7 +8500,7 @@ mod store_content_tests {
     }
 
     #[test]
-    fn pending_finer_does_not_replace_kept_coarser_until_allocated() {
+    fn pending_finer_does_not_replace_kept_coarser_until_copy_completes() {
         let coarse = name(3, 7, 6);
         let fine = name(3, 7, 2);
         let coarse_texture = FakeTexture::made(64);
@@ -8372,12 +8514,21 @@ mod store_content_tests {
         assert!(store.by_name.contains_key(&coarse));
         assert_eq!(store.kept_bytes, 64);
         assert!(store.deferred.is_empty());
-        // Pending store reuse is still allowed; only replacement requires allocated bytes.
+        // Pending store reuse is still allowed; only replacement requires copy completion.
         let (found, _) = store.find(fine, &[0; 14], 0).expect("pending reuse");
         assert!(found.same(&fine_texture));
         release(&mut store, fine, &found, 12);
-        fine_texture.make(128);
-        release(&mut store, fine, &fine_texture, 13);
+        fine_texture.allocate(128);
+        // Precreated but not copied: neither opportunistic replacement nor
+        // releasing a coarser texture may discard the last completed set.
+        store.drop_coarser_kept(fine, 13);
+        assert!(store.by_name.contains_key(&coarse));
+        assert_eq!(store.kept_bytes, 64);
+        assert!(store.deferred.is_empty());
+        assert!(!store.has_usable_finer(coarse, &[0; 14]));
+        fine_texture.complete_copy();
+        assert!(store.has_usable_finer(coarse, &[0; 14]));
+        release(&mut store, fine, &fine_texture, 14);
         assert!(!store.by_name.contains_key(&coarse));
         assert_eq!(store.kept_bytes, 128);
         assert_eq!(store.deferred.len(), 1);
@@ -8401,6 +8552,29 @@ mod store_content_tests {
         release(&mut store, fine, &pending, 22);
         assert!(!store.by_name.contains_key(&fine));
         assert!(store.find(coarse, &[0; 14], 0).is_some_and(|(t, _)| t.same(&coarse_texture)));
+        assert_consistent(&store);
+    }
+
+    #[test]
+    fn releasing_coarser_while_finer_is_allocated_but_incomplete_keeps_it() {
+        let coarse = name(3, 7, 6);
+        let fine = name(3, 7, 2);
+        let coarse_texture = FakeTexture::made(64);
+        let incomplete = FakeTexture::pending();
+        incomplete.allocate(128);
+        let mut store = roomy();
+        store.pressure_need = 1;
+        enter(&mut store, fine, &incomplete, 20);
+        keep(&mut store, coarse, &coarse_texture, 21);
+        store.drop_coarser_kept(fine, 21);
+        assert!(store.by_name.contains_key(&coarse));
+        assert_eq!(store.kept_bytes, 64);
+        assert!(store.deferred.is_empty());
+        incomplete.complete_copy();
+        store.drop_coarser_kept(fine, 22);
+        assert!(!store.by_name.contains_key(&coarse));
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(store.deferred.len(), 1);
         assert_consistent(&store);
     }
 
