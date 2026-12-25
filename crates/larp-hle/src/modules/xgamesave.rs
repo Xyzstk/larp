@@ -91,13 +91,14 @@ static ASYNC_COMMITS: LazyLock<bool> =
 static SAVE_FIFO: LazyLock<fifo::Fifo> = LazyLock::new(|| fifo::Fifo::new(4, 72 << 20));
 
 /// A normal function return and an orderly process shutdown both call this.
-/// Wait for accepted snapshots, not for callbacks that can reenter the title.
+/// Wait for admitted writes, not for callbacks that can reenter the title.
 pub fn drain_pending_commits() {
     if *ASYNC_COMMITS {
-        if let Err((jobs, bytes)) = SAVE_FIFO.seal_and_drain(Duration::from_secs(2)) {
+        if let Err(pending) = SAVE_FIFO.seal_and_drain(Duration::from_secs(2)) {
             tracing::warn!(
-                jobs,
-                bytes,
+                jobs = pending.jobs,
+                bytes = pending.bytes,
+                inline_writes = pending.inline_writes,
                 "game save: shutdown drain incomplete; pending saves not confirmed"
             );
         }
@@ -867,8 +868,11 @@ struct ReservedSave {
     permit: fifo::Permit<'static>,
 }
 impl ReservedSave {
-    fn activate(self) -> Result<ActiveSave, fifo::Refused> {
-        let turn = self.permit.activate()?;
+    fn activate(self) -> Result<ActiveSave, Self> {
+        let Ok(turn) = self.permit.activate() else {
+            // Keep the reservation alive through the caller's inline commit.
+            return Err(self);
+        };
         #[cfg(test)]
         latency_bench::ready(&self.snapshot);
         Ok(ActiveSave { save: self, turn })
@@ -2230,21 +2234,30 @@ extern "system" fn submit_async(
     };
     // Reserve BEFORE retaining the snapshot. No disk access and no FIFO ticket
     // during registration of an XAsync block (old providers can run cleanup).
-    let Some(permit) = snapshot_bytes(data).and_then(|bytes| SAVE_FIFO.reserve(bytes).ok()) else {
-        // The bounds are reached, or the title is ending: written here, in its
-        // turn, as without the switch. The title waits for the disk then, and no
-        // save is refused that the disk would have taken. (A turn is never held
-        // across the title's code, so this wait ends.)
-        return xasync::finished(block, id, data.submit());
+    let permit = match SAVE_FIFO.admit(snapshot_bytes(data)) {
+        fifo::Admission::Snapshot(permit) => permit,
+        fifo::Admission::Inline(inline) => {
+            // At capacity, or once the exit began: written here, in FIFO order,
+            // as without the switch. The fallback was counted atomically with
+            // the admission decision, before it could wait for its turn.
+            // After a drain too: the title's suspend/exit code may still run.
+            let hr = data.submit();
+            drop(inline);
+            return xasync::finished(block, id, hr);
+        }
     };
     let reserved = ReservedSave {
         snapshot: Arc::clone(data),
         permit,
     };
     xasync::pending_status(block, id, move || {
-        let snapshot = Arc::clone(&reserved.snapshot);
-        // (The title began to end since: the same, and the call ends with it.)
-        let active = reserved.activate().map_err(|_| snapshot.submit())?;
+        let active = reserved.activate().map_err(|reserved| {
+            // Shutdown sealed the FIFO after reservation. Keep it charged until
+            // this transaction returns, but release it before completion callbacks.
+            let hr = reserved.snapshot.submit();
+            drop(reserved);
+            hr
+        })?;
         Ok(move || active.run())
     })
 }

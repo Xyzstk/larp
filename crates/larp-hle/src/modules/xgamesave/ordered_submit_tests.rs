@@ -248,9 +248,13 @@ fn delete_quota_capacity_and_shutdown(root: &Path, name: &'static str, dir: &Pat
     };
     let busy = here(b"past the bound");
     wait_for_arrivals(7);
-    let (active, bytes) = SAVE_FIFO.seal_and_drain(Duration::ZERO).unwrap_err();
-    assert_eq!(active, 4, "what the title's own thread writes is not queued");
-    assert!(bytes >= 4 * 8);
+    let pending = SAVE_FIFO.seal_and_drain(Duration::ZERO).unwrap_err();
+    assert_eq!(
+        pending.jobs, 4,
+        "what the title's own thread writes is not queued"
+    );
+    assert_eq!(pending.inline_writes, 1);
+    assert!(pending.bytes >= 4 * 8);
     let sealed = here(b"while ending");
     wait_for_arrivals(8);
     close_update(this, u);
@@ -286,6 +290,196 @@ fn delete_quota_capacity_and_shutdown(root: &Path, name: &'static str, dir: &Pat
         read(&c, None).unwrap(),
         [("checkpoint".into(), b"while ending".to_vec())]
     );
+    // The title's exit functions run after the drain: a save they make is written.
+    assert_eq!(here(b"after drain").join().unwrap(), S_OK);
+    assert_eq!(
+        read(&c, None).unwrap(),
+        [("checkpoint".into(), b"after drain".to_vec())]
+    );
+}
+
+#[test]
+fn shutdown_drain_waits_for_fifth_inline_write_after_admitted_jobs_finish() {
+    if std::env::var_os("XGAMESAVE_INLINE_DRAIN_CHILD").is_none() {
+        let name = format!(
+            "{}::shutdown_drain_waits_for_fifth_inline_write_after_admitted_jobs_finish",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1"])
+            .env("LARP_ASYNC_SAVE_COMMITS", "1")
+            .env("XGAMESAVE_INLINE_DRAIN_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    assert!(*ASYNC_COMMITS);
+    let root = crash_tests::scratch("inline-drain");
+    std::fs::create_dir_all(&root).unwrap();
+    let name = "slot";
+    let dir = container_dir(&root, name);
+    let this = std::ptr::null();
+    let raw = raw_saves_lock();
+    let u = give(UpdateHandle::new(synthetic(name, b"queued", &dir)));
+    let mut admitted = Vec::new();
+    for _ in 0..4 {
+        let b = block();
+        assert_eq!(submit_async(this, u, b), S_OK);
+        admitted.push(b);
+    }
+    // Hold an observer turn right after the 4 admitted writes so the 5th inline
+    // fallback write stays parked after all 4 permits have dropped (`jobs == 0`).
+    wait_for_arrivals(4);
+    let gate = SAVE_FIFO.observer();
+    let fifth_dir = dir.clone();
+    let fifth = std::thread::spawn(move || {
+        let u = give(UpdateHandle::new(synthetic(name, b"fifth", &fifth_dir)));
+        let b = block();
+        assert_eq!(submit_async(std::ptr::null(), u, b), S_OK);
+        let hr = xasync::XAsyncGetStatus(b, false);
+        close_update(std::ptr::null(), u);
+        take(b);
+        hr
+    });
+    wait_for_arrivals(6);
+    close_update(this, u);
+    drop(raw);
+    for b in admitted {
+        assert_eq!(wait(b), S_OK);
+        take(b);
+    }
+    let end = Instant::now() + Duration::from_secs(60);
+    while SAVE_FIFO.pending().jobs != 0 {
+        assert!(Instant::now() < end, "admitted permits did not drop");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        SAVE_FIFO.seal_and_drain(Duration::ZERO),
+        Err(fifo::Pending {
+            jobs: 0,
+            bytes: 0,
+            inline_writes: 1,
+        }),
+        "fifth inline write is still parked behind the gate"
+    );
+    drop(gate);
+    assert_eq!(fifth.join().unwrap(), S_OK);
+    assert_eq!(SAVE_FIFO.seal_and_drain(Duration::from_secs(60)), Ok(()));
+    let c = Container {
+        dir,
+        name: name.into(),
+    };
+    assert_eq!(
+        read(&c, None).unwrap(),
+        [("checkpoint".into(), b"fifth".to_vec())]
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The exit begins while `submit_async` registers its block (here in the clean-up
+/// of the block's last call): that save is written on the title's thread, and
+/// the drain does not end before it is.
+#[test]
+fn shutdown_drain_waits_for_a_save_sealed_during_registration() {
+    if std::env::var_os("XGAMESAVE_SEALED_BEGIN_CHILD").is_none() {
+        let name = format!(
+            "{}::shutdown_drain_waits_for_a_save_sealed_during_registration",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1"])
+            .env("LARP_ASYNC_SAVE_COMMITS", "1")
+            .env("XGAMESAVE_SEALED_BEGIN_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    extern "system" fn left_behind(op: u32, data: *const xasync::ProviderData) -> HRESULT {
+        match op {
+            // SAFETY: the runtime passes valid provider data.
+            0 => xasync::XAsyncComplete(unsafe { (*data).block }, S_OK, 8), // begin
+            4 => assert!(SAVE_FIFO.seal_and_drain(Duration::ZERO).is_err()), // clean-up
+            _ => {}
+        }
+        S_OK
+    }
+    assert!(*ASYNC_COMMITS);
+    let root = crash_tests::scratch("sealed-begin");
+    let name = "slot";
+    let dir = container_dir(&root, name);
+    let b = block();
+    let none = std::ptr::null();
+    assert_eq!(
+        xasync::XAsyncBegin(b, std::ptr::null_mut(), none, none.cast(), Some(left_behind)),
+        S_OK
+    );
+    // SAFETY: our block; a title zeroes the runtime's words to use it again.
+    unsafe { (*b).internal = [0; 4] };
+    let raw = raw_saves_lock();
+    let (at, to) = (b as usize, dir.clone());
+    let save = std::thread::spawn(move || {
+        let u = give(UpdateHandle::new(synthetic(name, b"last", &to)));
+        let hr = submit_async(std::ptr::null(), u, at as *mut AsyncBlock);
+        close_update(std::ptr::null(), u);
+        hr
+    });
+    wait_for_arrivals(1);
+    let pending = SAVE_FIFO.seal_and_drain(Duration::ZERO).unwrap_err();
+    assert_eq!((pending.jobs, pending.inline_writes), (1, 0));
+    drop(raw);
+    assert_eq!(SAVE_FIFO.seal_and_drain(Duration::from_secs(60)), Ok(()));
+    let c = Container {
+        dir,
+        name: name.into(),
+    };
+    assert_eq!(
+        read(&c, None).unwrap(),
+        [("checkpoint".into(), b"last".to_vec())]
+    );
+    assert_eq!(save.join().unwrap(), S_OK);
+    assert_eq!(wait(b), S_OK);
+    take(b);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn reservation_survives_sealing_during_block_registration() {
+    static FIFO: LazyLock<fifo::Fifo> = LazyLock::new(|| fifo::Fifo::new(1, 32));
+    let reserved = ReservedSave {
+        snapshot: Arc::new(Update {
+            dir: PathBuf::new(),
+            name: String::new(),
+            display: None,
+            changes: Vec::new(),
+        }),
+        permit: FIFO.reserve(16).unwrap(),
+    };
+    let pending = fifo::Pending {
+        jobs: 1,
+        bytes: 16,
+        inline_writes: 0,
+    };
+    assert_eq!(FIFO.seal_and_drain(Duration::ZERO), Err(pending));
+    let Err(inline) = reserved.activate() else {
+        panic!("a sealed FIFO must not start another background worker");
+    };
+    assert_eq!(FIFO.seal_and_drain(Duration::ZERO), Err(pending));
+    drop(inline);
+    assert_eq!(FIFO.seal_and_drain(Duration::ZERO), Ok(()));
 }
 
 #[test]
