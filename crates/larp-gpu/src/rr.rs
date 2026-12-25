@@ -378,6 +378,10 @@ pub(crate) fn set_available(yes: bool) {
     refresh();
 }
 
+pub(crate) fn reclaim_idle_guides() {
+    convert::reclaim_idle();
+}
+
 /// Ray reconstruction runs (module comment): the bind path's one check.
 #[inline]
 pub(crate) fn active() -> bool {

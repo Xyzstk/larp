@@ -647,6 +647,7 @@ struct GuidesState<T> {
     /// resolution's feature is made beside ray reconstruction's.
     had: bool,
     generation: u64,
+    last_request: Option<u64>,
     slot: GuideSlot<T>,
     /// No conversion noted for a frame before this one may stand in: set at a
     /// camera cut (its frame) and at the title's frame reset (every frame so
@@ -716,6 +717,7 @@ impl<T: Clone> GuidesState<T> {
         GuidesState {
             had: false,
             generation: 0,
+            last_request: None,
             slot: GuideSlot::Empty,
             stand_in_from: 0,
             waiting: Vec::new(),
@@ -742,7 +744,17 @@ impl<T: Clone> GuidesState<T> {
         })
     }
 
+    /// The list's recording frame governs history; the current title frame governs idle age.
+    fn observe_request(&mut self, recorded: u64, observed: u64) {
+        self.note_request(recorded.max(observed));
+    }
+
+    fn note_request(&mut self, frame: u64) {
+        self.last_request = Some(self.last_request.map_or(frame, |last| last.max(frame)));
+    }
+
     fn claim(&mut self, frame: u64, as_: Use) -> Claim {
+        self.note_request(frame);
         self.waiting.retain(|w| !w.over.load(Acquire));
         let over = Arc::new(AtomicBool::new(false));
         self.waiting.push(Waiting { over: Arc::clone(&over), frame, as_ });
@@ -769,8 +781,23 @@ impl<T: Clone> GuidesState<T> {
     /// Lets go of what there is and of what is being made.
     fn release(&mut self) -> GuideSlot<T> {
         self.waiting.clear();
+        self.last_request = None;
         self.generation = self.generation.wrapping_add(1);
         std::mem::replace(&mut self.slot, GuideSlot::Empty)
+    }
+
+    /// Only a long-unused Ready set with no unsubmitted claim or outside owner.
+    /// A submitted list retains its resource references independently.
+    fn take_idle(&mut self, frame: u64, exclusive: impl FnOnce(&T) -> bool) -> Option<GuideSlot<T>> {
+        let old_enough = self.last_request.and_then(|last| frame.checked_sub(last))
+            .is_some_and(|age| age >= u64::from(UNUSED_AFTER));
+        if !old_enough || self.waiting.iter().any(|w| !w.over.load(Acquire)) {
+            return None;
+        }
+        match &self.slot {
+            GuideSlot::Ready { textures, .. } if exclusive(textures) => Some(self.release()),
+            _ => None,
+        }
     }
 
     /// Whether `frame`'s conversion can go into the guides there are, `as_`.
@@ -805,6 +832,7 @@ impl<T: Clone> GuidesState<T> {
         let spare = headroom.is_none_or(|room| room >= bytes.saturating_add(ROOM_TO_MAKE));
         let room = self.had || spare;
         let blocked = self.blocked(frame, as_);
+        self.note_request(frame);
         match &mut self.slot {
             GuideSlot::Ready { size, .. } if *size == render => {
                 if !blocked {
@@ -891,6 +919,7 @@ impl<T: Clone> GuidesState<T> {
             Some(textures) => {
                 self.waiting.clear();
                 self.had = true;
+                self.note_request(frame);
                 self.slot = GuideSlot::Ready {
                     size: render,
                     textures: textures.clone(),
@@ -1208,7 +1237,14 @@ fn guides(
     let guides = guides_kept_or_made(device, render, frame)?;
     // Let go since, or a list came to wait for what they hold: this frame
     // goes without, as when they could not be made.
-    let claim = kept().claim_write(&guides, frame, as_, Arc::ptr_eq);
+    let claim = {
+        let mut state = kept();
+        let claim = state.claim_write(&guides, frame, as_, Arc::ptr_eq);
+        if claim.is_some() {
+            state.observe_request(frame, crate::frame::current());
+        }
+        claim
+    };
     Ok((guides, claim.ok_or(Fallback::Conversion)?))
 }
 
@@ -1218,7 +1254,12 @@ fn guides_kept_or_made(
     frame: u64,
 ) -> Result<Arc<GuideSet>, Fallback> {
     let bytes = guide_bytes(render).ok_or(Fallback::Conversion)?;
-    let begun = kept().begin(super::active(), render, bytes)?;
+    let begun = {
+        let mut state = kept();
+        let begun = state.begin(super::active(), render, bytes)?;
+        state.observe_request(frame, crate::frame::current());
+        begun
+    };
     let (generation, old) = match begun {
         Begun::Kept(textures) => return Ok(textures),
         Begun::Make { generation, old } => (generation, old),
@@ -1226,7 +1267,14 @@ fn guides_kept_or_made(
     drop(old);
     // Made with no lock held: creation is a host call.
     let made = make_guides(device, render);
-    let (guides, unwanted) = kept().finish(super::active(), generation, render, frame, made);
+    let (guides, unwanted) = {
+        let mut state = kept();
+        let result = state.finish(super::active(), generation, render, frame, made);
+        if result.0.is_ok() {
+            state.observe_request(frame, crate::frame::current());
+        }
+        result
+    };
     drop(unwanted);
     guides
 }
@@ -1240,6 +1288,38 @@ pub(super) fn check_pressure(headroom: Option<u64>, without: u32) {
     if without >= UNUSED_AFTER && under_pressure(headroom) {
         release_targets();
     }
+}
+
+fn idle_guide_pressure(budget: u64, used: u64, target: u64) -> bool {
+    budget != 0 && used > target
+}
+
+/// Called only by the once-per-second host sweep, also when no RR dispatch occurs.
+pub(super) fn reclaim_idle() {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| larp_core::switch::asked("LARP_RR_IDLE_GUIDES_TRIM") == Some(true))
+        || !super::active()
+    {
+        return;
+    }
+    let Some(local) = crate::cardmem::last_figures() else { return };
+    if !idle_guide_pressure(local.budget, local.used, local.target()) {
+        return;
+    }
+    let old = {
+        let Ok(mut state) = GUIDES_KEPT.try_lock() else { return };
+        state.take_idle(crate::frame::current(), |textures| Arc::strong_count(textures) == 1)
+    };
+    if let Some(GuideSlot::Ready { size: [width, height], .. }) = &old {
+        // The other half of the line that says they were made: together they show how often
+        // a pause takes the guides, and what each time gives back.
+        tracing::info!(
+            size = format_args!("{width}x{height}"),
+            mib = guide_bytes([*width, *height]).unwrap_or(0) >> 20,
+            "ray reconstruction: idle guides let go, the card holds more than its target"
+        );
+    }
+    drop(old);
 }
 
 /// Shared admission decision for the three mandatory guides, returning the
@@ -1256,10 +1336,12 @@ fn admit_guides_with<T: Clone>(
     headroom: Option<u64>,
     frame: u64,
     as_: Use,
+    observe: impl Fn() -> u64,
     guide_each: impl FnOnce() -> u64,
 ) -> (Result<Option<u64>, Fallback>, GuideSlot<T>) {
     {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.observe_request(frame, observe());
         if guard.ready(render, frame, as_) {
             let (verdict, old) = guard.admitted(render, 0, headroom, frame, as_);
             return (verdict.map(|()| headroom), old);
@@ -1267,6 +1349,7 @@ fn admit_guides_with<T: Clone>(
     }
     let queried = placed_bytes(guide_each(), texels, GUIDES.len() as u64);
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.observe_request(frame, observe());
     let bytes = if guard.ready(render, frame, as_) { 0 } else { queried };
     let (verdict, old) = guard.admitted(render, bytes, headroom, frame, as_);
     (verdict.map(|()| headroom.map(|room| room.saturating_sub(bytes))), old)
@@ -1282,7 +1365,7 @@ pub(super) fn admit(render: [u32; 2], headroom: Option<u64>, frame: u64, as_: Us
     let texels = guide_bytes(render).ok_or(Fallback::Conversion)?;
     let host = crate::host::host().ok_or(Fallback::Conversion)?;
     made(&host.device)?;
-    let (verdict, old) = admit_guides_with(&GUIDES_KEPT, render, texels, headroom, frame, as_, || {
+    let (verdict, old) = admit_guides_with(&GUIDES_KEPT, render, texels, headroom, frame, as_, crate::frame::current, || {
         // SAFETY: size query on the live device with one valid description.
         unsafe { host.device.GetResourceAllocationInfo(0, &[guide_desc(render)]) }.SizeInBytes
     });
@@ -1444,7 +1527,12 @@ pub(super) fn converted_near(
     render: [u32; 2],
     frame: u64,
 ) -> Option<([ID3D12Resource; 3], Claim)> {
-    let (guides, claim) = kept().stand_in(render, frame)?;
+    let (guides, claim) = {
+        let mut state = kept();
+        let held = state.stand_in(render, frame)?;
+        state.observe_request(frame, crate::frame::current());
+        held
+    };
     for guide in &guides.textures {
         list.keep(guide);
     }
@@ -2422,7 +2510,7 @@ mod tests {
         // 512 MiB for the optional 3 MiB hit guide -> no fourth allocation with or without a route.
         for want_hit in [false, true] {
             let state = Mutex::new(holding(GuideSlot::Empty));
-            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(542 * MIB), 10, Use::Convert, || 10 * MIB);
+            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(542 * MIB), 10, Use::Convert, || 10, || 10 * MIB);
             let room = room.expect("three mandatory guides must be admitted at 542 MiB");
             let slot = Mutex::new(None);
             let mut allocs = 0;
@@ -2434,7 +2522,7 @@ mod tests {
         // allocates only when requested, and caches on reuse.
         {
             let state = Mutex::new(holding(GuideSlot::Empty));
-            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(545 * MIB), 10, Use::Convert, || 10 * MIB);
+            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(545 * MIB), 10, Use::Convert, || 10, || 10 * MIB);
             let room = room.expect("three mandatory guides must be admitted at 545 MiB");
             let slot = Mutex::new(None);
             let mut allocs = 0;
@@ -2450,7 +2538,7 @@ mod tests {
         // hit guide fits without charging the three guides a second time.
         {
             let state = Mutex::new(ready(SIZE));
-            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(515 * MIB), 10, Use::Convert, || {
+            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(515 * MIB), 10, Use::Convert, || 10, || {
                 panic!("size query must not run when guides are already resident")
             });
             let room = room.expect("resident guides must remain admitted at 515 MiB");
@@ -2464,7 +2552,7 @@ mod tests {
     #[test]
     fn admit_guides_drops_lock_during_size_query_and_rechecks_residency() {
         let state = Mutex::new(holding(GuideSlot::Empty));
-        let (room, _) = admit_guides_with(&state, SIZE, 1, Some(515 * MIB), 10, Use::Convert, || {
+        let (room, _) = admit_guides_with(&state, SIZE, 1, Some(515 * MIB), 10, Use::Convert, || 10, || {
             let mut locked = state
                 .try_lock()
                 .expect("GUIDES_KEPT must not be held while querying resource allocation info");
@@ -2500,6 +2588,7 @@ mod tests {
         GuidesState {
             had: false,
             generation: 7,
+            last_request: None,
             slot,
             stand_in_from: 0,
             waiting: Vec::new(),
@@ -2516,6 +2605,114 @@ mod tests {
 
     fn empty<T>(slot: &GuideSlot<T>) -> bool {
         matches!(slot, GuideSlot::Empty)
+    }
+
+    #[test]
+    fn idle_guide_trim_waits_for_age_and_current_claims() {
+        let mut state = ready(SIZE);
+        state.note_request(100);
+        assert!(state.take_idle(219, |_| true).is_none());
+        assert!(state.take_idle(99, |_| true).is_none());
+        let claim = state.claim(220, Use::Convert);
+        assert!(state.take_idle(341, |_| true).is_none());
+        claim.submitted();
+        assert!(state.take_idle(339, |_| true).is_none());
+        assert!(state.take_idle(340, |_| false).is_none());
+        assert!(state.take_idle(340, |_| true).is_some());
+        assert!(empty(&state.slot));
+        assert!(state.take_idle(500, |_| true).is_none());
+    }
+
+    #[test]
+    fn idle_guide_trim_preserves_admission_and_fresh_history() {
+        let mut state = ready(SIZE);
+        state.had = true;
+        state.note_request(100);
+        state.converted(&"guides", Some(100), |a, b| a == b);
+        assert!(state.converted_near(SIZE, 102).is_some());
+        assert!(state.converted_near(SIZE, 220).is_none());
+        assert!(state.take_idle(220, |_| true).is_some());
+        assert!(state.had);
+        assert!(state.admitted(SIZE, TAKE, Some(0), 221, Use::Convert).0.is_ok());
+        let Ok(Begun::Make { generation, .. }) = state.begin(true, SIZE, TAKE) else { panic!("make") };
+        assert!(state.take_idle(500, |_| true).is_none());
+        assert!(state.finish(true, generation, SIZE, 221, Some("new")).0.is_ok());
+        assert!(state.converted_near(SIZE, 221).is_none());
+        state.cut(222);
+        state.converted(&"new", Some(221), |a,b| a == b);
+        assert!(state.converted_near(SIZE, 222).is_none());
+        state.converted(&"new", Some(222), |a,b| a == b);
+        assert!(state.converted_near(SIZE, 222).is_some());
+    }
+
+    #[test]
+    fn idle_guide_trim_active_dispatch_resize_and_reenable() {
+        let mut state = ready(SIZE);
+        state.had = true;
+        for frame in 1..=240 {
+            assert!(state.admitted(SIZE, 0, Some(0), frame, Use::Convert).0.is_ok());
+            assert!(state.take_idle(frame, |_| true).is_none());
+        }
+        // An older request on another list must not age the set prematurely.
+        state.note_request(100);
+        assert!(state.take_idle(359, |_| true).is_none());
+        let next = [1920, 1080];
+        let (admitted, old) = state.admitted(next, TAKE, Some(0), 360, Use::Convert);
+        assert!(admitted.is_ok());
+        assert!(matches!(old, GuideSlot::Ready { size: SIZE, .. }));
+        let Ok(Begun::Make { generation, .. }) = state.begin(true, next, TAKE) else { panic!("resize") };
+        // Disable invalidates the outstanding maker; its result cannot be kept.
+        state.release();
+        assert!(state.finish(true, generation, next, 361, Some("old")).0.is_err());
+        assert!(state.begin(false, next, TAKE).is_err());
+        let Ok(Begun::Make { generation, .. }) = state.begin(true, next, TAKE) else { panic!("reenable") };
+        assert!(state.finish(true, generation, next, 362, Some("new")).0.is_ok());
+        assert!(state.take_idle(481, |_| true).is_none());
+        assert!(state.take_idle(482, |_| true).is_some());
+    }
+
+    #[test]
+    fn idle_guide_trim_uses_observation_not_old_recording_frame() {
+        let state = Mutex::new(ready(SIZE));
+        state.lock().unwrap().note_request(100);
+        let (verdict, old) = admit_guides_with(&state, SIZE, 1, None, 100, Use::Convert,
+            || 500, || panic!("existing ready guide must not need allocation info"));
+        assert!(verdict.is_ok() && empty(&old));
+        let mut guard = state.lock().unwrap();
+        // Preflight has recorded no GPU claim yet, but just observed the request.
+        assert!(guard.take_idle(500, |_| true).is_none());
+        assert!(guard.take_idle(619, |_| true).is_none());
+        // Delayed reserve/claim observes the later current frame as well.
+        let claim = guard.claim(100, Use::Convert);
+        guard.observe_request(100, 550);
+        assert!(guard.take_idle(670, |_| true).is_none());
+        drop(claim);
+        assert!(guard.take_idle(669, |_| true).is_none());
+        assert!(guard.take_idle(670, |_| true).is_some());
+    }
+
+    #[test]
+    fn idle_guide_trim_excludes_failed_and_held_sets() {
+        let mut state = GuidesState::new();
+        let held = Arc::new(1);
+        state.slot = GuideSlot::Ready { size: SIZE, textures: Arc::clone(&held), converted: None };
+        state.note_request(10);
+        assert!(state.take_idle(130, |x| Arc::strong_count(x) == 1).is_none());
+        drop(held);
+        assert!(state.take_idle(130, |x| Arc::strong_count(x) == 1).is_some());
+        state.slot = GuideSlot::Failed { size: SIZE, at: 130, low: true };
+        state.note_request(130);
+        assert!(state.take_idle(250, |_| true).is_none());
+        state.release();
+        assert!(state.last_request.is_none());
+    }
+
+    #[test]
+    fn idle_guide_trim_only_known_pressure_above_target() {
+        assert!(!idle_guide_pressure(0, 100, 0));
+        assert!(!idle_guide_pressure(100, 89, 90));
+        assert!(!idle_guide_pressure(100, 90, 90));
+        assert!(idle_guide_pressure(100, 91, 90));
     }
 
     fn check_skipped_frame(kind: u32, why: Fallback) {

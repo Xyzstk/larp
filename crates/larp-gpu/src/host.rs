@@ -3045,6 +3045,7 @@ fn sweep() {
     crate::hudless::reclaim_idle_textures();
     crate::sharpen::reclaim_idle();
     crate::stabilise::reclaim_idle();
+    crate::rr::reclaim_idle_guides();
     trim_card_work(now);
     if bind_spare_trim_enabled() {
         trim_bind_spares(now);

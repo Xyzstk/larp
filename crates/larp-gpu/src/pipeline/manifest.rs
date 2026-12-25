@@ -388,6 +388,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // (`dlss`): an input of the evaluation, never a pipeline.
     "LARP_DLSS_BIAS_MASK",
     "LARP_RR_WATER",
+    "LARP_RR_IDLE_GUIDES_TRIM",
     // Growth and retained capacity of device-local buffer heaps; no
     // change to a pipeline description.
     "LARP_ADAPTIVE_CARD_HEAPS",
@@ -2412,6 +2413,7 @@ mod tests {
         assert_eq!(with(Some(("LARP_TRACY_FINE", "1"))), unset);
         for value in ["0", "1"] {
             assert_eq!(with(Some(("LARP_RR_WATER", value))), unset);
+            assert_eq!(with(Some(("LARP_RR_IDLE_GUIDES_TRIM", value))), unset);
         }
     }
 
