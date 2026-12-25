@@ -13542,6 +13542,92 @@ mod wide_dispatch_tests {
         }
     }
 
+    /// Lets the jobs that wait for it go on.
+    #[derive(Default)]
+    struct Gate(Mutex<bool>, std::sync::Condvar);
+
+    impl Gate {
+        fn open(&self) {
+            *self.0.lock().unwrap() = true;
+            self.1.notify_all();
+        }
+
+        fn wait(&self) {
+            drop(self.1.wait_while(self.0.lock().unwrap(), |open| !*open).unwrap());
+        }
+    }
+
+    /// The same in a fixed order: call A's job panics on a kept thread while
+    /// both jobs of call B are running, and B goes on only when A has returned.
+    #[test]
+    fn a_panic_on_a_kept_thread_leaves_a_running_call_alone() {
+        use std::sync::Barrier;
+        let workers: &'static Workers = Box::leak(Box::new(Workers {
+            jobs: Mutex::new(WideWorkQueue {
+                batches: Vec::new(),
+                retry: Vec::new(),
+            }),
+            more: std::sync::Condvar::new(),
+        }));
+        // No kept thread runs yet, so each submitter takes the last job of
+        // its own call. Those two start the kept threads, which take the rest.
+        let submitters_started = Arc::new(Barrier::new(2));
+        let kept_started = Arc::new(Barrier::new(2));
+        let (a_done, b_done) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+        let (ran_on, kept) = mpsc::channel();
+        let name = || std::thread::current().name().map(str::to_owned);
+
+        let failing = {
+            let (submitters_started, kept_started) = (submitters_started.clone(), kept_started.clone());
+            let (a_done, ran_on) = (a_done.clone(), ran_on.clone());
+            std::thread::spawn(move || {
+                let opens = a_done.clone();
+                let panics = Box::new(move || {
+                    kept_started.wait();
+                    let _ = ran_on.send(name());
+                    opens.open();
+                    fail("injected panic in call A");
+                }) as Job;
+                let waits = Box::new(move || {
+                    submitters_started.wait();
+                    spawn_wide_worker(workers, 0);
+                    spawn_wide_worker(workers, 1);
+                    a_done.wait();
+                }) as Job;
+                wide_with_workers(vec![panics, waits], workers);
+            })
+        };
+        let seen = Arc::new(AtomicUsize::new(0));
+        let other = {
+            let (b_done, seen) = (b_done.clone(), seen.clone());
+            std::thread::spawn(move || {
+                let (held, counted) = (b_done.clone(), seen.clone());
+                let counts = Box::new(move || {
+                    kept_started.wait();
+                    let _ = ran_on.send(name());
+                    held.wait();
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }) as Job;
+                let waits = Box::new(move || {
+                    submitters_started.wait();
+                    b_done.wait();
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }) as Job;
+                wide_with_workers(vec![counts, waits], workers);
+            })
+        };
+
+        assert!(panicked_within(failing, "call A"), "call A reports its own panic");
+        assert_eq!(seen.load(Ordering::Relaxed), 0, "call B is still running");
+        for _ in 0..2 {
+            let name = kept.recv_timeout(Duration::from_secs(10)).expect("both jobs ran");
+            assert!(name.is_some_and(|name| name.starts_with("larp-wide-")));
+        }
+        b_done.open();
+        assert!(!panicked_within(other, "call B"), "call B returns normally");
+        assert_eq!(seen.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn a_submitter_drains_its_call_when_no_kept_thread_is_left() {
         // A pool whose threads are all gone: nobody but the submitter takes work.
