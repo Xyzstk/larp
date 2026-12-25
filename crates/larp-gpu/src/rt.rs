@@ -5562,10 +5562,11 @@ fn record_jobs(
             passes = true;
         }
         for job in jobs.iter_mut() {
+            let zeros = u32::from(zeros_while_loading(job.flags));
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [vertices, stride, bias as u32, 0];
+                    let constants = [vertices, stride, bias as u32, zeros];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, *base + *at);
@@ -7715,6 +7716,45 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ";
 
+/// Whether a structure built with `flags` gets corners of 0 where its positions are no numbers
+/// yet, in place of NaN ([`POSITIONS`]): on AMD cards if it takes updates, `LARP_RT_LOADING_ZEROS`
+/// decides for every card.
+///
+/// A triangle with a NaN corner is switched off, and D3D12 forbids an update of the structure to
+/// switch a triangle on or off. That is what the update behind such a build does, once the header
+/// is there. With its corners at 0 the triangle is on and has no area, so no ray meets it, and the
+/// update only moves it. A structure built once keeps the NaN, which leaves the triangle out.
+///
+/// The Coroq contributors found it on an RX 6000 card.
+fn zeros_while_loading(flags: u32) -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_RT_LOADING_ZEROS"));
+    zeros_for(asked, crate::host::host_vendor(), flags)
+}
+
+/// [`zeros_while_loading`] for a value of the switch and a card's vendor id.
+fn zeros_for(asked: Option<bool>, vendor: u32, flags: u32) -> bool {
+    const AMD: u32 = 0x1002;
+    flags & ALLOW_UPDATE != 0 && asked.unwrap_or(vendor == AMD)
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_structure_that_takes_updates_gets_zeros_and_only_amd_by_itself() {
+    // PREFER_FAST_TRACE | ALLOW_UPDATE, the same with PERFORM_UPDATE, and without either.
+    let (updates, update, once) = (0x05, 0x25, 0x04);
+    for (vendor, by_itself) in [(0x1002, true), (0x10de, false), (0x8086, false), (0, false)] {
+        for flags in [updates, update] {
+            assert_eq!(zeros_for(None, vendor, flags), by_itself, "{vendor:#x} {flags:#x}");
+            assert!(zeros_for(Some(true), vendor, flags), "{vendor:#x} {flags:#x}: asked for");
+            assert!(!zeros_for(Some(false), vendor, flags), "{vendor:#x} {flags:#x}: switched off");
+        }
+        for asked in [None, Some(true), Some(false)] {
+            assert!(!zeros_for(asked, vendor, once), "{vendor:#x} {asked:?}: built once");
+        }
+    }
+}
+
 /// Bytes of vertex format 16's header before the vertex buffer ([`POSITIONS`]).
 const HEADER: u64 = 32;
 
@@ -7740,8 +7780,11 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
+///
+/// A header that is still loading gives positions that are no numbers. `zeros` 0 writes them as
+/// quiet NaN, which switches the triangle off, and `zeros` 1 as 0 ([`zeros_while_loading`]).
 const POSITIONS: &str = r"
-cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint zeros; };
 StructuredBuffer<uint> vb : register(t0);
 RWStructuredBuffer<uint> outb : register(u0);
 [numthreads(64, 1, 1)]
@@ -7760,9 +7803,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
     uint3 u = asuint(o);
     uint3 m = u & 0x7FFFFFFFu;
-    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to quiet NaN (DXR inactive triangle).
+    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to quiet NaN (DXR inactive triangle) or 0.
     if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
-        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+        uint none = zeros != 0u ? 0u : 0x7FC00000u;
+        u = uint3(none, none, none);
     }
     uint ow = 3u * v;
     outb[ow] = u.x;
@@ -9528,7 +9572,8 @@ mod helper_shader_gpu_tests {
             vec![0; 6]
         );
 
-        // 9. POSITIONS sanitization: finite passes through; NaN, Inf, and |coord| > 1e10 map to quiet NaN.
+        // 9. POSITIONS sanitization: finite passes through; NaN, Inf, and |coord| > 1e10 map to quiet
+        // NaN, or to 0 where the structure takes updates.
         let build_pos = |offset: [f32; 3], scale: [f32; 3]| -> Vec<u8> {
             let mut b = Vec::with_capacity(40);
             for f in offset {
@@ -9550,28 +9595,33 @@ mod helper_shader_gpu_tests {
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()
         };
-        let ok_pos = to_u32s(run_pass(
-            &positions,
-            &build_pos([1.0, 2.0, 3.0], [0.5, 0.5, 0.5]),
-            &[1, 8, 0, 0],
-            12,
-        ));
-        assert_eq!(
-            ok_pos,
-            vec![1.5f32.to_bits(), 2.5f32.to_bits(), 3.5f32.to_bits()]
-        );
+        for zeros in [0, 1] {
+            let ok_pos = to_u32s(run_pass(
+                &positions,
+                &build_pos([1.0, 2.0, 3.0], [0.5, 0.5, 0.5]),
+                &[1, 8, 0, zeros],
+                12,
+            ));
+            assert_eq!(
+                ok_pos,
+                vec![1.5f32.to_bits(), 2.5f32.to_bits(), 3.5f32.to_bits()],
+                "zeros {zeros}"
+            );
+        }
         for bad_offset in [
             [f32::NAN, 0.0, 0.0],
             [0.0, f32::INFINITY, 0.0],
             [0.0, 0.0, -2.0e10],
         ] {
-            let out = to_u32s(run_pass(
-                &positions,
-                &build_pos(bad_offset, [1.0, 1.0, 1.0]),
-                &[1, 8, 0, 0],
-                12,
-            ));
-            assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
+            for (zeros, expected) in [(0, 0x7FC0_0000), (1, 0)] {
+                let out = to_u32s(run_pass(
+                    &positions,
+                    &build_pos(bad_offset, [1.0, 1.0, 1.0]),
+                    &[1, 8, 0, zeros],
+                    12,
+                ));
+                assert_eq!(out, vec![expected; 3], "failed to sanitize {bad_offset:?}, zeros {zeros}");
+            }
         }
 
         // Exercise the remaining structured-buffer helpers on the same D3D12 path.
