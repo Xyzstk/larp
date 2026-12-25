@@ -1895,22 +1895,124 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 struct Stripe(std::sync::atomic::AtomicU64);
 const STRIPES: usize = 64;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+/// The stripes of [`record_wake`]: a page of them is memory of the process only
+/// once a record of its slots is written or read.
+const HASHED_STRIPES: usize = 4096;
+static HASHED: [Stripe; HASHED_STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; HASHED_STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
+/// The same in a word of [`HASHED`], where the bit between the two says that
+/// a reader waits for the writes under way ([`register_park`]).
+const STRIPE_PARKED: u64 = 1 << 16;
+const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
+const WAKE_STRIPE_DONE: u64 = STRIPE_PARKED << 1;
+
+/// Whether records are counted in [`HASHED`] and a reader that spun in vain
+/// is woken by the last write under way (`LARP_DESCRIPTOR_RECORD_WAKE`);
+/// otherwise 64 stripes by the low slot bits, and a sleep of 1 ms.
+fn record_wake() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| larp_core::switch::asked("LARP_DESCRIPTOR_RECORD_WAKE") == Some(true));
+    *ON
+}
+
+/// What [`Writing`] and [`read_record`] do with a stripe's word. The tests run
+/// the same code, with the orderings it gives, on the words of a model.
+trait StripeWord {
+    fn load(&self, order: std::sync::atomic::Ordering) -> u64;
+    fn fetch_add(&self, n: u64, order: std::sync::atomic::Ordering) -> u64;
+    fn fetch_and(&self, bits: u64, order: std::sync::atomic::Ordering) -> u64;
+    /// `to` in place of `from`, relaxed; whether the word was `from`.
+    fn replace(&self, from: u64, to: u64) -> bool;
+    fn fence(order: std::sync::atomic::Ordering);
+}
+
+impl StripeWord for std::sync::atomic::AtomicU64 {
+    #[inline(always)]
+    fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
+        self.load(order)
+    }
+
+    #[inline(always)]
+    fn fetch_add(&self, n: u64, order: std::sync::atomic::Ordering) -> u64 {
+        self.fetch_add(n, order)
+    }
+
+    #[inline(always)]
+    fn fetch_and(&self, bits: u64, order: std::sync::atomic::Ordering) -> u64 {
+        self.fetch_and(bits, order)
+    }
+
+    #[inline(always)]
+    fn replace(&self, from: u64, to: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.compare_exchange(from, to, Relaxed, Relaxed).is_ok()
+    }
+
+    #[inline(always)]
+    fn fence(order: std::sync::atomic::Ordering) {
+        std::sync::atomic::fence(order);
+    }
+}
+
+/// A stripe and which of the two layouts its word has.
+#[derive(Clone, Copy)]
+struct StripeRef {
+    word: &'static std::sync::atomic::AtomicU64,
+    wakeable: bool,
+}
+
+/// The stripe in [`HASHED`]: slots in a row lie in different stripes, and so do
+/// a slot and the one 4,096 further on.
+fn mixed_stripe(handle: u64) -> usize {
+    let slot = (handle >> 5) as usize;
+    (slot ^ (slot >> 12) ^ (slot >> 24)) % HASHED_STRIPES
+}
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
-fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+fn stripe(handle: u64) -> StripeRef {
+    if record_wake() {
+        StripeRef { word: &HASHED[mixed_stripe(handle)].0, wakeable: true }
+    } else {
+        StripeRef { word: &STRIPE[(handle >> 5) as usize % STRIPES].0, wakeable: false }
+    }
 }
 
 /// A write of the record at a handle under way ([`writing`]).
-pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
+pub(crate) struct Writing(StripeRef);
+
+/// Counts a write under way in `word`.
+fn begin_write<W: StripeWord>(word: &W) {
+    use std::sync::atomic::Ordering;
+    word.fetch_add(1, Ordering::Relaxed);
+    // The count is seen before any of the record's words: pairs with the
+    // fence in `read_once`.
+    W::fence(Ordering::Release);
+}
+
+/// Counts a write done, and calls `wake` if it was the last one under way and
+/// a reader waits for it.
+fn complete_write<W: StripeWord>(word: &W, wakeable: bool, wake: impl FnOnce()) {
+    use std::sync::atomic::Ordering;
+    let done = if wakeable { WAKE_STRIPE_DONE } else { STRIPE_DONE };
+    // Release: the record's words are stored before the write counts done.
+    // Pairs with the first load in `read_once`.
+    let old = word.fetch_add(done - 1, Ordering::Release);
+    if wakeable && old & (STRIPE_PARKED | STRIPE_WRITERS) == (STRIPE_PARKED | 1) {
+        // The bit goes before the wake. A reader may already have found it set
+        // and wait for a write that began meanwhile: this wake reaches it, and
+        // it sets the bit again. Cleared after the wake, the bit would be gone
+        // while that reader sleeps, and the write would wake nobody.
+        // Relaxed: the word's values stay behind the release above.
+        word.fetch_and(!STRIPE_PARKED, Ordering::Relaxed);
+        wake();
+    }
+}
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        complete_write(self.0.word, self.0.wakeable, || crate::fence::wake_address(self.0.word.as_ptr().cast()));
     }
 }
 
@@ -1919,12 +2021,53 @@ impl Drop for Writing {
 /// is done ([`Stripe`]). Holds no lock; nothing is to be waited for while
 /// a guard is held.
 pub(crate) fn writing(handle: u64) -> Writing {
-    use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    stripe.fetch_add(1, Ordering::Relaxed);
-    // The count is seen before any of the record's words.
-    fence(Ordering::Release);
+    begin_write(stripe.word);
     Writing(stripe)
+}
+
+/// What `read` gives if no write of the stripe was under way and none finished
+/// meanwhile, else the stripe's word as it was before.
+#[inline(always)]
+fn read_once<W: StripeWord, T>(word: &W, read: impl FnOnce() -> T) -> Result<T, u64> {
+    use std::sync::atomic::Ordering;
+    let before = word.load(Ordering::Acquire);
+    if before & STRIPE_WRITERS != 0 {
+        return Err(before);
+    }
+    let got = read();
+    // The words are read before the stripe is read again.
+    W::fence(Ordering::Acquire);
+    if word.load(Ordering::Relaxed) == before { Ok(got) } else { Err(before) }
+}
+
+/// Says in `word` that a reader waits for the writes `observed` has under way,
+/// and gives the value to wait on: `None` if none is under way in it, or if the
+/// word is another by now (read again).
+fn register_park<W: StripeWord>(word: &W, observed: u64) -> Option<u64> {
+    if observed & STRIPE_WRITERS == 0 {
+        return None;
+    }
+    let expected = observed | STRIPE_PARKED;
+    let registered = if expected == observed {
+        word.load(std::sync::atomic::Ordering::Relaxed) == expected
+    } else {
+        word.replace(observed, expected)
+    };
+    registered.then_some(expected)
+}
+
+#[cold]
+fn wait_for_writer(word: &std::sync::atomic::AtomicU64, observed: u64) {
+    let Some(expected) = register_park(word, observed) else { return };
+    // SAFETY: both words are aligned and live until the wait, which is bounded, ends.
+    let waited = unsafe { crate::fence::wait_on_address(word.as_ptr().cast(), std::ptr::from_ref(&expected).cast(), 8, 1) };
+    if waited.is_err() {
+        // No such wait on this system: the sleep of the other layout.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    #[cfg(test)]
+    read_tests::parked();
 }
 
 /// Spin iterations in [`read_record`] before sleeping 1 ms.
@@ -1944,25 +2087,21 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use read_tests::{read_words, sleep, spin_loop};
     #[cfg(not(test))]
     use std::{hint::spin_loop, thread::sleep};
-    use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
-        let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
-            let words = read_words::<N>(handle);
-            // The words are read before the stripe is read again.
-            fence(Ordering::Acquire);
-            if stripe.load(Ordering::Relaxed) == before {
+        let before = match read_once(stripe.word, || read_words::<N>(handle)) {
+            Ok(words) => {
                 #[cfg(feature = "diagnostics")]
                 if again {
                     RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 return words;
             }
-        }
+            Err(before) => before,
+        };
         #[cfg(feature = "diagnostics")]
         {
             again = true;
@@ -1972,6 +2111,9 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
+        } else if stripe.wakeable && before & STRIPE_WRITERS != 0 {
+            wait_for_writer(stripe.word, before);
+            spins_left = READ_SPINS;
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
@@ -3237,5 +3379,239 @@ mod tests {
         // must return the new raw words and their matching decoded kind.
         assert_eq!(read_across_writes(rec_a, &[rec_b, rec_a, rec_b], read_slot), expected_b);
         assert_eq!(read_across_writes(rec_b, &[rec_a], read_slot), expected_a);
+    }
+}
+
+#[cfg(test)]
+mod record_stripe_wake_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
+
+    /// cargo test --release -p larp-gpu --lib record_stripe_contention_cost -- --ignored --nocapture
+    ///
+    /// In a process of its own with `LARP_DESCRIPTOR_RECORD_WAKE=0` and `=1` each:
+    /// the addresses only name counters and are never read.
+    #[test]
+    #[ignore = "component timing on an idle host"]
+    fn record_stripe_contention_cost() {
+        use std::{hint::black_box, sync::Barrier, time::Instant};
+        for stride in [32u64, 2048, 131072] {
+            for workers in [1, 4, 8] {
+                let mut samples = Vec::new();
+                for _ in 0..5 {
+                    let barrier = Barrier::new(workers + 1);
+                    let t = std::thread::scope(|scope| {
+                        for i in 0..workers {
+                            let barrier = &barrier;
+                            scope.spawn(move || {
+                                let key = 0x1234_0000 + i as u64 * stride;
+                                barrier.wait();
+                                for _ in 0..100_000 {
+                                    drop(black_box(writing(black_box(key))));
+                                }
+                            });
+                        }
+                        let t = Instant::now();
+                        barrier.wait();
+                        t
+                    });
+                    samples.push(t.elapsed().as_nanos());
+                }
+                samples.sort_unstable();
+                eprintln!("wakeable={} stride={stride} workers={workers} elapsed median ns={} range={}..{}", stripe(0).wakeable, samples[2], samples[0], samples[4]);
+            }
+        }
+    }
+
+    #[test]
+    fn hashed_record_slots_break_old_two_kib_aliases() {
+        let start = 0x1234_0000u64;
+        let old = |h: u64| (h >> 5) as usize % STRIPES;
+        assert_eq!(old(start), old(start + 2048));
+        assert_ne!(mixed_stripe(start), mixed_stripe(start + 2048));
+        assert_ne!(mixed_stripe(start), mixed_stripe(start + 131072));
+        for h in [0, start, u64::MAX - 31, u64::MAX] {
+            assert!(mixed_stripe(h) < HASHED_STRIPES);
+        }
+    }
+
+    #[test]
+    fn wake_registration_and_overlapping_writers_preserve_completion() {
+        let word = AtomicU64::new(2);
+        let wakes = Cell::new(0);
+        let wake = || wakes.set(wakes.get() + 1);
+        let expected = register_park(&word, 2).unwrap();
+        assert_eq!(expected, 2 | STRIPE_PARKED);
+        // A second waiter or a timeout registers against the same state.
+        assert_eq!(register_park(&word, expected), Some(expected));
+        complete_write(&word, true, wake);
+        assert_eq!(wakes.get(), 0);
+        assert_eq!(word.load(Relaxed), WAKE_STRIPE_DONE | STRIPE_PARKED | 1);
+        complete_write(&word, true, wake);
+        assert_eq!(wakes.get(), 1);
+        assert_eq!(word.load(Relaxed), 2 * WAKE_STRIPE_DONE);
+        assert!(register_park(&word, expected).is_none());
+        assert!(register_park(&word, word.load(Relaxed)).is_none());
+    }
+
+    #[test]
+    fn address_wait_observes_write_completed_before_wait() {
+        let word = AtomicU64::new(1);
+        let expected = register_park(&word, 1).expect("writer still held");
+        // Exercise the completion-before-wait race without relying on thread scheduling.
+        // The separate completion test checks that the last writer calls the wake.
+        complete_write(&word, true, || crate::fence::wake_address(word.as_ptr().cast()));
+        assert_eq!(word.load(Relaxed), WAKE_STRIPE_DONE);
+        // SAFETY: both aligned words live until this bounded wait returns.
+        let waited = unsafe {
+            crate::fence::wait_on_address(word.as_ptr().cast(), std::ptr::from_ref(&expected).cast(), 8, 1_000)
+        };
+        assert_eq!(waited, Ok(true), "the compare value already changed; a timeout is not success");
+    }
+
+    #[test]
+    fn registration_racing_completion_and_spurious_returns_revalidate() {
+        let word = AtomicU64::new(1);
+        complete_write(&word, true, || panic!("unregistered reader"));
+        assert!(register_park(&word, 1).is_none());
+        assert_eq!(word.load(Relaxed), WAKE_STRIPE_DONE);
+        // A new writer publishes before an old waiting reader retries.
+        word.fetch_add(1, Relaxed);
+        let before = word.load(Relaxed);
+        let expected = register_park(&word, before).unwrap();
+        // Spurious wake or timeout does not authorise a read while a writer remains.
+        assert_ne!(word.load(Relaxed) & STRIPE_WRITERS, 0);
+        assert_eq!(register_park(&word, expected), Some(expected));
+        let woke = Cell::new(false);
+        complete_write(&word, true, || woke.set(true));
+        assert!(woke.get());
+        assert_eq!(word.load(Relaxed), 2 * WAKE_STRIPE_DONE);
+        let legacy = AtomicU64::new(2);
+        complete_write(&legacy, false, || panic!("legacy must not wake"));
+        complete_write(&legacy, false, || panic!("legacy must not wake"));
+        assert_eq!(legacy.load(Relaxed), 2 * STRIPE_DONE);
+    }
+
+    impl StripeWord for loom::sync::atomic::AtomicU64 {
+        fn load(&self, order: Ordering) -> u64 {
+            self.load(order)
+        }
+
+        fn fetch_add(&self, n: u64, order: Ordering) -> u64 {
+            self.fetch_add(n, order)
+        }
+
+        fn fetch_and(&self, bits: u64, order: Ordering) -> u64 {
+            self.fetch_and(bits, order)
+        }
+
+        fn replace(&self, from: u64, to: u64) -> bool {
+            self.compare_exchange(from, to, Relaxed, Relaxed).is_ok()
+        }
+
+        fn fence(order: Ordering) {
+            loom::sync::atomic::fence(order);
+        }
+    }
+
+    /// `WaitOnAddress` and `WakeByAddressAll` in a model: the word is compared, and
+    /// the reader lies down, under the lock a wake takes too.
+    #[derive(Default)]
+    struct Address {
+        lock: loom::sync::Mutex<()>,
+        change: loom::sync::Condvar,
+    }
+
+    impl Address {
+        fn wake(&self) {
+            drop(self.lock.lock());
+            self.change.notify_all();
+        }
+
+        /// [`read_record`] once its spins are used up. The wait has no time limit
+        /// here: where a wake is lost, the model reports a deadlock.
+        fn read<T>(&self, word: &loom::sync::atomic::AtomicU64, read: impl Fn() -> T) -> T {
+            loop {
+                let before = match read_once(word, &read) {
+                    Ok(got) => return got,
+                    Err(before) => before,
+                };
+                let Some(expected) = register_park(word, before) else {
+                    loom::thread::yield_now();
+                    continue;
+                };
+                let lock = self.lock.lock().expect("address");
+                if word.load(Relaxed) == expected {
+                    drop(self.change.wait(lock).expect("address"));
+                }
+            }
+        }
+    }
+
+    fn check(body: impl Fn() + Sync + Send + 'static) {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(3);
+        model.check(body);
+    }
+
+    /// Two writes in one stripe and a reader of one of the two records: the reader
+    /// never keeps half a write.
+    #[test]
+    fn a_waiting_reader_keeps_whole_records_under_loom() {
+        check(|| {
+            use loom::sync::Arc;
+            use loom::sync::atomic::{AtomicU32, AtomicU64};
+
+            let word = Arc::new(AtomicU64::new(0));
+            let address = Arc::new(Address::default());
+            let record = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+            // The one writes the record, the other a slot beside it in the stripe.
+            let writers = [true, false].map(|ours| {
+                let (word, address, record) = (Arc::clone(&word), Arc::clone(&address), Arc::clone(&record));
+                loom::thread::spawn(move || {
+                    begin_write(&*word);
+                    if ours {
+                        record.iter().for_each(|w| w.store(1, Relaxed));
+                    }
+                    complete_write(&*word, true, || address.wake());
+                })
+            });
+            let read = || record.each_ref().map(|w| w.load(Relaxed));
+            let got = address.read(&word, read);
+            assert_eq!(got[0], got[1], "half a write");
+            for writer in writers {
+                writer.join().expect("writer");
+            }
+            assert_eq!(read_once(&*word, read), Ok([1, 1]));
+        });
+    }
+
+    /// One write is under way when the reader comes and another begins at any time.
+    /// The reader may lie down for the first, be woken, and lie down for the second
+    /// before the first has gone on: it is woken again. That the reader finds a
+    /// write under way at once leaves the bound of three switches for this order,
+    /// which the test above does not reach.
+    #[test]
+    fn a_reader_that_waits_again_is_woken_again_under_loom() {
+        check(|| {
+            use loom::sync::{Arc, atomic::AtomicU64};
+
+            let word = Arc::new(AtomicU64::new(1));
+            let address = Arc::new(Address::default());
+            let writers = [false, true].map(|begins| {
+                let (word, address) = (Arc::clone(&word), Arc::clone(&address));
+                loom::thread::spawn(move || {
+                    if begins {
+                        begin_write(&*word);
+                    }
+                    complete_write(&*word, true, || address.wake());
+                })
+            });
+            address.read(&word, || ());
+            for writer in writers {
+                writer.join().expect("writer");
+            }
+        });
     }
 }

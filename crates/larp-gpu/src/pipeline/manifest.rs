@@ -497,6 +497,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // back with nothing recorded (`host`). An A/B of any of them keeps the
     // warm manifest.
     "LARP_DESCRIPTOR_STRIPES",
+    // Record-read synchronization only; no change to the bound descriptor.
+    "LARP_DESCRIPTOR_RECORD_WAKE",
     "LARP_COPY_MEMO",
     "LARP_OPT_SKIP_UNTOUCHED_LISTS",
     // Start options of the settings menu that `larp run` sets from the
@@ -1813,6 +1815,23 @@ mod tests {
             let mut changed = base.clone();
             changed.env.extend(blob_env([(OsString::from(longer), OsString::from("1"))].into_iter()));
             assert!(decode(&bytes, &changed.identity()).is_none(), "{longer} should change the identity");
+        }
+    }
+
+    #[test]
+    fn record_wake_switch_preserves_the_warm_manifest() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_DESCRIPTOR_RECORD_WAKE"));
+        assert!(!affects_blobs(OsStr::new("LARP_DESCRIPTOR_RECORD_WAKE")));
+        assert!(affects_blobs(OsStr::new("LARP_DESCRIPTOR_RECORD_WAKE_EXTRA")));
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        for val in ["0", "1"] {
+            let mut tuned = base.clone();
+            tuned.env.extend(blob_env([
+                (OsString::from("LARP_DESCRIPTOR_RECORD_WAKE"), OsString::from(val)),
+            ].into_iter()));
+            let entries = decode(&bytes, &tuned.identity()).expect("record wake switch invalidated the manifest");
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
     }
 

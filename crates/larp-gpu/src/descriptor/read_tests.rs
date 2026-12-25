@@ -38,6 +38,12 @@ pub(super) fn sleep(duration: Duration) {
     });
 }
 
+// The actual bounded address wait already returned. Preserve the existing
+// scripted test checkpoint without sleeping again.
+pub(super) fn parked() {
+    pause_at(Step::Slept { spins: SPINS.replace(0), duration: Duration::from_millis(1) });
+}
+
 pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     let words = super::read_words(handle);
     pause_at(Step::Copied);
