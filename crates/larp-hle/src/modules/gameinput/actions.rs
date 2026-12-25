@@ -3334,7 +3334,13 @@ mod tests {
         let before = mouse::action_bindings();
         let other_thread = std::thread::spawn(mouse::action_bindings).join().unwrap();
         assert!(Arc::ptr_eq(&before, &other_thread));
-        mouse::set_action_values(&[(51, "Mouse1".to_owned())]).unwrap();
+        // A scanner can hold the new file for a while: waited out here, as this test is not about the save.
+        let until = Instant::now() + Duration::from_secs(30);
+        while let Err(error) = mouse::set_action_values(&[(51, "Mouse1".to_owned())]) {
+            let held = ["(os error 5)", "(os error 32)", "(os error 33)"].iter().any(|code| error.contains(code));
+            assert!(held && Instant::now() < until, "{error}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let after = std::thread::spawn(mouse::action_bindings).join().unwrap();
         assert!(!Arc::ptr_eq(&before, &after));
         assert!(Arc::ptr_eq(&after, &mouse::action_bindings()));
