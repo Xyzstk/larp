@@ -139,6 +139,14 @@ cargo build --release -p larp
 # Then copy target\release\larp.exe into your Larp\bin\ folder!
 ```
 
+To try many small edits, use the `local-fast` profile:
+
+```powershell
+cargo build --locked --profile local-fast -p larp
+```
+
+It makes `target\local-fast\larp.exe`. It optimizes little, skips link-time optimization and rebuilds incrementally. The checks of a debug build stay on, so a number that overflows stops the program instead of passing unseen. Add `--features diagnostics` for a [zone trace](tools/frame-report/README.md#local-zone-traces). Don't compare its frame times with those of a release build, and don't put it into a package.
+
 ### Building for a CPU without AVX-512
 
 rustc targets generic x86-64 by default. If your build picks up host-native codegen instead — for example `$env:RUSTFLAGS = '-C target-cpu=native'`, or the same in a user-level `.cargo\config.toml` — the `.exe` uses every instruction of the CPU that builds it. Built that way on a CPU with AVX-512 (Ryzen 7000 and newer, Intel 11th-gen desktop), it stops on an AVX2-only CPU with `0xC000001D` (invalid instruction) before it writes a log. Pin the AVX2 baseline when the build must also start on those CPUs:

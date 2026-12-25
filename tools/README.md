@@ -31,7 +31,7 @@ All commands: [CLI & Environment Variables](../docs/environment-variables.md).
 
 | Tool | What it does |
 |---|---|
-| [frame-report](frame-report/README.md) | Compares frame times of two runs |
+| [frame-report](frame-report/README.md) | Compares frame times of two runs, reads zone traces, and checks that the tools for a capture are there |
 | [queue-report](queue-report/README.md) | Shows when work was recorded and when the card ran it |
 | [measure](measure/ANALYZE.md) | Turns a measurement run into a report without private data, and compares two; also samples memory on [Windows](measure/MEMORY_PRESSURE.md) and [Linux](measure/MEMORY_PRESSURE_LINUX.md), and the use of the graphics card on Windows (`sample_gpu.py`) |
 | [frame-compare](frame-compare/README.md) | Compares two folders of screenshots |

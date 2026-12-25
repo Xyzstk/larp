@@ -20,8 +20,9 @@ independently.
 
 On Windows, install the MSVC C++ toolchain and Windows SDK, and provide
 dxc.exe on PATH for the check dxil suite. Run
-`python tools/agent-runner/run.py build` for a locked release build or append
-`--profile diag` for diagnostics. With cargo-xwin and LLVM configured on Linux,
+`python tools/agent-runner/run.py build` for a locked release build. Append
+`--profile diag` for diagnostics, or `--profile local-fast` for quick rebuilds
+while you try edits. With cargo-xwin and LLVM configured on Linux,
 use `build --xwin`.
 
 ```sh

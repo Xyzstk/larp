@@ -1,5 +1,21 @@
 # Compare frame timing windows
 
+## Check the capture tools first
+
+```powershell
+python tools/frame-report/diagnostics_preflight.py --executable target/diag/larp.exe
+```
+
+It prints as JSON whether Windows Performance Recorder and Analyzer,
+PresentMon and a Windows debugger are there, and whether the executable has
+its symbol file (`.pdb`) beside it. It only looks: it starts no program and no
+capture. Tools are searched on `PATH`; give the path of any other one, for
+example `--presentmon C:\tools\PresentMon-x64.exe`. With `--require wpr
+--require pdb` it ends with exit code 2 when one of them is missing.
+
+A symbol file that is there may still belong to another build, and a recorder
+that is there may still need administrator rights to record.
+
 ## Local zone traces
 
 Run a diagnostics build with `LARP_ZONE_TRACE=run.jsonl` to replace that

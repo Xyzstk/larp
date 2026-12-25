@@ -148,7 +148,7 @@ def parser():
     checks.set_defaults(handler=check)
 
     build_cmd = sub.add_parser("build", help="build the Windows launcher")
-    build_cmd.add_argument("--profile", choices=("release", "diag"), default="release")
+    build_cmd.add_argument("--profile", choices=("release", "diag", "local-fast"), default="release")
     build_cmd.add_argument("--xwin", action="store_true", help="cross-build with cargo-xwin")
     build_cmd.set_defaults(handler=build)
 

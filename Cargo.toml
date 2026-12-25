@@ -88,3 +88,13 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# For trying many small edits: little optimization, no LTO, incremental, and
+# with the checks of a debug build (`cargo build --profile local-fast -p larp`).
+# Too slow for measuring frame rates, and not for a package.
+[profile.local-fast]
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+incremental = true
+lto = "off"

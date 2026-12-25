@@ -43,6 +43,19 @@ class RunnerTests(unittest.TestCase):
             capture_dir=self.root / "captures", shader_replace=None, console="series-s",
         )
 
+    @patch.object(run, "require_windows")
+    @patch.object(run, "command")
+    def test_build_passes_the_profile_and_only_diag_adds_diagnostics(self, command, _require_windows):
+        for profile, features in (
+            ("release", []), ("diag", ["--features", "diagnostics"]), ("local-fast", []),
+        ):
+            with self.subTest(profile=profile):
+                options = run.parser().parse_args(["build", "--profile", profile])
+                options.handler(options)
+                self.assertEqual(command.call_args.args[0], [
+                    "cargo", "build", "--locked", "-p", "larp", "--profile", profile, *features,
+                ])
+
     @patch.object(run, "command")
     def test_smoke_inspects_without_executing_title(self, command):
         with patch.dict(os.environ, {"LARP_D3D12_DRED": "1", "RUNNER_TEST": "kept"}):
