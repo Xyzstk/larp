@@ -59,6 +59,21 @@ const SRVS: u32 = 6;
 /// adding one never shortens the lifetime of a generated frame's descriptors.
 const TABLES: u32 = 96;
 
+/// Reserve consecutive slots while keeping the cursor in the ring's own
+/// modulus. Wrapping a u32 counter instead would skip 32 of 96 slots,
+/// invalidating the ledger's assumption that the next free slot is oldest.
+fn reserve_tables(next: &AtomicU32, count: u32) -> u32 {
+    debug_assert!(count <= TABLES);
+    next.fetch_update(Relaxed, Relaxed, |first| Some((first % TABLES + count) % TABLES))
+        .expect("the cursor update always supplies a value") % TABLES
+}
+
+#[inline]
+fn table_slot(first: u32, k: usize) -> u32 {
+    debug_assert!(k <= TABLES as usize);
+    (first % TABLES + k as u32) % TABLES * TABLE
+}
+
 /// The tables one generation takes from the ring: [`Context::generate`] one a
 /// generated frame, and [`interface`] as many again when the picture is
 /// without the interface (`bare`).
@@ -1135,7 +1150,7 @@ impl Context {
         };
 
         // The tables: one per generated frame, alike but for the output.
-        let first = shared.next.fetch_add(count as u32, Relaxed);
+        let first = reserve_tables(&shared.next, count as u32);
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: read_format(format),
@@ -1163,9 +1178,11 @@ impl Context {
         };
         let cpu_at = |slot: u32, at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
         let gpu_at = |slot: u32| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
-        let mut tables = Vec::with_capacity(count);
+        // At most MOST outputs per frame; keep descriptor handles on the stack.
+        let mut tables: [D3D12_GPU_DESCRIPTOR_HANDLE; MOST as usize] =
+            std::array::from_fn(|_| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 });
         for k in 0..count {
-            let slot = first.wrapping_add(k as u32) % TABLES * TABLE;
+            let slot = table_slot(first, k);
             let cpu = |at| cpu_at(slot, at);
             srv(&history.picture, f.format, cpu(0));
             srv(f.picture, f.format, cpu(1));
@@ -1191,7 +1208,7 @@ impl Context {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
             }
             uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
-            tables.push(gpu_at(slot));
+            tables[k] = gpu_at(slot);
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
@@ -1235,7 +1252,7 @@ impl Context {
             if !show_b {
                 dispatch(PREP, tables[0], &base, f.render);
             }
-            for (k, &table) in tables.iter().enumerate() {
+            for (k, table) in tables.into_iter().take(count).enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
@@ -1305,6 +1322,13 @@ pub(crate) fn interface(
             a.Width, a.Height, a.Format.0, b.Width, b.Height, b.Format.0
         ));
     }
+    if outputs.len() > MOST as usize {
+        return Err(format!(
+            "{} interface outputs exceed the MVFG maximum of {}",
+            outputs.len(),
+            MOST
+        ));
+    }
     if outputs.is_empty() {
         return Ok(());
     }
@@ -1314,7 +1338,7 @@ pub(crate) fn interface(
     }
     let constants = Constants { osz: size, flags, ..Default::default() };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
-    let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
+    let first = reserve_tables(&shared.next, outputs.len() as u32);
     let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: read_format(format),
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -1328,9 +1352,11 @@ pub(crate) fn interface(
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
-    let mut tables = Vec::with_capacity(outputs.len());
+    // The interface pass has the same output bound; avoid a heap allocation per frame.
+    let mut tables: [D3D12_GPU_DESCRIPTOR_HANDLE; MOST as usize] =
+        std::array::from_fn(|_| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 });
     for (k, output) in outputs.iter().enumerate() {
-        let slot = (first + k as u32) % TABLES * TABLE;
+        let slot = table_slot(first, k);
         let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
         // SAFETY: live resources and slots of our heap.
         unsafe {
@@ -1338,7 +1364,9 @@ pub(crate) fn interface(
             device.CreateShaderResourceView(hudless, Some(&srv), cpu(1));
             device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15));
         }
-        tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+        tables[k] = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: shared.gpu + u64::from(slot * shared.step),
+        };
     }
     let all_uav = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1356,7 +1384,7 @@ pub(crate) fn interface(
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pipelines[INTERFACE]);
         list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
-        for table in tables {
+        for table in tables.into_iter().take(outputs.len()) {
             list.SetComputeRootDescriptorTable(1, table);
             list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         }
@@ -1397,6 +1425,83 @@ fn previous_motion_scale_is_converted_to_current_render_grid() {
         motion_scale_to_render_grid([1.25, 0.5], [1920, 1080], [1920, 1080]),
         [1.25, 0.5]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn descriptor_table_slots_wrap_at_ring_and_u32_boundaries() {
+    assert_eq!(table_slot(TABLES - 1, 1), 0);
+    assert_eq!(table_slot(u32::MAX, 1), 64 * TABLE);
+    assert_eq!(table_slot(0, TABLES as usize), 0);
+    assert_eq!(table_slot(7, 0), 7 * TABLE);
+
+    // At the old counter's integer wrap, the 64 occupied slots are 0..64.
+    // The ledger still admits 32 more; they must be 64..96, not 0..32.
+    let next = AtomicU32::new(u32::MAX - 63);
+    let mut ledger = Ledger::default();
+    let occupied = reserve_tables(&next, 64);
+    ledger.hold(1, 64);
+    assert!(Ledger::fits(ledger.in_use(0), 32));
+    let remaining = reserve_tables(&next, 32);
+    for k in 0..32 {
+        let slot = table_slot(remaining, k);
+        assert!((0..64).all(|j| table_slot(occupied, j) != slot));
+    }
+    ledger.hold(2, 32);
+    assert_eq!(ledger.in_use(0), TABLES);
+    assert_eq!(next.load(Relaxed), 0);
+    assert!(!Ledger::fits(ledger.in_use(0), 1));
+    assert_eq!(ledger.in_use(1), 32);
+    assert!(Ledger::fits(32, 64));
+    assert_eq!(reserve_tables(&next, 64), 0);
+}
+
+/// Microbenchmark for the per-frame descriptor-handle collection strategy.
+/// Run: `cargo test -p larp-gpu --lib mvfg::benchmark_descriptor_table_storage -- --ignored --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore = "microbenchmark"]
+fn benchmark_descriptor_table_storage() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const ITERATIONS: u32 = 1_000_000;
+    for outputs in [1usize, MOST as usize] {
+        let count = black_box(outputs);
+        let mut vec_checksum = 0u64;
+        let start = Instant::now();
+        for first in 0..ITERATIONS {
+            let mut tables = Vec::with_capacity(count);
+            for k in 0..count {
+                tables.push(u64::from(table_slot(first, k)) * 32);
+            }
+            for table in tables {
+                vec_checksum = vec_checksum.wrapping_add(black_box(table));
+            }
+        }
+        let vec_elapsed = start.elapsed();
+
+        let mut stack_checksum = 0u64;
+        let start = Instant::now();
+        for first in 0..ITERATIONS {
+            let mut tables = [0u64; MOST as usize];
+            for k in 0..count {
+                tables[k] = u64::from(table_slot(first, k)) * 32;
+            }
+            for table in tables.into_iter().take(count) {
+                stack_checksum = stack_checksum.wrapping_add(black_box(table));
+            }
+        }
+        let stack_elapsed = start.elapsed();
+
+        assert_eq!(
+            vec_checksum, stack_checksum,
+            "{count} outputs produced different descriptor sequences"
+        );
+        println!(
+            "descriptor tables ({count} outputs, {ITERATIONS} frames): Vec={vec_elapsed:?}, stack={stack_elapsed:?}, checksum={vec_checksum}"
+        );
+    }
 }
 
 #[cfg(test)]
