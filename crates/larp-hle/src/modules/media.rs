@@ -580,6 +580,24 @@ mod tests {
         }
     }
 
+    /// Every spelling of a path on a virtual drive goes to the drive's folder,
+    /// on the direct way and on the one through a `String`.
+    #[test]
+    fn paths_on_a_virtual_drive_go_to_its_folder() {
+        // The letter and folder the tests of `files` mount too.
+        files::mount_at('Q', std::path::Path::new(r"C:\LarpTestRoot"));
+        for (url, want) in [
+            (r"Q:\movies\intro.mp4", r"C:\LarpTestRoot\movies\intro.mp4"),
+            ("q:/movies/intro.mp4", r"C:\LarpTestRoot\movies\intro.mp4"),
+            (r"Q:\..\..\intro.mp4", r"C:\LarpTestRoot\intro.mp4"),
+            ("Q:\\vid\u{e9}o\\\u{65e5}.mp4", "C:\\LarpTestRoot\\vid\u{e9}o\\\u{65e5}.mp4"),
+            ("file:///Q:/movies/intro.mp4", r"C:\LarpTestRoot\movies\intro.mp4"),
+            (r"\\?\Q:\movies\intro.mp4", r"\\?\C:\LarpTestRoot\movies\intro.mp4"),
+        ] {
+            assert_eq!(local(&wide(url)).unwrap(), with_nul(&wide(want)), "{url}");
+        }
+    }
+
     #[test]
     fn rejects_remote_schemes_and_unc_paths() {
         assert_eq!(

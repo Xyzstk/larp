@@ -125,14 +125,16 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 const LONG: usize = 248;
 const PATH_CAP: usize = 32_768;
 
-/// `root` and the title's `tail` as a `\\?\` path. That form turns off the
-/// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
-/// here (`..` stops at the root).
+/// `root` and an uncleaned `tail` as a `\\?\` path, for the tests.
+#[cfg(test)]
 fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     let clean = clean_tail(tail);
     verbatim_clean(root, &clean)
 }
 
+/// `root` and the title's tail, cleaned by [`clean_tail`], as a `\\?\` path.
+/// That form turns off the host's own clean-up, so `/`, `.` and `..` must be
+/// gone from the tail already.
 fn verbatim_clean(root: &[u16], clean: &[u16]) -> Vec<u16> {
     let backslash = u16::from(b'\\');
     let prefix_len = if root.starts_with(&VERBATIM) {

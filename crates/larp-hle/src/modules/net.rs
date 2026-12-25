@@ -915,6 +915,49 @@ mod tests {
         assert_eq!(called.get(), debug_enabled);
     }
 
+    /// With debug on, each destination is still said once, and only once.
+    #[test]
+    fn once_says_each_destination_one_time_with_debug_enabled() {
+        use std::sync::Arc;
+        use tracing::span::{Attributes, Id, Record};
+
+        struct DebugLines(Arc<Mutex<Vec<String>>>);
+        impl tracing::Subscriber for DebugLines {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::DEBUG
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct Text(String);
+                impl tracing::field::Visit for Text {
+                    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                        self.0.push_str(&format!("{}={value:?};", field.name()));
+                    }
+                }
+                let mut text = Text(String::new());
+                event.record(&mut text);
+                self.0.lock().unwrap().push(text.0);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(DebugLines(lines.clone()), || {
+            for destination in ["first.test", "first.test", "second.test", "first.test"] {
+                once("once test", || destination.to_owned());
+            }
+        });
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("destination=first.test;"), "{lines:?}");
+        assert!(lines[1].contains("destination=second.test;"), "{lines:?}");
+    }
+
     #[test]
     fn blocked_name_space_queries_clear_the_handle() {
         let begins: [extern "system" fn(*const c_void, u32, *mut Handle) -> i32; 2] =
