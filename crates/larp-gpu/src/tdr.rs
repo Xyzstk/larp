@@ -117,8 +117,8 @@ pub const DEFAULT_DDI_DELAY: u32 = 5;
 /// ran past the timeout.
 const DEVICE_HUNG: u32 = 0x887A_0006;
 
-/// `DXGI_ERROR_DEVICE_RESET`: the reason it gives the other devices on a card
-/// it reset.
+/// `DXGI_ERROR_DEVICE_RESET`: a device lost in a reset, possibly caused by
+/// another process. The code does not establish which work caused it.
 const DEVICE_RESET: u32 = 0x887A_0007;
 
 /// Whether a removal with this reason can be a GPU timeout, which a longer
@@ -128,33 +128,63 @@ fn may_be_timeout(reason: Option<u32>) -> bool {
     reason.is_none_or(|r| matches!(r, DEVICE_HUNG | DEVICE_RESET))
 }
 
+/// What the log says about a removal with this reason (`None`: not known) and
+/// this `TdrDelay`, if anything.
+fn removal_line(reason: Option<u32>, delay: Option<u32>) -> Option<String> {
+    let short = delay.unwrap_or(2) < ROOMY_DELAY;
+    if !may_be_timeout(reason) {
+        return Some(format!(
+            "device removal with a reason a GPU timeout does not leave ({:#010X}; a timeout \
+             leaves {DEVICE_HUNG:#010X} or {DEVICE_RESET:#010X}, with a display driver event 4101 \
+             in Windows' System log): a longer TdrDelay (now {}) is not expected to help this one",
+            reason.unwrap_or_default(),
+            shown(delay)
+        ));
+    }
+    if reason == Some(DEVICE_RESET) {
+        let mut line = format!(
+            "device removal because the graphics card was reset ({DEVICE_RESET:#010X}): Windows \
+             can give this code to programs that lost the card because of another program's \
+             work. The code alone does not identify the cause; the game, another program, or the \
+             display driver may be involved. Close other programs that use the card (web browser, \
+             video player, screen \
+             recorder, overlays, the card maker's own app, tuning tools), take back any \
+             overclock, and update or reinstall the display driver. In Windows' Event Viewer, \
+             the System log at this time shows a Display event 4101 if the driver stopped \
+             answering. If it happens again, send play.log and crashes.log (larp zip-logs packs \
+             them) and say which programs were open: the logs show what the game had on the card"
+        );
+        if short {
+            line.push_str(&format!(
+                ". `larp tdr --delay {ROOMY_DELAY}` as Administrator gives every program longer \
+                 before Windows resets the card (TdrDelay, now {}; takes effect after a restart)",
+                shown(delay)
+            ));
+        }
+        return Some(line);
+    }
+    short.then(|| {
+        format!(
+            "device removal with a short GPU timeout (TdrDelay, now {}): a frame slower than that \
+             is reset by Windows; `larp tdr --delay {ROOMY_DELAY}` as Administrator raises it \
+             (takes effect after a restart)",
+            shown(delay)
+        )
+    })
+}
+
 /// Called once when the host device is found removed, with what
 /// `GetDeviceRemovedReason` gave (`None`: not known): with a short `TdrDelay`
 /// (Windows' default is 2 s) and a reason a timeout leaves, says in the log
-/// how to give slow frames room. With any other reason it says that a longer
+/// how to give slow frames room. For a card reset it says what
+/// that means and what to look at. With any other reason it says that a longer
 /// `TdrDelay` is not expected to help, so nobody raises it for nothing. Reads only;
 /// never changes anything.
 pub(crate) fn note_removal(reason: Option<u32>) {
     let Some(tdr) = Tdr::read() else { return };
-    if !may_be_timeout(reason) {
-        tracing::error!(
-            reason = %format_args!("{:#010X}", reason.unwrap_or_default()),
-            delay = %shown(tdr.delay),
-            "device removal with a reason a GPU timeout does not leave (that is \
-             {DEVICE_HUNG:#010X} or {DEVICE_RESET:#010X}, with a display driver event 4101 in \
-             Windows' System log): a longer TdrDelay is not expected to help this one"
-        );
-        return;
+    if let Some(line) = removal_line(reason, tdr.delay) {
+        tracing::error!("{line}");
     }
-    if tdr.delay.unwrap_or(2) >= ROOMY_DELAY {
-        return;
-    }
-    tracing::error!(
-        delay = %shown(tdr.delay),
-        "device removal with a short GPU timeout (TdrDelay): a frame slower than that is \
-         reset by Windows; `larp tdr --delay {ROOMY_DELAY}` as Administrator raises it \
-         (takes effect after a restart)"
-    );
 }
 
 fn read_values_with(read_dword: impl FnMut(&str) -> Option<u32>) -> [Option<u32>; 3] {
@@ -267,6 +297,63 @@ mod tests {
     #[test]
     fn an_unknown_reason_may_be_a_timeout() {
         assert!(may_be_timeout(None));
+    }
+
+    /// A reset explains possible causes without attributing fault from the
+    /// code alone, whatever the delay. A hang of our own work and an
+    /// unknown reason keep the advice about the delay, which a roomy one needs not.
+    #[test]
+    fn a_reset_names_other_programs_and_a_hang_the_delay() {
+        for delay in [None, Some(2), Some(ROOMY_DELAY), Some(60)] {
+            let line =
+                removal_line(Some(DEVICE_RESET), delay).expect("a reset is always explained");
+            for word in [
+                "0x887A0007",
+                "another program",
+                "driver",
+                "overlays",
+                "4101",
+                "zip-logs",
+                "does not identify the cause",
+                "the game,",
+            ] {
+                assert!(
+                    line.contains(word),
+                    "{word} missing with TdrDelay {delay:?}: {line}"
+                );
+            }
+            let roomy = delay.is_some_and(|d| d >= ROOMY_DELAY);
+            assert_eq!(
+                line.contains("larp tdr --delay"),
+                !roomy,
+                "TdrDelay {delay:?}: {line}"
+            );
+        }
+        for reason in [Some(DEVICE_HUNG), None] {
+            let line = removal_line(reason, None).expect("the default delay is short");
+            assert!(
+                line.contains("larp tdr --delay") && line.contains("now default"),
+                "{line}"
+            );
+            assert!(!line.contains("another program"), "{reason:?}: {line}");
+            assert_eq!(removal_line(reason, Some(ROOMY_DELAY)), None, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_reason_no_timeout_leaves_says_so_with_any_delay() {
+        for delay in [None, Some(60)] {
+            // Out of memory.
+            let line = removal_line(Some(0x8007_000E), delay).expect("said with any delay");
+            assert!(
+                line.contains("0x8007000E") && line.contains("not expected to help"),
+                "{line}"
+            );
+            assert!(
+                !line.contains("larp tdr --delay") && !line.contains("another program"),
+                "{line}"
+            );
+        }
     }
 
     #[test]

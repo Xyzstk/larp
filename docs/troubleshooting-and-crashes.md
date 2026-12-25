@@ -83,6 +83,10 @@ Every override, its reason, and the budgets and console in effect are printed at
   2. `set LARP_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
   3. `set LARP_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
   Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
+- **`play.log` gives the reason as `0x887A0007` (device reset), on any card:** Windows reset the graphics card. Another program's work may have caused the reset, but the code alone does not identify the cause. The game, another program, or the display driver may be involved.
+  - Close what else uses the card: web browser, video player, screen recorder, overlays, the card maker's own app, tuning tools. Take back any overclock, and update or reinstall the display driver.
+  - Open Windows' Event Viewer > Windows Logs > System and look at the time of the crash. A `Display` event 4101 says that the display driver stopped answering.
+  - If it happens again, attach `zip-logs` and say which programs were open. The log shows what the game had on the card at that moment.
 - **Intel Arc B570/B580 (`0x887A0006`):** Reports in [#2246](https://github.com/larpcity/larp/issues/2246) distinguish two failure paths.
   With RT off, DRED reports page faults during indirect mesh, copy, or compute work, including faults inside freed placed-buffer memory. With RT on, a separate failure can stop in an inline RayQuery compute dispatch.
   A separate Intel Xe2 shader-correctness change is proposed in [#4533](https://github.com/larpcity/larp/pull/4533): a TGSM-only LDS fence, safer constant-selector permutation lowering, and an Intel-specific shader-cache key. It does not claim to fix the RT-off placed-buffer lifetime fault described here.
