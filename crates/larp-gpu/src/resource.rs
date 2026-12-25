@@ -10,6 +10,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use larp_formats::texture;
+use smallvec::SmallVec;
 
 use crate::object::{
     self, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK,
@@ -3969,14 +3970,17 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     };
     // Placed textures live for the run. Pin title objects under ADDRESSED,
     // then wait for any initial fill after releasing the table lock.
-    let mut found: Vec<_> = placed_at(address).into_iter().map(|r| at(r as This, None)).collect();
+    // Keep lookup scratch lists inline and allocate the returned list once.
+    let placed = placed_at(address);
     // Dropping an entry may perform the final release. Both the filter below
     // and callers (feed_made and video_plane) must drop entries outside
     // with_objects, WAITING and resource table locks.
-    let held: Vec<_> = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner())
+    let held: SmallVec<[TitleRef; 4]> = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner())
         .get(&address).into_iter().flatten()
         .filter_map(|&r| object::add_ref_alive(r as This).then(|| TitleRef(r as This)))
         .collect();
+    let mut found = Vec::with_capacity(placed.len() + held.len());
+    found.extend(placed.into_iter().map(|r| at(r as This, None)));
     found.extend(held.into_iter().map(|pin| at(pin.0, Some(pin))));
     found.retain(|t| fills(&t.desc));
     found
@@ -4161,10 +4165,10 @@ impl Placed {
     }
 }
 
-fn placed_at(address: u64) -> Vec<usize> {
+fn placed_at(address: u64) -> SmallVec<[usize; 4]> {
     // An event racing creation must reach the new texture too. Wait for
     // publication outside the table so the maker can finish listing it.
-    let entries: Vec<_> = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+    let entries: SmallVec<[Placed; 4]> = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .map(|(_, p)| p.clone())
         .collect();
@@ -6391,7 +6395,9 @@ mod held_texture_tests {
         });
         let ptr = pointers[0];
         assert_eq!(pointers, [ptr; 4]);
-        assert_eq!(placed_at(address), [ptr]);
+        let placed = placed_at(address);
+        assert_eq!(placed.as_slice(), &[ptr]);
+        assert!(!placed.spilled(), "a single placed texture should stay inline");
         assert!(made_for_views(ptr as This));
         assert!(textures().contains(&ptr));
         // No cache or view was populated, and all test readers joined.
