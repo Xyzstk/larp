@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "larp-vram-evidence@1",
+  "title": "Fixed-budget VRAM evidence sidecar",
+  "description": "Offline validation; available means the input sources are bound and covered, not a hardware or performance verdict.",
+  "anyOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "status",
+        "run_id",
+        "binary_sha256",
+        "treatment",
+        "effective_sha256",
+        "card_budget_mib",
+        "stream_budget_mib",
+        "capture_start_utc",
+        "capture_end_utc",
+        "source_sha256",
+        "gpu_process_memory",
+        "host_memory",
+        "dxgi_log_memory",
+        "source_commit",
+        "resource_profile"
+      ],
+      "properties": {
+        "schema": {
+          "const": "larp-vram-evidence@1"
+        },
+        "status": {
+          "const": "available"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "binary_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "treatment": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effective_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "card_budget_mib": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "stream_budget_mib": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "capture_start_utc": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|\\+00:00)$"
+        },
+        "capture_end_utc": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|\\+00:00)$"
+        },
+        "source_sha256": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "report",
+            "gpu_jsonl",
+            "gpu_summary",
+            "memory_csv",
+            "memory_summary",
+            "log",
+            "receipt"
+          ],
+          "properties": {
+            "report": {
+              "$ref": "#/$defs/hash"
+            },
+            "gpu_jsonl": {
+              "$ref": "#/$defs/hash"
+            },
+            "gpu_summary": {
+              "$ref": "#/$defs/hash"
+            },
+            "memory_csv": {
+              "$ref": "#/$defs/hash"
+            },
+            "memory_summary": {
+              "$ref": "#/$defs/hash"
+            },
+            "log": {
+              "$ref": "#/$defs/hash"
+            },
+            "receipt": {
+              "$ref": "#/$defs/hash"
+            }
+          }
+        },
+        "gpu_process_memory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "basis",
+            "pid",
+            "luid",
+            "interval_ms",
+            "selected_samples",
+            "dedicated_bytes",
+            "shared_bytes"
+          ],
+          "properties": {
+            "basis": {
+              "const": "Windows PDH per-process adapter memory"
+            },
+            "pid": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "luid": {
+              "type": "string",
+              "pattern": "^0x[0-9a-f]{1,8}:0x[0-9a-f]{1,8}$"
+            },
+            "interval_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000
+            },
+            "selected_samples": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "dedicated_bytes": {
+              "$ref": "#/$defs/stat"
+            },
+            "shared_bytes": {
+              "$ref": "#/$defs/stat"
+            }
+          }
+        },
+        "host_memory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "basis",
+            "pid",
+            "interval_ms",
+            "selected_samples",
+            "process_private_bytes",
+            "process_working_set_bytes",
+            "physical_available_bytes",
+            "commit_headroom_bytes"
+          ],
+          "properties": {
+            "basis": {
+              "const": "Windows process/system memory sampler"
+            },
+            "pid": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "interval_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000
+            },
+            "selected_samples": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "process_private_bytes": {
+              "$ref": "#/$defs/stat"
+            },
+            "process_working_set_bytes": {
+              "$ref": "#/$defs/stat"
+            },
+            "physical_available_bytes": {
+              "$ref": "#/$defs/stat"
+            },
+            "commit_headroom_bytes": {
+              "$ref": "#/$defs/stat"
+            }
+          }
+        },
+        "dxgi_log_memory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "basis",
+            "selected_windows",
+            "vram_used_mb",
+            "vram_budget_mb",
+            "shared_used_mb",
+            "shared_budget_mb",
+            "route_basis"
+          ],
+          "properties": {
+            "basis": {
+              "const": "LARP log DXGI local/nonlocal CurrentUsage and Budget (MiB)"
+            },
+            "selected_windows": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "vram_used_mb": {
+              "$ref": "#/$defs/stat"
+            },
+            "vram_budget_mb": {
+              "$ref": "#/$defs/stat"
+            },
+            "shared_used_mb": {
+              "$ref": "#/$defs/stat"
+            },
+            "shared_budget_mb": {
+              "$ref": "#/$defs/stat"
+            },
+            "route_basis": {
+              "enum": [
+                "caller-marked UTC window",
+                "downtown scored laps 2-3"
+              ]
+            }
+          }
+        },
+        "source_commit": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "resource_profile": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profile",
+            "card_requested_mib",
+            "card_effective_layer_ceiling_mib",
+            "stream_requested_mib",
+            "stream_effective_pool_ceiling_mib",
+            "card_enforcement",
+            "stream_enforcement",
+            "hard_physical_vram_limit",
+            "cpu_ram_quota"
+          ],
+          "properties": {
+            "profile": {
+              "const": "fixed explicit LARP budgets"
+            },
+            "card_requested_mib": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "card_effective_layer_ceiling_mib": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "stream_requested_mib": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "stream_effective_pool_ceiling_mib": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "card_enforcement": {
+              "type": "string",
+              "minLength": 1
+            },
+            "stream_enforcement": {
+              "type": "string",
+              "minLength": 1
+            },
+            "hard_physical_vram_limit": {
+              "const": false
+            },
+            "cpu_ram_quota": {
+              "const": "not established by this sidecar"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "status",
+        "reason"
+      ],
+      "properties": {
+        "schema": {
+          "const": "larp-vram-evidence@1"
+        },
+        "status": {
+          "const": "inconclusive"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "stat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "samples",
+        "min",
+        "median",
+        "max"
+      ],
+      "properties": {
+        "samples": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min": {
+          "type": "number",
+          "minimum": 0
+        },
+        "median": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

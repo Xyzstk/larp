@@ -94,3 +94,138 @@ The command writes JSONL samples and a sibling `run.gpu.summary.json` file. Each
 The first engine-utilization sample is intentionally `null` because PDH needs an elapsed interval to calculate utilization; process-memory counters can be populated immediately. Missing or invalid counters remain `null` and are never treated as zero. Check `pdh_collection_status` and `pdh_array_errors` when a capture has gaps.
 
 This is GPU activity/memory telemetry, not a frame-time profiler. Pair it with PresentMon or the in-game frame report for A/B runs, and keep scene, quality settings, duration, and sample interval identical between runs. The sampler does not launch or control the game.
+
+
+## Fixed-budget VRAM evidence receipt (offline)
+
+For an opt-in constrained Windows run, retain the existing `analyze.py`
+report, `play.log`, GPU JSONL + its summary, and host memory CSV + its
+summary. `vram_receipt.py` joins those existing sources in the **same scored UTC
+window** and writes a separate `larp-vram-evidence@1` JSON sidecar
+(`vram_receipt.schema.json`). It neither runs the game nor modifies existing
+reports, captures, settings, resource limits or the pacing receipt. A caller
+must verify the selected game process remained the same process throughout
+the capture (PID alone cannot detect reuse), that the selected adapter was
+the game's adapter, and that the actual scene/settings/visuals match. Keep
+private captures and receipt inputs outside the source checkout.
+
+Use the capture window from `route_bench.py`'s per-run `capture_start` /
+`capture_end` or the two valid scored laps of the built-in
+[benchmark route](../../docs/benchmark-route.md). For the built-in downtown
+route use the timestamp of warm-up lap 1's end and the timestamp of
+`result of laps 2 to 3`; a run that logs `no result:` is not valid. Start both
+existing memory samplers before that window and keep them running through
+its end, on the same UTC clock. The report's PresentMon duration must cover
+the declared scored duration, but PresentMon's relative clock is not used as
+a UTC origin by this validator. Retain the independent raw frame samples for
+pacing analysis and the actual run boundaries.
+
+Extend a copy of the receipt described in
+[frame-report/PACING.md](../frame-report/PACING.md) with a top-level `vram`
+object. Its existing `run_id`, `binary_sha256`, `effective` and `treatment`
+fields are reused, with all effective settings filled in. Use the actual
+source commit of the binary (from its build receipt, **not** whichever
+checkout happens to be current). The original analyzer report must have
+positive-length valid capture evidence, the same binary digest, GPU/driver/
+CPU/OS identity, and game, save and settings hashes (see `analyze.py --game`,
+`--save` and `--settings`). Example `vram` block (replace all values):
+
+```json
+{
+  "vram": {
+    "version": 1,
+    "source_commit": "<full build commit SHA>",
+    "pid": 12345,
+    "adapter_luid": "0x00000000:0x0000b2fb",
+    "scene_id": "downtown",
+    "capture_start_utc": "2026-01-01T12:05:00Z",
+    "capture_end_utc": "2026-01-01T12:15:40Z",
+    "source_sha256": {
+      "report": "<sha256 of run.report.json>",
+      "gpu_jsonl": "<sha256 of run.gpu.jsonl>",
+      "gpu_summary": "<sha256 of run.gpu.summary.json>",
+      "memory_csv": "<sha256 of run.memory.csv>",
+      "memory_summary": "<sha256 of run.memory.summary.json>"
+    }
+  }
+}
+```
+
+On Windows use `Get-FileHash -Algorithm SHA256` for the digests (record
+lowercase hex), or use any equivalent local SHA-256 tool. The report already
+binds the raw log's digest and the source frame capture. Do not copy a
+receipt from another run or identify an adapter by a guessed GPU index.
+
+Validate without starting a game:
+
+```powershell
+python tools/measure/vram_receipt.py --receipt measure-out/run.receipt.json `
+  --report measure-out/run.report.json --log measure-out/run.log `
+  --gpu-jsonl measure-out/run.gpu.jsonl --gpu-summary measure-out/run.gpu.summary.json `
+  --memory-csv measure-out/run.memory.csv --memory-summary measure-out/run.memory.summary.json `
+  --out measure-out/run.vram-evidence.json
+```
+
+The example paths are local captures, not repository files. A new output
+file is required. Exit 0 (`available`) means the selected evidence is
+bound, not an FPS, visual or physical-residency verdict. Exit 2
+(`inconclusive`) gives a reason and no numeric metrics. Raw file digests,
+sample count and summary consistency, one PID and adapter LUID, and actual
+scored-window coverage must match. Both samplers must bracket the scored
+window, provide at least 90% of expected observations, and have no in-window
+gap over two nominal sampling intervals. Missing memory counters, ambiguous
+multi-adapter observations, unproved budgets, failed/incomplete scored laps,
+or inconsistent sources fail closed. Scored windows must last 20–86400
+seconds; sample intervals must be <=10 seconds. The offline inputs are
+bounded (64 MiB per raw file, 100000 rows, 256 KiB per GPU JSONL row, 2 MiB
+per metadata JSON). Collect a suitably bounded fresh capture instead of
+editing or trimming failed evidence.
+
+### Resource profile and scope
+
+| Profile | Requested and effective limits | Enforcement and evidence |
+|---|---|---|
+| Unrestricted | No explicit limits; use the game's and card's ordinary policies. | Measure separately with the existing analysis tools; this strict fixed-budget sidecar intentionally does not declare unrestricted runs equivalent. |
+| Fixed example (small-card scenario) | Explicit `--card-budget 4096 --stream-budget 2000` MiB; retain the same quality, resolution, RT, FG, cache, save and route in both arms. | The startup log must show the explicit card budget and title pool lowered by `--stream-budget`; this validator rejects elastic/automatic pool budgets and any scored local DXGI budget below the explicit card cap. The layer uses the lower of its cap and the advisory DXGI budget. This is **not** a hard physical VRAM quota or an equivalent 4 GiB device. |
+| CPU worker/affinity/quota | Record requested and effective worker count/affinity or CPU quota separately, when used. | Workers limit one pool, affinity restricts eligible processors, and a CPU-time quota constrains CPU service. This validator establishes none of these. |
+| RAM limits | Record requested and effective limits and mechanism, when used. | Windows Job Object process memory limits constrain committed virtual memory, not working-set residency. Linux cgroup v2 memory.max accounts cgroup memory, including file cache, not solely private process bytes. This validator applies neither mechanism. |
+
+The sidecar records the requested and effective explicit layer/pool ceilings
+separately from these observed families. Never add, subtract or substitute
+them for one another:
+
+- local/nonlocal `DXGI CurrentUsage` and `Budget` from complete log report
+  windows (MiB), not an all-process physical-card counter;
+- Windows PDH dedicated/shared per-process adapter memory (bytes), not a
+  direct physical-residency measurement. The GPU summary must identify the
+  PDH process-memory counters; a separate sampler's
+  IDXGIAdapter3::QueryVideoMemoryInfo returns the calling process's scope,
+  not the game's, even if its output labels use the game's PID or LUID;
+- Windows host working set/private bytes and physical availability/system
+  commit headroom (bytes). Paging/disk signals, if needed, remain in the
+  existing memory sampler and correlation tools. The Linux sampler uses a
+  different schema and is not accepted as Windows PDH evidence.
+
+Reported min/median/max are **sampled observations**, not an interpolation
+or a true instantaneous peak between polls. The output includes all input
+digests and an effective-configuration digest; the receipt's non-budget
+effective settings and build commit remain caller-supplied, not proof of
+runtime state.
+
+For a VRAM optimization compare at least three independent matched runs of
+each arm in alternating order. Require available sidecars for each and the
+same effective digest, comparable duration, hardware/driver, saved game,
+visual quality and cache warmth. The treatment label is the intended
+difference, not a way to silently change quality or budgets. Compare
+per-run medians and ranges for GPU local/dedicated use **and** GPU shared,
+host private/working set and system commit headroom; also inspect actual
+frame interval p95/p99/1% low and base-texture stability. A lower sampled
+dedicated usage with higher shared/host backing or a timing/visual regression
+is not automatically a win. This is a supplemental evidence check, not an
+automatic merge or release gate. Follow
+[performance evidence rules](../../docs/agents/performance.md). No OS quota
+is created or enforced by the sidecar.
+
+Synthetic tests (including the existing report and sampler formats) run
+with `python -m unittest discover -s tools/measure/tests -v`; no game, GPU,
+PresentMon, OS quota or timing assertion is needed.
