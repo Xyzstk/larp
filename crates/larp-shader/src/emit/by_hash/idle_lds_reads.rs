@@ -60,4 +60,7 @@
     0xf8f50ab85e7b10bb, // CS_DrawBatch
     0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
     0xbad01f53f53248e5, // plane-shot LDS fault (131 dwords)
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes: the read of LDS[0] at 0x6324 has its address set
+    // under EXEC only.
+    0xeb9a057a81d18c42,
 ]

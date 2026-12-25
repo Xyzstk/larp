@@ -258,4 +258,14 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 x 1: one console wave, a
+    // thread per 2 x 2 tiles): the tile classifier of the ray-traced local shadows above Low.
+    // Wave-wide values: the first lanes of its light loops and of its lists' reservations. With
+    // no rule each 32-lane host wave classified its half of the group alone. From megafist-dragon
+    // (VODKA #468, GPL-3.0) via recompdev/tequila 94e3ef88.
+    (0x2620_6188_6907_2a85, Rule::LanePairs),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 x 1: one console wave, one 8 x 8-pixel
+    // tile). Wave-wide values: the lane counts of VCC (0x1308-0x1330) that choose the whole
+    // tile's path, and the tile's sums over all 64 lanes (0x602c-0x60c4). Same source.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 ]

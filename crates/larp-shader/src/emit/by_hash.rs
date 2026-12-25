@@ -52,6 +52,24 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// The two translated writers of the ray-traced local shadows' mask atlas, in the byte layout the
+/// seven replacements of that path use: rules only while those are used
+/// ([`use_linear_shadow_atlas`]).
+const SHADOW_ATLAS: &[Code] = include!("by_hash/shadow_atlas.rs");
+
+static LINEAR_SHADOW_ATLAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the programs of [`SHADOW_ATLAS`] take the replacements' byte layout. Said before any
+/// program is translated or keyed; off until then, as with no replacements.
+pub fn use_linear_shadow_atlas(on: bool) {
+    LINEAR_SHADOW_ATLAS.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// What [`use_linear_shadow_atlas`] was last told.
+pub fn linear_shadow_atlas() -> bool {
+    LINEAR_SHADOW_ATLAS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The heat haze left out ([`heat_haze_left_out`]): its programs take their own "no haze" path.
 const HEAT_HAZE: &[Code] = include!("by_hash/heat_haze.rs");
 
@@ -87,14 +105,22 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 
 /// [`code_rules`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
 fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
-    code_rules_with(len, fnv, lamp_contact_shadows_left_out(), heat_haze_left_out())
+    code_rules_with(len, fnv, linear_shadow_atlas(), lamp_contact_shadows_left_out(), heat_haze_left_out())
 }
 
-/// [`code_rules_for_key`], with those of [`LAMP_CONTACT`] if `no_contact` and those of
-/// [`HEAT_HAZE`] if `no_haze`.
-fn code_rules_with(len: usize, fnv: u64, no_contact: bool, no_haze: bool) -> impl Iterator<Item = &'static Code> {
+/// [`code_rules_for_key`], with those of [`SHADOW_ATLAS`] if `linear_atlas`, those of
+/// [`LAMP_CONTACT`] if `no_contact` and those of [`HEAT_HAZE`] if `no_haze`. The three are
+/// independent: the atlas follows the loaded replacements, the others their own switches.
+fn code_rules_with(
+    len: usize,
+    fnv: u64,
+    linear_atlas: bool,
+    no_contact: bool,
+    no_haze: bool,
+) -> impl Iterator<Item = &'static Code> {
     let wave32 = super::host_uses_wave32();
     CODE.iter()
+        .chain(if linear_atlas { SHADOW_ATLAS } else { &[] })
         .chain(if no_contact { LAMP_CONTACT } else { &[] })
         .chain(if no_haze { HEAT_HAZE } else { &[] })
         .filter(move |r| r.every_host || wave32)
@@ -121,11 +147,15 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Whether `code` matches any entry in [`CODE`], [`LAMP_CONTACT`] or [`HEAT_HAZE`] (on either
-/// wave width, whether the switches are off or not).
+/// Whether `code` matches any entry in [`CODE`], [`SHADOW_ATLAS`], [`LAMP_CONTACT`] or
+/// [`HEAT_HAZE`] (on either wave width, whether the switches are off or not).
 pub fn has_code_rule(code: Option<CodeKey>) -> bool {
     let Some((len, fnv)) = code else { return false };
-    CODE.iter().chain(LAMP_CONTACT).chain(HEAT_HAZE).any(|r| r.len == len as usize && r.fnv == fnv)
+    CODE.iter()
+        .chain(SHADOW_ATLAS)
+        .chain(LAMP_CONTACT)
+        .chain(HEAT_HAZE)
+        .any(|r| r.len == len as usize && r.fnv == fnv)
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -1715,7 +1745,7 @@ mod tests {
         let check = || {
             assert!(!has_code_rule(None));
             assert!(!has_code_rule(Some((0, 0))));
-            for rule in CODE {
+            for rule in CODE.iter().chain(SHADOW_ATLAS) {
                 let len = u32::try_from(rule.len).expect("CODE entry length fits u32");
                 assert!(
                     has_code_rule(Some((len, rule.fnv))),
@@ -1728,6 +1758,93 @@ mod tests {
         };
         check();
         crate::emit::lower::with_forced_wave32(check);
+    }
+
+    /// The two translated writers of the shadow-mask atlas (issue #2806) store
+    /// `round(63 v) << 2 | (3 - class)`, and what they replace it with is the code meant.
+    #[test]
+    fn the_shadow_atlas_writers_store_the_linear_value_above_the_inverted_class() {
+        let text = |len: usize, fnv: u64| -> Vec<(usize, Vec<String>)> {
+            SHADOW_ATLAS
+                .iter()
+                .filter(|r| r.len == len && r.fnv == fnv)
+                .map(|r| {
+                    assert_eq!(r.words.len() * 4, r.to - r.from, "{:#x}: no word left over", r.from);
+                    assert!(r.every_host);
+                    let code: Vec<u8> =
+                        r.words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+                    let mut lines: Vec<String> =
+                        crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(len == 29632)).collect();
+                    assert_eq!(lines.pop().as_deref(), Some("s_endpgm"));
+                    (r.from, lines)
+                })
+                .collect()
+        };
+        let line = |s: &str| s.to_owned();
+        assert_eq!(
+            text(29632, 0x40c3_10aa_bce1_82f4),
+            [
+                (0x60d0, vec![line("s_mov_b64 s[36:37], exec")]),
+                (
+                    0x60d8,
+                    vec![
+                        line("v_fma_f32 v5, lit(0x427c0000), v5, 0.5"),
+                        line("v_cvt_u32_f32 v5, v5"),
+                        line("v_lshl_or_b32 v5, v5, 2, 3"),
+                    ]
+                ),
+                (0x6318, vec![line("s_mov_b64 exec, s[36:37]")]),
+            ]
+        );
+        assert_eq!(
+            text(32896, 0x342a_9848_c7dc_1377),
+            [
+                (0x6ccc, vec![line("s_and_b32 s39, s80, exec_lo")]),
+                (
+                    0x6cd4,
+                    vec![
+                        line("s_mov_b32 s36, exec_lo"),
+                        line("v_fma_f32 v9, lit(0x427c0000), v9, 0.5"),
+                        line("v_cvt_u32_f32 v5, v9"),
+                        line("v_lshl_or_b32 v5, v5, 2, 3"),
+                    ]
+                ),
+                (0x6f50, vec![line("v_mov_b32 v6, v7")]),
+                (0x6f80, vec![line("v_sub_nc_u32 v7, 3, v7")]),
+                (0x6f94, vec![line("v_lshl_or_b32 v6, v6, 2, v7")]),
+            ]
+        );
+    }
+
+    /// The two writers take the replacements' layout only while those are said to be used, and
+    /// no other program's rules depend on it.
+    #[test]
+    fn the_shadow_atlas_writers_are_changed_only_beside_their_replacements() {
+        let writers = [(29632, 0x40c3_10aa_bce1_82f4, 3), (32896, 0x342a_9848_c7dc_1377, 5)];
+        assert_eq!(SHADOW_ATLAS.len(), 8);
+        for (len, fnv, rules) in writers {
+            assert!(CODE.iter().all(|r| (r.len, r.fnv) != (len, fnv)));
+            assert!(has_code_rule(Some((len as u32, fnv))), "keyed by its code either way");
+            assert_eq!(code_rules_with(len, fnv, false, false, false).count(), 0);
+            assert_eq!(code_rules_with(len, fnv, true, false, false).count(), rules);
+        }
+        for r in CODE {
+            assert_eq!(code_rules_with(r.len, r.fnv, true, false, false).count(), code_rules_with(r.len, r.fnv, false, false, false).count());
+        }
+        let used = || writers.map(|(len, fnv, _)| code_rules_for_key(len, fnv).count());
+        assert_eq!(used(), [0, 0], "off until said");
+        use_linear_shadow_atlas(true);
+        let on = used();
+        use_linear_shadow_atlas(false);
+        assert_eq!((on, used()), ([3, 5], [0, 0]));
+    }
+
+    /// The local-shadow classifier and the whole-tile screen trace run as console waves.
+    #[test]
+    fn the_local_shadow_tile_programs_run_as_console_waves() {
+        assert_eq!(rule_of(0x2620_6188_6907_2a85), Some(Rule::LanePairs));
+        assert_eq!(rule_of(0xeb9a_057a_81d1_8c42), Some(Rule::WaveWide));
+        assert!(idle_lds_reads_of(0xeb9a_057a_81d1_8c42));
     }
 
     /// The word that keeps every lane in the scattering writes what the title's own writes
@@ -1766,13 +1883,13 @@ mod tests {
             assert!(HEAT_HAZE[..n].iter().all(|r| r.fnv != rule.fnv));
             assert!(CODE.iter().all(|r| (r.len, r.fnv) != (rule.len, rule.fnv)));
             assert!(has_code_rule(Some((rule.len as u32, rule.fnv))));
-            assert_eq!(code_rules_with(rule.len, rule.fnv, false, false).count(), 0);
-            assert_eq!(code_rules_with(rule.len, rule.fnv, false, true).count(), 1);
+            assert_eq!(code_rules_with(rule.len, rule.fnv, false, false, false).count(), 0);
+            assert_eq!(code_rules_with(rule.len, rule.fnv, false, false, true).count(), 1);
         }
         for rule in CODE {
             assert_eq!(
-                code_rules_with(rule.len, rule.fnv, false, true).count(),
-                code_rules_with(rule.len, rule.fnv, false, false).count()
+                code_rules_with(rule.len, rule.fnv, false, false, true).count(),
+                code_rules_with(rule.len, rule.fnv, false, false, false).count()
             );
         }
     }
@@ -1791,26 +1908,29 @@ mod tests {
             assert!(LAMP_CONTACT[..n].iter().all(|r| r.fnv != rule.fnv));
             assert!(CODE.iter().all(|r| (r.len, r.fnv) != (rule.len, rule.fnv)));
             assert!(has_code_rule(Some((rule.len as u32, rule.fnv))));
-            assert_eq!(code_rules_with(rule.len, rule.fnv, false, false).count(), 0);
-            assert_eq!(code_rules_with(rule.len, rule.fnv, true, false).count(), 1);
+            assert_eq!(code_rules_with(rule.len, rule.fnv, false, false, false).count(), 0);
+            assert_eq!(code_rules_with(rule.len, rule.fnv, false, true, false).count(), 1);
         }
         for rule in CODE {
             assert_eq!(
-                code_rules_with(rule.len, rule.fnv, true, false).count(),
-                code_rules_with(rule.len, rule.fnv, false, false).count()
+                code_rules_with(rule.len, rule.fnv, false, true, false).count(),
+                code_rules_with(rule.len, rule.fnv, false, false, false).count()
             );
         }
     }
 
-    /// The two switches are independent: each adds only its own rules, whatever the other says.
+    /// The three optional sets are independent: each adds only its own rules, whatever is said
+    /// of the others.
     #[test]
-    fn lamp_contact_and_heat_haze_rules_do_not_touch_each_other() {
-        for (n, table) in [LAMP_CONTACT, HEAT_HAZE].into_iter().enumerate() {
+    fn optional_rule_sets_do_not_touch_each_other() {
+        for (n, table) in [SHADOW_ATLAS, LAMP_CONTACT, HEAT_HAZE].into_iter().enumerate() {
             for rule in table {
-                let count = |contact, haze| code_rules_with(rule.len, rule.fnv, contact, haze).count();
-                let own = [count(true, false), count(false, true)];
-                assert_eq!((own[n], own[1 - n]), (1, 0));
-                assert_eq!((count(false, false), count(true, true)), (0, 1));
+                let own: Vec<_> = table.iter().filter(|r| (r.len, r.fnv) == (rule.len, rule.fnv)).map(|r| (r.from, r.to)).collect();
+                for gates in 0..8u32 {
+                    let on = |set: usize| gates >> set & 1 == 1;
+                    let got: Vec<_> = code_rules_with(rule.len, rule.fnv, on(0), on(1), on(2)).map(|r| (r.from, r.to)).collect();
+                    assert_eq!(got, if on(n) { own.clone() } else { Vec::new() }, "set {n}, gates {gates:03b}");
+                }
             }
         }
     }

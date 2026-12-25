@@ -414,6 +414,9 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     if !heap_first_lane_allowed(hash, stage, larp_shader::emit::heap_first_lane_enabled()) {
         return None;
     }
+    if shadow_atlas_left_out(hash, stage, larp_shader::emit::linear_shadow_atlas()) {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = ReplacementHash::parse(hash)?;
     if excluded().contains(&key) {
@@ -582,7 +585,12 @@ pub fn open(built: &str) -> Result<(), String> {
                             );
                         }
                     }
-                    read(&folder, if expected_built { built } else { "" }).map(compact)
+                    let mut files = read(&folder, if expected_built { built } else { "" })?;
+                    let uncapped = larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped"]).is_some();
+                    settle_shadow_atlas(&mut files, |hash, file| {
+                        shadow_atlas_member_usable(hash, file, excluded(), uncapped)
+                    });
+                    Ok(compact(files))
                 }
             }?;
             let loaded = files.values().filter(|file| file.fast.is_some()).count();
@@ -602,6 +610,82 @@ pub fn open(built: &str) -> Result<(), String> {
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
+}
+
+/// The compute replacements that write and read the ray-traced local shadows'
+/// mask atlas. They keep its bytes in a layout of the layer's own, as do two
+/// programs of the same path that are translated
+/// (`larp_shader::emit::use_linear_shadow_atlas`).
+const SHADOW_ATLAS: [&str; 7] = [
+    "002e93a6cc2aa355",
+    "07c93bfb77fecebb",
+    "0e64f14fae060d04",
+    "96ccb14ef981fd85",
+    "b1eb5db361c10621",
+    "c07823591d4c66c0",
+    "dbdbf36298727135",
+];
+
+/// All of [`SHADOW_ATLAS`] or none: with one of them missing (a folder that
+/// lost files, one refused, `LARP_NATIVE_SHADERS`) or not `usable`, the title's
+/// own program in its place would read the others' bytes in the console's
+/// layout. The others are then left out too, and the translated writers keep
+/// that layout. Before any program is translated.
+fn settle_shadow_atlas<F>(files: &mut HashMap<(String, &'static str), F>, usable: impl Fn(&str, &F) -> bool) {
+    let key = |hash: &str| (hash.to_owned(), "compute");
+    let missing: Vec<&str> =
+        SHADOW_ATLAS.into_iter().filter(|h| !files.get(&key(h)).is_some_and(|file| usable(h, file))).collect();
+    if !missing.is_empty() && SHADOW_ATLAS.iter().any(|h| files.contains_key(&key(h))) {
+        tracing::warn!(
+            missing = %missing.join(", "),
+            "shader replacements: the ray-traced local shadows' set is not complete, or one of it cannot be used, so \
+             none of it is used"
+        );
+        for hash in SHADOW_ATLAS {
+            files.remove(&key(hash));
+        }
+    }
+    larp_shader::emit::use_linear_shadow_atlas(missing.is_empty());
+}
+
+/// Whether [`entry`] and [`apply`] take member `hash` of [`SHADOW_ATLAS`] on every host this
+/// folder can meet, asked before the host is known:
+/// - it is not in `excluded` (`LARP_REPLACE_EXCLUDE`);
+/// - one that needs the committed guard has its `intel/` build, for the 2M-slot heap too where the
+///   portable file has that one ([`host_build`]);
+/// - with `uncapped` (`LARP_VIEW_HEAP=uncapped`) it has its build for that heap. Without it the
+///   host takes the larger heap only when no file lacks its build.
+fn shadow_atlas_member_usable(hash: &str, file: &File, excluded: &[ReplacementHash], uncapped: bool) -> bool {
+    let guarded = !needs_committed_guard(hash)
+        || file.intel.as_ref().is_some_and(|intel| intel.wide.is_some() || file.wide.is_none());
+    guarded
+        && (!uncapped || file.wide.is_some())
+        && ReplacementHash::parse(hash).is_some_and(|key| !excluded.contains(&key))
+}
+
+/// Leaves all of [`SHADOW_ATLAS`] out ([`entry`]) on a host device that refuses one of them for its
+/// native 16-bit types ([`device_refusal`]). Called when the device is made: after [`open`], before
+/// any program is translated.
+pub(crate) fn settle_shadow_atlas_for_device(native_16bit_ops: Option<bool>) {
+    let Some(Ok(files)) = FOLDER.get() else { return };
+    let refused = SHADOW_ATLAS.iter().any(|hash| {
+        ReplacementHash::parse(hash)
+            .and_then(|key| files.get(&(key, "compute")))
+            .is_some_and(|file| device_refusal(file.native_16bit, native_16bit_ops).is_some())
+    });
+    if refused {
+        tracing::warn!(
+            "shader replacements: the host device cannot run all of the ray-traced local shadows' set, so none of it is \
+             used"
+        );
+        larp_shader::emit::use_linear_shadow_atlas(false);
+    }
+}
+
+/// Whether `hash` of `stage` is one of [`SHADOW_ATLAS`] while the set is not used (`linear`: what the
+/// translated writers were told).
+fn shadow_atlas_left_out(hash: &str, stage: &str, linear: bool) -> bool {
+    !linear && stage == "compute" && SHADOW_ATLAS.contains(&hash)
 }
 
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
@@ -1967,6 +2051,128 @@ pub(crate) fn report() {
 }
 
 #[cfg(test)]
+#[test]
+fn the_shadow_atlas_set_is_used_whole_or_not_at_all() {
+    use larp_shader::emit::linear_shadow_atlas;
+
+    let replace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    for hash in SHADOW_ATLAS {
+        assert!(replace.join(format!("{hash}.compute.hlsl")).is_file(), "{hash}: no replacement of ours");
+    }
+    let other = ("0123456789abcdef".to_owned(), "compute");
+    let folder = |without: &[&str]| {
+        let mut files: HashMap<(String, &'static str), ()> = SHADOW_ATLAS
+            .iter()
+            .filter(|h| !without.contains(h))
+            .map(|h| (((*h).to_owned(), "compute"), ()))
+            .collect();
+        files.insert(other.clone(), ());
+        files
+    };
+    // All seven: every one kept, and the translated writers join them.
+    let mut files = folder(&[]);
+    settle_shadow_atlas(&mut files, |_, _| true);
+    let whole = (files.len(), linear_shadow_atlas());
+    // One missing, whichever: none of the seven, the console's layout, other files untouched.
+    let partial = SHADOW_ATLAS.map(|hash| {
+        larp_shader::emit::use_linear_shadow_atlas(true);
+        let mut files = folder(&[hash]);
+        settle_shadow_atlas(&mut files, |_, _| true);
+        (files.len(), files.contains_key(&other), linear_shadow_atlas())
+    });
+    // None (replacements off, or a folder without them).
+    larp_shader::emit::use_linear_shadow_atlas(true);
+    let mut files = folder(&SHADOW_ATLAS);
+    settle_shadow_atlas(&mut files, |_, _| true);
+    let none = (files.len(), linear_shadow_atlas());
+    // With `LARP_FAST_REPLACE` on: a fast build goes with its portable file, so it changes neither
+    // the count nor the layout, whether `fast/` holds none of the seven (as built now), one or all.
+    let dir = Path::new("shader-replace");
+    let with_fast = |without: &[&str], built: &[&str]| {
+        larp_shader::emit::use_linear_shadow_atlas(without.len() == 1);
+        let name = |hash: &str| format!("{hash}.compute.dxil");
+        let mut files: HashMap<_, _> = SHADOW_ATLAS
+            .iter()
+            .filter(|h| !without.contains(h))
+            .map(|h| (((*h).to_owned(), "compute"), tests::plain_file(dir.join(name(h)))))
+            .collect();
+        let built: Vec<PathBuf> = built.iter().map(|h| dir.join("fast").join(name(h))).collect();
+        attach_variants_with(dir, &mut files, &mut 0, false, true, |path, _, _, _| {
+            built.iter().any(|b| b == path).then(|| tests::plain_file(path.to_owned()))
+        });
+        settle_shadow_atlas(&mut files, |_, _| true);
+        let fast = files.values().filter(|f| f.fast.is_some()).count();
+        (files.len(), fast, linear_shadow_atlas())
+    };
+    let one = SHADOW_ATLAS[0];
+    let fast = [
+        with_fast(&[], &[]),
+        with_fast(&[], &[one]),
+        with_fast(&[], &SHADOW_ATLAS),
+        // A fast build does not stand in for its missing portable file.
+        with_fast(&[one], &SHADOW_ATLAS),
+    ];
+    // All seven there, but one the host may refuse, whichever: none of the seven either.
+    let refused = SHADOW_ATLAS.map(|hash| {
+        larp_shader::emit::use_linear_shadow_atlas(true);
+        let mut files = folder(&[]);
+        settle_shadow_atlas(&mut files, |h, _| h != hash);
+        (files.len(), files.contains_key(&other), linear_shadow_atlas())
+    });
+    larp_shader::emit::use_linear_shadow_atlas(false);
+    assert_eq!(refused, [(1, true, false); 7]);
+    assert_eq!(fast, [(7, 0, true), (7, 1, true), (7, 7, true), (0, 0, false)]);
+    assert_eq!(whole, (8, true));
+    assert_eq!(partial, [(1, true, false); 7]);
+    assert_eq!(none, (1, false));
+}
+
+#[cfg(test)]
+#[test]
+fn a_shadow_atlas_member_is_usable_only_with_every_build_a_host_may_take() {
+    let file = |wide: bool, intel: Option<bool>| {
+        let plain = || Box::new(tests::plain_file(PathBuf::from("member.dxil")));
+        let mut file = *plain();
+        file.wide = wide.then(plain);
+        file.intel = intel.map(|wide| {
+            let mut intel = plain();
+            intel.wide = wide.then(plain);
+            intel
+        });
+        file
+    };
+    let guarded: Vec<&str> = SHADOW_ATLAS.into_iter().filter(|h| needs_committed_guard(h)).collect();
+    assert_eq!(guarded.len(), 5);
+    for hash in SHADOW_ATLAS {
+        let needs = guarded.contains(&hash);
+        let usable = |wide, intel, uncapped| shadow_atlas_member_usable(hash, &file(wide, intel), &[], uncapped);
+        assert!(usable(true, Some(true), false) && usable(true, Some(true), true), "{hash}: whole");
+        // An Intel card, or AMD with `LARP_COMMITTED_GUARD=1`, has no build of a guarded one.
+        assert_eq!(usable(true, None, false), !needs, "{hash}: no intel/ build");
+        assert_eq!(host_build(hash, &file(true, None), true).is_some(), !needs, "{hash}: as host_build");
+        assert_eq!(usable(true, Some(false), false), !needs, "{hash}: no intel/ build for the larger heap");
+        // The larger heap is taken without a build for it only when asked for.
+        assert!(usable(false, Some(false), false), "{hash}: portable builds only");
+        assert!(!usable(false, Some(false), true), "{hash}: portable builds only, uncapped");
+        // `LARP_REPLACE_EXCLUDE` naming it, or another.
+        let named = |name: &str| read_excluded(name).0;
+        assert!(!shadow_atlas_member_usable(hash, &file(true, Some(true)), &named(hash), false), "{hash}: excluded");
+        assert!(shadow_atlas_member_usable(hash, &file(true, Some(true)), &named("0123456789abcdef"), false));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_shadow_atlas_replacements_are_not_taken_while_the_set_is_off() {
+    for hash in SHADOW_ATLAS {
+        assert!(shadow_atlas_left_out(hash, "compute", false));
+        assert!(!shadow_atlas_left_out(hash, "compute", true));
+        assert!(!shadow_atlas_left_out(hash, "pixel", false));
+    }
+    assert!(!shadow_atlas_left_out("191ecaed66eea3b1", "compute", false));
+}
+
+#[cfg(test)]
 fn check_selected_folder(
     exe: &Path,
     built: &str,
@@ -2027,7 +2233,7 @@ mod tests {
         assert!(super::heap_first_lane_allowed("4f4ec7b16673362f", "pixel", true));
     }
 
-    fn plain_file(path: PathBuf) -> File {
+    pub(super) fn plain_file(path: PathBuf) -> File {
         File {
             path,
             bytes: Vec::new(),

@@ -6838,6 +6838,7 @@ pub(crate) fn native_16bit_ops() -> Option<bool> {
 fn note_native_16bit(host: &Host) -> Result<(), String> {
     let supported = larp_shader::emit::host::native_16bit_supported(&host.device);
     let _ = NATIVE_16BIT.set(supported);
+    crate::shader_replace::settle_shadow_atlas_for_device(supported);
     if supported == Some(false) {
         tracing::warn!("{}", native_16bit_missing(on_wine()));
     }

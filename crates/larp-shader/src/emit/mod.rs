@@ -136,6 +136,8 @@ pub fn program_code_and_facts(c: &Container<'_>) -> (Option<CodeKey>, ProgramFac
     by_hash::program_code_and_facts(c)
 }
 
+pub use by_hash::{linear_shadow_atlas, use_linear_shadow_atlas};
+
 /// Whether `code` matches any entry in `by_hash::CODE` (on either wave width).
 pub fn has_code_rule(code: Option<CodeKey>) -> bool {
     by_hash::has_code_rule(code)
