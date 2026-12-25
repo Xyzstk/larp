@@ -387,6 +387,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Whether DLSS super resolution is given the title's reactive mask
     // (`dlss`): an input of the evaluation, never a pipeline.
     "LARP_DLSS_BIAS_MASK",
+    // Stabiliser surface ownership; no title shader or pipeline description.
+    "LARP_STABILISE_LAZY_HISTORY",
     "LARP_RR_WATER",
     "LARP_RR_IDLE_GUIDES_TRIM",
     // Growth and retained capacity of device-local buffer heaps; no
@@ -1782,6 +1784,8 @@ mod tests {
             ("LARP_FG_HUDLESS_LAZY", "0"),
             ("LARP_SL_PRESENT_QUEUE", "1"),
             ("LARP_SL_PRESENT_QUEUE", "0"),
+            ("LARP_STABILISE_LAZY_HISTORY", "1"),
+            ("LARP_STABILISE_LAZY_HISTORY", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),
             ("LARP_KEPT_MIPS_MB", "0"),
             ("LARP_COMMIT_PRESSURE", "0"),

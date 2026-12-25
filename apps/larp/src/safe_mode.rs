@@ -1026,6 +1026,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "restore ordinary empty heap retirement while recovering",
         },
         Override {
+            var: "LARP_STABILISE_LAZY_HISTORY",
+            value: "0".to_owned(),
+            why: "experimental stabiliser history allocation off",
+        },
+        Override {
             var: "LARP_FRAME_GENERATION",
             value: "off".to_owned(),
             why: "frame generation off; its path touches the upscaler and reflex hooks",
@@ -1304,6 +1309,7 @@ mod tests {
         assert_eq!(value(&plan, "LARP_RR_IDLE_GUIDES_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
+        assert_eq!(value(&plan, "LARP_STABILISE_LAZY_HISTORY"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER_DLL"), Some(""));
         assert_eq!(value(&plan, "LARP_NIS_IDLE_COPY_TRIM"), Some("0"));
@@ -1452,6 +1458,7 @@ mod tests {
             "LARP_BIND_SPARE_TRIM=0",
             "LARP_NO_MODS=1",
             "LARP_MFG_UNLOCKER=0",
+            "LARP_STABILISE_LAZY_HISTORY=0",
             "LARP_ADAPTIVE_CARD_HEAPS=0",
             "LARP_LOCAL_SPARE_PRESSURE_TRIM=0",
             "LARP_FRAME_GENERATION=off",
@@ -2586,6 +2593,7 @@ mod tests {
         assert_eq!(value(&marker, "LARP_FG_PICTURE_REUSE"), Some("0"));
         assert_eq!(value(&marker, "LARP_FG_HUDLESS_LAZY"), Some("0"));
         assert_eq!(value(&marker, "LARP_DISPLAY_MODE"), Some("windowed"));
+        assert_eq!(value(&marker, "LARP_STABILISE_LAZY_HISTORY"), Some("0"));
 
         let text = banner(&marker);
         assert!(!text.contains("LARP_PIPELINE_CACHE_DIR="), "{text}");

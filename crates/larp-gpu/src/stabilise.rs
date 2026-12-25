@@ -50,7 +50,10 @@
 //! history. The two histories (RGBA16F at the output size, the flicker
 //! estimate in alpha) rest in the common layout, which holds the read; the
 //! one written is taken to the unordered access layout and back around the
-//! dispatch. Global barriers around it order the motion vectors' read
+//! dispatch. In lazy mode, a spatial-only pass writes one history
+//! without reading it. The second surface is made before the first
+//! temporal pass so its previous frame remains available. Global barriers
+//! around it order the motion vectors' read
 //! (`crate::barriers::global_compute_read`). Its views go into a slot of a
 //! ring ([`crate::ring`]), which the list holds with the textures until it
 //! is reset; the title's next draw or dispatch sets its own state again
@@ -423,16 +426,104 @@ impl Pass {
     }
 }
 
+fn lazy_history_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_STABILISE_LAZY_HISTORY", value).unwrap_or(false)
+}
+
+fn lazy_history_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| lazy_history_value(std::env::var_os("LARP_STABILISE_LAZY_HISTORY").as_deref()))
+}
+
+fn needs_history_pair(lazy: bool, one_queue: bool, temporal: bool) -> bool {
+    !lazy || !one_queue || temporal
+}
+
+/// One history still seeds the next frame when a spatial-only pass runs.
+/// Once both surfaces exist, use the same ping-pong order as before.
+fn history_slots(last_written: usize, pair: bool) -> (Option<usize>, usize) {
+    if pair { (Some(last_written), 1 - last_written) } else { (None, 0) }
+}
+
+/// The one-time creation is private to this texture set, not under HISTORY.
+/// A failure gives the pass up as every other texture allocation does.
+fn second_history<T>(slot: &OnceLock<Option<T>>, make: impl FnOnce() -> Option<T>) -> Option<&T> {
+    slot.get_or_init(make).as_ref()
+}
+
+#[cfg(test)]
+mod lazy_history_tests {
+    use super::{history_slots, lazy_history_value, needs_history_pair, second_history};
+    use std::{ffi::OsStr, sync::OnceLock};
+
+    #[test]
+    fn only_explicit_on_enables_lazy_history() {
+        for value in ["", "0", "no", "false", "garbage", "2"] {
+            assert!(!lazy_history_value(Some(OsStr::new(value))));
+        }
+        assert!(!lazy_history_value(None));
+        for value in ["1", "on", "yes", " true "] {
+            assert!(lazy_history_value(Some(OsStr::new(value))));
+        }
+    }
+
+    #[test]
+    fn only_explicit_single_queue_spatial_pass_can_use_one_history() {
+        for lazy in [false, true] {
+            for shared in [false, true] {
+                for temporal in [false, true] {
+                    assert_eq!(!needs_history_pair(lazy, shared, temporal), lazy && shared && !temporal);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_surface_seeds_history_and_transitions_without_read_write_aliasing() {
+        let mut last = 1; // history from another surface set does not matter here
+        let mut surfaces = [None, None];
+        let second = OnceLock::new();
+        let mut allocations = 1;
+        for frame in 0..100 {
+            let (read, write) = history_slots(last, false);
+            assert_eq!(read, None);
+            assert_eq!(write, 0);
+            surfaces[write] = Some(frame);
+            last = write;
+        }
+        assert_eq!(allocations, 1);
+        assert!(second.get().is_none());
+        for frame in 100..200 {
+            second_history(&second, || { allocations += 1; Some(()) }).unwrap();
+            let (read, write) = history_slots(last, second.get().is_some());
+            let read = read.unwrap();
+            assert_ne!(read, write);
+            assert_eq!(surfaces[read], Some(frame - 1), "previous frame preserved across the first temporal pass");
+            surfaces[write] = Some(frame);
+            last = write;
+        }
+        assert_eq!(allocations, 2);
+    }
+
+    #[test]
+    fn a_failed_second_allocation_is_not_a_ready_pair() {
+        let second = OnceLock::<Option<u32>>::new();
+        assert_eq!(second_history(&second, || None), None);
+        assert_eq!(second_history(&second, || panic!("the pass already gave up")), None);
+    }
+}
+
 /// The textures of an output of one size and format: the copy of the
-/// output and the two histories, all in the common layout at rest.
+/// output and at most two histories, all in the common layout at rest.
 struct Textures {
     size: [u32; 2],
     format: DXGI_FORMAT,
     copy: ID3D12Resource,
-    history: [ID3D12Resource; 2],
+    first_history: ID3D12Resource,
+    second_history: OnceLock<Option<ID3D12Resource>>,
 }
 
-// SAFETY: D3D12 objects are free-threaded; the fields are never changed.
+// SAFETY: D3D12 objects are free-threaded; the second history is published once.
 unsafe impl Send for Textures {}
 // SAFETY: as above.
 unsafe impl Sync for Textures {}
@@ -440,8 +531,11 @@ unsafe impl Sync for Textures {}
 impl Textures {
     /// New textures for an output of `size` and `format`; None, said, if
     /// the host cannot make them.
-    fn make(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<Textures> {
-        let desc = |format, flags| D3D12_RESOURCE_DESC {
+    fn make_texture(
+        device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT,
+        flags: D3D12_RESOURCE_FLAGS, what: &str,
+    ) -> Option<ID3D12Resource> {
+        let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Alignment: 0,
             Width: u64::from(size[0]),
@@ -454,30 +548,47 @@ impl Textures {
             Flags: flags,
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let make = |desc: D3D12_RESOURCE_DESC, what: &str| {
-            let mut made: Option<ID3D12Resource> = None;
-            // SAFETY: plain creation of a texture; the common state is the
-            // common layout.
-            let result = unsafe {
-                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
-            };
-            match (result, made) {
-                (Ok(()), Some(t)) => {
-                    crate::hostmem::committed(crate::hostmem::Pool::Stabilise, &heap, &t);
-                    crate::residency::set_resource(device, &t, crate::residency::Priority::Critical);
-                    Some(t)
-                }
-                (result, _) => {
-                    give_up(format!("{what} ({}x{}, format {}: {result:?})", size[0], size[1], desc.Format.0));
-                    None
-                }
-            }
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture; the common state is the
+        // common layout.
+        let result = unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
         };
-        let copy = make(desc(format, D3D12_RESOURCE_FLAG_NONE), "a copy of the output")?;
-        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        let first = make(desc(HISTORY_FORMAT, uav), "a history")?;
-        let second = make(desc(HISTORY_FORMAT, uav), "a history")?;
-        Some(Textures { size, format, copy, history: [first, second] })
+        match (result, made) {
+            (Ok(()), Some(t)) => {
+                crate::hostmem::committed(crate::hostmem::Pool::Stabilise, &heap, &t);
+                crate::residency::set_resource(device, &t, crate::residency::Priority::Critical);
+                Some(t)
+            }
+            (result, _) => {
+                give_up(format!("{what} ({}x{}, format {}: {result:?})", size[0], size[1], desc.Format.0));
+                None
+            }
+        }
+    }
+
+    fn make(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, pair: bool) -> Option<Textures> {
+        let copy = Self::make_texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, "a copy of the output")?;
+        let first_history = Self::make_texture(device, size, HISTORY_FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, "a history")?;
+        let textures = Textures { size, format, copy, first_history, second_history: OnceLock::new() };
+        if pair {
+            textures.ensure_pair(device)?;
+        }
+        Some(textures)
+    }
+
+    fn ensure_pair(&self, device: &ID3D12Device) -> Option<()> {
+        second_history(&self.second_history, || {
+            Self::make_texture(device, self.size, HISTORY_FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, "a history")
+        }).map(|_| ())
+    }
+
+    fn history(&self, slot: usize) -> Option<&ID3D12Resource> {
+        match slot {
+            0 => Some(&self.first_history),
+            1 => self.second_history.get().and_then(Option::as_ref),
+            _ => None,
+        }
     }
 }
 
@@ -511,14 +622,18 @@ static HISTORY: Mutex<History> = Mutex::new(History { textures: None, last: None
 /// The textures for an output of `size` and `format`: the ones there are
 /// if they fit, else new ones (made with no lock held), and whether they
 /// are new.
-fn textures(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<(Arc<Textures>, bool)> {
-    {
+fn textures(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, pair: bool) -> Option<(Arc<Textures>, bool)> {
+    let existing = {
         let history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = history.textures.as_ref().filter(|t| t.size == size && t.format == format) {
-            return Some((t.clone(), false));
+        history.textures.as_ref().filter(|t| t.size == size && t.format == format).cloned()
+    };
+    if let Some(t) = existing {
+        if pair {
+            t.ensure_pair(device)?;
         }
+        return Some((t, false));
     }
-    let made = Arc::new(Textures::make(device, size, format)?);
+    let made = Arc::new(Textures::make(device, size, format, pair)?);
     tracing::info!(
         size = format_args!("{}x{}", size[0], size[1]),
         format = format.0,
@@ -557,7 +672,9 @@ pub(crate) fn reclaim_idle() {
     let Some(textures) = history.textures.take() else { return };
     history.last = None;
     drop(history);
-    crate::host::retire_references(vec![textures.copy.clone(), textures.history[0].clone(), textures.history[1].clone()]);
+    let mut references = vec![textures.copy.clone(), textures.first_history.clone()];
+    references.extend(textures.history(1).cloned());
+    crate::host::retire_references(references);
 }
 
 /// A frame ray reconstruction upscaled (`crate::dlss` `dispatch`): the next
@@ -672,7 +789,12 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
         return;
     };
     let size = [desc.Width as u32, desc.Height];
-    let Some((textures, made)) = textures(device, size, desc.Format) else { return };
+    // Consecutive spatial passes write the same history surface. Do not
+    // introduce that extra WAW overlap across the independent compute and
+    // graphics queues; only the actual shared-queue route can use one.
+    let one_queue = crate::queues::for_kind(D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32) == crate::queues::GRAPHICS;
+    let pair = needs_history_pair(lazy_history_on(), one_queue, parts.temporal);
+    let Some((textures, made)) = textures(device, size, desc.Format, pair) else { return };
     LAST_PASS.store(crate::frame::current(), Relaxed);
     let Some((slot, token)) = acquire_slot(&pass.ring) else {
         // The history is not written this frame: the next pass restarts it.
@@ -680,14 +802,19 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
         counts::RING_FULL.fetch_add(1, Relaxed);
         return;
     };
-    let (follows, read) = {
+    let (follows, read, write) = {
         let mut history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        // The size or mode can change while the second surface is being
+        // made. An old texture set cannot update the current history state.
+        if !history.textures.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &textures)) {
+            return;
+        }
         let now = Seen { frame: crate::frame::current(), output: frame.output as usize };
         let follows = history_follows(history.last, now, frame.reset || made);
-        let read = history.written;
-        history.written = 1 - read;
+        let (read, write) = history_slots(history.written, textures.history(1).is_some());
+        history.written = write;
         history.last = Some(now);
-        (follows, read)
+        (follows, read, write)
     };
     #[cfg(feature = "diagnostics")]
     if !follows {
@@ -705,7 +832,8 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
             | (if frame.hdr { HDR } else { 0 })
             | (if mode.strong() { STRONG } else { 0 }),
     };
-    let [history_read, history_written] = [&textures.history[read], &textures.history[1 - read]];
+    let history_read = read.and_then(|slot| textures.history(slot));
+    let history_written = textures.history(write).expect("the selected history surface exists");
     let first = slot * VIEWS;
     let cpu = |at: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (first + at) * pass.step as usize };
     let read_view = |format| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -744,7 +872,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
         device.CreateShaderResourceView(&textures.copy, Some(&read_view(view_format)), cpu(0));
         crate::shows::wrote(cpu(0), Some(&textures.copy), "as the stabiliser's view of its copy of the upscaled picture");
         device.CreateShaderResourceView(history_read, Some(&read_view(HISTORY_FORMAT)), cpu(1));
-        crate::shows::wrote(cpu(1), Some(history_read), "as the stabiliser's view of its history");
+        crate::shows::wrote(cpu(1), history_read, "as the stabiliser's view of its history");
         match vectors {
             Some((v, format)) => {
                 device.CreateShaderResourceView(v, Some(&read_view(format)), cpu(2));
@@ -1117,8 +1245,8 @@ mod tests {
 
     /// Runs the pass's shader once on `device` over a `W` x `H` picture of
     /// RGBA32F `pixels` (the output and its copy alike), the notch alone,
-    /// no history: the output read back.
-    fn run_notch(device: &ID3D12Device, pixels: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    /// no history read: the output and the history seed read back.
+    fn run_notch(device: &ID3D12Device, pixels: &[[f32; 4]], single: bool) -> (Vec<[f32; 4]>, Vec<[u16; 4]>) {
         use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
         const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
         let pitch = (W * 16) as u32;
@@ -1165,14 +1293,18 @@ mod tests {
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let copy = texture(FORMAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
         let output = texture(FORMAT, uav, D3D12_RESOURCE_STATE_COPY_DEST);
-        let history = [0, 1].map(|_| texture(HISTORY_FORMAT, uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        let history_read = (!single).then(|| texture(HISTORY_FORMAT, uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        let history_written = texture(HISTORY_FORMAT, uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         let readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let readback_history = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: FORMAT, Width: W as u32, Height: H as u32, Depth: 1, RowPitch: pitch },
         };
-        let in_buffer = |b: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        let history_pitch = (W * 8) as u32;
+        assert_eq!(history_pitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, 0);
+        let in_buffer = |b: &ID3D12Resource, footprint| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(b) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -1229,30 +1361,42 @@ mod tests {
             }
             upload.Unmap(0, None);
             device.CreateShaderResourceView(&copy, Some(&read(FORMAT)), cpu(0));
-            device.CreateShaderResourceView(&history[0], Some(&read(HISTORY_FORMAT)), cpu(1));
+            device.CreateShaderResourceView(history_read.as_ref(), Some(&read(HISTORY_FORMAT)), cpu(1));
             device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&read(NULL_VECTORS)), cpu(2));
             device.CreateUnorderedAccessView(&output, None::<&ID3D12Resource>, Some(&write(FORMAT)), cpu(3));
-            device.CreateUnorderedAccessView(&history[1], None::<&ID3D12Resource>, Some(&write(HISTORY_FORMAT)), cpu(4));
+            device.CreateUnorderedAccessView(&history_written, None::<&ID3D12Resource>, Some(&write(HISTORY_FORMAT)), cpu(4));
             let queue: ID3D12CommandQueue =
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("a queue");
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("a list");
-            list.CopyTextureRegion(&whole(&copy), 0, 0, 0, &in_buffer(&upload), None);
-            list.CopyTextureRegion(&whole(&output), 0, 0, 0, &in_buffer(&upload), None);
+            list.CopyTextureRegion(&whole(&copy), 0, 0, 0, &in_buffer(&upload, footprint), None);
+            list.CopyTextureRegion(&whole(&output), 0, 0, 0, &in_buffer(&upload, footprint), None);
             list.ResourceBarrier(&[
                 transition(&copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                 transition(&output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(&history[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             ]);
+            if let Some(history) = &history_read {
+                list.ResourceBarrier(&[transition(history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            }
             list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
             list.SetComputeRootSignature(&pass.root);
             list.SetPipelineState(&pipeline);
             list.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
             list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu });
             list.Dispatch((W as u32).div_ceil(TILE), (H as u32).div_ceil(TILE), 1);
-            list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.CopyTextureRegion(&in_buffer(&readback), 0, 0, 0, &whole(&output), None);
+            list.ResourceBarrier(&[
+                transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&history_written, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            list.CopyTextureRegion(&in_buffer(&readback, footprint), 0, 0, 0, &whole(&output), None);
+            let history_footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: HISTORY_FORMAT, Width: W as u32, Height: H as u32, Depth: 1, RowPitch: history_pitch,
+                },
+            };
+            list.CopyTextureRegion(&in_buffer(&readback_history, history_footprint), 0, 0, 0, &whole(&history_written), None);
             list.Close().expect("the list closed");
             queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
@@ -1270,7 +1414,14 @@ mod tests {
                 std::ptr::copy_nonoverlapping(at, chunk.as_mut_ptr(), W);
             }
             readback.Unmap(0, None);
-            out
+            readback_history.Map(0, None, Some(&mut mapped)).expect("the history read-back buffer mapped");
+            let mut history = vec![[0u16; 4]; W * H];
+            for (row, chunk) in history.chunks_mut(W).enumerate() {
+                let at = mapped.cast::<u8>().add(row * history_pitch as usize).cast::<[u16; 4]>();
+                std::ptr::copy_nonoverlapping(at, chunk.as_mut_ptr(), W);
+            }
+            readback_history.Unmap(0, None);
+            (out, history)
         }
     }
 
@@ -1294,7 +1445,11 @@ mod tests {
             let c = y / (1.0 - y);
             [c, c, c, 0.25]
         }).collect();
-        let got = run_notch(&device, &pixels);
+        let (got, history) = run_notch(&device, &pixels, false);
+        let (lazy, lazy_seed) = run_notch(&device, &pixels, true);
+        assert_eq!(lazy, got, "a null history SRV must not change any notch output pixel");
+        assert_eq!(lazy_seed, history, "the written RGBA16F seed is bit-identical");
+        assert!(history.iter().any(|pixel| pixel[0] != 0), "the shader must write a nonempty history");
         let want = model::notch(&luma, W, H);
         let mut changed = 0;
         for (n, (g, w)) in got.iter().zip(&want).enumerate() {
