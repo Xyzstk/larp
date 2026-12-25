@@ -20983,10 +20983,10 @@ impl Host {
             let key = std::sync::Arc::as_ptr(hosted) as usize;
             if let Some(map) = seen_idx.as_ref() {
                 if let Some(&i) = map.get(&key) {
-                    return Some(i);
+                    return if hosted.unmade() { None } else { Some(i) };
                 }
             } else if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
-                return Some(i);
+                return if hosted.unmade() { None } else { Some(i) };
             }
             #[cfg(feature = "diagnostics")]
             let texture = hosted.texture(crate::texevents::Maker::Handles)?.clone();
@@ -21008,16 +21008,11 @@ impl Host {
         }
         // A loaded handle may also be reached as a texture object. Streaming
         // handles have only descriptor readers and these graphics copies.
-        pre.unseen_mip &= ops.iter().all(|op| match op {
-            Op::Upload { into, .. } => into.unseen_mip(),
-            Op::Copy { from, into, .. } => into.unseen_mip() && from.shared_mip_source(),
-            Op::Shows { hosted, .. } => hosted.unseen_mip() || hosted.shared_mip_source(),
-        });
-        let list = self.pre_list(pre, crate::queues::SEND_MIP_HANDLES, "the mip handles' copies");
-        crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: Option<std::collections::HashMap<usize, usize>> = None;
         let mut shows = Vec::new();
+        let mut refused_shows = Vec::new();
+        let mut retry = false;
         let mut own_buffers = Vec::new();
         let mut steps: Vec<MipsStep> = Vec::new();
         let mut step_ops: Vec<usize> = Vec::new();
@@ -21027,12 +21022,30 @@ impl Host {
                     if arena.is_none() {
                         own_buffers.push(buffer.clone());
                     }
-                    let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
+                    let Some(i) = find(&mut seen, &mut seen_idx, into) else {
+                        if !into.unmade() {
+                            retry = true;
+                            break;
+                        }
+                        continue;
+                    };
                     steps.push(MipsStep::Upload(i));
                     step_ops.push(op_idx);
                 }
                 Op::Copy { from, into, .. } => {
-                    let (Some(f), Some(i)) = (find(&mut seen, &mut seen_idx, from), find(&mut seen, &mut seen_idx, into)) else {
+                    let Some(f) = find(&mut seen, &mut seen_idx, from) else {
+                        if !from.unmade() {
+                            retry = true;
+                            break;
+                        }
+                        into.refuse();
+                        continue;
+                    };
+                    let Some(i) = find(&mut seen, &mut seen_idx, into) else {
+                        if !into.unmade() {
+                            retry = true;
+                            break;
+                        }
                         continue;
                     };
                     if f == i {
@@ -21052,12 +21065,40 @@ impl Host {
                     step_ops.push(op_idx);
                 }
                 Op::Shows { handle, hosted } => {
-                    let _ = find(&mut seen, &mut seen_idx, hosted);
-                    // ops owns the Arc through publication and upload accounting.
-                    shows.push((*handle, hosted));
+                    if find(&mut seen, &mut seen_idx, hosted).is_some() {
+                        // ops owns the Arc through publication and upload accounting.
+                        shows.push((*handle, hosted));
+                    } else if hosted.unmade() {
+                        refused_shows.push((*handle, hosted));
+                    } else {
+                        retry = true;
+                        break;
+                    }
                 }
             }
         }
+        if retry {
+            // No commands have been recorded yet. Keep the upload buffers and
+            // operation order intact so an allocator-not-ready miss can retry.
+            // (The refused shows are found again then.)
+            crate::mips::requeue(ops);
+            return false;
+        }
+        if !refused_shows.is_empty() {
+            crate::mips::refused(&refused_shows);
+            crate::texevents::handle_refused_batch(&refused_shows, number);
+        }
+        pre.unseen_mip &= ops.iter().all(|op| match op {
+            Op::Upload { into, .. } => into.unmade() || into.unseen_mip(),
+            Op::Copy { from, into, .. } => {
+                from.unmade() || into.unmade() || (into.unseen_mip() && from.shared_mip_source())
+            }
+            Op::Shows { hosted, .. } => {
+                hosted.unmade() || hosted.unseen_mip() || hosted.shared_mip_source()
+            }
+        });
+        let list = self.pre_list(pre, crate::queues::SEND_MIP_HANDLES, "the mip handles' copies");
+        crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         // SAFETY: an open list; live textures and upload buffers (retired
         // below, held until then), footprints and subresources inside them.
         unsafe {
@@ -21123,7 +21164,7 @@ impl Host {
         crate::cardzones::layer_close_deferred(&list);
         if pre.unseen_mip {
             for s in &seen {
-                if s.hosted.unseen_mip() {
+                if !s.hosted.unmade() && s.hosted.unseen_mip() {
                     s.hosted.defer_mip_visibility();
                 }
             }
@@ -21143,6 +21184,9 @@ impl Host {
         let first_handle = pre.handles.len();
         pre.handles.extend(shows.iter().map(|&(handle, _)| handle));
         drop(shows);
+        // (Not among `pre.handles`: no upload of theirs was sent.)
+        let refused_handles: Vec<u64> = refused_shows.iter().map(|&(handle, _)| handle).collect();
+        drop(refused_shows);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(own_buffers);
         crate::texevents::mark_uploads_submitted(
@@ -21154,7 +21198,10 @@ impl Host {
         );
         drop(seen);
         drop(ops);
-        let slots = crate::texevents::slots_showing_batch(&pre.handles[first_handle..]);
+        let mut slots = crate::texevents::slots_showing_batch(&pre.handles[first_handle..]);
+        // A slot made while a refused texture was still to be filled shows it:
+        // made again, it reads the handle's entry or null.
+        slots.extend(crate::texevents::slots_showing_batch(&refused_handles));
         crate::mips::remade(slots.len() as u64);
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);

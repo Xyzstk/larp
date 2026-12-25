@@ -488,6 +488,9 @@ struct Change {
     /// It was asked to bring levels again that the title counts as held
     /// (module comment, "Levels that did not arrive").
     again: bool,
+    /// It was open when the host refused the texture before it: the levels it
+    /// keeps were counted on there ([`refused_in`]).
+    base_refused: bool,
 }
 
 /// A handle's record.
@@ -1110,6 +1113,40 @@ fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
     record_in(&mut m.slots, handle)
 }
 
+fn prepend_ops(queued: &mut Vec<Op>, mut retry: Vec<Op>) {
+    retry.append(queued);
+    *queued = retry;
+}
+
+/// Returns operations whose host-side make was not ready to try yet to
+/// the front of the queue, ahead of work queued since take.
+pub(crate) fn requeue(ops: Vec<Op>) {
+    if ops.is_empty() {
+        return;
+    }
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    prepend_ops(&mut queued, ops);
+}
+
+#[cfg(test)]
+mod requeue_tests {
+    use super::{Op, prepend_ops};
+    use crate::texevents::Hosted;
+
+    #[test]
+    fn retries_precede_operations_queued_after_the_take() {
+        let retry = Op::Shows { handle: 1, hosted: Hosted::never_made() };
+        let later = Op::Shows { handle: 2, hosted: Hosted::never_made() };
+        let mut queued = vec![later];
+        prepend_ops(&mut queued, vec![retry]);
+        let handles: Vec<_> = queued.iter().map(|op| match op {
+            Op::Shows { handle, .. } => *handle,
+            _ => 0,
+        }).collect();
+        assert_eq!(handles, [1, 2]);
+    }
+}
+
 /// [`record`], in the handles' slots alone (beside the store).
 fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
     let (index, generation) = parts(handle).ok_or(UNKNOWN)?;
@@ -1121,6 +1158,42 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
         return Err(STALE);
     }
     slot.record.as_mut().ok_or(STALE)
+}
+
+/// The host did not publish this replacement. Drop its store hold and
+/// make the record stop counting on it; the registry still shows the
+/// previous entry until a later replacement is sent.
+fn refused_in(store: &mut Store, r: &mut Record, hosted: &Arc<Hosted>) {
+    if !r
+        .shown
+        .as_ref()
+        .is_some_and(|(_, _, shown)| Arc::ptr_eq(shown, hosted))
+    {
+        return;
+    }
+    if let Some(name) = r.shown_name.take() {
+        store.release(name, hosted);
+    }
+    r.shown_whole = false;
+    r.shown_hashes = None;
+    for c in &mut r.changes {
+        c.base_refused = true;
+    }
+}
+
+/// A host-side upload or required copy refused these pending shows.
+pub(crate) fn refused(shows: &[(u64, &Arc<Hosted>)]) {
+    if shows.is_empty() {
+        return;
+    }
+    with_mips(|m| {
+        let (store, slots) = (&mut m.store, &mut m.slots);
+        for &(handle, hosted) in shows {
+            if let Ok(r) = record_in(slots, handle) {
+                refused_in(store, r, hosted);
+            }
+        }
+    });
 }
 
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
@@ -1182,6 +1255,7 @@ fn open_change_with(
         hashes: Hashes::new(),
         lost: false,
         again: false,
+        base_refused: false,
     });
 }
 
@@ -2314,6 +2388,16 @@ fn complete(
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
         return;
     }
+    // The host can refuse a texture after this change completed. A drop
+    // cannot replace the last texture the registry still shows with an empty one.
+    if c.new.0 == c.new.1
+        && r.shown
+            .as_ref()
+            .is_some_and(|(_, _, old)| old.unmade())
+    {
+        store.deferred.push(hosted);
+        return;
+    }
     // A drop to levels the whole texture shown never got (the growths to
     // them failed): there is nothing to copy them from, and it stays.
     if c.new.0 == c.new.1 && held_from(r).is_some_and(|held| c.first < held) {
@@ -2364,7 +2448,10 @@ fn complete(
                     whole = false;
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
-                if !subresources.is_empty() {
+                // (Nor does the drain get a copy from it to make: it would
+                // refuse this texture too, and every later one, where the
+                // levels are not asked for again.)
+                if !subresources.is_empty() && !old.unmade() {
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
                 }
             }
@@ -2376,8 +2463,16 @@ fn complete(
             }
         }
     }
+    // A growth opened while the texture before it was still good, which the host
+    // refused since: the levels it keeps are nowhere. An older texture the
+    // handle still shows stays, not one with holes; the next growth asks for
+    // every level ([`brought_to`]). (`shown_whole`: [`refused`] comes yet.)
+    let kept_nowhere = !whole
+        && r.shown.as_ref().is_some_and(|(_, _, old)| {
+            old.unmade() && (r.shown_whole || c.base_refused) && crate::texevents::handle_keeps(handle, old)
+        });
     // (Nor does a texture the host has refused by now take its place.)
-    if keep_previous_chain(held_from(r), c.first, whole && !hosted.unmade()) {
+    if kept_nowhere || keep_previous_chain(held_from(r), c.first, whole && !hosted.unmade()) {
         // The upload queue owns its references. Release our last hold
         // outside MIPS just as the store does for an evicted texture.
         store.deferred.push(hosted);
@@ -2502,8 +2597,10 @@ impl StoreTexture for Arc<Hosted> {
         self.as_ref().unmade()
     }
 
+    /// (None too for one made and then refused: it is no use to anyone, so the
+    /// store does not keep it, nor drop a coarser one for it.)
     fn bytes(&self) -> Option<u64> {
-        self.as_ref().bytes()
+        if self.as_ref().unmade() { None } else { self.as_ref().bytes() }
     }
 
     fn placement(&self) -> Option<&crate::texheap::Placement> {
@@ -5644,7 +5741,7 @@ mod upload_image_tests {
             shape: Some(crate::texevents::handle_shape(&key, 0).expect("full layout")),
             hosted: Some(candidate), open: 0, issued: true, done: DonePieces::new(0..1, 1),
             name: None, found: false, found_hashes: None, hashes: Hashes::new(),
-            lost: false, again: false,
+            lost: false, again: false, base_refused: false,
         });
         advance(&mut store, HANDLE | 0xffe9 << 24 | 1, &mut r);
         assert!(r.changes.is_empty());

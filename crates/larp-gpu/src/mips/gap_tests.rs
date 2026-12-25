@@ -44,6 +44,8 @@ struct Texture {
     repair: bool,
     /// The host has no memory for the texture of the next change.
     refuse: bool,
+    /// The handle, of the registry too where a test enters it there.
+    handle: u64,
 }
 
 impl Texture {
@@ -86,6 +88,7 @@ impl Texture {
             shown: Vec::new(),
             repair: true,
             refuse: false,
+            handle: HANDLE,
         };
         let levels = levels_of(&t.r);
         assert!(levels > first, "the layout library knows the description and its levels");
@@ -141,7 +144,7 @@ impl Texture {
         let shown = &mut self.shown;
         advance_with(
             &mut self.store,
-            HANDLE,
+            self.handle,
             &mut self.r,
             &mut |_: u64, _: &Record, first: u32, _: Arc<Shape>, _: Arc<Hosted>, ops: Vec<Op>| {
                 let copied: usize = ops
@@ -161,6 +164,13 @@ impl Texture {
     /// texture holds every piece of its levels.
     fn shows(&self) -> Option<(u32, bool)> {
         self.r.shown.as_ref().map(|(first, ..)| (*first, self.r.shown_whole))
+    }
+
+    /// The host refused the texture after the MIPS change completed it.
+    fn late_refuse(&mut self) {
+        let hosted = self.r.shown.as_ref().expect("a texture is shown").2.clone();
+        hosted.refuse();
+        refused_in(&mut self.store, &mut self.r, &hosted);
     }
 
     /// [`SHORT`]'s counts of this handle: found short, filled, ended by a
@@ -670,4 +680,99 @@ fn on_a_card_the_read_of_the_next_growth_fills_a_failed_one() {
     read(1, 5, true);
     assert_eq!(state(), (Some(1), true, false));
     release(handle);
+}
+
+#[test]
+fn a_drop_after_a_late_host_refusal_keeps_the_last_texture_until_a_full_growth() {
+    let mut t = Texture::handed_out(KEY, 5, Some(CONTENT), false);
+    t.lands(0, pieces(5..LEVELS, 0..1));
+    assert_eq!(t.shows(), Some((5, true)));
+
+    let (_, end, again) = t.levels(6, 0);
+    assert_eq!((end, again), (6, false));
+    assert_eq!(t.shows(), Some((6, true)));
+    let shown = t.shown.len();
+    t.late_refuse();
+    assert_eq!(t.r.shown_name, None);
+    assert!(!t.r.shown_whole);
+
+    let (_, end, again) = t.levels(7, 0);
+    assert_eq!((end, again), (7, false));
+    assert_eq!(
+        t.shown.len(),
+        shown,
+        "a later drop must not publish a blank replacement"
+    );
+    assert_eq!(t.r.shown.as_ref().map(|(first, ..)| *first), Some(6));
+
+    let (id, end, again) = t.levels(4, 1);
+    assert_eq!(
+        (end, again),
+        (LEVELS, true),
+        "a growth after refusal must bring the whole chain"
+    );
+    t.lands(id, pieces(4..end, 0..1));
+    assert_eq!(t.shows(), Some((4, true)));
+    assert_eq!(
+        t.shown.last(),
+        Some(&(4, 0)),
+        "no level is copied from the refused texture"
+    );
+}
+
+#[test]
+fn a_growth_not_asked_again_takes_no_copy_from_a_refused_texture() {
+    let mut t = Texture::handed_out(KEY, 5, Some(CONTENT), false);
+    t.lands(0, pieces(5..LEVELS, 0..1));
+    t.late_refuse();
+    // The levels it lacks are not asked for again: switched off, or tried enough.
+    t.repair = false;
+    let (id, end, again) = t.levels(3, 1);
+    assert_eq!((end, again), (5, false));
+    t.lands(id, pieces(3..end, 0..1));
+    assert_eq!(t.shows(), Some((3, false)), "it shows the levels it brought, and is not taken for whole");
+    assert_eq!(t.shown.last(), Some(&(3, 0)), "a copy from the refused texture would have this one refused too");
+}
+
+/// The host refuses a growth's texture while the next growth, which keeps its
+/// levels, is on its way: that one comes with holes.
+#[test]
+fn a_growth_behind_a_refused_one_does_not_replace_an_older_texture_with_holes() {
+    for older_shown in [true, false] {
+        let mut t = Texture::handed_out(KEY, 5, Some(CONTENT), false);
+        t.handle = HANDLE | 0xfff2 << 24 | 1;
+        t.lands(0, pieces(5..LEVELS, 0..1));
+        if older_shown {
+            let (first, shape, hosted) = t.r.shown.clone().expect("a texture is shown");
+            crate::texevents::handle_shows(t.handle, t.r.key, first, shape, hosted);
+        }
+        let (a, ..) = t.levels(3, 1);
+        let (b, end, again) = t.levels(1, 1);
+        assert_eq!((end, again), (3, false), "it counts on the levels of the growth before it");
+        t.lands(a, pieces(3..5, 0..1));
+        t.late_refuse();
+        let shown = t.shown.len();
+        t.lands(b, pieces(1..3, 0..1));
+        let kept = t.shown.len() == shown;
+        let (c, end, again) = t.levels(0, 1);
+        t.lands(c, pieces(0..end, 0..1));
+        crate::texevents::handle_released(t.handle);
+        assert_eq!(kept, older_shown, "with no older texture it is shown as it is");
+        assert_eq!((end, again), (LEVELS, true), "the next growth brings every level");
+        assert_eq!(t.shows(), Some((0, true)));
+        assert_eq!(t.shown.last(), Some(&(0, 0)));
+    }
+}
+
+#[test]
+fn a_made_texture_the_host_refused_is_not_kept() {
+    let _state = crate::host::test_retirement_state(0, 0);
+    let (hosted, _) = Hosted::counted_mip();
+    let mut store = Store { limit: u64::MAX, ..Store::default() };
+    let name = name(3);
+    assert!(store.enter(name, KEY, &hosted, None));
+    hosted.refuse();
+    store.release(name, &hosted);
+    assert!(store.by_name.is_empty() && store.kept.is_empty());
+    assert_eq!(store.kept_bytes, 0);
 }

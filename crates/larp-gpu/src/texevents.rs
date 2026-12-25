@@ -563,6 +563,8 @@ pub(crate) struct Hosted {
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
+    /// A made texture whose required copy could not be made; it must not be used.
+    refused: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
@@ -759,6 +761,7 @@ impl Hosted {
             ahead: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             streaming: false,
             direct_view: AtomicBool::new(false),
@@ -939,7 +942,9 @@ impl Hosted {
     /// is told that one): a mip handle's texture between its first upload
     /// and the completion of its level set.
     pub(crate) fn drained(&self) {
-        self.ready.store(true, Relaxed);
+        if !self.unmade() {
+            self.ready.store(true, Relaxed);
+        }
     }
 
     /// Diagnostics: a read of `shape`'s levels at `address` for a copy into
@@ -954,8 +959,8 @@ impl Hosted {
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's, a make ahead in
     /// the air too). A miss while the allocator is unavailable leaves this
-    /// Hosted unsettled for a later retry; [`Hosted::unmade`] tells it from the
-    /// host having had no memory after the allocator was ready.
+    /// Hosted unsettled for a later retry; [`Hosted::unmade`] distinguishes it
+    /// from a permanent allocation refusal or a failed required copy.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.texture_impl::<true>(by)
     }
@@ -967,14 +972,20 @@ impl Hosted {
 
     fn texture_impl<const COUNT_MAKER: bool>(&self, by: Maker) -> Option<&ID3D12Resource> {
         if let Some(made) = self.made.get() {
-            return made.as_ref().map(|(texture, _)| texture);
+            return self.usable(made);
+        }
+        if self.refused.load(Relaxed) {
+            return None;
         }
         let _making = match self.making.turn(|| self.made.get()) {
-            HostedTurn::Settled(made) => return made.as_ref().map(|(texture, _)| texture),
+            HostedTurn::Settled(made) => return self.usable(made),
             HostedTurn::Make(guard) => guard,
         };
         // Check on both sides: another worker may publish the allocator while
         // this make is in flight, and that miss must not be cached as permanent.
+        if self.refused.load(Relaxed) {
+            return None;
+        }
         let allocator_was_ready = crate::texheap::allocator_ready();
         let (made, ahead) = ahead_or_now(&self.ahead, || {
             let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
@@ -1009,10 +1020,16 @@ impl Hosted {
         };
         self.count_made(bytes, maker);
         let _ = self.made.set(Some((texture, bytes)));
-        self.made
-            .get()
-            .and_then(|made| made.as_ref())
-            .map(|(texture, _)| texture)
+        // (A drain may have refused it while it was being made.)
+        self.made.get().and_then(|made| self.usable(made))
+    }
+
+    /// The texture of `made`, unless a drain refused it ([`Hosted::refuse`]).
+    /// A caller that got it just before the refusal does no harm: the slot it
+    /// makes is noted under it, and the drain makes such slots again
+    /// ([`handle_refused_batch`]).
+    fn usable<'a>(&self, made: &'a Option<(ID3D12Resource, u64)>) -> Option<&'a ID3D12Resource> {
+        if self.refused.load(Relaxed) { None } else { made.as_ref().map(|(texture, _)| texture) }
     }
 
     /// Makes its texture ahead of the first that needs it, on the mip
@@ -1107,9 +1124,14 @@ impl Hosted {
         self.made.get().is_some()
     }
 
-    /// The host had no memory for it (it never will).
+    /// The host could not make a usable texture for it (allocation or copy).
     pub(crate) fn unmade(&self) -> bool {
-        matches!(self.made.get(), Some(None))
+        self.refused.load(Relaxed) || matches!(self.made.get(), Some(None))
+    }
+
+    /// A required copy into this texture could not be made; never publish or reuse it.
+    pub(crate) fn refuse(&self) {
+        self.refused.store(true, Relaxed);
     }
 
     /// An entry of the registry holds it from now on.
@@ -1128,12 +1150,15 @@ impl Hosted {
 
     /// Whether it has had a drain (it is in the shader-read state).
     pub(crate) fn ready(&self) -> bool {
-        self.ready.load(Relaxed)
+        self.ready.load(Relaxed) && !self.unmade()
     }
 
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
+        if self.unmade() {
+            return;
+        }
         // Release publishes the visibility rule to ordered_at.
         let _ = self.sent.compare_exchange(0, number, Release, Relaxed);
         self.ready.store(true, Relaxed);
@@ -3551,7 +3576,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, by: By) -> Hold {
 ///   have freed it ([`slot_freed`] takes the record's note away under this
 ///   lock).
 /// - The texture is made ([`Hosted::made`]): none is placed here, and no make
-///   in progress is waited for.
+///   in progress is waited for. And no drain refused it: one made and refused
+///   is counted as sent ([`handle_refused_batch`], under this lock), but was
+///   never filled, and only [`Hosted::texture`] gives none for it.
 /// - Its copy runs before every list that can read the slot
 ///   ([`Hosted::copied_before_any_reader`]), so no hold is needed, and the
 ///   very view the slot gets is as old ([`view_age`]).
@@ -3565,6 +3592,7 @@ fn ready_ahead(r: &Registry, handle: u64, key: u64, address: u64, found: &Found)
     let given_back = || FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle);
     !r.waiting.contains_key(&address)
         && hosted.made().is_some()
+        && !hosted.unmade()
         && hosted.copied_before_any_reader()
         && !(view_age() && view_young_at(hosted.view_note(words), crate::host::finished()))
         && (r.written.get(&handle) == Some(&key) || held_from_it())
@@ -4086,7 +4114,9 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
-        let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        // (One a drain refused never replaces an entry: the drain that takes
+        // its show drops it, [`handle_refused_batch`].)
+        let waits = (hosted.sent.load(Relaxed) == 0 || hosted.unmade()) && r.entries.contains_key(&handle);
         hosted.enter();
         let entry = Entry {
             key,
@@ -4152,9 +4182,59 @@ pub(crate) fn handle_sent_batch(entries: &[(u64, &Arc<Hosted>)]) {
     }
 }
 
+/// The drain of submission `number` cannot fill the textures of these shows
+/// ([`Hosted::unmade`]). One that waits behind its handle's entry leaves, and
+/// the entry stays. One that is the entry itself (the handle's first texture)
+/// stays and reads null; it is counted as sent, since no copy into it will ever
+/// come and a slot held for that copy ([`hold`]) would keep what it showed
+/// before for good ([`due`]). The caller makes the slots showing the handles
+/// again: one made while the texture was still to be filled shows it. A staged
+/// view of such an entry is made again at its next use.
+pub(crate) fn handle_refused_batch(entries: &[(u64, &Arc<Hosted>)], number: u64) {
+    if entries.is_empty() {
+        return;
+    }
+    let null: Vec<u64> = with_registry(|r| {
+        for &(handle, hosted) in entries {
+            debug_assert!(hosted.unmade());
+            let _ = hosted.sent.compare_exchange(0, number, Release, Relaxed);
+            let Some(waiting) = r.waiting.get_mut(&handle) else { continue };
+            // (Its owners are the drain's ops too: nothing is dropped here.)
+            waiting.retain(|e| {
+                let stays = !Arc::ptr_eq(&e.hosted, hosted);
+                if !stays {
+                    e.hosted.leave();
+                }
+                stays
+            });
+            if waiting.is_empty() {
+                r.waiting.remove(&handle);
+            }
+        }
+        let is_entry = |(handle, hosted): &(u64, &Arc<Hosted>)| {
+            r.entries.get(handle).is_some_and(|e| Arc::ptr_eq(&e.hosted, hosted))
+        };
+        entries.iter().filter(|e| is_entry(e)).map(|&(handle, _)| handle).collect()
+    });
+    for handle in null {
+        told(handle);
+    }
+}
+
+/// Whether the mip handle `handle`, whose texture `refused` the host refused,
+/// still shows an older one that can be read (`crate::mips`, `complete`).
+pub(crate) fn handle_keeps(handle: u64, refused: &Arc<Hosted>) -> bool {
+    with_registry(|r| {
+        r.entries.get(&handle).is_some_and(|e| !Arc::ptr_eq(&e.hosted, refused) && !e.hosted.unmade())
+    })
+}
+
 /// [`handle_sent`] in the registry `r`: whether `handle`'s entry is another
 /// from now on.
 fn sent_is_entry(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
+    if hosted.unmade() {
+        return false;
+    }
     let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
     let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
     // Take the selected entry from the back and release its predecessors
@@ -7870,6 +7950,101 @@ pub(crate) mod landing_tests {
         handle_released(handle);
         assert_eq!(locked, [1, 1], "an unpublished make still owns a resource and its allocation");
         assert_eq!(refs(), [0, 0]);
+    }
+
+    #[test]
+    fn a_late_refused_show_keeps_the_registry_entry_and_stops_waiting() {
+        let _state = crate::host::test_retirement_state(0, 0);
+        let handle = handle(0x53);
+        let (old, _) = Hosted::counted_mip();
+        let (failed, _) = Hosted::counted_mip();
+        shows(handle, &old);
+        old.set_sent(4);
+        handle_sent_batch(&[(handle, &old)]);
+        shows(handle, &failed);
+        failed.refuse();
+        failed.set_sent(5);
+        handle_sent_batch(&[(handle, &failed)]);
+        let state = || {
+            with_registry(|r| {
+                (
+                    r.entries.get(&handle).is_some_and(|entry| Arc::ptr_eq(&entry.hosted, &old)),
+                    r.waiting.contains_key(&handle),
+                )
+            })
+        };
+        assert_eq!(state(), (true, true), "a refused show must not replace the visible entry");
+        handle_refused_batch(&[(handle, &failed)], 5);
+        assert_eq!(state(), (true, false), "nothing waits for a texture no drain will send");
+        assert!(failed.left.load(Relaxed), "a slot held for it is decided again");
+        assert!(!failed.ready());
+        assert!(failed.texture(Maker::Drain).is_none(), "a made texture is refused too");
+
+        // Shown again (a worker's exchange from before it knew): it waits, and
+        // the next good texture passes it over.
+        shows(handle, &failed);
+        assert_eq!(state(), (true, true), "a refused texture never replaces an entry");
+        let (next, _) = Hosted::counted_mip();
+        shows(handle, &next);
+        next.set_sent(6);
+        handle_sent_batch(&[(handle, &next)]);
+        assert_eq!(state(), (false, false));
+        handle_released(handle);
+    }
+
+    #[test]
+    fn a_slot_does_not_wait_for_a_first_texture_the_host_refused() {
+        let _state = crate::host::test_retirement_state(0, 0);
+        let handle = handle(0x54);
+        let first = Hosted::never_made();
+        shows(handle, &first);
+        assert!(!first.ordered_at(5), "its copy is still to come");
+        assert!(first.made.set(None).is_ok());
+        handle_refused_batch(&[(handle, &first)], 5);
+        assert!(first.ordered_at(5), "a slot held for it is due once submission 5 has finished");
+        assert!(!first.ready() && first.texture(Maker::Drain).is_none(), "and reads null");
+        assert!(with_registry(|r| r.entries.get(&handle).is_some_and(|e| Arc::ptr_eq(&e.hosted, &first))));
+        // Another handle given the same texture does not lose its own for it.
+        let other = self::handle(0x55);
+        let (shown, _) = Hosted::counted_mip();
+        shows(other, &shown);
+        shows(other, &first);
+        assert!(with_registry(|r| r.entries.get(&other).is_some_and(|e| Arc::ptr_eq(&e.hosted, &shown))));
+        handle_released(handle);
+        handle_released(other);
+    }
+
+    /// A first texture that was made, but whose copy the host could not make:
+    /// it counts as sent, and the slot-upkeep worker must not show it all the
+    /// same. The drain makes the slot, and finds no texture for it.
+    #[test]
+    fn the_worker_does_not_show_a_made_texture_the_host_refused() {
+        if view_age() {
+            eprintln!("view ages are held here, and this texture has no view; skipped");
+            return;
+        }
+        let _state = crate::host::test_retirement_state(5, 5);
+        let _holds = HOLDS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (handle, slot) = (handle(0x56), 0x7e57_1060u64);
+        let (first, _) = Hosted::counted_mip();
+        shows(handle, &first);
+        assert!(matches!(hold(slot, 1, &view(handle), By::Drain), Hold::Keep), "its copy is still to come");
+        first.refuse();
+        handle_refused_batch(&[(handle, &first)], 5);
+        let mut landed = Vec::new();
+        held_copied(&mut landed);
+        let ahead = matches!(hold(slot, 1, &view(handle), By::Ahead), Hold::Leave);
+        let due = due();
+        let drain = match hold(slot, 1, &view(handle), By::Drain) {
+            Hold::Make(_, found) => found.take().is_ok_and(|(hosted, _)| hosted.texture(Maker::Slot).is_none()),
+            _ => false,
+        };
+        unshown(slot);
+        not_held(slot);
+        handle_released(handle);
+        assert_eq!((landed, due), (vec![slot], vec![slot]), "the slot does not wait for good");
+        assert!(ahead, "the worker leaves it to the drain");
+        assert!(drain, "which makes it null");
     }
 
     /// The whole-level view of the handle's texture.
