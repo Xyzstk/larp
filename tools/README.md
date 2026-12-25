@@ -12,6 +12,7 @@ Run them from the `Larp` folder, as `bin\larp.exe <command>`. `--help` after a c
 | `recommend` | Shows the settings that suit your PC beside what is set now; changes nothing without `--apply` |
 | `gpu-report` | Prints what your card and driver can do, for a support question |
 | `zip-logs` | Packs the latest logs and settings for a bug report |
+| `check-files` | Names game files (`.rpf`) that are missing, cut off or partly zeros after an interrupted copy, and says what to do; only reads them |
 | `startup-report` | Shows where the time of the last start went |
 | `saves` | Finds, checks and backs up your saves |
 | `nv-profile` | NVIDIA on Windows: shows or sets the shader heap and the driver's shader cache |
