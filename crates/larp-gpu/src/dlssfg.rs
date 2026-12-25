@@ -2240,8 +2240,174 @@ struct Pictures {
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
-    /// Width, height and format of each of the title's planes over it.
-    over_for: Vec<(u64, u32, i32)>,
+    /// Shape and read format of each of the title's planes over it.
+    over_for: Vec<OverlayKey>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct OverlayKey {
+    shape: (u64, u32, i32),
+    dimension: i32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: i32,
+    read_as: i32,
+}
+
+fn picture_reuse_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| picture_reuse_value(std::env::var_os("LARP_FG_PICTURE_REUSE").as_deref()))
+}
+
+fn picture_reuse_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_FG_PICTURE_REUSE", value).unwrap_or(false)
+}
+
+/// Both sets use the same manual graphics-queue pictures. Zero generated
+/// pictures means the FSR proxy and is deliberately excluded.
+fn manual_pictures_compatible(old_key: (u32, u32, i32), old_count: usize, key: (u32, u32, i32), count: usize) -> bool {
+    old_key == key && old_count != 0 && count != 0
+}
+
+/// Rebuild the main pictures, preserving a compatible manual present's
+/// kept picture and generated prefix. A failed allocation leaves the old
+/// owner's references untouched.
+fn rebuild_main_pictures<T: Clone>(
+    old: Option<(&T, &[T])>,
+    count: usize,
+    mut make: impl FnMut() -> Option<T>,
+) -> Option<(T, Vec<T>)> {
+    let kept = old.map(|(kept, _)| kept.clone()).or_else(&mut make)?;
+    let generated = (0..count)
+        .map(|index| old.and_then(|(_, generated)| generated.get(index)).cloned().or_else(&mut make))
+        .collect::<Option<Vec<_>>>()?;
+    Some((kept, generated))
+}
+
+/// Match in plane order: only unchanged planes share copies. A new plane
+/// or one whose format/shape changed gets a new copy.
+fn rebuild_overlays<T: Clone, K: PartialEq>(
+    old: Option<(&[K], &[T])>,
+    keys: &[K],
+    mut make: impl FnMut(usize) -> Option<T>,
+) -> Option<Vec<T>> {
+    keys.iter()
+        .enumerate()
+        .map(|(index, key)| {
+            old.and_then(|(old_keys, copies)| {
+                if old_keys.get(index) == Some(key) { copies.get(index) } else { None }
+            }).cloned().or_else(|| make(index))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod picture_reuse_tests {
+    use super::{OverlayKey, manual_pictures_compatible, picture_reuse_value, rebuild_main_pictures, rebuild_overlays};
+
+    #[test]
+    fn picture_reuse_is_only_enabled_by_an_explicit_on_word() {
+        use std::ffi::OsStr;
+        assert!(!picture_reuse_value(None));
+        for value in ["", "0", "off", " false ", "no", "maybe", "2"] {
+            assert!(!picture_reuse_value(Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in ["1", "on", " true ", "yes"] {
+            assert!(picture_reuse_value(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_matching_manual_picture_shape_can_share_resources() {
+        let hd = (1920, 1080, 28);
+        for old_count in 0..=3 {
+            for new_count in 0..=3 {
+                assert_eq!(
+                    manual_pictures_compatible(hd, old_count, hd, new_count),
+                    old_count > 0 && new_count > 0,
+                );
+                for key in [(1280, 1080, 28), (1920, 720, 28), (1920, 1080, 87)] {
+                    assert!(!manual_pictures_compatible(hd, old_count, key, new_count));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expanding_and_shrinking_manual_picture_sets_only_make_the_missing_suffix() {
+        let old_kept = 10;
+        let old_generated = [11, 12];
+        let mut next = 20;
+        let expanded = rebuild_main_pictures(Some((&old_kept, &old_generated)), 3, || {
+            let resource = next;
+            next += 1;
+            Some(resource)
+        });
+        assert_eq!(expanded, Some((10, vec![11, 12, 20])));
+        assert_eq!(next, 21, "only the newly required picture is allocated");
+
+        let shrunk = rebuild_main_pictures(Some((&old_kept, &old_generated)), 1, || {
+            panic!("shrinking must not allocate a picture")
+        });
+        assert_eq!(shrunk, Some((10, vec![11])));
+    }
+
+    #[test]
+    fn incompatible_or_proxy_picture_sets_do_not_reuse_manual_resources() {
+        let mut next = 20;
+        let rebuilt = rebuild_main_pictures(None, 2, || {
+            let resource = next;
+            next += 1;
+            Some(resource)
+        });
+        assert_eq!(rebuilt, Some((20, vec![21, 22])));
+        assert_eq!(next, 23);
+    }
+
+    #[test]
+    fn only_the_changed_overlay_plane_is_allocated_and_the_read_format_is_part_of_its_key() {
+        let hd = OverlayKey {
+            shape: (1920, 1080, 28),
+            dimension: 3,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            read_as: 28,
+        };
+        let other_read = OverlayKey { read_as: 29, ..hd };
+        let other_width = OverlayKey { shape: (1280, 1080, 28), ..hd };
+        let other_mips = OverlayKey { mip_levels: 2, ..hd };
+        let other_samples = OverlayKey { sample_count: 4, ..hd };
+        let old_keys = [hd, hd, hd, hd, hd];
+        let old_copies = [1, 2, 3, 4, 5];
+        let keys = [hd, other_read, other_width, other_mips, other_samples, hd];
+        let mut made = Vec::new();
+        let copies = rebuild_overlays(Some((&old_keys, &old_copies)), &keys, |index| {
+            made.push(index);
+            Some(10 + index)
+        });
+        assert_eq!(copies, Some(vec![1, 11, 12, 13, 14, 15]));
+        assert_eq!(made, vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            rebuild_overlays(Some((&old_keys, &old_copies)), &keys[..1], |_| panic!("unchanged plane")),
+            Some(vec![1]),
+        );
+    }
+
+    #[test]
+    fn a_failed_expansion_does_not_discard_existing_references() {
+        use std::sync::Arc;
+        let kept = Arc::new(1);
+        let generated = [Arc::new(2)];
+        let result = rebuild_main_pictures(Some((&kept, &generated)), 2, || None);
+        assert!(result.is_none());
+        assert_eq!(Arc::strong_count(&kept), 1);
+        assert_eq!(Arc::strong_count(&generated[0]), 1);
+    }
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -3892,12 +4058,38 @@ impl Presenting {
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        let reuse = picture_reuse_on();
+        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| {
+            let (desc, shape) = describe(&plane.0.texture);
+            // Flags and alignment are normalized uniformly for every copy.
+            // Off retains the previous shape-only key and rebuild policy.
+            let key = if reuse {
+                OverlayKey {
+                    shape,
+                    dimension: desc.Dimension.0,
+                    depth_or_array_size: desc.DepthOrArraySize,
+                    mip_levels: desc.MipLevels,
+                    sample_count: desc.SampleDesc.Count,
+                    sample_quality: desc.SampleDesc.Quality,
+                    layout: desc.Layout.0,
+                    read_as: plane.1.0,
+                }
+            } else {
+                OverlayKey { shape, ..Default::default() }
+            };
+            (desc, key)
+        }).unzip();
         if let Some(p) =
             self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
         {
             return Some(p.clone());
         }
+        // The title present already caught up the previous pictures. Manual
+        // presents write/read the same resources in queue order, just as on
+        // an unchanged set. Do not share across the FSR proxy boundary (zero
+        // generated pictures): its provider may use a different queue.
+        let compatible = self.pictures.as_ref()
+            .filter(|p| reuse && manual_pictures_compatible(p.made_for, p.generated.len(), key, count));
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(size[0]),
@@ -3909,19 +4101,23 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
-        // As the title's, less what only its own use needs: a copy is
-        // written by copies and read by the draw.
-        let over = over_descs
-            .into_iter()
-            .zip(over)
-            .map(|(mut desc, plane)| {
+        let (kept, generated) = rebuild_main_pictures(
+            compatible.map(|p| (&p.kept, p.generated.as_slice())),
+            count,
+            || texture(&desc, PICTURE_REST),
+        )?;
+        let over = rebuild_overlays(
+            compatible.map(|p| (p.over_for.as_slice(), p.over.as_slice())),
+            &over_for,
+            |index| {
+                // As the title's, less what only its own use needs: a copy
+                // is written by copies and read by the draw.
+                let mut desc = over_descs[index];
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
-            })
-            .collect::<Option<Vec<_>>>()?;
+                Some((texture(&desc, OVER_REST)?, over[index].1))
+            },
+        )?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));

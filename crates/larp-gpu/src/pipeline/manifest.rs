@@ -339,6 +339,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // single graphics queue. Present timing only; no pipeline's description
     // or translation follows from it.
     "LARP_FG_MIDFRAME",
+    // Reuses present-side textures, not any title pipeline description.
+    "LARP_FG_PICTURE_REUSE",
     // Whether two passes of AMD's FSR frame generation are swapped for ours
     // (`fgcar`): pipelines of the runtime's own context, none of the title's.
     "LARP_FG_CAR_FIX",
@@ -1760,6 +1762,8 @@ mod tests {
             ("LARP_COPY_ENHANCED_BARRIER", "1"),
             ("LARP_FG_MIDFRAME", "1"),
             ("LARP_FG_MIDFRAME", "0"),
+            ("LARP_FG_PICTURE_REUSE", "1"),
+            ("LARP_FG_PICTURE_REUSE", "0"),
             ("LARP_SL_PRESENT_QUEUE", "1"),
             ("LARP_SL_PRESENT_QUEUE", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),

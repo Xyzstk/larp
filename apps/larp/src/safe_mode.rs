@@ -1005,6 +1005,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "frame generation off; its path touches the upscaler and reflex hooks",
         },
         Override {
+            var: "LARP_FG_PICTURE_REUSE",
+            value: "0".to_owned(),
+            why: "experimental frame-generation picture reuse off",
+        },
+        Override {
             var: "LARP_DISPLAY_MODE",
             value: "windowed".to_owned(),
             why: "windowed, so a swap-chain or fullscreen mode is not the cause",
@@ -1247,6 +1252,7 @@ mod tests {
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER_DLL"), Some(""));
         assert_eq!(value(&plan, "LARP_FRAME_GENERATION"), Some("off"));
+        assert_eq!(value(&plan, "LARP_FG_PICTURE_REUSE"), Some("0"));
         assert_eq!(value(&plan, "LARP_DISPLAY_MODE"), Some("windowed"));
         assert_eq!(
             value(&plan, "LARP_PIPELINE_CACHE_DIR"),
@@ -1330,6 +1336,7 @@ mod tests {
             "LARP_NO_MODS=1",
             "LARP_MFG_UNLOCKER=0",
             "LARP_FRAME_GENERATION=off",
+            "LARP_FG_PICTURE_REUSE=0",
             "LARP_DISPLAY_MODE=windowed",
             "safe-pipelines",
             "2000 MB",
@@ -2454,6 +2461,7 @@ mod tests {
         assert_eq!(value(&marker, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&marker, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(value(&marker, "LARP_FRAME_GENERATION"), Some("off"));
+        assert_eq!(value(&marker, "LARP_FG_PICTURE_REUSE"), Some("0"));
         assert_eq!(value(&marker, "LARP_DISPLAY_MODE"), Some("windowed"));
 
         let text = banner(&marker);
