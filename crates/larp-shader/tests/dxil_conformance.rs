@@ -53,7 +53,9 @@ fn unavailable(name: &str, reason: &str, required: bool) {
     if required {
         panic!("DXIL conformance is required but {reason}");
     }
-    eprintln!("Skipping {name}: {reason}");
+    // To stderr itself: the harness keeps what `eprintln!` says in a test that passes.
+    let line = format!("DXIL CONFORMANCE SKIPPED in {name}: {reason}\n");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
 }
 
 fn listing(name: &str, native: Option<Vec<u8>>) -> Option<String> {
