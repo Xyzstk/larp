@@ -253,7 +253,7 @@ fn wanted() -> bool {
 /// - Streamline's DLSS-G: it owns the frame generation and a count is asked
 ///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend
 ///   generates at each present without a count of ours.
-fn fg_enabled() -> bool {
+pub(crate) fn fg_enabled() -> bool {
     crate::dlssfg::generated_each() != 0
         || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
 }

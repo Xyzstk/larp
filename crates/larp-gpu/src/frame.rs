@@ -6,6 +6,11 @@
 //! with "token on time-out" (starting its next frame at once) and is paced
 //! by a blocking wait for the flip before each present.
 //!
+//! A frame that took longer than a tick is presented at once, and the next
+//! one either at the next tick, sooner than an interval after it, so that
+//! the rate is kept over time, or an interval after it, so that no step is
+//! shorter than the interval ([`even_pacing`]).
+//!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -138,20 +143,64 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
-/// When the last frame began, for even pacing ([`even_pacing`]).
-static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+/// Per event kind (as [`LAST`]): when the last blocking wait for it ended,
+/// as [`even_ended`] counts it. Not held over a sleep.
+static ENDED: Mutex<[Option<Instant>; KINDS]> = Mutex::new([None; KINDS]);
 
-/// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
-/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
+/// A blocking wait that ended less than this behind its time counts as on
+/// time: what a sleep runs over must not add up from frame to frame.
+const ON_TIME: Duration = Duration::from_millis(2);
+
+/// Whether the title's blocking waits end at least one interval apart
+/// rather than on the clock's ticks. `LARP_EVEN_PACING` says so for the
+/// run; unset, they do while frames are generated: a generated picture is
+/// timed by the title's steps before it, so one short step to catch up puts
+/// two pictures close together. After a late frame this presents later than
+/// the ticks would; frames that are all on time or all late are presented
+/// the same either way.
 fn even_pacing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_EVEN_PACING");
-        if on {
-            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
+    #[cfg(test)]
+    if let Some(even) = tests::EVEN.get() {
+        return even;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let asked = larp_core::switch::asked("LARP_EVEN_PACING");
+        if let Some(on) = asked {
+            tracing::info!(
+                "frame pacing: LARP_EVEN_PACING={}: after a late frame the next one comes {}",
+                u8::from(on),
+                if on { "a whole interval later" } else { "at the clock's next tick" }
+            );
         }
-        on
-    })
+        asked
+    });
+    even_for(asked, crate::antilag::fg_enabled())
+}
+
+/// [`even_pacing`] as `asked` for, or by whether frames are `generated`.
+fn even_for(asked: Option<bool>, generated: bool) -> bool {
+    asked.unwrap_or(generated)
+}
+
+/// How long a wait beginning `now` is that ends one `interval` after the
+/// last one `ended`, or at once where that has passed.
+fn even_wait(ended: Option<Instant>, now: Instant, interval: Duration) -> Duration {
+    ended.map_or(Duration::ZERO, |ended| (ended + interval).saturating_duration_since(now))
+}
+
+/// When a blocking wait that is over `now` counts as ended: on its time, one
+/// `interval` after the last one `ended`, where it was [`ON_TIME`], else
+/// `now`.
+fn even_ended(ended: Option<Instant>, now: Instant, interval: Duration) -> Instant {
+    match ended.map(|ended| ended + interval) {
+        Some(due) if now.saturating_duration_since(due) < ON_TIME => due.min(now),
+        _ => now,
+    }
+}
+
+fn ended() -> std::sync::MutexGuard<'static, [Option<Instant>; KINDS]> {
+    ENDED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -255,13 +304,6 @@ pub(crate) extern "system" fn set_interval(
     S_OK
 }
 
-// Compute the even-pacing deadline from the same interval snapshot used to
-// choose the next tick; do not reacquire CLOCK and mix two cap versions.
-fn even_deadline(begun: Option<Instant>, now: Instant, interval: Duration) -> (Duration, Instant) {
-    let target = begun.map_or(now, |b| b + interval);
-    (target.saturating_duration_since(now), target)
-}
-
 /// Device method: events are scheduled at every tick.
 pub(crate) extern "system" fn schedule(
     _: This,
@@ -278,12 +320,18 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
-/// Per event kind (origin, vblank, flip and later kinds): the last tick a
-/// wait for it ended on.
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The event kinds told apart: origin, vblank, flip with any later kind.
+const KINDS: usize = 3;
+
+/// Per event kind: the last tick a wait for it ended on.
+static LAST: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+
+fn slot(kind: u32) -> usize {
+    (kind as usize).min(KINDS - 1)
+}
 
 fn last(kind: u32) -> &'static AtomicU64 {
-    &LAST[(kind as usize).min(LAST.len() - 1)]
+    &LAST[slot(kind)]
 }
 
 /// The next tick after now and after the last one a wait for `kind` ended
@@ -324,26 +372,21 @@ pub(crate) extern "system" fn wait(
     let origin = kind == ORIGIN;
     let (mut tick, mut wait, pacing) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    let _timed = crate::framewaits::call(if pacing.is_poll(limit) {
-        crate::framewaits::Call::EventPoll
-    } else {
+    let blocking = !pacing.is_poll(limit);
+    let _timed = crate::framewaits::call(if blocking {
         crate::framewaits::Call::EventWait
+    } else {
+        crate::framewaits::Call::EventPoll
     });
     // A blocking wait for an event that has happened since the last wait
     // for it ended (a frame took longer than a tick) ends at once, on the
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= pacing.interval;
-    if even {
-        // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
-        // began, or at once if it is late, but never sooner. On the grid a late frame is
-        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
-        // 33 ms cap), which frame generation shows as a judder.
-        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        let (even_wait, _) = even_deadline(begun, now, pacing.interval);
-        wait = even_wait;
+    // For whichever event the title blocks on: that one paces its frames.
+    if blocking && even_pacing() {
+        // (By the interval the tick was found with: the cap may change.)
+        wait = even_wait(ended()[slot(kind)], Instant::now(), pacing.interval);
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -358,13 +401,11 @@ pub(crate) extern "system" fn wait(
         TIMEOUT
     } else {
         last(kind).fetch_max(tick, Ordering::Relaxed);
-        if even {
-            // The begin kept on the even schedule when on time (the sleep's few hundred
-            // microseconds over do not add up), moved to now when late.
-            let now = Instant::now();
-            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            let (_, target) = even_deadline(*begun, now, pacing.interval);
-            *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
+        if blocking {
+            // Kept without even pacing too: frame generation may start
+            // before the next wait.
+            let ended = &mut ended()[slot(kind)];
+            *ended = Some(even_ended(*ended, Instant::now(), pacing.interval));
         }
         S_OK
     };
@@ -436,6 +477,140 @@ mod tests {
 
     use super::*;
 
+    thread_local! {
+        /// What [`even_pacing`] says on this thread.
+        pub(super) static EVEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The process's one clock belongs to one test at a time.
+    static PROCESS_CLOCK: Mutex<()> = Mutex::new(());
+
+    /// The event before each present.
+    const FLIP: u32 = 2;
+
+    /// The steps in microseconds from present to present of frames that
+    /// take the title `work` microseconds each: evenly paced, or on the
+    /// clock's ticks as [`wait`] keeps to them. Every sleep runs `over`.
+    fn steps(work: &[u64], interval: Duration, over: Duration, even: bool) -> Vec<u64> {
+        let start = Instant::now();
+        let (mut now, mut before) = (start, start);
+        let (mut ended, mut tick) = (Some(start), 0);
+        work.iter()
+            .map(|&work| {
+                now += Duration::from_micros(work);
+                let wait = if even {
+                    even_wait(ended, now, interval)
+                } else {
+                    let passed = (now.duration_since(start).as_nanos() / interval.as_nanos()) as u32;
+                    tick = passed.max(tick + 1);
+                    (start + interval * tick).saturating_duration_since(now)
+                };
+                if !wait.is_zero() {
+                    now += wait + over;
+                }
+                ended = Some(even_ended(ended, now, interval));
+                let step = now.duration_since(before);
+                before = now;
+                step.as_micros() as u64
+            })
+            .collect()
+    }
+
+    const MS: u64 = 1000;
+    const THIRTIETH: Duration = Duration::from_nanos(33_333_333);
+
+    #[test]
+    fn a_late_frame_is_followed_by_a_whole_interval() {
+        let work = [20 * MS, 20 * MS, 45 * MS, 20 * MS, 20 * MS, 90 * MS, 5 * MS, 20 * MS];
+        let even = steps(&work, THIRTIETH, Duration::ZERO, true);
+        assert!(even.iter().all(|&us| us >= 33_333), "{even:?}");
+        assert_eq!((even[2], even[5]), (45 * MS, 90 * MS), "a late frame itself does not wait");
+        // The ticks: the frame after the 45 ms one comes 21.7 ms later.
+        let ticks = steps(&work, THIRTIETH, Duration::ZERO, false);
+        assert!((21 * MS..22 * MS).contains(&ticks[3]), "{ticks:?}");
+    }
+
+    #[test]
+    fn frames_all_on_time_or_all_late_come_as_on_the_ticks() {
+        for fps in [30, 40, 60, 144] {
+            let interval = Duration::from_nanos(1_000_000_000 / fps);
+            let us = interval.as_micros() as u64;
+            // At the cap, the sleeps half a millisecond over: that does not add up.
+            let over = Duration::from_micros(500);
+            for even in [true, false] {
+                let all = steps(&[us / 2; 300], interval, over, even);
+                let sum: u64 = all.iter().sum();
+                assert!(sum.abs_diff(300 * us) < 2 * MS, "{fps}, even {even}: {sum}");
+            }
+            // Under it: nothing waits.
+            let late = [us + 3 * MS; 20];
+            assert_eq!(steps(&late, interval, over, true), late, "{fps}");
+        }
+    }
+
+    #[test]
+    fn slightly_late_frames_do_not_lower_the_rate() {
+        // One millisecond late, then early, in turn: the cap on average.
+        let work: Vec<u64> = (0..300).map(|n| if n % 2 == 0 { 34_333 } else { 20 * MS }).collect();
+        let sum: u64 = steps(&work, THIRTIETH, Duration::ZERO, true).iter().sum();
+        assert!(sum.abs_diff(300 * 33_333) < 2 * MS, "{sum}");
+    }
+
+    #[test]
+    fn a_wait_counts_as_ended_on_its_time_or_when_it_was_over() {
+        let ended = Instant::now();
+        let due = ended + THIRTIETH;
+        let over = |by: Duration| even_ended(Some(ended), due + by, THIRTIETH);
+        assert_eq!(over(Duration::ZERO), due);
+        assert_eq!(over(ON_TIME - Duration::from_nanos(1)), due);
+        assert_eq!(over(ON_TIME), due + ON_TIME);
+        assert_eq!(over(THIRTIETH), due + THIRTIETH);
+        // One woken early, and the first.
+        assert_eq!(even_ended(Some(ended), ended, THIRTIETH), ended);
+        assert_eq!(even_ended(None, due, THIRTIETH), due);
+        assert_eq!(even_wait(None, due, THIRTIETH), Duration::ZERO);
+        assert_eq!(even_wait(Some(ended), ended + Duration::from_millis(20), THIRTIETH), THIRTIETH - Duration::from_millis(20));
+        assert_eq!(even_wait(Some(ended), due + THIRTIETH, THIRTIETH), Duration::ZERO);
+    }
+
+    #[test]
+    fn generated_frames_are_paced_evenly_unless_told_otherwise() {
+        for (asked, generated, even) in [
+            (None, true, true),
+            (None, false, false),
+            (Some(false), true, false),
+            (Some(true), false, true),
+        ] {
+            assert_eq!(even_for(asked, generated), even, "{asked:?}, generated {generated}");
+        }
+    }
+
+    /// The event the title blocks on is the flip: its waits are the ones
+    /// kept apart, and the origin's polls stay polls.
+    #[test]
+    fn the_flip_before_a_present_is_paced_evenly_and_a_poll_is_not() {
+        let _one = PROCESS_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        EVEN.set(Some(true));
+        let interval = Duration::from_millis(40);
+        let pacing = Pacing { interval, margin: Duration::ZERO };
+        // Late by three ticks: on the ticks the wait would end at once.
+        let now = Instant::now();
+        *clock() = Some(Clock { start: now - 4 * interval, pacing, first: LAST[2].load(Ordering::Relaxed) });
+        ended()[2] = Some(now);
+        let blocked = wait(std::ptr::null_mut(), FLIP, 1000, std::ptr::null(), 0, std::ptr::null_mut());
+        assert_eq!(blocked, S_OK);
+        assert!(now.elapsed() >= interval, "{:?}", now.elapsed());
+        let after = ended()[2].expect("the wait's end is kept");
+        assert!(after >= now + interval);
+        // A poll of an event a whole interval away leaves what is kept.
+        let poll = wait(std::ptr::null_mut(), FLIP, 0, std::ptr::null(), 0, std::ptr::null_mut());
+        assert_eq!(poll, TIMEOUT);
+        assert_eq!(ended()[2], Some(after));
+        EVEN.set(None);
+        ended()[2] = None;
+        *clock() = None;
+    }
+
     #[test]
     fn missing_frame_statistics_are_unavailable_and_leave_output_untouched() {
         let mut count = 1;
@@ -475,6 +650,7 @@ mod tests {
 
     #[test]
     fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
+        let _one = PROCESS_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
         let interval = || clock().as_ref().map(|c| c.pacing.interval);
         // A cap seen before the clock is made by a wait.
         set_cap(40);
@@ -540,24 +716,5 @@ mod tests {
         assert_eq!(parse_spin_margin(Some("750")), (Duration::from_micros(750), false));
         assert_eq!(parse_spin_margin(Some("25000")), (Duration::from_micros(10_000), false));
         assert_eq!(parse_spin_margin(Some("bad")), (default, true));
-    }
-
-    #[test]
-    fn even_deadline_uses_the_tick_interval_snapshot() {
-        let began = Instant::now();
-        let now = began + Duration::from_millis(20);
-        let (wait, target) = even_deadline(Some(began), now, Duration::from_millis(25));
-        assert_eq!(wait, Duration::from_millis(5));
-        assert_eq!(target, began + Duration::from_millis(25));
-
-        let (late_wait, late_target) = even_deadline(Some(began), now, Duration::from_millis(16));
-        assert_eq!(late_wait, Duration::ZERO);
-        assert_eq!(late_target, began + Duration::from_millis(16));
-    }
-
-    #[test]
-    fn even_deadline_without_a_previous_frame_starts_now() {
-        let now = Instant::now();
-        assert_eq!(even_deadline(None, now, SIXTIETH), (Duration::ZERO, now));
     }
 }
