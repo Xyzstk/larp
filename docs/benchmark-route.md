@@ -77,8 +77,14 @@ on; quit when you like.
 These are the game's own presents. Frames made by frame generation are not in
 them; the `frame generation shown` line has those.
 
-If the route stands still for more than 3 seconds, because the game was paused
-or in a menu, that lap does not count and there is no result.
+A gap of more than 3 seconds between route updates appears as
+`route_update_gap_s`. A gap is counted only if an observed long present
+interval overlaps at least a third of that particular gap; a hitch elsewhere
+in the lap cannot hide menu or paused frames. If the presents do not establish that the gap was measured
+(including an unobserved boundary interval), the lap has no result. This is
+a conservative timing heuristic, not a diagnosis of the cause. The same
+goes for a skipped lap boundary and for a scored lap without frames; the
+`no result` line gives the reason.
 
 ## A fair comparison
 

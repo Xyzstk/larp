@@ -6,6 +6,7 @@
 //! a lap has been started; a present then costs one relaxed load.
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Room for a lap of 320 s at 200 frames a second, so no present waits for
@@ -13,35 +14,42 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 const ROOM: usize = 1 << 16;
 /// A frame longer than this is counted as a stutter.
 const STUTTER_US: u32 = 50_000;
+/// Only intervals longer than one second can account for a third of a route gap >3 s.
+const LONG_US: u32 = 1_000_000;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static TIMES: Mutex<Times> = Mutex::new(Times::new());
 
 struct Times {
     us: Vec<u32>,
+    long: Vec<(Instant, u32)>,
     /// The next time began before the first lap did.
     skip: bool,
 }
 
 impl Times {
     const fn new() -> Times {
-        Times { us: Vec::new(), skip: false }
+        Times { us: Vec::new(), long: Vec::new(), skip: false }
     }
 
     fn start(&mut self) {
         self.us.clear();
+        self.long.clear();
         self.us.reserve(ROOM);
         self.skip = true;
     }
 
-    fn note(&mut self, us: u32) {
+    fn note(&mut self, us: u32, at: Instant) {
         if !std::mem::take(&mut self.skip) {
             self.us.push(us);
+            if us > LONG_US {
+                self.long.push((at, us));
+            }
         }
     }
 
     fn take(&mut self) -> Lap {
-        Lap { us: std::mem::replace(&mut self.us, Vec::with_capacity(ROOM)) }
+        Lap { us: std::mem::replace(&mut self.us, Vec::with_capacity(ROOM)), long: std::mem::take(&mut self.long) }
     }
 }
 
@@ -63,13 +71,15 @@ pub fn take() -> Lap {
 /// Ends the laps: nothing more is kept.
 pub fn stop() {
     ON.store(false, Relaxed);
-    times().us = Vec::new();
+    let mut times = times();
+    times.us = Vec::new();
+    times.long = Vec::new();
 }
 
 /// The time from the present before to this one, from the frame meter.
-pub(crate) fn note(us: u32) {
+pub(crate) fn note(us: u32, at: Instant) {
     if ON.load(Relaxed) {
-        times().note(us);
+        times().note(us, at);
     }
 }
 
@@ -77,12 +87,32 @@ pub(crate) fn note(us: u32) {
 #[derive(Debug, Clone, Default)]
 pub struct Lap {
     us: Vec<u32>,
+    long: Vec<(Instant, u32)>,
 }
 
 impl Lap {
     /// A lap of these times.
     pub fn of(us: &[u32]) -> Lap {
-        Lap { us: us.to_vec() }
+        Lap { us: us.to_vec(), long: Vec::new() }
+    }
+
+    /// A lap with known presentation endpoints for long-frame correlation.
+    pub fn of_timed(intervals: &[(Instant, u32)]) -> Lap {
+        Lap {
+            us: intervals.iter().map(|&(_, us)| us).collect(),
+            long: intervals.iter().copied().filter(|&(_, us)| us > LONG_US).collect(),
+        }
+    }
+
+    /// The longest observed present interval overlapping this exact route gap, in seconds.
+    /// Only intervals >1 s are retained with timestamps, sufficient for gaps >3 s.
+    pub fn longest_overlap_s(&self, begin: Instant, end: Instant) -> f32 {
+        self.long.iter().filter_map(|&(at, us)| {
+            let from = at.checked_sub(Duration::from_micros(u64::from(us)))?;
+            let overlap_start = from.max(begin);
+            let overlap_end = at.min(end);
+            overlap_end.checked_duration_since(overlap_start).map(|d| d.as_secs_f32())
+        }).fold(0.0, f32::max)
     }
 }
 
@@ -139,12 +169,13 @@ mod tests {
     fn a_lap_leaves_out_the_time_begun_before_it() {
         let mut times = Times::new();
         times.start();
-        times.note(90_000);
-        times.note(16_000);
-        times.note(17_000);
+        let at = Instant::now();
+        times.note(90_000, at);
+        times.note(16_000, at);
+        times.note(17_000, at);
         assert_eq!(times.take().us, [16_000, 17_000]);
         // The next lap goes on without a gap.
-        times.note(18_000);
+        times.note(18_000, at);
         assert_eq!(times.take().us, [18_000]);
     }
 
@@ -165,6 +196,35 @@ mod tests {
         let text = figures(&[lap(&[10_000; 3]), lap(&[30_000; 3])]).unwrap();
         assert!(text.starts_with("frames=6 seconds=0.1 fps=50.00 "), "{text}");
         assert!(text.contains(" change_p95_ms=0.00 "), "{text}");
+    }
+
+    #[test]
+    fn only_recorded_long_intervals_follow_their_lap() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut times = Times::new();
+        times.start();
+        times.note(4_000_000, at(4)); // before the first lap began
+        times.note(10_000, at(5));
+        times.note(3_000_000, at(8));
+        let first = times.take();
+        assert_eq!(first.us, [10_000, 3_000_000]);
+        assert_eq!(first.longest_overlap_s(start, at(4)), 0.0);
+        assert_eq!(first.longest_overlap_s(at(5), at(8)), 3.0);
+        times.note(16_000, at(9));
+        assert_eq!(times.take().longest_overlap_s(at(5), at(8)), 0.0);
+    }
+
+    #[test]
+    fn only_long_intervals_overlapping_the_gap_qualify() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let lap = Lap::of_timed(&[(at(5), 3_000_000), (at(9), 2_000_000), (at(15), 999_999)]);
+        assert_eq!(lap.longest_overlap_s(at(2), at(5)), 3.0);
+        assert_eq!(lap.longest_overlap_s(at(4), at(8)), 1.0);
+        assert_eq!(lap.longest_overlap_s(at(10), at(15)), 0.0);
+        assert_eq!(Lap::default().longest_overlap_s(at(2), at(7)), 0.0);
+        assert_eq!(Lap::of(&[3_500_000]).longest_overlap_s(at(2), at(7)), 0.0);
     }
 
     #[test]

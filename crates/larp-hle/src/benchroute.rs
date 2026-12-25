@@ -893,8 +893,8 @@ struct Flight {
     /// The smoothed ground height (none until first found).
     ground: Option<f32>,
     laps: u32,
-    /// The longest the route stood still in this lap, in seconds.
-    still: f32,
+    /// Route update gaps >3 s in this lap, with the same monotonic clock as presents.
+    gaps: Vec<RouteGap>,
     score: Score,
 }
 
@@ -902,42 +902,97 @@ struct Flight {
 const WARM_UP: u32 = 1;
 /// Laps the result is made of.
 const COUNTED: u32 = 2;
-/// The route steps in every frame. After a longer pause than this the game
-/// was paused or in a menu, and the lap is no measurement.
-const STOOD_STILL: f32 = 3.0;
+/// A route update gap worth reporting, in seconds. By itself it does not say
+/// whether the title hung or was paused; the presents do ([`interrupted`]).
+const REPORT_ROUTE_GAP: f32 = 3.0;
+
+/// A route update gap, tied to the monotonic present clock.
+#[derive(Clone, Copy)]
+struct RouteGap {
+    start: Instant,
+    end: Instant,
+}
+impl RouteGap {
+    fn seconds(self) -> f32 {
+        self.end.duration_since(self.start).as_secs_f32()
+    }
+}
+
+/// A gap not accounted for by sufficiently long presents overlapping it.
+/// This remains a conservative heuristic, not a proof of why updates stopped.
+/// A hitch elsewhere in the lap must never excuse frames presented during this gap.
+fn interrupted(gap: RouteGap, lap: &larp_gpu::laps::Lap) -> bool {
+    let still = gap.seconds();
+    still > REPORT_ROUTE_GAP && lap.longest_overlap_s(gap.start, gap.end) * 3.0 < still
+}
 
 /// What the laps come to.
 #[derive(Default)]
 struct Score {
     kept: Vec<larp_gpu::laps::Lap>,
-    spoilt: bool,
+    last_lap: u32,
+    missing_lap: bool,
+    missing_frames: bool,
+    interrupted: bool,
+    longest_gap: f32,
+    reported: bool,
 }
 
 impl Score {
-    /// Lap `n` (from 1) ended, during which the route stood still for `still`
-    /// seconds at most: the lines for the log.
-    fn lap(&mut self, n: u32, still: f32, lap: larp_gpu::laps::Lap, save: &str) -> Vec<String> {
-        let figures = larp_gpu::laps::figures(std::slice::from_ref(&lap)).unwrap_or_else(|| "no frames".into());
-        let note = if still > STOOD_STILL {
-            format!(" (does not count: the route stood still for {still:.1} s)")
-        } else if n <= WARM_UP {
-            " (warm-up, does not count)".into()
+    /// Lap boundary and the presentation intervals since the last boundary.
+    /// A frame that hangs counts; a lap the title was paused in does not.
+    fn lap(&mut self, n: u32, gaps: &[RouteGap], lap: larp_gpu::laps::Lap, save: &str) -> Vec<String> {
+        let still = gaps.iter().map(|g| g.seconds()).fold(0.0, f32::max);
+        let figures = larp_gpu::laps::figures(std::slice::from_ref(&lap));
+        let gap = if still > REPORT_ROUTE_GAP {
+            format!(" route_update_gap_s={still:.1}")
         } else {
             String::new()
         };
-        let mut lines = vec![format!("bench route: downtown: lap {n}: {figures} save={save}{note}")];
-        if n > WARM_UP && n <= WARM_UP + COUNTED {
-            self.spoilt |= still > STOOD_STILL;
+        let warm_up = if n <= WARM_UP { " (warm-up, does not count)" } else { "" };
+        let n_before = std::mem::replace(&mut self.last_lap, n);
+        let skipped = n > n_before.saturating_add(1);
+        let sample = figures.as_deref().unwrap_or("no frames");
+        let mut lines = vec![if skipped {
+            format!("bench route: downtown: crossed lap boundaries {n_before} to {n}: {sample} save={save}{gap} (not a single lap)")
+        } else {
+            format!("bench route: downtown: lap {n}: {sample} save={save}{gap}{warm_up}")
+        }];
+        if self.reported {
+            return lines;
+        }
+
+        let end = WARM_UP + COUNTED;
+        self.missing_lap |= skipped;
+        if n > WARM_UP && n <= end {
+            self.missing_frames |= figures.is_none();
+            self.interrupted |= gaps.iter().copied().any(|g| interrupted(g, &lap));
+            self.longest_gap = self.longest_gap.max(still);
             self.kept.push(lap);
         }
-        if n == WARM_UP + COUNTED {
-            let (first, kept) = (WARM_UP + 1, std::mem::take(&mut self.kept));
-            lines.push(match larp_gpu::laps::figures(&kept) {
-                Some(all) if !self.spoilt => {
-                    format!("bench route: downtown: result of laps {first} to {n}: {all} save={save}")
-                }
-                _ => "bench route: downtown: no result: a lap does not count. Start the game again".into(),
-            });
+        if n >= end {
+            self.reported = true;
+            let kept = std::mem::take(&mut self.kept);
+            let reason = if self.missing_lap || kept.len() != COUNTED as usize {
+                Some("a lap boundary was skipped")
+            } else if self.missing_frames {
+                Some("a scored lap had no presented frames")
+            } else if self.interrupted {
+                Some("a scored route gap lacks matching long presents (pause/menu or unobserved timing)")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                lines.push(format!("bench route: downtown: no result: {reason}. Start the game again"));
+            } else if let Some(all) = larp_gpu::laps::figures(&kept) {
+                let first = WARM_UP + 1;
+                let note = if self.longest_gap > REPORT_ROUTE_GAP {
+                    format!(" route_update_gap_s={:.1}", self.longest_gap)
+                } else {
+                    String::new()
+                };
+                lines.push(format!("bench route: downtown: result of laps {first} to {end}: {all} save={save}{note}"));
+            }
         }
         lines
     }
@@ -1134,7 +1189,7 @@ fn start_flight_with(
         last: now,
         ground: None,
         laps: 0,
-        still: 0.0,
+        gaps: Vec::new(),
         score: Score::default(),
     })
 }
@@ -1145,8 +1200,10 @@ impl Flight {
         let now = Instant::now();
         let t = self.start.elapsed().as_secs_f32();
         let dt = now.duration_since(self.last).as_secs_f32();
+        if dt > REPORT_ROUTE_GAP {
+            self.gaps.push(RouteGap { start: self.last, end: now });
+        }
         self.last = now;
-        self.still = self.still.max(dt);
         let ((x, y), heading, laps) = flight_at(t);
         // Follow the ground, smoothed over time; the last height where it
         // has not streamed in yet.
@@ -1165,9 +1222,9 @@ impl Flight {
         call(SET_CAM_RELATIVE, &[f(sweep(t)), f(-0.15)])?;
         if laps != self.laps {
             self.laps = laps;
-            let still = std::mem::take(&mut self.still);
+            let gaps = std::mem::take(&mut self.gaps);
             let save = SAVE.get().map_or("", String::as_str);
-            for line in self.score.lap(laps, still, larp_gpu::laps::take(), save) {
+            for line in self.score.lap(laps, &gaps, larp_gpu::laps::take(), save) {
                 tracing::info!("{line}");
             }
         }
@@ -1445,33 +1502,118 @@ mod tests {
         larp_gpu::laps::Lap::of(&[16_000, 17_000])
     }
 
-    #[test]
-    fn the_result_is_laps_two_and_three() {
-        let mut score = Score::default();
-        let first = score.lap(1, 0.1, a_lap(), "abc");
-        assert_eq!(first.len(), 1);
-        assert!(first[0].starts_with("bench route: downtown: lap 1: frames=2 ") && first[0].ends_with("save=abc (warm-up, does not count)"));
-        assert_eq!(score.lap(2, 0.1, a_lap(), "abc").len(), 1);
-        let last = score.lap(3, 0.1, a_lap(), "abc");
-        assert!(last[1].starts_with("bench route: downtown: result of laps 2 to 3: frames=4 "), "{last:?}");
-        assert!(last[1].ends_with(" save=abc"));
-        assert_eq!(score.lap(4, 0.1, a_lap(), "abc").len(), 1);
+    fn test_gap(seconds: f32) -> RouteGap {
+        let start = Instant::now();
+        RouteGap { start, end: start + Duration::from_secs_f32(seconds) }
     }
 
     #[test]
-    fn a_paused_lap_gives_no_result_but_a_paused_warm_up_does() {
+    fn the_result_is_laps_two_and_three() {
         let mut score = Score::default();
-        score.lap(1, 60.0, a_lap(), "");
-        score.lap(2, 0.1, a_lap(), "");
-        assert!(score.lap(3, 0.1, a_lap(), "")[1].contains("result of laps 2 to 3"));
+        let first = score.lap(1, &[], a_lap(), "abc");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].starts_with("bench route: downtown: lap 1: frames=2 ") && first[0].ends_with("save=abc (warm-up, does not count)"));
+        assert_eq!(score.lap(2, &[], a_lap(), "abc").len(), 1);
+        let last = score.lap(3, &[], a_lap(), "abc");
+        assert!(last[1].starts_with("bench route: downtown: result of laps 2 to 3: frames=4 "), "{last:?}");
+        assert!(last[1].ends_with(" save=abc"));
+        assert_eq!(score.lap(4, &[], a_lap(), "abc").len(), 1);
+    }
+
+    #[test]
+    fn a_measured_long_frame_is_scored_and_a_gap_is_reported() {
         let mut score = Score::default();
-        score.lap(1, 0.1, a_lap(), "");
-        assert!(score.lap(2, 3.5, a_lap(), "")[0].contains("stood still for 3.5 s"));
-        assert!(score.lap(3, 0.1, a_lap(), "")[1].contains("no result"));
-        // A pause over a whole lap: the third ends without the second.
+        score.lap(1, &[test_gap(60.0)], a_lap(), "");
+        let gap = test_gap(3.5);
+        let lagged = larp_gpu::laps::Lap::of_timed(&[(gap.start, 16_000), (gap.end, 3_500_000)]);
+        let lines = score.lap(2, &[gap], lagged, "");
+        assert!(lines[0].contains("route_update_gap_s=3.5"), "{lines:?}");
+        let last = score.lap(3, &[], a_lap(), "");
+        assert!(last[1].contains("result of laps 2 to 3"), "{last:?}");
+        assert!(last[1].contains("longest_ms=3500.0"), "{last:?}");
+        assert!(last[1].contains("over_50ms=1"), "{last:?}");
+        assert!(last[1].contains("route_update_gap_s=3.5"), "{last:?}");
+    }
+
+    #[test]
+    fn five_fps_still_produces_a_score() {
         let mut score = Score::default();
-        score.lap(1, 0.1, a_lap(), "");
-        assert!(score.lap(3, 400.0, a_lap(), "")[1].contains("no result"));
+        score.lap(1, &[], a_lap(), "");
+        let slow = || larp_gpu::laps::Lap::of(&[200_000; 10]);
+        score.lap(2, &[], slow(), "");
+        let last = score.lap(3, &[], slow(), "");
+        assert!(last[1].contains("result of laps 2 to 3"), "{last:?}");
+        assert!(last[1].contains("fps=5.00 low1_fps=5.00"), "{last:?}");
+    }
+
+    #[test]
+    fn a_pause_the_title_presented_through_gives_no_result() {
+        // The menu's frames are short: the lap's own line shows the gap.
+        for paused in [2, 3] {
+            let mut score = Score::default();
+            score.lap(1, &[], a_lap(), "");
+            let mut last = Vec::new();
+            for n in [2, 3] {
+                let gaps = if n == paused { vec![test_gap(60.0)] } else { vec![] };
+                last = score.lap(n, &gaps, a_lap(), "");
+                assert_eq!(last[0].contains("route_update_gap_s=60.0"), n == paused, "{last:?}");
+            }
+            assert!(last[1].contains("no result: a scored route gap lacks matching long presents"), "{last:?}");
+        }
+        // A comparable long hitch outside the actual pause cannot hide it.
+        let hitch = test_gap(3.5);
+        let later = RouteGap { start: hitch.end + Duration::from_secs(10), end: hitch.end + Duration::from_secs_f32(13.5) };
+        let lap = larp_gpu::laps::Lap::of_timed(&[(hitch.end, 3_500_000), (later.end, 16_000)]);
+        assert!(!interrupted(hitch, &lap));
+        assert!(interrupted(later, &lap));
+        let mut score = Score::default();
+        score.lap(1, &[], a_lap(), "");
+        score.lap(2, &[hitch, later], lap, "");
+        assert!(score.lap(3, &[], a_lap(), "")[1].contains("no result"));
+        // A hang spread over two measured frames still qualifies.
+        let gap = test_gap(3.5);
+        let first = gap.start + Duration::from_millis(1700);
+        let lap = larp_gpu::laps::Lap::of_timed(&[(first, 1_700_000), (gap.end, 1_800_000)]);
+        assert!(!interrupted(gap, &lap));
+        assert!(!interrupted(test_gap(REPORT_ROUTE_GAP), &a_lap()));
+        // A boundary for which the long present has not yet been recorded is unverified.
+        assert!(interrupted(gap, &larp_gpu::laps::Lap::of(&[3_500_000])));
+
+        // A paused warm-up lap is not in the result.
+        let mut score = Score::default();
+        score.lap(1, &[test_gap(60.0)], a_lap(), "");
+        score.lap(2, &[], a_lap(), "");
+        let last = score.lap(3, &[], a_lap(), "");
+        assert!(last[1].contains("result of laps 2 to 3"), "{last:?}");
+        assert!(!last[1].contains("route_update_gap_s"), "{last:?}");
+    }
+
+    #[test]
+    fn skipped_scoring_boundaries_report_incomplete_once() {
+        for (before, after) in [(1, 3), (2, 4), (0, 2)] {
+            let mut score = Score::default();
+            for n in 1..=before {
+                score.lap(n, &[], a_lap(), "");
+            }
+            let jumped = score.lap(after, &[test_gap(400.0)], a_lap(), "");
+            assert!(jumped[0].contains("not a single lap"), "{jumped:?}");
+            let final_lines = if after < WARM_UP + COUNTED {
+                score.lap(after + 1, &[], a_lap(), "")
+            } else {
+                jumped
+            };
+            assert!(final_lines[1].contains("no result: a lap boundary was skipped"), "{final_lines:?}");
+            assert_eq!(score.lap(5, &[], a_lap(), "").len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_scored_lap_with_no_presents_is_incomplete() {
+        let mut score = Score::default();
+        score.lap(1, &[], a_lap(), "");
+        score.lap(2, &[], larp_gpu::laps::Lap::default(), "");
+        let last = score.lap(3, &[], a_lap(), "");
+        assert!(last[1].contains("no result: a scored lap had no presented frames"), "{last:?}");
     }
 
     #[test]

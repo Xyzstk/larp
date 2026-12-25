@@ -31333,7 +31333,7 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(us);
-            crate::laps::note(us);
+            crate::laps::note(us, now);
             crate::watch::note_frame_us(u64::from(us));
         }
         #[cfg(feature = "diagnostics")]
