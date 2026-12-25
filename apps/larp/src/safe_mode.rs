@@ -980,6 +980,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
 
     let mut overrides = vec![
         Override {
+            var: "LARP_BIND_SPARE_TRIM",
+            value: "0".to_owned(),
+            why: "keep the ordinary spare-pool retention policy",
+        },
+        Override {
             var: "LARP_NO_MODS",
             value: "1".to_owned(),
             why: "no mods are loaded; a mod can crash the title",
@@ -1237,6 +1242,7 @@ mod tests {
     #[test]
     fn safe_turns_off_the_optional_pieces() {
         let plan = safe_plan();
+        assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER_DLL"), Some(""));
@@ -1275,6 +1281,7 @@ mod tests {
     fn strict_alone_is_safe_too() {
         let plan = plan(false, true, &cache(), Given::default());
         assert!(plan.safe && plan.strict);
+        assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&plan, "LARP_UPSCALER"), Some("off"));
     }
@@ -1319,6 +1326,7 @@ mod tests {
         let text = banner(&safe_plan());
         for important in [
             "SAFE MODE",
+            "LARP_BIND_SPARE_TRIM=0",
             "LARP_NO_MODS=1",
             "LARP_MFG_UNLOCKER=0",
             "LARP_FRAME_GENERATION=off",

@@ -625,6 +625,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // (`ahead`): changes when upload memory is created, never pipeline descriptions.
     "LARP_UPLOAD_SINGLEFLIGHT",
     "LARP_UPLOAD_AHEAD",
+    // Pressure trimming only changes how long unused card buffers are kept.
+    "LARP_BIND_SPARE_TRIM",
     // The title's cache write-back loop left out while its graphics heap is
     // fed (`apps/larp` `heap_events`): CPU code only.
     "LARP_SKIP_WRITEBACK",
@@ -2308,6 +2310,7 @@ mod tests {
         // Storage switch stays part of conservative warm-manifest identity.
         assert!(affects_blobs(OsStr::new("LARP_PIPELINE_PACKS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_FRAME_WAITABLE_TIMER"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_BIND_SPARE_TRIM"));
         assert!(!affects_blobs(OsStr::new("LARP_FRAME_WAITABLE_TIMER")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
         assert!(!affects_blobs(OsStr::new("LARP_MIP_REUSE_FOOTPRINTS")));

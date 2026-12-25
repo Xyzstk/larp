@@ -3045,6 +3045,9 @@ fn sweep() {
     crate::sharpen::reclaim_idle();
     crate::stabilise::reclaim_idle();
     trim_card_work(now);
+    if bind_spare_trim_enabled() {
+        trim_bind_spares(now);
+    }
 }
 
 // Publish existing fence samples so arena checks under producer locks
@@ -11399,8 +11402,15 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
+struct SpareEntry<T> {
+    item: T,
+    bytes: u64,
+    /// When the buffer was returned, already past its last use.
+    since: u64,
+}
+
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    kept: Vec<SpareEntry<T>>,
     bytes: u64,
 }
 
@@ -11425,9 +11435,9 @@ impl<T> Spare<T> {
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|entry| entry.bytes == size)?;
         self.bytes -= size;
-        Some(self.kept.remove(at).0)
+        Some(self.kept.remove(at).item)
     }
 
     /// A kept thing of at least `size` bytes, the smallest such (most recently
@@ -11439,22 +11449,27 @@ impl<T> Spare<T> {
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, (_, s))| *s >= size)
-            .min_by_key(|(_, (_, s))| *s)
+            .filter(|(_, entry)| entry.bytes >= size)
+            .min_by_key(|(_, entry)| entry.bytes)
             .map(|(i, _)| i)?;
-        let (thing, kept) = self.kept.remove(at);
-        self.bytes -= kept;
-        Some((thing, kept))
+        let entry = self.kept.remove(at);
+        self.bytes -= entry.bytes;
+        Some((entry.item, entry.bytes))
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
+    #[cfg(test)]
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+        self.give_at(thing, size, most, now_ms())
+    }
+
+    fn give_at(&mut self, thing: T, size: u64, most: u64, now: u64) -> Option<T> {
         if size == 0 || self.bytes.checked_add(size).is_none_or(|next| next > most) {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push(SpareEntry { item: thing, bytes: size, since: now });
         None
     }
 
@@ -11463,7 +11478,12 @@ impl<T> Spare<T> {
     ///
     /// Rejects empty buffers and buffers individually larger than `most` without
     /// disturbing existing pooled entries.
+    #[cfg(test)]
     fn give_bounded(&mut self, thing: T, size: u64, most: u64) -> SpareExcess<T> {
+        self.give_bounded_at(thing, size, most, now_ms())
+    }
+
+    fn give_bounded_at(&mut self, thing: T, size: u64, most: u64, now: u64) -> SpareExcess<T> {
         if size == 0 || size > most {
             return SpareExcess {
                 rejected: Some(thing),
@@ -11474,7 +11494,7 @@ impl<T> Spare<T> {
             && next <= most
         {
             self.bytes = next;
-            self.kept.push((thing, size));
+            self.kept.push(SpareEntry { item: thing, bytes: size, since: now });
             return SpareExcess {
                 rejected: None,
                 evicted: Vec::new(),
@@ -11482,9 +11502,9 @@ impl<T> Spare<T> {
         }
         let mut evict = 0usize;
         let mut freed_bytes = 0u64;
-        for &(_, kept_size) in &self.kept {
+        for entry in &self.kept {
             evict += 1;
-            freed_bytes += kept_size;
+            freed_bytes += entry.bytes;
             if (self.bytes - freed_bytes)
                 .checked_add(size)
                 .is_some_and(|next| next <= most)
@@ -11492,9 +11512,9 @@ impl<T> Spare<T> {
                 break;
             }
         }
-        let evicted = self.kept.drain(..evict).map(|(t, _)| t).collect();
+        let evicted = self.kept.drain(..evict).map(|entry| entry.item).collect();
         self.bytes = (self.bytes - freed_bytes) + size;
-        self.kept.push((thing, size));
+        self.kept.push(SpareEntry { item: thing, bytes: size, since: now });
         SpareExcess {
             rejected: None,
             evicted,
@@ -11507,8 +11527,27 @@ impl<T> Spare<T> {
         self.bytes = 0;
         std::mem::take(&mut self.kept)
             .into_iter()
-            .map(|(t, _)| t)
+            .map(|entry| entry.item)
             .collect()
+    }
+
+    /// Retires old eligible spares up to the requested pressure relief (one
+    /// indivisible last buffer can exceed it). Keeps newer buffers and the
+    /// order of all other entries. The caller drops these outside the lock.
+    fn take_aged_where(
+        &mut self, now: u64, need: u64, mut eligible: impl FnMut(&T) -> bool,
+    ) -> (Vec<T>, u64) {
+        let mut bytes = 0;
+        let dropped = self.kept.extract_if(.., |entry| {
+            if bytes < need && now.saturating_sub(entry.since) >= BIND_SPARE_IDLE_MS && eligible(&entry.item) {
+                bytes += entry.bytes;
+                true
+            } else {
+                false
+            }
+        }).map(|entry| entry.item).collect();
+        self.bytes -= bytes;
+        (dropped, bytes)
     }
 
     #[cfg(test)]
@@ -11530,6 +11569,29 @@ const CONST_SPARE_MOST: u64 = 32 << 20;
 /// The most bytes of indirect-argument buffers kept per host while no list holds
 /// them (64 MiB).
 const INDIRECT_SPARE_MOST: u64 = 64 << 20;
+/// Leave recently returned buffers available for the next burst of recording.
+/// A spare that has not been reused for this long can relieve card pressure.
+const BIND_SPARE_IDLE_MS: u64 = 5_000;
+
+/// Opt-in until representative card-pressure and reuse runs show no regression.
+fn bind_spare_trim_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bind_spare_trim_value(std::env::var_os("LARP_BIND_SPARE_TRIM").as_deref());
+        tracing::info!(on, "perf: aged bind and scratch spare trimming (LARP_BIND_SPARE_TRIM)");
+        on
+    })
+}
+
+fn bind_spare_trim_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_BIND_SPARE_TRIM", value).unwrap_or(false)
+}
+
+/// The card's last sampled usage over its target, not a reservation or a
+/// promise of physical bytes freed. Without a budget there is no pressure.
+fn bind_spare_need(budget: u64, used: u64, target: u64) -> u64 {
+    if budget == 0 { 0 } else { used.saturating_sub(target) }
+}
 
 /// Cache-line-isolated relaxed counters for a single spare pool.
 #[cfg(feature = "diagnostics")]
@@ -11708,6 +11770,23 @@ impl<R> BindSpares<R> {
     fn reset_stats(&self) {
         self.const_counters.reset();
         self.indirect_counters.reset();
+    }
+
+    /// Reclaims only old device-local buffers. Busy pools are skipped; no
+    /// host call or object release is made under a pool mutex.
+    fn trim_card(&self, now: u64, need: u64) -> u64 {
+        let (consts, const_bytes) = take_aged_spare(&self.const_spare, now, need, |_| true);
+        let (indirect, indirect_bytes) = take_aged_spare(
+            &self.indirect_spare, now, need.saturating_sub(const_bytes), |_| true,
+        );
+        #[cfg(feature = "diagnostics")]
+        {
+            self.const_counters.note_evictions(consts.len() as u64);
+            self.indirect_counters.note_evictions(indirect.len() as u64);
+        }
+        drop(consts);
+        drop(indirect);
+        const_bytes + indirect_bytes
     }
 
     /// Empties both spare pools and drops every kept buffer outside the locks.
@@ -11964,8 +12043,9 @@ fn give_spare_collecting<T>(
     size: u64,
     most: u64,
 ) -> SpareExcess<T> {
+    let now = now_ms();
     let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
-    spare.give_bounded(buffer, size, most)
+    spare.give_bounded_at(buffer, size, most, now)
 }
 
 /// Puts `buffer` (`size` bytes) back into `spare` within `most`, dropping any
@@ -11974,6 +12054,15 @@ fn give_spare_collecting<T>(
 fn give_spare<T>(spare: &Mutex<Spare<T>>, buffer: T, size: u64, most: u64) {
     let excess = give_spare_collecting(spare, buffer, size, most);
     drop(excess);
+}
+
+/// Takes old eligible buffers without waiting for a busy recording pool.
+fn take_aged_spare<T>(
+    spare: &Mutex<Spare<T>>, now: u64, need: u64, eligible: impl FnMut(&T) -> bool,
+) -> (Vec<T>, u64) {
+    if need == 0 { return (Vec::new(), 0); }
+    let Some(mut spare) = lock_unless_busy(spare) else { return (Vec::new(), 0); };
+    spare.take_aged_where(now, need, eligible)
 }
 
 /// Empties `spare` and drops every kept buffer outside the lock.
@@ -12019,6 +12108,74 @@ fn take_at_least_or_create<T>(
 #[cfg(test)]
 mod spare_tests {
     use super::*;
+
+    #[test]
+    fn bind_spare_trim_requires_an_explicit_on_word() {
+        use std::ffi::OsStr;
+        assert!(!bind_spare_trim_value(None));
+        for value in ["", "0", "false", "off", "no", "unknown"] {
+            assert!(!bind_spare_trim_value(Some(OsStr::new(value))), "{value}");
+        }
+        for value in ["1", "true", "on", "yes", "  ON  "] {
+            assert!(bind_spare_trim_value(Some(OsStr::new(value))), "{value}");
+        }
+    }
+
+    #[test]
+    fn pressure_trim_keeps_recent_and_cpu_only_spares() {
+        let mib = 1 << 20;
+        let mut spare = Spare::new();
+        // card tagged old, upload tagged old, card tagged recent.
+        assert!(spare.give_at((1, true), 4*mib, 128*mib, 1_000).is_none());
+        assert!(spare.give_at((2, false), 32*mib, 128*mib, 1_000).is_none());
+        assert!(spare.give_at((3, true), 8*mib, 128*mib, 5_999).is_none());
+        assert!(spare.give_at((4, true), 16*mib, 128*mib, 1_000).is_none());
+        let pool = Mutex::new(spare);
+        assert!(take_aged_spare(&pool, 6_000, 0, |x| x.1).0.is_empty());
+        let held = pool.lock().unwrap();
+        assert!(take_aged_spare(&pool, 6_000, 20*mib, |x| x.1).0.is_empty());
+        drop(held);
+        let (removed, bytes) = take_aged_spare(&pool, 6_000, 5*mib, |x| x.1);
+        assert_eq!(removed, [(1, true), (4, true)]);
+        assert_eq!(bytes, 20*mib);
+        let mut pool = pool.into_inner().unwrap();
+        assert_eq!(pool.total_bytes(), 40*mib);
+        let reused = pool.take(8*mib).unwrap();
+        assert_eq!(reused, (3, true));
+        assert!(pool.give_at(reused, 8*mib, 128*mib, 9_000).is_none());
+        assert!(pool.take_aged_where(13_999, 8*mib, |x| x.1).0.is_empty());
+        assert_eq!(pool.take(8*mib), Some((3, true)));
+        assert_eq!(pool.take(32*mib), Some((2, false)));
+        assert_eq!(pool.total_bytes(), 0);
+    }
+
+    #[test]
+    fn pressure_trim_is_bounded_across_device_local_bind_pools() {
+        let mib = 1 << 20;
+        let spares = BindSpares::<u32>::new();
+        for n in 0..32 {
+            assert!(spares.const_spare.lock().unwrap().give_bounded_at(n, mib, CONST_SPARE_MOST, 0).rejected.is_none());
+        }
+        for n in 0..4 {
+            assert!(spares.indirect_spare.lock().unwrap().give_bounded_at(Arc::new(n), 16*mib, INDIRECT_SPARE_MOST, 0).rejected.is_none());
+        }
+        assert_eq!(spares.trim_card(4_999, 96*mib), 0);
+        assert_eq!(spares.trim_card(5_000, 40*mib), 48*mib);
+        assert_eq!(spares.const_spare.lock().unwrap().total_bytes(), 0);
+        assert_eq!(spares.indirect_spare.lock().unwrap().total_bytes(), 48*mib);
+        assert_eq!(spares.trim_card(5_000, 96*mib), 48*mib);
+        assert_eq!(spares.indirect_spare.lock().unwrap().total_bytes(), 0);
+        #[cfg(feature = "diagnostics")]
+        {
+            let stats = spares.stats_snapshot();
+            assert_eq!(stats.const_slab.evictions, 32);
+            assert_eq!(stats.indirect.evictions, 4);
+        }
+        assert_eq!(bind_spare_need(0, 100, 0), 0);
+        assert_eq!(bind_spare_need(100, 79, 80), 0);
+        assert_eq!(bind_spare_need(100, 91, 80), 11);
+    }
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -13476,11 +13633,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let now = now_ms();
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give_at(chunk, size, SPARE_MOST, now) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -13495,6 +13653,28 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+/// The periodic sweep asks old, fence-retired spares to relieve card pressure.
+/// CPU-only scratch remains reusable: dropping it does not help the card.
+/// Counters record live and kept scratch bytes just as normal rejection does.
+fn trim_bind_spares(now: u64) {
+    let Some(figures) = crate::cardmem::last_figures() else { return; };
+    let need = bind_spare_need(figures.budget, figures.used, figures.target());
+    if need == 0 { return; }
+    let bind = host_if_initialized().map_or(0, |h| h.bind_spares.trim_card(now, need));
+    let (chunks, bytes) = take_aged_spare(&SPARE, now, need.saturating_sub(bind), |chunk| chunk.card);
+    let count = chunks.len() as u64;
+    if count != 0 {
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    }
+    drop(chunks);
+    if bind != 0 || bytes != 0 {
+        tracing::debug!(bind_bytes = bind, scratch_bytes = bytes, "list scratch: released idle card buffers under pressure");
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
