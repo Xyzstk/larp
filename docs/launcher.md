@@ -111,7 +111,7 @@ The launcher and the F10 menu write the same line, so a choice made in the launc
 
 ### NVIDIA shader heap
 
-On Windows with an NVIDIA card, **Game and folders** says whether the driver's shader heap is set for `larp.exe` and which size is recommended for the card's memory: 1024 MiB below 11000 MiB of reported dedicated memory (the approximate 11 GB class), else 2048 MiB. This is the driver profile setting, not a reading or cap of actual VRAM residency. Setting it needs an administrator, and the launcher does not ask for those rights. **Copy the command** copies the line for a PowerShell that was opened as administrator; **Look again** reads the setting anew. It counts from the next start of the game. While it is too small, Home has a note.
+On Windows with an NVIDIA card, **Game and folders** says whether the driver's shader heap is set for `larp.exe` and which size is recommended for the card's memory (the line names the card; of two NVIDIA cards it is the one with more memory): 1024 MiB below 11000 MiB of reported dedicated memory (the approximate 11 GB class), else 2048 MiB. This is the driver profile setting, not a reading or cap of actual VRAM residency. Setting it needs an administrator, and the launcher does not ask for those rights. **Copy the command** copies the line for a PowerShell that was opened as administrator; **Look again** reads the setting anew. It counts from the next start of the game. While it is too small, Home has a note.
 
 ### Safe mode after a crash
 

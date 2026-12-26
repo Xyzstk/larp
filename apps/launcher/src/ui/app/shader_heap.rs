@@ -4,7 +4,7 @@
 
 use super::{App, Msg, Page};
 use crate::core::Os;
-use crate::core::gpu::Vendor;
+use crate::core::gpu::{Adapter, Vendor};
 use crate::core::shaderheap::{self, ShaderHeap};
 use std::path::PathBuf;
 
@@ -36,10 +36,11 @@ impl App {
         self.larp_root().join("bin").join("larp.exe")
     }
 
-    /// The memory in MiB of an NVIDIA card on Windows, the only place with this setting.
-    fn shader_heap_card(&self) -> Option<u64> {
+    /// The NVIDIA card on Windows, the only place with this setting. Of two cards it is the
+    /// one with more memory, whichever the game runs on, so the line names it.
+    fn shader_heap_card(&self) -> Option<&Adapter> {
         let card = self.gpu.primary()?;
-        (self.os == Os::Windows && card.vendor == Vendor::Nvidia).then_some(card.vram >> 20)
+        (self.os == Os::Windows && card.vendor == Vendor::Nvidia).then_some(card)
     }
 
     /// Asks once for each Larp folder. Never for a made-up player: the driver is that of
@@ -101,10 +102,10 @@ impl App {
         let card = self.shader_heap_card()?;
         Some(match &self.current_shader_heap()?.answer {
             None => "Asking the NVIDIA driver…".to_owned(),
-            Some(Ok(heap)) => heap.describe(card),
+            Some(Ok(heap)) => heap.describe(&card.name, card.vram >> 20),
             Some(Err(why)) => format!(
                 "It could not be read. {why} {}",
-                shaderheap::recommended(card)
+                shaderheap::recommended(&card.name, card.vram >> 20)
             ),
         })
     }
@@ -113,7 +114,7 @@ impl App {
     pub fn shader_heap_to_set(&self) -> Option<u32> {
         let card = self.shader_heap_card()?;
         match self.current_shader_heap()?.answer.as_ref()? {
-            Ok(heap) => heap.to_set(card),
+            Ok(heap) => heap.to_set(card.vram >> 20),
             Err(_) => None,
         }
     }

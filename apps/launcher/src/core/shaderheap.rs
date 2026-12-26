@@ -45,7 +45,8 @@ impl ShaderHeap {
         (self.profile == Profile::Larp && needs).then_some(mb)
     }
 
-    pub fn describe(&self, card_mb: u64) -> String {
+    /// How it is set, and the size for the card named `card` with `card_mb` of memory.
+    pub fn describe(&self, card: &str, card_mb: u64) -> String {
         let is = match self.mb {
             Some(mb) => format!("Set to {mb} MiB for larp.exe."),
             None => "Not set for larp.exe, so it is the driver's 512 MiB. The game can crash with that (0x887A0005).".to_owned(),
@@ -59,18 +60,23 @@ impl ShaderHeap {
                 " The driver finds larp.exe by its full path in a profile that LARP does not change. Set the size there, in NVIDIA Profile Inspector.".to_owned()
             }
         };
-        format!("{is} {}{place}", recommended(card_mb))
+        format!("{is} {}{place}", recommended(card, card_mb))
     }
 }
 
-/// The size recommended for a card with `card_mb` of memory, 0 when that is not known.
-pub fn recommended(card_mb: u64) -> String {
-    let card = match (card_mb + 512) >> 10 {
+/// The size recommended for the card named `card` with `card_mb` of memory, 0 when that is
+/// not known. It is named because a PC can have two, and the game may run on the other one.
+pub fn recommended(card: &str, card_mb: u64) -> String {
+    let name = match card.trim() {
+        "" => "this card",
+        name => name,
+    };
+    let memory = match (card_mb + 512) >> 10 {
         0 => String::new(),
         gb => format!(" ({gb} GB)"),
     };
     format!(
-        "Recommended for this card{card}: {} MiB.",
+        "Recommended for {name}{memory}: {} MiB.",
         shader_heap_mb(card_mb)
     )
 }
@@ -221,16 +227,21 @@ mod tests {
         assert_eq!(unset.to_set(ten), Some(1024));
         assert_eq!(unset.to_set(twelve), Some(2048));
         assert!(unset.too_small());
-        assert!(unset.describe(eight).ends_with("(8 GB): 1024 MiB."));
+        let name = "NVIDIA GeForce RTX 3070 Ti";
         assert!(
             unset
-                .describe(0)
+                .describe(name, eight)
+                .ends_with("Recommended for NVIDIA GeForce RTX 3070 Ti (8 GB): 1024 MiB.")
+        );
+        assert!(
+            unset
+                .describe("", 0)
                 .ends_with("Recommended for this card: 1024 MiB.")
         );
 
         let set = heap(Some(1024), Profile::Larp);
         assert!(!set.too_small() && set.to_set(eight).is_none());
-        assert!(set.describe(eight).starts_with("Set to 1024 MiB"));
+        assert!(set.describe(name, eight).starts_with("Set to 1024 MiB"));
     }
 
     #[test]
@@ -259,7 +270,7 @@ mod tests {
         for profile in [Profile::Other("Some Other Game".into()), Profile::ByPath] {
             let heap = heap(None, profile);
             assert_eq!(heap.to_set(8_192), None);
-            assert!(heap.describe(8_192).contains("NVIDIA Profile Inspector"));
+            assert!(heap.describe("", 8_192).contains("NVIDIA Profile Inspector"));
         }
     }
 

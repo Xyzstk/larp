@@ -1475,6 +1475,38 @@ fn the_shader_heap_is_told_with_the_command_for_the_card() {
     assert!(app.shader_heap_line().is_none() && !app.shader_heap_too_small());
 }
 
+/// With two cards the size is for the one with more memory, and the game may run on the
+/// other: the line says which card it speaks of.
+#[test]
+fn the_shader_heap_names_its_card_where_there_are_two() {
+    use larpcity_launcher::core::Os;
+    use larpcity_launcher::core::shaderheap::{Profile, ShaderHeap};
+    use larpcity_launcher::ui::app::shader_heap::Look;
+    let card = |name: &str, mb: u64| Adapter {
+        name: name.into(),
+        vendor: Vendor::Nvidia,
+        vram: mb << 20,
+        driver: "1.0".into(),
+    };
+    let (small, large) = (card("Example Card A", 8188), card("Example Card B", 16_376));
+    for cards in [vec![small.clone(), large.clone()], vec![large, small]] {
+        let mut app = demo_app("ui-shader-heap-two");
+        app.os = Os::Windows;
+        app.gpu = GpuInfo::from_adapters(cards);
+        let exe = app.larp_exe();
+        for (request, answer) in [
+            (1, Ok(ShaderHeap { mb: None, profile: Profile::Larp })),
+            (2, Err("The driver did not answer.".to_owned())),
+        ] {
+            app.shader_heap = Some(Look::pending(exe.clone(), request));
+            app.shader_heap_read(exe.clone(), request, answer);
+            let line = app.shader_heap_line().unwrap();
+            assert!(line.ends_with("Recommended for Example Card B (16 GB): 2048 MiB."), "{line}");
+            assert!(!line.contains("Example Card A"), "{line}");
+        }
+    }
+}
+
 #[test]
 fn home_offers_an_old_shader_cache_until_told_no() {
     let mut app = demo_app("ui-old-cache");
