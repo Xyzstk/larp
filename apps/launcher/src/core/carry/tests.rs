@@ -641,7 +641,7 @@ fn cache_lock_is_shared_across_three_launchers_with_different_temp_dirs() {
             Ok(_held) => panic!("another launcher acquired the cache lock"),
         };
         assert!(
-            error.starts_with("Another launcher is copying to this cache."),
+            error.starts_with("Another launcher is working on this cache."),
             "unexpected lock error: {error}"
         );
         println!("child could not acquire shared cache lock");

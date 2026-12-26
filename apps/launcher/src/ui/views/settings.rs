@@ -393,6 +393,7 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
     folder_rows(ui, app, p);
     ui.add_space(8.0);
     super::carry::settings_row(ui, app, p);
+    super::disk::settings_row(ui, app, p);
     w::field(
         ui,
         p,

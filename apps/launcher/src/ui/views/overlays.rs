@@ -90,6 +90,11 @@ pub fn confirm(ctx: &egui::Context, app: &mut App, p: &Palette) {
             crate::ui::app::carry::question(plan),
             "Copy it",
         ),
+        Confirm::ClearLeftovers(found) => (
+            "Clear the leftovers?",
+            crate::ui::app::disk::question(found),
+            "Clear them",
+        ),
         Confirm::BringInSaves(found) => (
             "Bring in these saves?",
             format!(

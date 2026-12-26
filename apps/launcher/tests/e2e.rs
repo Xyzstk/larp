@@ -1633,6 +1633,51 @@ fn an_old_shader_cache_is_copied_after_asking() {
     }
 }
 
+/// Settings says what the folders take, and clears old drivers' shaders after asking.
+#[test]
+fn leftovers_of_an_old_driver_are_cleared_after_asking() {
+    use larpcity_launcher::ui::app::Confirm;
+    let (_, mut app) = windows_app("leftovers");
+    app.gpu.adapters[0].driver = "32.0.15.7270".into();
+    let pipelines = app.places().cache.join("pipelines");
+    let card = "ab".repeat(32);
+    let of = |driver: &str| pipelines.join(format!("blobs-windows-v1-{card}-{driver}-plain/0a"));
+    // The driver above in the game's own writing, and the one before it.
+    let (now, before) = (of("00200000000f1c66"), of("00200000000f1bbc"));
+    for dir in [&now, &before] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("entry"), [1; 2048]).unwrap();
+    }
+    let slot = app.saves_folder().join("saves/0001/slot.bin");
+
+    app.poll();
+    assert!(app.disk.usage.is_none() && !app.disk.counting(), "only Settings asks for it");
+    app.page = Page::Settings;
+    wait(&mut app, "the count", |a| a.disk.usage.is_some() && a.cannot_clear().is_none());
+    let found = app.disk.usage.clone().unwrap().leftovers;
+    assert_eq!((found.folders, found.bytes), (1, 2048));
+
+    // Never beside the game. Windows keeps a running program's file from being written.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+        let game = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(app.larp_exe());
+        app.confirmed(Confirm::ClearLeftovers(found));
+        assert_eq!(last_kind(&app), NoticeKind::Error);
+        assert!(app.task.is_none() && before.is_dir());
+        drop(game.unwrap());
+    }
+
+    app.confirmed(Confirm::ClearLeftovers(found));
+    assert!(app.can_play().is_err(), "no start while folders are cleared");
+    wait(&mut app, "the clearing", |a| a.task.is_none());
+    assert_eq!(last_kind(&app), NoticeKind::Success, "{:?}", app.notices);
+    assert!(now.join("entry").is_file() && !before.exists());
+    assert_eq!(read(&slot), "demo save");
+    wait(&mut app, "a new count", |a| a.disk.usage.as_ref().is_some_and(|u| u.leftovers.folders == 0));
+}
+
 /// The report: frame generation chosen in the launcher could not be changed in F10,
 /// because the launcher kept it as a variable, and a variable fixes F10's row.
 #[test]

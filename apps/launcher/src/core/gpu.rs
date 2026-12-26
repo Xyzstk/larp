@@ -229,6 +229,11 @@ pub fn detect() -> &'static GpuInfo {
     INFO.get_or_init(|| GpuInfo::from_adapters(read_adapters()))
 }
 
+/// Read again, as a driver can be installed while the launcher is open.
+pub fn detect_now() -> GpuInfo {
+    GpuInfo::from_adapters(read_adapters())
+}
+
 #[cfg(windows)]
 fn read_adapters() -> Vec<Adapter> {
     use winreg::RegKey;

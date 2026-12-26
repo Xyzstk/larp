@@ -33,7 +33,7 @@ pub struct State {
 }
 
 impl App {
-    fn cache_now(&self) -> CacheAt {
+    pub(super) fn cache_now(&self) -> CacheAt {
         CacheAt::of(
             &self.larp_root(),
             self.os,
@@ -201,6 +201,7 @@ impl App {
             }
             Done::Copied(plan, result) => {
                 self.task = None;
+                self.disk.forget();
                 match result {
                     Ok(()) => {
                         self.carry.offer = None;

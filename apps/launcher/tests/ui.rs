@@ -1526,6 +1526,39 @@ fn home_offers_an_old_shader_cache_until_told_no() {
 }
 
 #[test]
+fn settings_says_what_the_folders_take_and_asks_before_clearing() {
+    use larpcity_launcher::core::disk::{Leftovers, Line, Size, Usage};
+    use larpcity_launcher::ui::app::{Confirm, FOLDERS_SECTION};
+    let mut app = demo_app("ui-disk");
+    app.go_to_section(FOLDERS_SECTION);
+    let mut h = harness(app, [1400.0, 800.0]);
+    let start = Instant::now();
+    while h.state().app.disk.usage.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(20));
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    assert!(has(&h, "Compiled shaders: ") && has(&h, "Nothing is left over"));
+    assert!(!has(&h, "of leftovers…"), "nothing to clear, so no button for it");
+    h.state_mut().app.disk.usage = Some(Usage {
+        lines: vec![Line {
+            name: "Compiled shaders",
+            size: Size { bytes: 9 << 30, at_least: true },
+        }],
+        leftovers: Leftovers { folders: 2, bytes: 6 << 30 },
+    });
+    h.run_steps(3);
+    assert!(has(&h, "Compiled shaders: at least 9.0 GB"));
+    click_in_view(&mut h, "Clear 6.0 GB of leftovers…");
+    assert!(matches!(h.state().app.confirm, Some(Confirm::ClearLeftovers(_))));
+    assert!(has(&h, "its next start takes longer") && has(&h, "Saves, settings and the shaders in use stay"));
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(h.state().app.confirm.is_none() && h.state().app.task.is_none());
+}
+
+#[test]
 fn home_fits_its_row_at_every_size() {
     for (size, scale) in [
         ([1400.0, 800.0], 1.0),

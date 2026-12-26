@@ -121,6 +121,17 @@ When a run did not end cleanly, LARP asks at the next start: **Yes** starts norm
 
 Also in Settings: the look, text size (80 % to 200 %), reduce motion, the system title bar, the game folder, save and cache folders, save backups, save sync, release sources, and any previously configured Discord rich presence or launcher-update address (those sections are hidden when unused).
 
+### Disk space
+
+**Disk space**, under **Game and folders**, says how much the compiled shaders, the rest of the cache, the logs, the save backups and the downloaded packages take. It is counted in the background when Settings is opened, not while the game runs.
+
+On Windows, **Clear ... of leftovers** deletes compiled shaders that nothing installed uses any more, after asking:
+
+- the folders `pipelines\blobs-windows-v1-...` of a graphics driver that is not installed any more, when the same card has a folder for the driver that is;
+- the folders `pipelines\blobs` and `pipelines\blobs-pix` of LARP versions that did not tell drivers apart.
+
+If you go back to such a driver or version, its next start takes longer, because its shaders are compiled again. Everything else stays: the shaders in use, those of another card, saves and settings. Nothing is cleared while the game is open, and nothing in a folder that is reached through a link. The `shaders` folder also keeps what older versions made, and nothing in it says which version that was, so the launcher leaves it alone. If you delete the whole cache by hand, the next start takes as long as the very first one.
+
 ### Check game files
 
 An interrupted copy or extraction can leave `.rpf` files that are missing, cut off or partly zeros, and the game crashes on those. **Check game files**, under **Game and folders**, looks at every `.rpf` file in the game folder and names each one with a problem, with what to do: copy that file again from your own backup. It reads samples and takes seconds on an SSD. Links in the game folder are followed, also to another drive or a network folder, because the game reads through them too. **Check every byte (slow)** reads the files completely; it shows its progress and can be cancelled. The files are only read, nothing is decrypted and nothing is sent anywhere. `larp.exe check-files` does the same without the launcher.

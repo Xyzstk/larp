@@ -103,6 +103,7 @@ pub enum Msg {
     Releases(Result<(ReleaseCache, Freshness), String>, bool),
     Installed(Result<String, String>),
     Carry(carry::Done),
+    Disk(disk::Done),
     Report(Result<logs::Bundle, String>),
     Files(verify::Done),
     Update(Result<Option<update::UpdateInfo>, String>),
@@ -114,6 +115,7 @@ pub enum Msg {
 }
 
 pub mod carry;
+pub mod disk;
 
 /// A long job shown with a progress bar and a Cancel button.
 pub struct Task {
@@ -142,6 +144,7 @@ pub enum ModsTab {
 pub enum Confirm {
     RestoreSaves(PathBuf),
     CarryCache(crate::core::carry::Plan),
+    ClearLeftovers(crate::core::disk::Leftovers),
     BringInSaves(saves::Found),
     Rollback,
     ResetSettings,
@@ -157,6 +160,7 @@ pub enum Action {
     CollectLogs,
     BackupSaves,
     CarryCache,
+    DiskSpace,
     BringInSaves,
     SyncSaves,
     OpenSaves,
@@ -204,6 +208,8 @@ pub struct App {
     pub task: Option<Task>,
     /// The shader cache of an older version.
     pub carry: carry::State,
+    /// What the folders that grow take.
+    pub disk: disk::State,
     pub running: Option<Running>,
     /// The launcher's window during that run.
     pub window: window::WindowForGame,
@@ -381,6 +387,7 @@ impl App {
             releases_note: String::new(),
             task: None,
             carry: Default::default(),
+            disk: Default::default(),
             running: None,
             window: Default::default(),
             checked: None,
@@ -635,6 +642,7 @@ impl App {
         self.reload_backups();
         self.edits.clear();
         self.look_for_old_cache_again();
+        self.disk.forget();
         self.write_first_window();
         self.see_whether_window_is_asked();
     }
@@ -774,6 +782,7 @@ impl App {
             self.save_cfg();
         }
         self.look_for_old_cache_again();
+        self.disk.forget();
     }
 
     pub fn finish_onboarding(&mut self) {
@@ -1555,6 +1564,7 @@ impl App {
             let _ = self.stats.record(&stats_file, session.clone());
         }
         self.last_session = Some(session);
+        self.disk.forget();
         if let Some(mut p) = self.presence.take() {
             let _ = p.clear();
         }
@@ -1967,6 +1977,7 @@ impl App {
     /// something is in flight (the caller then repaints once a second).
     pub fn poll(&mut self) -> bool {
         self.look_for_old_cache();
+        self.look_at_disk();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Releases(Ok((cache, fresh)), by_itself) => {
@@ -2004,6 +2015,7 @@ impl App {
                     self.reload_files();
                 }
                 Msg::Carry(done) => self.carry_done(done),
+                Msg::Disk(done) => self.disk_done(done),
                 Msg::Report(result) => {
                     if let Some(bundle) = self.report(result, |b| format!("Report written: {} ({} files, personal paths replaced). Check it before you share it.", b.path.display(), b.files.len())) {
                         if let Some(dir) = bundle.path.parent() {
@@ -2164,6 +2176,12 @@ impl App {
                 Action::CarryCache,
             ),
             e(
+                "See and clear disk space",
+                "size storage shader cache leftover old driver delete clean free drive full gb",
+                "Action",
+                Action::DiskSpace,
+            ),
+            e(
                 "Use recommended settings",
                 "best preset optimal graphics card performance",
                 "Action",
@@ -2263,6 +2281,7 @@ impl App {
             Action::Stop => self.stop(),
             Action::CollectLogs => self.collect_logs(),
             Action::BackupSaves => self.backup_saves(),
+            Action::DiskSpace => self.go_to_section(FOLDERS_SECTION),
             Action::BringInSaves => self.go_to_section(SAVES_SECTION),
             Action::SyncSaves => {
                 self.go_to_section(SYNC_SECTION);
@@ -2330,6 +2349,7 @@ impl App {
         match what {
             Confirm::RestoreSaves(path) => self.restore_saves(&path),
             Confirm::CarryCache(plan) => self.carry_cache(plan),
+            Confirm::ClearLeftovers(_) => self.clear_leftovers(),
             Confirm::BringInSaves(found) => self.bring_in_saves(&found),
             Confirm::Rollback => self.rollback(),
             Confirm::ResetSettings => self.reset_settings(),

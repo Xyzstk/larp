@@ -579,17 +579,17 @@ fn clear_leftovers(at: &CacheAt) {
     }
 }
 
-/// Keeps a second launcher from copying to the same cache: an empty file in each part,
-/// locked while this lives. It is in the part itself because a copy has to write there
+/// Keeps a second launcher from copying to the same cache or clearing in it: an empty
+/// file in each part, locked while this lives. It is in the part itself because a copy has to write there
 /// anyway: a folder above it may be closed to the player, and one that depends on the
 /// launcher (such as the temporary folder) would not be the same file for both. The file
 /// stays: were it removed, a launcher that had it open and one that made it anew could
 /// both hold a lock.
-struct Held(Vec<File>);
+pub(super) struct Held(Vec<File>);
 
 impl Held {
     /// Makes the parts' folders where they are missing.
-    fn of(at: &CacheAt) -> Result<Self, String> {
+    pub(super) fn of(at: &CacheAt) -> Result<Self, String> {
         let mut held = Self(Vec::new());
         let mut seen = HashSet::new();
         for (_, dir) in at.parts() {
@@ -610,7 +610,7 @@ impl Held {
                 Ok(()) => held.0.push(file),
                 Err(fs::TryLockError::WouldBlock) => {
                     return Err(
-                        "Another launcher is copying to this cache. Wait until it is done.".into(),
+                        "Another launcher is working on this cache. Wait until it is done.".into(),
                     );
                 }
                 Err(fs::TryLockError::Error(e)) => return Err(error(e)),

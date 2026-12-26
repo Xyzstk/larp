@@ -8,6 +8,7 @@ pub mod carry;
 pub mod catalog;
 pub mod config;
 pub mod discord;
+pub mod disk;
 pub mod download;
 pub mod endreason;
 pub(crate) mod failpoint;

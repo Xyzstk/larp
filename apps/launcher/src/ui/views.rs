@@ -8,6 +8,7 @@
 //! the pages are in the modules below.
 
 mod carry;
+mod disk;
 mod home;
 mod onboarding;
 mod overlays;
