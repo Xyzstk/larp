@@ -330,6 +330,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Where prebuilt ray-tracing structures lie and how large they are (`rt::compact`).
     "LARP_RT_COMPACT_PREBUILT",
     "LARP_RT_SPARSE_PREBUILT",
+    // Which heaps ray tracing's buffers are placed in (`heaps`).
+    "LARP_RT_SMALL_HEAPS",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",

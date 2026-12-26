@@ -64,6 +64,14 @@
 //! piece, so in heaps of that size each would be a heap, and a creation, of
 //! its own.
 //!
+//! **Ray tracing's own heaps.** One piece in use keeps its whole heap, and ray tracing holds many
+//! small ones for long among buffers that come and go. On a card with little memory of its own
+//! (`LARP_RT_SMALL_HEAPS`) its pieces of at most [`RAYS_MOST`], buffers and tiles, lie in heaps of
+//! [`RAYS_HEAP`] apart from the others' ([`Kind::Rays`]), so that an all but empty one costs
+//! little. Larger pieces, and any that gets no such heap, lie in the card's as elsewhere. A call's
+//! scratch and inputs come back within frames: up to [`RAYS_SPARES`] empty heaps of these stay,
+//! each for [`CRITICAL_SPARE_IDLE`].
+//!
 //! **The locks.** `POOLS` protects the heap table, free pieces and idle spare
 //! timestamps. Per-kind `MAKER_GATES` coordinate slow-path creation; their state
 //! lock is held only while rechecking/cutting under `POOLS`, never across
@@ -117,8 +125,57 @@ fn geometry_bytes(dedicated: u64) -> u64 {
 
 static GEOMETRY_BYTES: AtomicU64 = AtomicU64::new(GEOMETRY_HEAP);
 
-pub(crate) fn set_geometry_memory(dedicated: u64) {
+/// Sizes the heaps that go by the card's own memory, `dedicated` bytes (0: not known): geometry's,
+/// and ray tracing's own.
+pub(crate) fn set_card_memory(dedicated: u64) {
     GEOMETRY_BYTES.store(geometry_bytes(dedicated), Ordering::Relaxed);
+    let rays = rays_heaps_for(larp_core::switch::asked("LARP_RT_SMALL_HEAPS"), dedicated);
+    RAYS_HEAPS.store(rays, Ordering::Relaxed);
+    if rays {
+        tracing::info!(
+            "heaps: ray tracing's buffers in heaps of {} MiB of their own (LARP_RT_SMALL_HEAPS; by default on a card with less than {} GiB)",
+            RAYS_HEAP >> 20,
+            SMALL_CARD >> 30
+        );
+    }
+}
+
+/// A heap of ray tracing's own ([`Kind::Rays`]).
+const RAYS_HEAP: u64 = 8 << 20;
+/// The largest piece cut from one: a larger one would leave most of a heap that nothing fits in.
+const RAYS_MOST: u64 = RAYS_HEAP / 2;
+/// The empty ones that stay at once: as many bytes as the one spare of [`HEAP`] that ray tracing
+/// has elsewhere.
+const RAYS_SPARES: usize = (HEAP / RAYS_HEAP) as usize;
+
+/// Whether ray tracing has heaps of its own ([`rays_heaps_for`]): false before the device is made.
+static RAYS_HEAPS: AtomicBool = AtomicBool::new(false);
+
+/// Whether ray tracing has heaps of its own on a card with `dedicated` bytes (0: not known), where
+/// `LARP_RT_SMALL_HEAPS` says `asked`.
+fn rays_heaps_for(asked: Option<bool>, dedicated: u64) -> bool {
+    asked.unwrap_or(dedicated != 0 && dedicated < SMALL_CARD)
+}
+
+/// What `take` has for a piece of `len` bytes of `kind` for `pool`, and the kind it is cut from:
+/// ray tracing's of the card's memory from its own heaps first, where they are on (`small`) and
+/// one holds it, else from `kind`'s, as without them.
+fn take_rays_first<T>(
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+    small: bool,
+    mut take: impl FnMut(Kind) -> Option<T>,
+) -> Option<(Kind, T)> {
+    if small
+        && kind == Kind::Card
+        && pool == crate::hostmem::Pool::RayTracing
+        && len <= RAYS_MOST
+        && let Some(piece) = take(Kind::Rays)
+    {
+        return Some((Kind::Rays, piece));
+    }
+    take(kind).map(|piece| (kind, piece))
 }
 
 fn geometry_heaps() -> bool {
@@ -193,6 +250,7 @@ fn heap_size_of(kind: Kind) -> u64 {
         Kind::Card | Kind::Brief => card_heap_size(),
         Kind::Upload | Kind::ReadBack | Kind::Shared => pc_heap_for(kind, small_pc_heaps()),
         Kind::Geometry => GEOMETRY_BYTES.load(Ordering::Relaxed),
+        Kind::Rays => RAYS_HEAP,
     }
 }
 
@@ -369,10 +427,13 @@ pub(crate) enum Kind {
     Brief = 4,
     /// Opt-in, exact streamed geometry tile chunks; never placed RT/regular buffers.
     Geometry = 5,
+    /// Ray tracing's pieces of at most [`RAYS_MOST`] on a small card ([`take_rays_first`]).
+    Rays = 6,
 }
 
-const KINDS: usize = Kind::Geometry as usize + 1;
-const ALL_KINDS: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Brief, Kind::Geometry];
+const KINDS: usize = Kind::Rays as usize + 1;
+const ALL_KINDS: [Kind; KINDS] =
+    [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Brief, Kind::Geometry, Kind::Rays];
 /// Reserve room for the four regular spares (`Card`, `Upload`, `ReadBack`,
 /// `Shared`) before retaining spares indefinitely under `cardmem` headroom:
 /// what one empty heap of each takes, less with `small` heaps in the PC's
@@ -381,7 +442,7 @@ const ALL_KINDS: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind
 fn regular_spare_bytes(small: bool) -> u64 {
     ALL_KINDS
         .iter()
-        .filter(|&&kind| !matches!(kind, Kind::Brief | Kind::Geometry))
+        .filter(|&&kind| !matches!(kind, Kind::Brief | Kind::Geometry | Kind::Rays))
         .map(|&kind| pc_heap_for(kind, small))
         .sum()
 }
@@ -431,7 +492,7 @@ impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
         match self {
-            Kind::Card | Kind::Brief | Kind::Geometry => crate::hostmem::Place::Card,
+            Kind::Card | Kind::Brief | Kind::Geometry | Kind::Rays => crate::hostmem::Place::Card,
             _ => crate::hostmem::Place::Pc,
         }
     }
@@ -613,6 +674,8 @@ struct Pool<T = HostHeap, R = crate::ahead::Reservation<'static>> {
     /// Slot and time of the last piece's return when this pool holds a sole
     /// empty spare heap.
     idle_spare: Option<(usize, Instant)>,
+    /// The same of each empty heap of a pool that keeps several ([`Pool::put_back_keeping`]).
+    empties: Vec<(usize, Instant)>,
 }
 
 #[cfg(test)]
@@ -643,6 +706,7 @@ impl<T: Clone, R> Pool<T, R> {
         if self.idle_spare.is_some_and(|(slot, _)| slot == i) {
             self.idle_spare = None;
         }
+        self.empties.retain(|&(slot, _)| slot != i);
         let was_ahead = h.ahead.take().is_some();
         Some((h.heap.clone(), i, at, was_ahead, h.free.size))
     }
@@ -776,7 +840,7 @@ fn current_spare_budget() -> Option<SpareBudget> {
 /// Whether `kind` may keep its sole empty spare heap indefinitely
 /// past [`SPARE_IDLE`] under `budget`.
 ///
-/// `Brief` and the opt-in geometry spare always expire after [`SPARE_IDLE`]. Without DXGI figures (`None`),
+/// `Brief`, the opt-in geometry spare and ray tracing's own always expire. Without DXGI figures (`None`),
 /// every other kind retains one spare indefinitely. `Card` spares are gated by
 /// local budget and `cardmem::spare_bytes` headroom (including combined
 /// local+shared spill pressure); otherwise they stay parked for [`SPARE_IDLE`]
@@ -788,7 +852,7 @@ fn should_retain_spare(kind: Kind, budget: Option<SpareBudget>) -> bool {
 
 /// [`should_retain_spare`] with the four regular spares taking `spares` bytes.
 fn should_retain_spare_with(kind: Kind, budget: Option<SpareBudget>, spares: u64) -> bool {
-    if matches!(kind, Kind::Brief | Kind::Geometry) {
+    if matches!(kind, Kind::Brief | Kind::Geometry | Kind::Rays) {
         return false;
     }
     let Some(b) = budget else {
@@ -1227,9 +1291,9 @@ fn take(
     len: u64,
 ) -> Option<(ID3D12Heap, usize, u64)> {
     let gated = gated(kind);
-    // Geometry is a smaller tile-only class. A future caller must not install
-    // a span larger than its heap, even on an accidental route.
-    if kind == Kind::Geometry && len > heap_size_of(kind) {
+    // Geometry and ray tracing's own are smaller classes. A future caller must not
+    // install a span larger than its heap, even on an accidental route.
+    if matches!(kind, Kind::Geometry | Kind::Rays) && len > heap_size_of(kind) {
         return None;
     }
     let taken = match take_from_pool_with(
@@ -1316,7 +1380,9 @@ fn make_heap(device: &ID3D12Device, kind: Kind, attempt: u64, heap_size: u64) ->
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size,
         Properties: match kind {
-            Kind::Card | Kind::Brief | Kind::Geometry => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::Brief | Kind::Geometry | Kind::Rays => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -1562,7 +1628,7 @@ fn sweep_idle<T, R>(
     }
     let need_budget = ALL_KINDS
         .into_iter()
-        .any(|kind| !matches!(kind, Kind::Brief | Kind::Geometry) && due[kind as usize]);
+        .any(|kind| !matches!(kind, Kind::Brief | Kind::Geometry | Kind::Rays) && due[kind as usize]);
     let budget = if need_budget { read_budget() } else { None };
     let any_evictable = ALL_KINDS
         .into_iter()
@@ -1590,17 +1656,21 @@ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
 /// heaps (beyond one spare per kind) are released outside `POOLS`; the sole
 /// empty heap stays parked with its idle timestamp so [`second`] and [`take`]
 /// can expire it after [`SPARE_IDLE`] when `cardmem` disallows indefinite
-/// retention.
+/// retention. Ray tracing's own heaps stay as [`Pool::put_back_keeping`] says.
 ///
 /// Lock order: never calls `crate::cardmem::snapshot()`. This runs from
 /// `Piece::release` during a buffer's last `Release`, which may execute
 /// under a title lock where `crate::cardmem::room()` forbids taking a look.
 fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
-    let released = pools()[kind as usize].put_back_with(heap, at, len, Instant::now, || {
-        // This path holds POOLS. Growth initializes the switch before any
-        // adaptive heap can exist; never initialize it here.
-        kind == Kind::Card && ADAPTIVE_CARD_HEAPS.get().copied().unwrap_or(false)
-    });
+    let released = if kind == Kind::Rays {
+        pools()[kind as usize].put_back_keeping(heap, at, len, Instant::now, RAYS_SPARES)
+    } else {
+        pools()[kind as usize].put_back_with(heap, at, len, Instant::now, || {
+            // This path holds POOLS. Growth initializes the switch before any
+            // adaptive heap can exist; never initialize it here.
+            kind == Kind::Card && ADAPTIVE_CARD_HEAPS.get().copied().unwrap_or(false)
+        })
+    };
     // pools()'s guard is dropped at the end of the statement above. Never
     // acquire maker state while POOLS is held.
     MAKER_GATES[kind as usize].notify_return();
@@ -1616,7 +1686,47 @@ impl<T, R> Pool<T, R> {
             creation: HeapCreation::Ready(0),
             ahead_rest_until: 0,
             idle_spare: None,
+            empties: Vec::new(),
         }
+    }
+
+    /// As [`Self::put_back_with`] for a pool that keeps up to `most` empty heaps, each until
+    /// [`Self::take_idle`] finds it unused for long enough. Its heaps are small, so what a frame
+    /// takes and gives back lies in several, and one spare would have the others made anew in
+    /// every frame.
+    fn put_back_keeping(
+        &mut self,
+        heap: usize,
+        at: u64,
+        len: u64,
+        now: impl FnOnce() -> Instant,
+        most: usize,
+    ) -> Option<Heap<T, R>> {
+        let h = self.heaps.get_mut(heap)?.as_mut()?;
+        h.free.give_back(at, len);
+        if !h.empty() {
+            return None;
+        }
+        if self.empties.len() >= most {
+            return self.heaps[heap].take();
+        }
+        self.empties.push((heap, now()));
+        None
+    }
+
+    /// The heaps [`Self::put_back_keeping`] kept that nothing was cut from for `idle`, out of the
+    /// pool.
+    fn take_idle(&mut self, now: Instant, idle: Duration) -> Vec<Heap<T, R>> {
+        let mut gone = Vec::new();
+        let heaps = &mut self.heaps;
+        self.empties.retain(|&(slot, since)| {
+            if now.saturating_duration_since(since) < idle {
+                return true;
+            }
+            gone.extend(heaps.get_mut(slot).and_then(|h| h.take_if(|h| h.empty())));
+            false
+        });
+        gone
     }
 
     #[cfg(test)]
@@ -1665,7 +1775,8 @@ impl<T, R> Pool<T, R> {
 /// seconds on a known small local budget over target; the cached sample is
 /// read before taking POOLS. Otherwise reclaims any sole empty spare heap that has been continuously idle for
 /// at least [`SPARE_IDLE`] and is not retained under `cardmem` (plus the
-/// opt-in `Brief` and `Geometry` spares unconditionally). Inspects only the per-kind `idle_spare`
+/// opt-in `Brief` and `Geometry` spares unconditionally), and ray tracing's own empty
+/// heaps after [`CRITICAL_SPARE_IDLE`]. Inspects only the per-kind `idle_spare`
 /// slots under `POOLS`, sampling `cardmem` only if a budget-sensitive spare is due.
 pub(crate) fn second(now: Instant) {
     let local_pressure = local_spare_pressure_trim_on()
@@ -1681,6 +1792,13 @@ fn second_in<T, R>(
     read_budget: impl FnOnce() -> Option<SpareBudget>,
     mut retire: impl FnMut(Kind, Heap<T, R>),
 ) {
+    let rays = {
+        let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
+        pools[Kind::Rays as usize].take_idle(now, CRITICAL_SPARE_IDLE)
+    };
+    for heap in rays {
+        retire(Kind::Rays, heap);
+    }
     // The existing critical commit sweep already releases every eligible
     // kind after five seconds. Otherwise shorten the window only for wholly
     // empty local spares. Their pieces already returned through the normal
@@ -1802,7 +1920,7 @@ impl Piece {
 /// Its bytes are not zeroed.
 /// Normalizes a placed buffer's `InitialState` for `CreatePlacedResource`.
 ///
-/// Per D3D12 rules, buffers on `DEFAULT` (`Card` / `Brief`) and `CUSTOM` (`Shared`) heaps
+/// Per D3D12 rules, buffers on `DEFAULT` (`Card` / `Brief` / `Rays`) and `CUSTOM` (`Shared`) heaps
 /// always start in `D3D12_RESOURCE_STATE_COMMON` (except `RAYTRACING_ACCELERATION_STRUCTURE`
 /// on `DEFAULT` heaps), while `UPLOAD` starts in `GENERIC_READ` and `READBACK` in `COPY_DEST`.
 pub(crate) fn placed_buffer_initial_state(
@@ -1812,12 +1930,12 @@ pub(crate) fn placed_buffer_initial_state(
     match kind {
         Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
         Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
-        Kind::Card | Kind::Brief
+        Kind::Card | Kind::Brief | Kind::Rays
             if requested == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE =>
         {
             requested
         }
-        Kind::Card | Kind::Brief | Kind::Geometry | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
+        Kind::Card | Kind::Brief | Kind::Geometry | Kind::Rays | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
     }
 }
 
@@ -1830,9 +1948,11 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    place_buffer(device, kind, pool, size, state, flags, |len| {
-        take(device, kind, pool, len)
+    let small = RAYS_HEAPS.load(Ordering::Relaxed);
+    take_rays_first(kind, pool, piece_len(size)?, small, |kind| {
+        place_buffer(device, kind, pool, size, state, flags, |len| take(device, kind, pool, len))
     })
+    .map(|(_, buffer)| buffer)
 }
 
 /// Places an uninitialized buffer in an existing card heap, without waiting
@@ -2025,8 +2145,11 @@ pub(crate) fn tiles(
         }
         return None;
     }
-    let (kind, (heap, number, at)) = take_tiles_with(kind, pool, len, crate::pieces::chunk(), geometry_heaps, |actual| {
-        take(device, actual, pool, len)
+    let small = RAYS_HEAPS.load(Ordering::Relaxed);
+    let (_, (kind, (heap, number, at))) = take_rays_first(kind, pool, len, small, |kind| {
+        take_tiles_with(kind, pool, len, crate::pieces::chunk(), geometry_heaps, |actual| {
+            take(device, actual, pool, len)
+        })
     })?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles {
@@ -2882,6 +3005,165 @@ mod tests {
             }
         }
         assert_eq!(made, 1, "one heap serves every frame");
+    }
+
+    #[test]
+    fn a_small_card_has_ray_tracing_heaps_of_their_own_and_the_switch_wins() {
+        for (asked, dedicated, on) in [
+            (None, 4 << 30, true),
+            (None, 8 << 30, true),
+            (None, SMALL_CARD - 1, true),
+            (None, SMALL_CARD, false),
+            (None, 16 << 30, false),
+            (None, 0, false),
+            (Some(false), 8 << 30, false),
+            (Some(true), 16 << 30, true),
+        ] {
+            assert_eq!(rays_heaps_for(asked, dedicated), on, "{asked:?} {dedicated}");
+        }
+    }
+
+    #[test]
+    fn only_small_pieces_of_ray_tracing_are_cut_from_its_own_heaps() {
+        use crate::hostmem::Pool as For;
+        let asks = |kind, pool, len, small, refused: Option<Kind>| {
+            let mut asked = Vec::new();
+            let got = take_rays_first(kind, pool, len, small, |kind| {
+                asked.push(kind);
+                (Some(kind) != refused).then_some(())
+            });
+            (got.map(|(kind, ())| kind), asked)
+        };
+        for len in [STEP, 1 << 20, RAYS_MOST] {
+            assert_eq!(asks(Kind::Card, For::RayTracing, len, true, None), (Some(Kind::Rays), vec![Kind::Rays]));
+            assert_eq!(asks(Kind::Card, For::RayTracing, len, false, None), (Some(Kind::Card), vec![Kind::Card]));
+        }
+        // Larger ones, and others' pieces, lie where they did.
+        assert_eq!(asks(Kind::Card, For::RayTracing, RAYS_MOST + STEP, true, None), (Some(Kind::Card), vec![Kind::Card]));
+        for kind in ALL_KINDS {
+            for pool in crate::hostmem::POOLS {
+                if (kind, pool) != (Kind::Card, For::RayTracing) {
+                    assert_eq!(asks(kind, pool, STEP, true, None), (Some(kind), vec![kind]), "{pool:?}");
+                }
+            }
+        }
+        // None to be had: the card's heaps, and the piece is known as theirs, to go back there.
+        let refused = Some(Kind::Rays);
+        assert_eq!(asks(Kind::Card, For::RayTracing, STEP, true, refused), (Some(Kind::Card), vec![Kind::Rays, Kind::Card]));
+        assert!(heap_size_of(Kind::Rays) >= 2 * RAYS_MOST, "a heap takes two of the largest");
+    }
+
+    /// Takes `len` bytes of `pool`, whose heaps are `size` long: the piece, and whether a heap was made.
+    fn cut_or_make(pool: &mut Pool<u32, ()>, len: u64, size: u64) -> ((usize, u64, u64), bool) {
+        if let Some((_, slot, at, ..)) = pool.cut(len) {
+            return ((slot, at, len), false);
+        }
+        let made = Heap { heap: 0, free: Free::first_taken(size, len), ahead: None };
+        let (slot, _) = pool.install_heap(made, 0);
+        ((slot, 0, len), true)
+    }
+
+    /// 48 MiB of scratch and inputs a frame, all back before the next frame asks.
+    #[test]
+    fn a_burst_every_frame_makes_its_small_heaps_once_and_they_go_soon_after_it() {
+        let start = Instant::now();
+        let mut pool = Pool::<u32, ()>::new();
+        let mut made = 0;
+        let mut now = start;
+        for _ in 0..120 {
+            now += Duration::from_millis(16);
+            let mut pieces = Vec::new();
+            for _ in 0..12 {
+                let (piece, new) = cut_or_make(&mut pool, RAYS_MOST, RAYS_HEAP);
+                made += u32::from(new);
+                pieces.push(piece);
+            }
+            for (slot, at, len) in pieces {
+                assert!(pool.put_back_keeping(slot, at, len, || now, RAYS_SPARES).is_none());
+            }
+            assert!(pool.take_idle(now, CRITICAL_SPARE_IDLE).is_empty(), "in use every frame");
+        }
+        assert_eq!(made, 6, "the first frame's heaps serve every frame");
+        // One heap is used on; the others go once they stood empty for the time.
+        let ((slot, at, len), new) = cut_or_make(&mut pool, STEP, RAYS_HEAP);
+        assert!(!new);
+        assert!(pool.take_idle(now + CRITICAL_SPARE_IDLE - Duration::from_millis(1), CRITICAL_SPARE_IDLE).is_empty());
+        assert_eq!(pool.take_idle(now + CRITICAL_SPARE_IDLE, CRITICAL_SPARE_IDLE).len(), 5);
+        assert!(pool.heaps[slot].is_some() && pool.empties.is_empty());
+        // Its time starts with its last piece's return.
+        let back = now + Duration::from_secs(60);
+        assert!(pool.put_back_keeping(slot, at, len, || back, RAYS_SPARES).is_none());
+        assert!(pool.take_idle(back, CRITICAL_SPARE_IDLE).is_empty());
+        assert_eq!(pool.take_idle(back + CRITICAL_SPARE_IDLE, CRITICAL_SPARE_IDLE).len(), 1);
+        assert!(pool.heaps.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn small_empty_heaps_stay_only_up_to_the_size_of_one_large_spare() {
+        let start = Instant::now();
+        let mut pool = Pool::<u32, ()>::new();
+        let pieces: Vec<_> = (0..RAYS_SPARES + 3).map(|_| cut_or_make(&mut pool, RAYS_HEAP, RAYS_HEAP).0).collect();
+        let gone = pieces
+            .into_iter()
+            .filter_map(|(slot, at, len)| pool.put_back_keeping(slot, at, len, || start, RAYS_SPARES))
+            .count();
+        assert_eq!(gone, 3);
+        let kept: u64 = pool.heaps.iter().flatten().map(|h| h.free.size).sum();
+        assert_eq!((kept, pool.empties.len()), (HEAP, RAYS_SPARES));
+    }
+
+    /// What stays of a level's structures after most of it went: one small piece in every 32 MiB.
+    #[test]
+    fn a_small_piece_in_use_keeps_a_small_heap_and_not_a_large_one() {
+        let start = Instant::now();
+        let kept = |size: u64, small: bool| {
+            let mut pool = Pool::<u32, ()>::new();
+            let pieces: Vec<_> = (0..512).map(|_| cut_or_make(&mut pool, 1 << 20, size).0).collect();
+            for (i, (slot, at, len)) in pieces.into_iter().enumerate() {
+                if i % 32 == 0 {
+                    continue;
+                }
+                if small {
+                    drop(pool.put_back_keeping(slot, at, len, || start, RAYS_SPARES));
+                } else {
+                    drop(pool.put_back(slot, at, len, || start));
+                }
+            }
+            drop(pool.take_idle(start + CRITICAL_SPARE_IDLE, CRITICAL_SPARE_IDLE));
+            pool.heaps.iter().flatten().map(|h| h.free.size).sum::<u64>()
+        };
+        assert_eq!(kept(HEAP, false), 512 << 20, "16 MiB in use hold all of it");
+        assert_eq!(kept(RAYS_HEAP, true), 128 << 20);
+    }
+
+    #[test]
+    fn the_sweep_lets_ray_tracings_empty_heaps_go_outside_the_lock_at_any_pressure() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        for pressure in [Normal, Tight, Critical] {
+            let pools = test_pools();
+            let start = Instant::now();
+            {
+                let mut table = pools.lock().unwrap();
+                let rays = &mut table[Kind::Rays as usize];
+                for id in 0..3u8 {
+                    rays.heaps.push(Some(Heap { heap: id, free: Free::first_taken(RAYS_HEAP, STEP), ahead: None }));
+                    if id > 0 {
+                        assert!(rays.put_back_keeping(id.into(), 0, STEP, || start, RAYS_SPARES).is_none());
+                    }
+                }
+            }
+            let sweep = |at| {
+                let mut gone = Vec::new();
+                second_in(&pools, at, pressure, false, || panic!("no figures are asked for"), |kind, h| {
+                    assert!(pools.try_lock().is_ok(), "let go under the pool lock");
+                    gone.push((kind, h.heap));
+                });
+                gone
+            };
+            assert!(sweep(start + CRITICAL_SPARE_IDLE - Duration::from_millis(1)).is_empty());
+            assert_eq!(sweep(start + CRITICAL_SPARE_IDLE), [(Kind::Rays, 1), (Kind::Rays, 2)]);
+            assert!(sweep(start + Duration::from_secs(600)).is_empty(), "a piece is in use in the last one");
+        }
     }
 
     #[test]
@@ -3757,6 +4039,7 @@ mod tests {
                     let size = match kind {
                         Kind::Brief => 32 << 20,
                         Kind::Geometry => 16 << 20,
+                        Kind::Rays => RAYS_HEAP,
                         _ => HEAP,
                     };
                     pool.heaps.push(Some(Heap { heap: kind as u32, free: Free::first_taken(size, STEP), ahead: None }));
@@ -3783,8 +4066,11 @@ mod tests {
             if level == Critical {
                 assert_eq!(released.len(), KINDS, "existing host-commit critical policy is unchanged");
             } else {
-                assert_eq!(released, [(Kind::Card, HEAP), (Kind::Brief, 32 << 20), (Kind::Geometry, 16 << 20)]);
-                assert_eq!(released.iter().map(|(_, size)| size).sum::<u64>(), 176 << 20);
+                assert_eq!(
+                    released,
+                    [(Kind::Card, HEAP), (Kind::Brief, 32 << 20), (Kind::Geometry, 16 << 20), (Kind::Rays, RAYS_HEAP)]
+                );
+                assert_eq!(released.iter().map(|(_, size)| size).sum::<u64>(), 184 << 20);
             }
             let table = pools.lock().unwrap();
             let card = &table[Kind::Card as usize];
@@ -3916,7 +4202,7 @@ mod tests {
             }
             let mut retired = Vec::new();
             sweep_idle(&pools, start + SPARE_IDLE, None, || budget, |kind, h| retired.push((kind, h.heap)));
-            assert_eq!(retired, vec![(Kind::Brief, 4), (Kind::Geometry, 5)]);
+            assert_eq!(retired, vec![(Kind::Brief, 4), (Kind::Geometry, 5), (Kind::Rays, 6)]);
             retired.clear();
             sweep_idle(
                 &pools,
@@ -4007,7 +4293,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 released,
-                vec![(Kind::Card, 0), (Kind::Brief, 4), (Kind::Geometry, 5)],
+                vec![(Kind::Card, 0), (Kind::Brief, 4), (Kind::Geometry, 5), (Kind::Rays, 6)],
                 "tight local budget {} MiB must expire device-local spares after 30s while keeping host-visible spares",
                 budget >> 20
             );
@@ -4036,7 +4322,7 @@ mod tests {
             .into_iter()
             .map(|(k, h)| (k, h.heap))
             .collect();
-        assert_eq!(ample_trimmed, vec![(Kind::Brief, 4), (Kind::Geometry, 5)]);
+        assert_eq!(ample_trimmed, vec![(Kind::Brief, 4), (Kind::Geometry, 5), (Kind::Rays, 6)]);
         assert_eq!(live_heap_count(&pools), 4);
 
         // Headroom drops below 1 GiB on 16 GB card (target 14725 MiB, used 14000 MiB => 725 MiB room):
@@ -4105,7 +4391,7 @@ mod tests {
             .collect();
         assert_eq!(
             trimmed,
-            vec![(Kind::Upload, 1), (Kind::ReadBack, 2), (Kind::Shared, 3), (Kind::Brief, 4), (Kind::Geometry, 5)]
+            vec![(Kind::Upload, 1), (Kind::ReadBack, 2), (Kind::Shared, 3), (Kind::Brief, 4), (Kind::Geometry, 5), (Kind::Rays, 6)]
         );
         assert_eq!(live_heap_count(&pools), 1);
         assert!(pools[Kind::Card as usize].heaps[0].is_some());
@@ -4156,7 +4442,7 @@ mod tests {
                 .into_iter()
                 .map(|(k, _)| k)
                 .collect();
-            assert_eq!(expired, vec![Kind::Brief, Kind::Geometry]);
+            assert_eq!(expired, vec![Kind::Brief, Kind::Geometry, Kind::Rays]);
             assert_eq!(live_heap_count(&pools), 4);
         }
     }
@@ -4205,6 +4491,7 @@ mod tests {
                 (Kind::Shared, 3),
                 (Kind::Brief, 4),
                 (Kind::Geometry, 5),
+                (Kind::Rays, 6),
             ]
         );
         assert_eq!(live_heap_count(&pools), 0);
@@ -4233,7 +4520,7 @@ mod tests {
             .into_iter()
             .map(|(k, h)| (k, h.heap))
             .collect();
-        assert_eq!(trimmed, vec![(Kind::Brief, 4), (Kind::Geometry, 5)]);
+        assert_eq!(trimmed, vec![(Kind::Brief, 4), (Kind::Geometry, 5), (Kind::Rays, 6)]);
         assert!(pools[Kind::Card as usize].heaps[0].is_some());
         assert_eq!(live_heap_count(&pools), 4);
     }

@@ -8536,7 +8536,7 @@ fn say_card(adapter: Option<&IDXGIAdapter3>) {
     // SAFETY: plain queries of a live adapter that fill our structures.
     let line = adapter.and_then(|adapter| unsafe {
         let desc = crate::adapter_ids::desc(adapter).ok()?;
-        crate::heaps::set_geometry_memory(desc.DedicatedVideoMemory as u64);
+        crate::heaps::set_card_memory(desc.DedicatedVideoMemory as u64);
         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..end]);
         let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
