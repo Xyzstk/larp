@@ -2629,24 +2629,25 @@ impl FrameReset {
     }
 }
 
-fn frame_reset(generator: Generator, history: &mut DlssHistory, now: Instant, anew: bool) -> FrameReset {
-    FrameReset(if generator == Generator::Dlss {
-        history.needs_reset(now, anew)
-    } else {
-        *history = DlssHistory::default();
-        anew
-    })
+/// Whether the generation of the frame presented `now` starts without the frame
+/// before it, whichever generator makes it. None of them knows how long ago that
+/// frame was shown: after a load or a long hitch they would blend two pictures
+/// that have little in common. With a reset, FSR's and MVFG's generated pictures
+/// are the title's new one, and the frame after has this one to go on from.
+fn frame_reset(history: &mut GapHistory, now: Instant, anew: bool) -> FrameReset {
+    FrameReset(history.needs_reset(now, anew))
 }
 
+/// The title's usual time between two generated frames, against which a gap shows.
 #[derive(Clone, Copy, Default)]
-struct DlssHistory {
+struct GapHistory {
     previous: Option<Instant>,
     usual: Duration,
     slow: Option<Duration>,
     slow_streak: u8,
 }
 
-impl DlssHistory {
+impl GapHistory {
     fn needs_reset(&mut self, now: Instant, anew: bool) -> bool {
         const FLOOR: Duration = Duration::from_millis(100);
         const MAX_CADENCE: Duration = Duration::from_millis(500);
@@ -2750,7 +2751,7 @@ struct Presenting {
     /// The next evaluation starts anew: the frame before it was not given
     /// to the feature.
     anew: bool,
-    dlss_history: DlssHistory,
+    gap_history: GapHistory,
     /// What the generator was given last ([`say_given`]).
     given: Option<Given>,
     /// The time between the title's last two presents.
@@ -3616,7 +3617,7 @@ impl Presenting {
             interval: Duration::from_micros(33_333),
             earlier: None,
             anew: true,
-            dlss_history: DlssHistory::default(),
+            gap_history: GapHistory::default(),
             given: None,
             step: Duration::from_micros(33_333),
             failures: 0,
@@ -5406,8 +5407,8 @@ pub(crate) fn present(
         return aside(p, failed);
     };
     let anew = crate::mvfg::starts_anew(p.anew, inputs.reset, p.earlier.is_some());
-    let mut dlss_history = p.dlss_history;
-    let decision = frame_reset(generator, &mut dlss_history, now, anew);
+    let mut gap_history = p.gap_history;
+    let decision = frame_reset(&mut gap_history, now, anew);
     let reset = decision.0;
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = if use_proxy { None } else { p.feature.clone().filter(|f| f.made_for == wanted) };
@@ -5846,7 +5847,7 @@ pub(crate) fn present(
                 p.failures = 0;
                 p.anew = false;
                 p.earlier = Some(view);
-                p.dlss_history = dlss_history;
+                p.gap_history = gap_history;
                 RESETS.fetch_add(u64::from(reset), Relaxed);
                 crate::host::frames_generated();
                 log_fsr_status(true, over.len(), ui_separate, &p.swap_chain);
@@ -5900,7 +5901,7 @@ pub(crate) fn present(
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
-    p.dlss_history = dlss_history;
+    p.gap_history = gap_history;
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
@@ -7856,14 +7857,14 @@ mod streamline_camera_tests {
 }
 
 #[cfg(test)]
-mod dlss_history_tests {
-    use super::{DlssHistory, Duration, Instant};
+mod gap_history_tests {
+    use super::{GapHistory, Duration, Instant};
 
     #[test]
     fn steady_rates_reset_only_above_the_larger_limit() {
         let us = Duration::from_micros;
         for (frame, limit) in [(16_667, 100_000), (33_333, 100_000), (50_000, 150_000)] {
-            let mut history = DlssHistory::default();
+            let mut history = GapHistory::default();
             let mut now = Instant::now();
             assert!(history.needs_reset(now, false));
             for _ in 0..60 {
@@ -7884,7 +7885,7 @@ mod dlss_history_tests {
     fn restart_discards_cadence_and_zero_deltas_do_not_change_it() {
         let ms = Duration::from_millis;
         let start = Instant::now();
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         assert!(history.needs_reset(start, true));
         assert!(!history.needs_reset(start, false));
         assert_eq!(history.usual, Duration::ZERO);
@@ -7899,7 +7900,7 @@ mod dlss_history_tests {
 
     #[test]
     fn gradual_slowdown_raises_the_gap_limit() {
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         let mut now = Instant::now();
         assert!(history.needs_reset(now, true));
         for ms in 16..=60 {
@@ -7912,7 +7913,7 @@ mod dlss_history_tests {
     #[test]
     fn sustained_slow_startup_rebases_after_consistent_intervals() {
         let ms = Duration::from_millis;
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         let mut now = Instant::now();
         assert!(history.needs_reset(now, false));
         assert_eq!(history.usual, Duration::ZERO);
@@ -7945,22 +7946,22 @@ mod dlss_history_tests {
 
     #[test]
     fn long_pause_still_resets_after_rebasing_to_a_slow_cadence() {
-        use super::{Generator, frame_reset};
+        use super::frame_reset;
         let ms = Duration::from_millis;
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         let mut now = Instant::now();
-        assert!(frame_reset(Generator::Dlss, &mut history, now, true).0);
+        assert!(frame_reset(&mut history, now, true).0);
         for expected in [1, 1, 0, 0] {
             now += ms(300);
-            assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), expected);
+            assert_eq!(frame_reset(&mut history, now, false).ngx_value(1), expected);
         }
         assert_eq!(history.usual, ms(300));
 
         now += ms(500);
-        assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), 0);
+        assert_eq!(frame_reset(&mut history, now, false).ngx_value(1), 0);
         let usual = history.usual;
         now += ms(600);
-        let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+        let reset = frame_reset(&mut history, now, false);
         assert_eq!(reset.ngx_value(1), 1);
         assert_eq!(reset.ngx_value(2), 0);
         assert_eq!(history.usual, usual);
@@ -7969,7 +7970,7 @@ mod dlss_history_tests {
     #[test]
     fn sustained_step_down_rebases_while_hitches_and_long_pauses_still_reset() {
         let ms = Duration::from_millis;
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         let mut now = Instant::now();
         assert!(history.needs_reset(now, false));
         for _ in 0..60 {
@@ -8001,7 +8002,7 @@ mod dlss_history_tests {
         }
 
         // Repeated pauses above MAX_CADENCE (500 ms) never rebase.
-        let mut paused = DlssHistory::default();
+        let mut paused = GapHistory::default();
         let mut pnow = Instant::now();
         assert!(paused.needs_reset(pnow, false));
         for _ in 0..60 {
@@ -8023,35 +8024,50 @@ mod dlss_history_tests {
     }
 
     #[test]
-    fn jittery_step_down_resets_at_most_twice_and_hitches_reach_dlss_eval_only() {
-        use super::{Generator, frame_reset};
+    fn jittery_step_down_resets_at_most_twice_and_a_hitch_drops_one_frame() {
+        use super::frame_reset;
         let ms = Duration::from_millis;
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         let mut now = Instant::now();
-        assert!(frame_reset(Generator::Dlss, &mut history, now, true).0);
+        assert!(frame_reset(&mut history, now, true).0);
         for _ in 0..60 {
             now += ms(16);
-            assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), 0);
+            assert_eq!(frame_reset(&mut history, now, false).ngx_value(1), 0);
         }
 
         for (gap, expected) in [(110, 1), (150, 1), (120, 0), (170, 0), (130, 0), (160, 0)] {
             now += ms(gap);
-            let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+            let reset = frame_reset(&mut history, now, false);
             assert_eq!(reset.ngx_value(1), expected, "gap {gap} ms");
         }
 
-        now += ms(600);
-        assert!(!frame_reset(Generator::Fsr, &mut history, now, false).0);
-        assert_eq!(history.usual, Duration::ZERO);
-        assert!(history.previous.is_none());
-
         // Only the first generated picture after each hitch drops history.
-        assert!(frame_reset(Generator::Dlss, &mut history, now, false).0);
+        now += ms(600);
+        assert!(frame_reset(&mut history, now, true).0);
         for gap in [16; 60].into_iter().chain([300]).chain([16; 10]).chain([300, 16]) {
             now += ms(gap);
-            let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+            let reset = frame_reset(&mut history, now, false);
             assert_eq!(reset.ngx_value(1), u32::from(gap == 300), "gap {gap} ms");
             assert_eq!(reset.ngx_value(2), 0);
+        }
+    }
+
+    /// DLSS, FSR in AMD's swap chain and in ours (DittoSR too) and MVFG: each
+    /// is handed the one decision, and none a reset of its own.
+    #[test]
+    fn every_generator_is_given_the_reset_after_a_gap() {
+        let source = include_str!("dlssfg.rs").replace('\r', "");
+        let present = source.split("\npub(crate) fn present(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(present.contains("let decision = frame_reset(&mut gap_history, now, anew);\n    let reset = decision.0;\n"));
+        for (frame, field, count) in [
+            ("Evaluation {", " reset: decision,", 1),
+            ("crate::fsrfg::Frame {", " reset,", 2),
+            ("crate::mvfg::Frame {", " reset,", 1),
+        ] {
+            let given: Vec<_> =
+                present.split(frame).skip(1).map(|rest| rest.split("};").next().unwrap()).collect();
+            assert_eq!(given.len(), count, "{frame}");
+            assert!(given.iter().all(|fields| fields.contains(field)), "{frame}");
         }
     }
 }
