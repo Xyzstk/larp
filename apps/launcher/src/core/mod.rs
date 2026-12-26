@@ -27,6 +27,7 @@ pub mod recommend;
 pub mod releases;
 pub mod replaced;
 pub mod safemode;
+pub mod savecopies;
 pub mod saves;
 pub mod savesync;
 pub mod search;

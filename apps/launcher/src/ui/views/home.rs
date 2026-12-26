@@ -299,6 +299,8 @@ fn play_row(ui: &mut Ui, app: &mut App, p: &Palette, wide: bool) {
             if w::primary_pill(ui, p, "■  STOP", 140.0).clicked() {
                 app.stop();
             }
+        } else if app.copies.starting() {
+            ui.add_enabled_ui(false, |ui| w::primary_pill(ui, p, "Copying saves…", 140.0));
         } else if app.sync.starting() {
             ui.add_enabled_ui(false, |ui| {
                 w::primary_pill(ui, p, "Checking saves…", 140.0)

@@ -35,6 +35,7 @@ fn demo_app(tag: &str) -> App {
     cfg.save(&d.dirs).unwrap();
     let mut app = App::new(d.dirs, Net::new(false), GpuInfo::default());
     app.dry_open = true;
+    app.cfg.auto_save_copies = false; // PLAY starts at once.
     app
 }
 
@@ -178,10 +179,12 @@ fn onboarding_and_home_with_the_keyboard_only() {
         );
     }
     press(&mut h, Key::Enter);
+    // As it comes, the saves are copied first.
+    let app = &h.state().app;
     assert!(
-        h.state().app.running.is_some() || h.state().app.last_session.is_some(),
+        app.copies.starting() || app.running.is_some() || app.last_session.is_some(),
         "{:?}",
-        h.state().app.notices
+        app.notices
     );
     let start = Instant::now();
     while h.state().app.last_session.is_none() {
@@ -1044,6 +1047,36 @@ fn messages_leave_by_themselves_but_problems_stay() {
     h.get_by_label("Dismiss").click();
     h.run_steps(3);
     assert!(!has(&h, "Problem:"));
+}
+
+#[test]
+fn an_automatic_save_copy_can_be_kept_for_good() {
+    use larpcity_launcher::core::savecopies::{self, Job, When};
+    use larpcity_launcher::ui::app::SAVES_SECTION;
+    let mut app = demo_app("ui-copies");
+    app.backup_saves();
+    let own = app.backups[0].name.clone();
+    let job = Job {
+        home: app.dirs.root.clone(),
+        data: app.data_dir(),
+        profile: larpcity_launcher::demo::PROFILE.into(),
+        backups: app.dirs.save_backups(),
+        larp_exe: app.larp_root().join("bin/larp.exe"),
+        when: When::BeforePlay,
+        now: 1_766_700_000,
+    };
+    savecopies::run(&job, &Default::default()).unwrap();
+    app.reload_files();
+    let copy = app.copies.names[0].clone();
+    app.go_to_section(SAVES_SECTION);
+    let mut h = harness(app, [1400.0, 800.0]);
+    h.run_steps(3);
+    assert!(has(&h, "Copy saves by itself") && has(&h, &own) && has(&h, &copy));
+    // One button: the player's own backup needs none.
+    click_in_view(&mut h, "Keep");
+    h.run_steps(2);
+    let app = &h.state().app;
+    assert!(app.copies.names.is_empty() && app.backups.iter().any(|b| b.name == copy));
 }
 
 /// A run that fails says why, by the log of that run, and leads to the zip for a report.

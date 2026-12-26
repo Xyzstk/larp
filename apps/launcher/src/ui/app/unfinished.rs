@@ -28,7 +28,7 @@ impl App {
         }
         let backups = self.dirs.save_backups();
         let result = saves::go_back(&self.data_dir(), &backups, timefmt::now_unix());
-        self.backups = saves::list(&backups);
+        self.reload_backups();
         let set_aside = matches!(result, Ok(true));
         let done = self.report(result, |_| {
             if set_aside {

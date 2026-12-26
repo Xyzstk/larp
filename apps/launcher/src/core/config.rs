@@ -60,6 +60,8 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(rename = "cache_dir", skip_serializing_if = "Option::is_none")]
     pub previous_cache_dir: Option<String>,
+    /// Copies the saves before the game starts and after it has closed.
+    pub auto_save_copies: bool,
     /// Larp folders used before this one, newest first: an old cache may be there.
     pub earlier_roots: Vec<String>,
     /// The Larp folder for which the player did not want an older cache copied.
@@ -112,6 +114,7 @@ impl Default for Config {
             larp_root: String::new(),
             previous_saves_dir: None,
             previous_cache_dir: None,
+            auto_save_copies: true,
             earlier_roots: Vec::new(),
             cache_offer_declined: String::new(),
             profile: ConsoleProfile::SeriesX,

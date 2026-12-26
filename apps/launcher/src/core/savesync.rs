@@ -32,8 +32,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use store::{Look, Store};
 
-/// How many of the backups that a sync makes by itself are kept.
-const KEEP_BACKUPS: usize = 10;
+/// How many of the backups are kept that a sync makes by itself, and of the automatic
+/// copies.
+pub(super) const KEEP_BACKUPS: usize = 10;
 /// How long the game's program may take to go after the run has ended.
 const CLOSING: Duration = Duration::from_secs(20);
 /// The answer of a sync that was told to stop.
@@ -123,13 +124,13 @@ fn special(rel: &str) -> Option<Special> {
 
 /// The saves of a profile folder as they are now.
 #[derive(Debug, Clone)]
-struct Local {
+pub(super) struct Local {
     /// Path in the profile with `/`, and the hash of the content. Sorted.
-    files: Vec<(String, String)>,
-    empty: Vec<String>,
+    pub(super) files: Vec<(String, String)>,
+    pub(super) empty: Vec<String>,
     /// Of every file but the special ones: names and content, no times.
-    hash: String,
-    bytes: u64,
+    pub(super) hash: String,
+    pub(super) bytes: u64,
     newest_unix: u64,
     versions: BTreeMap<String, u64>,
 }
@@ -137,7 +138,7 @@ struct Local {
 fn with_slashes(rel: &Path) -> Result<String, String> {
     rel.to_str()
         .map(|s| s.replace('\\', "/"))
-        .ok_or_else(|| format!("{} has a name that cannot be synced.", rel.display()))
+        .ok_or_else(|| format!("{} has a name that cannot be copied.", rel.display()))
 }
 
 /// Whether `dir` is there. A link is refused: a sync sends what lies in the profile's
@@ -157,7 +158,7 @@ fn is_there(dir: &Path) -> Result<bool, String> {
 
 /// Reads and hashes the saves in `home`. `None` when there are none: no file in
 /// `saves`. Saves without `storage` are refused, as for a backup.
-fn scan(home: &Path) -> Result<Option<Local>, String> {
+pub(super) fn scan(home: &Path) -> Result<Option<Local>, String> {
     if !is_there(home)? {
         return Ok(None);
     }
@@ -171,7 +172,7 @@ fn scan(home: &Path) -> Result<Option<Local>, String> {
                 return Ok(None);
             }
             return Err(format!(
-                "{} has no {part} folder. Saves and storage belong together, so they were not synced.",
+                "{} has no {part} folder. Saves and storage belong together, so one is not copied without the other.",
                 home.display()
             ));
         }
@@ -240,7 +241,7 @@ fn version_in(rel: &str) -> Option<(String, u64)> {
 }
 
 /// Packs exactly what `scan` read: a file that changed since fails it.
-fn pack(home: &Path, profile: &str, local: &Local, dest: &Path) -> Result<(), String> {
+pub(super) fn pack(home: &Path, profile: &str, local: &Local, dest: &Path) -> Result<(), String> {
     let io = |e: std::io::Error| format!("Could not pack the saves: {e}");
     let mut zip = ZipBuilder::create(dest).map_err(io)?;
     let mut write = || -> Result<(), String> {
@@ -452,7 +453,7 @@ pub fn runs_in(proc: &Path) -> bool {
         })
 }
 
-fn game_open(exe: &Path) -> bool {
+pub(super) fn game_open(exe: &Path) -> bool {
     gamesettings::in_use(exe) || (cfg!(target_os = "linux") && runs_in(Path::new("/proc")))
 }
 

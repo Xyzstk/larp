@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
+pub mod copies;
 pub mod sync;
 mod unfinished;
 
@@ -266,6 +267,8 @@ pub struct App {
     /// it reads the pack, and the page is drawn many times a second.
     pub achievement_names: Option<String>,
     pub backups: Vec<saves::Backup>,
+    /// The copies of the saves around a session.
+    pub copies: copies::SaveCopies,
     pub backup_label: String,
     pub sync: sync::SaveSync,
     pub update: Option<update::UpdateInfo>,
@@ -416,6 +419,7 @@ impl App {
             achievements: Vec::new(),
             achievement_names: None,
             backups: Vec::new(),
+            copies: Default::default(),
             backup_label: String::new(),
             sync: Default::default(),
             update: None,
@@ -628,7 +632,7 @@ impl App {
         self.mods = mods::list_all(&self.mod_folders);
         self.bin_hook = mods::bin_hook(&root);
         self.load_achievements(&at.data);
-        self.backups = saves::list(&self.dirs.save_backups());
+        self.reload_backups();
         self.edits.clear();
         self.look_for_old_cache_again();
         self.write_first_window();
@@ -1404,6 +1408,9 @@ impl App {
         if self.sync.starting() {
             return Err("The launcher is looking for newer saves first.".into());
         }
+        if self.copies.starting() {
+            return Err("The launcher is copying the saves first.".into());
+        }
         if self.task.is_some() {
             return Err("Wait for the current job to finish.".into());
         }
@@ -1431,9 +1438,16 @@ impl App {
     }
 
     fn start_game(&mut self) {
-        if self.can_play().is_ok() && self.sync.let_go() && self.asks_about_saves() {
+        if self.can_play().is_ok()
+            && self.sync.let_go()
+            && (self.asks_about_saves() || self.copy_before_play())
+        {
             return;
         }
+        self.start_game_now();
+    }
+
+    fn start_game_now(&mut self) {
         let result = (|| {
             self.can_play()?;
             // Also with the sync turned off a moment ago.
@@ -1572,7 +1586,7 @@ impl App {
         // What F10 changed during the run.
         self.reload_game_settings();
         // However the run ended: the saves it made are there.
-        self.sync_in(crate::core::savesync::Phase::AfterPlay);
+        self.copy_after_play();
     }
 
     /// Says how the run started at `since` failed, why by its log, and offers the zip
@@ -1768,7 +1782,7 @@ impl App {
                 p.file_name().unwrap_or_default().to_string_lossy()
             )
         });
-        self.backups = saves::list(&self.dirs.save_backups());
+        self.reload_backups();
     }
 
     pub fn restore_saves(&mut self, archive: &Path) {
@@ -1778,6 +1792,10 @@ impl App {
         }
         if self.sync_holds_saves() {
             return;
+        }
+        // The player goes back to this one: it is theirs from now on.
+        if archive.parent().is_some_and(|dir| dir == self.dirs.save_backups()) {
+            self.keep_copy(&archive.file_name().unwrap_or_default().to_string_lossy());
         }
         let result = saves::restore(
             archive,
@@ -1792,7 +1810,7 @@ impl App {
             ),
             None => "Saves restored.".to_owned(),
         });
-        self.backups = saves::list(&self.dirs.save_backups());
+        self.reload_backups();
     }
 
     /// Looks for saves in the folder chosen and asks before anything is copied.
@@ -1845,7 +1863,7 @@ impl App {
                 found.files
             )
         });
-        self.backups = saves::list(&self.dirs.save_backups());
+        self.reload_backups();
     }
 
     pub fn collect_logs(&mut self) {
@@ -2029,8 +2047,9 @@ impl App {
             }
         }
         self.look_at_shader_heap();
+        let copying = self.poll_copies();
         let syncing = self.poll_sync();
-        self.running.is_some() || self.task.is_some() || syncing
+        self.running.is_some() || self.task.is_some() || copying || syncing
     }
 
     pub fn folder_picked(&mut self, pick: Pick, dir: String) {
@@ -2325,6 +2344,7 @@ impl Drop for App {
         if let Some(mut p) = self.presence.take() {
             let _ = p.clear();
         }
+        self.copies_closing();
         self.sync_closing();
     }
 }

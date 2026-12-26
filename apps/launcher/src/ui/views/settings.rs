@@ -623,6 +623,18 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             });
         },
     );
+    if switch_row(
+        ui,
+        p,
+        "Copy saves by itself",
+        "Before the game starts and after it has closed, if the saves have changed. The newest 10 of these copies are kept. Backups you made are never deleted.",
+        &mut app.cfg.auto_save_copies,
+    ) {
+        app.save_cfg();
+    }
+    if !app.copies.status.text.is_empty() {
+        w::muted(ui, p, app.copies.status.text.clone());
+    }
     w::field(
         ui,
         p,
@@ -660,7 +672,12 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         w::muted(ui, p, "No backups yet.");
     }
     let mut restore = None;
-    for b in app.backups.iter().take(12) {
+    let mut keep = None;
+    // The launcher's own copies must not push the player's out of the list.
+    let (own, mine): (Vec<_>, Vec<_>) =
+        app.backups.iter().partition(|b| app.copies.names.contains(&b.name));
+    let mine = mine.into_iter().take(12).map(|b| (b, false));
+    for (b, automatic) in mine.chain(own.into_iter().map(|b| (b, true))) {
         ui.horizontal_wrapped(|ui| {
             ui.label(&b.name);
             w::muted(
@@ -679,7 +696,18 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             {
                 restore = Some(b.path.clone());
             }
+            if automatic
+                && ui
+                    .button("Keep")
+                    .on_hover_text(format!("Never delete {} to make room for a newer copy", b.name))
+                    .clicked()
+            {
+                keep = Some(b.name.clone());
+            }
         });
+    }
+    if let Some(name) = keep {
+        app.keep_copy(&name);
     }
     if let Some(path) = restore {
         app.confirm = Some(Confirm::RestoreSaves(path));

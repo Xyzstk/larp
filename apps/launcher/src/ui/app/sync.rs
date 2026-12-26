@@ -212,12 +212,13 @@ impl App {
         self.sync_in(Phase::Asked);
     }
 
-    /// Runs a sync now, or after the one that is running.
+    /// Runs a sync now, or after the one that is running or the copy that is being made: a
+    /// sync can replace the saves.
     pub(super) fn sync_in(&mut self, phase: Phase) {
         if !self.sync_on() {
             return;
         }
-        if self.sync.active.is_some() {
+        if self.sync.active.is_some() || self.copies.busy() {
             self.sync.next = Some(phase);
             return;
         }
@@ -291,7 +292,7 @@ impl App {
     pub fn sync_answer(&mut self, choice: Choice) {
         // LARP's start script runs for a while before `larp.exe` can be seen, so the
         // sync itself would not notice a game that is just starting.
-        if self.running.is_some() {
+        if self.running.is_some() || self.copies.starting() {
             self.sync.dialog = None;
             self.notify(
                 NoticeKind::Info,
@@ -316,13 +317,18 @@ impl App {
             .active
             .as_ref()
             .is_some_and(|a| !a.gate.stopped());
-        if busy {
+        let copying = self.copies.busy();
+        if busy || copying {
             self.notify(
                 NoticeKind::Info,
-                "The saves are being synced. Try again in a moment.",
+                if copying {
+                    "The saves are being copied. Try again in a moment."
+                } else {
+                    "The saves are being synced. Try again in a moment."
+                },
             );
         }
-        busy
+        busy || copying
     }
 
     /// What finished since the last frame. Returns true while a sync is going on.
@@ -348,11 +354,7 @@ impl App {
                 self.sync_done(active, report);
             }
         }
-        if self.sync.active.is_none() && self.running.is_none() {
-            if let Some(phase) = self.sync.next.take() {
-                self.sync_in(phase);
-            }
-        }
+        self.sync_next();
         if self
             .sync
             .starting
@@ -371,6 +373,15 @@ impl App {
             };
         }
         self.sync.busy() || self.sync.starting()
+    }
+
+    /// Starts the sync that waited, if nothing is in its way any more.
+    pub(super) fn sync_next(&mut self) {
+        if self.sync.active.is_none() && self.running.is_none() && !self.copies.busy() {
+            if let Some(phase) = self.sync.next.take() {
+                self.sync_in(phase);
+            }
+        }
     }
 
     fn sync_done(&mut self, active: Active, report: Report) {
@@ -500,7 +511,7 @@ impl App {
                 self.notify(NoticeKind::Error, format!("Save sync: {e}{then}"));
             }
         }
-        self.backups = crate::core::saves::list(&self.dirs.save_backups());
+        self.reload_backups();
         if go {
             self.start_after_sync();
         }
