@@ -72,22 +72,27 @@ pub(crate) fn is_windows_rdna3() -> bool {
     WINDOWS_RDNA3.load(Ordering::Relaxed)
 }
 
+/// The Radeon RX 7600M XT: Navi 33 (RDNA 3), with a device id among those of Navi 23, the
+/// RX 6600 cards ([`is_rx_6000`]). Triv89 of larp-amd found it.
+const RX_7600M_XT: u32 = 0x73f0;
+
 /// Whether an adapter of `vendor` and `device_id` is a desktop or mobile RDNA 3 card: Navi 31
-/// (`0x7440` to `0x745f`), Navi 32 (`0x7460` to `0x747f`) and Navi 33 (`0x7480` to `0x749f`).
-/// Its integrated relatives are left out: no report is of one.
+/// (`0x7440` to `0x745f`), Navi 32 (`0x7460` to `0x747f`) and Navi 33 (`0x7480` to `0x749f`,
+/// and [`RX_7600M_XT`]). Its integrated relatives are left out: no report is of one.
 fn is_rdna3_device(vendor: u32, device_id: u32) -> bool {
-    vendor == 0x1002 && matches!(device_id, 0x7440..=0x749f)
+    vendor == 0x1002 && matches!(device_id, RX_7600M_XT | 0x7440..=0x749f)
 }
 
 #[cfg(test)]
 #[test]
-fn rdna3_is_amd_device_0x7440_to_0x749f() {
-    for id in [0x744c, 0x747e, 0x7480, 0x7440, 0x749f] {
+fn rdna3_is_amd_device_0x7440_to_0x749f_and_the_rx_7600m_xt() {
+    for id in [0x744c, 0x747e, 0x7480, 0x7440, 0x749f, 0x73f0] {
         assert!(is_rdna3_device(0x1002, id), "{id:#x}");
         assert!(!is_rdna3_device(0x10de, id), "{id:#x}");
+        assert!(!is_rx_6000(id), "{id:#x} is of one generation only");
     }
-    // RDNA 2, RDNA 4 and an integrated RDNA 3.
-    for id in [0x73bf, 0x7422, 0x7550, 0x7590, 0x15bf] {
+    // RDNA 2 (the RX 7600M XT's neighbours among them), RDNA 4 and an integrated RDNA 3.
+    for id in [0x73bf, 0x73ef, 0x73f1, 0x7422, 0x7550, 0x7590, 0x15bf] {
         assert!(!is_rdna3_device(0x1002, id), "{id:#x}");
     }
 }
@@ -43302,19 +43307,19 @@ mod swap_buffer_tests {
 }
 
 /// Whether the PCI device id of an AMD card is one of the discrete RX 6000 cards' (RDNA 2):
-/// Navi 21, 22 and 23, and Navi 24.
+/// Navi 21, 22 and 23, and Navi 24. [`RX_7600M_XT`] lies between them and is not one.
 fn is_rx_6000(device_id: u32) -> bool {
-    matches!(device_id, 0x73a0..=0x73ff | 0x7420..=0x743f)
+    device_id != RX_7600M_XT && matches!(device_id, 0x73a0..=0x73ff | 0x7420..=0x743f)
 }
 
 #[cfg(test)]
 mod rx_6000_tests {
     #[test]
     fn rx_6000_cards_are_told_by_their_device_id() {
-        // RX 6800/6900 XT, 6700 XT, 6600 XT, 6500 XT.
-        assert!([0x73bf, 0x73df, 0x73ff, 0x743f].into_iter().all(super::is_rx_6000));
-        // RX 5700 XT, 7900 XTX, 7600, 9070 XT, 9060 XT, Radeon 780M.
-        assert!(![0x731f, 0x744c, 0x7480, 0x7550, 0x7590, 0x15bf].into_iter().any(super::is_rx_6000));
+        // RX 6800/6900 XT, 6700 XT, 6650 XT, 6600 XT, 6500 XT.
+        assert!([0x73bf, 0x73df, 0x73ef, 0x73ff, 0x743f].into_iter().all(super::is_rx_6000));
+        // RX 5700 XT, 7600M XT, 7900 XTX, 7600, 9070 XT, 9060 XT, Radeon 780M.
+        assert!(![0x731f, 0x73f0, 0x744c, 0x7480, 0x7550, 0x7590, 0x15bf].into_iter().any(super::is_rx_6000));
     }
 }
 
