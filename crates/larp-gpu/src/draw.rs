@@ -17219,99 +17219,107 @@ mod dense_user_data_tests {
 
     #[test]
     fn fast_bind_slot_reuses_unchanged_state_and_invalidates_on_mutations() {
-        use super::{HostList, State, This};
-        let mut state = State::default();
-        let (list, _log) = crate::host::pix_test_support::mock_host_list();
-        let (other_list, _other_log) = crate::host::pix_test_support::mock_host_list();
-        let pso = 0x1000usize;
-        let root = 0x2000usize;
+        // The key has counts of the whole process: another test may raise one between two looks.
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "fast_bind_slot_reuses_unchanged_state_and_invalidates_on_mutations",
+            &[],
+            || {
+                use super::{HostList, State, This};
+                let mut state = State::default();
+                let (list, _log) = crate::host::pix_test_support::mock_host_list();
+                let (other_list, _other_log) = crate::host::pix_test_support::mock_host_list();
+                let pso = 0x1000usize;
+                let root = 0x2000usize;
 
-        let seed = |state: &mut State, list: &HostList, compute: bool, persistent: &[(u32, u64)]| {
-            state.host_pipeline = pso;
-            state.host_roots[usize::from(compute)] = root;
-            state.host_heaps = state.heaps;
-            let key = state.fast_bind_key(list, pso, root);
-            let mut p = smallvec::SmallVec::new();
-            p.extend_from_slice(persistent);
-            state.fast_bind[usize::from(compute)].record(key, p);
-        };
-        let is_hit = |state: &State, list: &HostList, compute: bool, writes_fn: &dyn Fn(u32) -> u64| {
-            let idx = usize::from(compute);
-            let candidate = state.fast_bind_key(list, pso, root);
-            state.host_pipeline == pso
-                && state.host_roots[idx] == root
-                && state.host_heaps == state.heaps
-                && state.fast_bind[idx].matches(&candidate, writes_fn)
-        };
+                let seed = |state: &mut State, list: &HostList, compute: bool, persistent: &[(u32, u64)]| {
+                    state.host_pipeline = pso;
+                    state.host_roots[usize::from(compute)] = root;
+                    state.host_heaps = state.heaps;
+                    let key = state.fast_bind_key(list, pso, root);
+                    let mut p = smallvec::SmallVec::new();
+                    p.extend_from_slice(persistent);
+                    state.fast_bind[usize::from(compute)].record(key, p);
+                };
+                let is_hit = |state: &State, list: &HostList, compute: bool, writes_fn: &dyn Fn(u32) -> u64| {
+                    let idx = usize::from(compute);
+                    let candidate = state.fast_bind_key(list, pso, root);
+                    state.host_pipeline == pso
+                        && state.host_roots[idx] == root
+                        && state.host_heaps == state.heaps
+                        && state.fast_bind[idx].matches(&candidate, writes_fn)
+                };
 
-        // 1. Clean reuse when state is unchanged.
-        seed(&mut state, &list, false, &[(7, 42)]);
-        assert!(is_hit(&state, &list, false, &|i| if i == 7 { 42 } else { 0 }));
+                // 1. Clean reuse when state is unchanged.
+                seed(&mut state, &list, false, &[(7, 42)]);
+                assert!(is_hit(&state, &list, false, &|i| if i == 7 { 42 } else { 0 }));
 
-        // 2. Persistent table write count change invalidates immediately.
-        assert!(!is_hit(&state, &list, false, &|i| if i == 7 { 43 } else { 0 }));
+                // 2. Persistent table write count change invalidates immediately.
+                assert!(!is_hit(&state, &list, false, &|i| if i == 7 { 43 } else { 0 }));
 
-        // 3. Root constant mutation invalidates graphics only (compute stays clean).
-        seed(&mut state, &list, false, &[]);
-        seed(&mut state, &list, true, &[]);
-        state.set_constants(false, 0, &[1, 2, 3], 0);
-        assert!(!is_hit(&state, &list, false, &|_| 0));
-        assert!(is_hit(&state, &list, true, &|_| 0));
+                // 3. Root constant mutation invalidates graphics only (compute stays clean).
+                seed(&mut state, &list, false, &[]);
+                seed(&mut state, &list, true, &[]);
+                state.set_constants(false, 0, &[1, 2, 3], 0);
+                assert!(!is_hit(&state, &list, false, &|_| 0));
+                assert!(is_hit(&state, &list, true, &|_| 0));
 
-        // 4. Root table / SlotTable transient fill mutation invalidates.
-        seed(&mut state, &list, false, &[]);
-        state.set_table_noted(false, 1, 0xDEAD_0000, Some(0x1234));
-        assert!(!is_hit(&state, &list, false, &|_| 0));
+                // 4. Root table / SlotTable transient fill mutation invalidates.
+                seed(&mut state, &list, false, &[]);
+                state.set_table_noted(false, 1, 0xDEAD_0000, Some(0x1234));
+                assert!(!is_hit(&state, &list, false, &|_| 0));
 
-        // 5. Root view mutation invalidates.
-        seed(&mut state, &list, true, &[]);
-        state.set_view(true, 2, 0xBEEF_0000, 256);
-        assert!(!is_hit(&state, &list, true, &|_| 0));
+                // 5. Root view mutation invalidates.
+                seed(&mut state, &list, true, &[]);
+                state.set_view(true, 2, 0xBEEF_0000, 256);
+                assert!(!is_hit(&state, &list, true, &|_| 0));
 
-        // 6. Pipeline change invalidates both stages.
-        seed(&mut state, &list, false, &[]);
-        seed(&mut state, &list, true, &[]);
-        state.set_pipeline(0x3000 as This);
-        assert!(!is_hit(&state, &list, false, &|_| 0));
-        assert!(!is_hit(&state, &list, true, &|_| 0));
+                // 6. Pipeline change invalidates both stages.
+                seed(&mut state, &list, false, &[]);
+                seed(&mut state, &list, true, &[]);
+                state.set_pipeline(0x3000 as This);
+                assert!(!is_hit(&state, &list, false, &|_| 0));
+                assert!(!is_hit(&state, &list, true, &|_| 0));
 
-        // 7. Descriptor heap change invalidates both stages.
-        seed(&mut state, &list, false, &[]);
-        seed(&mut state, &list, true, &[]);
-        state.set_heaps(&[]);
-        assert!(!is_hit(&state, &list, false, &|_| 0));
-        assert!(!is_hit(&state, &list, true, &|_| 0));
+                // 7. Descriptor heap change invalidates both stages.
+                seed(&mut state, &list, false, &[]);
+                seed(&mut state, &list, true, &[]);
+                state.set_heaps(&[]);
+                assert!(!is_hit(&state, &list, false, &|_| 0));
+                assert!(!is_hit(&state, &list, true, &|_| 0));
 
-        // 8. pass_state_left -> set_again invalidates.
-        seed(&mut state, &list, false, &[]);
-        list.internal_pass_bound();
-        assert!(list.pass_state_left());
-        state.set_again(&list);
-        assert!(!is_hit(&state, &list, false, &|_| 0));
+                // 8. pass_state_left -> set_again invalidates.
+                seed(&mut state, &list, false, &[]);
+                list.internal_pass_bound();
+                assert!(list.pass_state_left());
+                state.set_again(&list);
+                assert!(!is_hit(&state, &list, false, &|_| 0));
 
-        // 9. guest_boundary() bumps list refresh_epoch and invalidates without touching State.
-        seed(&mut state, &list, false, &[]);
-        assert!(is_hit(&state, &list, false, &|_| 0));
-        list.guest_boundary();
-        assert!(!is_hit(&state, &list, false, &|_| 0));
+                // 9. guest_boundary() bumps list refresh_epoch and invalidates without touching State.
+                seed(&mut state, &list, false, &[]);
+                assert!(is_hit(&state, &list, false, &|_| 0));
+                list.guest_boundary();
+                assert!(!is_hit(&state, &list, false, &|_| 0));
 
-        // 10. Switching to another HostList (different list_id) invalidates.
-        seed(&mut state, &list, false, &[]);
-        assert!(!is_hit(&state, &other_list, false, &|_| 0));
+                // 10. Switching to another HostList (different list_id) invalidates.
+                seed(&mut state, &list, false, &[]);
+                assert!(!is_hit(&state, &other_list, false, &|_| 0));
 
-        // 11. tables_done() and clear() invalidate.
-        seed(&mut state, &list, false, &[]);
-        state.tables_done();
-        assert!(!is_hit(&state, &list, false, &|_| 0));
+                // 11. tables_done() and clear() invalidate.
+                seed(&mut state, &list, false, &[]);
+                state.tables_done();
+                assert!(!is_hit(&state, &list, false, &|_| 0));
 
-        seed(&mut state, &list, false, &[]);
-        state.clear();
-        assert!(!is_hit(&state, &list, false, &|_| 0));
+                seed(&mut state, &list, false, &[]);
+                state.clear();
+                assert!(!is_hit(&state, &list, false, &|_| 0));
 
-        // 12. SlotTable fill_gen bump alone (even if dirty were false) invalidates via key.
-        seed(&mut state, &list, false, &[]);
-        state.next_table_fill_gen += 1;
-        assert!(!is_hit(&state, &list, false, &|_| 0));
+                // 12. SlotTable fill_gen bump alone (even if dirty were false) invalidates via key.
+                seed(&mut state, &list, false, &[]);
+                state.next_table_fill_gen += 1;
+                assert!(!is_hit(&state, &list, false, &|_| 0));
+            },
+        );
     }
 }
 
@@ -17351,23 +17359,31 @@ mod fast_bind_gap_tests {
     /// (`HostList::uses`). The shortcut must not answer for that bind.
     #[test]
     fn a_texture_written_in_the_list_ends_the_shortcut() {
-        const UNORDERED_ACCESS: u32 = 0x8;
-        let (list, _log) = crate::host::pix_test_support::mock_host_list();
-        let texture = crate::resource::copyback_tests::mock_resting_texture(0x8C0, 0x4);
-        let mut state = State::default();
-        for compute in [false, true] {
-            // The bind's read of the texture, then the bind is recorded.
-            list.uses(std::ptr::null(), &texture, list.shader_read_state());
-            seed(&mut state, &list, compute);
-            assert!(is_hit(&state, &list, compute));
-            let writes = list.texture_writes();
-            assert!(list.uses(std::ptr::null(), &texture, UNORDERED_ACCESS));
-            assert_ne!(list.texture_writes(), writes, "the write after a read is counted");
-            assert!(
-                !is_hit(&state, &list, compute),
-                "a texture of the list was written since the bind: main makes its textures readable again"
-            );
-        }
+        // The key has counts of the whole process: another test may raise one between two looks.
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_texture_written_in_the_list_ends_the_shortcut",
+            &[],
+            || {
+                const UNORDERED_ACCESS: u32 = 0x8;
+                let (list, _log) = crate::host::pix_test_support::mock_host_list();
+                let texture = crate::resource::copyback_tests::mock_resting_texture(0x8C0, 0x4);
+                let mut state = State::default();
+                for compute in [false, true] {
+                    // The bind's read of the texture, then the bind is recorded.
+                    list.uses(std::ptr::null(), &texture, list.shader_read_state());
+                    seed(&mut state, &list, compute);
+                    assert!(is_hit(&state, &list, compute));
+                    let writes = list.texture_writes();
+                    assert!(list.uses(std::ptr::null(), &texture, UNORDERED_ACCESS));
+                    assert_ne!(list.texture_writes(), writes, "the write after a read is counted");
+                    assert!(
+                        !is_hit(&state, &list, compute),
+                        "a texture of the list was written since the bind: main makes its textures readable again"
+                    );
+                }
+            },
+        );
     }
 
     /// A buffer or global barrier, or a shader's declared buffer write, ends
@@ -17376,22 +17392,30 @@ mod fast_bind_gap_tests {
     /// again. The shortcut must not answer for that bind.
     #[test]
     fn a_barrier_or_declared_write_ends_the_shortcut() {
-        let (list, _log) = crate::host::pix_test_support::mock_host_list();
-        let mut state = State::default();
-        for compute in [false, true] {
-            seed(&mut state, &list, compute);
-            assert!(is_hit(&state, &list, compute));
-            let key = list.read_key();
-            list.noted_barrier();
-            assert_ne!(list.read_key(), key);
-            assert!(!is_hit(&state, &list, compute), "the list's repeated reads ended since the bind");
+        // The key has counts of the whole process: another test may raise one between two looks.
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_barrier_or_declared_write_ends_the_shortcut",
+            &[],
+            || {
+                let (list, _log) = crate::host::pix_test_support::mock_host_list();
+                let mut state = State::default();
+                for compute in [false, true] {
+                    seed(&mut state, &list, compute);
+                    assert!(is_hit(&state, &list, compute));
+                    let key = list.read_key();
+                    list.noted_barrier();
+                    assert_ne!(list.read_key(), key);
+                    assert!(!is_hit(&state, &list, compute), "the list's repeated reads ended since the bind");
 
-            seed(&mut state, &list, compute);
-            let key = list.read_key();
-            list.invalidate_reads();
-            assert_ne!(list.read_key(), key);
-            assert!(!is_hit(&state, &list, compute), "a shader write was declared since the bind");
-        }
+                    seed(&mut state, &list, compute);
+                    let key = list.read_key();
+                    list.invalidate_reads();
+                    assert_ne!(list.read_key(), key);
+                    assert!(!is_hit(&state, &list, compute), "a shader write was declared since the bind");
+                }
+            },
+        );
     }
 
     /// A staged slot that may have moved (`stage::moved`, another count than
@@ -17399,19 +17423,24 @@ mod fast_bind_gap_tests {
     /// again. The shortcut must not answer for that bind.
     #[test]
     fn a_staged_slot_moved_ends_the_shortcut() {
-        let (list, _log) = crate::host::pix_test_support::mock_host_list();
-        let mut state = State::default();
-        for compute in [false, true] {
-            seed(&mut state, &list, compute);
-            assert!(is_hit(&state, &list, compute));
-            let (moved, seq) = (crate::descriptor::stage::moved(), crate::descriptor::stage::seq());
-            crate::descriptor::stage::moved_for_test();
-            assert_ne!(crate::descriptor::stage::moved(), moved);
-            // (Other tests may tell changes meanwhile; then the key moved for that reason.)
-            if crate::descriptor::stage::seq() == seq {
-                assert!(!is_hit(&state, &list, compute), "a staged slot may have moved since the bind");
-            }
-        }
+        // The key has counts of the whole process: another test may raise one between two looks.
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_staged_slot_moved_ends_the_shortcut",
+            &[],
+            || {
+                let (list, _log) = crate::host::pix_test_support::mock_host_list();
+                let mut state = State::default();
+                for compute in [false, true] {
+                    seed(&mut state, &list, compute);
+                    assert!(is_hit(&state, &list, compute));
+                    let moved = crate::descriptor::stage::moved();
+                    crate::descriptor::stage::moved_for_test();
+                    assert_ne!(crate::descriptor::stage::moved(), moved);
+                    assert!(!is_hit(&state, &list, compute), "a staged slot may have moved since the bind");
+                }
+            },
+        );
     }
 
     /// A root UAV of the title's: every full bind asks its refresh and, for
