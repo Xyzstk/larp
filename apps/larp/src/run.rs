@@ -378,6 +378,10 @@ pub fn run(
     // the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::reflection_size::install(&hash, image.base()) };
+    // Hair in the sun shadowed as hair at every setting of the ray-traced local shadows
+    // (LARP_HAIR_SUN_SHADOWS, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::hair_shadows::install(&hash, image.base()) };
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only) and the opt-in rain switches
     // (`weather_rain_sky` or `LARP_WEATHER_RAIN_SKY`, `LARP_WEATHER_RAIN_LINEAR`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

@@ -93,6 +93,7 @@ pub mod memcheck;
 pub mod scriptevents;
 pub mod settings;
 pub mod inputrules;
+pub mod hair_shadows;
 mod keybinds;
 pub mod weather;
 pub mod water_order;

@@ -519,6 +519,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_VEHICLE_AUTO_CENTER",
     // Title code of the camera; no pipeline.
     "LARP_TURN_LIMIT",
+    // One bit of the hair's draw flags on the title's CPU
+    // (`larp_hle::hair_shadows`): which of its own programs a tile goes to.
+    "LARP_HAIR_SUN_SHADOWS",
     "LARP_SMOOTH_STEERING",
     "LARP_SMOOTH_THROTTLE",
     // The water disturbers' order (`larp_hle::water_order`): hooks on the
