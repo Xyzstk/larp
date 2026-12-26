@@ -768,7 +768,7 @@
     "setting.reflection_quality.label": "Качество отражений",
     "setting.reflex.about": "Снижает задержку ввода на NVIDIA. Режим Boost также поддерживает высокие частоты GPU.",
     "setting.reflex.label": "NVIDIA Reflex",
-    "setting.resolution.about": "Размер окна и итогового изображения. Внутреннее разрешение зависит от масштаба рендера.",
+    "setting.resolution.about": "Размер окна и итогового изображения. Внутреннее разрешение зависит от масштаба рендера. Размеры 16:10 показывают по бокам столько же, сколько 16:9, а сверху и снизу — больше.",
     "setting.resolution.label": "Выходное разрешение",
     "setting.rt_directional_shadows.about": "Трассированные тени от солнца.",
     "setting.rt_directional_shadows.label": "RT-тени солнца",

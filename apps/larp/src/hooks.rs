@@ -355,10 +355,11 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
     code
 }
 
-/// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
-/// and pool together before changing the mapped image or starting title threads.
+/// Darner's native output profile (GPL-3.0-or-later), for the ultrawide sizes
+/// and the 16:10 ones. Verify the mode, scale and pool together before
+/// changing the mapped image or starting title threads.
 pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
-    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide or 16:10 output");
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
@@ -488,6 +489,23 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
+    }
+
+    /// The title stops at start when 2 MiB or more of the pool are left over,
+    /// or when it is too small. Two 3840x2160 planes take 1020 tiles of
+    /// 64 KiB; a tile is 128x128 pixels.
+    #[test]
+    fn the_16_by_10_sizes_leave_less_of_the_pool_than_the_title_stops_at() {
+        for (output, pool, tiles) in [
+            ((2880, 1800), 108 << 20, 23 * 15),
+            ((2560, 1600), 98 << 20, 20 * 13),
+            ((1920, 1200), 84 << 20, 15 * 10),
+            ((1280, 800), 74 << 20, 10 * 7),
+        ] {
+            assert_eq!(ui_pool_bytes_for_layout((3840, 2160), output), pool, "{output:?}");
+            let left = pool - (1020 + 2 * tiles) * 65_536;
+            assert!((0..=0x1F_FFFF).contains(&left), "{output:?}: {left:#x} left");
+        }
     }
 
     #[test]

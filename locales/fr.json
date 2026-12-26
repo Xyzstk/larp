@@ -774,7 +774,7 @@
         "setting.reflection_quality.label": "Qualité reflets",
         "setting.reflex.about": "Démarre la logique de jeu au plus tard pour réduire la latence. Boost maintient l'horloge max (NVIDIA).",
         "setting.reflex.label": "NVIDIA Reflex",
-        "setting.resolution.about": "Taille de sortie du titre : fenêtre, tampons arrière et cibles associées.",
+        "setting.resolution.about": "Taille de sortie du titre : fenêtre, tampons arrière et cibles associées. Les tailles 16:10 montrent autant sur les côtés que le 16:9, et davantage en haut et en bas.",
         "setting.resolution.label": "Résolution",
         "setting.rt_directional_shadows.about": "Ombres solaires en ray tracing.",
         "setting.rt_directional_shadows.label": "Ombres solaires RT",

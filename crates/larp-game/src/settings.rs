@@ -427,7 +427,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
+        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it). The 16:10 sizes show as much to the sides as 16:9, and more above and below.",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
         // the title's own fixed list (these five sizes; one not in it
@@ -441,6 +441,10 @@ pub const SETTINGS: &[Setting] = &[
             c("5120x1440", size(5120, 1440)),
             c("3440x1440", size(3440, 1440)),
             c("3840x1200", size(3840, 1200)),
+            c("2880x1800", size(2880, 1800)),
+            c("2560x1600", size(2560, 1600)),
+            c("1920x1200", size(1920, 1200)),
+            c("1280x800", size(1280, 800)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),

@@ -774,7 +774,7 @@
         "setting.reflection_quality.label": "Reflexionsqualität",
         "setting.reflex.about": "Startet jeden Frame-Tick so spät wie möglich für geringere Eingabelatenz. Boost hält den höchsten Takt (NVIDIA).",
         "setting.reflex.label": "NVIDIA Reflex",
-        "setting.resolution.about": "Ausgabegröße des Titels: Fenster, Backbuffer und davon skalierte Ziele.",
+        "setting.resolution.about": "Ausgabegröße des Titels: Fenster, Backbuffer und davon skalierte Ziele. Die 16:10-Größen zeigen seitlich so viel wie 16:9 und oben und unten mehr.",
         "setting.resolution.label": "Auflösung",
         "setting.rt_directional_shadows.about": "Raytracing-Schatten der Sonne.",
         "setting.rt_directional_shadows.label": "RT-Sonnenschatten",

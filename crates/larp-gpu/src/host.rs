@@ -2402,6 +2402,17 @@ mod oversized_generation_tests {
     }
 
     #[test]
+    fn a_16_by_10_size_is_named_for_a_window_of_that_shape_alone() {
+        let offered: Vec<(u32, u32)> = OFFERED.iter().copied().chain([(2560, 1600), (1920, 1200), (1280, 800)]).collect();
+        // Framed windows on 16:9 screens: 1920x1200 fits the first and has
+        // more pixels than 1920x1080.
+        assert_eq!(fitting_size(&offered, (2560, 1377)), Some((1920, 1080)));
+        assert_eq!(fitting_size(&offered, (3840, 2097)), Some((3440, 1440)));
+        assert_eq!(fitting_size(&offered, (2560, 1600)), Some((2560, 1600)));
+        assert_eq!(fitting_size(&offered, (1920, 1200)), Some((1920, 1200)));
+    }
+
+    #[test]
     fn a_window_no_offered_size_fits_in_is_told_so() {
         let said = oversized_generation_warning((3840, 2160), (1000, 600), OFFERED).unwrap();
         assert!(said.contains("No output size the title offers fits in this window"), "{said}");
@@ -30706,12 +30717,15 @@ fn downscaled(output: (u32, u32), client: (u32, u32)) -> Option<(f64, f64, f64)>
 }
 
 /// The largest of the `offered` output sizes (by pixels) that a `client`-sized
-/// window shows whole, if one does.
+/// window shows whole, if one does. A size taller than 16:9 only for a window
+/// that is: any other would show it between bars.
 fn fitting_size(offered: &[(u32, u32)], client: (u32, u32)) -> Option<(u32, u32)> {
+    let taller = larp_core::taller_than_16_by_9;
     offered
         .iter()
         .copied()
         .filter(|&(w, h)| w > 0 && h > 0 && w <= client.0 && h <= client.1)
+        .filter(|&size| taller(client) || !taller(size))
         .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
 }
 

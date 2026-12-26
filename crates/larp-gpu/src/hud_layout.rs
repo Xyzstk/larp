@@ -35,21 +35,30 @@ pub fn ask_scale(value: f64) {
 
 /// `LARP_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
 /// once for the run. Every reader of the switch asks here, so all agree.
+/// Never at a native output the choices do not apply to ([`applies_to`]).
 pub fn virtual_hud() -> bool {
     static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VIRTUAL.get_or_init(|| {
+    let asked = *VIRTUAL.get_or_init(|| {
         let value = std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok();
         virtual_hud_said(value.as_deref())
-    })
+    });
+    asked && larp_core::NATIVE_OUTPUT.get().is_none_or(|&size| applies_to(size))
 }
 
 fn virtual_hud_said(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+/// Whether the placement and the scale apply at this native output: at the
+/// ultrawide sizes alone. A 16:10 picture shows the interface whole in its
+/// middle, where `planes` lays it.
+pub fn applies_to(native: (u32, u32)) -> bool {
+    !larp_core::taller_than_16_by_9(native)
+}
+
 pub(crate) fn active() -> bool {
     !virtual_hud()
-        && larp_core::NATIVE_OUTPUT.get().is_some()
+        && larp_core::NATIVE_OUTPUT.get().is_some_and(|&size| applies_to(size))
         && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }
 
@@ -135,7 +144,7 @@ fn viewport_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::{viewport_rect, virtual_hud_said, virtual_size};
+    use super::{applies_to, viewport_rect, virtual_hud_said, virtual_size};
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
     #[test]
@@ -147,6 +156,16 @@ mod tests {
             assert!(!virtual_hud_said(Some(off)), "{off:?} leaves it off");
         }
         assert!(!virtual_hud_said(None));
+    }
+
+    #[test]
+    fn the_layout_choices_are_for_the_ultrawide_sizes_alone() {
+        for size in [(3440, 1440), (3840, 1200), (5120, 1440)] {
+            assert!(applies_to(size), "{size:?}");
+        }
+        for size in [(2880, 1800), (2560, 1600), (1920, 1200), (1280, 800)] {
+            assert!(!applies_to(size), "{size:?}");
+        }
     }
 
     #[test]

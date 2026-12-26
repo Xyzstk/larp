@@ -775,7 +775,7 @@
         "setting.reflection_quality.label": "Qualità dei riflessi",
         "setting.reflex.about": "Il driver avvia il ciclo di aggiornamento del gioco di ogni fotogramma il più tardi possibile, compatibilmente con la scheda grafica, così da ridurre il ritardo nella risposta dei comandi del controller. La modalità Boost mantiene inoltre la scheda grafica alla frequenza di clock massima. Solo schede NVIDIA.",
         "setting.reflex.label": "NVIDIA Reflex",
-        "setting.resolution.about": "Dimensione di uscita a cui il gioco renderizza: la sua finestra, i suoi back buffer e i target dimensionati dall'uscita (la dimensione di rendering ne fa parte).",
+        "setting.resolution.about": "Dimensione di uscita a cui il gioco renderizza: la sua finestra, i suoi back buffer e i target dimensionati dall'uscita (la dimensione di rendering ne fa parte). Le dimensioni 16:10 mostrano ai lati quanto il 16:9, e di più sopra e sotto.",
         "setting.resolution.label": "Risoluzione",
         "setting.rt_directional_shadows.about": "Ombre del sole con ray tracing.",
         "setting.rt_directional_shadows.label": "Ombre del sole con ray tracing",

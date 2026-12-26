@@ -7,7 +7,14 @@
 //! does that is redirected and the copy's field of view widened: the
 //! projection, culling, the upscaler's and frame generation's camera all
 //! follow from the viewport, and the title's own frame is not written, so
-//! nothing compounds. Cutscenes and cinematic cameras are left alone.
+//! nothing compounds. Cutscenes and cinematic cameras are left alone by the
+//! rows.
+//!
+//! An output taller than 16:9 (the 16:10 sizes of `LARP_RESOLUTION`) widens
+//! every camera, chosen or not, cutscenes and scopes too: the title keeps the
+//! vertical field of view for any shape of output, so a taller picture would
+//! lose a part of its width. It shows the width of 16:9 instead, and more
+//! above and below ([`for_output`]).
 //!
 //! A value chosen is the horizontal field of view at 16:9 that the title's
 //! normal view ([`TITLE_VERTICAL`]) becomes; other views are widened by the
@@ -241,6 +248,19 @@ fn adjusted(fov: f32) -> f32 {
     widened(fov, factor)
 }
 
+/// The vertical `fov` for a native `output`: one taller than 16:9 gets what
+/// shows the width a 16:9 picture would, any other `fov` as it is.
+fn for_output(fov: f32, output: Option<(u32, u32)>) -> f32 {
+    let Some((width, height)) = output.filter(|&size| larp_core::taller_than_16_by_9(size)) else {
+        return fov;
+    };
+    if width == 0 || !(0.1..170.0).contains(&fov) {
+        return fov;
+    }
+    let taller = height as f32 * 16.0 / (width as f32 * 9.0);
+    (2.0 * ((fov.to_radians() / 2.0).tan() * taller).atan()).to_degrees()
+}
+
 /// Before the viewport is made: the camera frame's field of view widened.
 unsafe extern "C" fn making_viewport(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
@@ -248,16 +268,29 @@ unsafe extern "C" fn making_viewport(regs: *mut Regs) {
     if frame == 0 {
         return;
     }
-    if !active() {
-        // Nothing to widen. The view is still kept, so that a first choice
+    // SAFETY: the call's second argument, the title's local copy of the camera frame.
+    unsafe { widen_frame(frame, larp_core::NATIVE_OUTPUT.get().copied()) };
+}
+
+/// Widens the field of view of the camera frame at `frame` by the choices and
+/// for the native `output`.
+///
+/// # Safety
+/// `frame` is a camera frame this thread may write.
+unsafe fn widen_frame(frame: usize, output: Option<(u32, u32)>) {
+    let chosen = active();
+    if !chosen {
+        // Nothing chosen. The view is still kept, so that a first choice
         // made in a paused menu shows at once.
         let _ = std::panic::catch_unwind(current_view);
-        return;
+        if !output.is_some_and(larp_core::taller_than_16_by_9) {
+            return;
+        }
     }
     let at = (frame + FRAME_FOV) as *mut f32;
-    // SAFETY: the call's second argument, the title's local copy of the camera frame.
+    // SAFETY: the caller's promise.
     let fov = unsafe { at.read_unaligned() };
-    if let Ok(made) = std::panic::catch_unwind(|| adjusted(fov))
+    if let Ok(made) = std::panic::catch_unwind(|| for_output(if chosen { adjusted(fov) } else { fov }, output))
         && made != fov
     {
         // SAFETY: as above.
@@ -385,6 +418,56 @@ mod tests {
     fn the_titles_view_is_untouched_by_default_and_never_narrowed() {
         assert_eq!(widened(TITLE_VERTICAL, factor_of(0.0)), TITLE_VERTICAL);
         assert_eq!(widened(TITLE_VERTICAL, factor_of(60.0)), TITLE_VERTICAL);
+    }
+
+    /// The horizontal degrees a vertical field of view shows on `(width, height)`.
+    fn horizontal_on((width, height): (u32, u32), vertical: f32) -> f64 {
+        let half = (f64::from(vertical).to_radians() / 2.0).tan();
+        (2.0 * (half * f64::from(width) / f64::from(height)).atan()).to_degrees()
+    }
+
+    #[test]
+    fn a_16_by_10_picture_shows_the_width_of_16_by_9_and_more_above_and_below() {
+        // The title's normal view of 50 degrees shows 79.3 across at 16:9;
+        // 54.8 show as much at 16:10.
+        assert!((for_output(50.0, Some((2560, 1600))) - 54.78).abs() < 0.01);
+        // A scope, the normal view, a cutscene's wide one and the widest.
+        for fov in [2.0, 8.0, TITLE_VERTICAL, 75.0, WIDEST_VERTICAL] {
+            for size in [(2880, 1800), (2560, 1600), (1920, 1200), (1280, 800)] {
+                let made = for_output(fov, Some(size));
+                assert!(made > fov, "{fov} at {size:?}: {made}");
+                let (seen, wide) = (horizontal_on(size, made), horizontal_on((1920, 1080), fov));
+                assert!((seen - wide).abs() < 0.01, "{fov} at {size:?}: {seen}, 16:9 shows {wide}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_shapes_and_senseless_numbers_keep_the_titles_view() {
+        for size in [None, Some((2560, 1440)), Some((3840, 2160)), Some((3440, 1440)), Some((5120, 1440))] {
+            assert_eq!(for_output(TITLE_VERTICAL, size), TITLE_VERTICAL, "{size:?}");
+        }
+        for odd in [0.0, -1.0, f32::NAN, f32::INFINITY, 179.0] {
+            assert_eq!(for_output(odd, Some((2560, 1600))).to_bits(), odd.to_bits());
+        }
+        assert_eq!(for_output(TITLE_VERTICAL, Some((0, 1600))), TITLE_VERTICAL);
+    }
+
+    /// The hook itself, with nothing chosen: the frame's field of view, and
+    /// no other byte of it.
+    #[test]
+    fn a_camera_frame_is_widened_for_a_taller_output_with_nothing_chosen() {
+        const WORDS: usize = 0x80 / 4;
+        let frame = std::array::from_fn::<f32, WORDS, _>(|i| if i == FRAME_FOV / 4 { TITLE_VERTICAL } else { i as f32 });
+        for (output, wanted) in [(Some((1920, 1200)), 54.78), (Some((3440, 1440)), 50.0), (None, 50.0)] {
+            let mut made = frame;
+            // SAFETY: a frame of this test's own.
+            unsafe { widen_frame(made.as_mut_ptr() as usize, output) };
+            for (i, (made, was)) in made.iter().zip(frame).enumerate() {
+                let wanted = if i == FRAME_FOV / 4 { wanted } else { was };
+                assert!((made - wanted).abs() < 0.01, "{output:?}, word {i}: {made}");
+            }
+        }
     }
 
     #[test]

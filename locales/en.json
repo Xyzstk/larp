@@ -771,7 +771,7 @@
         "setting.reflection_quality.label": "Reflection quality",
         "setting.reflex.about": "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
         "setting.reflex.label": "NVIDIA Reflex",
-        "setting.resolution.about": "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
+        "setting.resolution.about": "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it). The 16:10 sizes show as much to the sides as 16:9, and more above and below.",
         "setting.resolution.label": "Resolution",
         "setting.rt_directional_shadows.about": "Ray-traced shadows of the sun.",
         "setting.rt_directional_shadows.label": "Ray-traced sun shadows",

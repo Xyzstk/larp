@@ -31,5 +31,11 @@ pub mod wine;
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
 
-/// Native ultrawide output selected and verified by the runner before GPU startup.
+/// Native output of another shape than 16:9 (ultrawide or 16:10), selected and
+/// verified by the runner before GPU startup.
 pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Whether a picture of this size is taller than 16:9 (16:10, 4:3).
+pub const fn taller_than_16_by_9((width, height): (u32, u32)) -> bool {
+    width as u64 * 9 < height as u64 * 16
+}

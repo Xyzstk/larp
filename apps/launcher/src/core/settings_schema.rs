@@ -160,6 +160,10 @@ const RESOLUTIONS: &[(&str, &str)] = &[
     ("5120x1440", "5120 x 1440 (ultrawide 32:9)"),
     ("3440x1440", "3440 x 1440 (ultrawide 21:9)"),
     ("3840x1200", "3840 x 1200 (ultrawide 32:10)"),
+    ("2880x1800", "2880 x 1800 (16:10)"),
+    ("2560x1600", "2560 x 1600 (16:10)"),
+    ("1920x1200", "1920 x 1200 (16:10)"),
+    ("1280x800", "1280 x 800 (16:10)"),
 ];
 /// LARP's short names for some of those sizes, as a line written by hand or by the
 /// first version of this launcher may have them.
@@ -878,7 +882,7 @@ mod tests {
     fn values_larp_would_reject_are_not_written() {
         let mut f = KeyValueFile::parse("", Dialect::Env);
         let res = Setting::by_key("LARP_RESOLUTION").unwrap();
-        for ok in ["3840x2160", "2560x1440", "3440x1440"] {
+        for ok in ["3840x2160", "2560x1440", "3440x1440", "2560x1600", "1280x800"] {
             assert!(res.accepts(ok), "{ok}");
         }
         for bad in [

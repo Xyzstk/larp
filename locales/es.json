@@ -772,7 +772,7 @@
         "setting.reflection_quality.label": "Calidad de reflejos",
         "setting.reflex.about": "El controlador empieza cada fotograma lo más tarde que la tarjeta lo admite, así lo que hace el mando se ve antes. Máximo también mantiene la tarjeta a su reloj más alto. Tarjetas NVIDIA.",
         "setting.reflex.label": "NVIDIA Reflex",
-        "setting.resolution.about": "Tamaño de salida del juego: su ventana, sus búferes y los objetivos que dependen de la salida (el tamaño de render es una parte).",
+        "setting.resolution.about": "Tamaño de salida del juego: su ventana, sus búferes y los objetivos que dependen de la salida (el tamaño de render es una parte). Los tamaños 16:10 muestran a los lados lo mismo que 16:9, y más por arriba y por abajo.",
         "setting.resolution.label": "Resolución",
         "setting.rt_directional_shadows.about": "Sombras del sol con trazado de rayos.",
         "setting.rt_directional_shadows.label": "Sombras del sol con trazado",

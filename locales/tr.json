@@ -771,7 +771,7 @@
         "setting.reflection_quality.label": "Yansıma kalitesi",
         "setting.reflex.about": "Sürücü her karenin oyun adımını kartın kareyi alabileceği en geç anda başlatır; böylece girişler ekranda daha çabuk görünür. Takviye modu ayrıca kartı en yüksek saat hızında tutar. NVIDIA kartlar.",
         "setting.reflex.label": "NVIDIA Reflex",
-        "setting.resolution.about": "Oyunun işlediği çıktı boyutu: pencere, arka tamponlar ve çıktıya göre boyutlandırılan hedefler (işleme boyutu bunun bir parçasıdır).",
+        "setting.resolution.about": "Oyunun işlediği çıktı boyutu: pencere, arka tamponlar ve çıktıya göre boyutlandırılan hedefler (işleme boyutu bunun bir parçasıdır). 16:10 boyutları yanlarda 16:9 kadar, üstte ve altta ise daha fazlasını gösterir.",
         "setting.resolution.label": "Çözünürlük",
         "setting.rt_directional_shadows.about": "Işın izlemeli güneş gölgeleri.",
         "setting.rt_directional_shadows.label": "RT güneş gölgeleri",

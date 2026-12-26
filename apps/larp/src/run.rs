@@ -285,8 +285,8 @@ pub fn run(
     // too: that is the way back when it stops at start.
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if uses_native_ultrawide(res) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+        if uses_native_mode(res) {
+            let legacy = if larp_hle::modules::d3d12x::hud_layout_applies_to(res) && larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
@@ -524,13 +524,18 @@ fn the_interface_plane_at_4k_needs_series_x_and_the_pool() {
     assert!(!interface_plane_at_4k(false, (2560, 1440), true));
 }
 
-fn uses_native_ultrawide(size: (u32, u32)) -> bool {
-    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
+/// The sizes of another shape than 16:9, ultrawide and 16:10: the title's own
+/// list has none of them, so it is given one.
+fn uses_native_mode(size: (u32, u32)) -> bool {
+    matches!(
+        size,
+        (3440, 1440) | (3840, 1200) | (5120, 1440) | (2880, 1800) | (2560, 1600) | (1920, 1200) | (1280, 800)
+    )
 }
 
 #[cfg(test)]
 #[test]
-fn native_ultrawide_modes_are_explicit_startup_choices() {
+fn native_modes_are_explicit_startup_choices() {
     use larp_game::settings::{SETTINGS, When, size_of};
 
     let setting = SETTINGS.iter().find(|s| s.env == Some("LARP_RESOLUTION")).unwrap();
@@ -539,13 +544,22 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
         ("3840x1200", (3840, 1200)),
         ("3440x1440", (3440, 1440)),
         ("5120x1440", (5120, 1440)),
+        ("2880x1800", (2880, 1800)),
+        ("2560x1600", (2560, 1600)),
+        ("1920x1200", (1920, 1200)),
+        ("1280x800", (1280, 800)),
     ] {
         let choice = setting.choices.iter().find(|c| c.text == label);
         assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
-        assert!(uses_native_ultrawide(size), "{label}");
+        assert!(uses_native_mode(size), "{label}");
     }
-    assert!(!uses_native_ultrawide((3840, 2160)));
-    assert!(!uses_native_ultrawide((2560, 800)));
+    // Every size offered takes one of the two ways: 16:9 the title's own
+    // list, each other shape a mode of its own.
+    for choice in setting.choices {
+        let (width, height) = size_of(choice.value);
+        assert_eq!(uses_native_mode((width, height)), width * 9 != height * 16, "{}", choice.text);
+    }
+    assert!(!uses_native_mode((2560, 800)));
     assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
 }
 

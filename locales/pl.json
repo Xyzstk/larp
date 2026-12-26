@@ -770,7 +770,7 @@
         "setting.reflection_quality.label": "Jakość odbić",
         "setting.reflex.about": "Sterownik rozpoczyna obliczenia gry dla każdej klatki tak późno, jak karta zdąży ją przyjąć, więc efekt sterowania widać szybciej. Boost dodatkowo utrzymuje kartę na najwyższym taktowaniu. Karty NVIDIA.",
         "setting.reflex.label": "NVIDIA Reflex",
-        "setting.resolution.about": "Rozmiar wyjściowy, w jakim renderuje gra: jej okno, bufory tylne i cele renderowania dopasowane do wyjścia (rozmiar renderowania jest jego częścią).",
+        "setting.resolution.about": "Rozmiar wyjściowy, w jakim renderuje gra: jej okno, bufory tylne i cele renderowania dopasowane do wyjścia (rozmiar renderowania jest jego częścią). Rozmiary 16:10 pokazują po bokach tyle samo co 16:9, a więcej u góry i u dołu.",
         "setting.resolution.label": "Rozdzielczość",
         "setting.rt_directional_shadows.about": "Cienie słońca z ray tracingiem.",
         "setting.rt_directional_shadows.label": "Cienie słońca RT",

@@ -770,7 +770,7 @@
         "setting.reflection_quality.label": "Qualidade de reflexos",
         "setting.reflex.about": "O driver começa a lógica de cada quadro o mais tarde possível para a placa ainda recebê-lo a tempo, então o que você faz no controle aparece antes. O Boost também mantém a placa no clock máximo. Placas NVIDIA.",
         "setting.reflex.label": "NVIDIA Reflex",
-        "setting.resolution.about": "Tamanho de saída em que o jogo renderiza: a janela, os back buffers e os alvos dimensionados a partir da saída (o tamanho de renderização é uma fração dele).",
+        "setting.resolution.about": "Tamanho de saída em que o jogo renderiza: a janela, os back buffers e os alvos dimensionados a partir da saída (o tamanho de renderização é uma fração dele). Os tamanhos 16:10 mostram nas laterais o mesmo que 16:9, e mais acima e abaixo.",
         "setting.resolution.label": "Resolução",
         "setting.rt_directional_shadows.about": "Sombras do sol por ray tracing.",
         "setting.rt_directional_shadows.label": "Sombras do sol por ray tracing",
