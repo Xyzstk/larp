@@ -2925,6 +2925,40 @@ fn refuse_build(jobs: &mut Vec<Job>, dest: u64, clear: impl FnOnce(u64)) {
     }
 }
 
+/// The structures the updates of one build call stand on, by the place of the
+/// build in the call, read from [`MAP`] under one lock for the whole call. Only
+/// what the call's space is reserved by: [`record_jobs`] looks each up again
+/// where it records the build.
+#[derive(Default)]
+struct UpdateSources(smallvec::SmallVec<[Option<(u64, BuildSource)>; 8]>);
+
+impl UpdateSources {
+    /// `builds`: each build's destination and whether it is an update. `lock`
+    /// is not called for a call with no update.
+    fn read<M>(
+        builds: impl Iterator<Item = (u64, bool)> + Clone,
+        lock: impl FnOnce() -> M,
+        find: impl Fn(&M, u64) -> Option<BuildSource>,
+    ) -> Self {
+        if !builds.clone().any(|(_, update)| update) {
+            return Self::default();
+        }
+        let map = lock();
+        Self(builds.map(|(dest, update)| update.then(|| find(&map, dest)).flatten().map(|s| (dest, s))).collect())
+    }
+
+    fn of(&self, build: usize) -> Option<BuildSource> {
+        self.0.get(build).copied().flatten().map(|(_, s)| s)
+    }
+
+    /// `clear` takes the structure at `dest` out of the map: the call's later
+    /// updates of it have none to stand on either.
+    fn clear(&mut self, dest: u64, clear: impl FnOnce(u64)) {
+        clear(dest);
+        self.0.iter_mut().filter(|s| s.is_some_and(|(at, _)| at == dest)).for_each(|s| *s = None);
+    }
+}
+
 fn recording_job(job: &Job, clear: impl FnOnce(u64)) -> bool {
     if job.refused {
         clear(job.dest);
@@ -3026,8 +3060,13 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let (scratches, entries) = read_build_batch_with(descs as u64, count, &mut read_title_bytes);
+    let mut sources = UpdateSources::read(
+        entries.iter().map(|(_, dest, hdr, _)| (*dest, hdr.is_ok_and(|h| h.flags & 0x20 != 0))),
+        map_read,
+        |m, dest| m.as_ref().and_then(|m| m.get(&dest)).map(BuildSource::from),
+    );
     let mut jobs: Vec<Job> = Vec::new();
-    for (i, dest, hdr, posts) in entries {
+    for (k, (i, dest, hdr, posts)) in entries.into_iter().enumerate() {
         if let Some(mut job) = job_with_header(dest, hdr) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -3036,9 +3075,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
-            let plan = job.reservation(&jobs, || {
-                map_read().as_ref().and_then(|m| m.get(&dest)).map(BuildSource::from)
-            });
+            let plan = job.reservation(&jobs, || sources.of(k));
             let need = plan.bytes;
             let what = match (plan.updating(), job.flags & 0x20 != 0) {
                 (true, _) => "an update",
@@ -3046,11 +3083,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 _ => "a build",
             };
             let Some((block, span)) = placed(dest, need, what) else {
-                refuse_build(&mut jobs, dest, clear_destination);
+                refuse_build(&mut jobs, dest, |dest| sources.clear(dest, clear_destination));
                 continue;
             };
             let Some((scratch, scratch_resource)) = title_scratch(scratches[i], &scratches) else {
-                refuse_build(&mut jobs, dest, clear_destination);
+                refuse_build(&mut jobs, dest, |dest| sources.clear(dest, clear_destination));
                 continue;
             };
             job.block = Some(block);
@@ -3061,7 +3098,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             job.scratch_resource = scratch_resource;
             jobs.push(job);
         } else {
-            refuse_build(&mut jobs, dest, clear_destination);
+            refuse_build(&mut jobs, dest, |dest| sources.clear(dest, clear_destination));
         }
     }
     record(list, jobs, false);
@@ -10270,6 +10307,49 @@ mod live_parts_tests {
         let run = |sparse| update_batch(4096, sparse, &[1, 2]);
         let expected = (vec![(0, 0x10000, Some(0))], None);
         assert_eq!([run(false), run(true)], [expected.clone(), expected]);
+    }
+
+    /// One lock for all updates of a call, none for a call without any, and a
+    /// build refused before an update of the same structure leaves it none.
+    #[test]
+    fn the_updates_of_a_call_are_looked_up_under_one_lock() {
+        use super::{BuildSource, UpdateSources, refuse_build};
+        use std::{cell::{Cell, RefCell}, collections::BTreeMap};
+
+        let update = |dest| {
+            let mut job = compacted_job();
+            (job.dest, job.flags) = (dest, 0x23);
+            job
+        };
+        let at = |dest| BuildSource { layout: (false, true, 3, 17), bytes: 4096, gpu: dest };
+        let map = RefCell::new(BTreeMap::from([0x10000, 0x20000, 0x30000].map(|dest| (dest, at(dest)))));
+        let locks = Cell::new(0);
+        let read = |builds: &[(u64, bool)]| {
+            let lock = || {
+                locks.set(locks.get() + 1);
+                map.borrow()
+            };
+            UpdateSources::read(builds.iter().copied(), lock, |m, dest| m.get(&dest).copied())
+        };
+
+        assert!(read(&[(0x10000, false), (0x20000, false)]).of(0).is_none(), "a full build stands on nothing");
+        assert_eq!(locks.get(), 0);
+
+        // An update, a full build, an update of nothing, and two of one structure.
+        let builds = [(0x10000, true), (0x20000, false), (0x40000, true), (0x30000, true), (0x30000, true)];
+        let mut sources = read(&builds);
+        assert_eq!(locks.get(), 1);
+        let bytes = |sources: &UpdateSources, k: usize| update(builds[k].0).reservation(&[], || sources.of(k)).bytes;
+        assert_eq!([0, 2, 3, 4].map(|k| bytes(&sources, k)), [4096, 8192, 4096, 4096]);
+        assert!(sources.of(1).is_none());
+
+        // The first of the two is refused, with nothing before it in the call.
+        let mut jobs = Vec::new();
+        refuse_build(&mut jobs, 0x30000, |dest| sources.clear(dest, |dest| {
+            map.borrow_mut().remove(&dest);
+        }));
+        assert!(jobs.is_empty() && !map.borrow().contains_key(&0x30000));
+        assert_eq!([0, 4].map(|k| bytes(&sources, k)), [4096, 8192]);
     }
 
     #[test]
