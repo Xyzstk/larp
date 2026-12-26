@@ -15,7 +15,9 @@
 //!   filled;
 //! - per view heap a run of slots with a raw unordered access view of each
 //!   numbered copy (slot 0 of the run: a null view, for pages without a
-//!   copy);
+//!   copy); a new copy's view is written into every heap that has a run
+//!   before the directory shows its number, for all lists read the one
+//!   directory, also those recorded with another heap;
 //! - the **faults**: the page numbers shaders found empty, read back here
 //!   once a frame, so the copies exist from the next frame on. A pointer a
 //!   shader takes out of memory cannot be known before it runs; the
@@ -250,9 +252,24 @@ impl Numbered {
 }
 
 struct HeapRun {
+    /// The heap the run is in; it stands while the run is in
+    /// [`Memory::heaps`] ([`forget_heap`]).
+    heap: *const HostHeap,
     base: u32,
     slots: DirectorySlots,
     handed: u64,
+}
+
+impl HeapRun {
+    /// Writes the view of copy `n` (an index), `len` bytes of `buffer` from
+    /// `at`, into the run now.
+    fn show(&mut self, n: usize, buffer: &ID3D12Resource, at: u64, len: u64) {
+        // SAFETY: `Heap::drop` takes the run out, under the table's lock the
+        // caller holds, before the heap goes.
+        let heap = unsafe { &*self.heap };
+        heap.raw_uav_at(self.base + 1 + n as u32, buffer, at, len);
+        self.slots.shown(n);
+    }
 }
 
 const SLOT_BITS: usize = u64::BITS as usize;
@@ -277,6 +294,13 @@ impl DirectorySlots {
 
     fn changed(&mut self, n: usize) {
         self.pending[n / SLOT_BITS] |= 1 << (n % SLOT_BITS);
+    }
+
+    /// The heap's slot `n` shows its latest occupant.
+    fn shown(&mut self, n: usize) {
+        let mask = 1 << (n % SLOT_BITS);
+        self.pending[n / SLOT_BITS] &= !mask;
+        self.bound[n / SLOT_BITS] |= mask;
     }
 
     // A heap can miss several hand-outs. Publish only the final occupant,
@@ -589,10 +613,14 @@ impl Memory {
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let (first, len) = {
-                    let (first, len) = shadow.span();
-                    section.map_or((first, len), |(at, n)| (first + at, n))
-                };
+                let (at, len) = section.unwrap_or((0, shadow.span().1));
+                let first = shadow.span().0 + at;
+                // Its view first, in every heap: a list recorded with
+                // another heap than this one's reads the same directory, and
+                // the slot there is whatever used it last.
+                for run in self.heaps.values_mut() {
+                    run.show(n, &shadow.buffer, at, len);
+                }
                 let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
                 let pages = whole_copy_fills(first, len, |page, off| {
                     if self.copy_number(page) != 0 {
@@ -608,9 +636,6 @@ impl Memory {
                     pages,
                     section,
                 });
-                for run in self.heaps.values_mut() {
-                    run.slots.changed(n);
-                }
                 n
             }
         };
@@ -822,8 +847,9 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Drops the per-heap run record when a title descriptor heap's `HostHeap`
-/// is destroyed (`crate::descriptor::Heap::drop`). Rare enough that the
+/// Drops the per-heap run record before a title descriptor heap's `HostHeap`
+/// is destroyed (`crate::descriptor::Heap::drop`): until then new copies'
+/// views are written into the heap ([`HeapRun::show`]). Rare enough that the
 /// lock is fine even when `MEMORY` was never made.
 pub(crate) fn forget_heap(host: &HostHeap) {
     let gone = memory()
@@ -981,7 +1007,7 @@ pub(crate) fn ready(
         let base = heap.dynamic(COPIES + 1)?;
         heap.null_raw_uav_at(base);
         let slots = DirectorySlots::new(&m.copies);
-        m.heaps.insert(key, HeapRun { base, slots, handed: 0 });
+        m.heaps.insert(key, HeapRun { heap: std::ptr::from_ref(heap), base, slots, handed: 0 });
     }
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;
@@ -1195,6 +1221,52 @@ mod tests {
                 heap.sync(&copies, |_, _| panic!("unchanged slot"));
             }
         }
+    }
+
+    #[test]
+    fn a_slot_written_at_once_is_not_written_again_and_is_cleared_when_let_go() {
+        let mut copies = vec![None; COPIES as usize];
+        let mut slots = DirectorySlots::new(&copies);
+        copies[70] = Some(1);
+        slots.changed(70);
+        slots.shown(70);
+        slots.sync(&copies, |_, _| panic!("already shown"));
+        copies[70] = None;
+        slots.changed(70);
+        let mut writes = Vec::new();
+        slots.sync(&copies, |n, c| writes.push((n, c.copied())));
+        assert_eq!(writes, [(70, None)]);
+    }
+
+    /// cargo test -p larp-gpu --lib a_new_copy_is_in_every_view_heap -- --ignored --exact --nocapture
+    #[test]
+    #[ignore = "requires a D3D12 device and its own process"]
+    fn a_new_copy_is_in_every_view_heap_once_a_page_shows_it() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 2 * PAGE as usize;
+        let host = host().expect("a D3D12 host");
+        // Where the title's memory lies: the directory has no page for higher addresses.
+        // SAFETY: fresh memory at a free place, kept for the run.
+        let start = (0x10_0000_0000..0x1f_0000_0000usize)
+            .step_by(0x1000_0000)
+            .map(|at| unsafe { VirtualAlloc(at as *const _, LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64)
+            .find(|&at| at != 0)
+            .expect("free memory below 128 GiB");
+        crate::shadow::register(1, start, LEN as u64);
+        let heaps = [(); 2].map(|()| HostHeap::new(false, 1).expect("a view heap"));
+        let lists = [(); 2].map(|()| host.new_list().expect("a list"));
+        // Both lists' shaders read title memory; then the second names a buffer no page shows yet.
+        let base = [0, 1].map(|i| ready(&lists[i], &heaps[i], &[], &[], false).expect("ready").base);
+        ready(&lists[1], &heaps[1], &[start], &[], false).expect("ready");
+        let number = memory().as_ref().unwrap().copy_number(start / PAGE);
+        assert_ne!(number, 0, "the page has no copy");
+        let copy = crate::shadow::find(start, LEN as u64).expect("the buffer's copy");
+        for i in [1, 0] {
+            let shown = heaps[i].kept_by(base[i] + u32::from(number));
+            assert_eq!(shown.as_ref(), Some(&copy.buffer), "heap {i} reads page {:#x} as copy {number}", start / PAGE);
+        }
+        lists.iter().for_each(HostList::close);
+        heaps.iter().for_each(forget_heap);
     }
 
     /// cargo test --release -p larp-gpu --lib directory_slots_throughput -- --ignored --nocapture
