@@ -230,8 +230,8 @@ impl OnList {
 
 #[derive(Default)]
 struct Queries {
-    /// Host query heaps and their mapped read-back buffers, kept over
-    /// resets.
+    /// Host query heaps and their mapped read-back buffers, taken from
+    /// [`SPARES`] as the list's slots need them and given back at its reset.
     chunks: Vec<Chunk>,
     /// Slots taken since the reset, from the first chunk's first on.
     used: u32,
@@ -252,6 +252,62 @@ struct Chunk {
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping
 // read once the list has run.
 unsafe impl Send for Chunk {}
+
+/// The host query heaps no list uses now. Kept by each list instead, every
+/// list that had ever counted a query held its own to the end of the run: an
+/// RX 7700 XT had 672 of them in 171 MB of its memory (found and shared out by
+/// missionaryj of larp-amd). As many are made as lists use at one time; that
+/// number is the bound, so none is freed and made again from frame to frame.
+struct Spares<T> {
+    free: Vec<T>,
+    made: u32,
+    /// The frame in which the first one was made.
+    since: Option<u64>,
+    said: bool,
+}
+
+impl<T> Spares<T> {
+    /// Frames after the first one was made until the log says how many there
+    /// are: past the menu and the first loading.
+    const SAY_AFTER: u64 = 3600;
+
+    const fn new() -> Self {
+        Spares { free: Vec::new(), made: 0, since: None, said: false }
+    }
+
+    /// How many were made and how many of them no list uses, once, when
+    /// `frame` is [`Self::SAY_AFTER`] past the first.
+    fn to_say(&mut self, frame: u64) -> Option<(u32, usize)> {
+        let due = self.since.is_some_and(|since| frame >= since.saturating_add(Self::SAY_AFTER));
+        (due && !std::mem::replace(&mut self.said, true)).then_some((self.made, self.free.len()))
+    }
+}
+
+static SPARES: std::sync::Mutex<Spares<Chunk>> = std::sync::Mutex::new(Spares::new());
+
+/// One no list uses, else a new one by `make`, made without the lock.
+fn take_spare<T>(spares: &std::sync::Mutex<Spares<T>>, frame: u64, make: impl FnOnce() -> Option<T>) -> Option<T> {
+    let (spare, say) = {
+        let mut spares = spares.lock().unwrap_or_else(|e| e.into_inner());
+        (spares.free.pop(), spares.to_say(frame))
+    };
+    if let Some((made, free)) = say {
+        tracing::info!(
+            made,
+            free,
+            slots = CHUNK,
+            "occlusion queries: host query heaps made for all command lists together (said once)"
+        );
+    }
+    if spare.is_some() {
+        return spare;
+    }
+    let new = make()?;
+    let mut spares = spares.lock().unwrap_or_else(|e| e.into_inner());
+    spares.made += 1;
+    spares.since.get_or_insert(frame);
+    Some(new)
+}
 
 /// A title query open on a host list.
 pub(crate) struct Open {
@@ -321,7 +377,7 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            match take_spare(&SPARES, crate::frame::current(), chunk) {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -636,13 +692,28 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
 }
 
-/// `list` is reset: its slots are free, the answers it held let go.
+/// `list` is reset: its query heaps go to the next list that needs one, the
+/// answers it held are let go.
+///
+/// A host list is cleared only once its last submission has finished and its
+/// steps are done (`HostList::clear`; a flight's lists are given to the lander
+/// behind its writes), or if it was never sent. So the card uses none of the
+/// heaps any more, and each count in their buffers has been added to its
+/// answer: the next list may write them at once.
 pub(crate) fn reset(list: &crate::host::HostList) {
+    reset_into(list, &SPARES);
+}
+
+fn reset_into(list: &crate::host::HostList, spares: &std::sync::Mutex<Spares<Chunk>>) {
     let mut q = list.queries().state();
     q.used = 0;
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    if !q.chunks.is_empty() {
+        // Order: the list's queries, then the spares (a leaf lock).
+        spares.lock().unwrap_or_else(|e| e.into_inner()).free.append(&mut q.chunks);
+    }
     list.queries().touched.store(false, Ordering::Relaxed);
     list.queries().open.store(false, Ordering::Relaxed);
 }
@@ -772,6 +843,66 @@ pub(crate) fn report(frames: f64) {
         per(C_DRAWS_DROPPED),
         if shown.is_empty() { "none".to_owned() } else { shown.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::{Chunk, Spares, reset_into, take_spare};
+    use std::sync::Mutex;
+
+    /// A chunk of no device: its objects are only ever released. `data` tells
+    /// one from another.
+    fn chunk(data: &'static u64) -> Chunk {
+        use windows::Win32::Graphics::Direct3D12::{ID3D12QueryHeap, ID3D12Resource};
+        use windows::core::Interface;
+        let object = || crate::host::pix_test_support::mock_host_list().0.list.clone().into_raw();
+        // SAFETY: a counted reference each to a COM object, of which only the
+        // release every COM interface has is called.
+        let (heap, back) = unsafe { (ID3D12QueryHeap::from_raw(object()), ID3D12Resource::from_raw(object())) };
+        Chunk { heap, back, data }
+    }
+
+    #[test]
+    fn a_reset_lists_query_heaps_serve_the_next_list() {
+        static DATA: [u64; 2] = [0; 2];
+        let spares = Mutex::new(Spares::new());
+        let (first, _) = crate::host::pix_test_support::mock_host_list();
+        {
+            let mut q = first.queries().state();
+            q.chunks.extend(DATA.iter().map(chunk));
+            q.used = super::CHUNK + 1;
+        }
+        reset_into(&first, &spares);
+        assert!(first.queries().state().chunks.is_empty(), "a reset list holds no query heap");
+        assert_eq!(first.queries().state().used, 0);
+
+        // Another list takes those, in any order, and none is made for it.
+        let mut taken: Vec<_> = (0..2)
+            .map(|_| take_spare(&spares, 0, || panic!("a query heap made beside a free one")).expect("a spare").data)
+            .collect();
+        taken.sort_unstable();
+        assert_eq!(taken, [&raw const DATA[0], &raw const DATA[1]]);
+        // With none free, one is made.
+        let made = take_spare(&spares, 0, || Some(chunk(&DATA[1]))).expect("a new one");
+        assert_eq!(made.data, &raw const DATA[1]);
+        assert_eq!(spares.lock().unwrap().made, 1);
+    }
+
+    #[test]
+    fn how_many_were_made_is_said_once_and_not_at_the_start() {
+        let late = 7 + Spares::<u32>::SAY_AFTER;
+        let mut none = Spares::<u32>::new();
+        assert_eq!(none.to_say(u64::MAX), None, "none made: nothing to say");
+        let spares = Mutex::new(Spares::new());
+        assert_eq!(take_spare(&spares, 7, || Some(1u32)), Some(1));
+        assert_eq!(take_spare(&spares, 8, || Some(2)), Some(2));
+        assert_eq!(take_spare(&spares, 9, || None), None, "one that could not be made is not counted");
+        let mut spares = spares.lock().unwrap();
+        spares.free.push(1);
+        assert_eq!(spares.to_say(late - 1), None);
+        assert_eq!(spares.to_say(late), Some((2, 1)));
+        assert_eq!(spares.to_say(late + 1), None);
+    }
 }
 
 #[cfg(test)]
