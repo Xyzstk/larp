@@ -55,6 +55,10 @@ pub struct Mips {
     /// resource)` and of `tex_xg_layout_create_q(description block)`.
     pub ramp_address: CallSite,
     pub ramp_layout: CallSite,
+    /// `tex_mip_job_add_entry_q(job, texinfo, target, prio)`, and in it the
+    /// range of the entry a texture's levels start at.
+    pub add_entry: usize,
+    pub first_range: FirstRange,
     pub calls: Calls,
     pub globals: Globals,
 }
@@ -64,6 +68,15 @@ pub struct Mips {
 pub struct CallSite {
     pub rva: usize,
     pub bytes: [u8; 5],
+}
+
+/// Where `tex_mip_job_add_entry_q` takes the end of the entry before from an
+/// entry's end: r14d the entry's index, r15 the class, whose entries' ends
+/// are u16s from +0x18, r9w the end.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstRange {
+    pub rva: usize,
+    pub code: [u8; 17],
 }
 
 /// A CPU sampler view's fill: the view (its address: +8 the texels'
@@ -373,6 +386,16 @@ const MIPS: &[Mips] = &[Mips {
     rows_from_memory: Function { rva: 0x404_D770, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
     ramp_address: CallSite { rva: 0x77_A75D, bytes: [0xE8, 0xDE, 0x81, 0x85, 0x04] },
     ramp_layout: CallSite { rva: 0x77_A876, bytes: [0xE8, 0x45, 0xF3, 0x1F, 0x00] },
+    add_entry: 0xF_CFB0,
+    first_range: FirstRange {
+        rva: 0xF_D188,
+        code: [
+            0x80, 0x7C, 0x24, 0x2E, 0x00, // cmp byte [rsp+2Eh], 0
+            0x74, 0x0A, // je past the two
+            0x45, 0x8D, 0x46, 0xFF, // lea r8d, [r14-1]
+            0x66, 0x47, 0x2B, 0x4C, 0x47, 0x18, // sub r9w, [r15+r8*2+18h]
+        ],
+    },
     calls: Calls {
         pool_release: 0x221_C130,
         round_size: 0x4FD_2840,
