@@ -4169,7 +4169,7 @@ mod tests {
         impl input::Source for IdleSource {
             fn pad(&mut self, _: usize) -> Option<PadState> { None }
             fn keys(&mut self) -> Vec<KeyState> { Vec::new() }
-            fn rumbler(&self) -> input::Rumbler { Box::new(|_, _, _| {}) }
+            fn rumbler(&self) -> input::Rumbler { Box::new(|_, _| {}) }
         }
 
         let mut scratch = FrameScratch::default();

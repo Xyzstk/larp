@@ -458,7 +458,7 @@ mod tests {
             Vec::new()
         }
         fn rumbler(&self) -> super::super::Rumbler {
-            Box::new(|_, _, _| {})
+            Box::new(|_, _| {})
         }
     }
 
