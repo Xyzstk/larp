@@ -397,6 +397,33 @@ pub(crate) struct Frame<'a> {
     pub distortion: Option<&'a ID3D12Resource>,
 }
 
+/// The runtime `library`, unless the host device was removed. AMD's frame
+/// generation goes on on a removed device: it makes objects there, gets none
+/// and calls them, an access violation in
+/// `amd_fidelityfx_framegeneration_dx12.dll` that ends the run before the
+/// removal is reported (vodka-rdna and larp-amd).
+fn runtime(library: ffx::Library) -> Result<&'static ffx::Api, String> {
+    if device_removed() {
+        return Err(REMOVED.to_owned());
+    }
+    ffx::api(library).ok_or_else(|| "no FidelityFX runtime".to_owned())
+}
+
+const REMOVED: &str = "the host device was removed";
+
+fn device_removed() -> bool {
+    #[cfg(test)]
+    if REMOVED_FOR_TEST.get() {
+        return true;
+    }
+    crate::host::device_removed()
+}
+
+#[cfg(test)]
+thread_local! {
+    static REMOVED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Context {
     /// The runtime that made it.
     pub(crate) fn library(&self) -> ffx::Library {
@@ -424,7 +451,7 @@ impl Context {
         flags: u32,
         fixes: crate::fgcar::swap::Wanted,
     ) -> Result<Context, String> {
-        let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
+        let api = runtime(library)?;
         let mut backend = ffx::backend().ok_or("no host device")?;
         let mut version =
             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
@@ -486,7 +513,8 @@ impl Context {
     }
 
     fn prepare(&self, list: &ID3D12GraphicsCommandList, f: &Frame, proxy: bool) -> Result<u64, String> {
-        let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        // (Before the frame's number is taken.)
+        let api = runtime(self.library)?;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
@@ -566,7 +594,7 @@ impl Context {
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let output = f.output.ok_or("no output texture for manual frame generation")?;
         let frame = self.prepare(list, f, false)?;
-        let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        let api = runtime(self.library)?;
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
         let mut outputs = [Resource::NONE; 4];
@@ -607,6 +635,10 @@ pub(crate) fn proxy_stats() -> (u64, u64) {
 /// before the generator context `user` is destroyed.
 unsafe extern "C" fn proxy_generate(desc: *mut Header, user: *mut c_void) -> u32 {
     let mut handle = user;
+    if device_removed() {
+        // Not a failed generation: nothing of the runtime's is asked for.
+        return ffx::ERROR;
+    }
     let Some(api) = ffx::api(ffx::Library::Amd) else {
         PROXY_FAILED.fetch_add(1, Relaxed);
         return ffx::ERROR;
@@ -730,7 +762,7 @@ impl Proxy {
         {
             return None;
         }
-        let api = ffx::api(ffx::Library::Amd)?;
+        let api = runtime(ffx::Library::Amd).ok()?;
         let offered = ffx::versions(ffx::Library::Amd, CREATE_SWAP_CHAIN);
         let (mut version, mut override_version, picked_name) = match swap_chain_version_descs(&offered) {
             Some(found) => found,
@@ -939,6 +971,65 @@ mod tests {
         }
         proxy.disable(std::ptr::null_mut());
         assert!(!proxy.armed && !proxy.ui_registered);
+    }
+
+    /// Every way into the runtime's frame generation stops at the removal,
+    /// before the runtime is even looked for (tests have none).
+    #[test]
+    fn a_removed_device_is_not_given_to_the_runtime() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_NONE};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+        let depth = texture(DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let colour = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+        let make = || Context::make(ffx::Library::Amd, [64; 2], DXGI_FORMAT_R8G8B8A8_UNORM, [64; 2], 0).err();
+        let failed = || proxy_stats().1;
+
+        // The control: with the device there, the answer is another one.
+        assert!(runtime(ffx::Library::Amd).err().is_none_or(|why| why != REMOVED));
+        REMOVED_FOR_TEST.set(true);
+        assert_eq!(make().as_deref(), Some(REMOVED));
+        let before = failed();
+        // SAFETY: the callback gives neither pointer on.
+        assert_eq!(unsafe { proxy_generate(std::ptr::null_mut(), std::ptr::null_mut()) }, ffx::ERROR);
+        assert_eq!(failed(), before, "the runtime was gone to");
+        if let (Some(depth), Some(colour)) = (depth, colour) {
+            let context = std::mem::ManuallyDrop::new(Context {
+                library: ffx::Library::Amd,
+                handle: std::ptr::null_mut(),
+                next: AtomicU64::new(5),
+                provider: String::new(),
+                memory: 0,
+                patched: Default::default(),
+            });
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            let frame = Frame {
+                swap_chain: std::ptr::null_mut(),
+                depth: &depth,
+                vectors: &colour,
+                picture: &colour,
+                output: Some(&colour),
+                size: [64; 2],
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                render: [64; 2],
+                jitter: [0.0; 2],
+                vectors_scale: [1.0; 2],
+                planes: [0.1, 1000.0],
+                fov: 1.0,
+                frame_ms: 16.0,
+                reset: false,
+                position: [0.0; 3],
+                up: [0.0, 0.0, 1.0],
+                right: [1.0, 0.0, 0.0],
+                forward: [0.0, 1.0, 0.0],
+                hudless: None,
+                distortion: None,
+            };
+            assert_eq!(context.generate(&list.list, &frame).err().as_deref(), Some(REMOVED));
+            assert_eq!(context.next.load(Relaxed), 5, "no frame number is taken");
+        } else {
+            eprintln!("skipped the generation: no D3D12 device, not even the software one");
+        }
+        REMOVED_FOR_TEST.set(false);
     }
 
     #[test]
