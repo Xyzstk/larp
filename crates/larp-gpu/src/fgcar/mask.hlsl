@@ -6,8 +6,13 @@
 // over vehicle pixels until the depth jumps. Around the car's box the field
 // also marks a fading zone where its shadow can fall.
 //
-// PASS 0 NEAREST, 1 MARK, 2 ROWS, 3 COLUMNS, 4 FIELD, 5 BOX, 6 UNDER, run as
-// NEAREST, MARK, ROWS/COLUMNS, BOX, UNDER, FIELD.
+// PASS 0 NEAREST, 1 MARK, 2 ROWS, 3 COLUMNS, 4 FIELD, 5 LINES, 6 UNDER, 7 CLEAR,
+// run as CLEAR, NEAREST, MARK, ROWS/COLUMNS/UNDER each behind a LINES, FIELD.
+// Only CLEAR and FIELD go over the whole picture.
+//
+// The box around the mark is kept from MARK on. A row or column outside it has
+// nothing to spread, so LINES asks for those inside it only: none without a car,
+// and none once a pass has added nothing. FIELD looks for marks near the box.
 
 Texture2D<uint2> Stencil : register(t0);
 Texture2D<float2> Motion : register(t1);
@@ -16,7 +21,9 @@ Texture2D<uint> MarkBefore : register(t3);   // the previous frame's mark
 RWTexture2D<uint> Mark : register(u0);       // this frame's mark, render size
 RWTexture2D<float2> Field : register(u1);    // the distortion field, render size
 RWTexture2D<uint> Nearest : register(u2);    // 1x1: the candidate nearest Anchor, packed, complemented
-RWTexture2D<uint> Box : register(u3);        // 4x1: the mark's least x and y, most x and y
+// 9x1: the mark's least x and y, most x and y; Left; the previous frame's four.
+RWTexture2D<uint> Box : register(u3);
+RWByteAddressBuffer Lines : register(u4);    // the groups of ROWS, of COLUMNS and of UNDER
 
 cbuffer Settings : register(b0)
 {
@@ -103,7 +110,8 @@ float RoadMotionPx(uint4 box)
     return MotionPx(under);
 }
 
-// How far below the body the strip reaches, in render pixels.
+// How far below the body the strip reaches at most, and how far it does, in render pixels.
+int MostBelowPx() { return int(MostBelowShare * float(RenderSize.y) + 0.5f); }
 int BelowPx(uint4 box)
 {
     const float height = float(RenderSize.y);
@@ -111,6 +119,20 @@ int BelowPx(uint4 box)
 }
 
 uint4 LoadBox() { return uint4(Box[uint2(0, 0)], Box[uint2(1, 0)], Box[uint2(2, 0)], Box[uint2(3, 0)]); }
+uint4 LoadBoxBefore() { return uint4(Box[uint2(5, 0)], Box[uint2(6, 0)], Box[uint2(7, 0)], Box[uint2(8, 0)]); }
+
+// How many of ROWS and COLUMNS still have to run, as far as is known. Either
+// one is done with after one run until the other adds a mark, so 0 is the end;
+// at first both have to.
+static const uint2 Left = uint2(4, 0);
+
+// Whether a mark can lie within Dilate of p. UNDER marks below the box, by BelowPx at most.
+bool NearMark(int2 p, uint4 box)
+{
+    return !NoBox(box) && p.x >= int(box.x) - Dilate && p.x <= int(box.z) + Dilate && p.y >= int(box.y) - Dilate
+        && p.y <= int(box.w) + MostBelowPx() + Dilate;
+}
+
 // The shadow's zone: the car's box grown by these shares of its width to the
 // sides, and of its height above and below.
 static const float ZoneSides = 0.8f;
@@ -180,6 +202,15 @@ bool Candidate(uint2 p)
     return FromAnchor(p) <= AnchorReach * float(RenderSize.y) && Body(int2(p)) && Still(int2(p));
 }
 
+// NEAREST and MARK start here; `seed_groups` in mask.rs covers all candidates from here on.
+uint2 FirstCandidate()
+{
+    return uint2(max(Anchor * float2(RenderSize) - AnchorReach * float(RenderSize.y) - 1.0f, 0.0f));
+}
+
+// UNDER starts here, in the middle of the box.
+uint2 FirstUnder(uint4 box) { return uint2(box.x, (box.y + box.w) / 2); }
+
 // Distance from Anchor in the high 12 bits, nearness in the low 20.
 uint Pack(uint2 p)
 {
@@ -194,13 +225,20 @@ float PackedNearness(uint packed) { return asfloat((packed & 0xfffffu) << 11); }
 groupshared uint GroupNearest;
 
 [numthreads(8, 8, 1)]
-void main(uint2 p : SV_DispatchThreadID, uint t : SV_GroupIndex)
+void main(uint2 thread : SV_DispatchThreadID, uint t : SV_GroupIndex)
 {
+    const uint2 p = thread + FirstCandidate();
     if (t == 0)
         GroupNearest = 0;
-    // The next BOX starts from none.
-    if (all(p == 0))
+    // This frame's box starts from none.
+    if (all(thread == 0))
     {
+        const uint4 before = LoadBox();
+        Box[uint2(5, 0)] = before.x;
+        Box[uint2(6, 0)] = before.y;
+        Box[uint2(7, 0)] = before.z;
+        Box[uint2(8, 0)] = before.w;
+        Box[Left] = 2u;
         Box[uint2(0, 0)] = 0xffffffffu;
         Box[uint2(1, 0)] = 0xffffffffu;
         Box[uint2(2, 0)] = 0u;
@@ -222,30 +260,69 @@ void main(uint2 p : SV_DispatchThreadID, uint t : SV_GroupIndex)
 
 #elif PASS == 1
 
+groupshared uint GroupBox[4];
+
 [numthreads(8, 8, 1)]
-void main(uint2 p : SV_DispatchThreadID)
+void main(uint2 thread : SV_DispatchThreadID, uint t : SV_GroupIndex)
 {
-    if (any(p >= RenderSize))
-        return;
-    const uint nearest = Nearest[uint2(0, 0)];
-    bool seed = false;
-    if (nearest != 0 && Candidate(p))
+    const uint2 p = thread + FirstCandidate();
+    if (t == 0)
     {
-        const float a = Nearness(int2(p));
-        const float b = PackedNearness(~nearest);
-        seed = max(a, b) <= min(a, b) * SeedDepthRatio;
+        GroupBox[0] = 0xffffffffu;
+        GroupBox[1] = 0xffffffffu;
+        GroupBox[2] = 0u;
+        GroupBox[3] = 0u;
     }
-    Mark[p] = seed ? 1u : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (all(p < RenderSize))
+    {
+        const uint nearest = Nearest[uint2(0, 0)];
+        bool seed = false;
+        if (nearest != 0 && Candidate(p))
+        {
+            const float a = Nearness(int2(p));
+            const float b = PackedNearness(~nearest);
+            seed = max(a, b) <= min(a, b) * SeedDepthRatio;
+        }
+        if (seed)
+        {
+            Mark[p] = 1u;
+            uint ignored;
+            InterlockedMin(GroupBox[0], p.x, ignored);
+            InterlockedMin(GroupBox[1], p.y, ignored);
+            InterlockedMax(GroupBox[2], p.x, ignored);
+            InterlockedMax(GroupBox[3], p.y, ignored);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (t == 0 && GroupBox[0] <= GroupBox[2])
+    {
+        uint ignored;
+        InterlockedMin(Box[uint2(0, 0)], GroupBox[0], ignored);
+        InterlockedMin(Box[uint2(1, 0)], GroupBox[1], ignored);
+        InterlockedMax(Box[uint2(2, 0)], GroupBox[2], ignored);
+        InterlockedMax(Box[uint2(3, 0)], GroupBox[3], ignored);
+    }
 }
 
 #elif PASS == 2 || PASS == 3
 
-// One line per group, 4 pixels a thread. A run's start is the prefix maximum
-// of run starts; a marked pixel flags its run, and the whole run is marked.
-static const uint LineThreads = 1024;
-static const uint PerThread = 4;
+// One line per group, 16 pixels a thread, a bit each. A run's start is the prefix
+// maximum of run starts; a marked pixel flags its run, and the whole run is marked.
+static const uint LineThreads = 256;
+static const uint PerThread = 16;
 groupshared int Carry[LineThreads];
 groupshared uint Runs[LineThreads * PerThread / 32];
+groupshared uint Least;   // the marked pixels of the line, first and last
+groupshared uint Most;
+groupshared uint Added;   // whether the line got a new mark
+
+// ROWS grows the box in x and COLUMNS in y; neither changes which lines there are for itself.
+#if PASS == 2
+static const uint Along = 0;
+#else
+static const uint Along = 1;
+#endif
 
 int2 LinePixel(uint lineIndex, uint i)
 {
@@ -256,36 +333,47 @@ int2 LinePixel(uint lineIndex, uint i)
 #endif
 }
 
-[numthreads(1024, 1, 1)]
+[numthreads(256, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
 {
-    const uint lineIndex = group.x;
+    const uint lineIndex = group.x + Box[uint2(1 - Along, 0)];
 #if PASS == 2
     const uint length = min(RenderSize.x, LineThreads * PerThread);
 #else
     const uint length = min(RenderSize.y, LineThreads * PerThread);
 #endif
-    int start[PerThread];
-    bool vehicle[PerThread];
-    int run = -1;
     const uint first = t * PerThread;
-    bool before = first > 0 && first - 1 < length && Vehicle(LinePixel(lineIndex, first - 1));
+    const uint count = first < length ? min(length - first, PerThread) : 0;
+    uint vehicles = 0;
+    uint starts = 0;
+    bool before = first > 0 && count > 0 && Vehicle(LinePixel(lineIndex, first - 1));
     float beforeNear = before ? Nearness(LinePixel(lineIndex, first - 1)) : 0.0f;
-    [unroll]
-    for (uint k = 0; k < PerThread; ++k)
+    [loop]
+    for (uint k = 0; k < count; ++k)
     {
-        const uint i = first + k;
-        vehicle[k] = i < length && Vehicle(LinePixel(lineIndex, i));
-        const float near = vehicle[k] ? Nearness(LinePixel(lineIndex, i)) : 0.0f;
-        if (vehicle[k] && (!before || !Joined(near, beforeNear)))
-            run = int(i);
-        start[k] = run;
-        before = vehicle[k];
+        const int2 p = LinePixel(lineIndex, first + k);
+        const bool vehicle = Vehicle(p);
+        float near = 0.0f;
+        [branch]
+        if (vehicle)
+        {
+            near = Nearness(p);
+            vehicles |= 1u << k;
+            if (!before || !Joined(near, beforeNear))
+                starts |= 1u << k;
+        }
+        before = vehicle;
         beforeNear = near;
     }
     if (t < LineThreads * PerThread / 32)
         Runs[t] = 0;
-    Carry[t] = run;
+    if (t == 0)
+    {
+        Least = 0xffffffffu;
+        Most = 0u;
+        Added = 0u;
+    }
+    Carry[t] = starts != 0 ? int(first + firstbithigh(starts)) : -1;
     GroupMemoryBarrierWithGroupSync();
     for (uint offset = 1; offset < LineThreads; offset <<= 1)
     {
@@ -295,22 +383,55 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
         GroupMemoryBarrierWithGroupSync();
     }
     const int carried = t > 0 ? Carry[t - 1] : -1;
-    [unroll]
-    for (uint m = 0; m < PerThread; ++m)
+    uint marked = 0;
+    uint left = vehicles;
+    [loop]
+    while (left != 0)
     {
-        start[m] = max(start[m], carried);
-        if (vehicle[m] && Mark[LinePixel(lineIndex, first + m)] != 0)
+        const uint k = firstbitlow(left);
+        left &= left - 1;
+        if (Mark[LinePixel(lineIndex, first + k)] != 0)
         {
+            marked |= 1u << k;
+            const uint own = starts & ((2u << k) - 1);
+            const uint run = own != 0 ? first + firstbithigh(own) : uint(carried);
             uint ignored;
-            InterlockedOr(Runs[uint(start[m]) >> 5], 1u << (uint(start[m]) & 31), ignored);
+            InterlockedOr(Runs[run >> 5], 1u << (run & 31), ignored);
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    [unroll]
-    for (uint n = 0; n < PerThread; ++n)
+    uint all = 0;
+    left = vehicles;
+    [loop]
+    while (left != 0)
     {
-        if (vehicle[n] && ((Runs[uint(start[n]) >> 5] >> (uint(start[n]) & 31)) & 1) != 0)
-            Mark[LinePixel(lineIndex, first + n)] = 1u;
+        const uint k = firstbitlow(left);
+        left &= left - 1;
+        const uint own = starts & ((2u << k) - 1);
+        const uint run = own != 0 ? first + firstbithigh(own) : uint(carried);
+        if (((Runs[run >> 5] >> (run & 31)) & 1) != 0)
+        {
+            all |= 1u << k;
+            if (((marked >> k) & 1) == 0)
+                Mark[LinePixel(lineIndex, first + k)] = 1u;
+        }
+    }
+    if (all != 0)
+    {
+        uint ignored;
+        InterlockedMin(Least, first + firstbitlow(all), ignored);
+        InterlockedMax(Most, first + firstbithigh(all), ignored);
+        if (all != marked)
+            InterlockedOr(Added, 1u, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (t == 0 && Least <= Most)
+    {
+        uint ignored;
+        InterlockedMin(Box[uint2(Along, 0)], Least, ignored);
+        InterlockedMax(Box[uint2(Along + 2, 0)], Most, ignored);
+        if (Added != 0)
+            InterlockedMax(Box[Left], 1u, ignored);
     }
 }
 
@@ -327,29 +448,41 @@ void main(uint2 p : SV_DispatchThreadID)
     bool now = false;
     bool before = false;
     const int2 last = int2(RenderSize) - 1;
-    for (int y = -Dilate; y <= Dilate; ++y)
+    const uint4 box = LoadBox();
+    [branch]
+    if (NearMark(int2(p), box))
     {
-        for (int x = -Dilate; x <= Dilate; ++x)
+        for (int y = -Dilate; y <= Dilate; ++y)
         {
-            const int2 q = clamp(int2(p) + int2(x, y), int2(0, 0), last);
-            now = now || Mark[q] != 0;
-            before = before || (BeforeValid != 0 && MarkBefore.Load(int3(q, 0)) != 0);
+            for (int x = -Dilate; x <= Dilate; ++x)
+                now = now || Mark[clamp(int2(p) + int2(x, y), int2(0, 0), last)] != 0;
         }
     }
-    const uint4 box = LoadBox();
-    const int below = BelowPx(box);
-    const int side = clamp(int(SideShare * float(below)), SideLeastPx, SideMostPx);
+    [branch]
+    if (BeforeValid != 0 && NearMark(int2(p), LoadBoxBefore()))
+    {
+        for (int v = -Dilate; v <= Dilate; ++v)
+        {
+            for (int u = -Dilate; u <= Dilate; ++u)
+                before = before || MarkBefore.Load(int3(clamp(int2(p) + int2(u, v), int2(0, 0), last), 0)) != 0;
+        }
+    }
     const bool body = now;
     const bool bodyBefore = before;
     float weightNow = 0.0f;
     float weightBefore = 0.0f;
     // Near the box only (the previous frame's mark may lie a little off it).
-    if (!NoBox(box) && int(p.y) > int(box.y) && int(p.y) <= int(box.w) + below + Slack
-        && int(p.x) >= int(box.x) - side - Slack && int(p.x) <= int(box.z) + side + Slack)
+    [branch]
+    if (!NoBox(box) && int(p.y) > int(box.y) && int(p.y) <= int(box.w) + MostBelowPx() + Slack
+        && int(p.x) >= int(box.x) - SideMostPx - Slack && int(p.x) <= int(box.z) + SideMostPx + Slack)
     {
-        if (!body)
+        const int below = BelowPx(box);
+        const int side = clamp(int(SideShare * float(below)), SideLeastPx, SideMostPx);
+        const bool reached = int(p.y) <= int(box.w) + below + Slack && int(p.x) >= int(box.x) - side - Slack
+            && int(p.x) <= int(box.z) + side + Slack;
+        if (reached && !body)
             weightNow = StripWeight(int2(p), box, below, side, false);
-        if (!bodyBefore && BeforeValid != 0)
+        if (reached && !bodyBefore && BeforeValid != 0)
             weightBefore = StripWeight(int2(p), box, below, side, true);
     }
     now = body || weightNow > 0.0f;
@@ -384,36 +517,17 @@ void main(uint2 p : SV_DispatchThreadID)
 
 #elif PASS == 5
 
-groupshared uint GroupBox[4];
-
-[numthreads(8, 8, 1)]
-void main(uint2 p : SV_DispatchThreadID, uint t : SV_GroupIndex)
+[numthreads(1, 1, 1)]
+void main()
 {
-    if (t == 0)
-    {
-        GroupBox[0] = 0xffffffffu;
-        GroupBox[1] = 0xffffffffu;
-        GroupBox[2] = 0u;
-        GroupBox[3] = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (all(p < RenderSize) && Mark[p] != 0)
-    {
-        uint ignored;
-        InterlockedMin(GroupBox[0], p.x, ignored);
-        InterlockedMin(GroupBox[1], p.y, ignored);
-        InterlockedMax(GroupBox[2], p.x, ignored);
-        InterlockedMax(GroupBox[3], p.y, ignored);
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (t == 0 && GroupBox[0] <= GroupBox[2])
-    {
-        uint ignored;
-        InterlockedMin(Box[uint2(0, 0)], GroupBox[0], ignored);
-        InterlockedMin(Box[uint2(1, 0)], GroupBox[1], ignored);
-        InterlockedMax(Box[uint2(2, 0)], GroupBox[2], ignored);
-        InterlockedMax(Box[uint2(3, 0)], GroupBox[3], ignored);
-    }
+    const uint4 box = LoadBox();
+    const uint left = Box[Left];
+    const bool none = NoBox(box) || left == 0;
+    Box[Left] = left - min(left, 1u);
+    Lines.Store3(0, uint3(none ? 0u : box.w - box.y + 1, 1, 1));
+    Lines.Store3(12, uint3(none ? 0u : box.z - box.x + 1, 1, 1));
+    const uint2 last = uint2(box.z, min(box.w + uint(BelowPx(box)), RenderSize.y - 1));
+    Lines.Store3(24, NoBox(box) ? uint3(0, 0, 0) : uint3((last - FirstUnder(box)) / 8 + 1, 1));
 }
 
 #elif PASS == 6
@@ -421,12 +535,11 @@ void main(uint2 p : SV_DispatchThreadID, uint t : SV_GroupIndex)
 // Below the car's middle: vehicle pixels at the car's depth (exhaust, hitch),
 // and at speed whatever stays with the car, join the mark.
 [numthreads(8, 8, 1)]
-void main(uint2 p : SV_DispatchThreadID)
+void main(uint2 thread : SV_DispatchThreadID)
 {
-    if (any(p >= RenderSize))
-        return;
     const uint4 box = LoadBox();
-    if (NoBox(box) || p.x < box.x || p.x > box.z || p.y < (box.y + box.w) / 2 || int(p.y) > int(box.w) + BelowPx(box))
+    const uint2 p = thread + FirstUnder(box);
+    if (any(p >= RenderSize) || p.x > box.z || int(p.y) > int(box.w) + BelowPx(box))
         return;
     if (Mark[p] != 0)
         return;
@@ -445,6 +558,14 @@ void main(uint2 p : SV_DispatchThreadID)
     const float road = RoadMotionPx(box);
     if (road >= UnderLeastRoadPx && MotionPx(int2(p)) <= max(StillPx, UnderStillShare * road) + ZoomPx(int2(p)))
         Mark[p] = 1u;
+}
+
+#elif PASS == 7
+
+[numthreads(8, 8, 1)]
+void main(uint2 p : SV_DispatchThreadID)
+{
+    Mark[p] = 0u;
 }
 
 #endif

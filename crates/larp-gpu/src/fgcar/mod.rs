@@ -12,7 +12,10 @@
 //! - `LARP_FG_EDGE_FIX`: a screen-edge fade, against the smeared band along
 //!   the screen's edges while the camera moves.
 //!
-//! Both are off unless asked for: they were not compared in the game yet.
+//! Both are off unless asked for. The first takes about 0.9 ms of a mid-range
+//! card at 1440p for each frame of the title (`the_cars_mark_on_the_cards_clock`
+//! in `fg_scene.rs`). With the second, the band it fades is the title's newer
+//! picture, which at speed is further from the true one than AMD's.
 //! FSR 3.1's generator in the shipped DLL only; FSR 4's ML generator is left alone.
 
 pub(crate) mod mask;

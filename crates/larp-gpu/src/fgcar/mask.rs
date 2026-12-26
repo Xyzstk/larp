@@ -17,16 +17,22 @@ const MARK: usize = 1;
 const ROWS: usize = 2;
 const COLUMNS: usize = 3;
 const FIELD: usize = 4;
-const BOX: usize = 5;
+const LINES: usize = 5;
 const UNDER: usize = 6;
-const PASSES: usize = 7;
+const CLEAR: usize = 7;
+const PASSES: usize = 8;
 
-/// Rounds of spreading the mark along rows, then columns.
+/// Rounds of spreading the mark along rows, then columns, at most: the shader ends them when nothing is added.
 const SPREADS: usize = 4;
-/// The longest line a spread takes (1024 threads of 4 pixels).
+/// The longest line a spread takes (256 threads of 16 pixels).
 const LONGEST: u32 = 4096;
 
+/// The arguments of ROWS', COLUMNS' and UNDER's dispatch, one behind the other, as LINES writes them.
+const ARGUMENTS: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
+const LINES_BYTES: u64 = 3 * ARGUMENTS;
+
 /// t0-t3: stencil, motion, depth, previous mark; u0-u3: mark, field, nearest seed, box.
+/// (u4, the lines, is a root descriptor.)
 const TABLE: u32 = 8;
 const SRVS: u32 = 4;
 /// A ring of tables, each in use until its list has run.
@@ -61,6 +67,8 @@ const _: () = assert!(size_of::<Settings>() == 60);
 struct Shared {
     root: ID3D12RootSignature,
     pipelines: Vec<ID3D12PipelineState>,
+    /// Of one dispatch.
+    indirect: ID3D12CommandSignature,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -103,6 +111,7 @@ impl Shared {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, TABLE - SRVS),
         ];
         let root = crate::host::root_signature_from_params(device, &params)
             .map_err(|e| format!("its root signature ({e})"))?;
@@ -133,6 +142,19 @@ impl Shared {
             .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
             pipelines.push(pso);
         }
+        let dispatch =
+            D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+        let indirect = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: size_of::<D3D12_DISPATCH_ARGUMENTS>() as u32,
+            NumArgumentDescs: 1,
+            pArgumentDescs: &dispatch,
+            NodeMask: 0,
+        };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        // SAFETY: the description points at a live argument through the call; an out pointer of ours.
+        unsafe { device.CreateCommandSignature(&indirect, None, &mut signature) }
+            .map_err(|e| format!("its indirect dispatch ({e})"))?;
+        let indirect = signature.ok_or("its indirect dispatch (none was made)")?;
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -142,6 +164,7 @@ impl Shared {
                 views,
                 root,
                 pipelines,
+                indirect,
                 next: AtomicU32::new(0),
             })
         }
@@ -184,6 +207,12 @@ pub(crate) struct Inputs<'a> {
     pub fov: f32,
 }
 
+/// The groups of 8 pixels, each way, that hold every place a seed can be: 0.15 of the height around the anchor
+/// (`AnchorReach`), with the rounding of both ends.
+fn seed_groups(height: u32) -> u32 {
+    (height * 3).div_ceil(10).saturating_add(4).div_ceil(8)
+}
+
 fn sane_fov(fov: f32) -> bool {
     fov > 0.01 && fov < 3.1
 }
@@ -204,9 +233,11 @@ pub(crate) struct Mask {
     next: usize,
     before_valid: bool,
     fov_before: Option<f32>,
-    /// 1x1 and 4x1, resting in unordered access: the nearest seed and the mark's box.
+    /// 1x1 and 9x1, resting in unordered access: the nearest seed, and the mark's box with the one before it.
     nearest: ID3D12Resource,
     bounds: ID3D12Resource,
+    /// How much of the picture the mark's box has ([`LINES`]): common between lists.
+    lines: ID3D12Resource,
     field: ID3D12Resource,
 }
 
@@ -229,6 +260,21 @@ fn texture(size: [u32; 2], format: DXGI_FORMAT, state: D3D12_RESOURCE_STATES, wh
     crate::dlssfg::texture(&desc, state).ok_or_else(|| format!("{what} could not be made"))
 }
 
+fn lines() -> Result<ID3D12Resource, String> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: LINES_BYTES,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COMMON).ok_or_else(|| "the box's lines could not be made".to_owned())
+}
+
 impl Mask {
     pub(crate) fn new(size: [u32; 2]) -> Result<Mask, String> {
         let host = crate::host::host().ok_or("no host device")?;
@@ -246,13 +292,20 @@ impl Mask {
             before_valid: false,
             fov_before: None,
             nearest: texture([1, 1], DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the nearest seed")?,
-            bounds: texture([4, 1], DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the mark's box")?,
+            bounds: texture([9, 1], DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the mark's box")?,
+            lines: lines()?,
             field: texture(size, DXGI_FORMAT_R16G16_FLOAT, REST, "the distortion field")?,
         })
     }
 
     pub(crate) fn size(&self) -> [u32; 2] {
         self.size
+    }
+
+    /// The mark recorded last, in [`REST`].
+    #[cfg(test)]
+    pub(crate) fn last(&self) -> &ID3D12Resource {
+        &self.marks[1 - self.next]
     }
 
     /// Records this frame's mark into `list`; returns the field, left in [`REST`].
@@ -344,19 +397,30 @@ impl Mask {
             list.SetComputeRootSignature(&shared.root);
             list.SetComputeRoot32BitConstants(0, SETTINGS, (&raw const settings).cast(), 0);
             list.SetComputeRootDescriptorTable(1, table);
+            list.SetComputeRootUnorderedAccessView(2, self.lines.GetGPUVirtualAddress());
             let dispatch = |pass: usize, x: u32, y: u32| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.Dispatch(x, y, 1);
                 list.ResourceBarrier(std::slice::from_ref(&all_uav));
             };
-            dispatch(NEAREST, groups[0], groups[1]);
-            dispatch(MARK, groups[0], groups[1]);
+            // ROWS, COLUMNS or UNDER over the mark's box as it is by now.
+            let in_box = |pass: usize, at: u64| {
+                dispatch(LINES, 1, 1);
+                let (written, read) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                list.ResourceBarrier(&[transition(&self.lines, written, read)]);
+                list.SetPipelineState(&shared.pipelines[pass]);
+                list.ExecuteIndirect(&shared.indirect, 1, &self.lines, at, None::<&ID3D12Resource>, 0);
+                list.ResourceBarrier(&[all_uav.clone(), transition(&self.lines, read, written)]);
+            };
+            let seeds = seed_groups(self.size[1]);
+            dispatch(CLEAR, groups[0], groups[1]);
+            dispatch(NEAREST, seeds, seeds);
+            dispatch(MARK, seeds, seeds);
             for _ in 0..SPREADS {
-                dispatch(ROWS, self.size[1], 1);
-                dispatch(COLUMNS, self.size[0], 1);
+                in_box(ROWS, 0);
+                in_box(COLUMNS, ARGUMENTS);
             }
-            dispatch(BOX, groups[0], groups[1]);
-            dispatch(UNDER, groups[0], groups[1]);
+            in_box(UNDER, 2 * ARGUMENTS);
             dispatch(FIELD, groups[0], groups[1]);
             list.ResourceBarrier(&[
                 transition(&self.marks[write], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST),
