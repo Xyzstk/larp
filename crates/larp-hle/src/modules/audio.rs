@@ -939,8 +939,9 @@ struct Taken {
 
 /// The mixer's read command must not wait for decoding: it only takes
 /// `ring`, held only for live context snapshots and masked word updates.
-/// All Rust accesses to shared context words use it; volatile alone does
-/// not synchronize a read with the mixer's writes. Decoding uses a local
+/// All Rust accesses to shared context words use it, so that a snapshot is
+/// of one moment; the title, which does not know it, is why each word is
+/// changed in one step ([`Context::set_field`]). Decoding uses a local
 /// snapshot. A decoder pass takes `voice` for one block before moving to
 /// the next context, so an empty voice gets a turn before another is filled.
 /// When both locks are needed, take `voice` before `ring`.
@@ -982,24 +983,41 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
 struct Context(*mut u32);
 
 impl Context {
-    fn get(self, word: usize) -> u32 {
-        // SAFETY: inside the context array; the title reads and writes it
-        // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+    /// A word, which the title reads and writes meanwhile, as the
+    /// hardware's: `ring` orders our own threads only.
+    fn word(&self, word: usize) -> &AtomicU32 {
+        // SAFETY: inside the context array (contexts of 64 bytes, aligned to
+        // that), which outlives its contexts; only accessed atomically here.
+        unsafe { AtomicU32::from_ptr(self.0.add(word)) }
     }
 
+    fn get(self, word: usize) -> u32 {
+        // Acquire: pairs with the title's store of the word, behind the
+        // input it names.
+        self.word(word).load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
+        self.word(word).store(value, Ordering::Release);
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
+    /// Changes this field's bits and no other, in one step: the title sets
+    /// bits of the same word meanwhile, such as the valid bit of the input it
+    /// has just filled (word 0) while the decoder clears the other one's.
+    /// Read and written back in two steps, the word lost a bit set between
+    /// them, and that input was never played.
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        // Release: pairs with the title's load of the word, which then reads
+        // the samples in front of a write position. Acquire as in `get`.
+        let _ = self.word(word).fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+            Some((now & !mask) | ((value << shift) & mask))
+        });
     }
 
     /// The caller holds this slot's ring lock. Copying all words here
@@ -3722,6 +3740,42 @@ mod tests {
         assert!(disabled.put(VoiceBuffers::new()).is_some());
         assert!(disabled.free.is_empty());
         assert_eq!(disabled.free.capacity(), 0);
+    }
+
+    /// The title marks an input valid and takes the mark back, over and over,
+    /// while the decoder moves its write position in the same word. Each
+    /// finds its own bits as it left them.
+    #[test]
+    fn a_field_set_beside_the_title_loses_none_of_its_bits() {
+        const VALID: u32 = 1 << 21;
+        const TURNS: u32 = 400_000;
+        let words: [AtomicU32; 16] = Default::default();
+        let done = AtomicBool::new(false);
+        let both = std::sync::Barrier::new(2);
+        let lost = std::thread::scope(|threads| {
+            let title = threads.spawn(|| {
+                both.wait();
+                let lost = (0..TURNS)
+                    .filter(|turn| {
+                        let before = words[0].fetch_xor(VALID, Ordering::Relaxed) & VALID != 0;
+                        before != (turn % 2 == 1)
+                    })
+                    .count();
+                done.store(true, Ordering::Relaxed);
+                lost
+            });
+            let context = Context(words[0].as_ptr());
+            let mut write = 0;
+            both.wait();
+            while !done.load(Ordering::Relaxed) {
+                write = (write + 1) % 32;
+                context.set_field(0, 27, 5, write);
+                assert_eq!(context.field(0, 27, 5), write, "the title touches no bit of the decoder's");
+            }
+            title.join().expect("the title's thread")
+        });
+        assert_eq!(lost, 0, "of {TURNS} changes of the title's bit, so many were undone");
+        assert_eq!(words[0].load(Ordering::Relaxed) & VALID, 0, "an even number of turns");
     }
 
     #[test]
