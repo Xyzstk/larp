@@ -68,6 +68,11 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "restore that file from a complete game package, and check that game-dir.txt names the complete game folder",
     },
     KnownEnd {
+        rvas: &[0x3e425da],
+        cause: "the title's pool of texture records ran empty, which a long session or a mission change can bring about; larp makes the pool half as large again (LARP_TEXTURE_ROOM)",
+        what_helps: "start again from the last save; if play.log has no line `texture records: the title's pool holds 60000`, remove LARP_TEXTURE_ROOM=0 from your settings, and if it has one, add your zip-logs to a report",
+    },
+    KnownEnd {
         rvas: &[0x247af2d],
         cause: "the title's check of its UI render-target pool, after `resolution` was set to an output size this build has no pool for",
         what_helps: "delete the `resolution` line from data\\7952987A\\settings.ini, or pick one of the sizes F10 lists under Picture, Resolution",

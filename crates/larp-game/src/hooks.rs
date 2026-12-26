@@ -1349,6 +1349,22 @@ pub struct InstanceList {
     pub batches: usize,
 }
 
+/// The pool of what the title's texture streaming knows of each texture. The
+/// title stops itself when a take finds it empty (`+0x3E425DA`).
+#[derive(Debug, Clone, Copy)]
+pub struct TexturePool {
+    /// Image offsets of the one call that makes it, `maker(pool, count: u32,
+    /// size: u32)`, and of what it calls.
+    pub made: usize,
+    pub maker: usize,
+    /// How many the title makes, and how many it can. Its indices are 16
+    /// bits, 0xFFFE of them marks an empty pool, and the lookup table made
+    /// after it from the same count has `table_more` entries more.
+    pub stock: u32,
+    pub most: u32,
+    pub table_more: u32,
+}
+
 /// The record pool (R3) as `gpupool_record48_rebuild_q` writes it.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordPool {
@@ -1575,6 +1591,8 @@ pub struct Hooks {
     pub record_set_guard: Option<RecordSetGuard>,
     /// The per-frame list of picked objects (`apps/larp` `instance_room`).
     pub instance_list: Option<InstanceList>,
+    /// The pool of texture records (`apps/larp` `texture_room`).
+    pub texture_pool: Option<TexturePool>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -2114,6 +2132,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         watermark: 0x908_F02E,
         head_a: 0x908_F030,
         head_b: 0x908_F032,
+    }),
+    texture_pool: Some(TexturePool {
+        // call +0x5B5_5A90 (E8 2A 4A D9 FF).
+        made: 0x5DC_1061,
+        maker: 0x5B5_5A90,
+        stock: 40_000,
+        most: 60_000,
+        table_more: 4_096,
     }),
     instance_list: Some(InstanceList {
         one: Function {

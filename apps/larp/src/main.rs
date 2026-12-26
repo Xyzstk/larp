@@ -60,6 +60,7 @@ mod sunshadow;
 mod table_locks;
 #[cfg(windows)]
 mod tdr_cmd;
+mod texture_room;
 mod translate;
 mod wait_events;
 mod ziplogs;

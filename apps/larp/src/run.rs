@@ -420,6 +420,8 @@ pub fn run(
         unsafe { plan.install(&image) };
     }
     // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::texture_room::install(&hash, image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::instance_room::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
