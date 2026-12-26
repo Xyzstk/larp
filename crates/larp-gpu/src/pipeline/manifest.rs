@@ -531,6 +531,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // globals and one hook on its CPU code. No pipeline's description or
     // translation follows from it, so its off switch keeps the warm manifest.
     "LARP_RT_HIGH_FULL_REFLECTIONS",
+    // The way a thing just made is said to have moved (`larp_hle::first_move`):
+    // one store of the title's CPU code, a word of its instance records.
+    "LARP_FIRST_MOVE",
     // Which corners a structure gets whose positions are still loading (`rt::zeros_while_loading`).
     "LARP_RT_LOADING_ZEROS",
     // Which thread asks the title for its frame reset, and when.

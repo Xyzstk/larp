@@ -82,6 +82,7 @@ mod registry;
 mod testtitle;
 pub mod playtime;
 pub mod population;
+pub mod first_move;
 pub mod rainrange;
 pub mod reflection_size;
 pub mod namehash;

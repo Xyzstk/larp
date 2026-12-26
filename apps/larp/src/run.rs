@@ -370,6 +370,10 @@ pub fn run(
     // SAFETY: the mapped title image of this hash; no title thread runs yet.
     unsafe { larp_hle::population::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
+    // Things just made count as standing still, for the smoothing of the ray-traced sun shadows
+    // (LARP_FIRST_MOVE, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::first_move::install(&hash, image.base()) };
     // Ray-traced reflections at the full render size at GI High (build 1.0.2.1 only), before
     // the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
