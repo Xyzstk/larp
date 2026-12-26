@@ -1612,6 +1612,9 @@ pub struct Hooks {
     pub turn_limit: Option<Load>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    /// Where its job worker takes the lock of a job's object (`apps/larp`
+    /// `stale_job`).
+    pub job_lock: Option<JobLock>,
     /// Where the take of a frame batch context breaks on an empty pool
     /// (issue #2989, `apps/larp` `hooks.rs` `frame_batch_take`).
     pub frame_batch_take: Option<FrameBatchTake>,
@@ -2605,6 +2608,19 @@ const HOOKS: &[Hooks] = &[Hooks {
             head_pos: 0x427_e850,
             pitch_offset: 0x427_f050,
     }),
+    // mov rcx, r13 (the lock, +10h of the object in r15); call the lock;
+    // cmp dword [r15+0Ch], 3; je the unlock; mov rax, [r15]; mov rcx, r15;
+    // call [rax+8]; mov rcx, r13; call the unlock.
+    job_lock: Some(JobLock {
+        rva: 0x27_EFA9,
+        code: [
+            0x4C, 0x89, 0xE9, 0xE8, 0x8F, 0x5B, 0xD8, 0xFF, 0x41, 0x83, 0x7F, 0x0C, 0x03, 0x74, 0x09, 0x49, 0x8B, 0x07, 0x4C,
+            0x89, 0xF9, 0xFF, 0x50, 0x08, 0x4C, 0x89, 0xE9, 0xE8, 0xE7, 0xEA, 0xB1, 0x04,
+        ],
+        call_at: 3,
+        lock: 0x4B40,
+        lock_entry: [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+    }),
     frame_batch_take: Some(FrameBatchTake {
         pool: 0x99A_AD38,
         free_head: 0x20,
@@ -2773,6 +2789,27 @@ pub struct FirstPerson {
     pub head_pos: usize,
     /// First-person pitch offset curve helper.
     pub pitch_offset: usize,
+}
+
+/// Where the title's job worker takes the lock of the object its job is about,
+/// calls the object's method and gives the lock back.
+#[derive(Debug, Clone, Copy)]
+pub struct JobLock {
+    /// The code from the lock's argument to behind the unlock, and the call of
+    /// the lock in it.
+    pub rva: usize,
+    pub code: [u8; 32],
+    pub call_at: usize,
+    /// `lock(object + 0x10)` and its first bytes.
+    pub lock: usize,
+    pub lock_entry: [u8; 8],
+}
+
+impl JobLock {
+    /// The bytes of the call of the lock.
+    pub fn call(&self) -> &[u8] {
+        &self.code[self.call_at..self.call_at + 5]
+    }
 }
 
 /// The title's take of a frame batch context (issue #2989). Each parallel

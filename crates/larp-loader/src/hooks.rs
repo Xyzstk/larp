@@ -98,6 +98,11 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "set Spatial sound on the playback device once (Windows Settings, System, Sound, the device), then start again; say so in a report if play.log has `hook: audio mix lock not patched`",
     },
     KnownEnd {
+        rvas: &[0x27efbe],
+        cause: "a worker of the title came to a job whose object was destroyed while the job was queued; larp leaves such jobs out (LARP_STALE_JOB_GUARD), so here the object went in the last moment, or the guard is off",
+        what_helps: "start again from the last save; if LARP_STALE_JOB_GUARD=0 is in your settings, remove it, and if it is not, add your zip-logs to a report",
+    },
+    KnownEnd {
         rvas: &[0x8f67e7],
         cause: "a parallel batch of the title's job system found its small pool of contexts empty and broke at once instead of waiting; under Proton the pool is full most seconds of play, and a batch started during a hitch can find it empty a few milliseconds before a context comes back",
         what_helps: "larp catches the empty-pool form of this break and waits up to 5 s for a context. A crash here means none came back in time, or the break came another way (for example with rsi zero), which larp leaves alone. A timeout can be summarized in play.log as `frame batch pool: N empty takes timed out after 5000 ms`, but a background reporter writes that line and the game may end first. Add your zip-logs to issue #2989",
