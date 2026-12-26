@@ -448,6 +448,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_POLL_WAIT",
     "LARP_DSTORAGE_RESOURCE_RETRY",
     "LARP_REA_SCHED",
+    // The events the title's own jobs wait on.
+    "LARP_WAIT_EVENTS",
     // Recording and submission queue selection leave the PSO unchanged.
     "LARP_ASYNC_COMPUTE",
     "LARP_ONE_QUEUE",

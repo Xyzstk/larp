@@ -1501,6 +1501,28 @@ pub struct SpatialAudioInit {
     pub force_stereo_rva: usize,
 }
 
+/// The title's pools whose free places are the set bits of a u64: the events
+/// its batches of jobs wait on, and the locks of its shared tables.
+#[derive(Debug, Clone, Copy)]
+pub struct BitPools {
+    pub events: BitPool,
+    pub locks: BitPool,
+}
+
+/// One of them, by offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct BitPool {
+    /// `take() -> address of a place` and `give(address)`, each with its whole
+    /// code: the only two, with what sets the pool up, that touch the word.
+    pub take: (usize, &'static [u8]),
+    pub give: (usize, &'static [u8]),
+    /// The word, the first place, the bytes from one to the next, how many.
+    pub mask: usize,
+    pub first: usize,
+    pub stride: usize,
+    pub count: usize,
+}
+
 /// The title's fence wait and its default comparison helper.
 #[derive(Debug, Clone, Copy)]
 pub struct FenceWait {
@@ -1536,6 +1558,8 @@ pub struct Hooks {
     /// `WaitFrameEventX(origin)`. A record that has its token passes it,
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
+    /// Its wait events and table locks (`apps/larp` `wait_events`).
+    pub bit_pools: Option<BitPools>,
     pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
@@ -1636,6 +1660,58 @@ pub struct Hooks {
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    bit_pools: Some(BitPools {
+        events: BitPool {
+            // mov rax, [mask]; tzcnt rcx, rax; mov edx, -2; rol edx, cl;
+            // movsxd rdx, edx; and rdx, rax; lock cmpxchg [mask], rdx; jne to
+            // its start; lea rax, [first]; lea rax, [rax+rcx*8]; ret.
+            take: (
+                0x55D_43A0,
+                &[
+                    0x48, 0x8B, 0x05, 0x59, 0x1B, 0xA1, 0x04, 0xF3, 0x48, 0x0F, 0xBC, 0xC8, 0xBA, 0xFE, 0xFF, 0xFF, 0xFF, 0xD3,
+                    0xC2, 0x48, 0x63, 0xD2, 0x48, 0x21, 0xC2, 0xF0, 0x48, 0x0F, 0xB1, 0x15, 0x3E, 0x1B, 0xA1, 0x04, 0x75, 0xE3,
+                    0x48, 0x8D, 0x05, 0xF5, 0x17, 0xA1, 0x04, 0x48, 0x8D, 0x04, 0xC8, 0xC3,
+                ],
+            ),
+            // lea rax, [first]; sub ecx, eax; mov eax, 1; shr ecx, 3;
+            // shlx rax, rax, rcx; lock or [mask], rax; ret.
+            give: (
+                0x503_0CD0,
+                &[
+                    0x48, 0x8D, 0x05, 0xE9, 0x4E, 0xFB, 0x04, 0x29, 0xC1, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC1, 0xE9, 0x03, 0xC4,
+                    0xE2, 0xF1, 0xF7, 0xC0, 0xF0, 0x48, 0x09, 0x05, 0x12, 0x52, 0xFB, 0x04, 0xC3,
+                ],
+            ),
+            mask: 0x9FE_5F00,
+            first: 0x9FE_5BC0,
+            stride: 8,
+            count: 40,
+        },
+        locks: BitPool {
+            // As the events', the place's address 0x140 further and 32 bytes apart.
+            take: (
+                0xAD_5DB0,
+                &[
+                    0x48, 0x8B, 0x05, 0x51, 0x01, 0x51, 0x09, 0xF3, 0x48, 0x0F, 0xBC, 0xC8, 0xBA, 0xFE, 0xFF, 0xFF, 0xFF, 0xD3,
+                    0xC2, 0x48, 0x63, 0xD2, 0x48, 0x21, 0xC2, 0xF0, 0x48, 0x0F, 0xB1, 0x15, 0x36, 0x01, 0x51, 0x09, 0x75, 0xE3,
+                    0xC1, 0xE1, 0x05, 0x48, 0x8D, 0x05, 0xE2, 0xFD, 0x50, 0x09, 0x48, 0x8D, 0x84, 0x01, 0x40, 0x01, 0x00, 0x00,
+                    0xC3,
+                ],
+            ),
+            give: (
+                0x44_8320,
+                &[
+                    0x48, 0x8D, 0x05, 0x99, 0xD8, 0xB9, 0x09, 0x29, 0xC1, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x81, 0xC1, 0xC0, 0xFE,
+                    0xFF, 0xFF, 0xC1, 0xE9, 0x05, 0xC4, 0xE2, 0xF1, 0xF7, 0xC0, 0xF0, 0x48, 0x09, 0x05, 0xC4, 0xDB, 0xB9, 0x09,
+                    0xC3,
+                ],
+            ),
+            mask: 0x9FE_5F08,
+            first: 0x9FE_5D00,
+            stride: 32,
+            count: 16,
+        },
+    }),
     fence_wait: Some(FenceWait {
         wait: Function {
             rva: 0x4FB_0AD0,

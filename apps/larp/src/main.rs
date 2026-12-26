@@ -61,6 +61,7 @@ mod table_locks;
 #[cfg(windows)]
 mod tdr_cmd;
 mod translate;
+mod wait_events;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
