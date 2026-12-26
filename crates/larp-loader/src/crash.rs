@@ -306,7 +306,7 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
 }
 
 /// The general register numbered `n` as instructions encode it.
-fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
+pub(crate) fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
     match n & 15 {
         0 => &mut context.Rax,
         1 => &mut context.Rcx,
@@ -337,7 +337,7 @@ fn cmp_flags(a: u64, b: u64) -> u32 {
         | ((r >> 63) as u32) << 7
         | ((((a ^ b) & (a ^ r)) >> 63) as u32) << 11
 }
-const CMP_FLAGS: u32 = 0x8d5;
+pub(crate) const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
 /// the saved XMM registers; returns the instruction's length, or `None`
@@ -396,6 +396,11 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     let pointers = unsafe { &*info };
     if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: both pointers were checked and come from the system, for the
+    // exception being dispatched; nothing else uses the context meanwhile.
+    if unsafe { crate::empty_reads::answer(&*pointers.ExceptionRecord, &mut *pointers.ContextRecord) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
 
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
@@ -516,7 +521,7 @@ fn read_u32_if_readable(at: usize) -> Option<u32> {
 
 /// Reads a `usize` only when `[at, at + size_of::<usize>())` is committed
 /// readable memory.
-fn read_usize_if_readable(at: usize) -> Option<usize> {
+pub(crate) fn read_usize_if_readable(at: usize) -> Option<usize> {
     if at == 0 || !readable(at, size_of::<usize>()) {
         return None;
     }
@@ -718,6 +723,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         for l in lines {
             line(l);
         }
+    }
+    if to_file && let Some(l) = crate::empty_reads::note() {
+        line(l);
     }
     // A crash a refused commit may explain: the refusal and the system's
     // commit, with what the player can do, before the frames too.

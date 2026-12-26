@@ -52,6 +52,7 @@ mod console_insn;
 mod crash;
 mod crash_dump;
 mod detour;
+pub mod empty_reads;
 mod hookset;
 pub mod frame_batch_take;
 pub mod stream_stop;

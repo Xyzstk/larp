@@ -159,6 +159,12 @@ On `v1.2.3-amd.2`, the startup message ending in `(LARP_COMPILER_GUARD=0: not)` 
 - **What the log says:** in builds after v1.3.1-rc.2 the once-a-minute `memory:` line in `play.log` ends with `process commit N MB; system commit N of N MB`: larp's own commit, and the whole PC's commit against its limit (RAM + page file). When the system commit reaches the limit, allocations fail and the game can crash or stop with an out-of-memory error.
 - **Fix:** keep the page file at **System managed size** on an SSD with free space (`Win+R`, `SystemPropertiesPerformance.exe`, **Advanced > Virtual memory**), or at least **16 GB** on PCs with 16 GB of RAM, and close other memory-heavy apps.
 
+### H. Title-image read of an address below `0x10000` at `+0x3de....` (a script of the game)
+- **What it looks like:** `crashes.log` has an unhandled exception `0xc0000005` at `larp-image-b99f876b74d4a77f.dll+0x3de....` with `read 0x2c`, `read 0x8` or another small number, and `+0x3de2054` as the next frame. It comes while a save, a mission or a chapter loads, or shortly after.
+- **Cause:** a script of the game reads through the address of something that is not there yet, or no longer: a character, a vehicle, an entry of a list.
+- **Fix:** builds that know `LARP_EMPTY_READS` give the script a 0 for it, as if that memory were empty, and the game goes on. `play.log` then has a line that starts with `empty reads:`. The script does go on without what it asked for: if a mission step does not come after that line, load the last save.
+- **If it still ends there:** `LARP_EMPTY_READS=0` is set, or the script did something else than read a value (it wrote, copied a whole block, or called through the address). Those are left alone, as an answer could damage the game's state. Attach the output of `bin\larp.exe zip-logs` to a report, with the mission and what you did before. A crash report that follows an answered read says so in its first lines.
+
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
 Whenever the game exits with **`-2147483645`**, open **`Larp\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file:

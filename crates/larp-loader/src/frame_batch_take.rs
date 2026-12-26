@@ -233,7 +233,7 @@ fn start_reporter() {
 ///
 /// The bounded wait runs between title instructions; preserve last error across
 /// the OS sleep. Logging is drained by a separate thread, never by the handler.
-struct LastErrorOnExit(u32);
+pub(crate) struct LastErrorOnExit(pub(crate) u32);
 
 impl Drop for LastErrorOnExit {
     fn drop(&mut self) {
