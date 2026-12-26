@@ -137,6 +137,12 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
+
+/// The size of the own buffer of a piece of `len` bytes.
+fn own_size(len: u64) -> u64 {
+    (len + TAIL).next_multiple_of(1 << 16)
+}
+
 /// The bytes of a large buffer that get their memory together: large enough
 /// that the pieces made and released each frame map and unmap few of them
 /// (geometry mappings run on the copy queue, behind active graphics/compute
@@ -351,6 +357,8 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
+    /// The size it was made with. An own buffer takes less than its slots' addresses.
+    bytes: u64,
     /// A large buffer's free units: first unit → units, apart.
     free: Option<BTreeMap<u32, u32>>,
     /// A large buffer that is a reserved one: its memory follows its
@@ -609,7 +617,7 @@ impl State {
     fn held_bytes(&self) -> [u64; 3] {
         let of = |rest: &Rest| match rest {
             Rest::Units(_, _, n, _) => u64::from(*n) * UNIT,
-            Rest::Own(slot) => self.buffers.get(slot).map_or(0, |b| u64::from(b.slots) * LARGE),
+            Rest::Own(slot) => self.buffers.get(slot).map_or(0, |b| b.bytes),
         };
         [
             self.pieces.values().map(|p| p.len).sum(),
@@ -759,7 +767,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse, empty_since: None });
+        self.buffers.insert(slot, Buffer { resource, slots, bytes: size, free, sparse, empty_since: None });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -775,7 +783,7 @@ impl State {
     /// where the card has no memory for a chunk it needs.
     fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
         if len > OWN {
-            let size = (len + TAIL).next_multiple_of(1 << 16);
+            let size = own_size(len);
             let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
             return Some((slot, 0, None));
         }
@@ -2436,7 +2444,7 @@ mod tests {
         let id = {
             let mut g = state();
             let s = g.as_mut().unwrap();
-            s.buffers.insert(0, Buffer { resource, slots: 1, free: None, sparse: None, empty_since: None });
+            s.buffers.insert(0, Buffer { resource, slots: 1, bytes: UNIT, free: None, sparse: None, empty_since: None });
             s.pieces[&ADDRESS].id
         };
         let from = bytes.as_ptr() as usize;
@@ -2654,7 +2662,7 @@ mod held_tests {
         let mut s = State { taken: vec![false; 4], ..State::default() };
         s.taken[0] = true;
         let free = Some(BTreeMap::from([(0, UNITS)]));
-        s.buffers.insert(0, Buffer { resource: counted_resource().0, slots: 1, free, sparse: None, empty_since: None });
+        s.buffers.insert(0, Buffer { resource: counted_resource().0, slots: 1, bytes: LARGE, free, sparse: None, empty_since: None });
         assert!(state().replace(s).is_none());
         range
     }
@@ -2872,7 +2880,7 @@ mod held_tests {
                 let s = g.as_mut().unwrap();
                 s.taken[1] = true;
                 let resource = counted_resource().0;
-                s.buffers.insert(1, Buffer { resource, slots: 1, free: None, sparse: None, empty_since: None });
+                s.buffers.insert(1, Buffer { resource, slots: 1, bytes: own_size(OWN + UNIT), free: None, sparse: None, empty_since: None });
                 put(s, 1, 0, OWN + UNIT, None)
             };
             let mut list = Live::default();
@@ -2885,6 +2893,40 @@ mod held_tests {
             assert!(take(1).is_empty());
             assert!(!state().as_ref().unwrap().buffers.contains_key(&1));
             assert_eq!(state().as_ref().unwrap().free_slots(1), Some(1));
+        });
+    }
+
+    /// The addresses an own buffer takes go by whole slots, its memory does not: the report
+    /// counts the memory.
+    #[test]
+    fn a_released_own_buffer_is_counted_by_its_size_and_not_by_its_slots() {
+        alone("a_released_own_buffer_is_counted_by_its_size_and_not_by_its_slots", "1", || {
+            let _range = table();
+            let len = 129 << 20;
+            let size = own_size(len);
+            assert!((len + TAIL..LARGE).contains(&size));
+            let address = {
+                let mut g = state();
+                let s = g.as_mut().unwrap();
+                s.taken[1] = true;
+                let resource = counted_resource().0;
+                s.buffers.insert(1, Buffer { resource, slots: 1, bytes: size, free: None, sparse: None, empty_since: None });
+                put(s, 1, 0, len, None)
+            };
+            let bytes = || state().as_ref().unwrap().held_bytes();
+            assert_eq!(bytes(), [len, 0, 0]);
+            let mut list = Live::default();
+            list.begin();
+            unmade(address);
+            assert_eq!(bytes(), [0, size, 0], "waits for the list");
+            assert!(state().as_ref().unwrap().held_line().contains(" 130 MB wait for lists"));
+            test_mark_submission_started(1);
+            list.end();
+            assert!(take(1).is_empty());
+            assert_eq!(bytes(), [0, 0, size], "waits for the submission");
+            test_finish_submission(1);
+            assert!(take(1).is_empty());
+            assert_eq!(bytes(), [0; 3]);
         });
     }
 
