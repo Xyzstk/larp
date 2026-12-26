@@ -1004,18 +1004,16 @@ mod tests {
         let status = launcher.wait().expect("wait for predecessor launcher");
         assert!(status.success(), "launcher failed: {status}");
 
+        // The marker is there a moment before what is written in it: wait for
+        // the words, not for the file.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !completed.exists() {
+        while std::fs::read(&completed).unwrap_or_default() != b"waited" {
             assert!(
                 std::time::Instant::now() < deadline,
                 "successor did not complete after predecessor exit"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(
-            std::fs::read(&completed).expect("read completion marker"),
-            b"waited"
-        );
         std::fs::remove_dir_all(directory).expect("remove test directory");
     }
     #[test]
