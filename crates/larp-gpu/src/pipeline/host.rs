@@ -524,6 +524,31 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// Whether it draws colour behind the depth test of the title's own view:
+    /// depth format 20 and reversed depth (`GREATER_EQUAL`). In a catalog of
+    /// 83,652 creations its G-buffer, decal, alpha prepass and transparent
+    /// passes are of that kind; shadow maps and the maps seen from above that
+    /// are kept between frames test `LESS`, in other formats. Mirrors and
+    /// reflection probes are of that kind too: their targets tell them apart
+    /// (`crate::draw::State::in_settled_view`).
+    pub(crate) fn tests_view_depth(&self) -> bool {
+        self.targets.NumRenderTargets > 0
+            && self.depth.DepthEnable.as_bool()
+            && self.depth.DepthFunc == D3D12_COMPARISON_FUNC_GREATER_EQUAL
+            && self.depth_format.0 == 20
+    }
+
+    /// A state of [`GraphicsState::tests_view_depth`].
+    #[cfg(test)]
+    pub(crate) fn of_the_view_for_test() -> Self {
+        let mut g = Self::default();
+        g.targets.NumRenderTargets = 1;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        g.depth_format = DXGI_FORMAT(20);
+        g
+    }
+
     /// Console format 118 (`D16_UNORM_S8_UINT`) has no PC equivalent and is
     /// promoted to `D24_UNORM_S8_UINT` (45). In D3D12, `DepthBias` for UNORM
     /// depth formats is scaled by one step. The nearest integer scale
@@ -2930,6 +2955,30 @@ mod quad_mask_tests {
             let mut g = eligible();
             g.samples.Count = count;
             assert!(!g.takes_quad_mask(), "{count} samples");
+        }
+    }
+
+    #[test]
+    fn the_views_depth_test_is_told_from_every_other() {
+        let view = GraphicsState::of_the_view_for_test;
+        assert!(view().tests_view_depth());
+        assert!(!GraphicsState::default().tests_view_depth());
+
+        let mut g = view();
+        g.targets.NumRenderTargets = 0;
+        assert!(!g.tests_view_depth(), "depth alone: a shadow map, a depth prepass");
+        let mut g = view();
+        g.depth.DepthEnable = false.into();
+        assert!(!g.tests_view_depth(), "no depth test: a full-screen pass");
+        for func in [D3D12_COMPARISON_FUNC_LESS, D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_ALWAYS] {
+            let mut g = view();
+            g.depth.DepthFunc = func;
+            assert!(!g.tests_view_depth(), "{func:?}: a map drawn from elsewhere");
+        }
+        for format in [0, 40, 45, 55] {
+            let mut g = view();
+            g.depth_format = DXGI_FORMAT(format);
+            assert!(!g.tests_view_depth(), "depth format {format}");
         }
     }
 

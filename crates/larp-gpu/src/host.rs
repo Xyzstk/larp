@@ -5297,6 +5297,9 @@ fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
 /// creation call for each. They are counted when the creation is made, not
 /// when the wait ends: a wait that ran out of its budget ends in one line
 /// and its creation may be counted in a later one, beside no ended wait.
+/// Last, where there are any, the draws left out in the stretch while their
+/// pipeline was being made, and the longest time an object was missing for
+/// that, of those whose pipeline was made in the stretch.
 fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
     (s != crate::pipeline::SinceReport::default()).then(|| {
         let mut line = format!(
@@ -5323,6 +5326,12 @@ fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
                 s.in_play_from_blob_us as f64 / 1e3,
                 s.in_play_compiled,
                 s.in_play_compiled_us as f64 / 1e3,
+            ));
+        }
+        if s.left_out > 0 || s.missing_ms > 0 {
+            line.push_str(&format!(
+                "; {} draws left out while their pipeline was made, an object missing for up to {} ms",
+                s.left_out, s.missing_ms,
             ));
         }
         line
@@ -33012,6 +33021,15 @@ mod meter_tests {
         let compiled_time_only = SinceReport { in_play_compiled_us: 1_500, ..SinceReport::default() };
         assert!(pipelines_line(compiled_time_only)
             .is_some_and(|l| l.ends_with("; in play: 0 from their blob (0.0 ms), 0 compiled (1.5 ms)")));
+        // Draws left out, an object missing for 1.2 s; either alone is said too (a pipeline can
+        // be made in a later stretch than the last draw it cost).
+        for (left_out, missing_ms) in [(80, 1200), (80, 0), (0, 1200)] {
+            let missing = SinceReport { left_out, missing_ms, ..SinceReport::default() };
+            let end = format!(
+                "0 queued; {left_out} draws left out while their pipeline was made, an object missing for up to {missing_ms} ms"
+            );
+            assert!(pipelines_line(missing).is_some_and(|l| l.ends_with(&end)), "{end}");
+        }
         // None in play: the line ends at the queue.
         let none = SinceReport { made: 5, ..SinceReport::default() };
         assert!(pipelines_line(none).is_some_and(|l| l.ends_with("0 queued")));

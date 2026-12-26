@@ -1,9 +1,16 @@
-//! A grace window for non-lasting graphics pipelines that missed the frame's
-//! wait budget (`LARP_PIPELINE_GRACE_MS`, off by default).
+//! What `LARP_PIPELINE_GRACE_MS` says: which draws stay out while their pipeline
+//! is being made, instead of holding the frame.
+//!
+//! By default those the title is known to make again in every frame
+//! ([`redraws`], `make::Pending::redrawn`), for as long as the making takes
+//! (`make::skip_until_made`); `0` has them wait as every other draw does.
+//!
+//! A number of milliseconds adds a grace window for all other non-lasting
+//! graphics pipelines that missed the frame's wait budget.
 //!
 //! Ported from larp-frontier / larp-more-better v0.6.3 (`viking_drop.rs`, by
 //! CuddlyBlanket, GPL-3.0-or-later), as carried in Amelo32's fork (`frontier`
-//! branch). There it is on by default; here it is opt-in, because this title
+//! branch). There it is on by default; here the window is opt-in, because this title
 //! build waits for every pipeline (`make::waits_for_all`): dropping work the
 //! title sets up once and carries across frames left hair and lighting wrong.
 //!
@@ -22,7 +29,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// The switch: the window in milliseconds; unset, empty, `0` or not a number is off.
+/// The switch: the window in milliseconds; unset, empty, `0` or not a number is no window.
 pub(crate) const SWITCH: &str = "LARP_PIPELINE_GRACE_MS";
 
 /// Distinct title frames a pipeline must have lost draws in before its window
@@ -53,6 +60,32 @@ pub(crate) fn window() -> Option<Duration> {
 /// was set and nothing defaulted (so an Arc's 8 ms default stays).
 pub(crate) fn budget(given: Option<Duration>, set: bool, window_on: bool) -> Option<Duration> {
     given.or_else(|| (window_on && !set).then_some(IMPLIED_BUDGET))
+}
+
+/// What the first draw left out by default waits in its frame where no wait budget is set
+/// or defaulted. The pipelines waited for in play in 20 players' runs came from their
+/// blob in 10 ms on average: most make the frame that asks for them.
+const FIRST_WAIT: Duration = Duration::from_millis(16);
+
+fn parse_redraws(raw: Option<&std::ffi::OsStr>) -> bool {
+    use larp_core::switch::{on_off, unquoted};
+    raw.and_then(std::ffi::OsStr::to_str).and_then(|text| on_off(unquoted(text))) != Some(false)
+}
+
+/// Whether draws the title makes again in every frame are left out while their pipeline is
+/// being made: unless the switch is `0`.
+pub(crate) fn redraws() -> bool {
+    parse_redraws(std::env::var_os(SWITCH).as_deref())
+}
+
+/// The first wait of those draws, with [`redraws`] in `on` and `given` and `set` as for
+/// [`budget`]; `None` if they wait in full, also with `LARP_PIPELINE_WAIT_MS=0`, which asks
+/// for just that.
+pub(crate) fn redraw_budget(on: bool, given: Option<Duration>, set: bool) -> Option<Duration> {
+    if !on {
+        return None;
+    }
+    given.or_else(|| (!set).then_some(FIRST_WAIT))
 }
 
 /// One pipeline's window: when it first lost a draw (ms, `crate::host::now_ms`) and
@@ -173,6 +206,30 @@ mod tests {
         assert_eq!(budget(None, true, true), None, "LARP_PIPELINE_WAIT_MS=0 keeps the unbounded wait");
         assert_eq!(budget(arc, false, true), arc, "an Arc's default stays");
         assert_eq!(budget(Some(Duration::from_millis(16)), true, true), Some(Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn redrawn_draws_stay_out_unless_the_switch_is_off() {
+        let of = |text: &str| parse_redraws(Some(text.as_ref()));
+        assert!(parse_redraws(None));
+        for on in ["", " ", "3000", "\"3000\"", "1", "on", "soon"] {
+            assert!(of(on), "{on:?}");
+        }
+        for off in ["0", " 0 ", "\"0\"", "off", "no"] {
+            assert!(!of(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn redrawn_draws_have_a_first_wait_unless_a_full_one_is_asked_for() {
+        let ms = Duration::from_millis;
+        assert_eq!(redraw_budget(true, None, false), Some(ms(16)));
+        assert_eq!(redraw_budget(true, Some(ms(8)), false), Some(ms(8)), "an Arc's default stays");
+        assert_eq!(redraw_budget(true, Some(ms(12)), true), Some(ms(12)));
+        assert_eq!(redraw_budget(true, None, true), None, "LARP_PIPELINE_WAIT_MS=0 is the full wait");
+        for given in [None, Some(ms(8))] {
+            assert_eq!(redraw_budget(false, given, false), None, "LARP_PIPELINE_GRACE_MS=0");
+        }
     }
 
     fn lost_in(g: &Grace, frames: std::ops::Range<u64>, at: u64) {

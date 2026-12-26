@@ -11,7 +11,9 @@
 //!
 //! A draw or dispatch whose pipeline is still not made (a first run has no
 //! list, and the title creates its second batch 23 s before its world)
-//! asks for it ahead of the queue and waits ([`ready`]).
+//! asks for it ahead of the queue and waits ([`ready`]), or, where the title
+//! draws the same again in every frame, is left out until it is made
+//! ([`skip_until_made`]).
 //!
 //! By default, a graphics pipeline made before any draw asked for it is released as
 //! soon as it is made ([`Pending::make`]): what its making leaves is its
@@ -88,6 +90,12 @@ pub(crate) struct Pending {
     dropped_frame: AtomicU64,
     /// Lazy state for its grace window after a missed budget (LARP_PIPELINE_GRACE_MS).
     grace: OnceLock<Box<super::grace::Grace>>,
+    /// Whether the title draws with it anew in every frame, in its own view
+    /// ([`Pending::redrawn`]).
+    redrawn: OnceLock<bool>,
+    /// When (host ms) the first of those draws was left out ([`skip_until_made`]);
+    /// 0 while none was.
+    left_out_ms: AtomicU64,
     /// A title thread waited for it ([`waiting_for`]): its creation counts
     /// towards the in-play split, whichever thread made it
     /// ([`super::blobs::in_play`]).
@@ -152,6 +160,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             grace: OnceLock::new(),
+            redrawn: OnceLock::new(),
+            left_out_ms: AtomicU64::new(0),
             waited: AtomicBool::new(false),
             base: None,
             new_shaders: AtomicU64::new(0),
@@ -193,6 +203,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             grace: OnceLock::new(),
+            redrawn: OnceLock::new(),
+            left_out_ms: AtomicU64::new(0),
             waited: AtomicBool::new(false),
             base: Some(base.clone()),
             new_shaders: AtomicU64::new(0),
@@ -477,6 +489,10 @@ impl Pending {
         if self.made.set(made).is_err() || self.computes() {
             return;
         }
+        let left_out = self.left_out_ms.load(Ordering::Relaxed);
+        if left_out != 0 {
+            MISSING_MS.fetch_max(crate::host::now_ms().saturating_sub(left_out), Ordering::Relaxed);
+        }
         // New admissions now see the terminal result. Finish accounting for any
         // admission that saw an unfinished pipeline while it held QUEUE.
         let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -561,6 +577,23 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    }
+
+    /// Whether the title makes the draws with it again in every frame where
+    /// they go into its own view, as far as the pipeline tells: a mesh and a
+    /// pixel program that write colour behind the view's depth test
+    /// ([`GraphicsState::tests_view_depth`]) and store nothing elsewhere. Not
+    /// what is drawn or dispatched once ([`Pending::lasting`]) and not the
+    /// culling chain, whose counters later draws read. A quad mask variant has
+    /// no state of its own: its base pipeline draws for it meanwhile.
+    fn redrawn(&self) -> bool {
+        *self.redrawn.get_or_init(|| {
+            matches!(self.shaders.as_slice(), [mesh, pixel] if (mesh.stage, pixel.stage) == ("mesh", "pixel"))
+                && !self.lasting()
+                && !super::requires_cull_wait(&self.shaders)
+                && self.graphics.as_deref().is_some_and(GraphicsState::tests_view_depth)
+                && !self.shaders.iter().any(|s| s.stores())
+        })
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -1383,7 +1416,10 @@ fn run_first_use_wait(
 
 /// The observed state after the first-use wait: no value while making,
 /// a refused pipeline, or the host pipeline. Queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
+/// `in_view`: whether it is for a draw into the view the title draws again in
+/// every frame (`crate::draw::State::in_settled_view`), asked only while the
+/// pipeline is not made.
+pub(crate) fn ready(p: &Arc<Pending>, in_view: impl FnOnce() -> bool) -> Option<&Option<HostPipeline>> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -1406,7 +1442,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
         // ([`waiting_for`]): a frame's budget used up returns without.
         // When worker spawning failed (`!workers()`), `start` already built `p`
         // synchronously; re-check before applying any budget/wait path.
-        if p.made.get().is_none() {
+        if p.made.get().is_none()
+            && !redraw_budget().is_some_and(|budget| {
+                world_stands() && p.redrawn() && in_view()
+                    && skip_until_made(p, WORKERS.load(Ordering::Relaxed), || wait_in_frame(p, frame, budget))
+            })
+        {
             run_first_use_wait(
                 p,
                 || {
@@ -1463,6 +1504,83 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
         }
     }
     p.made.get()
+}
+
+/// Draws left out by [`skip_until_made`] since the last report, and the longest time
+/// (ms) from a pipeline's first one until it was made, of those made since.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static MISSING_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Leaves a draw out that the title makes again in the next frame
+/// ([`Pending::redrawn`], in its settled view), in every frame until a worker
+/// has made `p`, which [`ready`] has queued ahead of everything not asked for.
+/// Only the first ask waits (`wait`, a part of a frame): most pipelines come
+/// from their blob in that time. There is no full wait later: the draw comes
+/// again anyway, and a driver's compile can take 20 seconds.
+///
+/// False if no worker is left to make it: the draw then waits like any other,
+/// whose title thread makes the pipeline itself ([`wait_for`]).
+fn skip_until_made(p: &Pending, workers: u64, wait: impl FnOnce()) -> bool {
+    if workers == 0 {
+        return false;
+    }
+    if p.left_out_ms.load(Ordering::Relaxed) == 0 {
+        wait();
+    }
+    if p.made.get().is_none() {
+        // At normal priority from here on, as for a thread that waits
+        // ([`until_made`]); a worker that takes it later raises itself.
+        boost_maker(p);
+        let now = crate::host::now_ms().max(1);
+        let _ = p.left_out_ms.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+        LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Waits for `p` for what `budget` leaves of frame `frame` ([`left_of_frame`]).
+fn wait_in_frame(p: &Pending, frame: u64, budget: Duration) {
+    static FIRST: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    let started = Instant::now();
+    let left = left_of_frame(&mut FIRST.lock().unwrap_or_else(|e| e.into_inner()), frame, started, budget);
+    if left.is_zero() {
+        return;
+    }
+    let _zone = larp_tracy::zone!("pipeline: wait before a draw is left out");
+    waits().begin();
+    waiting_for(p);
+    until_made(p, started, left);
+    let us = started.elapsed().as_micros() as u64;
+    BLOCKED_US.fetch_add(us, Ordering::Relaxed);
+    waits().end(us);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, us);
+}
+
+/// What is left at `now` of the `budget` of frame `frame`, which runs from the
+/// frame's first wait (`first`) for all threads at once: those that record side
+/// by side wait side by side, and the frame is held for one budget at most. A
+/// frame older than the newest has none left.
+fn left_of_frame(first: &mut Option<(u64, Instant)>, frame: u64, now: Instant, budget: Duration) -> Duration {
+    match *first {
+        Some((newest, _)) if frame < newest => Duration::ZERO,
+        Some((newest, began)) if frame == newest => budget.saturating_sub(now.saturating_duration_since(began)),
+        _ => {
+            *first = Some((frame, now));
+            budget
+        }
+    }
+}
+
+/// Whether the title is past building its world, as far as its pipelines tell:
+/// its render phases are built, none are being built again, and its start
+/// menu is not held.
+fn world_stands() -> bool {
+    world_stands_in(PHASES_DONE.load(Ordering::Relaxed), IN_PHASES_CREATE.load(Ordering::Relaxed), holding_input())
+}
+
+fn world_stands_in(phases_done: bool, building: bool, held: bool) -> bool {
+    phases_done && !building && !held
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1694,6 +1812,26 @@ fn pipeline_wait_budget() -> Option<Duration> {
     })
 }
 
+/// What the first draw of a pipeline of [`Pending::redrawn`] waits in its frame
+/// before it is left out ([`skip_until_made`]); `None` if it waits as every other
+/// draw does ([`super::grace::redraws`]).
+fn redraw_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
+        let set = raw.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let given = parse_wait_budget_for(raw.as_deref(), crate::host::is_intel_battlemage());
+        let budget = super::grace::redraw_budget(super::grace::redraws(), given, set);
+        tracing::info!(
+            on = budget.is_some(),
+            first_wait_ms = budget.map_or(0, |d| d.as_millis() as u64),
+            "pipelines: in play, draws the title makes again in every frame are left out until the workers have made \
+             their pipeline (LARP_PIPELINE_GRACE_MS=0: they wait for it)"
+        );
+        budget
+    })
+}
+
 /// How compute pipelines are retained after being made (`LARP_KEEP_COMPUTE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeepCompute {
@@ -1781,6 +1919,10 @@ fn keep_compute(key: &str) -> bool {
 /// pipeline is rare (18 first drops in all of it) and costs one load or
 /// compile (a tenth of a second mostly; graphics ones are made on the
 /// waiting thread), so it is waited for too.
+///
+/// Except by a draw the title is known to make again in the next frame, in
+/// play: that one is left out until the workers have made its pipeline
+/// ([`skip_until_made`]).
 ///
 /// Read once: the runner tells the heartbeat ([`feed_watchdog_at`]) after
 /// loading the title's image and before the title runs, so no draw or
@@ -2065,6 +2207,11 @@ pub(crate) struct SinceReport {
     /// The same, compiled without a blob.
     pub(crate) in_play_compiled: u64,
     pub(crate) in_play_compiled_us: u64,
+    /// Draws left out while their pipeline was being made ([`skip_until_made`]), and
+    /// of the pipelines made in the stretch the longest time (ms) from the
+    /// first of them until it was made: how long an object was missing.
+    pub(crate) left_out: u64,
+    pub(crate) missing_ms: u64,
 }
 
 /// The pipelines made and the ended waits since the last call, and what is
@@ -2091,6 +2238,8 @@ pub(crate) fn since_report() -> SinceReport {
         in_play_from_blob_us: in_play.from_blob_us,
         in_play_compiled: in_play.compiled,
         in_play_compiled_us: in_play.compiled_us,
+        left_out: LEFT_OUT.swap(0, Ordering::Relaxed),
+        missing_ms: MISSING_MS.swap(0, Ordering::Relaxed),
     }
 }
 
@@ -11112,6 +11261,207 @@ mod tests {
             run_budgeted_wait_graced(false, false, &unbudgeted.dropped_frame, 11, None, false, || Some(Ticket::FIRST), |_| panic!(), || false, |_, _| panic!()),
             BudgetedWait::DefaultPath
         );
+    }
+
+    /// A shader of `stage` whose translation stores to buffers, by address or to textures.
+    fn translated_stage(stage: &'static str, hash: &str, stores: [bool; 3]) -> Arc<Shader> {
+        let host = larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_srvs: Vec::new(),
+        };
+        let meta = crate::shader_cache::NativeMeta {
+            used: Vec::new(),
+            stores: stores[0],
+            stores_by_address: stores[1],
+            stores_images: stores[2],
+            threads: None,
+            depth_first: false,
+            diag: None,
+        };
+        Shader::for_test(stage, hash, super::super::translated_from_meta(host, meta), None)
+    }
+
+    /// A pipeline of `shaders` that draws as the title's own view does.
+    fn of_the_view(shaders: Vec<Arc<Shader>>) -> Arc<Pending> {
+        Arc::new(Pending::new(shaders, Some(Arc::new(GraphicsState::of_the_view_for_test()))))
+    }
+
+    /// An object of the title's view: a mesh and a pixel program that store nothing.
+    fn object() -> Arc<Pending> {
+        of_the_view(vec![translated_stage("mesh", "m", [false; 3]), translated_stage("pixel", "p", [false; 3])])
+    }
+
+    #[test]
+    fn only_objects_drawn_into_the_view_are_redrawn() {
+        let none = [false; 3];
+        let mesh = || translated_stage("mesh", "m", none);
+        let pixel = || translated_stage("pixel", "p", none);
+        assert!(object().redrawn());
+
+        // Another kind of draw or dispatch: full-screen and vertex passes, depth alone, compute.
+        for (what, shaders) in [
+            ("vertex and pixel", vec![translated_stage("vertex", "v", none), pixel()]),
+            ("mesh alone", vec![mesh()]),
+            ("pixel alone", vec![pixel()]),
+            ("compute", vec![translated_stage("compute", "c", none)]),
+            ("amplification", vec![translated_stage("amplification", "a", none), mesh(), pixel()]),
+        ] {
+            assert!(!of_the_view(shaders).redrawn(), "{what}");
+        }
+        // Drawn once by the title.
+        let bake = translated_stage("pixel", crate::draw::BAKE_PIXEL_SHADERS[0], none);
+        assert!(!of_the_view(vec![mesh(), bake]).redrawn(), "a lasting one");
+        // The culling chain.
+        let mut cull = pixel();
+        Arc::get_mut(&mut cull).unwrap().cull = true;
+        assert!(!of_the_view(vec![mesh(), cull]).redrawn(), "the culling chain");
+        // Something else reads what these store.
+        for (what, stores) in [("buffers", [true, false, false]), ("addresses", [false, true, false]), ("textures", [false, false, true])] {
+            assert!(!of_the_view(vec![mesh(), translated_stage("pixel", "p", stores)]).redrawn(), "a pixel program that stores to {what}");
+            assert!(!of_the_view(vec![translated_stage("mesh", "m", stores), pixel()]).redrawn(), "a mesh program that stores to {what}");
+        }
+        let unknown = pending("pixel", "not translated, no container").shaders[0].clone();
+        assert!(!of_the_view(vec![mesh(), unknown]).redrawn(), "a program whose code is not known");
+        // Another depth test ([`GraphicsState::tests_view_depth`]), or no state.
+        assert!(!Pending::new(vec![mesh(), pixel()], Some(Arc::new(GraphicsState::default()))).redrawn(), "a shadow map's state");
+        assert!(!Pending::new(vec![mesh(), pixel()], None).redrawn(), "no state");
+        assert!(!Pending::quad_of(&object()).redrawn(), "a quad mask variant");
+    }
+
+    #[test]
+    fn the_world_stands_once_its_phases_are_built_and_the_menu_is_given() {
+        assert!(world_stands_in(true, false, false));
+        assert!(!world_stands_in(false, false, false), "not built yet");
+        assert!(!world_stands_in(true, true, false), "being built again");
+        assert!(!world_stands_in(true, false, true), "the start menu is held");
+    }
+
+    #[test]
+    fn a_frames_wait_runs_out_once_for_all_threads() {
+        let ms = Duration::from_millis;
+        let budget = ms(16);
+        let began = Instant::now();
+        let mut first = None;
+        assert_eq!(left_of_frame(&mut first, 10, began, budget), budget);
+        // Threads beside it, and later draws of the frame: the same 16 ms, not another.
+        assert_eq!(left_of_frame(&mut first, 10, began + ms(4), budget), ms(12));
+        assert_eq!(left_of_frame(&mut first, 10, began + ms(4), budget), ms(12));
+        assert_eq!(left_of_frame(&mut first, 10, began + ms(16), budget), Duration::ZERO);
+        // The next frame's own; a thread still at the older frame gets nothing and takes none of it.
+        assert_eq!(left_of_frame(&mut first, 11, began + ms(20), budget), budget);
+        assert_eq!(left_of_frame(&mut first, 10, began + ms(20), budget), Duration::ZERO);
+        assert_eq!(left_of_frame(&mut first, 11, began + ms(25), budget), ms(11));
+    }
+
+    /// The counts are the process's: alone in one of its own.
+    #[test]
+    fn a_draw_left_out_waits_once_and_stays_out_until_a_worker_made_its_pipeline() {
+        super::super::isolated_pipeline_test(&[], || {
+            let taken = || (LEFT_OUT.swap(0, Ordering::Relaxed), MISSING_MS.swap(0, Ordering::Relaxed));
+            let p = object();
+            let mut waits = 0;
+            assert!(skip_until_made(&p, 1, || waits += 1));
+            assert_eq!(waits, 1, "the first ask waits its part of the frame");
+            // For as many frames as it takes: no later ask waits, none waits in full.
+            for _ in 0..1000 {
+                assert!(skip_until_made(&p, 1, || panic!("a later ask waits")));
+            }
+            assert_eq!(taken(), (1001, 0), "missing still: its time is told once it is made");
+            // Not even while it is still being made: with no worker left the draw goes the way of
+            // every other one, and its thread makes the pipeline.
+            assert!(!skip_until_made(&p, 0, || panic!("waits here")));
+            assert_eq!(taken(), (0, 0));
+            std::thread::sleep(Duration::from_millis(60));
+            p.publish(None);
+            let (left_out, missing) = taken();
+            assert_eq!(left_out, 0);
+            assert!(missing >= 40, "missing since its first draw: {missing} ms");
+
+            // Made within the first wait: nothing was left out.
+            let quick = object();
+            assert!(skip_until_made(&quick, 1, || quick.publish(None)));
+            assert_eq!(quick.left_out_ms.load(Ordering::Relaxed), 0);
+            assert_eq!(taken(), (0, 0));
+            // With no worker from the start nothing is left out either.
+            assert!(!skip_until_made(&object(), 0, || panic!("waits here")));
+            assert_eq!(taken(), (0, 0));
+        });
+    }
+
+    #[test]
+    fn a_draw_left_out_raises_the_worker_that_makes_its_pipeline() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        super::super::isolated_pipeline_test(&[], || {
+            // SAFETY: plain reads of our own thread's priority.
+            let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            // This thread stands for worker 5, below normal as they are in play.
+            register_worker(5);
+            assert!(set_own_thread_priority(false));
+            assert_eq!(priority(), THREAD_PRIORITY_BELOW_NORMAL);
+            let p = object();
+            assert!(skip_until_made(&p, 1, || {}));
+            assert_eq!(priority(), THREAD_PRIORITY_BELOW_NORMAL, "no worker makes it yet");
+            p.maker.store(worker_id(5), Ordering::SeqCst);
+            assert!(skip_until_made(&p, 1, || {}));
+            assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+        });
+    }
+
+    /// An object in play whose pipeline was taken by a maker that does not end.
+    fn object_never_made() -> Arc<Pending> {
+        assert!(workers());
+        PHASES_DONE.store(true, Ordering::Relaxed);
+        let p = object();
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p
+    }
+
+    #[test]
+    fn ready_leaves_objects_out_in_play_by_default() {
+        super::super::isolated_pipeline_test(&[("LARP_PIPELINE_GRACE_MS", ""), ("LARP_PIPELINE_WAIT_MS", "")], || {
+            let left_out = || LEFT_OUT.load(Ordering::Relaxed);
+            let p = object_never_made();
+            for _ in 0..50 {
+                assert!(ready(&p, || true).is_none());
+            }
+            assert_eq!(left_out(), 50);
+            // The same pipeline in a mirror or a probe face: that draw waits.
+            let began = Instant::now();
+            assert!(ready(&p, || false).is_none());
+            assert!(began.elapsed() >= Duration::from_millis(100), "{:?}", began.elapsed());
+            // Nothing is left out while the title builds its world.
+            PHASES_DONE.store(false, Ordering::Relaxed);
+            assert!(ready(&p, || panic!("the draw's targets are not looked at")).is_none());
+            assert_eq!(left_out(), 50);
+            p.publish(None);
+            assert!(matches!(ready(&p, || panic!("not asked for one made")), Some(None)));
+        });
+    }
+
+    #[test]
+    fn ready_leaves_nothing_out_with_the_switch_off() {
+        super::super::isolated_pipeline_test(&[("LARP_PIPELINE_GRACE_MS", "0"), ("LARP_PIPELINE_WAIT_MS", "")], || {
+            let p = object_never_made();
+            let began = Instant::now();
+            assert!(ready(&p, || panic!("the draw's targets are not looked at")).is_none());
+            assert!(began.elapsed() >= Duration::from_millis(100), "{:?}", began.elapsed());
+            assert_eq!(LEFT_OUT.load(Ordering::Relaxed), 0);
+        });
     }
 
     #[test]

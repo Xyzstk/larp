@@ -528,6 +528,37 @@ fn own_sizes_at(packed: u64, width: i32, height: i32) -> Option<((i32, i32), (i3
 }
 
 #[cfg(test)]
+mod view_tests {
+    use super::Viewed;
+
+    fn run(frames: impl IntoIterator<Item = u64>) -> Viewed {
+        frames.into_iter().fold(None, |run, frame| Some(Viewed::after(run, frame))).expect("a frame")
+    }
+
+    #[test]
+    fn a_view_is_settled_after_a_second_or_two_of_frames() {
+        assert!(!run([100]).settled(100));
+        assert!(!run(100..160).settled(160), "the first frames behind a loading screen");
+        assert!(run(100..=160).settled(161));
+        // Lists of a frame are recorded beside the next one's.
+        assert!(run(100..=160).settled(160 + Viewed::BREAK));
+        assert!(run((100..=160).step_by(2)).settled(161));
+        assert!(run((100..=160).chain([159, 160])).settled(161), "a frame older than the last");
+    }
+
+    #[test]
+    fn a_break_starts_over() {
+        let played = run(100..=1000);
+        assert!(!played.settled(1001 + Viewed::BREAK), "nothing upscaled for some frames");
+        // A loading screen or a map, then the view again.
+        let again = Viewed::after(Some(played), 1100);
+        assert_eq!(again, Viewed { first: 1100, last: 1100 });
+        assert!(!again.settled(1100));
+        assert_eq!(Viewed::after(Some(played), 1000 + Viewed::BREAK).first, 100, "no break yet");
+    }
+}
+
+#[cfg(test)]
 mod own_scale_tests {
     use super::{DLSS, OWN, own_scale_waits, own_sizes_at};
 
@@ -1722,6 +1753,48 @@ static SANITIZED_SCALARS: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// The frames the title has upscaled its view in without a break.
+static VIEWED: Mutex<Option<Viewed>> = Mutex::new(None);
+
+/// A run of frames with a dispatch in each: its first and its last frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Viewed {
+    first: u64,
+    last: u64,
+}
+
+impl Viewed {
+    /// More frames than this without a dispatch end the run: the title shows something else (a
+    /// loading screen, its map) and draws its view anew after it. A list is recorded a frame or
+    /// two apart from the frame counted now.
+    const BREAK: u64 = 4;
+    /// The frames after which a run is the title's view as it is played, and no longer the first
+    /// frames behind a loading screen.
+    const SETTLED: u64 = 60;
+
+    /// The run after a dispatch in `frame`.
+    fn after(run: Option<Self>, frame: u64) -> Self {
+        match run {
+            Some(run) if frame.saturating_sub(run.last) <= Self::BREAK => Self { last: run.last.max(frame), ..run },
+            _ => Self { first: frame, last: frame },
+        }
+    }
+
+    /// Whether `frame` is one of a settled run.
+    fn settled(self, frame: u64) -> bool {
+        frame.saturating_sub(self.last) <= Self::BREAK && self.last - self.first >= Self::SETTLED
+    }
+}
+
+/// The render size of the view the title upscales in every frame, while it does so for some time
+/// already ([`Viewed`]). The upscaler puts each frame together from a new one of that size, with a
+/// new jitter, so whatever the title draws into targets of that size it draws again in the next
+/// frame. `None` without a dispatch, as with the title's own upscaler.
+pub(crate) fn settled_view(frame: u64) -> Option<[u32; 2]> {
+    let run = (*VIEWED.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let size = [SIZES[0].load(Relaxed), SIZES[1].load(Relaxed)];
+    (run.settled(frame) && !size.contains(&0)).then_some(size)
+}
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposures since the last report.
@@ -3017,6 +3090,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
+    }
+    {
+        let mut viewed = VIEWED.lock().unwrap_or_else(|e| e.into_inner());
+        *viewed = Some(Viewed::after(*viewed, crate::frame::current()));
     }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());

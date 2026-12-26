@@ -699,6 +699,22 @@ impl Shader {
         done.map(|t| t.code)
     }
 
+    /// Whether its console program can store to memory or to textures, true
+    /// when its code is not known. From the translation if it is there, else
+    /// read from the container.
+    fn stores(&self) -> bool {
+        use larp_shader::{Container, FourCC};
+        if let Some(Some(t)) = self.translated.get() {
+            return t.stores || t.stores_by_address || t.stores_images;
+        }
+        let programs = Container::parse(&self.container)
+            .ok()
+            .and_then(|c| larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok())
+            .unwrap_or_default();
+        let meta = crate::shader_cache::native_meta(&programs, None);
+        meta.stores || meta.stores_by_address || meta.stores_images
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(
         stage: &'static str,
@@ -1074,7 +1090,7 @@ fn observed_host_pipeline<'a>(this: This) -> Option<&'a Option<host::HostPipelin
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    make::ready(&pipeline(this).host, || false)
 }
 
 /// Non-blocking peek of a title pipeline's host pipeline: returns `Some` only
@@ -1098,7 +1114,7 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))?.as_ref()
+    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))), || false)?.as_ref()
 }
 
 /// `p`, the host pipeline of title pipeline `this` or its quad mask variant, with every buffer
@@ -1347,10 +1363,15 @@ fn observed_result<T>(observed: Option<&Option<T>>) -> Result<&T, Lost> {
     }
 }
 
-/// The host pipeline of a draw, or its observed absence.
+/// The host pipeline of a draw, or its observed absence. `in_view`: whether
+/// the draw goes into the view the title draws again in every frame, asked
+/// only while its pipeline is not made ([`make::ready`]).
 #[inline]
-pub(crate) fn host_pipeline_for_draw<'a>(this: This) -> Result<&'a host::HostPipeline, Lost> {
-    observed_result(observed_host_pipeline(this))
+pub(crate) fn host_pipeline_for_draw<'a>(
+    this: This,
+    in_view: impl FnOnce() -> bool,
+) -> Result<&'a host::HostPipeline, Lost> {
+    observed_result(if this.is_null() { None } else { make::ready(&pipeline(this).host, in_view) })
 }
 
 /// The shader that makes a pipeline's draws ones the title makes only once.

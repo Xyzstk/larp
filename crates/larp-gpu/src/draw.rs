@@ -7213,12 +7213,29 @@ impl State {
         Prepare::Dropped
     }
 
+    /// Whether a draw on `list` goes into the view the title draws again in
+    /// every frame, and only there: each colour target and the depth target
+    /// is as large as what its upscaler reads ([`crate::dlss::settled_view`]),
+    /// and no occlusion query counts what it draws. A mirror, a face of a
+    /// reflection probe, an impostor or a place in an atlas may be drawn once
+    /// and has a size of its own.
+    #[cold]
+    fn in_settled_view(&self, list: &HostList) -> bool {
+        let Some(view) = crate::dlss::settled_view(crate::frame::current()) else { return false };
+        let depth = self.depth_view.map(|record| host_size(crate::resource::host_resource(record.resource)));
+        let targets = self.target_views.iter().filter(|record| !record.resource.is_null()).map(|record| {
+            let first = first_level_format(record.desc().as_ref()) != 0;
+            if first { host_size(crate::resource::host_resource(record.resource)) } else { [0; 2] }
+        });
+        fills_view(view, list.queries().open(), depth, targets)
+    }
+
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Prepare {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return self.lost(Lost::Skipped);
         }
-        let p = match crate::pipeline::host_pipeline_for_draw(self.pipeline as This) {
+        let p = match crate::pipeline::host_pipeline_for_draw(self.pipeline as This, || self.in_settled_view(list)) {
             Ok(p) => p,
             Err(why) => return self.lost(why),
         };
@@ -11894,7 +11911,7 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let p = match crate::pipeline::host_pipeline_for_draw(self.pipeline as This) {
+        let p = match crate::pipeline::host_pipeline_for_draw(self.pipeline as This, || self.in_settled_view(list)) {
             Ok(p) => p,
             Err(why) => {
                 if kind == DISPATCH {
@@ -12775,6 +12792,28 @@ fn lasts_of(steady: Option<Steady>) -> Lasts {
     steady.map_or(Lasts::Counts, Steady::lasts)
 }
 
+/// The size of a target's host texture; 0 by 0 without one.
+fn host_size(host: Option<&ID3D12Resource>) -> [u32; 2] {
+    // SAFETY: a live host texture.
+    host.map(|t| unsafe { t.GetDesc() }).map_or([0; 2], |d| [u32::try_from(d.Width).unwrap_or(0), d.Height])
+}
+
+/// Whether a draw not counted by an occlusion query (`queried`) has a depth
+/// target and colour targets of these sizes, at least one, all as large as the
+/// title's view.
+fn fills_view(
+    view: [u32; 2],
+    queried: bool,
+    depth: Option<[u32; 2]>,
+    targets: impl Iterator<Item = [u32; 2]>,
+) -> bool {
+    let mut targets = targets.peekable();
+    !queried
+        && depth == Some(view)
+        && targets.peek().is_some()
+        && targets.all(|size| size == view)
+}
+
 /// One target of a bind that may be the title's G-buffer pass: its title
 /// texture, the host texture that stands for it now, and the format it is
 /// drawn through.
@@ -12783,8 +12822,7 @@ fn gbuffer_target(
     host: Option<&ID3D12Resource>,
     view: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
 ) -> crate::rr::gbuffer::Target {
-    // SAFETY: a live host texture.
-    let size = host.map(|t| unsafe { t.GetDesc() }).map_or([0; 2], |d| [u32::try_from(d.Width).unwrap_or(0), d.Height]);
+    let size = host_size(host);
     let copy = host.and_then(|_| crate::resource::host_copy(title));
     crate::rr::gbuffer::Target {
         title: title as usize,
@@ -14118,6 +14156,24 @@ mod tests {
         assert_eq!(first_level_format(None), 0);
         let none = gbuffer_target(std::ptr::without_provenance(0x100), None, Some(&flat(0, 0)));
         assert_eq!((none.title, none.host, none.size), (0x100, 0, [0; 2]));
+    }
+
+    #[test]
+    fn a_draw_goes_into_the_view_only_with_every_target_of_its_size() {
+        let view = [2228, 1254];
+        let of = |depth, targets: &[[u32; 2]]| fills_view(view, false, depth, targets.iter().copied());
+        assert!(of(Some(view), &[view]));
+        assert!(of(Some(view), &[view; 6]));
+        assert!(!of(Some(view), &[]), "no colour target");
+        assert!(!of(None, &[view]), "no depth target");
+        // A mirror or probe face, an atlas, a target without a host texture, one of the lower levels.
+        for other in [[1114, 627], [256, 256], [4096, 4096], [2228, 1255], [2227, 1254], [0, 0]] {
+            assert!(!of(Some(other), &[other; 6]), "{other:?}");
+            assert!(!of(Some(view), &[view, other]), "{other:?} beside the view's");
+            assert!(!of(Some(other), &[view]), "a depth target of {other:?}");
+        }
+        assert!(!fills_view(view, true, Some(view), [view].into_iter()), "an occlusion query counts it");
+        assert_eq!(host_size(None), [0; 2]);
     }
 
     #[test]
