@@ -72,6 +72,22 @@ pub(crate) fn is_windows_rdna3() -> bool {
     WINDOWS_RDNA3.load(Ordering::Relaxed)
 }
 
+/// Whether the host card is a Radeon RX 6000 or 7000 one ([`is_radeon_6000_or_7000`]) on AMD's
+/// Windows driver: stored and read as [`WINDOWS_RDNA3`] is.
+static WINDOWS_RX_6000_7000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`WINDOWS_RX_6000_7000`]: false before the device is made and on any other card.
+pub(crate) fn is_windows_rx_6000_or_7000() -> bool {
+    WINDOWS_RX_6000_7000.load(Ordering::Relaxed)
+}
+
+/// Whether an adapter is a card of the RX 6000 or 7000 family, desktop or mobile. The chips inside
+/// processors are left out whatever [`is_windows_rdna3`] says of them: they have no memory of
+/// their own that could run short.
+fn is_radeon_6000_or_7000(vendor: u32, device_id: u32) -> bool {
+    vendor == 0x1002 && (is_rx_6000(device_id) || is_rdna3_device(vendor, device_id))
+}
+
 /// The Radeon RX 7600M XT: Navi 33 (RDNA 3), with a device id among those of Navi 23, the
 /// RX 6600 cards ([`is_rx_6000`]). Triv89 of larp-amd found it.
 const RX_7600M_XT: u32 = 0x73f0;
@@ -8225,6 +8241,10 @@ fn create() -> windows::core::Result<Host> {
         );
         WINDOWS_RDNA3.store(
             !on_wine() && desc.as_ref().is_some_and(|d| takes_rdna3_repairs(d.VendorId, d.DeviceId)),
+            Ordering::Relaxed,
+        );
+        WINDOWS_RX_6000_7000.store(
+            !on_wine() && desc.as_ref().is_some_and(|d| is_radeon_6000_or_7000(d.VendorId, d.DeviceId)),
             Ordering::Relaxed,
         );
         INTEL_BATTLEMAGE.store(
@@ -43332,6 +43352,19 @@ fn is_rx_6000(device_id: u32) -> bool {
 
 #[cfg(test)]
 mod rx_6000_tests {
+    #[test]
+    fn a_card_of_the_two_families_is_told_from_a_chip_inside_a_processor() {
+        // RX 6800 XT, 6600 XT, 7900 XTX, 7800 XT, 7600.
+        for id in [0x73bf, 0x73ff, 0x744c, 0x747e, 0x7480] {
+            assert!(super::is_radeon_6000_or_7000(0x1002, id), "{id:#x}");
+            assert!(!super::is_radeon_6000_or_7000(0x10de, id), "{id:#x}");
+        }
+        // Steam Deck, 680M, 780M, 890M; RX 5700 XT, RX 9070 XT.
+        for id in [0x163f, 0x1681, 0x15bf, 0x150e, 0x731f, 0x7550] {
+            assert!(!super::is_radeon_6000_or_7000(0x1002, id), "{id:#x}");
+        }
+    }
+
     #[test]
     fn rx_6000_cards_are_told_by_their_device_id() {
         // RX 6800/6900 XT, 6700 XT, 6650 XT, 6600 XT, 6500 XT.

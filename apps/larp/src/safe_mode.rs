@@ -1098,6 +1098,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "restore the default ray tracing positions backing granularity",
         },
         Override {
+            var: "LARP_RT_COMPACT_PREBUILT",
+            value: "0".to_owned(),
+            why: "keep prebuilt ray tracing structures as they are built, with no copies on the card",
+        },
+        Override {
             var: PIPELINE_CACHE_VAR,
             value: pipelines_dir(cache_dir).to_string_lossy().into_owned(),
             why: "a separate pipeline cache; stale or corrupt normal caches are not read",
@@ -1477,6 +1482,15 @@ mod tests {
                 .map(|o| o.value.as_str())
                 .collect();
             assert_eq!(entries, ["1024"]);
+        }
+    }
+
+    #[test]
+    fn safe_mode_compacts_no_prebuilt_structures() {
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RT_COMPACT_PREBUILT"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&mode, "LARP_RT_COMPACT_PREBUILT"), Some("0"));
         }
     }
 

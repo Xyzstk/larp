@@ -1,6 +1,7 @@
-//! Compaction of the prebuilt structures (`LARP_RT_COMPACT_PREBUILT=1`, off by default, not under
-//! Wine). The title compacts what it builds itself; what it rehydrates came compact out of its file
-//! and is built in full here, so it stands at its full size for as long as it lives.
+//! Compaction of the prebuilt structures (`LARP_RT_COMPACT_PREBUILT`: on by default on a Radeon
+//! RX 6000 or 7000, never under Wine; [`wanted`]). The title compacts what it builds itself; what
+//! it rehydrates came compact out of its file and is built in full here, so it stands at its full
+//! size for as long as it lives.
 //!
 //! A prebuilt bottom level that takes no updates is built with `ALLOW_COMPACTION`. Once the list
 //! that built it has run, the title's next build call, at most once a frame, copies some of them
@@ -34,16 +35,31 @@ const COPY_BYTES: u64 = 8 << 20;
 /// made in steps of [`SLAB`].
 const TWICE_BYTES: u64 = 32 << 20;
 
-/// Whether prebuilt structures are compacted; said once.
+/// Whether prebuilt structures are compacted where `LARP_RT_COMPACT_PREBUILT` says `asked`, on a
+/// card of the RX 6000 or 7000 family (`radeon`) or another.
+///
+/// By family and not by how much memory the card has: cards of the RTX 50 and RX 9000 families
+/// were lost with an earlier form of these copies, for a cause nobody found, and a rule by memory
+/// would turn them on for the small cards of just these. A card with memory to spare loses nothing
+/// by them: a step is bounded, and so is what stands twice. The other families follow, and the
+/// switch goes, once it is known that they are not lost. Never under Wine: vkd3d-proton on NVIDIA
+/// faulted on compacted structures of another kind ([`kept_whole`]).
+fn wanted(asked: Option<bool>, wine: bool, radeon: bool) -> bool {
+    !wine && asked.unwrap_or(radeon)
+}
+
+/// [`wanted`] on this host; said once.
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = larp_core::switch::on("LARP_RT_COMPACT_PREBUILT");
-        // vkd3d-proton on NVIDIA faulted on compacted structures of another kind
-        // (`kept_whole`), and this was not tried there.
-        let on = asked && !crate::host::on_wine();
-        if asked {
-            tracing::info!(on, "host ray tracing: compaction of prebuilt structures (LARP_RT_COMPACT_PREBUILT; not under Wine)");
+        let asked = larp_core::switch::asked("LARP_RT_COMPACT_PREBUILT");
+        let radeon = crate::host::is_windows_rx_6000_or_7000();
+        let on = wanted(asked, crate::host::on_wine(), radeon);
+        if on || asked.is_some() {
+            tracing::info!(
+                on,
+                "host ray tracing: compaction of prebuilt structures (LARP_RT_COMPACT_PREBUILT; by default on a Radeon RX 6000 or 7000, not under Wine)"
+            );
         }
         on
     })
@@ -227,6 +243,21 @@ pub(super) fn built(l: &HostList, structures: Vec<(u64, Arc<Lease>, (Arc<PostBui
     }));
 }
 
+/// The ranges of `picks` from `take`, given each its size, and the structures left for a later
+/// step: the first that gets none ends the step. Memory is short then, and to ask for each of the
+/// others would have the driver make, and refuse, a buffer for every one of them in every frame.
+fn places<L, W, T>(picks: Vec<Pick<L, W>>, mut take: impl FnMut(u64) -> Option<T>) -> (Vec<(Pick<L, W>, T)>, Vec<Built<L, W>>) {
+    let mut picks = picks.into_iter();
+    let mut placed = Vec::with_capacity(picks.len());
+    while let Some(pick) = picks.next() {
+        let Some(to) = take(pick.size) else {
+            return (placed, std::iter::once(pick).chain(picks).map(|p| p.of).collect());
+        };
+        placed.push((pick, to));
+    }
+    (placed, Vec::new())
+}
+
 /// Whether [`step`] is to be made now: once a frame.
 pub(super) fn due() -> bool {
     static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -287,13 +318,10 @@ pub(super) fn step(l: &HostList, most: usize) {
         return;
     };
     let token = Arc::new(());
-    let mut copies = Vec::with_capacity(picks.len());
-    let (mut copying, mut again) = (Vec::with_capacity(picks.len()), Vec::new());
-    for (at, Pick { of, from, size }) in picks.into_iter().enumerate() {
-        let Some((to, resource)) = Lease::take(size) else {
-            again.push(of);
-            continue;
-        };
+    let (placed, again) = places(picks, Lease::take);
+    let mut copies = Vec::with_capacity(placed.len());
+    let mut copying = Vec::with_capacity(placed.len());
+    for (at, (Pick { of, from, .. }, (to, resource))) in placed.into_iter().enumerate() {
         let to = Arc::new(to);
         copies.push((from.gpu, to.gpu));
         l.keep(&resource);
@@ -306,7 +334,6 @@ pub(super) fn step(l: &HostList, most: usize) {
             ran: Slot(post.clone(), at as u32),
         });
     }
-    // (a range that could not be taken leaves its qword unused: the others keep theirs)
     let slots: Vec<u64> = copying.iter().map(|c| 8 * u64::from(c.ran.1)).collect();
     {
         let mut work = work();
@@ -567,6 +594,40 @@ mod tests {
         }
         assert_eq!(work.pick(copies, |l| *l, |_, _| true, &mut Vec::new()).len(), copies);
         assert_eq!(work.built.len(), 200 - copies, "the others wait for the next step");
+    }
+
+    #[test]
+    fn a_step_ends_at_the_first_range_it_cannot_have() {
+        let mut work = Work::new();
+        let range = Arc::new(1000);
+        for name in 0..6 {
+            full(&mut work, name, &range, &Arc::new(()), 400 + name);
+        }
+        let picks = pick(&mut work);
+        assert_eq!(picks.len(), 6);
+        // Memory for two: the third is asked for, and nothing behind it.
+        let mut asked = Vec::new();
+        let (placed, again) = places(picks, |size| {
+            asked.push(size);
+            (asked.len() <= 2).then_some(size)
+        });
+        assert_eq!(asked, [400, 401, 402]);
+        assert_eq!(placed.iter().map(|(p, to)| (p.of.name, *to)).collect::<Vec<_>>(), [(0, 400), (1, 401)]);
+        assert_eq!(again.iter().map(|b| b.name).collect::<Vec<_>>(), [2, 3, 4, 5], "none is lost");
+        work.built.extend(again);
+        let (placed, again) = places(pick(&mut work), Some);
+        assert_eq!((placed.len(), again.len()), (4, 0), "a later step has them");
+    }
+
+    #[test]
+    fn two_radeon_families_have_it_by_default_and_the_switch_wins() {
+        assert!(wanted(None, false, true));
+        assert!(!wanted(None, false, false), "RTX 50 and RX 9000 cards were lost with it");
+        assert!(!wanted(Some(false), false, true));
+        assert!(wanted(Some(true), false, false));
+        for asked in [None, Some(false), Some(true)] {
+            assert!(!wanted(asked, true, true), "never under Wine");
+        }
     }
 
     #[test]
