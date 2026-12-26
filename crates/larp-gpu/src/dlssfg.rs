@@ -2736,6 +2736,12 @@ struct Presenting {
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
+    /// When a picture of ours was last put into the window ([`hold_first`]).
+    last_shown: Option<Instant>,
+    /// How long after the title's present the card had made the last frame's
+    /// first generated picture, if it was soon: `None` while the card is
+    /// behind, or while that is not known ([`hold_first`]).
+    made_in: Option<Duration>,
     /// When a generated picture was last successfully shown.
     #[cfg(feature = "diagnostics")]
     last_generated_shown: Option<Instant>,
@@ -3120,6 +3126,10 @@ struct Anchor {
     /// here: counted from the present, a slow preparation in front of an
     /// idle card reads as a deep queue.
     sent: Instant,
+    /// The picture is not shown yet: it is the first of those that wait, at
+    /// this long after `since` ([`hold_first`]). `value` is then the fence
+    /// behind its making. `None`: presented with the title's frame.
+    hold: Option<Duration>,
 }
 
 /// How long the card took to make the anchor's picture, of the `took` since
@@ -3608,6 +3618,8 @@ impl Presenting {
             car: None,
             waiting: VecDeque::new(),
             last: None,
+            last_shown: None,
+            made_in: None,
             #[cfg(feature = "diagnostics")]
             last_generated_shown: None,
             #[cfg(feature = "diagnostics")]
@@ -3807,8 +3819,9 @@ impl Presenting {
         if ran {
             self.present(host, generated, reflex, from);
             // The first generated picture is counted when the card has made it
-            // (`ShownMeter::anchored`), where the pacer waits for that.
-            if !(shown == Shown::Generated(0) && pace_from_made()) {
+            // (`ShownMeter::anchored`), where the pacer waits for that. One held
+            // back is made before the pacer shows it.
+            if !(shown == Shown::Generated(0) && pace_from_made() && matches!(from, PresentFrom::Title)) {
                 self.meter.shown(shown, 0, Instant::now());
             }
         }
@@ -3996,6 +4009,7 @@ impl Presenting {
         self.last_present_succeeded = crate::host::presented(presented);
         if self.last_present_succeeded {
             PRESENTED.fetch_add(1, Relaxed);
+            self.last_shown = Some(Instant::now());
             #[cfg(feature = "diagnostics")]
             if generated {
                 self.last_generated_shown = Some(Instant::now());
@@ -4009,8 +4023,12 @@ impl Presenting {
     /// title's and is counted as shown now ([`ShownMeter`]; [`Self::show`]
     /// leaves it to the anchor). The anchor is `Some` exactly while that
     /// picture is not counted yet; the pacer, which saw the wait end, counts
-    /// it itself ([`ShownMeter::anchored`]).
+    /// it itself ([`ShownMeter::anchored`]). One still held back was not
+    /// presented: it goes with the pictures that wait.
     fn let_go_of_anchor(&mut self) {
+        if self.anchor.is_some() {
+            self.made_in = None;
+        }
         let_go_of(&mut self.anchor, &mut self.meter, Instant::now());
     }
 
@@ -5905,10 +5923,18 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
+    // The first generated frame now, or a little later where the picture
+    // before it was shown only just now ([`hold_first`]); the others and the
+    // title's own at even steps of its frame time.
+    let step = p.interval / (each + 1);
     let before = p.sent;
-    p.show(host, Shown::Generated(0), Some(reflex), PresentFrom::Title);
+    // Not a frame Reflex follows: its present is marked in this call.
+    let hold = (even_steps() && pace_from_made() && !reflex.follows())
+        .then(|| hold_first(now, p.last_shown, p.made_in, step, anchor_wait_cap(p.interval, each)))
+        .flatten();
+    if hold.is_none() {
+        p.show(host, Shown::Generated(0), Some(reflex), PresentFrom::Title);
+    }
     // On the queue from here; `now`, the title's present, is a generation's
     // preparation earlier and stays the start of the pictures' times.
     let sent = Instant::now();
@@ -5925,12 +5951,9 @@ pub(crate) fn present(
     // The steps start when the card has made that picture (`pacer`), if
     // one was presented.
     p.let_go_of_anchor();
-    p.anchor = (pace_from_made() && p.sent > before).then_some(Anchor { value: p.sent, since: now, sent });
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
-    }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.anchor = (pace_from_made() && (hold.is_some() || p.sent > before))
+        .then_some(Anchor { value: p.sent, since: now, sent, hold });
+    p.waiting = batch(now, step, each, hold);
     drop(presenting);
     wake_pacer();
     true
@@ -6169,6 +6192,71 @@ fn pacing_from_the_made_picture_is_on_until_an_off_word_turns_it_off() {
     }
 }
 
+/// Whether the first generated picture is held back where the picture before
+/// it was shown only just now (`LARP_FG_EVEN_STEPS`, on unless an off word
+/// turns it off).
+fn even_steps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| even_steps_value(std::env::var_os("LARP_FG_EVEN_STEPS").as_deref()))
+}
+
+/// [`even_steps`] of a value already read.
+fn even_steps_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_FG_EVEN_STEPS", value).unwrap_or(true)
+}
+
+/// How long after the title's present at `now` the first generated picture
+/// is shown, where that is later than the card makes it; `None` shows it with
+/// the present.
+///
+/// A title frame that comes early finds the title's own picture before it
+/// still waiting: that one is shown at once ([`Presenting::catch_up`]), and
+/// the new frame's first picture right behind it leaves it on screen for next
+/// to nothing, with a gap after the pair. So the first picture is shown no
+/// sooner than three quarters of a `step` after the last one (`last_shown`),
+/// and never later than `most` ([`anchor_wait_cap`]) after the present, which
+/// keeps the title's own picture ahead of its next frame as before. At an even
+/// frame rate the picture is made later than that and nothing is held.
+///
+/// `made_in` is how long the card took for the last frame's
+/// ([`Presenting::made_in`]). Without it nothing is held: with the card behind,
+/// a copy sent later would queue up behind the title's next frame, and the
+/// midframe pacer places the pictures there.
+fn hold_first(
+    now: Instant,
+    last_shown: Option<Instant>,
+    made_in: Option<Duration>,
+    step: Duration,
+    most: Duration,
+) -> Option<Duration> {
+    let due = last_shown? + step * 3 / 4;
+    let hold = due.checked_duration_since(now)?.min(most);
+    (hold > made_in? + Duration::from_millis(1)).then_some(hold)
+}
+
+/// The pictures of a title frame presented at `since` that wait, `each` of
+/// them generated, with their times. `hold`: the first generated one waits as
+/// well, for this long, and those behind it stand as if it had been made then
+/// ([`anchor_deadlines`]); else it is already shown.
+fn batch(since: Instant, step: Duration, each: u32, hold: Option<Duration>) -> VecDeque<(Instant, Shown)> {
+    let mut waiting: VecDeque<_> = (1..each).map(|k| (since + step * k, Shown::Generated(k as usize))).collect();
+    waiting.push_back((since + step * each, Shown::Kept));
+    if let Some(hold) = hold {
+        anchor_deadlines(&mut waiting, since, hold);
+        waiting.push_front((since + hold, Shown::Generated(0)));
+    }
+    waiting
+}
+
+/// A held picture is made, or the wait for it is over, `took` after the
+/// title's present at `since`: where it is later than its `hold`, the whole
+/// batch in `waiting` moves with it.
+fn held_made(waiting: &mut VecDeque<(Instant, Shown)>, since: Instant, step: Duration, hold: Duration, took: Duration) {
+    if took > hold && waiting.len() > 1 {
+        *waiting = batch(since, step, waiting.len() as u32 - 1, Some(took));
+    }
+}
+
 /// Whole-millisecond timeout for the event-driven pacer wait, capped at 250 ms.
 /// Returns `None` for sub-millisecond remainders (< 1 ms) so we never force a
 /// >= 1 ms blocking kernel wait that overshoots the quarter-frame deadline.
@@ -6182,9 +6270,10 @@ fn pacer_wait_ms(remaining: Duration) -> Option<u32> {
 }
 
 /// [`Presenting::let_go_of_anchor`] on its parts: the picture an `anchor`
-/// waits for is counted once, as shown `now`; none without an anchor.
+/// waits for is counted once, as shown `now`; none without an anchor, nor for
+/// a picture held back, which was not presented.
 fn let_go_of(anchor: &mut Option<Anchor>, meter: &mut ShownMeter, now: Instant) {
-    if anchor.take().is_some() {
+    if anchor.take().is_some_and(|anchor| anchor.hold.is_none()) {
         meter.shown(Shown::Generated(0), 0, now);
     }
 }
@@ -6315,6 +6404,8 @@ struct ShownMeter {
     /// picture ([`pacer`]'s anchor), and how many waits for it ended at the cap instead.
     made_after: Vec<u32>,
     capped: u32,
+    /// How many first pictures were held back ([`hold_first`]).
+    held: u32,
     /// With the card's time summed (`LARP_CARD_TIMES`): where each picture
     /// put into the window ended on the card's clock, and whether it was a
     /// generated one ([`Presenting::land`]). The steps between them are how
@@ -6336,6 +6427,7 @@ impl ShownMeter {
             skipped: 0,
             made_after: Vec::new(),
             capped: 0,
+            held: 0,
             on_card: Vec::new(),
         }
     }
@@ -6385,12 +6477,23 @@ impl ShownMeter {
     /// it looks shown right after the title's picture before it, and the title's picture
     /// long after it, however evenly the screen shows them.
     fn anchored(&mut self, made: bool, since: Instant, took: Duration) {
+        self.waited(made, took);
+        self.shown(Shown::Generated(0), 0, since + took);
+    }
+
+    /// The wait of [`Self::anchored`] for a picture held back: it is counted as shown when the
+    /// pacer shows it.
+    fn held(&mut self, made: bool, took: Duration) {
+        self.waited(made, took);
+        self.held += 1;
+    }
+
+    fn waited(&mut self, made: bool, took: Duration) {
         if made {
             self.made_after.push(took.as_micros().min(u128::from(u32::MAX)) as u32);
         } else {
             self.capped += 1;
         }
-        self.shown(Shown::Generated(0), 0, since + took);
     }
 
     /// One picture shown at `now`, after `skipped` that were late and left out.
@@ -6414,6 +6517,7 @@ impl ShownMeter {
             self.skipped = 0;
             self.made_after.clear();
             self.capped = 0;
+            self.held = 0;
             // The last one is the first step's start in the next line.
             let last = self.on_card.last().copied();
             self.on_card.clear();
@@ -6458,10 +6562,14 @@ impl ShownMeter {
             .and_then(|h| h.queue_clock(crate::queues::GRAPHICS))
             .map_or(0, |(_, hz)| hz);
         let card = self.on_card_summary(hz).unwrap_or_default();
+        let held = match self.held {
+            0 => String::new(),
+            n => format!("; {n} first generated pictures held back for even steps"),
+        };
         Some(format!(
             "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
              between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
-             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}{card}",
+             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}{held}{card}",
             self.skipped
         ))
     }
@@ -6517,12 +6625,151 @@ fn a_picture_let_go_of_is_counted_once() {
     let t = Instant::now();
     let mut meter = ShownMeter::new();
     meter.shown(Shown::Kept, 0, t);
-    let mut anchor = Some(Anchor { value: 1, since: t, sent: t });
+    let mut anchor = Some(Anchor { value: 1, since: t, sent: t, hold: None });
     let_go_of(&mut anchor, &mut meter, t + Duration::from_millis(5));
     assert_eq!((anchor, meter.into_generated.len()), (None, 1));
     // No anchor: nothing to count.
     let_go_of(&mut anchor, &mut meter, t + Duration::from_millis(9));
     assert_eq!(meter.into_generated.len(), 1);
+    // A picture held back was never presented.
+    let mut anchor = Some(Anchor { value: 2, since: t, sent: t, hold: Some(Duration::from_millis(4)) });
+    let_go_of(&mut anchor, &mut meter, t + Duration::from_millis(9));
+    assert_eq!((anchor, meter.into_generated.len()), (None, 1));
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_picture_is_counted_when_it_is_shown() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut meter = ShownMeter::new();
+    meter.shown(Shown::Kept, 0, t);
+    meter.held(true, Duration::from_millis(3));
+    assert_eq!((meter.held, meter.made_after.len(), meter.into_generated.len()), (1, 1, 0));
+    meter.shown(Shown::Generated(0), 0, at(6));
+    assert_eq!(meter.into_generated, [6_000]);
+    assert!(meter.summary(Duration::from_secs(5)).unwrap().contains("; 1 first generated pictures held back"));
+}
+
+#[cfg(test)]
+#[test]
+fn even_steps_are_on_until_an_off_word_turns_them_off() {
+    let on = |value: Option<&str>| even_steps_value(value.map(std::ffi::OsStr::new));
+    for keeps in [None, Some(""), Some("sometimes"), Some("1")] {
+        assert!(on(keeps), "{keeps:?}");
+    }
+    for off in ["0", "off", "False", "no"] {
+        assert!(!on(Some(off)), "{off:?} turns it off");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_first_picture_right_behind_a_late_one_is_held() {
+    let ms = Duration::from_millis;
+    let t = Instant::now();
+    // 3x from 24 ms: a step is 8 ms, the cap 7 ms. The title's last picture
+    // was late and is shown with the new frame.
+    let most = anchor_wait_cap(ms(24), 2);
+    let hold = |last, made_in| hold_first(t + ms(100), last, made_in, ms(8), most);
+    assert_eq!(hold(Some(t + ms(100)), Some(ms(3))), Some(ms(6)));
+    // Shown 3 ms ago: 3 ms are left to three quarters of a step, as soon as
+    // the card makes it anyway.
+    assert_eq!(hold(Some(t + ms(97)), Some(ms(3))), None);
+    assert_eq!(hold(Some(t + ms(97)), Some(ms(1))), Some(ms(3)));
+    // Long ago, nothing shown yet, and a card that is behind or not known.
+    assert_eq!(hold(Some(t + ms(60)), Some(ms(1))), None);
+    assert_eq!(hold(None, Some(ms(1))), None);
+    assert_eq!(hold(Some(t + ms(100)), None), None);
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_picture_never_waits_past_the_cap() {
+    let ms = Duration::from_millis;
+    let t = Instant::now();
+    // The last picture was shown late in the pacer, after the title's present was timed.
+    for (interval, each) in [(ms(24), 1), (ms(24), 2), (ms(32), 3), (ms(8), 3)] {
+        let (step, most) = (interval / (each + 1), anchor_wait_cap(interval, each));
+        assert_eq!(hold_first(t, Some(t + step), Some(Duration::ZERO), step, most), Some(most), "{interval:?} {each}");
+        let kept = batch(t, step, each, Some(most)).back().unwrap().0;
+        assert!(kept < t + interval, "the title's picture comes before its next frame");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_even_frame_rate_holds_nothing_at_any_factor() {
+    let us = Duration::from_micros;
+    let t = Instant::now();
+    for each in 1..=5u32 {
+        let interval = us(24_000);
+        let (step, most) = (interval / (each + 1), anchor_wait_cap(interval, each));
+        for took in (0..step.as_micros() as u64 / 2).step_by(100).map(us) {
+            // The title's last picture stood a step before the next first one.
+            let kept = batch(t, step, each, Some(took)).back().unwrap().0;
+            assert_eq!(hold_first(t + interval, Some(kept), Some(took), step, most), None, "{each} {took:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_batch_stands_as_if_its_first_picture_was_made_then() {
+    let ms = Duration::from_millis;
+    let t = Instant::now();
+    let times = |q: &VecDeque<(Instant, Shown)>| q.iter().map(|&(at, _)| at.duration_since(t).as_millis()).collect::<Vec<_>>();
+    let order = |q: &VecDeque<(Instant, Shown)>| q.iter().map(|&(_, shown)| shown).collect::<Vec<_>>();
+    // Not held: the first one is shown with the present and not in the list.
+    let q = batch(t, ms(8), 2, None);
+    assert_eq!(times(&q), [8, 16]);
+    assert!(order(&q) == [Shown::Generated(1), Shown::Kept]);
+    // 2x and 3x move as a whole; from 4x the title's picture keeps its time.
+    assert_eq!(times(&batch(t, ms(12), 1, Some(ms(9)))), [9, 21]);
+    let mut q = batch(t, ms(8), 2, Some(ms(6)));
+    assert_eq!(times(&q), [6, 14, 22]);
+    assert!(order(&q) == [Shown::Generated(0), Shown::Generated(1), Shown::Kept]);
+    assert_eq!(times(&batch(t, ms(6), 3, Some(ms(3)))), [3, 8, 13, 18]);
+    // Made before its time: nothing moves. Made after: all of them do.
+    held_made(&mut q, t, ms(8), ms(6), ms(4));
+    assert_eq!(times(&q), [6, 14, 22]);
+    held_made(&mut q, t, ms(8), ms(6), ms(7));
+    assert_eq!(times(&q), [7, 15, 23]);
+    assert!(order(&q) == [Shown::Generated(0), Shown::Generated(1), Shown::Kept]);
+}
+
+/// The steps between pictures of a title whose frames come early and late in
+/// turn, with and without the hold, on the functions the presenting side uses.
+#[cfg(test)]
+#[test]
+fn early_title_frames_leave_no_pair_of_pictures_with_the_hold() {
+    let ms = Duration::from_millis;
+    let took = ms(1);
+    let pairs = |each: u32, even: bool| {
+        let mut now = Instant::now();
+        let mut interval = ms(24);
+        let (mut waiting, mut shown) = (VecDeque::new(), Vec::new());
+        for frame in [24, 16, 26, 30].map(ms).into_iter().cycle().take(200) {
+            now += frame;
+            for (at, picture) in std::mem::take(&mut waiting) {
+                if at <= now {
+                    shown.push(at);
+                } else if picture == Shown::Kept {
+                    shown.push(now);
+                }
+            }
+            interval = (interval + clamp_step(frame)) / 2;
+            let (step, most) = (interval / (each + 1), anchor_wait_cap(interval, each));
+            let hold = even.then(|| hold_first(now, shown.last().copied(), Some(took), step, most)).flatten();
+            waiting = batch(now, step, each, Some(hold.unwrap_or(took)));
+        }
+        let half = ms(24) / (each + 1) / 2;
+        shown.windows(2).skip(20).filter(|pair| pair[1].duration_since(pair[0]) < half).count()
+    };
+    for each in 1..=3 {
+        assert!(pairs(each, false) > 20, "{each}: the control has pairs");
+        assert_eq!(pairs(each, true), 0, "{each}");
+    }
 }
 
 #[cfg(test)]
@@ -6674,7 +6921,8 @@ fn pacer() {
         // (`Kept`, queued at `interval * each / (each + 1)`) always stays
         // strictly ahead of its next present across 2x, 3x, and 4x.
         // From 4x up, `anchor_deadlines` keeps `Kept` at its own time
-        // and fits the generated pictures before it.
+        // and fits the generated pictures before it. A first picture held
+        // back (`hold_first`) moves only if it is made later than its time.
         if let Some(p) = presenting.as_mut()
             && let Some(anchor) = p.anchor
         {
@@ -6685,18 +6933,27 @@ fn pacer() {
             // The queue's depth, from when the picture was sent; `took`,
             // from the title's present, moves the pictures' times.
             let queued = queue_time(took, &anchor);
-            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+            // (one of those that wait is the first itself, if it is held)
+            let behind = p.waiting.len() - usize::from(anchor.hold.is_some() && !p.waiting.is_empty());
+            let each = (behind as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
             let mid_armed = midframe_on(host) && midframe_state().is_armed();
             let wait_limit = anchor_wait_limit(p.interval, most, mid_armed);
             if made || took >= wait_limit {
                 p.anchor = None;
-                p.meter.anchored(made, since, took);
+                match anchor.hold {
+                    None => p.meter.anchored(made, since, took),
+                    Some(_) => p.meter.held(made, took),
+                }
                 let step = p.interval / (each + 1);
+                p.made_in = (made && queued < step / 2).then_some(took);
                 if midframe_on(host) && each == 1 {
                     p.mid.note_queue_depth(queued, step);
                 }
-                if mid_armed {
+                if let Some(hold) = anchor.hold {
+                    // (never armed: [`present`] arms for a picture it shows)
+                    held_made(&mut p.waiting, since, step, hold, took.min(most));
+                } else if mid_armed {
                     if !made {
                         tracing::warn!(
                             fence = value,
@@ -8348,7 +8605,7 @@ mod midframe_tests {
         let us = Duration::from_micros;
         let step = us(16_000);
         let present = Instant::now();
-        let anchor = Anchor { value: 7, since: present, sent: present + us(6_500) };
+        let anchor = Anchor { value: 7, since: present, sent: present + us(6_500), hold: None };
         let made_at = us(7_500);
         let kept = |waiting: &VecDeque<(Instant, Shown)>| waiting.back().unwrap().0.duration_since(present);
         let waits = || VecDeque::from([(present + step, Shown::Kept)]);
@@ -8396,7 +8653,7 @@ mod midframe_tests {
         let us = Duration::from_micros;
         let step = us(16_000);
         let present = Instant::now();
-        let anchor = Anchor { value: 7, since: present, sent: present + us(6_500) };
+        let anchor = Anchor { value: 7, since: present, sent: present + us(6_500), hold: None };
 
         // The batch crosses 8 ms after the picture was sent, not made yet.
         assert_eq!(crossing(Some((false, us(8_000))), step), Crossing::Inject);
@@ -8415,10 +8672,10 @@ mod midframe_tests {
         assert_eq!(mid.target_for_present(100), 100);
 
         // A picture sent with no preparation: both times are the same.
-        let at_once = Anchor { value: 8, since: present, sent: present };
+        let at_once = Anchor { value: 8, since: present, sent: present, hold: None };
         assert_eq!(queue_time(us(3_000), &at_once), us(3_000));
         // A clock read out of order never underflows.
-        let odd = Anchor { value: 9, since: present + us(5), sent: present };
+        let odd = Anchor { value: 9, since: present + us(5), sent: present, hold: None };
         assert_eq!(queue_time(us(3_000), &odd), us(3_000));
         assert_eq!(queue_time(us(1_000), &anchor), Duration::ZERO);
     }

@@ -953,6 +953,12 @@ impl<'a> Presentation<'a> {
         Self { frame, token: None, state, marker, submitted: false }
     }
 
+    /// Whether Reflex follows this frame: its present is marked, so it has to
+    /// be made while this is held.
+    pub(crate) fn follows(&self) -> bool {
+        self.frame != 0
+    }
+
     #[cfg(test)]
     fn id(&self) -> u64 {
         if self.frame != 0 && self.state.lock().presenting == self.frame {

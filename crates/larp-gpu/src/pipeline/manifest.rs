@@ -350,6 +350,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // single graphics queue. Present timing only; no pipeline's description
     // or translation follows from it.
     "LARP_FG_MIDFRAME",
+    // When the first generated picture is shown. Present timing only.
+    "LARP_FG_EVEN_STEPS",
     // Reuses present-side textures, not any title pipeline description.
     "LARP_FG_PICTURE_REUSE",
     "LARP_FG_PARKED_MVFG_TRIM",
@@ -1828,6 +1830,7 @@ mod tests {
             ("LARP_FG_MIDFRAME", "0"),
             ("LARP_MVFG_HISTORY_MEMBER_REUSE", "0"),
             ("LARP_MVFG_HISTORY_MEMBER_REUSE", "1"),
+            ("LARP_FG_EVEN_STEPS", "0"),
             ("LARP_FG_PICTURE_REUSE", "1"),
             ("LARP_FG_PICTURE_REUSE", "0"),
             ("LARP_FG_HUDLESS_LAZY", "1"),
