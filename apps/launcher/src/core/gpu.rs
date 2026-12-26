@@ -67,10 +67,19 @@ impl Adapter {
     }
     /// A card of its own, as opposed to graphics built into the processor.
     pub fn is_discrete(&self) -> bool {
+        // By its memory a card such as the Radeon RX Vega 64, whose name is much like that of
+        // graphics in a processor. (Those can reserve several GiB of system memory too:
+        // `GpuInfo::from_adapters` puts a card known by its name first.)
+        self.is_card_by_name()
+            || matches!(self.vendor, Vendor::Amd | Vendor::Intel)
+                && !self.name.starts_with(AMD_BUILT_IN)
+                && self.vram >= 3 << 30
+    }
+    /// Whether the name alone says that this is a card of its own.
+    fn is_card_by_name(&self) -> bool {
         let n = self.name.to_ascii_lowercase();
         match self.vendor {
             Vendor::Nvidia => true,
-            // A Ryzen can reserve several GiB of system memory for graphics.
             Vendor::Amd if self.name.starts_with(AMD_BUILT_IN) => false,
             Vendor::Amd => {
                 let integrated_name = n.ends_with("radeon(tm) graphics")
@@ -79,7 +88,7 @@ impl Adapter {
                     || n.contains("radeon(tm) 6")
                     || n.contains("radeon(tm) 7")
                     || n.contains("radeon(tm) 8");
-                !integrated_name || self.vram >= 3 << 30
+                !integrated_name
             }
             // Arc A/B-series cards are "Arc(TM) A770", "Arc(TM) B580"; "Arc(TM) Graphics",
             // UHD, Iris and HD are built into the processor.
@@ -90,7 +99,7 @@ impl Adapter {
                     // "Arc A-series" is the name given on Linux, where only the id is known.
                     matches!(c.next(), Some('a' | 'b' | 'c'))
                         && c.next().is_some_and(|d| d.is_ascii_digit() || d == '-')
-                }) || self.vram >= 3 << 30
+                })
             }
             Vendor::Unknown => false,
         }
@@ -131,11 +140,14 @@ impl GpuInfo {
             )
         })
     }
-    /// Orders adapters: a discrete card before built-in graphics, then by memory.
+    /// Orders adapters: a discrete card before built-in graphics, then by memory. A card known
+    /// by its name comes before one that is only taken for a card for its memory: graphics in a
+    /// Ryzen that reserve 8 GB of the PC's memory would else outrank a GeForce with 8 GB.
     /// Software and remote-display adapters (unknown vendor) are dropped.
     pub fn from_adapters(mut adapters: Vec<Adapter>) -> GpuInfo {
         adapters.retain(|a| a.vendor != Vendor::Unknown);
-        adapters.sort_by(|a, b| (b.is_discrete(), b.vram).cmp(&(a.is_discrete(), a.vram)));
+        let rank = |a: &Adapter| (a.is_card_by_name(), a.is_discrete(), a.vram);
+        adapters.sort_by_key(|a| std::cmp::Reverse(rank(a)));
         adapters.dedup_by(|a, b| a.name == b.name && a.vram == b.vram);
         GpuInfo { adapters }
     }
@@ -368,6 +380,41 @@ mod tests {
         assert!(card(Vendor::Amd, "0x67df", 2 << 30).is_discrete());
         assert!(card(Vendor::Amd, "0x744c", 0).is_discrete());
         assert!(card(Vendor::Amd, "", 0).is_discrete());
+    }
+
+    /// Built-in graphics can reserve as much of the PC's memory as a card has, or more.
+    #[test]
+    fn built_in_graphics_with_much_memory_do_not_outrank_a_card() {
+        for built_in in [
+            a("AMD Radeon(TM) Graphics", Vendor::Amd, 8),
+            a("AMD Radeon(TM) 780M", Vendor::Amd, 16),
+            a("AMD Radeon(TM) Vega 8 Graphics", Vendor::Amd, 8),
+            a("Intel(R) Arc(TM) 140V GPU (16GB)", Vendor::Intel, 16),
+            a("Intel(R) Arc(TM) Graphics", Vendor::Intel, 8),
+        ] {
+            for card in [
+                a("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 8),
+                a("NVIDIA GeForce RTX 3050 Laptop GPU", Vendor::Nvidia, 4),
+                a("NVIDIA GeForce RTX 5070", Vendor::Nvidia, 0),
+                a("AMD Radeon RX 6500 XT", Vendor::Amd, 4),
+                a("Intel(R) Arc(TM) A380 Graphics", Vendor::Intel, 6),
+            ] {
+                for both in [[built_in.clone(), card.clone()], [card.clone(), built_in.clone()]] {
+                    let info = GpuInfo::from_adapters(both.to_vec());
+                    assert_eq!(info.primary(), Some(&card), "{} beside it", built_in.name);
+                }
+            }
+            // Alone it is what the PC has, with the advice for its memory as before.
+            let alone = GpuInfo::from_adapters(vec![built_in.clone()]);
+            assert_eq!(alone.needs_series_s(), built_in.vram < SERIES_S_UNDER);
+        }
+        // A card whose name is like theirs still comes before graphics with little memory.
+        let vega = a("Radeon RX Vega", Vendor::Amd, 8);
+        let info = GpuInfo::from_adapters(vec![
+            a("Intel(R) UHD Graphics 630", Vendor::Intel, 1),
+            vega.clone(),
+        ]);
+        assert_eq!(info.primary(), Some(&vega));
     }
 
     #[test]
