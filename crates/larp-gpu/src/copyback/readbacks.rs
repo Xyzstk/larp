@@ -34,7 +34,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::sync::Weak;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
+use crate::barriers::BufferBarrier;
 use crate::host::{Host, HostList};
 use crate::shadow::{Shadow, joined};
 
@@ -583,45 +585,41 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
-// One entry per readback generation, each with a distinct exclusive
-// buffer. A single unproven producer replaces the whole batch with NULL.
-fn plan_barriers<'a>(
-    producers: impl Iterator<Item = (bool, Option<&'a ID3D12Resource>)>,
-    out: &mut Vec<D3D12_RESOURCE_BARRIER>,
-) -> bool {
+/// Puts the barrier ahead of the copy of each buffer in `out`, once, given whether all its writers
+/// are known and its memory is its own. `false` where one's are not: the copies are then ordered
+/// with everything as well ([`crate::barriers::around_copy_reads`]).
+fn plan_barriers<'a>(copied: impl Iterator<Item = (bool, &'a ID3D12Resource)>, out: &mut Vec<BufferBarrier>) -> bool {
     out.clear();
-    for producer in producers {
-        let (true, Some(resource)) = producer else {
-            out.clear();
-            out.push(D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() });
-            return false;
-        };
-        out.push(crate::host::uav_barrier_for(resource));
+    let mut known = true;
+    for (own, buffer) in copied {
+        known &= own;
+        if !out.iter().any(|b| b.pResource.as_ref().is_some_and(|r| r.as_raw() == buffer.as_raw())) {
+            out.push(crate::barriers::before_copy_read(buffer));
+        }
     }
-    true
+    known
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
+/// Records `copies` on `list`, behind what the submission's shaders wrote: the
+/// list goes to the card in one call with theirs, so nothing else orders the two.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
     thread_local! {
-        static BARRIERS: std::cell::RefCell<Vec<D3D12_RESOURCE_BARRIER>> = const { std::cell::RefCell::new(Vec::new()) };
+        static BARRIERS: std::cell::RefCell<Vec<BufferBarrier>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     BARRIERS.with_borrow_mut(|batch| {
-        let producers = copies.iter().map(|c| {
-            (c.tracked, c.shadow.exclusive_readback().then_some(&c.shadow.buffer))
-        });
-        if !plan_barriers(producers, batch) {
+        let copied = copies.iter().map(|c| (c.tracked && c.shadow.exclusive_readback(), &c.shadow.buffer));
+        let known = plan_barriers(copied, batch);
+        if !known {
             #[cfg(feature = "diagnostics")]
             add(GLOBAL_BATCHES, 1);
         }
-        // SAFETY: copies keep the borrowed resources live through submission.
-        unsafe { list.ResourceBarrier(batch) };
+        // The copies keep the borrowed buffers live through submission.
+        crate::barriers::around_copy_reads(list, batch, !known, || record_regions(list, copies));
         batch.clear();
     });
-    record_regions(list, copies);
 }
 
 pub(super) fn exclusive(copies: &[Copy]) -> bool {

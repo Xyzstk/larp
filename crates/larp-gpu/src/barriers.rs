@@ -2871,6 +2871,45 @@ pub(crate) fn record_buffer_barrier(
     record_with_buffers(list7, &[], &[barrier], &[]);
 }
 
+/// The barrier ahead of the layer's own copy out of `resource`, for [`around_copy_reads`].
+pub(crate) fn before_copy_read(resource: &ID3D12Resource) -> BufferBarrier {
+    buffer_barrier(resource, Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COPY_SOURCE] })
+}
+
+/// The global barriers ahead of a copy out of memory that shaders and copies may have written, and
+/// behind it. The first names those accesses: with any access to any ([`Wait::CopyBefore`]) an
+/// NVIDIA card copied before the shader had written.
+static AROUND_COPY_READS: [Global; 2] = [
+    Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] },
+    Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE, ACCESS_COMMON] },
+];
+
+/// Records `copies`, the layer's own copies out of buffers, on `list`, one of the layer's own
+/// lists: behind whatever wrote the buffers of `before` ([`before_copy_read`]) and ahead of
+/// whatever writes them next. With `all`, behind and ahead of what is done to any memory: for
+/// buffers that may share theirs. It takes more than a UAV barrier: that orders accesses through
+/// unordered access views alone, and a copy's read is none.
+pub(crate) fn around_copy_reads(
+    list: &ID3D12GraphicsCommandList,
+    before: &mut [BufferBarrier],
+    all: bool,
+    copies: impl FnOnce(),
+) {
+    let list7 = match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => list7,
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    };
+    let [ahead, behind] = AROUND_COPY_READS.each_ref().map(|g| if all { std::slice::from_ref(g) } else { &[] });
+    record_with_buffers(&list7, ahead, before, &[]);
+    copies();
+    // The way back: the same buffers, each scope and access the other way round.
+    for b in before.iter_mut() {
+        std::mem::swap(&mut b.SyncBefore, &mut b.SyncAfter);
+        std::mem::swap(&mut b.AccessBefore, &mut b.AccessAfter);
+    }
+    record_with_buffers(&list7, behind, before, &[]);
+}
+
 /// Before [`HostList::card_constants_at_padded`] copies from `shadow.buffer`
 /// under `LARP_LAZY_BARRIERS=1`: orders prior UAV writes to `shadow.buffer`
 /// before `SYNC_COPY` using an Enhanced Barrier, or elides the barrier when no
@@ -3851,7 +3890,7 @@ fn copy_buffers_with(
     }
 }
 
-type BufferBarrier = windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER;
+pub(crate) type BufferBarrier = windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER;
 
 /// Order a complete set of host buffers, retaining the global wait for
 /// unknown targets, unsupported scopes and the opt-out.
@@ -8373,6 +8412,14 @@ mod tests {
         let whole = [(WHOLE, LAYOUT_RENDER_TARGET), (WHOLE, LAYOUT_GENERIC_READ), mip_one];
         assert_eq!(of(&whole, 0), Some(LAYOUT_GENERIC_READ), "the last that covers it");
         assert_eq!(of(&whole, 12), None, "no such subresource");
+    }
+
+    #[test]
+    fn the_global_pair_around_a_copys_read_is_taken_by_the_host() {
+        for g in AROUND_COPY_READS {
+            assert!(g.global_takes() && g.known(), "{g:?}");
+        }
+        assert_eq!(AROUND_COPY_READS[0].access[0], ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, "not any access");
     }
 
     /// The pair around a compute read is one D3D12 takes as global

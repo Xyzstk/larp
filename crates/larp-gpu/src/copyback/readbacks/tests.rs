@@ -14,26 +14,28 @@ const HEADWORD: [u8; 4] = 0x1122_3344u32.to_le_bytes();
 const TAILWORD: [u8; 4] = 0x5566_7788u32.to_le_bytes();
 
 #[test]
-fn exclusive_producers_share_one_batch_and_uncertainty_replaces_it_with_null() {
+fn each_copied_buffer_is_named_once_and_an_unknown_writer_asks_for_everything() {
     let a = crate::resource::copyback_tests::resource_interface();
     let b = crate::resource::copyback_tests::resource_interface();
     let mut batch = Vec::new();
-    assert!(plan_barriers([(true, Some(&a)), (true, Some(&b))].into_iter(), &mut batch));
-    assert_eq!(batch.len(), 2);
-    for (barrier, expected) in batch.iter().zip([&a, &b]) {
-        assert_eq!(barrier.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
-        // SAFETY: the tagged UAV points to a live fixture held above.
-        assert_eq!(unsafe { barrier.Anonymous.UAV.pResource.as_ref() }, Some(expected));
-    }
-    for producers in [
-        [(false, Some(&a)), (true, Some(&b))], // incomplete writer tracking
-        [(true, Some(&a)), (true, None)],      // second buffer may alias
+    // (true: all writers known, memory of its own)
+    for (copied, known) in [
+        ([(true, &a), (true, &b), (true, &a)], true),
+        ([(false, &a), (true, &b), (true, &b)], false),
+        ([(true, &a), (true, &b), (false, &b)], false),
     ] {
-        assert!(!plan_barriers(producers.into_iter(), &mut batch));
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
-        // SAFETY: the checked UAV variant holds a null resource.
-        assert!(unsafe { batch[0].Anonymous.UAV.pResource.is_none() });
+        assert_eq!(plan_barriers(copied.into_iter(), &mut batch), known);
+        assert_eq!(batch.len(), 2);
+        for (barrier, expected) in batch.iter().zip([&a, &b]) {
+            // Any access before, the copy's read after: the whole buffer.
+            assert_eq!((barrier.SyncBefore, barrier.SyncAfter), (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY));
+            assert_eq!(
+                (barrier.AccessBefore, barrier.AccessAfter),
+                (D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE)
+            );
+            assert_eq!(barrier.pResource.as_ref(), Some(expected));
+            assert_eq!((barrier.Offset, barrier.Size), (0, u64::MAX));
+        }
     }
 }
 
@@ -407,6 +409,126 @@ fn readback_write_ranges_on_hardware() {
         &mut errors,
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// Walks a long chain, each step of which needs the one before, and stores its end in the
+/// buffer's first and last word: a copy that does not wait for the shader reads the old words.
+const LATE_WRITE: &str = r#"
+#define ROOT "UAV(u0), RootConstants(num32BitConstants=2, b0)"
+RWByteAddressBuffer object : register(u0);
+cbuffer Turn : register(b0) { uint steps; uint tail; };
+[RootSignature(ROOT)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint word = steps;
+    [loop] for (uint i = 0; i < steps; ++i) { word ^= word << 13; word ^= word >> 17; word ^= word << 5; }
+    object.Store(0, word);
+    object.Store(tail, ~word);
+}
+"#;
+
+/// In a process of its own: [`Guest`] registers process-wide regions.
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+fn a_copy_behind_a_shader_reads_what_it_stored_on_hardware() {
+    const NAME: &str = "a_copy_behind_a_shader_reads_what_it_stored_on_hardware";
+    crate::host::alone_in_process::alone(module_path!(), NAME, &[], shader_stores_and_copies);
+}
+
+fn shader_stores_and_copies() {
+    const STEPS: u32 = 1_500_000;
+    let host = crate::host::host().expect("LARP D3D12 host");
+    let queue = adapter_and_queue(host);
+    let code = crate::host::compile(LATE_WRITE, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+    // SAFETY: the shader holds its root signature; the code and the signature live through the calls.
+    let (root, pipeline) = unsafe {
+        let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let pipeline = host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
+        std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+        (root, pipeline.unwrap())
+    };
+    let guest = Guest::new();
+    let shadow = guest.create();
+    let start = shadow.span().0;
+    // Runs the shader and the copy of what it stored, with `order` around the copy, or with nothing
+    // between the two in one list: whether the copy came too early.
+    let mut turn = 0u32;
+    let mut copied_early = |order: Option<Order>| {
+        turn += 1;
+        let steps = STEPS + turn;
+        let writer = host.new_list().unwrap();
+        // SAFETY: an open list; the pipeline and the buffer live through the wait below, and the
+        // two words lie inside the buffer.
+        unsafe {
+            writer.list.SetComputeRootSignature(&root);
+            writer.list.SetPipelineState(&pipeline);
+            writer.list.SetComputeRootUnorderedAccessView(0, shadow.buffer.GetGPUVirtualAddress());
+            writer.list.SetComputeRoot32BitConstants(1, 2, [steps, TAIL as u32].as_ptr().cast(), 0);
+            writer.list.Dispatch(1, 1, 1);
+        }
+        for word in [0, TAIL] {
+            shadow.gpu_writes(&writer, start + word as u64, 4);
+        }
+        let mut copies = copies(host, &[&writer], u64::from(turn));
+        assert_eq!(copies.len(), 1);
+        assert!(exclusive(&copies), "the fixture's writer is known and its buffer its own");
+        if order.is_none() {
+            record_regions(&writer.list, &copies);
+        }
+        writer.close();
+        let behind = order.map(|order| {
+            copies[0].tracked = order != Order::Unknown;
+            let behind = writer.record_behind(false, |list| match order {
+                Order::Known | Order::Unknown => record(list, &copies),
+                Order::OtherName => barriers::around_copy_reads(list, &mut [], true, || record_regions(list, &copies)),
+            });
+            behind.expect("a list behind the writer")
+        });
+        recorded(&writer, copies, crate::frame::current());
+        let writers: ID3D12CommandList = writer.list.cast().unwrap();
+        let lists: Vec<_> = [Some(writers), behind].into_iter().filter(Option::is_some).collect();
+        gpu_finished(host, &queue, &lists);
+        writer.land_readbacks_for_test();
+        let word = (0..steps).fold(steps, |mut word, _| {
+            word ^= word << 13;
+            word ^= word >> 17;
+            word ^ (word << 5)
+        });
+        // SAFETY: the landing has ended on this thread, and the guest owns SIZE bytes.
+        let landed = unsafe { std::slice::from_raw_parts(guest.pointer(), SIZE) };
+        landed[..4] != word.to_le_bytes() || landed[TAIL..] != (!word).to_le_bytes()
+    };
+    // A card that was idle may keep even a copy that waits for nothing behind the shader for some
+    // seconds. So a round counts only if such a copy came too early right before it.
+    let orders = [Order::Known, Order::Unknown, Order::OtherName];
+    let (mut rounds, mut early) = (0, [0u32; 3]);
+    for _ in 0..200 {
+        rounds += u32::from(copied_early(None));
+        for (order, early) in orders.into_iter().zip(&mut early) {
+            *early += u32::from(copied_early(Some(order)));
+        }
+        if rounds == 24 {
+            break;
+        }
+    }
+    eprintln!("a copy that waits for nothing came too early in {rounds} rounds; {orders:?}: {early:?}");
+    assert_eq!(early, [0; 3], "copied ahead of the shader's writes: {orders:?}");
+}
+
+/// How [`shader_stores_and_copies`] orders a copy behind the shader.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Order {
+    /// All writers known.
+    Known,
+    /// One not.
+    Unknown,
+    /// As if the shader had written the memory by another buffer's name: the copied one is not named.
+    OtherName,
 }
 
 /// Run alone with --ignored --exact, as Guest registers process-wide regions.
