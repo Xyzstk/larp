@@ -7671,7 +7671,9 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                let ours = compute && t.replaced;
+                let counters = if ours { crate::ray_counters::of(&stage.shader.hash, &t.host) } else { None };
+                match self.table_lists(list, t, plan, compute, counters, &mut made) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -10061,13 +10063,15 @@ impl State {
     /// dword: its list's byte offset in the chunk times 8. None if the stage
     /// cannot run (no view heap, a table nothing described, no scratch
     /// memory, no single slot); `made` is then as it was. `plan`: the
-    /// stage's tables, as its host pipeline laid them out.
+    /// stage's tables, as its host pipeline laid them out. `counters`: the
+    /// entries it is to be shown raw (`crate::ray_counters`).
     fn table_lists(
         &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
+        counters: Option<crate::ray_counters::Counters>,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -10090,7 +10094,7 @@ impl State {
             twins: &mut twins,
             kinds: &mut kinds,
         };
-        let handle = self.stage_lists(list, t, plan, compute, made, &mut lists);
+        let handle = self.stage_lists(list, t, plan, compute, counters, made, &mut lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -10110,8 +10114,8 @@ impl State {
     ///
     /// A table's list is built at the first bind that reads it and found at
     /// later ones ([`State::stand`]). The stage reads it as it is, unless it
-    /// is shown the unsigned twin of a view at an entry (`crate::halves`),
-    /// reads an entry named by its bytes' place that its program does not
+    /// is shown the unsigned twin of a view at an entry (`crate::halves`) or
+    /// the raw one of a counter's (`crate::ray_counters`), reads an entry named by its bytes' place that its program does not
     /// take so ([`bytes_word`]), or names or selects an entry at or past the
     /// table's size: then it reads a list of its own, made at this bind, the
     /// table's with the twins and those entries' views in place and the null
@@ -10120,12 +10124,14 @@ impl State {
     /// The stage reads its lists through one raw view of a scratch chunk: a
     /// list that lies in another chunk than the bind's is copied into it,
     /// its words only, and lies there from then on.
+    #[allow(clippy::too_many_arguments)]
     fn stage_lists(
         &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
+        counters: Option<crate::ray_counters::Counters>,
         made: &mut Vec<(u8, u32)>,
         lists: &mut StageListsScratch<'_>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -10247,6 +10253,15 @@ impl State {
             if !table_plan.half_dwords.is_empty() {
                 half_twins_into(heap, &self.live, table, &table_plan.half_dwords, twins);
             }
+            let halves = twins.len();
+            // The entries it counts rays in, shown raw.
+            for &k in counters.filter(|c| c.slot == slot).map_or(&[][..], |c| c.entries) {
+                if let Some(view) = view_at(heap, &self.live, table + u64::from(k) * 32)
+                    && let Some(raw) = crate::ray_counters::raw(&view)
+                {
+                    twins.push((k, view, raw));
+                }
+            }
             let built = self.built_ref(compute, at);
             let len = built.words.len();
             // The entries named by their bytes' place that the stage reads
@@ -10295,14 +10310,17 @@ impl State {
                         .iter()
                         .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))),
                 );
-                if !twins.is_empty() {
+                if halves != 0 {
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
-                for ((k, view, twin), kind) in twins.iter().zip(kinds.iter().copied()) {
+                for (n, ((k, view, twin), kind)) in twins.iter().zip(kinds.iter().copied()).enumerate() {
                     let Some(kind) = kind else {
                         continue;
                     };
                     let word = self.twin_entry(list, host, heap_key, view, twin, kind)?;
+                    if n < halves {
+                        crate::halves::add(crate::halves::N::Twins, 1);
+                    }
                     if let Some(w) = words.get_mut(start + *k as usize) {
                         *w = word;
                     }
@@ -11221,7 +11239,8 @@ impl State {
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
-    /// through, shown as `twin`, its unsigned twin (`crate::halves`): a
+    /// through or counts rays in, shown as `twin`, its unsigned twin
+    /// (`crate::halves`) or its raw one (`crate::ray_counters`): a
     /// single slot of the stage's own list; the view's memory made readable
     /// as `kind`, the layout's class of the entry. None if no single slot is
     /// free.
@@ -11239,7 +11258,6 @@ impl State {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, view, None);
-        crate::halves::add(crate::halves::N::Twins, 1);
         Some(pack_table_word(index, host))
     }
 
@@ -12486,6 +12504,18 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     Some(signature)
 }
 
+/// The view the descriptor at `handle` shows, `live`'s taken one of a staged record included.
+/// (An entry past the heap's end has no record: a list names the null slot there.)
+fn view_at(heap: &crate::descriptor::Heap, live: &crate::descriptor::stage::Live, handle: u64) -> Option<View> {
+    heap.index(handle)?;
+    if let Some(r) = crate::descriptor::staged_record(handle)
+        && let Some(taken) = crate::descriptor::stage::find(&r, live)
+    {
+        return Some(taken.view().clone());
+    }
+    crate::descriptor::view(handle)
+}
+
 /// For the table at `table`, populates `twins` with the entries among the
 /// shader's half places there (`halves`, their dwords, `HostShader::half_views`)
 /// whose view has an unsigned twin (`crate::halves::twin`): (entry, view, twin).
@@ -12500,17 +12530,7 @@ fn half_twins_into(
     twins.clear();
     for &dword in halves {
         let k = dword / 8;
-        let handle = table + u64::from(k) * 32;
-        // (An entry past the heap's end has no record: the list names the null slot.)
-        let view = if heap.index(handle).is_none() {
-            None
-        } else if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(taken) = crate::descriptor::stage::find(&r, live)
-        {
-            Some(taken.view().clone())
-        } else {
-            crate::descriptor::view(handle)
-        };
+        let view = view_at(heap, live, table + u64::from(k) * 32);
         if let Some(twin) = crate::halves::looked(view.as_ref())
             && let Some(view) = view
             && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
