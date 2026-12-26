@@ -76,13 +76,26 @@ pub(crate) fn prepare_shaders(
 }
 
 mod input;
+mod known;
 
 struct Discovery {
     unique: usize,
     incomplete: usize,
 }
 
-fn scan_preparable_shaders(paths: &[PathBuf], mut prepare: impl FnMut(&[u8])) -> Result<Discovery> {
+fn scan_preparable_shaders(paths: &[PathBuf], prepare: impl FnMut(&[u8])) -> Result<Discovery> {
+    scan_but(paths, MAX_FILE, known::holds_no_shader, prepare)
+}
+
+/// Reads every file in `paths` but those that `holds_no_shader` answers for. A
+/// file that is itself in `paths` is read in any case. One of more than `most`
+/// bytes counts as one whose shaders are missing.
+fn scan_but(
+    paths: &[PathBuf],
+    most: u64,
+    holds_no_shader: impl Fn(&Path, u64) -> bool,
+    mut prepare: impl FnMut(&[u8]),
+) -> Result<Discovery> {
     // Keep at most one candidate file, one unpacked record and the hash set in memory.
     let mut probe = input::Probe::default();
     let mut seen = HashSet::new();
@@ -91,6 +104,8 @@ fn scan_preparable_shaders(paths: &[PathBuf], mut prepare: impl FnMut(&[u8])) ->
     let mut ignored = 0usize;
     let mut incomplete = 0usize;
     let mut read_bytes = 0u64;
+    // Files left out, and their bytes.
+    let mut left_out = (0usize, 0u64);
     let mut last_report = std::time::Instant::now();
     for root in paths {
         let metadata = std::fs::symlink_metadata(root)
@@ -109,12 +124,21 @@ fn scan_preparable_shaders(paths: &[PathBuf], mut prepare: impl FnMut(&[u8])) ->
                 ignored = ignored.saturating_add(1);
                 continue;
             }
-            let examined = entry.metadata().ok().and_then(|metadata| {
-                if metadata.len() > MAX_FILE {
+            let metadata = entry.metadata().ok();
+            // Before the limit on the size, which many of these are above.
+            if let Some(size) = metadata.as_ref().map(|m| m.len())
+                && entry.depth() != 0
+                && holds_no_shader(entry.path(), size)
+            {
+                left_out = (left_out.0 + 1, left_out.1 + size);
+                continue;
+            }
+            let examined = metadata.and_then(|metadata| {
+                if metadata.len() > most {
                     return None;
                 }
                 let file = std::fs::File::open(entry.path()).ok()?;
-                probe.read(file, metadata.len(), MAX_FILE).ok()
+                probe.read(file, metadata.len(), most).ok()
             });
             let Some(input) = examined else {
                 incomplete = incomplete.saturating_add(1);
@@ -131,6 +155,13 @@ fn scan_preparable_shaders(paths: &[PathBuf], mut prepare: impl FnMut(&[u8])) ->
                 last_report = std::time::Instant::now();
             }
         }
+    }
+    if left_out.0 != 0 {
+        println!(
+            "containers   {} files of the game without shaders not read, {} MB",
+            left_out.0,
+            left_out.1 / 1_000_000
+        );
     }
     println!(
         "containers   {} unique, {duplicates} duplicates; {files} files, {ignored} ignored, {incomplete} unread or oversized, {read_bytes} bytes read",
@@ -195,6 +226,59 @@ mod discovery_tests {
         assert_eq!(duplicates, 2, "stored pixel shader plus its standalone raw copy");
         assert_eq!(prepared, [ps.dxil, vs.dxil]);
         assert_eq!(seen.len(), 2);
+    }
+
+    /// A game folder with a known file, the same file changed, and one that was
+    /// added: only the first is left out, and nothing that is read is missed.
+    #[test]
+    fn only_a_known_file_without_shaders_is_left_out_of_a_folder() {
+        // Small enough to be a whole container.
+        let shader = |n: u8| {
+            let mut raw = vec![0u8; 32];
+            raw[..4].copy_from_slice(b"DXBC");
+            raw[4] = n;
+            raw[24] = 32;
+            raw
+        };
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-scan-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(dir.join("pack/mod")).unwrap();
+        // The known file's bytes hold a marker, so that reading it would show.
+        let known = [shader(1), vec![0; 68]].concat();
+        for (name, bytes) in [
+            ("levels.rpf", known.clone()),
+            ("pack/levels.rpf", [known.as_slice(), &[0]].concat()),
+            ("pack/mod/added.rpf", shader(2)),
+            ("game.exe", shader(3)),
+        ] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let is_known = |path: &Path, size: u64| size == 100 && path.extension().is_some_and(|e| e == "rpf");
+        // What is found, and how many files are above the limit on the size.
+        let found_under = |most, paths: &[PathBuf], known: &dyn Fn(&Path, u64) -> bool| {
+            let mut found = Vec::new();
+            let scanned = scan_but(paths, most, known, |raw| found.push(raw[4])).unwrap();
+            assert_eq!(scanned.unique, found.len());
+            found.sort_unstable();
+            (found, scanned.incomplete)
+        };
+        let found = |paths: &[PathBuf], known: &dyn Fn(&Path, u64) -> bool| {
+            let (found, above) = found_under(1000, paths, known);
+            assert_eq!(above, 0);
+            found
+        };
+        let folder = [dir.clone()];
+        // 1 is found in the changed copy only.
+        assert_eq!(found(&folder, &is_known), [1, 2, 3]);
+        std::fs::remove_file(dir.join("pack/levels.rpf")).unwrap();
+        assert_eq!(found(&folder, &is_known), [2, 3]);
+        assert_eq!(found(&folder, &|_, _| false), [1, 2, 3]);
+        // A known file above the limit is not one whose shaders are missing.
+        assert_eq!(found_under(99, &folder, &is_known), (vec![2, 3], 0));
+        assert_eq!(found_under(99, &folder, &|_, _| false), (vec![2, 3], 1));
+        // Asked for by name, it is read.
+        assert_eq!(found(&[dir.join("levels.rpf")], &is_known), [1]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
