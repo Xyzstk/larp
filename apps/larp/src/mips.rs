@@ -501,9 +501,12 @@ enum Warn {
     /// The colour ramp's texture is no loaded handle's, or has no plain
     /// image (a resource object).
     RampTexture,
+    /// A texture released with its description's flag 0x40 and a memory
+    /// field: the title breaks for a debugger there and goes on.
+    FlaggedRelease,
 }
 
-static WARNED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
+static WARNED: [AtomicBool; 13] = [const { AtomicBool::new(false) }; 13];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -1915,8 +1918,22 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
 /// the layer told that the memory field no longer names a loaded handle
 /// (+0x18 is left as the title leaves it).
 extern "system" fn release(texture: u64) -> u64 {
-    let t = at();
-    let c = &t.m.calls;
+    // SAFETY: the title's texture; `tex_release_parts(parts)`.
+    unsafe {
+        release_with(texture, |parts| {
+            let t = at();
+            t.call1(t.m.calls.release_parts, parts);
+        });
+    }
+    0
+}
+
+/// [`release`], the parts' release called with the address of the parts.
+///
+/// # Safety
+/// `texture` is a texture of the title's, with its attribute list, that
+/// nothing else uses meanwhile.
+unsafe fn release_with(texture: u64, release_parts: impl FnOnce(u64)) {
     let tex = texture as usize;
     // SAFETY: the title's texture, its attribute list and functions; the
     // parts block lives through the call.
@@ -1924,7 +1941,15 @@ extern "system" fn release(texture: u64) -> u64 {
         let memory = get::<u64>(tex + 0x18);
         // 0x144FB0465
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
-            unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
+            // 0x144FB0508: a breakpoint, then back to 0x144FB0479. A script
+            // that gives a picture back comes here; the memory stays whose
+            // it is.
+            warn(Warn::FlaggedRelease, || {
+                format!(
+                    "texture {texture:#x} is released with description flag 0x40 and its memory field at {memory:#x}, \
+                     where the title has a stop for a debugger (0x144fb0508); it is released as behind that stop"
+                )
+            });
         }
         // 0x144FB0479: the parts {+0 the object, +8 the owned memory's
         // address, +0x10 dword +0x14, +0x14 mem & 3, +0x15 mem & 0x40}.
@@ -1964,10 +1989,11 @@ extern "system" fn release(texture: u64) -> u64 {
             if private && get::<u8>(tex + 0x45) & 4 != 0 {
                 // 0x144FB04F0, 0x144FB0500: VirtualFree(address, 0,
                 // MEM_RELEASE) through the title's import.
-                let at = t.call2(c.cpu_address_of, memory, get::<u64>(tex + 0x20));
+                let t = at();
+                let address = t.call2(t.m.calls.cpu_address_of, memory, get::<u64>(tex + 0x20));
                 let free: extern "system" fn(u64, u64, u32) -> i32 =
                     std::mem::transmute(get::<usize>(t.g(t.m.globals.virtual_free)));
-                free(at, 0, 0x8000);
+                free(address, 0, 0x8000);
             }
         }
         // A promoted dictionary texture can have cleared its field since
@@ -1978,7 +2004,7 @@ extern "system" fn release(texture: u64) -> u64 {
             0
         };
         // 0x144FB04BC
-        t.call1(c.release_parts, parts.at() as u64);
+        release_parts(parts.at() as u64);
         put::<u64>(tex + 0x20, 0);
         if layer::is_handle(memory) {
             layer::field_names(memory, false);
@@ -1986,7 +2012,6 @@ extern "system" fn release(texture: u64) -> u64 {
             layer::promoted_released(promoted, tex);
         }
     }
-    0
 }
 
 /// The texture's loaded handle: its address ([`texture_address`]) when
@@ -2907,6 +2932,51 @@ mod growth_tests {
         assert_eq!(growth_from(Some(9), 6, 3), 0);
         // Never from more levels than the title counts.
         assert_eq!(growth_from(Some(2), 6, 3), 3);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    /// A texture's words that a release reads, no depth texture and none
+    /// that owns its memory: its object, its memory field and the byte of
+    /// its description's flags.
+    fn texture(object: u64, memory: u64, flags: u8) -> Block<0x60> {
+        let mut t = Block::new();
+        t.u64(0x18, memory);
+        t.u64(0x20, object);
+        t.0[0x44] = flags;
+        t
+    }
+
+    /// Released once, as any other: the object given up, the memory field as
+    /// it was, and the process still here.
+    #[test]
+    fn a_flagged_texture_with_memory_is_released_as_behind_the_titles_stop() {
+        for flags in [0, 0x40] {
+            let mut t = texture(0x7000, 0x1234_0000, flags);
+            let mut parts = Vec::new();
+            // SAFETY: a texture of the test's own; the parts live through the call.
+            unsafe { release_with(t.at_mut() as u64, |p| parts.push((get::<u64>(p as usize), get::<u64>(p as usize + 8)))) };
+            assert_eq!(parts, [(0x7000, 0)], "{flags:#x}");
+            assert_eq!((t.get64(0x18), t.get64(0x20)), (0x1234_0000, 0), "{flags:#x}");
+        }
+        assert!(WARNED[Warn::FlaggedRelease as usize].load(Ordering::Relaxed), "said");
+    }
+
+    /// The layer hears of it like of any other: a loaded texture's handle
+    /// goes with the field that named it.
+    #[test]
+    fn a_flagged_textures_handle_is_let_go() {
+        let handle = layer::hand_out_loaded(&layer::Loaded {
+            texture: 0, desc: [0; 14], memory: 0, size: 0, row_prefix_len: 0,
+        });
+        layer::field_names(handle, true);
+        let mut t = texture(0, handle, 0x40);
+        // SAFETY: as above.
+        unsafe { release_with(t.at_mut() as u64, |_| assert!(layer::is_loaded(handle), "until the parts are gone")) };
+        assert!(!layer::is_loaded(handle));
     }
 }
 
