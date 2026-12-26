@@ -308,6 +308,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_SHARE",
     // One barrier ahead of a pooled texture's first use (`poolheap::first_use`).
     "LARP_ALIAS_INIT",
+    // Which barriers wait where the pool's members share memory (`barriers`).
+    "LARP_ALIAS_WAITS",
     // How long a list's draws keep the buffers they found by address (`descriptor::stage`).
     "LARP_BUFFER_MEMO",
     // Copy-list submission strategy only; it changes no pipeline description or translation.
@@ -1813,6 +1815,7 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "0"),
             ("LARP_ALIAS_SHARE", "0"),
             ("LARP_ALIAS_SHARE", "1"),
+            ("LARP_ALIAS_WAITS", "0"),
             ("LARP_COPY_ENHANCED_BARRIER", "0"),
             ("LARP_ASYNC_READBACK_COPY", "0"),
             ("LARP_ASYNC_READBACK_COPY", "1"),

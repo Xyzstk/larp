@@ -42250,6 +42250,7 @@ pub(crate) mod pix_test_support {
         refs: AtomicU32,
         ops: Arc<Mutex<Vec<MockListPixOp>>>,
         buffer_barriers: Arc<Mutex<Vec<(usize, crate::barriers::Global)>>>,
+        texture_syncs: Arc<Mutex<Vec<[u32; 2]>>>,
         failures: Arc<Mutex<Vec<String>>>,
         clear_states: Arc<AtomicU32>,
         shading_rates: Arc<AtomicU32>,
@@ -42258,6 +42259,8 @@ pub(crate) mod pix_test_support {
     pub(crate) struct MockListLog {
         pub(crate) ops: Arc<Mutex<Vec<MockListPixOp>>>,
         pub(crate) buffer_barriers: Arc<Mutex<Vec<(usize, crate::barriers::Global)>>>,
+        /// The stages before and after of each texture barrier.
+        pub(crate) texture_syncs: Arc<Mutex<Vec<[u32; 2]>>>,
         pub(crate) failures: Arc<Mutex<Vec<String>>>,
         pub(crate) clear_states: Arc<AtomicU32>,
         pub(crate) shading_rates: Arc<AtomicU32>,
@@ -42434,6 +42437,14 @@ pub(crate) mod pix_test_support {
                 }
             } else {
                 obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Barrier(group.NumBarriers));
+                // SAFETY: the third and last type; its arm points at the group's texture barriers.
+                let textures = unsafe {
+                    std::slice::from_raw_parts(group.Anonymous.pTextureBarriers, group.NumBarriers as usize)
+                };
+                obj.texture_syncs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(textures.iter().map(|t| [t.SyncBefore.0 as u32, t.SyncAfter.0 as u32]));
             }
         }
     }
@@ -42925,9 +42936,15 @@ pub(crate) mod pix_test_support {
 
     /// Builds a standalone [`HostList`] backed by an in-memory COM vtable so
     /// list PIX marker/depth/close unit tests never create a hardware D3D12 device.
+    /// Of each texture the list's barriers name: whether one states SYNC_NONE before, and after.
+    pub(crate) fn stated_nones(list: &HostList) -> Vec<[bool; 2]> {
+        list.recording().named.values().map(|n| n.none).collect()
+    }
+
     pub(crate) fn mock_host_list() -> (HostList, MockListLog) {
         let ops = Arc::new(Mutex::new(Vec::new()));
         let buffer_barriers = Arc::new(Mutex::new(Vec::new()));
+        let texture_syncs = Arc::new(Mutex::new(Vec::new()));
         let failures = Arc::new(Mutex::new(Vec::new()));
         let clear_states = Arc::new(AtomicU32::new(0));
         let shading_rates = Arc::new(AtomicU32::new(0));
@@ -42936,6 +42953,7 @@ pub(crate) mod pix_test_support {
             refs: AtomicU32::new(2),
             ops: Arc::clone(&ops),
             buffer_barriers: Arc::clone(&buffer_barriers),
+            texture_syncs: Arc::clone(&texture_syncs),
             failures: Arc::clone(&failures),
             clear_states: Arc::clone(&clear_states),
             shading_rates: Arc::clone(&shading_rates),
@@ -43006,7 +43024,7 @@ pub(crate) mod pix_test_support {
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
         };
-        (host_list, MockListLog { ops, buffer_barriers, failures, clear_states, shading_rates })
+        (host_list, MockListLog { ops, buffer_barriers, texture_syncs, failures, clear_states, shading_rates })
     }
 
     #[test]

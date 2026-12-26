@@ -11,11 +11,11 @@ use windows::core::{IUnknown, Interface, PCSTR};
 
 use super::{
     ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS,
-    ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, GROUP_TEXTURE, Group,
+    ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, BufferRecord, GROUP_BUFFER, GROUP_TEXTURE, Group,
     LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE,
     LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS,
     SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_NONE,
-    SYNC_RENDER_TARGET, TextureRecord, WHOLE, title_groups, title_transition,
+    SYNC_RENDER_TARGET, TextureRecord, WHOLE, shares_memory, title_groups, title_transition,
 };
 use crate::copyback::{self, buffers};
 use crate::host::{Host, HostList, host, transition, wait_test_support};
@@ -1269,6 +1269,98 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             assert_ne!(stale, 0, "{what}: the two members do not share memory");
         }
     }
+}
+
+/// A buffer and a texture of a pool that shares memory, handed over in one
+/// call each way with no wait of the title's: the pool is asked which buffer
+/// is its own, and the debug layer takes the waits given in their place.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and the debug layer (Graphics Tools)"]
+fn direct3d_takes_the_waits_given_in_shared_memory_on_hardware() {
+    crate::host::alone_in_process::alone(
+        module_path!(),
+        "direct3d_takes_the_waits_given_in_shared_memory_on_hardware",
+        &[("LARP_D3D12_DEBUG", "1"), ("LARP_ALIAS_SHARE", "1")],
+        shared_memory_waits,
+    );
+}
+
+fn shared_memory_waits() {
+    let Some(host) = host() else {
+        eprintln!("skipped: no host GPU here");
+        return;
+    };
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let Some(callback) = Callback::listen(host, &ERROR) else {
+        eprintln!("skipped: no D3D12 debug layer here (Windows Graphics Tools)");
+        return;
+    };
+    const HALF: usize = 64 << 20;
+    // Never given back: the title's memory outlives its resources. The last part is outside the pool.
+    let room = std::alloc::Layout::from_size_align(3 * HALF, 64 << 10).unwrap();
+    let base = unsafe { std::alloc::alloc_zeroed(room) } as usize;
+    assert_ne!(base, 0);
+    POOL_AT.store(base, Relaxed);
+    POOL_PART.store(HALF, Relaxed);
+    crate::regions::mapped_pages_from(parts_share);
+    place_pool(base, 2);
+
+    let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+    let bytes = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 1 << 20,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: one,
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let target = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: one,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let [inside, outside] = [base, base + 2 * HALF].map(|at| TitleTexture::made_in_pool(at, &bytes));
+    let [texture] = TitleTexture::in_pool([(base + HALF, &target)]);
+    assert!(texture.1.pooled(), "placed in the pool's heap");
+    assert!(shares_memory(inside.as_raw() as usize) && !shares_memory(outside.as_raw() as usize));
+
+    const NOTHING: (u32, u32, u32) = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+    const TARGET: (u32, u32, u32) = (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET);
+    const WRITTEN: (u32, u32) = (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS);
+    let mut list = host.new_list().unwrap();
+    list.mark_title();
+    let hand_over = |from: (u32, u32), to: (u32, u32), texture: TextureRecord| {
+        let buffer = BufferRecord {
+            sync: [from.0, to.0],
+            access: [from.1, to.1],
+            resource: inside.as_raw() as usize,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let groups = [
+            Group { kind: GROUP_BUFFER, count: 1, records: from_ref(&buffer).cast() },
+            Group { kind: GROUP_TEXTURE, count: 1, records: from_ref(&texture).cast() },
+        ];
+        title_groups(&list, 2, groups.as_ptr().cast());
+    };
+    let none = (SYNC_NONE, ACCESS_NO_ACCESS);
+    hand_over(WRITTEN, none, texture.entry(NOTHING, TARGET, 1));
+    let rtv = host.rtv(0, Some(&texture.1.texture), None);
+    unsafe { list.list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
+    hand_over(none, WRITTEN, texture.entry(TARGET, NOTHING, 0));
+    list.close();
+    host.execute(&[&list]);
+    callback.assert_clean();
 }
 
 /// The layer's clears to zero of pooled textures, through the calls the title
